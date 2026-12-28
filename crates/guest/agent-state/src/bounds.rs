@@ -20,6 +20,9 @@ pub struct AgentBounds {
     pub lifecycle_jobs: usize,
     /// Recovery jobs at once, each on a dedicated thread.
     pub recovery_jobs: usize,
+    /// Write-backs of a disk at once, each on a dedicated thread: for each of the two disks
+    /// that may keep versions, one that runs and one that waits for it.
+    pub write_back_jobs: usize,
     /// Processes that have not exited.
     pub live_processes: usize,
     /// File watches.
@@ -77,6 +80,7 @@ impl AgentBounds {
         control_jobs: 16,
         lifecycle_jobs: 2,
         recovery_jobs: 2,
+        write_back_jobs: 4,
         live_processes: 1024,
         watches: 64,
         duplicate_waiters: 256,

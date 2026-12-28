@@ -34,6 +34,7 @@ fn the_classes_follow_the_wire() {
     }
     assert!(rules_of("reboot").is_none());
     assert_eq!(RequestClass::Lifecycle.as_str(), "lifecycle");
+    assert_eq!(RequestClass::WriteBack.as_str(), "write_back");
 }
 
 #[test]
@@ -109,7 +110,16 @@ fn a_cached_mount_s_bounds_and_replaced_servers_need_wire_1_4() {
         mounts: vec![mount(None, None)],
     });
     assert_eq!(replaced.required_wire(), four);
-    assert_eq!(four, GuestWireVersion::CURRENT);
+    // The write-back of a disk came with the minor after it.
+    let five = GuestWireVersion { major: 1, minor: 5 };
+    let write_back = AgentRequest::WriteBackBlock(crate::operations::WriteBackBlockRequest {
+        name: "work".into(),
+    });
+    assert_eq!(write_back.required_wire(), five);
+    assert_eq!(write_back.class(), RequestClass::WriteBack);
+    assert!(!write_back.remembered());
+    assert!(four.require(five, "write_back_block").is_err());
+    assert_eq!(five, GuestWireVersion::CURRENT);
     assert!(
         GuestWireVersion { major: 1, minor: 3 }
             .require(four, "mount_nfs")

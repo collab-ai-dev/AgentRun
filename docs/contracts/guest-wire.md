@@ -165,6 +165,7 @@ mutation's answer before it sends a dependent request.
 | Control | `CloseSession` | `control_jobs` |
 | Lifecycle | Filesystem mounts and device waits, `ReclaimGuest`, `QuiesceGuest`, `HoldWorkload`, `SetOnlineVcpus`, `SetOnlineMemory` | `lifecycle_jobs`, a dedicated thread each |
 | Recovery | `ThawGuest`, `ReleaseWorkload` | `recovery_jobs`, a dedicated thread each |
+| Write-back | `WriteBackBlock` | `write_back_jobs` (4: for each of the two disks that may keep versions, one that runs and one that waits), a dedicated thread each. It may last as long as the guest's disk is slow, so it takes no lifecycle place from a pause or a mount, and it waits for no ordinary work of a busy guest. Never remembered: each one writes back what is dirty by then |
 
 A request refused at admission is answered at once `resource_exhausted`, retryable; the reader reads on. An admitted
 request runs to its end whatever happens to its connection. The answer that starts or attaches a process precedes that
@@ -200,13 +201,14 @@ taken before the request starts.
 The wire has a major and a minor. Its recorded digest covers the four executable files above and every hand-written
 source of the wire crate; the crate's test fails when the encoding changes and the recorded digest does not. A change
 raises the minor where it only adds a frame, a field or a value, and the major otherwise. A change of an input's text
-that changes no frame, field or value records the digest again and keeps the version. The contract is **1.4**: minor 3
-adds the reclaim step `stop_reclaim`; minor 4 adds a cached NFS mount's bounds, `cache_secs` and `cache_lookups`.
+that changes no frame, field or value records the digest again and keeps the version. The contract is **1.5**: minor 3
+adds the reclaim step `stop_reclaim`; minor 4 adds a cached NFS mount's bounds, `cache_secs` and `cache_lookups`;
+minor 5 adds the write-back of one disk, `write_back_block`.
 
 | Rule | Holder |
 |---|---|
 | One major talks at any minor; each end sends only what the lower minor of the two defines | Both ends |
-| An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent; a mount of NFS that names a cached mount's bound needs minor 1.4, and one that names none mounts on any minor | The node |
+| An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent; a mount of NFS that names a cached mount's bound needs minor 1.4, and one that names none mounts on any minor; the write-back of a disk needs minor 1.5, and a guest that lacks it is never cut for a disk version: the cut would lack the guest's last seconds, and nobody could tell | The node |
 | A node speaks the majors whose host side it carries, and advertises them in its inventory | The node |
 | Placement compares majors | The scheduler |
 | A checkpoint records its agent's wire; a node refuses a checkpoint of a major it does not speak before anything is fetched (from its descriptor, or right after its closure is laid out for a published checkpoint) | The node |

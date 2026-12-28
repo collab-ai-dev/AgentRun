@@ -248,6 +248,15 @@ mod fake_agent {
                                 reader_gid: None,
                             })
                         }
+                        // It names the disk it wrote back; for the disk `swapped` another.
+                        Asked::WriteBackBlock(asked) => AgentResponse::BlockWrittenBack(
+                            agentrun_guest_wire::operations::WriteBackBlockResponse {
+                                name: match asked.name.as_str() {
+                                    "swapped" => "other".to_owned(),
+                                    name => name.to_owned(),
+                                },
+                            },
+                        ),
                         Asked::Attach(attach) => AgentResponse::Attached(AttachResponse {
                             kind: attach.kind,
                             id: attach.id,
@@ -358,6 +367,50 @@ fn a_daemon_s_session_serves_metadata_starts_by_name_and_reads_on_one_connection
     assert_eq!(
         end.recv_timeout(bound).unwrap(),
         crate::subsystems::EnvdWatchEnd::Lost
+    );
+}
+
+#[test]
+fn a_disk_is_written_back_by_an_agent_that_knows_how_and_never_asked_of_an_older_one() {
+    use crate::subsystems::{GuestAgent as _, GuestError};
+    let runtime = runtime();
+    let soon = || std::time::Instant::now() + Duration::from_secs(5);
+    // An agent of the wire before the write-back: refused, and no request was sent.
+    let dir = tempfile::tempdir().unwrap();
+    let older = agentrun_guest_wire::GuestWireVersion { major: 1, minor: 4 };
+    let (socket, agent) = fake_agent::start(&runtime, dir.path(), older);
+    let guest = super::LinkedGuest::new(
+        runtime.handle().clone(),
+        agentrun_agent_link::LinkConfig::default(),
+    );
+    let error = guest
+        .write_back_block(&target_at(socket), "take-1", "work", soon())
+        .unwrap_err();
+    match &error {
+        GuestError::Unsupported { reason } => assert!(reason.contains("1.5"), "{reason}"),
+        other => panic!("the refusal is {other}"),
+    }
+    assert!(agent.taken.lock().is_empty(), "{:?}", agent.taken.lock());
+    // The wire of this build: asked once for each call, under a key of its own.
+    let dir = tempfile::tempdir().unwrap();
+    let current = agentrun_guest_wire::GuestWireVersion::CURRENT;
+    let (socket, agent) = fake_agent::start(&runtime, dir.path(), current);
+    let target = target_at(socket);
+    guest
+        .write_back_block(&target, "take-1", "work", soon())
+        .unwrap();
+    guest
+        .write_back_block(&target, "take-2", "work", soon())
+        .unwrap();
+    let asked: Vec<_> = agent.taken.lock().iter().map(|(_, name)| *name).collect();
+    assert_eq!(asked, ["write_back_block", "write_back_block"]);
+    // An answer that names another disk is no answer for this one.
+    let error = guest
+        .write_back_block(&target, "take-3", "swapped", soon())
+        .unwrap_err();
+    assert!(
+        matches!(&error, GuestError::Unanswered { reason } if reason.contains("other")),
+        "{error}"
     );
 }
 

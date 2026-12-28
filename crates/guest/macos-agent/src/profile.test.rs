@@ -42,7 +42,7 @@ fn each_refused_operation_is_refused_unsupported_on_the_agent_port() {
             assert!(!error.retryable);
         }
     }
-    assert_eq!(refused, 33);
+    assert_eq!(refused, 34);
     for name in [
         "set_environment",
         "mount_filesystems",

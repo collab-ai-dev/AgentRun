@@ -1,7 +1,7 @@
 {
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "$id": "https://agentrun.local/contracts/schemas/agent-operations.schema.json",
- "title": "AgentRun guest wire 1.4: control frames and operation payloads",
+ "title": "AgentRun guest wire 1.5: control frames and operation payloads",
  "$comment": "Page: contracts/guest-wire.md. Every frame that is not a stream's bytes is one HostFrame or GuestFrame as canonical JSON in an envelope's control_json (agent.proto). Stream bytes travel in the protobuf variants and have no JSON form.",
  "$defs": {
   "AgentError": {
@@ -201,6 +201,22 @@
       },
       "payload": {
        "$ref": "#/$defs/UnmountBlockRequest"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
+       "const": "write_back_block"
+      },
+      "payload": {
+       "$ref": "#/$defs/WriteBackBlockRequest"
       }
      },
      "required": [
@@ -909,6 +925,22 @@
      "additionalProperties": false,
      "properties": {
       "operation": {
+       "const": "block_written_back"
+      },
+      "payload": {
+       "$ref": "#/$defs/WriteBackBlockResponse"
+      }
+     },
+     "required": [
+      "operation",
+      "payload"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "operation": {
        "const": "nfs_mounted"
       },
       "payload": {
@@ -1421,7 +1453,7 @@
   "AgentWire": {
    "type": "string",
    "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}$",
-   "description": "The wire version as `major.minor`. This contract is 1.4."
+   "description": "The wire version as `major.minor`. This contract is 1.5."
   },
   "ApplicationPhase": {
    "type": "string",
@@ -5793,6 +5825,33 @@
     "workspace_id": {
      "type": "string",
      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+    }
+   }
+  },
+  "WriteBackBlockRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Write the filesystem of one scratch disk back to its device, with syncfs, while every program runs on: nothing is frozen and no other filesystem is written back. The answer comes when everything that was dirty at the request is on the device, so a cut of the disk after it holds each write that had returned in the guest before the request. A request that finds a write-back of its disk under way waits for it and then takes part in one that begins after its arrival, never in the running one; each request has a key of its own and no answer is remembered. A disk that is not mounted answers not_found, and one whose path has another filesystem mounted over it conflict. An unmount of the disk waits for its write-backs.",
+   "required": [
+    "name"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    }
+   }
+  },
+  "WriteBackBlockResponse": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "name"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "The disk that was written back, which the caller compares with the one it asked for."
     }
    }
   }

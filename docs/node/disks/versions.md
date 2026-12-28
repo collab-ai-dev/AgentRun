@@ -61,6 +61,12 @@ the root that a publication takes is the same call with one disk.
 | Every disk of the list is checked: it is a local chain, its sealed name is free in the VM's directory and not given twice in the call, and its chain has room for one more file ([chains.md](chains.md#chain-directories)) | Anything: `not_applied` | Nothing was cut, and the guest was not asked for anything |
 | The disks are cut in the order given, each as [a cut](chains.md#bounded-drain) with its bounded drain | The first cut: `not_applied`, or `indeterminate` where the answer to the switch never came. A later one: `indeterminate` | The disks cut before it stay cut. Their sealed files are in the VM's chain, under everything that the guest writes from there, so no byte is lost; the caller takes no version of them and uses new names for its next call |
 
+Before the cut the node has the guest write the disk back: `write_back_block` of the guest's wire, by the disk's
+name, under a key that is new for each call ([guest/linux-agent.md](../../guest/linux-agent.md)). Programs run on
+through it. The cut is made only after its answer, and the answer must name the disk that was asked for. A guest
+whose agent speaks a wire before 1.5 is not asked and no cut is made: without the write-back the version would lack
+the guest's last seconds, and nobody could tell.
+
 A backend states `disk_versions` where it does this: Firecracker and the simulated backend, whose disks are the node's
 own chain files. Cloud Hypervisor does not yet.
 

@@ -100,6 +100,8 @@ pub enum AgentRequest {
     MountBlock(MountBlockRequest),
     #[serde(rename = "unmount_block")]
     UnmountBlock(UnmountBlockRequest),
+    #[serde(rename = "write_back_block")]
+    WriteBackBlock(WriteBackBlockRequest),
     #[serde(rename = "mount_nfs")]
     MountNfs(MountNfsRequest),
     #[serde(rename = "unmount_nfs")]
@@ -170,7 +172,7 @@ pub enum AgentRequest {
 
 impl AgentRequest {
     /// Every value of `operation`, in the schema's order.
-    pub const OPERATIONS: [&'static str; 44] = [
+    pub const OPERATIONS: [&'static str; 45] = [
         "probe",
         "service_bootstrap",
         "service_resume",
@@ -182,6 +184,7 @@ impl AgentRequest {
         "unmount_filesystems",
         "mount_block",
         "unmount_block",
+        "write_back_block",
         "mount_nfs",
         "unmount_nfs",
         "place_nfs_placeholders",
@@ -231,6 +234,7 @@ impl AgentRequest {
             AgentRequest::UnmountFilesystems(_) => "unmount_filesystems",
             AgentRequest::MountBlock(_) => "mount_block",
             AgentRequest::UnmountBlock(_) => "unmount_block",
+            AgentRequest::WriteBackBlock(_) => "write_back_block",
             AgentRequest::MountNfs(_) => "mount_nfs",
             AgentRequest::UnmountNfs(_) => "unmount_nfs",
             AgentRequest::PlaceNfsPlaceholders(_) => "place_nfs_placeholders",
@@ -293,6 +297,8 @@ pub enum AgentResponse {
     BlockMounted(MountBlockResponse),
     #[serde(rename = "block_unmounted")]
     BlockUnmounted(UnmountBlockResponse),
+    #[serde(rename = "block_written_back")]
+    BlockWrittenBack(WriteBackBlockResponse),
     #[serde(rename = "nfs_mounted")]
     NfsMounted(MountNfsResponse),
     #[serde(rename = "nfs_unmounted")]
@@ -363,7 +369,7 @@ pub enum AgentResponse {
 
 impl AgentResponse {
     /// Every value of `operation`, in the schema's order.
-    pub const OPERATIONS: [&'static str; 44] = [
+    pub const OPERATIONS: [&'static str; 45] = [
         "alive",
         "service_bootstrapped",
         "service_resumed",
@@ -375,6 +381,7 @@ impl AgentResponse {
         "filesystems_unmounted",
         "block_mounted",
         "block_unmounted",
+        "block_written_back",
         "nfs_mounted",
         "nfs_unmounted",
         "nfs_placeholders_placed",
@@ -424,6 +431,7 @@ impl AgentResponse {
             AgentResponse::FilesystemsUnmounted(_) => "filesystems_unmounted",
             AgentResponse::BlockMounted(_) => "block_mounted",
             AgentResponse::BlockUnmounted(_) => "block_unmounted",
+            AgentResponse::BlockWrittenBack(_) => "block_written_back",
             AgentResponse::NfsMounted(_) => "nfs_mounted",
             AgentResponse::NfsUnmounted(_) => "nfs_unmounted",
             AgentResponse::NfsPlaceholdersPlaced(_) => "nfs_placeholders_placed",
@@ -3754,6 +3762,20 @@ pub struct WorkspaceDiffResponse {
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceRequest {
     pub workspace_id: String,
+}
+
+/// Write the filesystem of one scratch disk back to its device, with syncfs, while every program runs on: nothing is frozen and no other filesystem is written back. The answer comes when everything that was dirty at the request is on the device, so a cut of the disk after it holds each write that had returned in the guest before the request. A request that finds a write-back of its disk under way waits for it and then takes part in one that begins after its arrival, never in the running one; each request has a key of its own and no answer is remembered. A disk that is not mounted answers not_found, and one whose path has another filesystem mounted over it conflict. An unmount of the disk waits for its write-backs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteBackBlockRequest {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteBackBlockResponse {
+    /// The disk that was written back, which the caller compares with the one it asked for.
+    pub name: String,
 }
 
 /// A required field whose value may be `null`: absent is refused.

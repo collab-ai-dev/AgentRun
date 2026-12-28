@@ -49,13 +49,18 @@ use agentrun_guest_wire::operations::{
     MountNfsResponse, MountToolkitsRequest, MountToolkitsResponse, MountedFilesystem, NfsMount,
     PlaceNfsPlaceholdersRequest, PlaceNfsPlaceholdersResponse, ToolkitGuestMount,
     ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
-    UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse,
+    UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse, WriteBackBlockRequest,
+    WriteBackBlockResponse,
 };
 use parking_lot::Mutex;
 
 use crate::mounts::{MountLine, parse_mountinfo};
 use crate::placeholders::PLACEHOLDER_SOURCE;
 use crate::within::Places;
+
+mod write_back;
+
+use write_back::WriteBacks;
 
 /// Where the tree of toolkit mounts is mounted.
 pub const TOOLKITS_TREE: &str = "/run/agentrun-storage/toolkits";
@@ -138,6 +143,10 @@ pub trait MountSys: Send + Sync {
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// Flushes a block device's dirty data.
     fn flush_device(&self, device: &str) -> io::Result<()>;
+    /// Writes back the filesystem mounted at `path`, where it is the one of `device`: `syncfs`
+    /// on the path's own descriptor, which may block for as long as the disk is slow. False
+    /// where another filesystem is mounted there, and nothing was written back.
+    fn write_back(&self, path: &str, device: &str) -> io::Result<bool>;
     /// Up to [`MAX_HOLDERS`] processes that hold something under `path`.
     fn holders(&self, path: &str) -> Vec<String>;
     /// A text file of the image (`/etc/passwd`).
@@ -204,12 +213,18 @@ impl std::fmt::Display for Origin {
 /// The longest a cached live mount may keep an attribute, in seconds.
 const CACHE_SECS_MAX: u32 = 3_600;
 
+/// How long an unmount of a disk waits for the write-backs of that disk before it answers
+/// that the disk is busy: a write-back that hangs in a slow disk must not hold a capture.
+pub const WRITE_BACK_UNMOUNT_WAIT: Duration = Duration::from_secs(10);
+
 /// A scratch disk the agent mounted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Block {
     device: String,
     path: String,
     mounted: bool,
+    /// The write-backs of this mount of it.
+    backs: Arc<WriteBacks>,
 }
 
 /// Why the sentry's copy of a mount was not released.
@@ -237,6 +252,8 @@ pub struct Storage {
     blocks: Mutex<HashMap<String, Block>>,
     /// Whether scratch disks mount `noatime`, as the boot says.
     disk_noatime: bool,
+    /// How long an unmount waits for a disk's write-backs; none is the default.
+    write_back_wait: Option<Duration>,
 }
 
 impl std::fmt::Debug for Storage {
@@ -399,6 +416,12 @@ impl Storage {
     }
 
     /// Releases the sentry's copy of the mount at `path` (`what`), where a sentry runs.
+    /// Bounds an unmount's wait for the write-backs of its disk.
+    pub fn with_write_back_wait(mut self, wait: Duration) -> Self {
+        self.write_back_wait = Some(wait);
+        self
+    }
+
     fn release(&self, path: &str, strict: bool, what: &str) -> Result<(), AgentError> {
         let Some(release) = &self.release else {
             return Ok(());
@@ -889,6 +912,7 @@ impl Storage {
                 device: request.device.clone(),
                 path: path.clone(),
                 mounted: true,
+                backs: Arc::default(),
             },
         );
         Ok(MountBlockResponse {
@@ -984,12 +1008,68 @@ impl Storage {
         Ok(UnmountFilesystemsResponse { tags })
     }
 
+    /// Answers `write_back_block`: the disk's filesystem written back while every program runs
+    /// on. No lock of the table is held while it runs or waits.
+    pub fn write_back_block(
+        &self,
+        sys: &dyn MountSys,
+        request: &WriteBackBlockRequest,
+    ) -> Result<WriteBackBlockResponse, AgentError> {
+        let name = &request.name;
+        let (call, device, path) = {
+            let blocks = self.blocks.lock();
+            let Some(held) = blocks.get(name).filter(|held| held.mounted) else {
+                return Err(agentrun_agent_core::not_found(format!(
+                    "the scratch disk {name} is not mounted"
+                )));
+            };
+            // Counted under the table's lock, which then goes: an unmount that comes from here
+            // on waits for this call.
+            let Some(call) = held.backs.enter() else {
+                return Err(agentrun_agent_core::conflict(format!(
+                    "the scratch disk {name} is being unmounted"
+                )));
+            };
+            (call, held.device.clone(), held.path.clone())
+        };
+        let at = self.places.at(&path);
+        call.run(|| match sys.write_back(&at, &device) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(agentrun_agent_core::conflict(format!(
+                "the scratch disk {name} has another filesystem mounted over its path {path}"
+            ))),
+            Err(error) => Err(failed(&format!("cannot write {device} back"), error)),
+        })?;
+        Ok(WriteBackBlockResponse { name: name.clone() })
+    }
+
     /// Answers `unmount_block`.
     pub fn unmount_block(
         &self,
         sys: &dyn MountSys,
         request: &UnmountBlockRequest,
     ) -> Result<UnmountBlockResponse, AgentError> {
+        // The write-backs of this disk end first, and none begins while it is unmounted. The
+        // wait holds no lock of the table: every other disk is mounted and listed meanwhile.
+        let backs = self
+            .blocks
+            .lock()
+            .get(&request.name)
+            .filter(|held| held.mounted)
+            .map(|held| Arc::clone(&held.backs));
+        let _closed = match backs {
+            Some(backs) => {
+                let wait = self.write_back_wait.unwrap_or(WRITE_BACK_UNMOUNT_WAIT);
+                if !backs.close(wait) {
+                    return Err(agentrun_agent_core::conflict(format!(
+                        "the scratch disk {} is busy: it is being written back",
+                        request.name
+                    )));
+                }
+                Some(Closed(backs))
+            }
+            None => None,
+        };
         let mut blocks = self.blocks.lock();
         let Some(held) = blocks.get_mut(&request.name) else {
             return Ok(UnmountBlockResponse {
@@ -1015,6 +1095,17 @@ impl Storage {
             name: request.name.clone(),
             device: Some(held.device.clone()),
         })
+    }
+}
+
+/// A disk whose write-backs an unmount closed: they are taken again when the unmount ends,
+/// for a disk that stayed mounted. A disk that was unmounted answers them `not_found`, and its
+/// next mount has write-backs of its own.
+struct Closed(Arc<WriteBacks>);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.0.reopen();
     }
 }
 
@@ -1246,6 +1337,16 @@ impl MountSys for KernelMounts {
             .sync_all()
     }
 
+    fn write_back(&self, path: &str, device: &str) -> io::Result<bool> {
+        let mounted = self.target(path)?.file()?;
+        // What is at the path may be another filesystem than the disk's, mounted over it.
+        if rustix::fs::fstat(&mounted)?.st_dev != rustix::fs::stat(device)?.st_rdev {
+            return Ok(false);
+        }
+        rustix::fs::syncfs(&mounted)?;
+        Ok(true)
+    }
+
     fn holders(&self, path: &str) -> Vec<String> {
         holders_in("/proc", path)
     }
@@ -1297,6 +1398,10 @@ impl MountSys for KernelMounts {
     }
 
     fn flush_device(&self, _: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    fn write_back(&self, _: &str, _: &str) -> io::Result<bool> {
         Err(unsupported())
     }
 

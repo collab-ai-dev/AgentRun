@@ -28,6 +28,10 @@ struct FakeSys {
     unreadable: Mutex<Vec<String>>,
     attributes: Mutex<HashMap<String, Given>>,
     reads: Mutex<Vec<String>>,
+    /// Write-backs wait here while it is set, and tell that they began.
+    hang: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Devices whose write-back fails.
+    broken: Mutex<Vec<String>>,
 }
 
 impl FakeSys {
@@ -170,6 +174,24 @@ impl MountSys for FakeSys {
     fn flush_device(&self, device: &str) -> io::Result<()> {
         self.calls.lock().push(format!("flush {device}"));
         Ok(())
+    }
+
+    fn write_back(&self, path: &str, device: &str) -> io::Result<bool> {
+        // What the kernel compares: the filesystem on top at the path is the device's.
+        if self.top(path).is_none_or(|mount| mount.source != device) {
+            self.calls.lock().push(format!("covered {path}"));
+            return Ok(false);
+        }
+        self.calls.lock().push(format!("syncfs {path}"));
+        let hang = self.hang.lock().take();
+        if let Some((begun, released)) = hang {
+            begun.send(()).unwrap();
+            released.recv().unwrap();
+        }
+        if self.broken.lock().iter().any(|broken| broken == device) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        Ok(true)
     }
 
     fn holders(&self, _path: &str) -> Vec<String> {
@@ -1142,4 +1164,168 @@ fn a_bound_of_a_mount_that_is_not_cached_is_refused_before_anything_is_mounted()
     };
     assert!(storage.mount_nfs(&sys, &request).is_err());
     assert!(sys.calls().is_empty());
+}
+
+fn disk(name: &str, device: &str, path: &str) -> MountBlockRequest {
+    MountBlockRequest {
+        generation: 1,
+        name: name.into(),
+        device: device.into(),
+        guest_path: path.into(),
+        fs: BlockFilesystem::Ext4,
+        root: None,
+    }
+}
+
+fn write_back(name: &str) -> WriteBackBlockRequest {
+    WriteBackBlockRequest { name: name.into() }
+}
+
+/// Makes the next write-back hang: the first end tells that it began, the second lets it go.
+fn hang(sys: &FakeSys) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (begun, has_begun) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *sys.hang.lock() = Some((begun, released));
+    (has_begun, release)
+}
+
+#[test]
+fn a_write_back_syncs_the_disk_s_own_filesystem_and_names_what_it_cannot() {
+    let sys = FakeSys::default();
+    let storage = Storage::new(Places::root(), None);
+    use agentrun_guest_wire::AgentErrorCode;
+    // Unknown, and never mounted.
+    let unknown = storage
+        .write_back_block(&sys, &write_back("work"))
+        .unwrap_err();
+    assert_eq!(unknown.code, AgentErrorCode::NotFound);
+    storage
+        .mount_block(&sys, &disk("work", "/dev/vdb", "/work"))
+        .unwrap();
+    sys.calls();
+    // Mounted: one syncfs of the path, and nothing else is written back or frozen.
+    let answer = storage.write_back_block(&sys, &write_back("work")).unwrap();
+    assert_eq!(answer.name, "work");
+    assert_eq!(sys.calls(), ["syncfs /work"]);
+    // Each call writes back what is dirty by then: none is answered from an earlier one.
+    storage.write_back_block(&sys, &write_back("work")).unwrap();
+    assert_eq!(sys.calls(), ["syncfs /work"]);
+    // A device that fails is the call's failure, and the next call tries again.
+    sys.broken.lock().push("/dev/vdb".into());
+    let failed = storage
+        .write_back_block(&sys, &write_back("work"))
+        .unwrap_err();
+    assert_eq!(failed.code, AgentErrorCode::Internal);
+    assert!(failed.message.contains("/dev/vdb"), "{failed:?}");
+    sys.broken.lock().clear();
+    storage.write_back_block(&sys, &write_back("work")).unwrap();
+    sys.calls();
+    // Another filesystem over the path: a sync there would write the wrong disk back.
+    sys.mount("tmpfs", "/work", "tmpfs", Flags::default(), "")
+        .unwrap();
+    sys.calls();
+    let covered = storage
+        .write_back_block(&sys, &write_back("work"))
+        .unwrap_err();
+    assert_eq!(covered.code, AgentErrorCode::Conflict);
+    assert_eq!(
+        covered.message,
+        "the scratch disk work has another filesystem mounted over its path /work"
+    );
+    assert_eq!(sys.calls(), ["covered /work"]);
+    sys.unmount("/work", false).unwrap();
+    // Unmounted: parked, and no longer a disk to write back.
+    storage
+        .unmount_block(
+            &sys,
+            &UnmountBlockRequest {
+                generation: 1,
+                name: "work".into(),
+            },
+        )
+        .unwrap();
+    let parked = storage
+        .write_back_block(&sys, &write_back("work"))
+        .unwrap_err();
+    assert_eq!(parked.code, AgentErrorCode::NotFound);
+}
+
+#[test]
+fn a_write_back_that_hangs_holds_no_other_disk_and_its_own_unmount_answers_busy() {
+    let sys = Arc::new(FakeSys::default());
+    let storage = Arc::new(
+        Storage::new(Places::root(), None).with_write_back_wait(Duration::from_millis(40)),
+    );
+    storage
+        .mount_block(&*sys, &disk("work", "/dev/vdb", "/work"))
+        .unwrap();
+    let (has_begun, release) = hang(&sys);
+    let hung = {
+        let (sys, storage) = (Arc::clone(&sys), Arc::clone(&storage));
+        std::thread::spawn(move || storage.write_back_block(&*sys, &write_back("work")))
+    };
+    has_begun.recv().unwrap();
+    // The list answers, and another disk is mounted, written back and unmounted.
+    assert_eq!(storage.scratch_devices(), ["/dev/vdb"]);
+    storage
+        .mount_block(&*sys, &disk("other", "/dev/vdc", "/other"))
+        .unwrap();
+    storage
+        .write_back_block(&*sys, &write_back("other"))
+        .unwrap();
+    let other = UnmountBlockRequest {
+        generation: 1,
+        name: "other".into(),
+    };
+    storage.unmount_block(&*sys, &other).unwrap();
+    // The unmount of the disk that is written back waits its bound and answers busy; the
+    // disk stays mounted.
+    let unmount = UnmountBlockRequest {
+        generation: 1,
+        name: "work".into(),
+    };
+    let busy = storage.unmount_block(&*sys, &unmount).unwrap_err();
+    assert_eq!(busy.code, agentrun_guest_wire::AgentErrorCode::Conflict);
+    assert_eq!(
+        busy.message,
+        "the scratch disk work is busy: it is being written back"
+    );
+    assert_eq!(sys.top("/work").unwrap().source, "/dev/vdb");
+    // The write-back ends: it answers, and the unmount works.
+    release.send(()).unwrap();
+    hung.join().unwrap().unwrap();
+    storage.unmount_block(&*sys, &unmount).unwrap();
+    assert!(sys.top("/work").unwrap().read_only, "parked");
+}
+
+#[test]
+fn a_write_back_that_comes_while_one_runs_begins_after_it() {
+    let sys = Arc::new(FakeSys::default());
+    let storage = Arc::new(Storage::new(Places::root(), None));
+    storage
+        .mount_block(&*sys, &disk("work", "/dev/vdb", "/work"))
+        .unwrap();
+    sys.calls();
+    let (has_begun, release) = hang(&sys);
+    let call = |sys: &Arc<FakeSys>, storage: &Arc<Storage>| {
+        let (sys, storage) = (Arc::clone(sys), Arc::clone(storage));
+        std::thread::spawn(move || storage.write_back_block(&*sys, &write_back("work")))
+    };
+    let first = call(&sys, &storage);
+    has_begun.recv().unwrap();
+    // The guest writes, and asks again while the first still runs: a second syncfs begins
+    // after the first ended, and two calls that waited together share it.
+    let second = call(&sys, &storage);
+    let third = call(&sys, &storage);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(sys.calls(), ["syncfs /work"], "one runs, the others wait");
+    release.send(()).unwrap();
+    for call in [first, second, third] {
+        call.join().unwrap().unwrap();
+    }
+    let after = sys.calls();
+    assert!(
+        !after.is_empty() && after.len() <= 2 && after.iter().all(|call| call == "syncfs /work"),
+        "{after:?}"
+    );
 }
