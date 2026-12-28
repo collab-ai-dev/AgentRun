@@ -28,13 +28,19 @@
 //!   replaced. The store copies a large file itself.
 //! - A file is never longer than the store takes ([`MAX_FILE_BYTES`]): a sparse one past that
 //!   would hold up the write-back of every other file and never be stored.
-//! - The store keeps no mode or owner: a file is `0666` and a directory `0777`, owned by root,
-//!   until a `SETATTR` changes them for the session's life. No symlink, hard link or device is
-//!   made (`NFS3ERR_NOTSUPP`). A key that is no path (`a//b`, a name that is not UTF-8 or is
+//! - **The mode, the owner and the times** of a file are in its object's metadata
+//!   ([`crate::stated`]), those of a directory in its marker's, and a symbolic link is an object
+//!   whose metadata say so. They are read at a file's first use. A change of them alone has the
+//!   store copy the object onto itself. An object that says none is `0666` and a directory
+//!   `0777`, owned by root. Where a volume keeps none of it
+//!   ([`VolumeSettings::keep_attributes`]) a change holds until the server ends, and no link is
+//!   made.
+//! - No hard link or device is made. A key that is no path (`a//b`, a name that is not UTF-8 or is
 //!   longer than [`MAX_NAME`]) is not shown.
 
 mod cached;
 mod fetch;
+mod look;
 mod refresh;
 mod room;
 mod state;
@@ -49,6 +55,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snafu::{OptionExt, ResultExt};
 use tokio::sync::{Notify, Semaphore};
@@ -57,11 +64,12 @@ use crate::error::{DamagedSnafu, FileSnafu, MountServerError, Result};
 use crate::journal::{self, Entries, Entry, Found, Journal};
 use crate::manifest::{remove_file, remove_tree, set_aside};
 use crate::nodes::{self, Nodes, NodesLog};
+use crate::stated::MODE_BITS;
 use crate::store::{COPY_BYTES, MAX_FILE_BYTES, PART_BYTES, Store};
 use cached::{Cached, Grid, Part};
 use fetch::Need;
 pub use state::{Before, valid_name};
-use state::{Node, State};
+use state::{Fields, Node, State};
 pub use write_back::Flushed;
 
 /// The root's node ID.
@@ -86,8 +94,14 @@ pub const FILE_MODE: u32 = 0o666;
 /// The mode of a directory the store holds.
 pub const DIR_MODE: u32 = 0o777;
 
+/// The mode of a symbolic link, which nobody checks.
+pub const LINK_MODE: u32 = 0o777;
+
 /// The longest name.
 pub const MAX_NAME: usize = 255;
+
+/// The longest target of a symbolic link: what Linux takes for a path.
+pub const MAX_LINK: usize = 4_095;
 
 /// The end of the name of the map beside a cache file.
 const MAP: &str = ".parts";
@@ -128,10 +142,15 @@ pub type Answer<T> = std::result::Result<T, Status>;
 pub enum Kind {
     File,
     Dir,
+    /// A symbolic link. Its target is its content.
+    Link,
 }
 
 /// A time as NFSv3 carries it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(deny_unknown_fields)]
 pub struct Time {
     pub seconds: u32,
     pub nanos: u32,
@@ -224,6 +243,16 @@ pub struct DirEntry {
     pub name: String,
     pub cookie: u64,
     pub attributes: Attributes,
+    pub told: Told,
+}
+
+/// What of an entry's attributes is known before its object was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    All,
+    /// Its kind and its size.
+    Kind,
+    Nothing,
 }
 
 /// The sizes in which a file's bytes go to the store and come from it.
@@ -267,8 +296,11 @@ pub struct VolumeSettings {
     pub exclusive: bool,
     /// The most bytes of files the cache keeps; `None` takes [`DEFAULT_CACHE_BYTES`].
     pub cache_max_bytes: Option<u64>,
-    /// The mode of a file the store holds, which keeps none.
+    /// The mode of a file whose object says none.
     pub file_mode: u32,
+    /// Whether the objects of the store say the mode, the owner and the times of their files, and
+    /// which are links.
+    pub keep_attributes: bool,
     /// The free space kept on the cache's disk; `None` takes a twentieth of it, 10 GiB at most.
     pub keep_free_bytes: Option<u64>,
     /// The cookie of the session's server before this one, whose handles clients may hold.
@@ -293,6 +325,7 @@ impl VolumeSettings {
             exclusive: false,
             cache_max_bytes: None,
             file_mode: FILE_MODE,
+            keep_attributes: true,
             keep_free_bytes: None,
             cookie: None,
             fsid: 0,
@@ -347,6 +380,8 @@ pub struct Shared {
     flushing: tokio::sync::Mutex<()>,
     refreshing: tokio::sync::Mutex<()>,
     uploads: Arc<Semaphore>,
+    /// The looks at objects in flight that no call waits for.
+    looking: Semaphore,
     sizes: Sizes,
     /// Rung when the store took a change: a write that waits for room looks again.
     progress: Notify,
@@ -439,6 +474,7 @@ impl Volume {
         let nodes = nodes::open(&settings.cache, &settings.boot);
         let seed = unique(&settings.session);
         let mark = write_back::mark_of(&settings.session, unique(&settings.session));
+        let keeps = (settings.keep_attributes, store.has_root());
         let volume = Volume(Arc::new(Shared {
             store: RwLock::new(store),
             cache: settings.cache,
@@ -452,6 +488,7 @@ impl Volume {
             mark,
             state: Mutex::new(State::new(
                 settings.file_mode,
+                keeps,
                 settings.sizes.grid(),
                 seed,
                 kept,
@@ -465,6 +502,7 @@ impl Volume {
             flushing: tokio::sync::Mutex::new(()),
             refreshing: tokio::sync::Mutex::new(()),
             uploads: settings.uploads,
+            looking: Semaphore::new(look::LOOKS),
             sizes: settings.sizes,
             progress: Notify::new(),
         }));
@@ -523,7 +561,7 @@ impl Volume {
         state
             .markers
             .values_mut()
-            .for_each(|retry| *retry = Default::default());
+            .for_each(|marker| marker.retry = Default::default());
     }
 
     fn blob_path(&self, blob: u64) -> PathBuf {
@@ -535,12 +573,14 @@ impl Volume {
         self.cache.join("blobs").join(format!("{blob}{MAP}"))
     }
 
-    /// What the cache has of the upload `entry`, and the length of its file.
-    fn find_blob(&self, entry: &Entry) -> Option<(Cached, u64)> {
+    /// What the cache has of the upload `entry`.
+    fn find_blob(&self, entry: &Entry) -> Option<state::Found> {
         let Entry::Upload { blob, from, .. } = entry else {
             return None;
         };
-        let length = fs::metadata(self.blob_path(*blob)).ok().map(|m| m.len());
+        let file = fs::metadata(self.blob_path(*blob)).ok();
+        let written = file.as_ref().and_then(|file| file.modified().ok());
+        let length = file.map(|file| file.len());
         // Without a cache file, no byte of it was needed yet.
         let size = length.or(from.as_ref().map(|from| from.limit))?;
         let mut cached = match from {
@@ -553,7 +593,11 @@ impl Volume {
         };
         cached.made = length.is_some();
         cached.mapped = cached.made && from.is_some() && self.map_path(*blob).exists();
-        Some((cached, size))
+        Some(state::Found {
+            cached,
+            size,
+            written: written.map(Time::of),
+        })
     }
 
     /// Writes what the journal and the log of the nodes do not say yet, then removes the cache
@@ -717,6 +761,11 @@ impl Volume {
         self.read_only
     }
 
+    /// Whether the objects of the store say the mode, the owner and the times of their files.
+    pub fn keeps_attributes(&self) -> bool {
+        self.state.lock().keeps
+    }
+
     /// A client asks something of the volume.
     pub fn is_asked(&self) {
         self.asked.store(true, Ordering::Relaxed);
@@ -733,28 +782,49 @@ impl Volume {
         self.change_of(id).map(|(_, attributes)| attributes)
     }
 
-    /// The attributes of `id`, where it is.
+    /// The attributes of `id`, where it is and this server knows them.
     pub fn attributes_if(&self, id: u64) -> Option<Attributes> {
-        self.attributes(id).ok()
+        self.change_if(id).map(|(_, attributes)| attributes)
     }
 
-    /// The attributes of `id`, and what it was before its last change. A client that knew it as
-    /// that keeps what it cached of it over its own change.
-    pub fn change_of(&self, id: u64) -> Answer<(Option<Before>, Attributes)> {
+    fn change_of(&self, id: u64) -> Answer<(Option<Before>, Attributes)> {
         let state = self.state.lock();
         let node = state.nodes.get(&id).ok_or(Status::Stale)?;
         Ok((node.before, node.attributes(id)))
     }
 
+    /// The attributes of `id`, and what it was before its last change, where this server knows
+    /// them. A client that knew it as that keeps what it cached of it over its own change.
+    pub fn change_if(&self, id: u64) -> Option<(Option<Before>, Attributes)> {
+        let state = self.state.lock();
+        let node = state.nodes.get(&id).filter(|node| node.is_known())?;
+        Some((node.before, node.attributes(id)))
+    }
+
+    /// Whether `id` is a file with bytes to read and to write.
+    pub(crate) fn is_file(&self, id: u64) -> Answer<()> {
+        match self.attributes(id)?.kind {
+            Kind::File => Ok(()),
+            Kind::Dir => Err(Status::IsDir),
+            Kind::Link => Err(Status::Inval),
+        }
+    }
+
     /// The `ACCESS` bits of `wanted` that `caller`, who is in `groups` too, has on `id`.
-    pub fn access(&self, id: u64, caller: Caller, groups: &[u32], wanted: u32) -> Answer<u32> {
+    pub async fn access(
+        &self,
+        id: u64,
+        caller: Caller,
+        groups: &[u32],
+        wanted: u32,
+    ) -> Answer<u32> {
         const READ: u32 = 0x01;
         const LOOKUP: u32 = 0x02;
         const MODIFY: u32 = 0x04;
         const EXTEND: u32 = 0x08;
         const DELETE: u32 = 0x10;
         const EXECUTE: u32 = 0x20;
-        let attributes = self.attributes(id)?;
+        let attributes = self.asked(id).await?;
         let bits = if caller.uid == 0 {
             0o7
         } else if caller.uid == attributes.uid {
@@ -809,12 +879,19 @@ impl Volume {
             return Err(Status::NotDir);
         }
         let entry = |cookie: u64, id: u64, name: &str| {
-            let attributes = state.nodes.get(&id)?.attributes(id);
+            let node = state.nodes.get(&id)?;
             Some(DirEntry {
                 id,
                 name: name.to_owned(),
                 cookie,
-                attributes,
+                attributes: node.attributes(id),
+                told: if node.is_known() {
+                    Told::All
+                } else if node.has_sure_kind() {
+                    Told::Kind
+                } else {
+                    Told::Nothing
+                },
             })
         };
         let dots = [(1, dir, "."), (2, node.parent, "..")];
@@ -829,6 +906,18 @@ impl Volume {
         let entries: Vec<DirEntry> = left.by_ref().take(count).collect();
         let ended = entries.len() < count || left.next().is_none();
         Ok((entries, ended))
+    }
+
+    /// The target of link `id`.
+    pub async fn read_link(&self, id: u64) -> Answer<Vec<u8>> {
+        let attributes = self.asked(id).await?;
+        if attributes.kind != Kind::Link {
+            return Err(Status::Inval);
+        }
+        let read = self.reading(id, 0, MAX_LINK as u32).await?;
+        let mut target = vec![0; read.length as usize];
+        read.fill(&mut target)?;
+        Ok(target)
     }
 
     // ---- writes
@@ -848,6 +937,7 @@ impl Volume {
         if end > MAX_FILE_BYTES {
             return Err(Status::FBig);
         }
+        self.is_file(id)?;
         self.room(true).await?;
         let need = Need::Write { offset, end };
         let written = self.with(id, &need, |state| self.write_held(state, id, offset, data));
@@ -874,9 +964,16 @@ impl Volume {
             // Nothing of a write that failed shows once the file grows over its place.
             let _ = file.set_len(node.size);
         } else {
+            // The journal is not to give the file the time of before this write.
+            let had_time = node.set.has(Fields::MTIME);
             node.change(now);
             node.size = node.size.max(offset + data.len() as u64);
+            if had_time {
+                let key = state.key_of(id);
+                state.unsaved.extend(key);
+            }
         }
+        let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
         let mut there = parts.clone();
         if let Some(cached) = &mut node.cached {
             if written.is_ok() {
@@ -919,13 +1016,12 @@ impl Volume {
             self.writable()?;
         }
         if let Some(size) = set.size {
-            if self.attributes(id)?.kind == Kind::Dir {
-                return Err(Status::IsDir);
-            }
+            self.is_file(id)?;
             if size > MAX_FILE_BYTES {
                 return Err(Status::FBig);
             }
         }
+        self.look(id).await.map_err(|lack| lack.status)?;
         let mut state = self.state.lock();
         let now = state.now();
         let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
@@ -937,25 +1033,39 @@ impl Volume {
         {
             self.resize(&mut state, id, size, now)?;
         } else if changes {
-            let mtime = node.mtime;
-            node.change(now);
-            node.mtime = mtime;
+            node.restate(now);
         }
         let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
-        if let Some(mode) = set.mode {
-            node.mode = mode & 0o7777;
-        }
-        node.uid = set.uid.unwrap_or(node.uid);
-        node.gid = set.gid.unwrap_or(node.gid);
-        for (set, at) in [(set.atime, &mut node.atime), (set.mtime, &mut node.mtime)] {
-            match set {
-                SetTime::Keep => {}
-                SetTime::ServerNow => *at = now,
-                SetTime::Client(time) => *at = time,
+        let mut fields = Fields::default();
+        let numbers = [
+            (
+                set.mode.map(|mode| mode & MODE_BITS),
+                &mut node.mode,
+                Fields::MODE,
+            ),
+            (set.uid, &mut node.uid, Fields::UID),
+            (set.gid, &mut node.gid, Fields::GID),
+        ];
+        for (new, at, field) in numbers {
+            if let Some(new) = new.filter(|new| new != at) {
+                *at = new;
+                fields.add(field);
             }
         }
-        if set.mode.is_some() || set.uid.is_some() || set.gid.is_some() {
-            state.relog(id);
+        let times = [
+            (set.atime, &mut node.atime, Fields::ATIME),
+            (set.mtime, &mut node.mtime, Fields::MTIME),
+        ];
+        for (new, at, field) in times {
+            *at = match new {
+                SetTime::Keep => continue,
+                SetTime::ServerNow => now,
+                SetTime::Client(time) => time,
+            };
+            fields.add(field);
+        }
+        if !fields.is_empty() {
+            self.owe_stated(&mut state, id, fields);
         }
         self.save(&mut state)?;
         let node = state.nodes.get(&id).ok_or(Status::Stale)?;
@@ -1029,12 +1139,24 @@ impl Volume {
         let existing = {
             let mut state = self.state.lock();
             let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
-            if parent.kind != Kind::Dir {
+            if !parent.is_dir() {
                 return Err(Status::NotDir);
             }
             match parent.children.get(name) {
                 Some(id) => *id,
-                None => return self.create_new(&mut state, dir, name, how, caller),
+                None => {
+                    let mut set = SetAttributes::default();
+                    let mut verifier = None;
+                    match how {
+                        CreateHow::Unchecked(given) | CreateHow::Guarded(given) => set = given,
+                        CreateHow::Exclusive(given) => verifier = Some(given),
+                    }
+                    let id = self.make(&mut state, dir, name, None, (caller, &set))?;
+                    if let Some(node) = state.nodes.get_mut(&id) {
+                        node.verifier = verifier;
+                    }
+                    return Ok(id);
+                }
             }
         };
         let (kind, verifier) = {
@@ -1046,6 +1168,7 @@ impl Volume {
             CreateHow::Exclusive(want) if verifier == Some(want) => Ok(existing),
             CreateHow::Guarded(_) | CreateHow::Exclusive(_) => Err(Status::Exist),
             CreateHow::Unchecked(_) if kind == Kind::Dir => Err(Status::IsDir),
+            CreateHow::Unchecked(_) if kind == Kind::Link => Err(Status::Exist),
             CreateHow::Unchecked(set) => {
                 if set.size.is_some() {
                     let only = SetAttributes {
@@ -1059,32 +1182,73 @@ impl Volume {
         }
     }
 
-    fn create_new(
+    /// Makes symbolic link `name` in `dir`, to `target`.
+    pub fn symlink(
+        &self,
+        dir: u64,
+        name: &str,
+        target: &[u8],
+        set: SetAttributes,
+        caller: Caller,
+    ) -> Answer<u64> {
+        self.writable()?;
+        Volume::check_name(name)?;
+        if target.len() > MAX_LINK {
+            return Err(Status::NameTooLong);
+        }
+        if target.is_empty() {
+            return Err(Status::Inval);
+        }
+        let mut state = self.state.lock();
+        if !state.keeps {
+            return Err(Status::Perm);
+        }
+        let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
+        if !parent.is_dir() {
+            return Err(Status::NotDir);
+        }
+        if parent.children.contains_key(name) {
+            return Err(Status::Exist);
+        }
+        self.make(&mut state, dir, name, Some(target), (caller, &set))
+    }
+
+    /// Makes an empty file `name` in `dir`, or a link to `target`.
+    fn make(
         &self,
         state: &mut State,
         dir: u64,
         name: &str,
-        how: CreateHow,
-        caller: Caller,
+        target: Option<&[u8]>,
+        (caller, set): (Caller, &SetAttributes),
     ) -> Answer<u64> {
         Volume::check_count(state)?;
         self.check_key(state, dir, name)?;
         let now = state.now();
-        let id = state.insert_new(dir, name, Kind::File, now);
+        let kind = if target.is_some() {
+            Kind::Link
+        } else {
+            Kind::File
+        };
+        let target = target.unwrap_or_default();
+        let id = state.insert_new(dir, name, kind, now);
+        if let Some(node) = state.nodes.get_mut(&id) {
+            node.size = target.len() as u64;
+            node.apply_new(caller, set);
+        }
         state.place_in_cache(id);
-        let made = state.nodes.get_mut(&id).map(|node| self.blob_file(node));
+        let made = state.nodes.get_mut(&id).map(|node| {
+            let file = self.blob_file(node)?;
+            file.write_all_at(target, 0).context(FileSnafu {
+                what: "write",
+                path: &self.cache,
+            })
+        });
         if let Some(Err(error)) = made {
             state.unlink(id);
             return self.answered(Err(error));
         }
-        if let Some(node) = state.nodes.get_mut(&id) {
-            let mut set = SetAttributes::default();
-            match how {
-                CreateHow::Unchecked(given) | CreateHow::Guarded(given) => set = given,
-                CreateHow::Exclusive(verifier) => node.verifier = Some(verifier),
-            }
-            node.apply_new(caller, &set);
-        }
+        state.set_held(id, target.len() as u64);
         state.take_key(id);
         state.touch_dir(dir, now);
         state.owe(id, Some(Instant::now()));
@@ -1112,7 +1276,8 @@ impl Volume {
             node.apply_new(caller, &set);
         }
         state.take_key(id);
-        state.keep_if_emptied(id);
+        // Whatever marker the store has there says nothing of this directory.
+        state.mark(id);
         state.touch_dir(dir, now);
         self.save(&mut state)?;
         Ok(id)
@@ -1128,7 +1293,7 @@ impl Volume {
         self.writable()?;
         let mut state = self.state.lock();
         let id = Volume::child(&state, dir, name)?;
-        if state.nodes.get(&id).ok_or(Status::Stale)?.kind == Kind::Dir {
+        if state.nodes.get(&id).ok_or(Status::Stale)?.is_dir() {
             return Err(Status::IsDir);
         }
         self.remove_node(&mut state, dir, id)
@@ -1179,20 +1344,18 @@ impl Volume {
             return Err(Status::NotDir);
         }
         let replaced = target_dir.children.get(to).copied();
-        let kind = state.nodes.get(&id).ok_or(Status::Stale)?.kind;
-        if kind == Kind::Dir && state.is_within(to_dir, id) {
+        let is_dir = state.nodes.get(&id).ok_or(Status::Stale)?.is_dir();
+        if is_dir && state.is_within(to_dir, id) {
             return Err(Status::Inval);
         }
         if replaced == Some(id) {
             return Ok(());
         }
         if let Some(target) = replaced.and_then(|id| state.nodes.get(&id)) {
-            match (kind, target.kind) {
-                (Kind::File, Kind::Dir) => return Err(Status::IsDir),
-                (Kind::Dir, Kind::File) => return Err(Status::NotDir),
-                (Kind::Dir, Kind::Dir) if !target.children.is_empty() => {
-                    return Err(Status::NotEmpty);
-                }
+            match (is_dir, target.is_dir()) {
+                (false, true) => return Err(Status::IsDir),
+                (true, false) => return Err(Status::NotDir),
+                (true, true) if !target.children.is_empty() => return Err(Status::NotEmpty),
                 _ => {}
             }
         }
@@ -1209,7 +1372,7 @@ impl Volume {
         for id in &moving {
             let key = state.key_of(*id).ok_or(Status::Stale)?;
             let node = state.nodes.get(id).ok_or(Status::Stale)?;
-            let is_file = node.kind == Kind::File;
+            let is_file = !node.is_dir();
             if is_file || node.stored || state.markers.contains_key(&key) {
                 kept.push((*id, is_file));
             }
@@ -1227,9 +1390,7 @@ impl Volume {
         state.detach(id);
         state.attach(id, to_dir, to);
         if let Some(node) = state.nodes.get_mut(&id) {
-            let mtime = node.mtime;
-            node.change(now);
-            node.mtime = mtime;
+            node.restate(now);
         }
         state.touch_dir(from_dir, now);
         if to_dir != from_dir {
@@ -1241,10 +1402,8 @@ impl Volume {
             if is_file {
                 // Moved, not written: no quiet spell to wait out.
                 state.owe(id, None);
-            } else if state.nodes.get(&id).is_some_and(|dir| !dir.stored)
-                && let Some(marker) = state.key_of(id)
-            {
-                state.markers.insert(marker, Default::default());
+            } else {
+                state.mark(id);
             }
         }
         state.keep_if_emptied(from_dir);
@@ -1291,14 +1450,16 @@ impl state::Node {
     fn apply_new(&mut self, caller: Caller, set: &SetAttributes) {
         self.uid = set.uid.unwrap_or(caller.uid);
         self.gid = set.gid.unwrap_or(caller.gid);
-        if let Some(mode) = set.mode {
-            self.mode = mode & 0o7777;
+        if let Some(mode) = set.mode.filter(|_| self.kind != Kind::Link) {
+            self.mode = mode & MODE_BITS;
         }
         if let SetTime::Client(at) = set.atime {
             self.atime = at;
+            self.set.add(Fields::ATIME);
         }
         if let SetTime::Client(at) = set.mtime {
             self.mtime = at;
+            self.set.add(Fields::MTIME);
         }
     }
 }

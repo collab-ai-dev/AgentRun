@@ -105,6 +105,7 @@ fn configuration(root: &std::path::Path) -> NodeConfiguration {
             product: None,
             cache_max_bytes: None,
             file_mode: None,
+            keep_attributes: None,
         },
     );
     configuration

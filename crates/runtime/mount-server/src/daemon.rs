@@ -452,6 +452,7 @@ impl Daemon {
                 exclusive: start.exclusive,
                 cache_max_bytes: start.cache_max_bytes,
                 file_mode: start.file_mode.unwrap_or(FILE_MODE),
+                keep_attributes: start.keep_attributes.unwrap_or(true),
                 cookie: before.map(|manifest| manifest.cookie),
                 fsid: fsid_of(&start.session),
                 session: start.session.to_string(),

@@ -63,6 +63,7 @@ fn start_of(s3: &FakeS3, session: &str) -> StartSession {
         exclusive: false,
         cache_max_bytes: Some(1 << 20),
         file_mode: None,
+        keep_attributes: None,
         credential: Some(Secret::new(s3.credential())),
     }
 }

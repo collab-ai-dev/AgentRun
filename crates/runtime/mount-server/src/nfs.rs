@@ -1,12 +1,14 @@
 //! The programs a session's server answers on its one port, so the guest asks no port mapper:
 //! MOUNT (`NULL`, `MNT` and `UMNT` of `/`, `UMNTALL`, `EXPORT`, `DUMP`) and NFSv3, every
-//! procedure but the links, symlinks and devices the store cannot keep (`NFS3ERR_NOTSUPP`).
+//! procedure but the hard links and devices that the store cannot keep (`NFS3ERR_PERM`).
 //!
 //! A `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache, and `COMMIT` has
 //! nothing left to do: the server holds every write it answered, and the one that starts again
 //! after it for the session does too, under the same write verifier.
 //! Weak cache consistency data carries the attributes from before a node's last change, taken
-//! with that change, so a client keeps what it cached of a node that it alone changed.
+//! with that change, so a client keeps what it cached of a node that it alone changed. An answer
+//! leaves the attributes of a node out whose object was not read for them yet: a client asks for
+//! those it needs, and waits then.
 //!
 //! `ACCESS` alone checks a mode: the guest's kernel holds its own users to it, and the server
 //! trusts the one guest that reaches it.
@@ -20,7 +22,8 @@ use crate::rpc::{
 };
 use crate::store::MAX_FILE_BYTES;
 use crate::volume::{
-    Attributes, Caller, CreateHow, Kind, MAX_NAME, SetAttributes, SetTime, Status, Time, Volume,
+    Attributes, Caller, CreateHow, Kind, MAX_NAME, SetAttributes, SetTime, Status, Time, Told,
+    Volume,
 };
 
 /// The MOUNT program.
@@ -158,6 +161,7 @@ fn kind_code(kind: Kind) -> u32 {
     match kind {
         Kind::File => 1,
         Kind::Dir => 2,
+        Kind::Link => 5,
     }
 }
 
@@ -202,7 +206,7 @@ fn unchanged(out: &mut XdrOut, volume: &Volume, id: Option<u64>) {
 
 /// What an operation that changed a node says of it.
 fn changed(out: &mut XdrOut, volume: &Volume, id: u64) {
-    let Ok((before, attributes)) = volume.change_of(id) else {
+    let Some((before, attributes)) = volume.change_if(id) else {
         out.bool(false).bool(false);
         return;
     };
@@ -332,13 +336,19 @@ async fn nfs(
     let mut out = XdrOut::answer();
     match procedure {
         // GETATTR
-        1 => match node.and_then(|id| volume.attributes(id)) {
-            Ok(attributes) => {
-                out.u32(0);
-                fattr(&mut out, volume, &attributes);
+        1 => {
+            let asked = match node {
+                Ok(id) => volume.asked(id).await,
+                Err(status) => Err(status),
+            };
+            match asked {
+                Ok(attributes) => {
+                    out.u32(0);
+                    fattr(&mut out, volume, &attributes);
+                }
+                Err(status) => return Ok(failed(status, |_| {})),
             }
-            Err(status) => return Ok(failed(status, |_| {})),
-        },
+        }
         // SETATTR
         2 => {
             let set = a.sattr()?;
@@ -369,7 +379,11 @@ async fn nfs(
                 Ok(id) => id,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, None))),
             };
-            match name.and_then(|name| volume.lookup(dir, name)) {
+            let found = match name {
+                Ok(name) => volume.find(dir, name).await,
+                Err(status) => Err(status),
+            };
+            match found {
                 Ok(id) => {
                     out.u32(0).opaque(&volume.handle(id));
                     post_op(&mut out, volume, Some(id));
@@ -381,22 +395,33 @@ async fn nfs(
         // ACCESS
         4 => {
             let wanted = a.u32()?;
-            match node.and_then(|id| {
-                volume
-                    .access(id, caller, groups, wanted)
-                    .map(|bits| (id, bits))
-            }) {
-                Ok((id, bits)) => {
+            let granted = match node {
+                Ok(id) => volume.access(id, caller, groups, wanted).await,
+                Err(status) => Err(status),
+            };
+            match granted {
+                Ok(bits) => {
                     out.u32(0);
-                    post_op(&mut out, volume, Some(id));
+                    post_op(&mut out, volume, node.ok());
                     out.u32(bits);
                 }
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, None))),
             }
         }
-        // READLINK: no node is a link.
+        // READLINK
         5 => {
-            return Ok(failed(Status::Inval, |o| post_op(o, volume, node.ok())));
+            let target = match node {
+                Ok(id) => volume.read_link(id).await,
+                Err(status) => Err(status),
+            };
+            match target {
+                Ok(target) => {
+                    out.u32(0);
+                    post_op(&mut out, volume, node.ok());
+                    out.opaque(&target);
+                }
+                Err(status) => return Ok(failed(status, |o| post_op(o, volume, node.ok()))),
+            }
         }
         // READ
         6 => {
@@ -406,7 +431,11 @@ async fn nfs(
                 Ok(id) => id,
                 Err(status) => return Ok(failed(status, |o| post_op(o, volume, None))),
             };
-            let read = match volume.reading(id, offset, count).await {
+            let reading = match volume.is_file(id) {
+                Ok(()) => volume.reading(id, offset, count).await,
+                Err(status) => Err(status),
+            };
+            let read = match reading {
                 Ok(reading) => {
                     if held.is_none() {
                         *held = places.take().await;
@@ -484,10 +513,31 @@ async fn nfs(
                 Err(status) => return Ok(failed(status, |o| unchanged(o, volume, Some(dir)))),
             }
         }
-        // SYMLINK, MKNOD: the store keeps neither. A program is told what it is of a file system
-        // without links (`EPERM`), which many take for a sign to copy instead; Linux has no error
-        // of its own for `NOTSUPP`.
-        10 | 11 => {
+        // SYMLINK
+        10 => {
+            let name = a.name()?;
+            let set = a.sattr()?;
+            let target = a.0.opaque(MAX_IO as usize);
+            let target = target.ok_or(Accept::GarbageArguments)?;
+            let made = match (node, name) {
+                (Ok(dir), Ok(name)) => volume.symlink(dir, name, target, set, caller),
+                (Err(status), _) | (_, Err(status)) => Err(status),
+            };
+            match (made, node) {
+                (Ok(id), Ok(dir)) => {
+                    out.u32(0);
+                    post_op_fh(&mut out, volume, id);
+                    post_op(&mut out, volume, Some(id));
+                    changed(&mut out, volume, dir);
+                }
+                (Err(status), _) | (_, Err(status)) => {
+                    return Ok(failed(status, |o| unchanged(o, volume, node.ok())));
+                }
+            }
+        }
+        // MKNOD: the store keeps no device. A program is told what it is of a file system without
+        // them (`EPERM`); Linux has no error of its own for `NOTSUPP`.
+        11 => {
             return Ok(failed(Status::Perm, |o| unchanged(o, volume, node.ok())));
         }
         // REMOVE, RMDIR
@@ -590,9 +640,17 @@ async fn nfs(
                     .opaque(entry.name.as_bytes())
                     .u64(entry.cookie);
                 if procedure == 17 {
-                    out.bool(true);
-                    fattr(&mut out, volume, &entry.attributes);
-                    post_op_fh(&mut out, volume, entry.id);
+                    // Without a handle a client takes the kind from the attributes and nothing
+                    // else, and asks for the rest where a program wants it.
+                    out.bool(entry.told != Told::Nothing);
+                    if entry.told != Told::Nothing {
+                        fattr(&mut out, volume, &entry.attributes);
+                    }
+                    if entry.told == Told::All {
+                        post_op_fh(&mut out, volume, entry.id);
+                    } else {
+                        out.bool(false);
+                    }
                 }
             }
             if !any && !complete {
@@ -627,8 +685,9 @@ async fn nfs(
             out.u32(MAX_IO);
             out.u64(MAX_FILE_BYTES);
             out.u32(0).u32(1);
-            // FSF3_HOMOGENEOUS | FSF3_CANSETTIME
-            out.u32(0x0008 | 0x0010);
+            // FSF3_SYMLINK, FSF3_HOMOGENEOUS | FSF3_CANSETTIME
+            let links = if volume.keeps_attributes() { 0x0002 } else { 0 };
+            out.u32(links | 0x0008 | 0x0010);
         }
         // PATHCONF
         20 => {

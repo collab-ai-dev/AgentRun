@@ -21,9 +21,11 @@ fn a_place_with_any_name_reads_back() {
     let kept = Kept {
         id: u64::MAX >> 1,
         dir: true,
-        mode: 0o750,
-        uid: 1000,
-        gid: u32::MAX - 1,
+        own: Some(Own {
+            mode: 0o750,
+            uid: 1000,
+            gid: u32::MAX - 1,
+        }),
     };
     let nodes: Nodes = [((7, "a\nb \"c\"".to_owned()), kept)].into();
     let whole = || nodes.clone().into_iter().collect();

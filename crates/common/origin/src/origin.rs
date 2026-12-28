@@ -393,6 +393,14 @@ pub enum RangeStream {
 }
 
 impl RangeStream {
+    /// The metadata of the object that it reads.
+    pub fn metadata(&self) -> Metadata {
+        match self {
+            RangeStream::Http(body) => crate::s3::metadata_of(body.headers()),
+            RangeStream::Local(_) => Metadata::new(),
+        }
+    }
+
     /// The next frame, or `None` once every byte asked arrived.
     pub async fn next_frame(&mut self) -> Result<Option<Bytes>> {
         match self {

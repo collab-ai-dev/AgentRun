@@ -15,6 +15,7 @@ fn start() -> StartSession {
         exclusive: true,
         cache_max_bytes: Some(1 << 20),
         file_mode: Some(0o777),
+        keep_attributes: Some(false),
         credential: Some(Secret::new(
             "access_key_id=AKIDEXAMPLE\nsecret_access_key=wJalrXUtnFEMI\n",
         )),

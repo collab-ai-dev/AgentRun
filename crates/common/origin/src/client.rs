@@ -523,6 +523,7 @@ impl OriginClient {
         Ok(RangeBody {
             body: response.body,
             expected: length,
+            headers: response.headers,
         })
     }
 }
@@ -764,12 +765,18 @@ impl ResponseBody {
 pub struct RangeBody {
     body: ResponseBody,
     expected: u64,
+    headers: HeaderMap,
 }
 
 impl RangeBody {
     /// The bytes asked.
     pub fn expected(&self) -> u64 {
         self.expected
+    }
+
+    /// The headers of the answer.
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
     }
 
     /// The bytes received so far.

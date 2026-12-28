@@ -79,6 +79,7 @@ the control process starts again.
 
 `NFS3ERR_NOTSUPP` is what the protocol names for a server without links, and the Linux client hands it to the program as error 524,
 which has no name. **Reading taken**: `NFS3ERR_PERM`, since `EPERM` is what `link(2)` and `symlink(2)` say of a file system without them.
+Symbolic links are kept by now, except by a provider that keeps no attributes.
 
 ### Whether a cell takes the shared mount server
 
@@ -131,3 +132,36 @@ agent ends the hold 60 s after the seed.
 Its pause did not wait for the stores, since it stays. A later move or archive did not ask either. **Reading taken**: both ask, the
 move refuses with a retryable answer and the archive tries again. Waiting at every pause was the other choice: a store that is
 down would then hold up pauses that never leave the node.
+
+## Found while making a live mount cheap and faithful
+
+### Where the bytes of a renamed file are until the store has them
+
+A rename waited for a download, so that the cache had what the upload sends. **Reading taken**: the file keeps the key of the object
+that has its bytes, the journal names it, and that object stays until the file is stored under its new key. So a rename costs its
+caller nothing, whatever its size, and a directory may be larger than the cache.
+
+### Whose object an upload without an answer left
+
+The server compared the object's bytes with the file's, which a file that was written on no longer has. **Reading taken**: the
+metadata of every object name the upload that stored it, by the session, the server and a number. That also tells an object of
+this server under a name that the file has left from one of another writer, which stays.
+
+### What a file with writes becomes when its object is replaced
+
+With parts of a file in the cache, another writer may replace the object before the rest came. **Reading taken**: a file that
+nobody wrote here becomes the new version, whole. One that has writes keeps them, over the new version, and is stored beside it as
+any other conflict: its bytes were answered. To refuse its reads was the other choice; the program would lose what it wrote.
+
+### Whose names an object's attributes have
+
+Every tool has its own. **Reading taken**: those of AWS DataSync, File Gateway and FSx for Lustre (`file-permissions`,
+`file-owner`, `file-group`, `file-mtime`, `file-atime`), with a link as an object that holds its target. One object with a
+directory's attributes would save the look at each file, and two writers of the directory would replace each other's.
+
+### What a listing says of a file that was not looked at
+
+A listing of the store has no metadata, and to look at each file of a directory would make `ls` cost a request for each. **Reading
+taken**: `READDIRPLUS` leaves the attributes and the handle out of such an entry, which the protocol allows, and the client asks for
+those a program wants. Where the kind is sure all the same, the entry has attributes without a handle: the Linux client takes the kind
+of them and nothing else, so a program that walks a tree needs no look at a large file or a directory.

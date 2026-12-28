@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use ahash::{AHashMap, AHashSet};
 
 use super::cached::{Base, Cached, Grid, Part};
-use super::{Attributes, DIR_MODE, Kind, MAX_NAME, ROOT, Time};
+use super::look::{Looked, Walk};
+use super::{Attributes, DIR_MODE, Kind, LINK_MODE, MAX_LINK, MAX_NAME, ROOT, Time};
 use crate::journal::{Entries, Entry, From as FromObject};
-use crate::nodes::{Kept, Nodes, Place, id_of};
+use crate::nodes::{Kept, Nodes, Own, Place, id_of};
+use crate::stated::Stated;
 use crate::store::{Replaces, StoredObject, Tag};
 
 /// The wait after a change's first failure; each further one doubles it.
@@ -54,6 +56,56 @@ pub(super) struct Doomed {
     pub(super) retry: Retry,
 }
 
+/// A directory's marker to store.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Marker {
+    /// The marker that says of the directory what this server did not read yet.
+    pub(super) from: Option<String>,
+    /// Grows with each change: a marker that changed while it was stored is stored again.
+    pub(super) turn: u64,
+    pub(super) retry: Retry,
+}
+
+/// What this server knows of a node's mode, owner and times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Said {
+    /// They are as its object says them, or as a client set them.
+    #[default]
+    Known,
+    /// Its object was not read for them.
+    Unread,
+    /// They were known, and its object was stored again since.
+    Old,
+}
+
+/// Which of a node's mode, owner and times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Fields(u8);
+
+impl Fields {
+    pub(super) const MODE: Fields = Fields(1);
+    pub(super) const UID: Fields = Fields(2);
+    pub(super) const GID: Fields = Fields(4);
+    pub(super) const MTIME: Fields = Fields(8);
+    pub(super) const ATIME: Fields = Fields(16);
+
+    pub(super) fn has(self, field: Fields) -> bool {
+        self.0 & field.0 != 0
+    }
+
+    pub(super) fn add(&mut self, fields: Fields) {
+        self.0 |= fields.0;
+    }
+
+    fn remove(&mut self, field: Fields) {
+        self.0 &= !field.0;
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// The attributes a node had before its last change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Before {
@@ -82,12 +134,15 @@ pub(super) struct Node {
     pub(super) mtime: Time,
     pub(super) ctime: Time,
     pub(super) before: Option<Before>,
+    pub(super) said: Said,
+    /// What a client set of the mode, the owner and the times, and the store lacks.
+    pub(super) set: Fields,
     /// The store holds an object under the node's key: a version of the file, a file that had
     /// the name before it, or the directory's marker.
     pub(super) stored: bool,
     /// That object's tag.
     pub(super) etag: Option<Tag>,
-    /// When the store took that object, where it names no tag.
+    /// When the store took that object, as its listing says it.
     pub(super) stored_at: Option<Time>,
     /// The node whose bytes that object holds: they are stored under its new key before this
     /// file replaces them.
@@ -137,6 +192,8 @@ impl Node {
             mtime: at,
             ctime: at,
             before: None,
+            said: Said::Known,
+            set: Fields::default(),
             stored: false,
             etag: None,
             stored_at: None,
@@ -159,19 +216,137 @@ impl Node {
 
     /// Records what the node was before a change of its content.
     pub(super) fn change(&mut self, now: Time) {
+        self.restate(now);
+        self.mtime = now;
+        self.set.remove(Fields::MTIME);
+    }
+
+    /// Records what the node was before a change of its mode, its owner, its times or its name.
+    pub(super) fn restate(&mut self, now: Time) {
         self.before = Some(Before {
             size: self.shown_size(),
             mtime: self.mtime,
             ctime: self.ctime,
         });
-        self.mtime = now;
         self.ctime = now;
+    }
+
+    pub(super) fn is_dir(&self) -> bool {
+        self.kind == Kind::Dir
+    }
+
+    // ---- what the metadata of the store's objects say
+
+    pub(super) fn is_known(&self) -> bool {
+        self.said == Said::Known
+    }
+
+    /// Whether its kind is known without its object: a link's target is short, and not empty.
+    pub(super) fn has_sure_kind(&self) -> bool {
+        self.is_known() || self.is_dir() || self.size == 0 || self.size > MAX_LINK as u64
+    }
+
+    /// The object of the node was stored again since it was read.
+    pub(super) fn is_old(&mut self) {
+        if self.is_known() {
+            self.said = Said::Old;
+        }
+    }
+
+    /// Takes in what the node's object says of it, but for what a client set since; `modified` is
+    /// when that object was stored, and `mode` what an object that says none has.
+    pub(super) fn learn(&mut self, stated: &Stated, modified: Option<Time>, mode: u32, now: Time) {
+        let was = (self.kind, self.mode, self.uid, self.gid, self.mtime);
+        let is_written = self.owed != 0 && !self.is_untouched();
+        if !self.is_dir() && !is_written {
+            let is_link = stated.link && (1..=MAX_LINK as u64).contains(&self.size);
+            self.kind = if is_link { Kind::Link } else { Kind::File };
+        }
+        if !self.set.has(Fields::MODE) {
+            self.mode = stated.mode.unwrap_or(mode);
+        }
+        if !self.set.has(Fields::UID) {
+            self.uid = stated.uid.unwrap_or(0);
+        }
+        if !self.set.has(Fields::GID) {
+            self.gid = stated.gid.unwrap_or(0);
+        }
+        if !self.set.has(Fields::MTIME) && !is_written {
+            self.mtime = stated.mtime.or(modified).unwrap_or(self.mtime);
+        }
+        if !self.set.has(Fields::ATIME) {
+            self.atime = stated.atime.unwrap_or(self.mtime);
+        }
+        let is = (self.kind, self.mode, self.uid, self.gid, self.mtime);
+        if self.said == Said::Old && was != is {
+            self.ctime = now;
+        }
+        self.said = Said::Known;
+    }
+
+    /// What the journal says of the node: what its object does not.
+    fn stated(&self) -> Stated {
+        let owner = if self.is_known() {
+            Fields(Fields::MODE.0 | Fields::UID.0 | Fields::GID.0)
+        } else {
+            Fields::default()
+        };
+        self.fields(Fields(self.set.0 | owner.0))
+    }
+
+    /// What an upload of the whole node says of it: a directory has its times from what is in it
+    /// unless a client set them.
+    pub(super) fn all_stated(&self) -> Stated {
+        match self.kind {
+            Kind::Dir => self.stated(),
+            _ => self.fields(Fields(u8::MAX)),
+        }
+    }
+
+    /// What a client set of it, and the store lacks.
+    pub(super) fn fields_set(&self) -> Stated {
+        self.fields(self.set)
+    }
+
+    fn fields(&self, fields: Fields) -> Stated {
+        Stated {
+            link: self.kind == Kind::Link,
+            mode: fields.has(Fields::MODE).then_some(self.mode),
+            uid: fields.has(Fields::UID).then_some(self.uid),
+            gid: fields.has(Fields::GID).then_some(self.gid),
+            mtime: fields.has(Fields::MTIME).then_some(self.mtime),
+            atime: fields.has(Fields::ATIME).then_some(self.atime),
+        }
+    }
+
+    /// Takes over what the journal of an earlier server says of the node.
+    fn take_stated(&mut self, stated: &Stated) {
+        if stated.link {
+            self.kind = Kind::Link;
+        }
+        let mut set = Fields::default();
+        let mut take = |field, is_there: bool| {
+            if is_there {
+                set.add(field);
+            }
+        };
+        take(Fields::MODE, stated.mode.is_some());
+        take(Fields::UID, stated.uid.is_some());
+        take(Fields::GID, stated.gid.is_some());
+        take(Fields::MTIME, stated.mtime.is_some());
+        take(Fields::ATIME, stated.atime.is_some());
+        self.set = set;
+        self.mode = stated.mode.unwrap_or(self.mode);
+        self.uid = stated.uid.unwrap_or(self.uid);
+        self.gid = stated.gid.unwrap_or(self.gid);
+        self.mtime = stated.mtime.unwrap_or(self.mtime);
+        self.atime = stated.atime.unwrap_or(self.atime);
     }
 
     fn shown_size(&self) -> u64 {
         match self.kind {
             Kind::Dir => 4096,
-            Kind::File => self.size,
+            Kind::File | Kind::Link => self.size,
         }
     }
 
@@ -180,7 +355,7 @@ impl Node {
             kind: self.kind,
             mode: self.mode,
             nlink: match self.kind {
-                Kind::File => 1,
+                Kind::File | Kind::Link => 1,
                 Kind::Dir => 2 + self.subdirectories,
             },
             uid: self.uid,
@@ -242,8 +417,16 @@ impl Node {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) nodes: AHashMap<u64, Node>,
-    /// The mode of a file that the store tells of.
-    file_mode: u32,
+    /// The mode of a file whose object says none.
+    pub(super) file_mode: u32,
+    /// The objects of the store say the mode, the owner and the times of their files.
+    pub(super) keeps: bool,
+    /// The volume's root can have a marker, which says its mode and owner.
+    pub(super) has_root: bool,
+    /// The looks at objects that are on their way, and the clients that look at the entries of a
+    /// directory one after the other.
+    pub(super) looks: AHashMap<u64, Looked>,
+    pub(super) walks: AHashMap<u64, Walk>,
     /// What the IDs of the nodes that clients make are taken from.
     seed: u64,
     made: u64,
@@ -264,7 +447,7 @@ pub(super) struct State {
     /// The files the store lacks.
     pub(super) owing: BTreeSet<u64>,
     pub(super) deletes: BTreeMap<String, Doomed>,
-    pub(super) markers: BTreeMap<String, Retry>,
+    pub(super) markers: BTreeMap<String, Marker>,
     /// The keys whose entry the journal does not say yet.
     pub(super) unsaved: BTreeSet<String>,
     /// The nodes whose line the log of the nodes does not have yet, the places it has a line for
@@ -283,10 +466,18 @@ pub(super) struct State {
 
 impl State {
     /// An empty namespace: the root alone. What is then found of it gets back what `kept` says,
-    /// until [`State::opened`].
-    pub(super) fn new(file_mode: u32, grid: Grid, seed: u64, kept: Nodes) -> State {
+    /// until [`State::opened`]. It `keeps` a mode, an owner and times with the file's object.
+    pub(super) fn new(
+        file_mode: u32,
+        (keeps, has_root): (bool, bool),
+        grid: Grid,
+        seed: u64,
+        kept: Nodes,
+    ) -> State {
         let mut state = State {
             file_mode,
+            keeps,
+            has_root,
             grid,
             seed,
             reserved: kept.values().map(|kept| kept.id).collect(),
@@ -374,6 +565,7 @@ impl State {
     fn add(&mut self, id: u64, parent: u64, name: &str, kind: Kind, at: Time) {
         let mode = match kind {
             Kind::Dir => DIR_MODE,
+            Kind::Link => LINK_MODE,
             Kind::File => self.file_mode,
         };
         self.nodes.insert(id, Node::new(kind, mode, at));
@@ -385,7 +577,9 @@ impl State {
         if let Some(kept) = self.kept.get(place)
             && let Some(node) = self.nodes.get_mut(&id)
         {
-            (node.mode, node.uid, node.gid) = (kept.mode, kept.uid, kept.gid);
+            if let Some(own) = kept.own {
+                (node.mode, node.uid, node.gid) = (own.mode, own.uid, own.gid);
+            }
             node.logged = true;
             self.logged += 1;
         }
@@ -451,7 +645,29 @@ impl State {
 
     /// The mode or the owner of node `id` changed.
     pub(super) fn relog(&mut self, id: u64) {
-        self.unlogged.insert(id);
+        if !self.has_object(id) {
+            self.unlogged.insert(id);
+        }
+    }
+
+    /// Whether an object keeps the mode, the owner and the times of node `id`.
+    pub(super) fn has_object(&self, id: u64) -> bool {
+        self.keeps && (id != ROOT || self.has_root)
+    }
+
+    /// What no server could tell of node `id` from the store alone.
+    fn kept_of(&self, id: u64, node: &Node) -> Option<Kept> {
+        let dir = node.is_dir();
+        let mode = if dir { DIR_MODE } else { self.file_mode };
+        let own = Own {
+            mode: node.mode,
+            uid: node.uid,
+            gid: node.gid,
+        };
+        let is_usual = (own.mode, own.uid, own.gid) == (mode, 0, 0);
+        let own = (!self.has_object(id) && !is_usual).then_some(own);
+        let is_named = id == ROOT || id == id_of(node.parent, &node.name);
+        (own.is_some() || !is_named).then_some(Kept { id, dir, own })
     }
 
     /// Whether the log of the nodes has all it is to say.
@@ -466,7 +682,7 @@ impl State {
             let Some(node) = self.nodes.get(id) else {
                 continue;
             };
-            let line = kept_of(*id, node, self.file_mode);
+            let line = self.kept_of(*id, node);
             let (was, is) = (node.logged, line.is_some());
             if was || is {
                 lines.push(((node.parent, node.name.clone()), line));
@@ -490,7 +706,7 @@ impl State {
         let logged = self.nodes.iter().filter(|(_, node)| node.logged);
         logged
             .filter_map(|(id, node)| {
-                let kept = kept_of(*id, node, self.file_mode)?;
+                let kept = self.kept_of(*id, node)?;
                 Some(((node.parent, node.name.clone()), kept))
             })
             .collect()
@@ -513,16 +729,24 @@ impl State {
     /// Adds what a listing names. A key that a name of the tree cannot carry, or that has a file
     /// for a directory, is not served: `false`.
     pub(super) fn add_listed(&mut self, object: &StoredObject) -> bool {
-        if !is_servable(&object.key) {
+        let is_root = object.key.is_empty() && self.has_root;
+        if !is_root && !is_servable(&object.key) {
             return false;
         }
         let at = object.modified.map_or_else(Time::now, Time::of);
-        if let Some(path) = object.key.strip_suffix('/') {
-            let Some(dir) = self.make_dirs(path, at) else {
+        let said = if self.keeps {
+            Said::Unread
+        } else {
+            Said::Known
+        };
+        if is_root || object.key.ends_with('/') {
+            let Some(dir) = self.make_dirs(&object.key, at) else {
                 return false;
             };
             if let Some(node) = self.nodes.get_mut(&dir) {
                 node.stored = true;
+                node.stored_at = Some(at);
+                node.said = said;
             }
             return true;
         }
@@ -538,6 +762,7 @@ impl State {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.size = object.size;
             node.lies_in(object);
+            node.said = said;
         }
         true
     }
@@ -591,7 +816,7 @@ impl State {
     /// The key of node `id`: a file's path, or a directory's marker.
     pub(super) fn key_of(&self, id: u64) -> Option<String> {
         let mut key = self.path_of(id)?;
-        if self.nodes.get(&id)?.kind == Kind::Dir {
+        if id != ROOT && self.nodes.get(&id)?.is_dir() {
             key.push('/');
         }
         Some(key)
@@ -613,7 +838,7 @@ impl State {
     /// The file at `key`.
     pub(super) fn file_at(&self, key: &str) -> Option<u64> {
         let id = self.find(key).filter(|_| !key.ends_with('/'))?;
-        (self.nodes.get(&id)?.kind == Kind::File).then_some(id)
+        (!self.nodes.get(&id)?.is_dir()).then_some(id)
     }
 
     /// Has node `id`, which just took its key, stand for the object the store still holds under
@@ -647,8 +872,21 @@ impl State {
     /// keeps them under another key, and no one's where they are removed.
     pub(super) fn leave_key(&mut self, id: u64, by: Option<u64>) {
         let Some(key) = self.key_of(id) else { return };
-        self.markers.remove(&key);
+        let marker = self.markers.remove(&key);
         if let Some(node) = self.nodes.get_mut(&id) {
+            if node.is_dir() && !node.is_known() {
+                // The marker of the old name says of the directory what this server did not read.
+                let from = marker.and_then(|marker| marker.from).or_else(|| {
+                    let is_there = node.stored;
+                    is_there.then(|| key.clone())
+                });
+                node.base = from.map(|from| Base {
+                    key: Some(from.into()),
+                    etag: None,
+                    size: 0,
+                    limit: 0,
+                });
+            }
             let doubt = std::mem::take(&mut node.doubt);
             let stored = std::mem::take(&mut node.stored);
             if stored || doubt {
@@ -697,13 +935,29 @@ impl State {
     pub(super) fn keep_if_emptied(&mut self, dir: u64) {
         let emptied =
             |node: &Node| node.kind == Kind::Dir && node.children.is_empty() && !node.stored;
-        if dir != ROOT
-            && self.nodes.get(&dir).is_some_and(emptied)
-            && let Some(marker) = self.key_of(dir)
-        {
-            self.markers.entry(marker.clone()).or_default();
-            self.unsaved.insert(marker);
+        if dir != ROOT && self.nodes.get(&dir).is_some_and(emptied) {
+            self.mark(dir);
         }
+    }
+
+    /// Has the store owed the marker of directory `id`, with its mode and owner as they are now.
+    pub(super) fn mark(&mut self, id: u64) {
+        let Some(key) = self.key_of(id) else { return };
+        self.generation += 1;
+        let from = self.nodes.get_mut(&id).and_then(|dir| dir.base.take());
+        let marker = self.markers.entry(key.clone()).or_default();
+        marker.turn = self.generation;
+        marker.retry = Retry::default();
+        if let Some(from) = from {
+            marker.from = from.key.map(String::from);
+        }
+        self.unsaved.insert(key);
+    }
+
+    /// The keys of the markers that still say something of a directory under another name.
+    pub(super) fn markers_read(&self) -> AHashSet<&str> {
+        let markers = self.markers.values();
+        markers.filter_map(|m| m.from.as_deref()).collect()
     }
 
     /// Removes directory `id` where nothing keeps it: no entry, no marker the store has or is
@@ -834,6 +1088,17 @@ impl State {
         self.used(id);
     }
 
+    /// Takes node `id`'s place in the cache from it where the cache has nothing of it.
+    pub(super) fn leave_if_empty(&mut self, id: u64) {
+        let is_empty = self.nodes.get(&id).is_some_and(|node| {
+            let bare = |cached: &Cached| !cached.made && cached.coming.is_empty();
+            node.pins == 0 && node.base.is_some() && node.cached.as_ref().is_some_and(bare)
+        });
+        if is_empty {
+            self.drop_blob(id);
+        }
+    }
+
     // ---- the journal
 
     /// How many entries the cache owes the store.
@@ -851,8 +1116,12 @@ impl State {
                 absent: doomed.absent,
             });
         }
-        if self.markers.contains_key(key) {
-            return Some(Entry::Marker);
+        if let Some(marker) = self.markers.get(key) {
+            let dir = self.find(key).and_then(|id| self.nodes.get(&id));
+            return Some(Entry::Marker {
+                from: marker.from.clone(),
+                stated: dir.map(Node::stated).unwrap_or_default(),
+            });
         }
         self.upload_of(self.file_at(key)?)
     }
@@ -874,6 +1143,7 @@ impl State {
             etag: node.etag.as_deref().map(str::to_owned),
             after: self.awaited_blob(node.after),
             moved: node.moved,
+            stated: node.stated(),
         })
     }
 
@@ -903,32 +1173,41 @@ impl State {
     pub(super) fn adopt(
         &mut self,
         entries: &Entries,
-        find: impl Fn(&Entry) -> Option<(Cached, u64)>,
+        find: impl Fn(&Entry) -> Option<Found>,
     ) -> Vec<String> {
         let now = self.now();
         let mut lost = Vec::new();
         let mut by_blob = BTreeMap::new();
-        let markers = entries.iter().filter(|(_, e)| **e == Entry::Marker);
-        self.markers = markers
-            .map(|(key, _)| (key.clone(), Retry::default()))
-            .collect();
-        for key in self.markers.keys().cloned().collect::<Vec<_>>() {
-            if self.make_dirs(&key, now).is_none() {
-                self.markers.remove(&key);
+        for (key, entry) in entries {
+            if let Entry::Marker { from, stated } = entry
+                && let Some(id) = self.make_dirs(key, now)
+            {
+                let from = from.clone();
+                let marker = Marker {
+                    from,
+                    ..Marker::default()
+                };
+                self.markers.insert(key.clone(), marker);
+                self.restate(id, stated);
             }
         }
         for (key, entry) in entries {
             let Entry::Upload {
-                blob, moved, from, ..
+                blob,
+                moved,
+                from,
+                stated,
+                ..
             } = entry
             else {
                 continue;
             };
             self.next_blob = self.next_blob.max(blob + 1);
-            let Some((cached, size)) = find(entry) else {
+            let Some(found) = find(entry) else {
                 lost.push(key.clone());
                 continue;
             };
+            let (cached, size) = (found.cached, found.size);
             let (dirs, name) = split_key(key);
             let id = match self.file_at(key) {
                 Some(id) => id,
@@ -947,6 +1226,7 @@ impl State {
                 node.moved = *moved;
                 // The server before this one may have died with an upload on its way.
                 node.doubt = true;
+                node.mtime = found.written.unwrap_or(now);
                 node.base = from.as_ref().map(|from| Base {
                     key: from.key.as_deref().map(Into::into),
                     etag: from.etag.as_deref().map(Into::into),
@@ -954,6 +1234,7 @@ impl State {
                     limit: from.limit.min(size),
                 });
             }
+            self.restate(id, stated);
             let held = cached.held(size);
             self.hold(id, cached, held);
             self.owe(id, None);
@@ -990,26 +1271,36 @@ impl State {
                         node.after = node_of(after);
                     }
                 }
-                Entry::Marker => {}
+                Entry::Marker { .. } => {}
             }
         }
         lost
     }
+
+    /// Gives node `id` what the journal says of it.
+    fn restate(&mut self, id: u64, stated: &Stated) {
+        let keeps = self.keeps;
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.take_stated(stated);
+            let is_all = stated.mode.is_some() && stated.uid.is_some() && stated.gid.is_some();
+            node.said = if is_all || !keeps {
+                Said::Known
+            } else {
+                Said::Unread
+            };
+            if !keeps {
+                node.set = Fields::default();
+            }
+        }
+    }
 }
 
-/// What no server could tell of node `id` from the store alone.
-fn kept_of(id: u64, node: &Node, file_mode: u32) -> Option<Kept> {
-    let dir = node.kind == Kind::Dir;
-    let mode = if dir { DIR_MODE } else { file_mode };
-    let usual = (node.mode, node.uid, node.gid) == (mode, 0, 0)
-        && (id == ROOT || id == id_of(node.parent, &node.name));
-    (!usual).then_some(Kept {
-        id,
-        dir,
-        mode: node.mode,
-        uid: node.uid,
-        gid: node.gid,
-    })
+/// What the cache has of a file that the journal names.
+pub(super) struct Found {
+    pub(super) cached: Cached,
+    pub(super) size: u64,
+    /// When its cache file was written last.
+    pub(super) written: Option<Time>,
 }
 
 /// Whether a client gives `name` to a file that it removes while it holds it open.

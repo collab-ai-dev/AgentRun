@@ -115,7 +115,8 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
     assert_eq!(x.bool(), Some(true));
     assert_eq!(x.opaque(100), Some(&b"owdy"[..]));
 
-    // READDIRPLUS lists both files with handles.
+    // READDIRPLUS lists both files, and gives the attributes and the handle of what it knows: the
+    // object of the other one was not read yet.
     let mut list = handle_args(&root);
     list.u64(0).fixed(&[0; 8]).u32(4096).u32(65_536);
     let body = ask(&volume, NFS_PROGRAM, 17, &list.into_bytes()).await;
@@ -127,12 +128,18 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
     let mut names = Vec::new();
     while x.bool() == Some(true) {
         x.u64().unwrap();
-        names.push(x.string(255).unwrap().to_owned());
+        let name = x.string(255).unwrap().to_owned();
         x.u64().unwrap();
-        assert_eq!(x.bool(), Some(true));
-        x.fixed(84).unwrap();
-        assert_eq!(x.bool(), Some(true));
-        x.opaque(64).unwrap();
+        let is_known = name != "seed.txt";
+        assert_eq!(x.bool(), Some(is_known));
+        if is_known {
+            x.fixed(84).unwrap();
+        }
+        assert_eq!(x.bool(), Some(is_known));
+        if is_known {
+            x.opaque(64).unwrap();
+        }
+        names.push(name);
     }
     assert_eq!(x.bool(), Some(true), "the listing ended");
     names[2..].sort();
@@ -148,12 +155,36 @@ async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
     let body = ask(&volume, NFS_PROGRAM, 1, &handle_args(&stale).into_bytes()).await;
     assert_eq!(Xdr::new(&body).u32(), Some(Status::Stale as u32));
 
-    // SYMLINK is refused.
+    // SYMLINK and READLINK.
     let mut symlink = handle_args(&root);
     symlink.opaque(b"l");
     no_sattr(&mut symlink);
-    symlink.opaque(b"target");
+    symlink.opaque(b"../to \xff");
     let body = ask(&volume, NFS_PROGRAM, 10, &symlink.into_bytes()).await;
+    let mut x = Xdr::new(&body);
+    assert_eq!((x.u32(), x.bool()), (Some(0), Some(true)));
+    let link = x.opaque(64).unwrap().to_vec();
+    assert_eq!((x.bool(), x.u32()), (Some(true), Some(5)), "NF3LNK");
+    let body = ask(&volume, NFS_PROGRAM, 5, &handle_args(&link).into_bytes()).await;
+    let mut x = Xdr::new(&body);
+    assert_eq!((x.u32(), x.bool()), (Some(0), Some(true)));
+    x.fixed(84).unwrap();
+    assert_eq!(x.opaque(1_024), Some(&b"../to \xff"[..]));
+    let body = ask(&volume, NFS_PROGRAM, 5, &handle_args(&file).into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::Inval as u32));
+    let mut read = handle_args(&link);
+    read.u64(1).u32(100);
+    let body = ask(&volume, NFS_PROGRAM, 6, &read.into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::Inval as u32));
+
+    // LINK and MKNOD are refused.
+    let mut node = handle_args(&root);
+    node.opaque(b"n").u32(7);
+    let body = ask(&volume, NFS_PROGRAM, 11, &node.into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::Perm as u32));
+    let mut hard = handle_args(&file);
+    hard.opaque(&root).opaque(b"h");
+    let body = ask(&volume, NFS_PROGRAM, 15, &hard.into_bytes()).await;
     assert_eq!(Xdr::new(&body).u32(), Some(Status::Perm as u32));
 
     volume.flush(true).await;

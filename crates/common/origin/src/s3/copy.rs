@@ -1,15 +1,33 @@
 //! Copies that the store makes from one of its objects: no byte of them comes through this host.
 
-use http::header::{HeaderName, HeaderValue};
+use http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE, ETAG,
+    EXPIRES, HeaderName, HeaderValue,
+};
 use http::{HeaderMap, Method};
 
-use super::{Answer, S3Origin, condition_header, metadata_headers, refuses, tag_value};
+use super::{
+    Answer, S3Origin, condition_header, metadata_headers, metadata_of, refuses, tag_value,
+};
 use crate::error::{RequestSnafu, Result, StatusSnafu, refused};
 use crate::origin::{Metadata, WriteCondition, WriteOutcome};
 use crate::{sigv4, xml};
 
 /// The largest object that one request copies.
 pub const MAX_COPY_BYTES: u64 = 5 << 30;
+
+/// What a store keeps of an object beside its bytes and its metadata, and a copy that names new
+/// metadata loses where it does not name it too.
+const KEPT: [HeaderName; 8] = [
+    CONTENT_TYPE,
+    CONTENT_ENCODING,
+    CONTENT_LANGUAGE,
+    CONTENT_DISPOSITION,
+    CACHE_CONTROL,
+    EXPIRES,
+    HeaderName::from_static("x-amz-storage-class"),
+    HeaderName::from_static("x-amz-website-redirect-location"),
+];
 
 /// An object, or a range of it, that a copy reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +47,11 @@ pub enum CopyOutcome<T> {
     SourceChanged,
 }
 
+/// Whether two tags are the same: some answers leave the quotes out.
+fn is_same(one: &str, other: &str) -> bool {
+    one.trim_matches('"') == other.trim_matches('"')
+}
+
 fn header(name: &'static str, value: &str) -> Result<(HeaderName, HeaderValue)> {
     let value = HeaderValue::from_str(value).map_err(|_| {
         RequestSnafu {
@@ -40,19 +63,36 @@ fn header(name: &'static str, value: &str) -> Result<(HeaderName, HeaderValue)> 
 }
 
 impl S3Origin {
-    /// Has the store replace the metadata of `key` by `metadata`, by a copy of the object of
-    /// `tag` onto itself, where `condition` holds. For an object of at most [`MAX_COPY_BYTES`].
-    pub async fn replace_metadata(
+    /// Has the store set `changes` in the metadata of `key` and leave the rest of them, by a copy
+    /// of the object of `tag` onto itself, where `condition` holds. For an object of at most
+    /// [`MAX_COPY_BYTES`].
+    pub async fn change_metadata(
         &self,
         key: &str,
         tag: Option<&str>,
-        metadata: &Metadata,
+        changes: &Metadata,
         condition: WriteCondition<'_>,
     ) -> Result<WriteOutcome> {
         const WHAT: &str = "a change of metadata";
-        let mut headers = self.source_headers(CopySource { key, tag })?;
+        let uri = self.object_uri(key, "")?;
+        let look = || Ok(self.request(Method::HEAD, uri.clone(), WHAT));
+        let object = self.execute(WHAT, look).await?;
+        let held = object.header(ETAG);
+        match object.status.as_u16() {
+            200 if tag.is_none_or(|tag| held.is_some_and(|held| is_same(tag, held))) => {}
+            200 | 404 => return Ok(WriteOutcome::Refused),
+            _ => return object.fail(WHAT),
+        }
+        let mut metadata = metadata_of(&object.headers);
+        metadata.extend(changes.clone());
+        let mut headers = self.source_headers(CopySource { key, tag: held })?;
         headers.push(header("x-amz-metadata-directive", "REPLACE")?);
-        headers.extend(metadata_headers(metadata)?);
+        headers.extend(metadata_headers(&metadata)?);
+        let kept = KEPT.into_iter();
+        headers.extend(kept.filter_map(|name| {
+            let value = object.headers.get(&name)?.clone();
+            Some((name, value))
+        }));
         headers.extend(condition_header(condition)?);
         let answer = self.send_copy(key, "", headers, WHAT).await?;
         match answer.status.as_u16() {

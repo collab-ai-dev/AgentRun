@@ -6,6 +6,7 @@
 //! - [`manifest`]: the daemon's manifest (its pid and start time) and each session's, which let
 //!   a restarted node adopt the daemon and a restarted daemon adopt a session's cache.
 //! - [`store`]: the store a session serves: its listing, reads, puts and deletes.
+//! - [`stated`]: how an object's metadata say its file's kind, mode, owner and times.
 //! - [`volume`]: a session's namespace and its cache: writes land in the cache before the guest
 //!   is answered and reach the store after a quiet spell, and every one of them at the stop.
 //! - [`journal`], [`nodes`]: what a session's cache owes the store, and what the store does not
@@ -31,6 +32,7 @@ pub mod nodes;
 pub mod protocol;
 pub mod replay;
 pub mod rpc;
+pub mod stated;
 pub mod store;
 pub mod volume;
 

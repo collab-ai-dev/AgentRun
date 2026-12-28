@@ -82,9 +82,13 @@ pub struct MountProvider {
     /// The bound on the cache of one mount's server, in bytes; 10 GiB where unset. Files that
     /// the store lacks count too: past the bound, writes wait for the store.
     pub cache_max_bytes: Option<u64>,
-    /// The mode of a file that a server finds in the store, which keeps none: `0o666` where
-    /// unset. `0o777` has a volume of programs run them.
+    /// The mode of a file whose object in the store says none: `0o666` where unset. `0o777` has a
+    /// volume of programs run them.
     pub file_mode: Option<u32>,
+    /// Whether an object's metadata keep the mode, the owner and the times of its file, and say
+    /// which file is a link: they do where unset. It takes a request of its own at the first use
+    /// of each file that is not small.
+    pub keep_attributes: Option<bool>,
 }
 
 impl MountsSettings {

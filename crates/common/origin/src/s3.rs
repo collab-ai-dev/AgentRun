@@ -253,7 +253,7 @@ fn metadata_headers(metadata: &Metadata) -> Result<Vec<(HeaderName, HeaderValue)
 }
 
 /// The metadata an answer's headers carry.
-fn metadata_of(headers: &HeaderMap) -> Metadata {
+pub(crate) fn metadata_of(headers: &HeaderMap) -> Metadata {
     let entries = headers.iter().filter_map(|(name, value)| {
         let name = name.as_str().strip_prefix(META)?;
         Some((name.to_owned(), value.to_str().ok()?.to_owned()))

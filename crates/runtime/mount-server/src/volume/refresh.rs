@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use super::state::{State, is_servable};
-use super::{Kind, MAX_NODES, ROOT, Time, Volume};
+use super::state::{Said, State, is_servable};
+use super::{MAX_NODES, ROOT, Time, Volume};
 use crate::error::Result;
 use crate::store::StoredObject;
 
@@ -26,7 +26,8 @@ impl Volume {
         let mut changed = 0u64;
         let mut thinned: BTreeSet<u64> = BTreeSet::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for object in listed.iter().filter(|object| is_servable(&object.key)) {
+        let is_shown = |key: &str| key.is_empty() || is_servable(key);
+        for object in listed.iter().filter(|object| is_shown(&object.key)) {
             if state.deletes.contains_key(&object.key) {
                 continue;
             }
@@ -34,7 +35,7 @@ impl Volume {
             if touched.contains(&object.key) {
                 continue;
             }
-            if state.find(&object.key).is_some() {
+            if object.key.is_empty() || state.find(&object.key).is_some() {
                 changed += u64::from(state.take_listed(object));
                 continue;
             }
@@ -59,9 +60,10 @@ impl Volume {
                 .key_of(*id)
                 .is_some_and(|key| !seen.contains(key.as_str()) && !touched.contains(&key))
             {
-                match node.kind {
-                    Kind::File => gone.push((*id, node.parent)),
-                    Kind::Dir => unmarked.push(*id),
+                if node.is_dir() {
+                    unmarked.push(*id);
+                } else {
+                    gone.push((*id, node.parent));
                 }
             }
         }
@@ -75,6 +77,7 @@ impl Volume {
         for id in unmarked {
             if let Some(dir) = state.nodes.get_mut(&id) {
                 dir.stored = false;
+                dir.said = Said::Known;
             }
             left.push(id);
         }
@@ -115,19 +118,32 @@ impl State {
             return false;
         };
         let now = self.now();
-        let marker = object.key.ends_with('/');
+        let (keeps, has_root) = (self.keeps, self.has_root);
+        let marker = object.key.ends_with('/') || object.key.is_empty();
+        let is_owed = self.markers.contains_key(&object.key);
+        let modified = object.modified.map(Time::of);
         let Some(node) = self.nodes.get_mut(&id) else {
             return false;
         };
-        if node.kind == Kind::Dir || marker {
+        // The store took it again since: what it says of the file may be another thing.
+        let seconds = |at: Option<Time>| at.map(|at| at.seconds);
+        let is_again =
+            keeps && node.stored_at.is_some() && seconds(node.stored_at) != seconds(modified);
+        if node.is_dir() || marker {
             // An object under a directory's name, and the marker of a file's, are not served.
-            node.stored |= node.kind == Kind::Dir && marker;
+            if node.is_dir() && marker && !is_owed && (id != ROOT || has_root) {
+                let is_new = keeps && (!node.stored || (id == ROOT && node.stored_at.is_none()));
+                if is_again || is_new {
+                    node.is_old();
+                }
+                node.stored = true;
+                node.stored_at = modified;
+            }
             return false;
         }
         if node.owed != 0 || node.pins > 0 {
             return false;
         }
-        let modified = object.modified.map(Time::of);
         let same = match (&node.etag, &object.etag) {
             (Some(held), Some(listed)) => held == listed,
             _ => {
@@ -139,9 +155,15 @@ impl State {
         };
         if same {
             node.lies_in(object);
+            if is_again {
+                node.is_old();
+            }
             return false;
         }
         node.shows(object, now);
+        if keeps {
+            node.is_old();
+        }
         self.drop_blob(id);
         true
     }

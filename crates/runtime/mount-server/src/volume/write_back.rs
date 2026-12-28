@@ -12,6 +12,8 @@
 //!
 //! The metadata of an object says which upload stored it. An upload whose answer was lost finds
 //! its object by that, and a file that was renamed or removed meanwhile takes it from the store.
+//! They say the file's mode, owner and times too ([`crate::stated`]): where a client changed
+//! these alone, the store copies the object onto itself with the new ones.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -26,11 +28,11 @@ use tokio::sync::Semaphore;
 
 use super::cached::{Base, Part};
 use super::fetch::{Need, Source};
-use super::state::{Doomed, Node, Retry, State, split_key};
+use super::state::{Doomed, Fields, Node, Retry, Said, State, split_key};
 use super::{Kind, MAX_NAME, Sizes, Status, Volume, WRITE_BACK_DELAY, WRITE_BACK_LATEST};
 use crate::error::{DamagedSnafu, FileSnafu, Result};
 use crate::protocol::{Fault, Owing};
-use crate::store::{Copied, Metadata, Replaces, Store, StoredObject, Tag, Written};
+use crate::store::{Amended, Copied, Metadata, Replaces, Store, StoredObject, Tag, Written};
 
 /// The changes of a volume in flight while it serves, and at its stop.
 const SERVING: usize = 4;
@@ -97,10 +99,14 @@ struct Plan {
     replaces: Replaces,
     /// Whether an earlier upload to the key ended without an answer.
     doubted: bool,
-    /// Which upload it is, for the object's metadata.
-    mark: String,
-    /// The store has the file under its key already, as this object.
+    /// The object's metadata, which say which upload it is, and whether this server knows all
+    /// that they are to say.
+    metadata: Metadata,
+    is_known: bool,
+    /// The store has the file's bytes under its key already, as this object.
     there: Option<Tag>,
+    /// That object lacks what `metadata` say.
+    amends: bool,
     /// The parts of it, where it is too large for one request, and the object that some of them
     /// are copied from.
     pieces: Vec<Piece>,
@@ -119,6 +125,8 @@ struct Piece {
 enum Sent {
     /// To be planned again: the file changed, or the object that it takes parts from.
     Over,
+    /// The store does not change the metadata of the object that it has.
+    Whole,
     Written(Written),
 }
 
@@ -169,7 +177,8 @@ impl Volume {
         }
         let markers = self.due(|state, now| {
             let due = |retry: &Retry| all || retry.is_due(now);
-            let markers = state.markers.iter().filter(|(_, retry)| due(retry));
+            let markers = state.markers.iter();
+            let markers = markers.filter(|(_, marker)| due(&marker.retry));
             markers.map(|(key, _)| key.clone()).collect()
         });
         let puts = markers.into_iter().map(|key| self.put_marker(&store, key));
@@ -181,7 +190,11 @@ impl Volume {
             let due = |doomed: &Doomed| {
                 (all || doomed.retry.is_due(now)) && state.awaited(doomed.after).is_none()
             };
-            let deletes = state.deletes.iter().filter(|(_, doomed)| due(doomed));
+            // A marker that still says something of a directory stays until it was read.
+            let read = state.markers_read();
+            let deletes = state.deletes.iter();
+            let deletes = deletes.filter(|(key, _)| !read.contains(key.as_str()));
+            let deletes = deletes.filter(|(_, doomed)| due(doomed));
             deletes.map(|(key, _)| key.clone()).collect()
         });
         let deletes = deletes.into_iter().map(|key| self.delete(&store, key));
@@ -274,17 +287,30 @@ impl Volume {
                 _ => {}
             }
         }
+        let mut is_whole = false;
         for _ in 0..TRIES {
-            let Some(plan) = self.plan(store, upload) else {
+            let Some(plan) = self.plan(store, upload, is_whole) else {
                 // Removed or renamed while the pass ran.
                 return Ok(false);
             };
-            if plan.there.is_some() {
+            if plan.there.is_some() && !plan.amends {
                 self.stored(upload, &plan, plan.there.clone());
                 return Ok(true);
             }
+            if !plan.is_known && !plan.amends {
+                // The new object says what the old one did.
+                match self.look(upload.id).await {
+                    Err(lack) if lack.status == Status::Stale => return Ok(false),
+                    Err(lack) => return Err(lack.error(&upload.key)),
+                    Ok(()) => continue,
+                }
+            }
             let failed = match self.send(store, upload, &plan).await {
                 Ok(Sent::Over) => continue,
+                Ok(Sent::Whole) => {
+                    is_whole = true;
+                    continue;
+                }
                 Ok(Sent::Written(Written::Stored(etag))) => {
                     self.stored(upload, &plan, etag);
                     return Ok(true);
@@ -304,14 +330,14 @@ impl Volume {
                 (Err(error), None) => return Err(error),
                 // Its answer may be lost alone.
                 (found, Some(error)) => match found {
-                    Ok(Some((object, metadata))) if metadata.get(MARK) == Some(&plan.mark) => {
+                    Ok(Some((object, metadata))) if plan.is_mark_of(&metadata) => {
                         Some((object, metadata))
                     }
                     _ => return Err(error),
                 },
             };
             match found {
-                Some((object, metadata)) if metadata.get(MARK) == Some(&plan.mark) => {
+                Some((object, metadata)) if plan.is_mark_of(&metadata) => {
                     self.stored(upload, &plan, object.etag);
                     return Ok(true);
                 }
@@ -319,9 +345,16 @@ impl Volume {
                 Some((object, metadata)) if plan.doubted && self.is_own(&metadata) => {
                     self.replaces(upload, &plan, Replaces::Object(object.etag));
                 }
+                Some((object, _)) if plan.replaces == Replaces::Object(object.etag.clone()) => {}
+                found if plan.amends => {
+                    // The change of the metadata is of the other writer's version from now on, and
+                    // of nothing where that one removed the file.
+                    if let Some(source) = &plan.source {
+                        self.looked_again(source, found)?;
+                    }
+                }
                 // What it was to replace is gone.
                 None => self.replaces(upload, &plan, Replaces::Nothing),
-                Some((object, _)) if plan.replaces == Replaces::Object(object.etag.clone()) => {}
                 Some((object, _)) => {
                     self.give_way(upload, &object).await?;
                     return Ok(false);
@@ -341,12 +374,13 @@ impl Volume {
 
     /// What is to be sent of the file as it is now; `None` where it left its key, or the store
     /// has it.
-    fn plan(&self, store: &Store, upload: &Upload) -> Option<Plan> {
+    fn plan(&self, store: &Store, upload: &Upload, is_whole: bool) -> Option<Plan> {
         let mut state = self.state.lock();
         if state.key_of(upload.id).as_deref() != Some(&upload.key) {
             return None;
         }
         let source = Source::of(&state, upload.id);
+        let keeps = state.keeps;
         let node = state.nodes.get_mut(&upload.id)?;
         node.landing = false;
         if node.owed == 0 {
@@ -355,6 +389,20 @@ impl Volume {
         let is_there = |base: &&Base| base.key.is_none() && node.stored && node.etag == base.etag;
         let there = node.base.as_ref().filter(|_| node.is_untouched());
         let there = there.filter(is_there).and_then(|base| base.etag.clone());
+        let is_amended = !node.set.is_empty();
+        let amends = there.is_some() && is_amended && !is_whole && node.size <= self.sizes.copy;
+        let there = there.filter(|_| amends || !is_amended);
+        let stated = if amends {
+            node.fields_set()
+        } else {
+            node.all_stated()
+        };
+        let mut metadata = if keeps {
+            stated.metadata(node.kind)
+        } else {
+            Metadata::new()
+        };
+        metadata.insert(MARK.to_owned(), format!("{}-{:x}", self.mark, node.owed));
         let (size, limit) = (node.size, node.base.as_ref().map(|base| base.limit));
         let limit = limit.filter(|_| store.copies()).unwrap_or(0);
         let cached = node.cached.as_mut()?;
@@ -376,24 +424,34 @@ impl Volume {
             size,
             replaces: node.replaces(),
             doubted: node.doubt,
-            mark: format!("{}-{:x}", self.mark, node.owed),
+            metadata,
+            is_known: node.is_known(),
             there,
+            amends,
             pieces,
             source,
         })
     }
 
     async fn send(&self, store: &Store, upload: &Upload, plan: &Plan) -> Result<Sent> {
-        let metadata = Metadata::from([(MARK.to_owned(), plan.mark.clone())]);
+        if let Some(there) = plan.there.as_ref().filter(|_| plan.amends) {
+            self.lands(upload);
+            let amended = store.amend(&upload.key, there, &plan.metadata);
+            return Ok(match amended.await? {
+                Amended::Stored(etag) => Sent::Written(Written::Stored(etag)),
+                Amended::Refused => Sent::Written(Written::Refused),
+                Amended::Unable => Sent::Whole,
+            });
+        }
         if plan.size <= self.sizes.upload {
             let Some(body) = self.bytes_of(upload, plan, 0..plan.size).await? else {
                 return Ok(Sent::Over);
             };
             self.lands(upload);
-            let put = store.put(&upload.key, body, &metadata, &plan.replaces);
+            let put = store.put(&upload.key, body, &plan.metadata, &plan.replaces);
             return put.await.map(Sent::Written);
         }
-        let parts = store.begin(&upload.key, &metadata).await?;
+        let parts = store.begin(&upload.key, &plan.metadata).await?;
         let sent = self.send_parts(store, upload, plan, &parts).await;
         if !matches!(sent, Ok(Sent::Written(Written::Stored(_)))) {
             // Parts that stay are stored and paid for, and no listing shows them.
@@ -542,7 +600,9 @@ impl Volume {
                 node.doubt = false;
                 node.retry = Retry::default();
                 if node.owed == plan.generation {
+                    node.set = Fields::default();
                     state.settle(upload.id);
+                    state.leave_if_empty(upload.id);
                 } else {
                     node.owed_since = Some(Instant::now());
                 }
@@ -611,7 +671,8 @@ impl Volume {
         let Some(node) = state.nodes.get(&upload.id) else {
             return Ok(());
         };
-        let (parent, mode, uid, gid) = (node.parent, node.mode, node.uid, node.gid);
+        let parent = node.parent;
+        let own = (node.mode, node.uid, node.gid);
         let Some(name) = self.free_name(&state, parent, &upload.key) else {
             return Ok(());
         };
@@ -629,11 +690,16 @@ impl Volume {
         state.detach(upload.id);
         state.attach(upload.id, parent, &name);
         state.take_key(upload.id);
-        let (_, own) = split_key(&upload.key);
-        let id = state.insert(parent, own, Kind::File, now);
+        let (_, name) = split_key(&upload.key);
+        let id = state.insert(parent, name, Kind::File, now);
+        let keeps = state.keeps;
         if let Some(node) = state.nodes.get_mut(&id) {
             node.shows(object, now);
-            (node.mode, node.uid, node.gid) = (mode, uid, gid);
+            if keeps {
+                node.said = Said::Unread;
+            } else {
+                (node.mode, node.uid, node.gid) = own;
+            }
         }
         state.relog(id);
         state.touch_dir(parent, now);
@@ -667,25 +733,66 @@ impl Volume {
     }
 
     async fn put_marker(&self, store: &Store, key: String) -> (String, Result<bool>) {
-        let put = store.put_marker(&key).await;
+        let put = self.put_marker_as_it_is(store, &key).await;
         let mut state = self.state.lock();
-        if put.is_err() {
-            if let Some(retry) = state.markers.get_mut(&key) {
-                retry.failed();
+        let turn = state.markers.get(&key).map(|marker| marker.turn);
+        match (&put, turn) {
+            (Err(_), _) => {
+                if let Some(marker) = state.markers.get_mut(&key) {
+                    marker.retry.failed();
+                }
             }
-        } else if state.markers.remove(&key).is_some() {
-            if let Some(id) = state.find(&key)
-                && let Some(dir) = state.nodes.get_mut(&id)
-            {
-                dir.stored = true;
+            // It went before its marker was stored.
+            (Ok(None), _) => {}
+            (Ok(Some(stored)), Some(turn)) => {
+                let is_same = *stored == turn;
+                if is_same {
+                    state.markers.remove(&key);
+                }
+                if let Some(id) = state.find(&key)
+                    && let Some(dir) = state.nodes.get_mut(&id)
+                {
+                    dir.stored = true;
+                    dir.stored_at = None;
+                    if is_same {
+                        dir.set = Fields::default();
+                    }
+                }
             }
-        } else {
-            // The directory went while its marker was stored.
-            state.deletes.entry(key.clone()).or_default();
+            (Ok(Some(_)), None) => {
+                // The directory went while its marker was stored.
+                state.deletes.entry(key.clone()).or_default();
+            }
         }
         state.unsaved.insert(key.clone());
         let _ = self.save(&mut state);
-        (key, put.map(|()| true))
+        (key, put.map(|stored| stored.is_some()))
+    }
+
+    /// Stores the marker `key` with what this server knows of its directory; answers which turn
+    /// of it that was, `None` where the directory left the name before.
+    async fn put_marker_as_it_is(&self, store: &Store, key: &str) -> Result<Option<u64>> {
+        let dir = self.state.lock().find(key);
+        if let Some(id) = dir {
+            match self.look(id).await {
+                Err(lack) if lack.status != Status::Stale => return Err(lack.error(key)),
+                _ => {}
+            }
+        }
+        let (turn, metadata) = {
+            let state = self.state.lock();
+            let Some(marker) = state.markers.get(key) else {
+                return Ok(None);
+            };
+            let dir = state.find(key).and_then(|id| state.nodes.get(&id));
+            let stated = dir.filter(|_| state.keeps).map(|dir| {
+                let stated = dir.all_stated();
+                stated.metadata(Kind::Dir)
+            });
+            (marker.turn, stated.unwrap_or_default())
+        };
+        store.put_marker(key, &metadata).await?;
+        Ok(Some(turn))
     }
 
     async fn delete(&self, store: &Store, key: String) -> (String, Result<bool>) {
@@ -726,6 +833,7 @@ impl Volume {
         let _ = self.save(&mut state);
         (key, deleted.map(|_| true))
     }
+
     /// Deletes the object under `key` that `doomed` says; `false` where another writer's is
     /// there, which stays.
     async fn delete_doomed(&self, store: &Store, key: &str, doomed: &Doomed) -> Result<bool> {
@@ -741,6 +849,13 @@ impl Volume {
             }
             Some(_) => Ok(false),
         }
+    }
+}
+
+impl Plan {
+    /// Whether `metadata` are of the object that this upload stored.
+    fn is_mark_of(&self, metadata: &Metadata) -> bool {
+        metadata.get(MARK) == self.metadata.get(MARK)
     }
 }
 

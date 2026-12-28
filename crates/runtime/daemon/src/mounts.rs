@@ -246,6 +246,7 @@ impl ServerProvider {
             exclusive: *access == agentrun_domain::MountAccess::Exclusive,
             cache_max_bytes: self.settings.cache_max_bytes,
             file_mode: self.settings.file_mode,
+            keep_attributes: self.settings.keep_attributes,
             credential,
         })
     }

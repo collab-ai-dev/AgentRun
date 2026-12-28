@@ -365,7 +365,26 @@ parts of a file into its cache as the guest uses them, and writes back.
 | What if the store refuses a change? | It is tried again after 5 s doubling to 5 minutes, and holds up no other file. A new start of the session, or its release, brings the credential as the tenant's file holds it then |
 | Which names are refused? | A key over 1,023 bytes. A new name with a control character, as `NFS3ERR_INVAL`: a store lists its keys in XML, which has no spelling for one, so some stores refuse the key and others answer a listing that cannot be read. In a listing, every key that is no path (`a//b`, `a/../b`), which the log counts. A file is at most 10,000 upload parts of 16 MiB: a write past that answers `NFS3ERR_FBIG` |
 | How large may a volume be? | 1,000,000 files and directories, all in the daemon's memory. A larger prefix is refused as `invalid_request`; a create past it answers `ENOSPC` |
-| What does the store not keep? | A file's mode, owner and times, which hold until the server ends: a new server shows every file with the provider's `file_mode` (0666), owned by root. Symbolic and hard links are refused as `EPERM`, what Linux says of a file system without them |
+| Where are modes, owners, times and links? | In the metadata of a file's object, under the names that S3 file gateways use ([an object's metadata](#an-objects-metadata)); a directory's are on its marker. The first use of a file reads them, and again after a listing shows that the object was stored anew. A change of them alone sends no byte: the store copies the object onto itself, and the rest of its metadata stays. An object that says nothing is `file_mode` (0666), a directory 0777, and both are root's |
+| What does the store not keep? | Hard links and devices, refused as `EPERM`, what Linux says of a file system without them. An object's content type and its other metadata, once a program writes the file or renames it |
+
+### An object's metadata
+
+| Name | Value |
+|---|---|
+| `file-permissions` | The kind and the mode in octal, as `stat` has them: `0100644`; `0120777` for a symbolic link, whose target is the object's content; `0040755` on a directory's marker |
+| `file-owner`, `file-group` | The numbers of the user and the group |
+| `file-mtime`, `file-atime` | Nanoseconds since 1970 and `ns`; without `ns` they are read as milliseconds. A marker has them where a program set them |
+| `agentrun-upload` | Which upload stored the object |
+
+A listing has none of this, so a first use costs a request: for a file of at most 64 KiB the read of its bytes, which
+brings both, and for a larger one or a directory with a marker a `HEAD`. A program that goes through a directory in its
+order (`ls -l`, `find`) has up to 64 entries looked at ahead of it, 32 at once. A listing alone costs nothing: it tells
+the kind of a directory, of an empty file and of one of more than 4,095 bytes, and a program that wants the kind of
+another one waits for its object. A provider with `keep_attributes = false` reads none and stores none: a change holds
+until the server ends, and symbolic links are refused too.
+
+### The daemon
 
 One daemon runs all servers of the node. It ends 10 minutes after its last session, so a node's new release runs its own
 server from then on, and a node that starts one while it runs keeps it. Its log (`daemon.log`) begins again past 16 MiB,
@@ -395,11 +414,11 @@ Meanwhile the guest's kernel sends its calls again, as a `hard` mount does: a pr
 | What the guest holds | After the restart |
 |---|---|
 | The way to its server | The same port, which the session's manifest names. Where another process took it meanwhile, the server listens elsewhere, and the node has the networks of the session's running guests forward there |
-| Open files and directories | The same handles. A file's number comes from its name when the store listed it, or was drawn when a client made the file; `nodes.log` beside the journal keeps every number that a guest may hold and its name does not tell, with the file's mode and owner. A listing is in the order of these numbers, so one that was read halfway goes on |
+| Open files and directories | The same handles. A file's number comes from its name when the store listed it, or was drawn when a client made the file; `nodes.log` beside the journal keeps every number that a guest may hold and its name does not tell. A listing is in the order of these numbers, so one that was read halfway goes on |
 | Writes that were answered | All of them, as after any crash of the daemon |
 | Files it removed while they were open | Gone: a call on one answers `ESTALE` |
 | A `REMOVE` or `RENAME` sent, not yet answered | Sent again. If the daemon had done it, the answer is `ENOENT`: the answers that were given are not kept |
-| Times it set | The store's again |
+| Modes, owners and times it set | The same: the journal has what the store lacks |
 
 A file `nodes.log` that does not read whole, or a cache of another boot, makes every older handle stale: a handle never
 names another file than the one it was given for.
@@ -519,7 +538,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | `mounts.workload_hold_budget_max_ms` | The most a sandbox may name (60,000; at most 600,000): a drain of the node waits for each such pause |
 | `mounts.allow_shared_mount_server` | Has a managed node take a provider of kind `s3` (false): one process of the node holds the credentials of all its tenants. Without it, a managed node with a provider does not start |
 | `mounts.server_memory_mib` | The most memory the mount server takes, the page cache of its files with it (1,024; from 256 to 65,536). A node with a provider sells that much less |
-| `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, `cache_max_bytes`, the bound on one server's cache (10 GiB where unset), and `file_mode`, the mode of the files a store holds (`0o666` where unset; `0o777` for volumes of programs) |
+| `mounts.providers.<name>` | One live mount provider: `kind = "s3"`, `max_mounts`, the server binary, `endpoint`, `region`, `product`, `cache_max_bytes`, the bound on one server's cache (10 GiB where unset), `file_mode`, the mode of a file whose object says none (`0o666` where unset; `0o777` for volumes of programs), and `keep_attributes`, whether [an object's metadata](#an-objects-metadata) keep modes, owners, times and links (true) |
 
 ## Open work
 

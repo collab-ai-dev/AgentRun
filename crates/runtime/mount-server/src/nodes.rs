@@ -1,12 +1,12 @@
 //! What a session's server knows of its files and directories and the store does not: the ID of
-//! each one that its name does not give, its mode and its owner, as a [`crate::log`] in the
-//! session's cache.
+//! each one that its name does not give, and the mode and the owner of one that no object keeps
+//! them of, as a [`crate::log`] in the session's cache.
 //!
 //! A client names a file by a handle, which holds the node's ID. A server that starts again under
 //! a running client gives every node the ID it had, so the client's mount and its open files go
 //! on. The ID of what the store lists follows from the directory's ID and the name; only what a
-//! client made, moved or gave another mode or owner has a line here, and a directory that moves
-//! has one for all that is below it.
+//! client made or moved has a line here, and a directory that moves has one for all that is below
+//! it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,6 +35,15 @@ pub struct Kept {
     pub id: u64,
     /// Whether it is a directory: a file that has its place since then is another node.
     pub dir: bool,
+    /// Its mode and owner, where its object does not say them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<Own>,
+}
+
+/// A node's mode and owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Own {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,

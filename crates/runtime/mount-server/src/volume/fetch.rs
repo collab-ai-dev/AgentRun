@@ -73,7 +73,7 @@ impl From<Status> for Lack {
 }
 
 impl Lack {
-    fn of(error: &MountServerError) -> Lack {
+    pub(super) fn of(error: &MountServerError) -> Lack {
         Lack {
             status: status_of(error),
             fault: error.fault(),
@@ -141,8 +141,8 @@ impl Drop for Pinned<'_> {
 #[derive(Clone, Debug)]
 pub(super) struct Source {
     id: u64,
-    blob: u64,
-    epoch: u32,
+    /// Its place in the cache, where it has one, and how often its base was replaced there.
+    place: Option<(u64, u32)>,
     pub(super) key: String,
     pub(super) base: Base,
 }
@@ -151,7 +151,6 @@ impl Source {
     /// Where the parts come from that the cache lacks of file `id`.
     pub(super) fn of(state: &State, id: u64) -> Option<Source> {
         let node = state.nodes.get(&id)?;
-        let cached = node.cached.as_ref()?;
         let base = node.base.clone()?;
         let key = match &base.key {
             Some(key) => key.to_string(),
@@ -159,8 +158,7 @@ impl Source {
         };
         Some(Source {
             id,
-            blob: cached.id,
-            epoch: cached.epoch,
+            place: node.cached.as_ref().map(|cached| (cached.id, cached.epoch)),
             key,
             base,
         })
@@ -169,9 +167,7 @@ impl Source {
     /// Whether the file's parts still come from here.
     fn holds(&self, state: &State) -> bool {
         Source::of(state, self.id).is_some_and(|now| {
-            (now.blob, now.epoch) == (self.blob, self.epoch)
-                && now.key == self.key
-                && now.base.etag == self.base.etag
+            now.place == self.place && now.key == self.key && now.base.etag == self.base.etag
         })
     }
 }
@@ -207,9 +203,8 @@ impl Fetch {
 
     async fn run(self) {
         let source = Source::of(&self.volume.state.lock(), self.id);
-        let Some(source) =
-            source.filter(|source| (source.blob, source.epoch) == (self.blob, self.epoch))
-        else {
+        let place = Some((self.blob, self.epoch));
+        let Some(source) = source.filter(|source| source.place == place) else {
             return;
         };
         if let Err(error) = self.bring(&source).await {
@@ -231,7 +226,16 @@ impl Fetch {
         let mut part = Vec::with_capacity(whole(at));
         let store = self.volume.store();
         let etag = source.base.etag.as_deref();
-        let read = store.read(&source.key, etag, (start, end - start), |mut frame| {
+        let tell = |metadata: &Metadata| {
+            let mut state = self.volume.state.lock();
+            if self.place(&mut state).is_some() {
+                let modified = state.nodes.get(&self.id).and_then(|node| node.stored_at);
+                state.learn(self.id, metadata, modified);
+                let _ = self.volume.save(&mut state);
+            }
+        };
+        let range = (start, end - start);
+        let read = store.read(&source.key, etag, range, tell, |mut frame| {
             while !frame.is_empty() {
                 let most = whole(at) - part.len();
                 let (now, rest) = frame.split_at(most.min(frame.len()));
@@ -465,13 +469,29 @@ impl Volume {
             let _ = tokio::time::timeout(UPLOAD_LOOK, landed).await;
         }
         let found = store.head(&source.key).await?;
-        let mut state = self.state.lock();
-        let landing = |node: &Node| node.landing;
-        if source.holds(&state) && !state.nodes.get(&source.id).is_some_and(landing) {
-            self.take_version(&mut state, source, found)?;
-            self.record(&mut state)?;
+        let landing = |state: &State| state.nodes.get(&source.id).is_some_and(|n| n.landing);
+        if landing(&self.state.lock()) {
+            return Ok(());
         }
-        Ok(())
+        self.looked_again(source, found)
+    }
+
+    /// Takes in that the object of `source` is `found` by now, where the file is still of it.
+    pub(super) fn looked_again(
+        &self,
+        source: &Source,
+        found: Option<(StoredObject, Metadata)>,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        if !source.holds(&state) {
+            return Ok(());
+        }
+        let metadata = found.as_ref().map(|(_, metadata)| metadata.clone());
+        self.take_version(&mut state, source, found)?;
+        // The listing says when the object was stored, and to the same precision each time.
+        let modified = state.nodes.get(&source.id).and_then(|node| node.stored_at);
+        state.learn(source.id, &metadata.unwrap_or_default(), modified);
+        self.record(&mut state)
     }
 
     /// Takes in that the object of `source` is `found` by now.
@@ -481,7 +501,7 @@ impl Volume {
         source: &Source,
         found: Option<(StoredObject, Metadata)>,
     ) -> Result<()> {
-        let (id, now) = (source.id, state.now());
+        let (id, now, keeps) = (source.id, state.now(), state.keeps);
         let from = source.base.key.as_deref();
         let Some(node) = state.nodes.get_mut(&id) else {
             return Ok(());
@@ -489,8 +509,12 @@ impl Volume {
         let doomed = from.and_then(|key| state.deletes.get_mut(key));
         let doubted = doomed.as_ref().map_or(node.doubt, |doomed| doomed.doubt);
         let is_owed = node.owed != 0;
+        let is_same = |object: &StoredObject| {
+            object.etag == source.base.etag
+                && (object.etag.is_some() || object.size == source.base.size)
+        };
         match &found {
-            Some((object, _)) if object.etag.is_some() && object.etag == source.base.etag => {}
+            Some((object, _)) if is_same(object) => {}
             // An upload of this server that had no answer landed after all.
             Some((object, metadata)) if doubted && self.is_own(metadata) => {
                 if let Some(base) = &mut node.base {
@@ -514,6 +538,9 @@ impl Volume {
             Some((object, _)) if node.is_untouched() => {
                 let under = (node.stored, node.etag.take(), node.stored_at);
                 node.shows(object, now);
+                if keeps {
+                    node.is_old();
+                }
                 if let Some(base) = node.base.as_mut().filter(|_| from.is_some()) {
                     // It lies under the key that the file was renamed from.
                     base.key = from.map(Into::into);
@@ -522,8 +549,9 @@ impl Volume {
                 if let Some(doomed) = doomed {
                     doomed.etag.clone_from(&object.etag);
                 }
+                let is_amended = !node.set.is_empty();
                 state.drop_blob(id);
-                if is_owed && from.is_none() {
+                if is_owed && from.is_none() && !is_amended {
                     state.settle(id);
                 } else if is_owed {
                     state.owe(id, None);

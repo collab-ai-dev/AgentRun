@@ -131,9 +131,13 @@ pub struct StartSession {
     /// The most bytes the session's cache holds of files it does not owe the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_max_bytes: Option<u64>,
-    /// The mode of a file the store holds; `0o666` where unset.
+    /// The mode of a file whose object says none; `0o666` where unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_mode: Option<u32>,
+    /// Whether the objects of the store say the mode, the owner and the times of their files, and
+    /// which are links; they do where unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_attributes: Option<bool>,
     /// The store's credential, as the node's credentials file holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<Secret>,

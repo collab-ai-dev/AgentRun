@@ -165,6 +165,17 @@ impl Written {
     }
 }
 
+/// How a change of an object's metadata went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Amended {
+    /// The store has them, on the object of this tag.
+    Stored(Option<Tag>),
+    /// The key holds another object by now, or none.
+    Refused,
+    /// The store changes no metadata of this object without its bytes.
+    Unable,
+}
+
 /// How the copy of a part went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Copied {
@@ -185,6 +196,8 @@ pub struct Store {
     unconditional: Arc<AtomicBool>,
     /// The store answered that it copies no part of an object.
     copies_none: Arc<AtomicBool>,
+    /// The store answered that a copy takes no condition on what it replaces.
+    copies_unconditional: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -262,7 +275,13 @@ impl Store {
             prefix_bytes: spec.prefix.len(),
             unconditional: Arc::default(),
             copies_none: Arc::default(),
+            copies_unconditional: Arc::default(),
         })
+    }
+
+    /// Whether the volume is a directory of its bucket, which can have a marker as any other.
+    pub fn has_root(&self) -> bool {
+        self.prefix_bytes > 0
     }
 
     /// Whether the store takes `key`.
@@ -317,18 +336,21 @@ impl Store {
     }
 
     /// Gives `take` `length` bytes at `start` of the version `etag` of `key`, frame by frame,
-    /// until it breaks. A read that breaks goes on from the byte that arrived last. `false` where
-    /// the key holds another version, or none.
-    pub async fn read<F>(
+    /// until it breaks, and `tell` its metadata before them. A read that breaks goes on from the
+    /// byte that arrived last. `false` where the key holds another version, or none.
+    pub async fn read<T, F>(
         &self,
         key: &str,
         etag: Option<&str>,
         (start, length): (u64, u64),
+        tell: T,
         mut take: F,
     ) -> Result<bool>
     where
+        T: FnOnce(&Metadata) + Send,
         F: FnMut(&[u8]) -> Result<ControlFlow<()>> + Send,
     {
+        let mut tell = Some(tell);
         let bounds = ReadBounds {
             timeout: REQUEST_TIMEOUT,
             deadline: None,
@@ -342,6 +364,9 @@ impl Store {
                     .origin
                     .read_range_if(key, start + got, length - got, bounds, etag)
                     .await?;
+                if let Some(tell) = tell.take() {
+                    tell(&body.metadata());
+                }
                 while let Some(frame) = body.next_frame().await? {
                     got += frame.len() as u64;
                     match take(&frame) {
@@ -462,6 +487,41 @@ impl Store {
         Ok(Copied::Unable)
     }
 
+    /// Has the store set `changes` in the metadata of the version `etag` of `key`, and leave
+    /// everything else of the object as it is.
+    pub async fn amend(&self, key: &str, etag: &Tag, changes: &Metadata) -> Result<Amended> {
+        let change = |condition| {
+            self.origin
+                .change_metadata(key, Some(etag), changes, condition)
+        };
+        let is_plain = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
+        let mut condition = WriteCondition::Matches(etag);
+        if is_plain(&self.unconditional) || is_plain(&self.copies_unconditional) {
+            condition = WriteCondition::Always;
+        }
+        let mut changed = change(condition).await;
+        if condition != WriteCondition::Always
+            && matches!(&changed, Err(error) if error.http_status() == Some(501))
+        {
+            // What it copies is still the version named.
+            changed = change(WriteCondition::Always).await;
+            if changed.is_ok() {
+                self.copies_unconditional.store(true, Ordering::Relaxed);
+            }
+        }
+        match changed {
+            Ok(WriteOutcome::Stored { etag }) => Ok(Amended::Stored(etag.map(quoted))),
+            Ok(WriteOutcome::Refused | WriteOutcome::Vanished) => Ok(Amended::Refused),
+            Err(error) if matches!(error.http_status(), Some(400 | 405 | 501)) => {
+                tracing::warn!(%key, %error, "the store does not change this object's metadata: its bytes are sent again with them");
+                Ok(Amended::Unable)
+            }
+            Err(error) => Err(error).context(StoreSnafu {
+                what: format!("a change of the metadata of {key}"),
+            }),
+        }
+    }
+
     /// Completes `upload` where the key holds what it replaces.
     pub async fn complete(
         &self,
@@ -514,15 +574,16 @@ impl Store {
         sent.context(StoreSnafu { what })
     }
 
-    /// Stores a directory's marker. One that fails looks whether the store has it all the same.
-    pub async fn put_marker(&self, key: &str) -> Result<()> {
-        let put = self.origin.put(key, Bytes::new()).await;
-        let put = put.context(StoreSnafu {
-            what: format!("a put of {key}"),
-        });
-        match put {
-            Err(error) if !matches!(self.head(key).await, Ok(Some(_))) => Err(error),
-            _ => Ok(()),
+    /// Stores a directory's marker with `metadata`, over one that is there. One that fails looks
+    /// whether the store has it all the same.
+    pub async fn put_marker(&self, key: &str, metadata: &Metadata) -> Result<()> {
+        let put = self.put(key, Bytes::new(), metadata, &Replaces::Object(None));
+        let Err(error) = put.await else {
+            return Ok(());
+        };
+        match self.head(key).await {
+            Ok(Some((_, held))) if held == *metadata => Ok(()),
+            _ => Err(error),
         }
     }
 

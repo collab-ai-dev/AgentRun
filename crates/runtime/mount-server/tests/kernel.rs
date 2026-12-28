@@ -123,6 +123,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
         exclusive: false,
         cache_max_bytes: Some(8 << 20),
         file_mode: None,
+        keep_attributes: None,
         credential: Some(Secret::new(s3.credential())),
     };
     let mnt = work.path().join("mnt");
@@ -179,9 +180,14 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     ok(&format!(
         "cd {mnt} && mkdir times && a=$(stat -c %Y.%y times) && : > times/x && b=$(stat -c %Y.%y times) && [ \"$a\" != \"$b\" ] && rm -r times"
     ));
-    // What the store cannot keep is refused.
-    assert!(!sh(&format!("ln -s a.txt {mnt}/work/link")).0);
+    // A link is an object, and what the store cannot keep is refused.
+    ok(&format!("ln -s a.txt {mnt}/work/link"));
+    assert_eq!(ok(&format!("cat {mnt}/work/link")), "one\ntwo");
     assert!(!sh(&format!("ln {mnt}/work/a.txt {mnt}/work/hard")).0);
+    assert!(!sh(&format!("mkfifo {mnt}/work/pipe")).0);
+    ok(&format!(
+        "touch -d @86400 {mnt}/t.txt && chown 7:8 {mnt}/t.txt"
+    ));
     assert!(
         !sh(&format!("rmdir {mnt}/work")).0,
         "a directory with entries stays"
@@ -189,7 +195,7 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     let listing = ok(&format!("cd {mnt} && find . | sort"));
     assert_eq!(
         listing,
-        ". ./empty ./log ./log.1 ./moved ./moved/hello.txt ./t.txt ./work ./work/a.txt ./work/deep ./work/deep/big.bin"
+        ". ./empty ./log ./log.1 ./moved ./moved/hello.txt ./t.txt ./work ./work/a.txt ./work/deep ./work/deep/big.bin ./work/link"
             .replace(' ', "\n")
     );
     drop(unmount);
@@ -213,11 +219,10 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     assert_eq!(s3.get("team/empty/").unwrap(), b"");
     assert_eq!(s3.get("team/log").unwrap(), b"two\n");
     assert_eq!(s3.get("team/log.1").unwrap(), b"one\nthree\n");
-    // Six files, and markers of directories that are still there: one that has files by now may
-    // have been sent while it had none.
+    // Six files and a link, and the markers of directories that a client made or moved.
     let left = s3.keys();
     let (markers, files): (Vec<_>, Vec<_>) = left.iter().partition(|key| key.ends_with('/'));
-    assert_eq!(files.len(), 6, "{left:?}");
+    assert_eq!(files.len(), 7, "{left:?}");
     let directories = [
         "team/empty/",
         "team/moved/",
@@ -231,6 +236,11 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
         "{left:?}"
     );
     assert_eq!(s3.get("team/work/deep/big.bin").unwrap().len(), 12 << 20);
+    let mode = s3.metadata("team/work/a.txt").unwrap()["file-permissions"].clone();
+    assert_eq!(mode, "0100700");
+    for file in 0..500 {
+        s3.put(&format!("team/seen/{file}"), b"x");
+    }
 
     // A cached, read-only mount of a fresh server: the files come back from the store.
     let (port, adopted) = client
@@ -249,6 +259,18 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
         big
     );
     assert_eq!(ok(&format!("cat {mnt}/work/a.txt")), "one\ntwo");
+    // What the writer's client said of its files, from the store alone; and the kinds of entries
+    // that no client looked at yet.
+    let stat = |what: &str| ok(&format!("cd {mnt} && stat -c '%F %a %u %g %Y' {what}"));
+    assert_eq!(stat("t.txt"), "regular file 644 7 8 86400");
+    assert!(stat("work/a.txt").starts_with("regular file 700 0 0 "));
+    assert_eq!(ok(&format!("cd {mnt} && find . -type l")), "./work/link");
+    assert_eq!(ok(&format!("readlink {mnt}/work/link")), "a.txt");
+    assert_eq!(ok(&format!("find {mnt}/seen -type f | wc -l")), "500");
+    assert_eq!(
+        ok(&format!("ls -l {mnt}/seen | grep -c '^-rw-rw-rw-'")),
+        "500"
+    );
     assert!(Path::new(&format!("{mnt}/empty")).is_dir());
     let (wrote, text) = sh(&format!("echo x > {mnt}/new.txt"));
     assert!(!wrote, "a read-only mount refused the write: {text}");
@@ -324,6 +346,7 @@ fn a_program_that_writes_goes_on_after_the_server_was_gone() {
             exclusive: false,
             cache_max_bytes: None,
             file_mode: None,
+            keep_attributes: None,
             credential: Some(Secret::new(s3.credential())),
         };
         client.start(start, Duration::from_secs(10)).unwrap().0

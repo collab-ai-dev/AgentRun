@@ -212,6 +212,7 @@ fn mount_providers_are_named_and_bounded() {
         endpoint = "https://s3.example.net"
         region = "eu-1"
         file_mode = 0o777
+        keep_attributes = false
         "#,
     )
     .unwrap();

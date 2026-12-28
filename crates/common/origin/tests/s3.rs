@@ -32,7 +32,7 @@ type Intercept = Box<dyn FnMut(&Request) -> Option<Response> + Send>;
 #[derive(Default)]
 struct Store {
     objects: BTreeMap<String, Vec<u8>>,
-    /// The metadata of the objects that have some.
+    /// The headers that an answer has of the objects that were stored with some.
     metadata: BTreeMap<String, Metadata>,
     /// The metadata of each open upload.
     opened_with: BTreeMap<String, Metadata>,
@@ -130,12 +130,22 @@ fn refused(store: &Store, request: &Request, key: &str) -> Option<Response> {
     }
 }
 
+/// The headers of a write that stay with the object.
 fn metadata_of(request: &Request) -> Metadata {
-    let entries = request.headers.iter().filter_map(|(name, value)| {
-        let name = name.strip_prefix("x-amz-meta-")?;
-        Some((name.to_owned(), value.clone()))
-    });
-    entries.collect()
+    let stays = |name: &str| {
+        name.starts_with("x-amz-meta-") || matches!(name, "content-type" | "x-amz-storage-class")
+    };
+    let headers = request.headers.iter();
+    let entries = headers.filter(|(name, _)| stays(name));
+    entries.map(|(n, v)| (n.clone(), v.clone())).collect()
+}
+
+/// `answer` with the headers of the object under `key`.
+fn with_metadata(answer: Response, store: &Store, key: &str) -> Response {
+    let metadata = store.metadata.get(key).into_iter().flatten();
+    metadata.fold(answer, |answer, (name, value)| {
+        answer.header(name, value.clone())
+    })
 }
 
 /// The object that a copy names, or the refusal of the copy.
@@ -362,10 +372,7 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
                     .header("content-length", body.len().to_string())
                     .header("etag", etag(body))
                     .header("last-modified", "Mon, 30 Nov 2026 10:00:00 GMT");
-                let metadata = store.metadata.get(&key).into_iter().flatten();
-                metadata.fold(answer, |answer, (name, value)| {
-                    answer.header(&format!("X-Amz-Meta-{name}"), value.clone())
-                })
+                with_metadata(answer, &store, &key)
             }
             None => Response::new(404),
         },
@@ -388,9 +395,10 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             if b >= body.len() {
                 return error(416, "InvalidRange");
             }
-            Response::new(206)
+            let answer = Response::new(206)
                 .header("content-range", format!("bytes {a}-{b}/{}", body.len()))
-                .body(body[a..=b].to_vec())
+                .body(body[a..=b].to_vec());
+            with_metadata(answer, &store, &key)
         }
         ("DELETE", None) => {
             let Some(body) = store.objects.get(&key) else {
@@ -560,7 +568,7 @@ async fn a_directorys_listing_names_what_is_in_it_alone() {
 }
 
 #[tokio::test]
-async fn metadata_goes_with_an_object_and_is_replaced_in_the_store() {
+async fn metadata_goes_with_an_object_and_is_changed_in_the_store() {
     let fake = fake().await;
     let origin = s3(&fake, "pre/");
     let metadata = |mode: &str| Metadata::from([("file-permissions".into(), mode.into())]);
@@ -573,19 +581,42 @@ async fn metadata_goes_with_an_object_and_is_replaced_in_the_store() {
     };
     let held = origin.head("a b").await.unwrap().unwrap();
     assert_eq!(held.metadata, metadata("0100600"));
+    // A change leaves what it does not name, and what is no metadata.
+    let web = [
+        ("content-type", "text/html"),
+        ("x-amz-storage-class", "STANDARD_IA"),
+        ("x-amz-meta-other", "stays"),
+    ];
+    if let Some(headers) = fake.store.lock().metadata.get_mut("pre/a b") {
+        headers.extend(web.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    }
     let matches = WriteCondition::Matches(&tag);
-    let changed = origin.replace_metadata("a b", Some(&tag), &second, matches);
+    let changed = origin.change_metadata("a b", Some(&tag), &second, matches);
     assert!(matches!(
         changed.await.unwrap(),
         WriteOutcome::Stored { etag: Some(_) }
     ));
     let held = origin.head("a b").await.unwrap().unwrap();
-    assert_eq!((held.size, held.metadata), (500, metadata("0100755")));
+    let mut want = metadata("0100755");
+    want.insert("other".into(), "stays".into());
+    assert_eq!((held.size, &held.metadata), (500, &want));
+    let headers = fake.store.lock().metadata["pre/a b"].clone();
+    for (name, value) in web {
+        assert_eq!(headers[name], value);
+    }
+    // A read tells them too.
+    let bounds = ReadBounds {
+        timeout: Duration::from_secs(5),
+        deadline: None,
+    };
+    let mut read = origin.read_range("a b", 0, 10, bounds).await.unwrap();
+    assert_eq!(read.metadata(), want);
+    assert_eq!(read.collect().await.unwrap(), body[..10]);
     // Another object by now, or none.
     let other = Some("\"other\"");
     for key in ["a b", "none"] {
         let changed = origin
-            .replace_metadata(key, other, &metadata("0100644"), WriteCondition::Always)
+            .change_metadata(key, other, &metadata("0100644"), WriteCondition::Always)
             .await;
         assert_eq!(changed.unwrap(), WriteOutcome::Refused);
     }

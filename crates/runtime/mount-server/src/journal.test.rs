@@ -15,6 +15,10 @@ fn upload(blob: u64) -> Entry {
         etag: Some("\"tag\"".into()),
         after: None,
         moved: false,
+        stated: Stated {
+            mode: Some(0o750),
+            ..Stated::default()
+        },
     }
 }
 
@@ -50,7 +54,11 @@ fn the_last_line_of_a_key_is_its_entry_and_an_empty_journal_is_no_file() {
         assert_eq!(&owes(dir.path()), &*entries);
     };
     set(&mut entries, "a", Some(upload(1)));
-    set(&mut entries, "b/", Some(Entry::Marker));
+    let marker = Entry::Marker {
+        from: Some("old/".into()),
+        stated: Stated::default(),
+    };
+    set(&mut entries, "b/", Some(marker));
     let delete = Entry::Delete {
         etag: None,
         after: Some(1),

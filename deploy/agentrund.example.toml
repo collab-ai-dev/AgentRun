@@ -616,8 +616,11 @@ server = "/opt/agentrun/bin/mount-server"
 endpoint = "https://s3.eu-west.example.net"
 region = "eu-west"
 cache_max_bytes = 1073741824
-# The mode of the files a store holds, which keeps none (0o666); 0o777 for volumes of programs.
+# The mode of a file whose object says none (0o666); 0o777 for volumes of programs.
 # file_mode = 0o777
+# Whether the metadata of an object keep its file's mode, owner and times, and links (true). Each
+# file's first use reads them: false saves that for large volumes of data.
+# keep_attributes = false
 
 [artifact_storage]
 root = "/srv/agentrun/artifacts"

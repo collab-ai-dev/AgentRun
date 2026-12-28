@@ -143,6 +143,13 @@ impl FakeS3 {
         self.store(key, bytes.to_vec(), "", metadata.collect());
     }
 
+    /// Has an object be stored `seconds` after 1970.
+    pub fn date(&self, key: &str, seconds: u64) {
+        if let Some(object) = self.objects.lock().get_mut(key) {
+            object.modified = seconds;
+        }
+    }
+
     /// The metadata of an object.
     pub fn metadata(&self, key: &str) -> Option<Metadata> {
         let objects = self.objects.lock();
@@ -360,6 +367,12 @@ impl FakeS3 {
                 else {
                     return error(404, "NoSuchKey");
                 };
+                let at = jiff::Timestamp::from_second(*modified as i64).unwrap();
+                let at = at.strftime("%a, %d %b %Y %H:%M:%S GMT");
+                let mut said = format!("etag: {etag}\r\nlast-modified: {at}\r\n");
+                for (name, value) in metadata {
+                    said.push_str(&format!("x-amz-meta-{name}: {value}\r\n"));
+                }
                 match headers.get("range").and_then(|r| r.strip_prefix("bytes=")) {
                     Some(range) => {
                         let (first, last) = range.split_once('-').unwrap();
@@ -370,21 +383,13 @@ impl FakeS3 {
                         (
                             206,
                             format!(
-                                "etag: {etag}\r\ncontent-range: bytes {first}-{last}/{}\r\n",
+                                "{said}content-range: bytes {first}-{last}/{}\r\n",
                                 bytes.len()
                             ),
                             bytes[first..=last].to_vec(),
                         )
                     }
-                    None => {
-                        let at = jiff::Timestamp::from_second(*modified as i64).unwrap();
-                        let at = at.strftime("%a, %d %b %Y %H:%M:%S GMT");
-                        let mut headers = format!("etag: {etag}\r\nlast-modified: {at}\r\n");
-                        for (name, value) in metadata {
-                            headers.push_str(&format!("x-amz-meta-{name}: {value}\r\n"));
-                        }
-                        (200, headers, bytes.clone())
-                    }
+                    None => (200, said, bytes.clone()),
                 }
             }
             "PUT" => {

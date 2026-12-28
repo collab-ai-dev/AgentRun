@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::log::{self, Log};
+use crate::stated::Stated;
 
 /// The journal's name in a session's cache.
 pub const FILE: &str = "journal.log";
@@ -51,6 +52,10 @@ pub enum Entry {
         /// The store holds the file's bytes only under a key the file was renamed from.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         moved: bool,
+        /// The file's mode and owner, and the times that a client gave it. What this leaves out
+        /// its object says.
+        #[serde(default)]
+        stated: Stated,
     },
     /// An object to delete.
     Delete {
@@ -67,7 +72,14 @@ pub enum Entry {
         absent: bool,
     },
     /// A directory's marker to store.
-    Marker,
+    Marker {
+        /// The marker whose metadata say what `stated` leaves out: the directory's own, under the
+        /// name that it had.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default)]
+        stated: Stated,
+    },
 }
 
 /// What each key owes, in key order.
