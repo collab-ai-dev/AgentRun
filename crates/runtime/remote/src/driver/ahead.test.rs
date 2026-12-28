@@ -412,6 +412,25 @@ fn a_close_leaves_the_kept_devices_and_the_next_process_stops_them() {
 }
 
 #[test]
+fn a_release_waits_for_the_devices_that_a_gone_process_left() {
+    let mut node = Node::new();
+    let ahead = open(&node, 2);
+    until("two devices are started", || ahead.ahead.kept(MEMORY) == 2);
+    ahead.close();
+    drop(ahead);
+    let left = records(&node);
+    assert_eq!(left.len(), 2);
+    node.restart();
+    // Killed, started and released at once: when the release answers, nothing is left.
+    let next = open(&node, 0);
+    next.ahead.release();
+    assert!(left.iter().all(|&dev_id| !node.kernel.holds(dev_id)));
+    assert!(records(&node).is_empty());
+    assert!(next.ahead.unswept().is_empty());
+    next.close();
+}
+
+#[test]
 fn a_node_that_keeps_no_kind_still_stops_what_a_gone_process_started_ahead() {
     let mut node = Node::new();
     assert!(
