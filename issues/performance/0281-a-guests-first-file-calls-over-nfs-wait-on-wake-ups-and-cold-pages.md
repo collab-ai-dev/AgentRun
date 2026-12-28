@@ -74,13 +74,13 @@ Measured and left as it is:
 
 ## Acceptance criteria
 
-- [ ] A bench without a VM mounts both NFS servers with the kernel's client and reports each case's median and 90th percentile, its calls by procedure and the servers' processor time; two equal runs state its noise. The egress worker's export server has it: the ignored test `what_a_kernel_clients_first_calls_cost`. The mount server has none.
+- [x] A bench without a VM mounts both NFS servers with the kernel's client and reports each case's median and 90th percentile, its calls by procedure and the servers' processor time; two equal runs state its noise. The egress worker's export server has the ignored test `what_a_kernel_clients_first_calls_cost`, the mount server `what_a_kernel_clients_calls_cost`.
 - [ ] The same cases run in a guest, with and without the sentry, on a host that nobody shares.
 - [x] Each item of the first analysis is built with its gain, or closed with its number.
 
 ## References
 
-- `docs/provenance.md`, M-380 to M-385.
+- `docs/provenance.md`, M-380 to M-386.
 - `crates/runtime/egress/src/exports.rs`, `ExportService::answer_held`.
 - `crates/guest/linux-agent/src/start.rs`, `UEVENT_HELPER` and `PATTERNS_AFTER`.
 - `r2.live-mounts.first-mount` of the acceptance suite.

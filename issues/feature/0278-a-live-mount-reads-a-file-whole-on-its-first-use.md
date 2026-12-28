@@ -3,11 +3,11 @@ id: 278
 title: "A live mount fetches a whole file at its first read or write"
 type: feature
 labels: [type/feature, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-28
-closed: null
+closed: 2026-12-28
 milestone: none
-resolution: null
+resolution: "fixed: the cache holds parts of a file, and a read or a write fetches those it needs"
 ---
 
 ## Summary
@@ -33,11 +33,12 @@ A sparse cache file with a map of the parts it holds. A read fetches the parts i
 
 ## Acceptance criteria
 
-- [ ] The first 4 KiB of a 10 GiB object arrive after one request of at most 1 MiB.
-- [ ] A file whose object changes between two parts never shows parts of two versions.
-- [ ] A sequential read of 1 GiB is no slower than today.
+- [x] The first 4 KiB of a 10 GiB object arrive after one request of at most 1 MiB.
+- [x] A file whose object changes between two parts never shows parts of two versions.
+- [x] A sequential read of 1 GiB is no slower than today: 1.34 and 1.39 s from the store, against 1.48 and 1.60 s (M-386).
 
 ## References
 
 - `docs/node/mounts.md`, section "The mount server".
-- `crates/runtime/mount-server/src/volume.rs`, `Volume::fetch`.
+- `crates/runtime/mount-server/src/volume/fetch.rs`, and its tests.
+- `docs/provenance.md`, M-386.

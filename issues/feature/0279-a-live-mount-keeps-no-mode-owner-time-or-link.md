@@ -3,11 +3,11 @@ id: 279
 title: "A live mount keeps no mode, owner, time or link past its server"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-28
-closed: null
+closed: 2026-12-28
 milestone: none
-resolution: null
+resolution: "fixed: an object's metadata says mode, owner and times, and a symbolic link is an object"
 ---
 
 ## Summary
@@ -33,8 +33,8 @@ Keep mode, owner and time in the object's metadata, sent with each upload; send 
 
 ## Acceptance criteria
 
-- [ ] After `chmod 0750`, `touch -d`, `ln -s`, a pause and a resume on another node, `stat` and `readlink` answer the same.
-- [ ] A program that writes the objects itself sees names that other tools use for them.
+- [x] After `chmod 0750`, `touch -d`, `ln -s`, a pause and a resume on another node, `stat` and `readlink` answer the same.
+- [x] A program that writes the objects itself sees names that other tools use for them.
 
 ## References
 

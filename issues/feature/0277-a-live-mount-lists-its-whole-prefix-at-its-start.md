@@ -3,11 +3,11 @@ id: 277
 title: "A live mount lists its whole prefix before it serves"
 type: feature
 labels: [type/feature, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-28
-closed: null
+closed: 2026-12-28
 milestone: none
-resolution: null
+resolution: "fixed: a mount starts with two requests at most, lists a directory at its first use and forgets what nobody asks for"
 ---
 
 ## Summary
@@ -34,8 +34,8 @@ Start with one request that proves the endpoint, the bucket and the credential. 
 
 ## Acceptance criteria
 
-- [ ] A mount of a prefix with 1,000,000 objects is ready after at most two requests to the store.
-- [ ] A rename and a removal of a directory that was never listed do what they do for one that was.
+- [x] A mount of a prefix with 1,000,000 objects is ready after at most two requests to the store.
+- [x] A rename and a removal of a directory that was never listed do what they do for one that was.
 
 ## References
 

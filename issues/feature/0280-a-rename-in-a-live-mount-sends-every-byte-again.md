@@ -3,11 +3,11 @@ id: 280
 title: "A rename in a live mount sends every byte of the file to the store again"
 type: feature
 labels: [type/feature, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-28
-closed: null
+closed: 2026-12-28
 milestone: none
-resolution: null
+resolution: "fixed: the store copies what is renamed, and the names change before a byte moves"
 ---
 
 ## Summary
@@ -34,9 +34,9 @@ Copy in the store (`CopyObject`, `UploadPartCopy` above 5 GiB) under the conditi
 
 ## Acceptance criteria
 
-- [ ] A rename of an uncached file of 1 GiB moves no byte of it through the node.
-- [ ] A directory larger than the cache is moved.
-- [ ] A rename right after an upload in doubt leaves one name.
+- [x] A rename of an uncached file of 1 GiB moves no byte of it through the node.
+- [x] A directory larger than the cache is moved.
+- [x] A rename right after an upload in doubt leaves one name.
 
 ## References
 
