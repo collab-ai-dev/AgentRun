@@ -496,6 +496,41 @@ fn remove_aliases(vm: &VmDir, writer: &Named) -> Result<()> {
     Ok(())
 }
 
+/// The sealed deltas of `drive`'s chain, as its names give them, that the process `pid` does not
+/// have open: after a cut, the files that the VMM's engine did not take. An engine that cannot
+/// stand on the names goes on with the list that it had and says nothing, so each such cut
+/// brings its chain nearer to the limit and a fold frees nothing. Counted where any is named.
+/// None where the files of the process cannot be read.
+#[cfg(target_os = "linux")]
+pub fn not_taken(drive: &Drive, pid: u32) -> Result<Option<Vec<String>>> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Ok(None);
+    };
+    let open: std::collections::HashSet<(u64, u64)> = entries
+        .flatten()
+        .filter_map(|entry| fs::metadata(entry.path()).ok())
+        .map(|meta| (meta.dev(), meta.ino()))
+        .collect();
+    let chain = drive.chain()?;
+    let missing: Vec<String> = chain
+        .sealed()
+        .iter()
+        .filter(|delta| !open.contains(&(delta.device, delta.inode)))
+        .map(|delta| delta.name.clone())
+        .collect();
+    if !missing.is_empty() {
+        crate::METRICS.rebase_missed();
+    }
+    Ok(Some(missing))
+}
+
+/// The sealed deltas that a process does not have open: only Linux shows the files of another
+/// process.
+#[cfg(not(target_os = "linux"))]
+pub fn not_taken(_drive: &Drive, _pid: u32) -> Result<Option<Vec<String>>> {
+    Ok(None)
+}
+
 /// What the seal of the old writer `writer` says of `file`, where no VMM holds the drive and
 /// the node seals the writer itself at the move: the old writer is served until it is sealed,
 /// and the next one from then on.

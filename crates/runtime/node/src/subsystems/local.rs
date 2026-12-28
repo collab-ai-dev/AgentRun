@@ -2777,7 +2777,7 @@ impl LocalAssembly {
             DiskFate::Cut => {
                 if fs::symlink_metadata(vm.file(head)).is_err() {
                     ensure_parent_index(drive).map_err(chain_error("index a drive's parent"))?;
-                    Cut::run(drive, head, false, &mut updater)
+                    Cut::run(drive, head, true, &mut updater)
                         .map_err(chain_error("cut a drive"))?;
                 }
                 let below = DiskChain::from_head(vm.path(), head)

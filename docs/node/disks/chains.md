@@ -290,13 +290,20 @@ depth:
 under the name of the newest delta it folds, and removes the other names. So the VM's chain is the
 hold's, file for file, and the index the capture writes names those files.
 
-2. The child writer of the next cut is created with `rebase = 1`. At its switch, the engine walks the
+2. Before each cut the driver builds the parent's index again where it no longer names the files its
+names give, and shares every file of the chain directory that is not a writer with the VMM's group: a fold
+and an index that the node placed while the guest ran are its own, and a VMM that cannot read them stands on
+what it read before. The child writer of the next cut is created with `rebase = 1`. At its switch, the engine walks the
 chain below its parent by the names its headers give. Where the names give the files the engine
 stands on, it stands on them as before. Where they give folds, it stands on those, with the
 owners of the chain index beside the newest of them, which must name them by inode.
 
 3. At a switch to a child without the rebase mark, the engine stands on the sealed writer and on each
-ancestor it read before, from a map in its own memory.
+ancestor it read before, from a map in its own memory. An engine that cannot stand on the files the names give
+(no index, an index that names other files, a file it may not open) does the same and says nothing: the node
+looks at the VMM's open files after the cut, counts such a cut
+(`agentrun_node_drive_rebases_missed_total`) and names the files the engine did not take. Each of them brings
+the chain nearer to the depth limit, and the folds free nothing while the VM runs.
 
 A file whose name went stays readable to the engine that holds it open until its next switch: the
 filesystem frees it with its last descriptor. Every reader checks an index against the files its

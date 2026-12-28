@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_chains::names::{hold_of_checkpoint, next_writer_name, sealed_name};
 use agentrun_chains::{
-    Cut, Drive, DriveUpdater, Served, Settled, VmDir, Writer, ensure_parent_index,
+    Cut, Drive, DriveUpdater, Served, Settled, VmDir, Writer, ensure_parent_index, not_taken,
     served_by_process, settle,
 };
 use agentrun_cow::{DirtySet, DirtySlot, DriveUpdate};
@@ -171,6 +171,47 @@ fn delta_drives(inner: &VmInner, description: &VmDescription) -> Vec<DeltaDrive>
             })
         })
         .collect()
+}
+
+/// Shares with the VMM's group every file of `drive`'s chain directory that is not a writer: at
+/// a cut the engine stands again on the files that the chain's names give, and the folds and the
+/// index that the node placed there while the guest ran are its own, which no VMM may read.
+/// A file that cannot be shared is logged; the cut then adds a layer and goes on.
+fn share_chain_files(host: &Arc<dyn VmmHost>, inner: &VmInner, drive: &DeltaDrive) {
+    let dir = drive.chain_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let writer = fs::canonicalize(drive.drive.link()).ok();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if regular
+            && Some(&path) != writer.as_ref()
+            && let Err(error) = host.share(&path)
+        {
+            tracing::warn!(
+                backend_id = %inner.backend_id,
+                path = %path.display(),
+                %error,
+                "a file of a drive's chain was not shared with the VMM; its cut adds a layer to the engine's chain"
+            );
+        }
+    }
+}
+
+/// Logs the files of `drive`'s chain that the VMM's engine did not take at a cut.
+fn note_taken(inner: &VmInner, drive: &DeltaDrive) {
+    if let Ok(Some(missing)) = not_taken(&drive.drive, inner.process.pid())
+        && !missing.is_empty()
+    {
+        tracing::warn!(
+            backend_id = %inner.backend_id,
+            drive = drive.slot.index,
+            ?missing,
+            "the VMM's engine did not take the files that the chain names after a cut; it reads its old list"
+        );
+    }
 }
 
 fn is_delta(path: &Path) -> bool {
@@ -576,10 +617,26 @@ impl FirecrackerDriver {
             );
             let result = match form {
                 CaptureForm::Resumes => {
+                    // The engine stands on the files that the chain's names give only where the
+                    // parent's index names them: it is built again where the capture before this
+                    // one left folds in the VM's directory.
+                    share_chain_files(&self.host, inner, drive);
+                    if let Err(error) = ensure_parent_index(&drive.drive) {
+                        tracing::warn!(
+                            backend_id = %inner.backend_id,
+                            drive = drive.slot.index,
+                            %error,
+                            "a drive's parent index was not built; its cut adds a layer to the engine's chain"
+                        );
+                    }
                     // A sealed delta is named for its hold: the checkpoint directory's name.
                     let hold = hold_of_checkpoint(request.dir).unwrap_or_else(|| name.clone());
                     let name = sealed_name(&hold, drive.drive.index(), None);
-                    Cut::run(&drive.drive, &name, false, &mut updater).map(|cut| cut.sealed)
+                    // The next writer has the engine look the chain up again by its names: an
+                    // engine that only adds to its own list is full after 31 cuts.
+                    Cut::run(&drive.drive, &name, true, &mut updater)
+                        .inspect(|_| note_taken(inner, drive))
+                        .map(|cut| cut.sealed)
                 }
                 CaptureForm::Ends | CaptureForm::Held => {
                     match drive.drive.seal_in_place(&mut updater) {
@@ -1108,7 +1165,7 @@ impl FirecrackerDriver {
         for drive in sealed {
             let index = u32::try_from(drive.index).unwrap_or(u32::MAX);
             let child = next_writer_name(&drive.chain_dir, index);
-            Writer::create_child(&drive.chain_dir, &child, &drive.writer, false).map_err(
+            Writer::create_child(&drive.chain_dir, &child, &drive.writer, true).map_err(
                 |error| {
                     chain_error(
                         operation,
@@ -1261,6 +1318,14 @@ impl FirecrackerDriver {
                 "the root is not a local delta",
             ));
         };
+        share_chain_files(&self.host, inner, &root);
+        if let Err(error) = ensure_parent_index(&root.drive) {
+            tracing::warn!(
+                backend_id = %inner.backend_id,
+                %error,
+                "the root's parent index was not built; its cut adds a layer to the engine's chain"
+            );
+        }
         let name = sealed_name(&format!("cut-{op}"), root.drive.index(), None);
         let mut updater = root.updater(
             inner.api(),
@@ -1269,9 +1334,10 @@ impl FirecrackerDriver {
             inner.account,
             inner.process.pid(),
         );
-        let cut = Cut::run(&root.drive, &name, false, &mut updater).map_err(|error| {
+        let cut = Cut::run(&root.drive, &name, true, &mut updater).map_err(|error| {
             chain_error(operation, Disposition::Indeterminate, "cut the root", error)
         })?;
+        note_taken(inner, &root);
         let path = |name: &str| {
             HostPath::from_path(&root.chain_dir().join(name))
                 .map_err(|error| DriverError::unsupported(operation, error.to_string()))

@@ -384,7 +384,7 @@ fn open_base(
             Ok(factory.wrap(file, FileRole::Base))
         }
         ParentKind::DeviceDescriptor => {
-            let descriptor = read_descriptor(&path)?;
+            let descriptor = read_descriptor(&path, factory)?;
             ensure!(
                 descriptor.size == size,
                 FileSnafu {
@@ -413,13 +413,15 @@ fn open_base(
     }
 }
 
-/// Reads a device descriptor's fixed header and name, never its metadata.
-fn read_descriptor(path: &Path) -> Result<DeviceDescriptor> {
-    use std::os::unix::fs::FileExt;
+/// Reads a device descriptor's fixed header and name, never its metadata, through the engine's
+/// own I/O: a switch that stands on the chain's names again reads it on the thread of a queue,
+/// whose system call filter names the ring's calls and no positional read.
+fn read_descriptor(path: &Path, factory: &dyn IoFactory) -> Result<DeviceDescriptor> {
     let file = File::open(path).context(PathIoSnafu {
         op: "open the device descriptor",
         path,
     })?;
+    let file = factory.wrap(file, FileRole::Layer);
     let mut bytes = vec![0u8; DEVICE_HEADER + MAX_DEVICE_NAME];
     let mut read = 0;
     while read < bytes.len() {

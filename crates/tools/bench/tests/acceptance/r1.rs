@@ -81,6 +81,12 @@ pub fn catalog() -> Vec<Scenario> {
             lifecycle_capture_again,
         ),
         Scenario::run(
+            "r1.lifecycle.many-snapshots",
+            "R1",
+            "Past the chain's depth: 35 snapshots of one running guest, each cutting its disk",
+            lifecycle_many_snapshots,
+        ),
+        Scenario::run(
             "r1.lifecycle.rollback",
             "R1",
             "A rollback to a snapshot runs a new execution",
@@ -633,6 +639,43 @@ fn lifecycle_capture_again() -> Outcome {
             .await
             .ctx("rollback to the first snapshot")?;
         marked(&client, &id, "one", "after the rollback").await?;
+        Ok(())
+    })
+}
+
+/// How many snapshots of one running guest the depth scenario takes: past the 31 sealed deltas
+/// that one chain holds, so that a cut which does not fold would be refused.
+const MANY_SNAPSHOTS: usize = 35;
+
+fn lifecycle_many_snapshots() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        for n in 0..MANY_SNAPSHOTS {
+            mark(&client, &id, &format!("s{n}")).await?;
+            snapshot(&client, &id)
+                .await
+                .map_err(|e| format!("snapshot {n}: {e}"))?;
+            marked(
+                &client,
+                &id,
+                &format!("s{n}"),
+                &format!("after snapshot {n}"),
+            )
+            .await?;
+        }
+        let read = client.get_sandbox(&id).await.ctx("get")?;
+        ensure!(
+            state(&read) == "running",
+            "the source answers `{}` after {MANY_SNAPSHOTS} snapshots",
+            state(&read)
+        );
+        let (code, out) = exec(&client, &id, &["/bin/echo", "on"]).await?;
+        ensure!(
+            code == 0 && (out == "on\n" || !crate::real::is_real()),
+            "the guest answered {code} {out:?} after {MANY_SNAPSHOTS} snapshots"
+        );
         Ok(())
     })
 }
