@@ -385,13 +385,17 @@ none of it and stores none: a change holds until the server ends, and symbolic l
 
 Looks run beside each other and ahead of a program, so that it waits for few of them:
 
-| The program | What is looked at ahead of it, 32 at once |
+| The program | What is looked at ahead of it, 64 at once |
 |---|---|
 | Lists a directory with the kinds (`READDIRPLUS`) | Its first 64 entries |
-| Goes from directory to directory (`find`) | The entries of the directories after it, 64 at a time |
+| Goes from directory to directory (`find`) | The entries of the directories after it, up to 128 of them |
 | Looks at the entries in the order of the listing (`ls -l`) | The next 64 |
 | Looks at them in another order (`cat *`, by the names) | Up to four others beside each of its own, from the eighth on |
 | Reads the files that it looks at | The same entries, and the bytes of those of at most 64 KiB with them |
+
+Over a store that answers after 10 ms, a session is there after 37 ms beside 30,000 other objects, 300 small files are
+read in 209 ms, and a first walk through 300 directories with 900 small files takes 0.7 to 0.8 s, most of it for the
+looks (M-386).
 
 ### The listings
 

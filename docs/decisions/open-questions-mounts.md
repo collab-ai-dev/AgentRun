@@ -166,6 +166,10 @@ taken**: `READDIRPLUS` leaves the attributes and the handle out of such an entry
 those a program wants. Where the kind is sure all the same, the entry has attributes without a handle: the Linux client takes the kind
 of them and nothing else, so a program that walks a tree needs no look at a large file or a directory.
 
+A walk through small files still waited for one look after the other. The first 64 entries of a directory that is listed with the
+kinds are looked at now, beside each other, and those of the directories after it. An `ls` of a directory with small files then costs
+the store up to 64 requests, once; a provider with `keep_attributes = false` sends none.
+
 ### Which request finds what is in a directory
 
 A listing with a delimiter shows a directory's own entries, and one without it everything below. **Reading taken**: the first use of a

@@ -26,11 +26,15 @@ use crate::store::{Metadata, Store};
 const SMALL: u64 = 64 << 10;
 
 /// The looks of a volume in flight that no call waits for yet.
-pub(super) const LOOKS: usize = 32;
+pub(super) const LOOKS: usize = 64;
 
 /// The entries that are looked at ahead of a client that goes through a directory in its order.
 const AHEAD_FIRST: usize = 4;
 const AHEAD_MOST: usize = 64;
+
+/// The looks that wait or are in flight for a client that goes from directory to directory, at most:
+/// while the first of them end, the next ones begin.
+const LOOKS_AHEAD: usize = 2 * LOOKS;
 
 /// A client that goes through one in another order, that of the names for example, has one more
 /// entry looked at beside each of its own for this many of them, up to the most.
@@ -156,16 +160,18 @@ impl State {
         self.nodes.get(&id).is_some_and(Node::is_dir)
     }
 
-    /// Adds to `next` the entries of directory `dir` that are to be looked at, until it has as
-    /// many as are looked at ahead; answers the last entry that it came to.
+    /// Adds to `next` the first entries of directory `dir` that are to be looked at; answers the
+    /// last entry that it came to.
     fn unknown_of(&self, dir: u64, next: &mut Vec<u64>) -> u64 {
+        let most = next.len() + AHEAD_MOST;
         let mut last = 0;
         for at in self.after(dir, 0).take(OVER) {
-            if next.len() == AHEAD_MOST {
+            if next.len() >= most {
                 break;
             }
             last = at;
-            if self.nodes.get(&at).is_some_and(|node| !node.is_known()) {
+            let is_unknown = self.nodes.get(&at).is_some_and(|node| !node.is_known());
+            if is_unknown && !self.looks.contains_key(&at) {
                 next.push(at);
             }
         }
@@ -478,22 +484,18 @@ impl Volume {
         walk.at = dir;
         walk.edge = walk.edge.max(dir);
         if goes_on.is_some() {
-            let ahead = state.after(parent, dir).take_while(|at| *at <= walk.edge);
-            let mut ahead = ahead.filter(|at| state.is_dir(*at)).count();
-            if ahead <= walk.width / 2 {
-                walk.width = (walk.width * 2).clamp(AHEAD_FIRST, AHEAD_MOST);
-                for at in state.after(parent, walk.edge).take(OVER) {
-                    if state.is_dir(at) {
-                        let is_listed = state.nodes.get(&at).is_some_and(Node::is_listed);
-                        // One that is not listed yet is come to again.
-                        if !is_listed || ahead == walk.width || next.len() == AHEAD_MOST {
-                            break;
-                        }
-                        ahead += 1;
-                        state.unknown_of(at, next);
+            walk.width = (walk.width * 2).clamp(2 * AHEAD_FIRST, LOOKS_AHEAD);
+            let most = walk.width.saturating_sub(state.looks.len());
+            for at in state.after(parent, walk.edge).take(OVER) {
+                if state.is_dir(at) {
+                    let is_listed = state.nodes.get(&at).is_some_and(Node::is_listed);
+                    // One that is not listed yet is come to again.
+                    if !is_listed || next.len() >= most {
+                        break;
                     }
-                    walk.edge = at;
+                    state.unknown_of(at, next);
                 }
+                walk.edge = at;
             }
         }
         state.keep_walk(parent, Way::List, walk);
