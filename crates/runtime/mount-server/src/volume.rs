@@ -908,6 +908,10 @@ impl Volume {
         self.list(dir, Want::All).await?;
         let state = self.state.lock();
         let node = state.nodes.get(&dir).ok_or(Status::Stale)?;
+        if !node.is_listed() {
+            // It was forgotten since.
+            return Err(Status::Jukebox);
+        }
         let entry = |cookie: u64, id: u64, name: &str| {
             let node = state.nodes.get(&id)?;
             Some(DirEntry {
@@ -1368,8 +1372,12 @@ impl Volume {
         if node.kind != Kind::Dir {
             return Err(Status::NotDir);
         }
-        if !node.is_listed() || !node.children.is_empty() {
+        if !node.children.is_empty() {
             return Err(Status::NotEmpty);
+        }
+        if !node.is_listed() {
+            // It was forgotten since.
+            return Err(Status::Jukebox);
         }
         self.remove_node(&mut state, dir, id)
     }
@@ -1418,9 +1426,9 @@ impl Volume {
             match (is_dir, target.is_dir()) {
                 (false, true) => return Err(Status::IsDir),
                 (true, false) => return Err(Status::NotDir),
-                (true, true) if !target.is_listed() || !target.children.is_empty() => {
-                    return Err(Status::NotEmpty);
-                }
+                (true, true) if !target.children.is_empty() => return Err(Status::NotEmpty),
+                // It was forgotten since.
+                (true, true) if !target.is_listed() => return Err(Status::Jukebox),
                 _ => {}
             }
         }

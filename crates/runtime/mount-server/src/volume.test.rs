@@ -1693,6 +1693,218 @@ enum Looks {
     Nothing,
 }
 
+/// A program with a directory of the volume to itself, and what a plain directory would hold.
+struct Program {
+    volume: Volume,
+    /// The path of its directory, empty or with its `/`.
+    base: String,
+    model: Model,
+    modes: Modes,
+    /// Nothing else happens in the volume: a call is never told to come again.
+    is_alone: bool,
+}
+
+const NEW_FILE: (Kind, u32) = (Kind::File, FILE_MODE);
+
+impl Program {
+    async fn at(&self, name: &str) -> Answer<u64> {
+        at(&self.volume, &format!("{}{name}", self.base)).await
+    }
+
+    async fn dir_of(&self, name: &str) -> Answer<u64> {
+        self.at(parent_of(name)).await
+    }
+
+    /// Makes `call` as a client does: again where it is told to, and with a path that it looks up
+    /// anew where what it had is stale.
+    async fn call<T>(&self, call: impl AsyncFn() -> Answer<T>) -> Answer<T> {
+        for _ in 0..if self.is_alone { 0 } else { 100 } {
+            match call().await {
+                Err(Status::Jukebox | Status::Stale) => {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+                done => return done,
+            }
+        }
+        call().await
+    }
+
+    /// Does `step` on the volume and on the plain directory; `false` where it is not a program's.
+    async fn does(&mut self, step: &Step) -> bool {
+        let name = |n: u8| NAMES[usize::from(n)];
+        let last = |n: &'static str| n.rsplit('/').next().unwrap();
+        let volume = self.volume.clone();
+        match step.clone() {
+            Step::Write(n, at, bytes) => {
+                let n = name(n);
+                let is_other = self.modes.get(n).is_some_and(|(k, _)| *k != Kind::File);
+                if !has_parent(&self.model, n) || is_other {
+                    return true;
+                }
+                let done = self.call(async || {
+                    let dir = self.dir_of(n).await?;
+                    let how = CreateHow::Unchecked(set());
+                    let id = volume.create(dir, last(n), how, ROOT_CALLER).await?;
+                    volume.write(id, u64::from(at), &bytes).await
+                });
+                done.await.unwrap();
+                self.modes.entry(n.into()).or_insert(NEW_FILE);
+                let held = self.model.entry(n.into()).or_insert(Some(vec![]));
+                let held = held.as_mut().unwrap();
+                let end = usize::from(at) + bytes.len();
+                held.resize(held.len().max(end), 0);
+                held[usize::from(at)..end].copy_from_slice(&bytes);
+            }
+            Step::Cut(n, size) => {
+                let n = name(n);
+                if self.modes.get(n).is_some_and(|(k, _)| *k == Kind::File) {
+                    let done = self.call(async || {
+                        let id = self.at(n).await?;
+                        volume.set_attributes(id, cut_to(size.into()), None).await
+                    });
+                    done.await.unwrap();
+                    let held = self.model.get_mut(n).unwrap().as_mut().unwrap();
+                    held.resize(usize::from(size), 0);
+                }
+            }
+            Step::Remove(n) => {
+                let n = name(n);
+                if has_parent(&self.model, n) {
+                    let is_file = matches!(self.model.get(n), Some(Some(_)));
+                    let done =
+                        self.call(async || volume.remove(self.dir_of(n).await?, last(n)).await);
+                    let done = done.await;
+                    assert_eq!(done.is_ok(), is_file, "{done:?}");
+                    if is_file {
+                        self.model.remove(n);
+                        self.modes.remove(n);
+                    }
+                }
+            }
+            Step::MakeDir(_) | Step::MakeLink(..) => {
+                let (n, to) = match step {
+                    Step::MakeLink(n, to) => (name(*n), Some(to)),
+                    Step::MakeDir(n) => (name(*n), None),
+                    _ => unreachable!(),
+                };
+                if has_parent(&self.model, n) {
+                    let fits = !self.model.contains_key(n);
+                    let made = self.call(async || {
+                        let dir = self.dir_of(n).await?;
+                        match to {
+                            Some(to) => volume.symlink(dir, last(n), to, set(), ROOT_CALLER).await,
+                            None => volume.mkdir(dir, last(n), set(), ROOT_CALLER).await,
+                        }
+                    });
+                    let made = made.await;
+                    assert_eq!(made.is_ok(), fits, "{made:?}");
+                    if fits {
+                        let mode = match to {
+                            Some(_) => (Kind::Link, LINK_MODE),
+                            None => (Kind::Dir, DIR_MODE),
+                        };
+                        self.model.insert(n.into(), to.cloned());
+                        self.modes.insert(n.into(), mode);
+                    }
+                }
+            }
+            Step::State(n, mode) => {
+                let n = name(n);
+                if self.modes.contains_key(n) {
+                    let mode = u32::from(mode);
+                    let new = SetAttributes {
+                        mode: Some(mode),
+                        uid: Some(mode),
+                        gid: Some(mode + 1),
+                        ..set()
+                    };
+                    let done = self.call(async || {
+                        let id = self.at(n).await?;
+                        volume.set_attributes(id, new, None).await
+                    });
+                    done.await.unwrap();
+                    self.modes.get_mut(n).unwrap().1 = mode;
+                }
+            }
+            Step::RemoveDir(n) => {
+                let n = name(n);
+                if has_parent(&self.model, n) {
+                    let fits = is_empty_dir(&self.model, n);
+                    let done =
+                        self.call(async || volume.rmdir(self.dir_of(n).await?, last(n)).await);
+                    let done = done.await;
+                    assert_eq!(done.is_ok(), fits, "{done:?}");
+                    if fits {
+                        self.model.remove(n);
+                        self.modes.remove(n);
+                    }
+                }
+            }
+            Step::Rename(from, to) => {
+                let (from, to) = (name(from), name(to));
+                if has_parent(&self.model, from) && has_parent(&self.model, to) {
+                    let moved = self.call(async || {
+                        let (from_dir, to_dir) = (self.dir_of(from).await?, self.dir_of(to).await?);
+                        volume.rename(from_dir, last(from), to_dir, last(to)).await
+                    });
+                    let moved = moved.await;
+                    let fits = renamed(&mut self.model, &mut self.modes, from, to);
+                    assert_eq!(moved.is_ok(), fits, "{moved:?}");
+                }
+            }
+            Step::Read(_) | Step::ReadAt(..) => {
+                let (n, from, count) = match step {
+                    Step::Read(n) => (name(*n), 0, u16::MAX),
+                    Step::ReadAt(n, from, count) => (name(*n), *from, *count),
+                    _ => unreachable!(),
+                };
+                if let Some(Some(held)) = self.model.get(n) {
+                    let read = self.call(async || {
+                        let id = self.at(n).await?;
+                        volume.read(id, from.into(), count.into()).await
+                    });
+                    let to = usize::from(from).saturating_add(count.into());
+                    let want = &held[usize::from(from).min(held.len())..to.min(held.len())];
+                    assert_eq!(read.await.unwrap(), (want.to_vec(), to >= held.len()));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Whether the volume shows the names, the sizes and the kinds that the plain directory has.
+    async fn is_shown(&self) -> Answer<BTreeMap<String, (Kind, usize)>> {
+        let mut all = BTreeMap::new();
+        let mut left = vec![(self.at("").await?, String::new())];
+        while let Some((dir, at)) = left.pop() {
+            for entry in self.volume.read_dir(dir, 2, usize::MAX).await?.0 {
+                let name = format!("{at}{}", entry.name);
+                let told = self.volume.asked(entry.id).await?;
+                if told.kind == Kind::Dir {
+                    left.push((entry.id, format!("{name}/")));
+                }
+                all.insert(name, (told.kind, told.size as usize));
+            }
+        }
+        Ok(all)
+    }
+
+    async fn compare(&self, when: &(dyn std::fmt::Debug + Sync)) {
+        let shown = self.call(async || self.is_shown().await).await.unwrap();
+        let shown = shown.into_iter().map(|(name, (kind, size))| {
+            let size = (kind != Kind::Dir).then_some(size);
+            (name, (kind, size))
+        });
+        let want = self.model.iter().map(|(name, held)| {
+            let kind = self.modes[name].0;
+            (name.clone(), (kind, held.as_ref().map(Vec::len)))
+        });
+        let (shown, want): (BTreeMap<_, _>, BTreeMap<_, _>) = (shown.collect(), want.collect());
+        assert_eq!(shown, want, "{}: after {when:?}", self.base);
+    }
+}
+
 /// Does `steps` on a volume of `sizes_of` and on a plain directory.
 async fn run(steps: Vec<Step>, sizes_of: Sizes, looks: Looks) {
     let f = Fixture::new();
@@ -1701,16 +1913,15 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, looks: Looks) {
     }
     f.s3.put("team/a", b"first");
     f.s3.put("team/d/a", b"below");
-    let mut model = Model::from([
+    let model = Model::from([
         ("a".to_owned(), Some(b"first".to_vec())),
         ("d".to_owned(), None),
         ("d/a".to_owned(), Some(b"below".to_vec())),
     ]);
-    let file = (Kind::File, FILE_MODE);
-    let mut modes = Modes::from([
-        ("a".to_owned(), file),
+    let modes = Modes::from([
+        ("a".to_owned(), NEW_FILE),
         ("d".to_owned(), (Kind::Dir, DIR_MODE)),
-        ("d/a".to_owned(), file),
+        ("d/a".to_owned(), NEW_FILE),
     ]);
     // Small enough that clean files leave it.
     let settings = || VolumeSettings {
@@ -1718,120 +1929,17 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, looks: Looks) {
         sizes: sizes_of,
         ..f.settings("cache")
     };
-    let mut volume = f.open_as(settings()).await.0;
+    let mut program = Program {
+        volume: f.open_as(settings()).await.0,
+        base: String::new(),
+        model,
+        modes,
+        is_alone: true,
+    };
     for step in steps {
+        let volume = &program.volume;
         let name = |n: u8| NAMES[usize::from(n)];
-        let dir_of = async |n: &str| at(&volume, parent_of(n)).await;
-        let last = |n: &'static str| n.rsplit('/').next().unwrap();
         match step.clone() {
-            Step::Write(n, at, bytes) => {
-                let n = name(n);
-                if !has_parent(&model, n) || modes.get(n).is_some_and(|(k, _)| *k != Kind::File) {
-                    continue;
-                }
-                modes.entry(n.into()).or_insert(file);
-                let how = CreateHow::Unchecked(set());
-                let dir = dir_of(n).await.unwrap();
-                let id = volume.create(dir, last(n), how, ROOT_CALLER).await.unwrap();
-                volume.write(id, u64::from(at), &bytes).await.unwrap();
-                let held = model.entry(n.into()).or_insert(Some(vec![]));
-                let held = held.as_mut().unwrap();
-                let end = usize::from(at) + bytes.len();
-                held.resize(held.len().max(end), 0);
-                held[usize::from(at)..end].copy_from_slice(&bytes);
-            }
-            Step::Cut(n, size) => {
-                let is_file = modes.get(name(n)).is_some_and(|(k, _)| *k == Kind::File);
-                if let Some(Some(held)) = model.get_mut(name(n)).filter(|_| is_file) {
-                    let id = at(&volume, name(n)).await.unwrap();
-                    let cut = cut_to(u64::from(size));
-                    volume.set_attributes(id, cut, None).await.unwrap();
-                    held.resize(usize::from(size), 0);
-                }
-            }
-            Step::Remove(n) => {
-                if let Ok(dir) = dir_of(name(n)).await {
-                    let is_file = matches!(model.get(name(n)), Some(Some(_)));
-                    assert_eq!(volume.remove(dir, last(name(n))).await.is_ok(), is_file);
-                    if is_file {
-                        model.remove(name(n));
-                        modes.remove(name(n));
-                    }
-                }
-            }
-            Step::MakeDir(n) => {
-                if let Ok(dir) = dir_of(name(n)).await {
-                    let fits = has_parent(&model, name(n)) && !model.contains_key(name(n));
-                    let made = volume.mkdir(dir, last(name(n)), set(), ROOT_CALLER).await;
-                    assert_eq!(made.is_ok(), fits, "{made:?}");
-                    if fits {
-                        model.insert(name(n).into(), None);
-                        modes.insert(name(n).into(), (Kind::Dir, DIR_MODE));
-                    }
-                }
-            }
-            Step::MakeLink(n, to) => {
-                if let Ok(dir) = dir_of(name(n)).await {
-                    let fits = has_parent(&model, name(n)) && !model.contains_key(name(n));
-                    let made = volume
-                        .symlink(dir, last(name(n)), &to, set(), ROOT_CALLER)
-                        .await;
-                    assert_eq!(made.is_ok(), fits, "{made:?}");
-                    if fits {
-                        model.insert(name(n).into(), Some(to));
-                        modes.insert(name(n).into(), (Kind::Link, LINK_MODE));
-                    }
-                }
-            }
-            Step::State(n, mode) => {
-                if let Some((_, held)) = modes.get_mut(name(n)) {
-                    let id = at(&volume, name(n)).await.unwrap();
-                    *held = u32::from(mode);
-                    let new = SetAttributes {
-                        mode: Some(*held),
-                        uid: Some(*held),
-                        gid: Some(*held + 1),
-                        ..set()
-                    };
-                    volume.set_attributes(id, new, None).await.unwrap();
-                }
-            }
-            Step::RemoveDir(n) => {
-                if let Ok(dir) = dir_of(name(n)).await {
-                    let fits = is_empty_dir(&model, name(n));
-                    assert_eq!(volume.rmdir(dir, last(name(n))).await.is_ok(), fits);
-                    if fits {
-                        model.remove(name(n));
-                        modes.remove(name(n));
-                    }
-                }
-            }
-            Step::Rename(from, to) => {
-                let (from, to) = (name(from), name(to));
-                if let (Ok(from_dir), Ok(to_dir)) = (dir_of(from).await, dir_of(to).await) {
-                    let moved = volume.rename(from_dir, last(from), to_dir, last(to)).await;
-                    assert_eq!(
-                        moved.is_ok(),
-                        renamed(&mut model, &mut modes, from, to),
-                        "{moved:?}"
-                    );
-                }
-            }
-            Step::Read(n) => {
-                if let Some(Some(held)) = model.get(name(n)) {
-                    let id = at(&volume, name(n)).await.unwrap();
-                    assert_eq!(&read_all(&volume, id).await, held);
-                }
-            }
-            Step::ReadAt(n, offset, count) => {
-                if let Some(Some(held)) = model.get(name(n)) {
-                    let id = at(&volume, name(n)).await.unwrap();
-                    let (from, to) = (usize::from(offset), usize::from(offset + count));
-                    let want = &held[from.min(held.len())..to.min(held.len())];
-                    let read = volume.read(id, u64::from(offset), u32::from(count));
-                    assert_eq!(read.await.unwrap(), (want.to_vec(), to >= held.len()));
-                }
-            }
             Step::Flush(all) => {
                 volume.flush(all).await;
             }
@@ -1855,33 +1963,51 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, looks: Looks) {
             Step::Forget => volume.forget_all(),
             Step::Restart => {
                 let mut before = Vec::new();
-                for name in model.keys() {
-                    let id = at(&volume, name).await.unwrap();
-                    before.push((name, volume.handle(id)));
+                for name in program.model.keys() {
+                    let id = at(volume, name).await.unwrap();
+                    before.push((name.clone(), volume.handle(id)));
                 }
+                let Program { volume, .. } = program;
                 drop(volume);
-                volume = f.open_as(settings()).await.0;
+                program = Program {
+                    volume: f.open_as(settings()).await.0,
+                    ..program
+                };
+                let volume = &program.volume;
                 // The deepest first: the server knows nothing of the way to it.
                 for (name, handle) in before.into_iter().rev() {
                     let id = volume.resolve(&handle).await;
                     let named = id.map(|id| volume.state.lock().path_of(id).unwrap());
-                    assert_eq!(named.as_ref(), Ok(name), "every handle names what it named");
+                    assert_eq!(named, Ok(name), "every handle names what it named");
                     assert_eq!(volume.handle(id.unwrap()), handle);
                 }
             }
+            _ => assert!(program.does(&step).await),
         }
+        let Program {
+            volume,
+            model,
+            modes,
+            ..
+        } = &program;
         if looks == Looks::Bytes {
-            assert_eq!(shown(&volume).await, model, "after {step:?}");
-            assert_eq!(told(&volume).await, modes, "after {step:?}");
+            assert_eq!(&shown(volume).await, model, "after {step:?}");
+            assert_eq!(&told(volume).await, modes, "after {step:?}");
         }
-        settled(&volume).await;
+        settled(volume).await;
         volume.check();
         if looks != Looks::Nothing || matches!(step, Step::Evict) {
             let model = model.iter();
             let model = model.map(|(name, held)| (name.clone(), held.as_ref().map(Vec::len)));
-            assert_eq!(sizes(&volume).await, model.collect(), "after {step:?}");
+            assert_eq!(sizes(volume).await, model.collect(), "after {step:?}");
         }
     }
+    let Program {
+        volume,
+        model,
+        modes,
+        ..
+    } = program;
     // Each failure that is left fails one pass at most.
     for _ in 0..50 {
         if volume.flush(true).await.owed == 0 {
@@ -1898,6 +2024,136 @@ async fn run(steps: Vec<Step>, sizes_of: Sizes, looks: Looks) {
     let fresh = f.open_as(f.settings("fresh")).await.0;
     assert_eq!(told(&fresh).await, modes, "from the store alone");
     assert_eq!(shown(&fresh).await, model, "from the store alone");
+}
+
+/// Programs that each have a directory of the volume, while it is stored, listed again, listed
+/// ahead and forgotten, and another writer has a directory of its own.
+async fn run_beside(all: Vec<Vec<Step>>, theirs: Vec<(u8, bool)>, page: usize, wait: u64) {
+    let f = Fixture::new();
+    let mut programs = Vec::new();
+    let sizes = Sizes { names: 2, ..SMALL };
+    for at in 0..all.len() {
+        let base = format!("in/p{at}/");
+        for (name, bytes) in [("a", b"first"), ("d/a", b"below"), ("e/a", b"other")] {
+            f.s3.put(&format!("team/{base}{name}"), bytes);
+        }
+        let held = |bytes: &[u8]| Some(bytes.to_vec());
+        programs.push((
+            base,
+            Model::from([
+                ("a".to_owned(), held(b"first")),
+                ("d".to_owned(), None),
+                ("d/a".to_owned(), held(b"below")),
+                ("e".to_owned(), None),
+                ("e/a".to_owned(), held(b"other")),
+            ]),
+        ));
+    }
+    f.s3.put("team/theirs/x", b"");
+    f.s3.page.store(page, Ordering::SeqCst);
+    let settings = VolumeSettings {
+        cache_max_bytes: Some(600),
+        kept_nodes: 12,
+        sizes,
+        ..f.settings("cache")
+    };
+    let volume = f.open_as(settings).await.0;
+    f.s3.first_byte_ms.store(wait, Ordering::SeqCst);
+    let work = programs.into_iter().zip(all).map(|((base, model), steps)| {
+        let modes = model.iter().map(|(name, held)| {
+            let new = held.as_ref().map_or((Kind::Dir, DIR_MODE), |_| NEW_FILE);
+            (name.clone(), new)
+        });
+        let mut program = Program {
+            volume: volume.clone(),
+            base,
+            modes: modes.collect(),
+            model,
+            is_alone: false,
+        };
+        async move {
+            for step in steps {
+                if program.does(&step).await {
+                    program.compare(&step).await;
+                }
+            }
+            program
+        }
+    });
+    let is_done = AtomicBool::new(false);
+    let server = async {
+        let mut at = 0;
+        while !is_done.load(Ordering::SeqCst) {
+            match at % 6 {
+                0 => drop(volume.flush(false).await),
+                1 => drop(volume.refresh(true).await.unwrap()),
+                // Rarely enough that a client gets through a directory in between.
+                2 if at % 5 == 0 => volume.forget_all(),
+                3 => drop(volume.flush(true).await),
+                4 => volume.evict(&mut volume.state.lock(), 0),
+                _ => volume.age(Duration::from_secs(60)),
+            }
+            at += 1;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let writer = async {
+        for (name, is_put) in &theirs {
+            let key = format!("team/theirs/{}", NAMES[usize::from(*name)]);
+            match is_put {
+                true => f.s3.put(&key, &[*name]),
+                false => f.s3.remove(&key),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let programs = async {
+        let ended = futures_util::future::join_all(work).await;
+        is_done.store(true, Ordering::SeqCst);
+        ended
+    };
+    let (programs, (), ()) = tokio::join!(programs, server, writer);
+    f.s3.first_byte_ms.store(0, Ordering::SeqCst);
+    settled(&volume).await;
+    assert_eq!(volume.flush(true).await.owed, 0);
+    volume.refresh(true).await.unwrap();
+    settled(&volume).await;
+    volume.check();
+    assert_eq!(volume.conflicts(), 0, "nobody else writes what they write");
+    drop(volume);
+    let fresh = f.open_as(f.settings("fresh")).await.0;
+    let theirs: BTreeSet<String> = {
+        let keys = f.s3.keys().into_iter();
+        let theirs = keys.filter(|key| key.starts_with("team/theirs/") && !key.ends_with('/'));
+        theirs.map(|key| key["team/".len()..].to_owned()).collect()
+    };
+    let last = programs[0].volume.clone();
+    for mut program in programs {
+        program.is_alone = true;
+        for volume in [&last, &fresh] {
+            program.volume = volume.clone();
+            program.compare(&"the end").await;
+            for name in program
+                .model
+                .keys()
+                .filter(|name| program.model[*name].is_some())
+            {
+                let id = program.at(name).await.unwrap();
+                assert_eq!(
+                    Some(read_all(volume, id).await),
+                    program.model[name],
+                    "{name}"
+                );
+            }
+        }
+    }
+    for volume in [&last, &fresh] {
+        let shown = entries(volume).await.into_iter();
+        let shown = shown.filter(|(name, entry)| {
+            name.starts_with("theirs/") && entry.attributes.kind != Kind::Dir
+        });
+        assert_eq!(shown.map(|(name, _)| name).collect::<BTreeSet<_>>(), theirs);
+    }
 }
 
 proptest! {
@@ -1922,6 +2178,22 @@ proptest! {
             .build()
             .unwrap();
         runtime.block_on(run(steps, SMALL, Looks::Nothing));
+    }
+
+    /// The same for programs beside each other, whatever the server does meanwhile.
+    #[test]
+    fn programs_that_work_beside_each_other_have_a_plain_directory_each(
+        all in proptest::collection::vec(steps(), 3),
+        theirs in proptest::collection::vec((0..4u8, any::<bool>()), 0..20),
+        page in prop_oneof![Just(1usize), Just(4), Just(50)],
+        wait in 0..3u64,
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(run_beside(all, theirs, page, wait));
     }
 
     /// The same where a file has many parts, of which the cache lacks some.

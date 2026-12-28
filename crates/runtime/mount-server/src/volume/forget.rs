@@ -32,7 +32,10 @@ impl State {
         let Some(node) = self.nodes.get(&id).filter(|_| id != ROOT) else {
             return false;
         };
+        // A listing under way may be older than what changed, and does not tell of it then.
+        let is_touched = |key: String| self.touched.contains_key(&key);
         let is_used = self.looks.contains_key(&id)
+            || !self.touched.is_empty() && self.key_of(id).is_some_and(is_touched)
             || self.listings.contains_key(&id)
             || self.is_unlogged(id)
             || !node.set.is_empty();
@@ -41,7 +44,9 @@ impl State {
         }
         if node.is_dir() {
             let is_owed = |key: String| self.markers.contains_key(&key);
+            let asked = node.list.as_ref().and_then(|list| list.asked);
             return !node.is_listed()
+                && asked.is_none_or(|asked| asked.elapsed() >= LATELY)
                 && node.children.is_empty()
                 && node.base.is_none()
                 && !self.key_of(id).is_some_and(is_owed);
@@ -63,13 +68,12 @@ impl State {
     /// Forgets the directories that clients asked for last the longest ago, until at most `most`
     /// nodes are left, or only what is in use.
     pub(super) fn forget(&mut self, most: usize) {
-        let lately = Instant::now().checked_sub(LATELY);
         let mut dirs: Vec<(Option<Instant>, u64)> = self
             .nodes
             .iter()
             .filter(|(_, node)| !node.children.is_empty() || node.is_listed())
             .filter_map(|(id, node)| Some((node.list.as_ref()?.asked, *id)))
-            .filter(|(asked, _)| asked.is_none_or(|asked| lately.is_some_and(|at| asked < at)))
+            .filter(|(asked, _)| asked.is_none_or(|asked| asked.elapsed() >= LATELY))
             .collect();
         dirs.sort_unstable();
         for cached_too in [false, true] {
@@ -146,8 +150,13 @@ impl Volume {
         let (id, home) = self.read_handle(handle)?;
         for _ in 0..WAY {
             let (dir, name) = {
-                let state = self.state.lock();
-                if state.nodes.contains_key(&id) {
+                let mut state = self.state.lock();
+                if let Some(node) = state.nodes.get(&id) {
+                    let dir = if node.is_dir() { id } else { node.parent };
+                    // It is not forgotten before the call has it.
+                    if let Some(list) = state.list_of(dir) {
+                        list.asked = Some(Instant::now());
+                    }
                     return Ok(id);
                 }
                 state.way_to(id, home).ok_or(Status::Stale)?
