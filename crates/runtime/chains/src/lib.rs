@@ -28,6 +28,7 @@ mod metrics;
 pub mod capture;
 pub mod chain;
 pub mod claim;
+pub mod content;
 pub mod copy;
 pub mod cut;
 pub mod device;
@@ -46,6 +47,7 @@ pub use agentrun_block_sys::ExpectedDevice;
 pub use capture::{Capture, Rebase, capture_paused, capture_running, ensure_parent_index};
 pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
 pub use claim::{BOOT_FILE, Claimed, claim_for_boot, remove_discarded};
+pub use content::{ChainContent, Owner, owned_blocks};
 pub use copy::{LinkOutcome, link_or_copy};
 pub use cut::{
     BaseSource, Cut, Drive, DriveUpdater, PendingCut, Served, Settled, base_link, not_taken,

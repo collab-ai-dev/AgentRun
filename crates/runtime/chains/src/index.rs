@@ -12,7 +12,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::chain_index::OWNER_ZERO;
-use agentrun_cow::delta::{Ownership, OwnershipMap};
+use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap};
 use agentrun_cow::file::load_sealed_map;
 use agentrun_cow::{ChainIndex, PositionalIo};
 use snafu::{ResultExt, ensure};
@@ -37,22 +37,33 @@ impl Owners {
         let mut bytes = vec![0u8; blocks as usize];
         // Oldest first, so each newer owner overwrites the older ones.
         for (k, map) in maps.iter().enumerate().rev() {
-            ensure!(
-                map.blocks() == blocks,
-                RefusedSnafu {
-                    reason: "the maps of one chain differ in size",
-                }
-            );
-            for (block, ownership) in map.owned() {
-                bytes[block as usize] = match ownership {
-                    Ownership::Zero => OWNER_ZERO,
-                    _ => (k + 1) as u8,
-                };
-            }
+            cover(&mut bytes, k, map)?;
         }
         Ok(Owners {
             bytes,
             count: maps.len() as u8,
+        })
+    }
+
+    /// The owners of `chain`, from the map of each of its sealed deltas: one map at a time is in
+    /// memory.
+    pub fn of_chain(chain: &DiskChain) -> Result<Self> {
+        let sealed = chain.sealed();
+        let mut bytes = vec![0u8; chain.size().div_ceil(BLOCK) as usize];
+        ensure!(
+            sealed.len() < usize::from(OWNER_ZERO),
+            RefusedSnafu {
+                reason: "a chain of more files than an owner byte can name",
+            }
+        );
+        // Oldest first, so each newer owner overwrites the older ones.
+        for (k, delta) in sealed.iter().enumerate().rev() {
+            let map = sealed_map(&chain.dir().join(&delta.name))?;
+            cover(&mut bytes, k, &map)?;
+        }
+        Ok(Owners {
+            bytes,
+            count: sealed.len() as u8,
         })
     }
 
@@ -109,6 +120,23 @@ impl Owners {
     pub fn count(&self) -> u8 {
         self.count
     }
+}
+
+/// Puts what `map`, the map of the file at position `k`, newest first, owns over `bytes`.
+fn cover(bytes: &mut [u8], k: usize, map: &OwnershipMap) -> Result<()> {
+    ensure!(
+        map.blocks() as usize == bytes.len(),
+        RefusedSnafu {
+            reason: "the maps of one chain differ in size",
+        }
+    );
+    for (block, ownership) in map.owned() {
+        bytes[block as usize] = match ownership {
+            Ownership::Zero => OWNER_ZERO,
+            _ => (k + 1) as u8,
+        };
+    }
+    Ok(())
 }
 
 /// Reads and checks the index `<name>.index` in `dir`: every owner page.
@@ -202,13 +230,13 @@ pub fn build_owners(chain: &DiskChain, index_dir: &Path) -> Result<Owners> {
         let inodes: Vec<u64> = sealed[1..].iter().map(|s| s.inode).collect();
         if let Ok((named, owners)) = read_index(index_dir, &below.name)
             && named == inodes
-            && owners.bytes.len() as u64 == chain.size().div_ceil(4096)
+            && owners.bytes.len() as u64 == chain.size().div_ceil(BLOCK)
         {
             let head = sealed_map(&chain.dir().join(&sealed[0].name))?;
             return owners.extend(&head);
         }
     }
-    Owners::from_maps(&maps(chain)?)
+    Owners::of_chain(chain)
 }
 
 /// Writes `<head>.index` into `dir` for a chain of `size` bytes whose sealed deltas have
