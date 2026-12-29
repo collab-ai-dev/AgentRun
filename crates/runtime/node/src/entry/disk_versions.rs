@@ -245,6 +245,17 @@ fn booted_from(record: &SandboxRecord, template: &ResolvedTemplate) -> bool {
     }
 }
 
+fn no_origin() -> EngineError {
+    conflict("a durable disk version needs an origin, and this node has none for versions")
+}
+
+fn root_is_never_durable() -> EngineError {
+    EngineError::invalid(
+        "a version that holds the root is never durable: its layer would stand on the node's own \
+         image of the template",
+    )
+}
+
 fn not_found(version: DiskVersionId) -> EngineError {
     refusal(
         InternalCode::DiskVersionNotFound,
@@ -253,7 +264,7 @@ fn not_found(version: DiskVersionId) -> EngineError {
 }
 
 /// The engine's error of a store's.
-fn store_error(what: &'static str, error: VersionError) -> EngineError {
+pub(crate) fn store_error(what: &'static str, error: VersionError) -> EngineError {
     match &error {
         VersionError::NotFound { id, .. } => not_found(*id),
         VersionError::Over { .. } => conflict(error.to_string()),
@@ -440,7 +451,12 @@ fn began_as_version<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId, dis
 impl<D: Driver + 'static> Core<D> {
     /// The store that has `version`: its sandbox's, which may have no living row any more.
     fn store_of_version(&self, version: DiskVersionId) -> Result<Shared> {
-        let sandbox = version.sandbox();
+        self.store_of(version.sandbox())?
+            .ok_or_else(|| not_found(version))
+    }
+
+    /// The store of `sandbox`, which may have no living row any more: none where it has none.
+    pub(crate) fn store_of(&self, sandbox: SandboxId) -> Result<Option<Shared>> {
         let policy = match self.row_any(&sandbox)? {
             Some(entry) => section_of(&entry.record)?.map(|kept| {
                 let root = crate::engine::disk_mib_of(&entry.record).saturating_mul(1 << 20);
@@ -454,8 +470,27 @@ impl<D: Driver + 'static> Core<D> {
                 Some(root) => VersionStore::open(root, sandbox, policy.unwrap_or_default(), false),
                 None => Ok(None),
             })
-            .map_err(|error| store_error("open the store", error))?
-            .ok_or_else(|| not_found(version))
+            .map_err(|error| store_error("open the store", error))
+    }
+
+    /// Whether what `record` says of its upload may be changed now. While a commit of it has no
+    /// answer nobody knows what the control store has: a delete would see its record come back,
+    /// and a change would be told to the tenant and not be in it.
+    fn check_no_commit_is_out(&self, store: &VersionStore, record: &VersionRecord) -> Result<()> {
+        if store.commit_is_out(record.id) {
+            return Err(busy(format!(
+                "disk version {} is being recorded as durable: send the same call again",
+                record.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether a commit that the process before this one sent may still be applied: which
+    /// versions those are went with that process.
+    fn commits_of_before(&self) -> bool {
+        let valid = i64::try_from(crate::versions::turn::COMMIT_VALID.as_millis());
+        self.now_ms().saturating_sub(self.began_ms) < valid.unwrap_or(i64::MAX)
     }
 
     /// The store of a version that a start of `sandbox` may begin a data disk of `size_bytes`
@@ -722,15 +757,10 @@ impl<D: Driver + 'static> Engine<D> {
             )));
         }
         if take.durable && roots {
-            return Err(conflict(
-                "a version that holds the root is never durable: its layer would stand on the \
-                 node's own image of the template",
-            ));
+            return Err(root_is_never_durable());
         }
-        if take.durable {
-            return Err(conflict(
-                "a durable disk version needs an origin, and this node has none for versions",
-            ));
+        if take.durable && !core.version_cell.available() {
+            return Err(no_origin());
         }
         // The root is written back and cut first, and the data disk after it.
         let mut disks: Vec<(Disk, RunningDisk)> = Vec::with_capacity(2);
@@ -830,6 +860,9 @@ impl<D: Driver + 'static> Engine<D> {
         // numbers in that index. A failure only warns: the next cut makes it.
         crate::entry::publish_template::index_cut(core, sandbox, operation);
         self.queue_compaction(sandbox);
+        if take.durable {
+            self.queue_upload(sandbox);
+        }
         Ok(view)
     }
 
@@ -1130,12 +1163,8 @@ impl<D: Driver + 'static> Engine<D> {
                     "durable: false: a durable version ends by a delete or by a time",
                 ));
             }
-            Some(true) => {
-                return Err(conflict(
-                    "a durable disk version needs an origin, and this node has none for versions",
-                ));
-            }
-            None => {}
+            Some(true) if !core.version_cell.available() => return Err(no_origin()),
+            Some(true) | None => {}
         }
         let _lock = core.lock(sandbox, Access::Mutate)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
@@ -1157,6 +1186,16 @@ impl<D: Driver + 'static> Engine<D> {
             let live = (store.version(version))
                 .filter(|record| record.expires_at_ms.is_none_or(|end| end > now))
                 .ok_or_else(|| not_found(version))?;
+            core.check_no_commit_is_out(&store, live)?;
+            if expires.is_some() && live.uploading() && core.commits_of_before() {
+                return Err(busy(format!(
+                    "disk version {version} may be recorded as durable by a call that this node \
+                     sent before it started again: send the same call again in some minutes"
+                )));
+            }
+            if amend.durable == Some(true) && live.cuts.contains_key(&Disk::Root) {
+                return Err(root_is_never_durable());
+            }
             let mut labels = live.labels.clone();
             labels.extend(amend.labels.clone());
             agentrun_domain::check_version_labels(&labels)
@@ -1171,6 +1210,12 @@ impl<D: Driver + 'static> Engine<D> {
                     if let Some(expires) = expires {
                         record.expires_at_ms = expires;
                     }
+                    if amend.durable == Some(true)
+                        && matches!(record.durability, Durability::Local {})
+                    {
+                        record.durability = Durability::UPLOADING;
+                        record.upload_refused = None;
+                    }
                 })
                 .map_err(|error| store_error("amend a version", error))?
         };
@@ -1178,6 +1223,9 @@ impl<D: Driver + 'static> Engine<D> {
         self.journal_applied(sandbox, &mutation, Some(version), &view)?;
         if amend.keep == Some(false) {
             self.queue_compaction(sandbox);
+        }
+        if record.uploading() {
+            self.queue_upload(sandbox);
         }
         Ok(view)
     }
@@ -1203,15 +1251,19 @@ impl<D: Driver + 'static> Engine<D> {
         let now = u64::try_from(core.now_ms()).unwrap_or(0);
         let (record, gone) = {
             let mut store = store.lock();
-            (store.version(version))
+            let live = (store.version(version))
                 .filter(|record| record.expires_at_ms.is_none_or(|end| end > now))
                 .ok_or_else(|| not_found(version))?;
+            core.check_no_commit_is_out(&store, live)?;
             let record = store
                 .delete(version)
                 .map_err(|error| store_error("delete a version", error))?;
             (record, store.drain_gone())
         };
         unlink(gone);
+        if record.uploading() {
+            self.stop_upload(version);
+        }
         let view = VersionView::of(&record);
         self.journal_applied(sandbox, &mutation, Some(version), &view)?;
         crate::metrics::METRICS
@@ -1347,6 +1399,7 @@ impl<D: Driver + 'static> Engine<D> {
                 sandboxes.push(sandbox);
             }
         }
+        self.note_uploads(now);
         for sandbox in sandboxes {
             // A row that cannot be read keeps the directory: it never counts as ended.
             let Ok(row) = core.row_any(&sandbox) else {
@@ -1370,29 +1423,7 @@ impl<D: Driver + 'static> Engine<D> {
             let Some(store) = store else {
                 continue;
             };
-            let (dropped, gone) = {
-                let mut store = store.lock();
-                let due: Vec<DiskVersionId> = (store.versions().iter())
-                    .filter(|version| version.expires_at_ms.is_some_and(|end| end <= now))
-                    .map(|version| version.id)
-                    .collect();
-                let mut dropped = 0u64;
-                for id in due {
-                    match store.delete(id) {
-                        Ok(_) => dropped += 1,
-                        Err(error) => {
-                            tracing::warn!(%sandbox, version = %id, %error, "a disk version past its end time was not dropped; the next sweep asks again");
-                        }
-                    }
-                }
-                (dropped, store.drain_gone())
-            };
-            unlink(gone);
-            if dropped > 0 {
-                crate::metrics::METRICS
-                    .disk_versions_dropped_total
-                    .with(crate::metrics::VersionDropLabel::Expired)
-                    .add(dropped);
+            if self.drop_expired(sandbox, &store, now) > 0 {
                 self.queue_compaction(sandbox);
             }
         }
@@ -1407,20 +1438,66 @@ impl<D: Driver + 'static> Engine<D> {
             .set(i64::try_from(core.stores.open_count()).unwrap_or(i64::MAX));
     }
 
-    /// Removes the store of a sandbox that has ended: every version, then the directory.
-    fn end_store(&self, sandbox: SandboxId) {
+    /// Drops the versions of `store` whose end time has passed, whatever holds them, and stops
+    /// their uploads. Answers how many went.
+    pub(crate) fn drop_expired(&self, sandbox: SandboxId, store: &Shared, now: u64) -> u64 {
+        let mut uploads = Vec::new();
+        let (dropped, gone) = {
+            let mut store = store.lock();
+            let due: Vec<(DiskVersionId, bool)> = (store.versions().iter())
+                .filter(|version| version.expires_at_ms.is_some_and(|end| end <= now))
+                .map(|version| (version.id, version.uploading()))
+                .collect();
+            let mut dropped = 0u64;
+            for (id, uploading) in due {
+                match store.delete(id) {
+                    Ok(_) => {
+                        dropped += 1;
+                        uploads.extend(uploading.then_some(id));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%sandbox, version = %id, %error, "a disk version past its end time was not dropped; the next sweep asks again");
+                    }
+                }
+            }
+            (dropped, store.drain_gone())
+        };
+        unlink(gone);
+        for version in uploads {
+            self.stop_upload(version);
+        }
+        crate::metrics::METRICS
+            .disk_versions_dropped_total
+            .with(crate::metrics::VersionDropLabel::Expired)
+            .add(dropped);
+        dropped
+    }
+
+    /// Removes the store of a sandbox that has ended: every version, then the directory. What
+    /// waits for the origin still stays until it is safe or given up.
+    pub(crate) fn end_store(&self, sandbox: SandboxId) {
         let Ok(lock) = self.core.lock(sandbox, Access::Mutate) else {
             return;
         };
         let staged = self.stage_store_end(sandbox);
         drop(lock);
-        unlink(staged.into_iter().collect());
+        unlink(staged);
     }
 
-    /// Takes the store of `sandbox` away under the sandbox's lock, which the caller holds, and
-    /// answers the path to remove with no lock held. None where it has no store, or another
-    /// call holds the store: the next sweep finds it again.
-    pub(crate) fn stage_store_end(&self, sandbox: SandboxId) -> Option<PathBuf> {
+    /// Takes the store of `sandbox`, which has ended, away under the sandbox's lock, which the
+    /// caller holds, and answers the paths to remove with no lock held. Nothing goes where
+    /// another call holds the store: the next sweep finds it again.
+    pub(crate) fn stage_store_end(&self, sandbox: SandboxId) -> Vec<PathBuf> {
+        if let Some(gone) = self.keep_waiting_versions(sandbox) {
+            return gone;
+        }
+        let ended = self.stage_whole_end(sandbox);
+        // Its files are gone, or go with the next sweep: nothing of them is charged any more.
+        self.charge_left_store(sandbox, 0);
+        ended.into_iter().collect()
+    }
+
+    fn stage_whole_end(&self, sandbox: SandboxId) -> Option<PathBuf> {
         let core = &self.core;
         let store = match core.stores.remove(sandbox) {
             Some(store) => Some(store),
@@ -1611,4 +1688,4 @@ impl<D: Driver + 'static> Placement for UnderVm<'_, D> {
 
 #[cfg(test)]
 #[path = "disk_versions.test.rs"]
-mod tests;
+pub(crate) mod tests;

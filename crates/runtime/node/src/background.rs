@@ -47,6 +47,23 @@ impl<K: Eq + std::hash::Hash + std::fmt::Debug + Send> Sleeping for Wake<K> {
     }
 }
 
+/// The threads of the uploads of disk versions: they sleep on the lanes, and a turn that runs is
+/// told to stop.
+struct UploadLanes<D: Driver>(Engine<D>);
+
+impl<D: Driver> std::fmt::Debug for UploadLanes<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UploadLanes")
+    }
+}
+
+impl<D: Driver + 'static> Sleeping for UploadLanes<D> {
+    fn close(&self) {
+        let core = &self.0.core;
+        core.uploads.close(core.version_origin.as_ref());
+    }
+}
+
 #[derive(Debug, Default)]
 struct Stopper {
     stopped: Mutex<bool>,
@@ -142,6 +159,7 @@ impl<D: Driver + 'static> Engine<D> {
                 Arc::clone(jobs) as _,
                 Arc::clone(archives) as _,
                 Arc::clone(replicas) as _,
+                Arc::new(UploadLanes(self.clone())) as _,
             ],
             ..Stopper::default()
         });
@@ -214,6 +232,30 @@ impl<D: Driver + 'static> Engine<D> {
         threads.push(self.spawn("engine-replicas", &stopper, |engine, _| {
             engine.serve_replicas();
         })?);
+
+        // The uploads of disk versions, on a node that has an origin for them: threads of their
+        // own, since the first one of a full disk would hold up every other job of a loop.
+        if self.core.version_cell.available() {
+            self.core.uploads.open();
+            let left = self.queue_left_uploads();
+            if left > 0 {
+                tracing::info!(
+                    left,
+                    "disk versions wait for the origin since before this start"
+                );
+            }
+            const NAMES: [&str; crate::versions::LANES] = [
+                "version-upload-0",
+                "version-upload-1",
+                "version-upload-2",
+                "version-upload-3",
+            ];
+            for name in NAMES {
+                threads.push(self.spawn(name, &stopper, |engine, _| {
+                    engine.serve_version_uploads();
+                })?);
+            }
+        }
 
         // The maintenance loop: the export of due root-disk checkpoints, compaction, the
         // publication of chain heads through the remote process where it runs.

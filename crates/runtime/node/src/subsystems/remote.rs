@@ -37,6 +37,43 @@ const CANCEL_POLL: Duration = Duration::from_millis(100);
 /// The bound of a publication step's outcome where the caller names none.
 pub const STEP_BOUND: Duration = Duration::from_secs(30 * 60);
 
+/// The objects of disk versions go to the origin by the remote process, which has its credentials
+/// and its share of the network, and which knows how far the upload of a key got.
+impl crate::versions::VersionOrigin for RemoteChannel {
+    fn send(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        bound: Duration,
+    ) -> Result<(), crate::versions::SendRefused> {
+        self.store_file(key, path, size, digest, bound)
+            .map(drop)
+            .map_err(|error| crate::versions::SendRefused {
+                operator: matches!(
+                    error,
+                    EngineError::RemoteRefused {
+                        retryable: false,
+                        ..
+                    }
+                ),
+                reason: error.to_string(),
+            })
+    }
+
+    fn let_go(&self, keys: &[String]) {
+        // No upload ID: what the process remembers of the key.
+        let uploads = keys
+            .iter()
+            .map(|key| (key.clone(), String::new()))
+            .collect();
+        if let Err(error) = self.abort_uploads(uploads) {
+            tracing::debug!(%error, "uploads that nobody goes on with stay open; the remote process ends them in a day");
+        }
+    }
+}
+
 /// One file of a closure the node fetches: the object's digest and size, and its name in the
 /// checkpoint directory.
 #[derive(Clone, Debug, PartialEq, Eq)]

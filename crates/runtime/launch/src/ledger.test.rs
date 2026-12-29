@@ -699,3 +699,35 @@ fn a_vmm_that_runs_its_guest_again_gives_its_row_the_room_it_kept() {
     assert_eq!(view.committed, guest());
     assert_eq!((view.exiting, view.admitting), (Charge::ZERO, Charge::ZERO));
 }
+
+#[test]
+fn what_an_ended_sandbox_left_on_the_disk_is_not_sold_again() {
+    let mut ledger = CapacityLedger::new(ceiling_of(2));
+    let disk = |mib| Charge::new(0, 0, 0, mib, 0);
+    let ended = sandbox(1, 1);
+    ledger.set_left(ended, disk(4_096)).unwrap();
+    assert_eq!(ledger.view().left, disk(4_096));
+    assert_eq!(ledger.tenant_charge(&tenant(1)), disk(4_096));
+    // One more guest has the other half of the disk, and a second one has none.
+    let admission = ledger
+        .admit_start(sandbox(2, 2), guest(), AdmitConditions::OPEN)
+        .unwrap();
+    ledger.commit(admission).unwrap();
+    assert!(ledger.view().held_and_offered_fit());
+    ledger
+        .admit_start(sandbox(2, 3), guest(), AdmitConditions::OPEN)
+        .unwrap_err();
+    // It is what the files take now, and never what they took before beside it.
+    ledger.set_left(ended, disk(1_024)).unwrap();
+    assert_eq!(ledger.view().left, disk(1_024));
+    ledger.set_left(ended, Charge::ZERO).unwrap();
+    ledger.set_left(ended, Charge::ZERO).unwrap();
+    assert_eq!(ledger.view().left, Charge::ZERO);
+    assert_eq!(ledger.tenant_charge(&tenant(1)), Charge::ZERO);
+    assert_eq!(ledger.view().held(), Some(guest()));
+    ledger
+        .set_left(ended, disk(u64::MAX))
+        .and_then(|()| ledger.set_left(sandbox(1, 4), disk(1)))
+        .unwrap_err();
+    assert_eq!(ledger.view().left, disk(u64::MAX));
+}

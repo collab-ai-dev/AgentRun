@@ -159,6 +159,10 @@ pub struct EngineParts<D: Driver> {
     pub remote: Arc<dyn RemoteStore>,
     /// The control store's archive calls.
     pub archives: Arc<dyn ArchiveAuthority>,
+    /// The control store's calls for the disk versions that are to be durable.
+    pub version_cell: Arc<dyn crate::versions::VersionAuthority>,
+    /// Where the objects of those versions go.
+    pub version_origin: Arc<dyn crate::versions::VersionOrigin>,
     /// The catalog of the tenants' network policies, where the node keeps one: what a run's
     /// network is judged by after it opened.
     pub policies: Option<crate::policies::PolicyCatalog>,
@@ -182,6 +186,7 @@ impl<D: Driver> EngineParts<D> {
         guest: Arc<dyn GuestAgent>,
         assembly: Arc<dyn StartAssembly>,
     ) -> Self {
+        let origin = crate::subsystems::RemoteChannel::new(settings.run_dir.join("remote.sock"));
         EngineParts {
             settings,
             store,
@@ -196,6 +201,8 @@ impl<D: Driver> EngineParts<D> {
             publication: Arc::new(NoPublication),
             remote: Arc::new(NoRemote),
             archives: Arc::new(NoArchives),
+            version_cell: Arc::new(crate::versions::NoVersionAuthority),
+            version_origin: Arc::new(origin),
             policies: None,
             memory: MemoryReading {
                 total_bytes: u64::MAX / 2,
@@ -240,6 +247,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) publication: Arc<dyn Publication>,
     pub(crate) remote: Arc<dyn RemoteStore>,
     pub(crate) archives: Arc<dyn ArchiveAuthority>,
+    pub(crate) version_cell: Arc<dyn crate::versions::VersionAuthority>,
+    pub(crate) version_origin: Arc<dyn crate::versions::VersionOrigin>,
     pub(crate) policies: Option<crate::policies::PolicyCatalog>,
     pub(crate) fence: AdmissionFence,
     pub(crate) gate: RecoveryGate,
@@ -339,6 +348,11 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) stores: crate::versions::Stores,
     /// The stores that wait for a compaction.
     pub(crate) compactions: crate::versions::CompactQueue,
+    /// The stores whose versions wait for the origin.
+    pub(crate) uploads: crate::versions::Lanes,
+    /// When this process began, by the engine's clock: a commit of a version that the process
+    /// before it sent is good for a while yet.
+    pub(crate) began_ms: i64,
     /// The takes of disk versions that run: one of a sandbox at a time.
     pub(crate) take_turns: crate::entry::disk_versions::TakeTurns,
     /// Whether a sweep of this process opened every store of disk versions once.
@@ -404,6 +418,8 @@ impl<D: Driver + 'static> Engine<D> {
             publication,
             remote,
             archives,
+            version_cell,
+            version_origin,
             policies,
             memory,
             disk,
@@ -424,6 +440,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 .into_error(source)
             })?;
+        let began_ms = clock.now_ms();
         let kills_dir = settings.unrecorded_kills_dir();
         let (unrecorded, entries) = UnrecordedKills::open(&kills_dir).context(IoSnafu {
             what: "open the unrecorded kills",
@@ -577,6 +594,8 @@ impl<D: Driver + 'static> Engine<D> {
             publication,
             remote,
             archives,
+            version_cell,
+            version_origin,
             policies,
             fence,
             gate,
@@ -590,6 +609,8 @@ impl<D: Driver + 'static> Engine<D> {
             ),
             stores: crate::versions::Stores::default(),
             compactions: crate::versions::CompactQueue::default(),
+            uploads: crate::versions::Lanes::default(),
+            began_ms,
             take_turns: crate::entry::disk_versions::TakeTurns::default(),
             versions_swept: AtomicBool::new(false),
         };

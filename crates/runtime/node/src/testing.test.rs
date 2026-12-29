@@ -3652,6 +3652,8 @@ pub struct FakeNode {
     pub network: Arc<FakeNetwork>,
     /// The fake control store's archive calls.
     pub archives: Arc<FakeArchives>,
+    /// The cell and the origin of the versions that are to be durable, where the node has them.
+    pub far: Option<Arc<crate::versions::testing::Far>>,
     /// The mount plane, where the node runs one.
     pub mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
     /// The network process's session activity, where a test sets one before a restart.
@@ -4958,6 +4960,7 @@ impl FakeNode {
                 ..FakeNetwork::default()
             }),
             archives: Arc::new(FakeArchives::default()),
+            far: None,
             mounts: mounts.clone(),
             sessions: None,
             identity: StoreIdentity {
@@ -5034,6 +5037,10 @@ impl FakeNode {
         parts.archives = Arc::clone(&self.archives) as Arc<dyn crate::subsystems::ArchiveAuthority>;
         if let Some(mounts) = &self.mounts {
             parts.mounts = Arc::clone(mounts);
+        }
+        if let Some(far) = &self.far {
+            parts.version_cell = Arc::clone(far) as _;
+            parts.version_origin = Arc::clone(far) as _;
         }
         if let Some(sessions) = &self.sessions {
             parts.sessions = Arc::clone(sessions);

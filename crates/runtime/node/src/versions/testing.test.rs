@@ -423,6 +423,11 @@ impl Far {
 
     /// The disk of a recorded version, read by one that has nothing of its node.
     pub(crate) fn read(&self, id: DiskVersionId) -> Vec<u8> {
+        self.read_at(id, 0, None)
+    }
+
+    /// `len` bytes of it at `offset`; all of them without a length.
+    pub(crate) fn read_at(&self, id: DiskVersionId, offset: u64, len: Option<usize>) -> Vec<u8> {
         let recorded = self.records.lock()[&id].clone();
         let objects = self.objects.lock();
         let fetch = |name: &str| {
@@ -438,9 +443,9 @@ impl Far {
             .map(|layer| fetch(&layer.name.to_string()))
             .collect();
         let reader = agentrun_layer_codec::ChainReader::open(&document, layers).unwrap();
-        let mut bytes = vec![0u8; document.virtual_size as usize];
+        let mut bytes = vec![0u8; len.unwrap_or(document.virtual_size as usize)];
         let mut scratch = agentrun_layer_codec::ReadScratch::new();
-        reader.read(0, &mut bytes, &mut scratch).unwrap();
+        reader.read(offset, &mut bytes, &mut scratch).unwrap();
         bytes
     }
 
@@ -459,6 +464,7 @@ impl Far {
             producer: "agentrun-test 1",
             compression: Compression::Lz4,
             stop,
+            began: &|_| {},
         })
     }
 }

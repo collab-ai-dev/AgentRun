@@ -437,6 +437,14 @@ impl EngineBook {
         Ok(admission)
     }
 
+    /// Charges the node `room` for what the ended sandbox `sandbox` still has on its disk, in
+    /// place of what was charged for that before.
+    pub(crate) fn charge_left(&mut self, sandbox: SandboxId, room: Charge) {
+        if let Err(error) = self.ledger.set_left(sandbox, room) {
+            tracing::error!(%sandbox, %error, "what an ended sandbox left on the disk is charged as before");
+        }
+    }
+
     /// Expects the row's next commit to mean `intent`.
     pub fn expect(&mut self, sandbox: SandboxId, intent: Intent) {
         self.intents.insert(sandbox, intent);

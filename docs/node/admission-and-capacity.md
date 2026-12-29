@@ -84,6 +84,7 @@ then the ledger, and code that holds the ledger runs no statement.**
 | `admitting` | The room of admissions decided and not committed yet; counted against every decision until the commit settles it |
 | `accepted` | The room of creates a scheduler was told `creating` for and whose row is not committed yet, by operation, with the tenant's part; stated as committed room and never written to disk |
 | `exiting` | For each VMM a kill or pause ended that is still exiting, what its row gave up: kept charged until the release after the exit |
+| `left` | For each sandbox that ended with disk versions on their way to the origin, the disk that their files take: kept charged until the last of them is safe or given up ([Disk versions](disks/versions.md)). The sweep sets it, at most one interval after the end |
 
 | Row state | Charged |
 |---|---|

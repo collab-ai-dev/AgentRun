@@ -48,6 +48,34 @@ pub enum VersionDropLabel {
     Deleted,
 }
 
+/// How the upload of a disk version ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum VersionUploadEnd {
+    /// The version is durable.
+    Durable,
+    /// Its tenant's quota has no room for it.
+    OverQuota,
+    /// A file of it is lost, or its content is refused.
+    Failed,
+    /// It was deleted, or its end time passed.
+    Deleted,
+}
+
+/// Which part of an upload of a disk version is tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum VersionUploadRetry {
+    /// The encode.
+    Encode,
+    /// A send.
+    Send,
+    /// The cell gave no answer, a layer has no copy for now, or the disk has no room.
+    Wait,
+    /// Nothing helps before an operator acts.
+    Operator,
+}
+
 /// Why a VMM's death ended its run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "reason")]
@@ -156,6 +184,8 @@ pub enum Holder {
     /// A read of an origin that ran while the answer was gathered: a fetch, a fill, a decode, or
     /// the whole closure of a start.
     Read,
+    /// A version of a disk that is at the origin, or on its way there.
+    DiskVersion,
     /// A file of the node's own stores.
     File,
 }
@@ -469,6 +499,19 @@ pub struct EngineMetrics {
     pub disk_versions_dropped_total: Counter<VersionDropLabel, { VersionDropLabel::CARDINALITY }>,
     /// Folds that a compaction of disk versions placed.
     pub disk_version_folds_total: Counter,
+    /// Files that name objects of disk versions at the origin and cannot be read: until there is
+    /// none, this node answers no claim, and the origin's collector takes nothing.
+    pub disk_version_documents_unreadable: Gauge,
+    /// Disk versions that wait for the origin.
+    pub disk_version_uploads_waiting: Gauge,
+    /// How long ago the oldest of them was taken.
+    pub disk_version_upload_oldest_seconds: Gauge,
+    /// Uploads of disk versions that ended, by how.
+    pub disk_version_uploads_ended_total:
+        Counter<VersionUploadEnd, { VersionUploadEnd::CARDINALITY }>,
+    /// Turns of uploads that failed and come again, by the part that failed.
+    pub disk_version_upload_retries_total:
+        Counter<VersionUploadRetry, { VersionUploadRetry::CARDINALITY }>,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
     /// Writes of sandbox rows, by whether the roster shows them.

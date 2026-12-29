@@ -690,7 +690,7 @@ impl<D: Driver + 'static> Engine<D> {
         // Its disk versions go now and not at the sweep, as its checkpoint does.
         if store.is_some() {
             let staged = self.stage_store_end(sandbox);
-            crate::versions::unlink(staged.into_iter().collect());
+            crate::versions::unlink(staged);
         }
         // The checkpoint goes now, not at a release, so the next reading sees its bytes gone.
         // Its record goes first: files a failure leaves are the sweep's.

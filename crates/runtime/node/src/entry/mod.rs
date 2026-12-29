@@ -70,6 +70,7 @@ mod toolkit_flights;
 pub mod toolkits;
 mod touch;
 pub(crate) mod unarchive;
+mod version_uploads;
 pub(crate) mod versioned;
 pub(crate) mod warm;
 

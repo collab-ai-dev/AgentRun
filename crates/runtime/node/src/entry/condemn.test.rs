@@ -406,6 +406,16 @@ fn hold_by(node: &FakeNode, holder: Holder) -> (String, Option<OriginRead>) {
             let read = core.reads.admit(vec![ObjectRead::of_key(&key)]);
             return (object, Some(read.unwrap()));
         }
+        Holder::DiskVersion => {
+            // The version was deleted: its document is what the next upload stands on.
+            let (text, layer, document) = chain();
+            let root = core.shards.roots().next().unwrap().path().join("versions");
+            let store = root.join(sandbox().to_string());
+            fs::create_dir_all(&store).unwrap();
+            let name = document.assembly_digest().to_string();
+            fs::write(store.join(format!("{name}.document")), text).unwrap();
+            layer
+        }
         Holder::File => {
             let objects = core.publication_dir().join("objects");
             fs::create_dir_all(&objects).unwrap();
@@ -429,6 +439,7 @@ fn every_holder_s_objects_are_claimed() {
         Holder::Custody,
         Holder::Import,
         Holder::Read,
+        Holder::DiskVersion,
         Holder::File,
     ];
     // The list is the metric's: a holder added to it has a case here.

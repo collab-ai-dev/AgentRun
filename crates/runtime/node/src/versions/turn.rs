@@ -34,6 +34,9 @@ use super::uploads::{SentChain, UploadFiles};
 /// How long after its sending a commit may be applied.
 pub const COMMIT_VALID: Duration = Duration::from_secs(300);
 
+/// The store of an upload's encoded objects, in the upload's own directory.
+pub const STAGED_STORE: &str = "store";
+
 /// How often a layer of an earlier version may have no copy at the origin before the chain
 /// begins anew. A collector that has condemned it asks this node, which claims it, and then the
 /// copy is there again; one that the origin has lost does not come back.
@@ -201,6 +204,8 @@ pub struct Uploader<'a> {
     pub compression: Compression,
     /// The stop of this turn.
     pub stop: &'a Stop,
+    /// Told which version has the turn, before anything of it is read.
+    pub began: &'a (dyn Fn(DiskVersionId) + Sync),
 }
 
 impl std::fmt::Debug for Uploader<'_> {
@@ -301,6 +306,17 @@ impl UploadState {
         self.schedule.wake_at(now_ms)
     }
 
+    /// The turn of `version` failed, for the tests of who keeps this; answers the next one.
+    #[cfg(test)]
+    pub(crate) fn fail_for_test(
+        &mut self,
+        version: DiskVersionId,
+        failure: Failure,
+        now_ms: u64,
+    ) -> u64 {
+        self.schedule.failed(version, failure, now_ms, 0.5)
+    }
+
     /// One turn for the store: the version whose turn it is goes as far as it gets.
     pub fn turn(&mut self, store: &Mutex<VersionStore>, up: &Uploader<'_>) -> Turned {
         let now = (up.now_ms)();
@@ -321,6 +337,7 @@ impl UploadState {
             }
         };
         self.drop_staged_unless(up, |staged| staged == version);
+        (up.began)(version);
         let done = self.advance(store, up, version);
         let gone = store.lock().drain_gone();
         unlink(gone);
@@ -772,7 +789,7 @@ fn encode_over(
     laid: &UploadFiles,
     before: Option<&Before>,
 ) -> Encoded {
-    let staging = PublicationStore::open(&dir.join("store"))?;
+    let staging = PublicationStore::open(&dir.join(STAGED_STORE))?;
     let disk = VersionDisk {
         dir: &laid.dir,
         head: &laid.head,

@@ -16,7 +16,7 @@ use crate::{EngineError, PauseRequest};
 
 const BLOCK: u64 = 4096;
 
-fn versioned(name: &str) -> Declaration {
+pub(crate) fn versioned(name: &str) -> Declaration {
     let mut fields = scratch_disk(name).fields().clone();
     let agentrun_mounts::Source::Ephemeral(spec) = &mut fields.source else {
         unreachable!("a scratch disk")
@@ -49,7 +49,7 @@ fn running() -> (tempfile::TempDir, FakeNode, SandboxId) {
     node_with(None)
 }
 
-fn take(mutation: crate::Mutation) -> TakeVersion {
+pub(crate) fn take(mutation: crate::Mutation) -> TakeVersion {
     TakeVersion {
         mutation,
         labels: BTreeMap::new(),
@@ -61,7 +61,7 @@ fn take(mutation: crate::Mutation) -> TakeVersion {
 }
 
 /// The guest writes one block of `byte` at `block` of its data disk.
-fn guest_writes(node: &FakeNode, id: SandboxId, block: u64, byte: u8) {
+pub(crate) fn guest_writes(node: &FakeNode, id: SandboxId, block: u64, byte: u8) {
     guest_writes_to(node, id, Disk::Data, block, byte);
 }
 
@@ -109,7 +109,7 @@ fn open_rows(node: &FakeNode, id: SandboxId) -> usize {
         .count()
 }
 
-fn pause() -> PauseRequest {
+pub(crate) fn pause() -> PauseRequest {
     PauseRequest {
         mutation: mutation(),
         filesystem_only: false,
