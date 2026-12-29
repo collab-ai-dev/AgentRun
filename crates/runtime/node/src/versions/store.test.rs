@@ -351,6 +351,89 @@ fn a_version_held_for_a_start_outlives_its_delete_a_fold_and_the_end_of_its_stor
     assert!(bench.merging_is_empty());
 }
 
+/// Folds the files `first` to `last` of the newest chain of the data disk of `store`.
+fn fold(bench: &Bench, store: &mut VersionStore, first: usize, last: usize) {
+    let head = store.head(Disk::Data).unwrap().to_owned();
+    let fold = agentrun_chains::versions::write_fold(&bench.root, store.dir(), &head, first, last)
+        .unwrap();
+    assert!(store.place(&head, &fold).unwrap());
+    unlink(store.drain_gone());
+}
+
+#[test]
+fn a_version_starts_again_after_a_fold_below_it() {
+    let mut bench = Bench::new(64);
+    let mut store = bench.store(Policy::default());
+    let ids: Vec<_> = (0..7)
+        .map(|i| bench.version(&mut store, i, i as u8 + 1))
+        .collect();
+    let base = agentrun_chains::versions::base_identity(&bench.base).unwrap();
+    let wanted = bench.read_version(&store, ids[6]);
+    let check_out = |store: &VersionStore, operation: &str| {
+        store
+            .check_out(ids[6], Disk::Data, &base, operation, 0)
+            .unwrap()
+    };
+    let mut first = check_out(&store, "op-1");
+    first.ensure_index().unwrap();
+    assert!(store.adopt_index(&first).unwrap());
+    // The newest file stays as it is, and the index of its chain names one that went.
+    fold(&bench, &mut store, 3, 5);
+    let mut second = check_out(&store, "op-2");
+    assert!(!second.indexed);
+    second.ensure_index().unwrap();
+    // One more fold while the second start runs: its index is not the store's any more.
+    fold(&bench, &mut store, 1, 2);
+    assert!(!store.adopt_index(&second).unwrap());
+    let mut third = check_out(&store, "op-3");
+    assert!(!third.indexed);
+    third.ensure_index().unwrap();
+    assert!(store.adopt_index(&third).unwrap());
+    let fourth = check_out(&store, "op-4");
+    assert!(fourth.indexed);
+    for (name, held) in [
+        ("one", first),
+        ("two", second),
+        ("three", third),
+        ("four", fourth),
+    ] {
+        let (_drive, mut engine) = bench.start_from(name, &held);
+        assert_eq!(engine.read_all(), wanted, "{name}");
+        held.release().unwrap();
+    }
+}
+
+#[test]
+fn an_index_that_names_other_files_is_left_out_of_a_start() {
+    let mut bench = Bench::new(16);
+    let mut store = bench.store(Policy::default());
+    let ids: Vec<_> = (0..2)
+        .map(|i| bench.version(&mut store, i, i as u8 + 1))
+        .collect();
+    let base = agentrun_chains::versions::base_identity(&bench.base).unwrap();
+    let mut older = store
+        .check_out(ids[0], Disk::Data, &base, "op-1", 0)
+        .unwrap();
+    older.ensure_index().unwrap();
+    let index = |head: &str| agentrun_chains::names::index_name(head);
+    let head = store.head(Disk::Data).unwrap().to_owned();
+    std::fs::copy(
+        older.hold.dir().join(index(&older.head)),
+        store.dir().file(&index(&head)),
+    )
+    .unwrap();
+    let mut newer = store
+        .check_out(ids[1], Disk::Data, &base, "op-2", 0)
+        .unwrap();
+    assert!(!newer.indexed);
+    assert!(!newer.hold.dir().join(index(&head)).exists());
+    newer.ensure_index().unwrap();
+    let (_drive, mut engine) = bench.start_from("clone", &newer);
+    assert_eq!(engine.read_all(), bench.read_version(&store, ids[1]));
+    older.release().unwrap();
+    newer.release().unwrap();
+}
+
 #[test]
 fn a_refused_check_leaves_no_hold() {
     let mut bench = Bench::new(16);

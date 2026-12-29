@@ -1,5 +1,6 @@
 use super::*;
 use crate::chain::ChainReader;
+use crate::index::index_fits;
 use crate::testing::node;
 use crate::versions::counts::count_store;
 
@@ -82,6 +83,28 @@ fn a_fold_of_the_upper_files_stands_on_the_file_below_its_run() {
     assert_eq!(read(&node, &dir, &names[5]), newest);
     assert_eq!(counted, count_store(&dir, &heads, &[]).unwrap());
     assert_eq!(counted.files[&names[1]].names, 1);
+}
+
+#[test]
+fn a_fold_takes_the_indexes_above_it_along_and_no_other() {
+    let node = node(16);
+    let (dir, names) = store(&node);
+    // The newest version stands on the run, and the one below the run does not.
+    let heads = [names[5].clone(), names[0].clone()];
+    for head in &heads {
+        let chain = DiskChain::from_head(dir.path(), head).unwrap();
+        crate::index::ensure_index(&chain).unwrap();
+        assert!(index_fits(&chain));
+    }
+    let mut counted = count_store(&dir, &heads, &[]).unwrap();
+    let fold = write_fold(&node.root, &dir, &names[5], 1, 3).unwrap();
+    let placed = place_fold(&node.root, &dir, &mut counted, &names[5], &fold).unwrap();
+    assert!(matches!(placed, Placed::Yes(_)));
+    assert!(!dir.holds(&index_name(&names[5])));
+    assert!(dir.holds(&index_name(&names[0])));
+    assert_eq!(counted.files[&names[5]].index_bytes, 0);
+    assert!(counted.files[&names[0]].index_bytes > 0);
+    assert_eq!(counted, count_store(&dir, &heads, &[]).unwrap());
 }
 
 #[test]

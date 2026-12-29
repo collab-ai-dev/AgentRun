@@ -25,6 +25,9 @@ use super::testing::{BLOCK, Engine, Far, Says, deltas, new_id, sandbox};
 use super::turn::{Ended, SendRefused, UploadState};
 
 const BLOCKS: u64 = 512;
+
+/// How often the sizes of the files are read again where two looks at them differ.
+const LOOKS: usize = 20;
 const DISK: usize = (BLOCKS * BLOCK) as usize;
 const MOST_FILES: usize = 28;
 
@@ -459,11 +462,24 @@ impl Model {
 
     /// The node's process starts again: a new store object over the same directory.
     fn open_again(&mut self) {
-        let again = VersionStore::open(&self.root, sandbox(), self.policy, true)
-            .unwrap()
-            .unwrap();
+    /// The store as a new process opens it, and `store` with the sizes that this one saw.
+    fn opened(&self, store: &mut VersionStore) -> VersionStore {
+        let mut looks = 0;
+        loop {
+            store.refresh_sizes();
+            let again = VersionStore::open(&self.root, sandbox(), self.policy, true)
+                .unwrap()
+                .unwrap();
+            looks += 1;
+            // The filesystem may move a block of a file between the two looks at its size.
+            if looks == LOOKS || again.counted() == store.counted() {
+                return again;
+            }
+        }
+    }
+
         let mut store = self.store.lock();
-        store.refresh_sizes();
+        let again = self.opened(&mut store);
         assert_eq!(
             again.versions(),
             store.versions(),
@@ -575,9 +591,7 @@ impl Model {
         let names: Vec<String> = store.counted().files.keys().cloned().collect();
         assert_eq!(deltas(&store), names, "the files of the store");
         assert_eq!(store.dir().uploading(), store.uploading(), "`upload/`");
-        let again = VersionStore::open(&self.root, sandbox(), self.policy, true)
-            .unwrap()
-            .unwrap();
+        let again = self.opened(&mut store);
         assert!(
             again.counted() == store.counted(),
             "the counts of the store: {}",

@@ -81,8 +81,31 @@ impl Counted {
         }
     }
 
+    /// The files whose chain goes through `name`, itself among them, and that may have an index:
+    /// each such index names the inode of `name`'s file.
+    pub fn indexed_over(&self, name: &str) -> Vec<String> {
+        let goes_through = |from: &String| {
+            let mut at = Some(from);
+            while let Some(file) = at {
+                if file == name {
+                    return true;
+                }
+                at = self.files.get(file).and_then(|file| file.parent.as_ref());
+            }
+            false
+        };
+        self.files
+            .iter()
+            .filter(|(from, file)| *from == name || file.index_bytes > 0)
+            .map(|(from, _)| from)
+            .filter(|from| goes_through(from))
+            .cloned()
+            .collect()
+    }
+
     /// A fold was placed under `name`: the name reads another file now, which stands on
-    /// `parent`. Answers the files that nothing counts any more, newest first.
+    /// `parent`, and no index names the old one any more. Answers the files that nothing counts
+    /// any more, newest first.
     pub fn fold_placed(
         &mut self,
         name: &str,
@@ -90,6 +113,11 @@ impl Counted {
         inode: u64,
         allocated_bytes: u64,
     ) -> Vec<String> {
+        for over in self.indexed_over(name) {
+            if let Some(file) = self.files.get_mut(&over) {
+                file.index_bytes = 0;
+            }
+        }
         if let Some(below) = parent.and_then(|parent| self.files.get_mut(parent)) {
             below.names += 1;
         }
@@ -99,7 +127,6 @@ impl Counted {
         let old = std::mem::replace(&mut file.parent, parent.map(str::to_owned));
         file.inode = inode;
         file.allocated_bytes = allocated_bytes;
-        file.index_bytes = 0;
         match old {
             Some(old) => release_head(self, &old),
             None => Vec::new(),

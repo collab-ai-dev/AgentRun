@@ -189,7 +189,10 @@ after the largest record.
 has the disk and stands on the base of the start; under the same lock its chain, and its index where it has one,
 are linked into `holds/<version>-<disk>-<operation>/`, whose owner is a small file `merging/start-<operation>`
 of the operation. From there no rule, delete, end time, fold or end of the store takes a file away. An index that
-is missing is built in the hold with no lock and taken over by the store where the head is still the same file.
+is missing is built in the hold with no lock and taken over by the store where every file of the chain is still
+the same. An index names the inode of each file of its chain, and a VMM refuses a disk whose index names another:
+so a fold removes the index of every version that stands on its run, also of those whose newest file it leaves
+as it is, and does so before its file takes the name. The next start from such a version builds the index again.
 The hold goes when the new VM has its links; the hold of a process that died goes at the next start.
 
 **Where a store is open.** The node has a map from the sandbox to a slot. The lock of the map is held to find or

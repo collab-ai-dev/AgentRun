@@ -72,6 +72,9 @@ pub enum Placed {
 /// Puts `fold` under the newest name of its run in the chain that `head` heads, and counts it.
 /// The file that had the name keeps one more name in `merging/` first: the store may hold its
 /// last link, and the rename would free its blocks under the locks of the caller.
+///
+/// An index names every file of its chain, so the ones above the run go with it, and before the
+/// name reads another file: a kill in between costs an index and leaves none that is wrong.
 pub fn place_fold(
     root: &DeltaRoot,
     dir: &VersionsDir,
@@ -96,12 +99,16 @@ pub fn place_fold(
     let to = dir.file(name);
     let aside = root.merging().join(temporary_name(name, "folded"));
     link(&to, &aside)?;
-    if let Err(error) = rename(&fold.staged, &to) {
+    let placed = counted
+        .indexed_over(name)
+        .iter()
+        .try_for_each(|over| remove_name(&dir.file(&index_name(over))))
+        .and_then(|()| rename(&fold.staged, &to));
+    if let Err(error) = placed {
         let _ = remove_name(&aside);
         let _ = remove_name(&fold.staged);
         return Err(error);
     }
-    remove_name(&dir.file(&index_name(name)))?;
     let meta = std::fs::metadata(&to).context(IoSnafu {
         op: "stat a placed fold",
         path: &to,

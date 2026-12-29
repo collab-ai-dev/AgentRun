@@ -853,15 +853,22 @@ impl VersionStore {
         )
     }
 
-    /// Takes the index that a start built in its hold over into the store, where the head's
-    /// name is still the file the index was built for. A fold that replaced it meanwhile leaves
-    /// it out: the next start builds one.
+    /// Takes the index that a start built in its hold over into the store, where the chain is
+    /// still the files that the index was built for. A fold of any of them meanwhile leaves it
+    /// out: the next start builds one.
     pub fn adopt_index(&mut self, held: &CheckedOut) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
         let index = agentrun_chains::names::index_name(&held.head);
-        let inode = |path: PathBuf| std::fs::metadata(path).map(|meta| meta.ino()).ok();
-        let ours = inode(self.dir.file(&held.head));
-        if ours.is_none() || ours != inode(held.hold.dir().join(&held.head)) {
+        if !self.counted.files.contains_key(&held.head) {
+            return Ok(false);
+        }
+        let inodes = |chain: agentrun_chains::Result<DiskChain>| {
+            chain.map(|chain| chain.inodes()).context(ChainSnafu {
+                what: "walk a chain for its index",
+            })
+        };
+        let ours = inodes(DiskChain::from_head(self.dir.path(), &held.head))?;
+        if ours != inodes(held.hold.chain(&held.head))? {
             return Ok(false);
         }
         let from = held.hold.dir().join(&index);
@@ -988,14 +995,20 @@ pub(super) fn hold_chain(
     })?;
     let held = Hold::create(root, &format!("{name}-{operation}"), &owner)
         .and_then(|hold| {
-            let linked = hold.link_chain(dir, head).and_then(|_| {
+            let linked = hold.link_chain(dir, head).and_then(|chain| {
                 let index = agentrun_chains::names::index_name(head);
                 let from = dir.join(&index);
                 if !from.exists() {
                     return Ok(false);
                 }
-                agentrun_chains::link_or_copy(&from, &hold.dir().join(&index))?;
-                Ok(true)
+                let to = hold.dir().join(&index);
+                agentrun_chains::link_or_copy(&from, &to)?;
+                // The VMM refuses a disk whose index names other files: better none.
+                let fits = agentrun_chains::index::index_fits(&chain);
+                if !fits {
+                    let _ = std::fs::remove_file(&to);
+                }
+                Ok(fits)
             });
             match linked {
                 Ok(indexed) => Ok((hold, indexed)),
