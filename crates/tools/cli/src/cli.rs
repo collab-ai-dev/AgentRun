@@ -82,7 +82,8 @@ pub enum Command {
     /// push to the nodes ahead of starts, delete.
     #[command(subcommand)]
     Toolkit(ToolkitCommand),
-    /// Disk versions of a sandbox's data disk: take, list, set the rules, amend, delete.
+    /// Disk versions: take, list, set the rules, amend, delete; search those of all sandboxes,
+    /// wait for one, and see what they take.
     #[command(subcommand, name = "disk-version")]
     DiskVersion(DiskVersionCommand),
     /// Operations: read one, or wait for its end.
@@ -854,6 +855,10 @@ pub enum DiskVersionCommand {
         /// The disk version ends this many seconds after it was taken.
         #[arg(long)]
         expires_after_secs: Option<u64>,
+        /// The disk version holds the root disk too, of a sandbox that was created for it. Such
+        /// a version is never durable.
+        #[arg(long, conflicts_with = "durable")]
+        root: bool,
     },
     /// Lists a sandbox's disk versions, oldest first, with the rules in force.
     List {
@@ -893,6 +898,55 @@ pub enum DiskVersionCommand {
         id: SandboxId,
         version_id: String,
     },
+    /// Searches the disk versions of all sandboxes, newest first. A page may be short or empty
+    /// and have a next one.
+    Search {
+        /// Of this sandbox alone.
+        #[arg(long, value_parser = parse_sandbox)]
+        sandbox: Option<SandboxId>,
+        /// A label `name=value` that they have; repeated.
+        #[arg(long = "label", value_parser = parse_key_value)]
+        labels: Vec<(String, String)>,
+        /// In this state alone.
+        #[arg(long)]
+        state: Option<DiskVersionStateArg>,
+        /// Taken at this time or later, in milliseconds since 1970.
+        #[arg(long)]
+        taken_from_ms: Option<u64>,
+        /// Taken before this time.
+        #[arg(long)]
+        taken_before_ms: Option<u64>,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// Reads a disk version by its ID alone. One that was taken a moment ago may not be there
+    /// yet.
+    Get { version_id: String },
+    /// What the disk versions of each sandbox and the durable ones together take: an estimate.
+    Usage(ListArgs),
+}
+
+/// A state of a disk version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DiskVersionStateArg {
+    Local,
+    Uploading,
+    Durable,
+    Ended,
+    Lost,
+}
+
+impl DiskVersionStateArg {
+    pub fn model(self) -> models::DiskVersionState {
+        use models::DiskVersionState as S;
+        match self {
+            DiskVersionStateArg::Local => S::Local,
+            DiskVersionStateArg::Uploading => S::Uploading,
+            DiskVersionStateArg::Durable => S::Durable,
+            DiskVersionStateArg::Ended => S::Ended,
+            DiskVersionStateArg::Lost => S::Lost,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

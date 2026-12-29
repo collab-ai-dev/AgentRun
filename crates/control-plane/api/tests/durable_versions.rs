@@ -1,7 +1,8 @@
 //! Durable disk versions behind the API server: a change and a delete go to the node that took
 //! the version and then to its record at the control store, and each answer says what holds,
 //! whatever became of the node, of its copy and of the record. A create from one goes to that
-//! node, and with the record to another one where that node cannot take it. The store is the
+//! node, and with the record to another one where that node cannot take it. The list of all of a
+//! tenant's versions, one by its ID and their usage come from the index alone. The store is the
 //! real one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -747,4 +748,235 @@ async fn a_durable_version_outlives_its_node() {
     bed.records_are_away();
     let unread = bed.start(version, None).await;
     assert_eq!(unread.reply.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+impl Bed {
+    /// The node's report of `versions` of its sandbox, over nothing.
+    async fn report(&self, versions: &[Value]) {
+        let digest = ObjectDigest::of_bytes(json!(versions).to_string().as_bytes());
+        let body = json!({"disks": [{
+            "sandbox_id": self.sandbox, "digest": digest, "size_bytes": GIB,
+            "held_bytes": 4096 * versions.len(), "versions": versions,
+        }]});
+        let token = &self.cell.nodes[0].identity_token;
+        let path = "/internal/v1/disk-versions:report";
+        let reply = (self.cell)
+            .call(Method::POST, path, Some(token), Some(body))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.body["whole"], json!([]));
+    }
+
+    async fn read(&self, path: &str) -> Reply {
+        (self.cell)
+            .call(Method::GET, path, Some(TENANT_TOKEN), None)
+            .await
+    }
+
+    /// The versions that a list answers for `query`, over all its pages.
+    async fn listed(&self, query: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..50 {
+            let path = format!("/v1/disk-versions?{query}{cursor}");
+            let reply = self.read(&path).await;
+            assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+            for entry in reply.body["versions"].as_array().unwrap() {
+                found.push(entry["version"]["id"].as_str().unwrap().to_owned());
+            }
+            match reply.body["next_cursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => return found,
+            }
+        }
+        panic!("the list of {query} never ends");
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_lists_the_versions_of_all_its_sandboxes_and_reads_one_by_its_id() {
+    let bed = Bed::new().await;
+    let ids: Vec<DiskVersionId> = (1..=5).map(|n| bed.version(n)).collect();
+    let views: Vec<Value> = (ids.iter().zip(1..))
+        .map(|(id, n)| {
+            let mut view = bed.node.hold(*id, "local", None);
+            view["taken_at_ms"] = json!(1_000 * n);
+            view["labels"] = json!({"名": format!("值{}", n % 2)});
+            view["amendments"] = json!(3);
+            view
+        })
+        .collect();
+    bed.report(&views).await;
+    let text = |n: usize| ids[n - 1].to_string();
+
+    let newest_first: Vec<String> = (1..=5).rev().map(text).collect();
+    for limit in ["", "limit=1", "limit=2", "limit=5", "limit=1000"] {
+        assert_eq!(bed.listed(limit).await, newest_first, "{limit}");
+    }
+    let label = "label=%E5%90%8D%3D%E5%80%BC1";
+    for (query, expected) in [
+        (format!("{label}&limit=1"), vec![5, 3, 1]),
+        (format!("{label}&{label}&taken_from_ms=2000"), vec![5, 3]),
+        (
+            "taken_from_ms=2000&taken_before_ms=4000".to_owned(),
+            vec![3, 2],
+        ),
+        (
+            format!("sandbox_id={}&state=local", bed.sandbox),
+            vec![5, 4, 3, 2, 1],
+        ),
+        ("state=durable".to_owned(), vec![]),
+        ("label=other%3Dx".to_owned(), vec![]),
+    ] {
+        let expected: Vec<String> = expected.into_iter().map(text).collect();
+        assert_eq!(bed.listed(&query).await, expected, "{query}");
+    }
+
+    let one = bed.read(&format!("/v1/disk-versions/{}", ids[1])).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    let mut shown = views[1].clone();
+    shown.as_object_mut().unwrap().remove("amendments");
+    let expected = json!({"version": shown, "sandbox_id": bed.sandbox, "state": "local"});
+    assert_eq!(one.body, expected);
+
+    let usage = bed.read("/v1/disk-version-usage?limit=1").await;
+    assert_eq!(usage.status, StatusCode::OK, "{}", usage.body);
+    assert_eq!(usage.body["disks"][0]["sandbox_id"], json!(bed.sandbox));
+    assert_eq!(usage.body["disks"][0]["held_bytes"], 5 * 4096);
+    assert_eq!(usage.body["durable"]["versions"], 0);
+    assert!(usage.body["durable"]["versions_max"].as_u64().unwrap() > 0);
+    assert_eq!(usage.body["next_cursor"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_version_is_changed_and_dropped_by_its_id_alone_as_below_its_sandbox() {
+    let bed = Bed::new().await;
+    let durable = bed.durable(1, None).await;
+    // The commit alone makes it durable for a reader; no report came yet.
+    let path = format!("/v1/disk-versions/{durable}");
+    assert_eq!(bed.read(&path).await.body["state"], "durable");
+    let by_id = |method, body, key| {
+        let (cell, path) = (&bed.cell, path.clone());
+        async move {
+            let headers = [("idempotency-key", key)];
+            cell.call_with(method, &path, Some(TENANT_TOKEN), body, &headers)
+                .await
+        }
+    };
+    let change = json!({"labels": {"b": "2"}});
+    let first = by_id(Method::PATCH, Some(change.clone()), "k1").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    // The same key is the same change, whichever of the two paths names the version.
+    let again = bed.amend(durable, change.clone(), "k1").await;
+    assert_eq!(again.body, first.body);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+
+    // Its node is gone for good.
+    bed.retired().await;
+    let reply = by_id(Method::PATCH, Some(json!({"keep": true})), "k2").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["labels"]["b"], "2");
+    let dropped = by_id(Method::DELETE, None, "k3").await;
+    assert_eq!(dropped.status, StatusCode::OK, "{}", dropped.body);
+    let ended = bed.read(&path).await;
+    assert_eq!(ended.body["state"], "ended", "{}", ended.body);
+    assert!(ended.body["ended_at_ms"].as_i64().unwrap() > 0);
+    let nothing = by_id(Method::DELETE, None, "k4").await;
+    answered(&nothing, StatusCode::NOT_FOUND, "not_found");
+    let unkeyed = (bed.cell)
+        .call(Method::DELETE, &path, Some(TENANT_TOKEN), None)
+        .await;
+    answered(&unkeyed, StatusCode::BAD_REQUEST, "invalid_request");
+}
+
+#[tokio::test]
+async fn versions_of_another_tenant_are_not_there_and_wrong_questions_are_refused() {
+    let bed = Bed::new().await;
+    let version = bed.durable(1, None).await;
+    let own = format!("/v1/disk-versions/{version}");
+    let of_sandbox = format!("/v1/disk-versions?sandbox_id={}", bed.sandbox);
+    bed.node.asked();
+    for (method, path, body) in [
+        (Method::GET, own.as_str(), None),
+        (Method::PATCH, &own, Some(json!({"keep": true}))),
+        (Method::DELETE, &own, None),
+        (Method::GET, &of_sandbox, None),
+    ] {
+        let headers = [("idempotency-key", "k1")];
+        let reply = (bed.cell)
+            .call_with(
+                method.clone(),
+                path,
+                Some(OTHER_TOKEN),
+                body.clone(),
+                &headers,
+            )
+            .await;
+        answered(&reply, StatusCode::NOT_FOUND, "not_found");
+        let unknown = (bed.cell)
+            .call_with(method, path, Some("no-such-token"), body, &headers)
+            .await;
+        assert_eq!(unknown.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(bed.node.asked(), [] as [Method; 0]);
+    for path in ["/v1/disk-versions", "/v1/disk-version-usage"] {
+        let reply = (bed.cell)
+            .call(Method::GET, path, Some(OTHER_TOKEN), None)
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let list = [&reply.body["versions"], &reply.body["disks"]];
+        assert!(list.contains(&&json!([])), "{}", reply.body);
+    }
+
+    let foreign = version.to_string().replace("dv1-ar1-", "dv1-ar1-t");
+    for query in [
+        "limit=0".to_owned(),
+        "limit=1001".to_owned(),
+        "limit=x".to_owned(),
+        "cursor=1".to_owned(),
+        format!("cursor=01000.{version}"),
+        format!("cursor=%2B1000.{version}"),
+        format!("cursor=9223372036854775808.{version}"),
+        format!("cursor=1000.{foreign}"),
+        "cursor=1000.dv1-x".to_owned(),
+        "state=gone".to_owned(),
+        "label=x".to_owned(),
+        "label=a%3Db&label=a%3Dc".to_owned(),
+        format!("label=a%3D{}", "x".repeat(129)),
+        "taken_from_ms=-1".to_owned(),
+        "taken_before_ms=9223372036854775808".to_owned(),
+        "sandbox=x".to_owned(),
+    ] {
+        let reply = bed.read(&format!("/v1/disk-versions?{query}")).await;
+        answered(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    for query in ["limit=0", "limit=1001", "cursor=x", "state=local"] {
+        let reply = bed.read(&format!("/v1/disk-version-usage?{query}")).await;
+        answered(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    for name in ["dv1-x", &version.to_string().to_uppercase()] {
+        let reply = bed.read(&format!("/v1/disk-versions/{name}")).await;
+        answered(&reply, StatusCode::NOT_FOUND, "not_found");
+    }
+}
+
+/// A version of the root cannot be made durable: said at once, and no node is asked.
+#[tokio::test]
+async fn a_take_of_the_root_is_never_durable() {
+    let bed = Bed::new().await;
+    let path = format!("/v1/sandboxes/{}/disk-versions", bed.sandbox);
+    let body = json!({"root": true, "durable": true});
+    let headers = [("idempotency-key", "k1")];
+    let reply = (bed.cell)
+        .call_with(
+            Method::POST,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(body),
+            &headers,
+        )
+        .await;
+    answered(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+    let message = reply.body["message"].as_str().unwrap();
+    assert!(message.contains("never durable"), "{message}");
 }

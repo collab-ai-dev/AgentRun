@@ -87,6 +87,7 @@ const DISTRIBUTION: &str = "/v1/templates/{owner}/{name}/distribution";
 const PROFILE: &str = "/v1/warm-profiles/{profile_id}";
 const POLICY: &str = "/v1/network-policies/{policy_id}/versions/{version}";
 const TOOLKIT: &str = "/v1/toolkits/{toolkit_id}";
+const TENANT_VERSION: &str = "/v1/disk-versions/{version}";
 
 /// The registration of a node.
 pub const REGISTER: &str = "/internal/v1/nodes/register";
@@ -123,6 +124,11 @@ pub const PUBLIC: &[Row] = &[
     row("putDiskVersionRules",          PUT,    "/v1/sandboxes/{id}/disk-versions/rules",                     "",         Group::Mutate, body::SMALL),
     row("amendDiskVersion",             PATCH,  "/v1/sandboxes/{id}/disk-versions/{version}",                 "",         Group::Mutate, body::SMALL),
     row("deleteDiskVersion",            DELETE, "/v1/sandboxes/{id}/disk-versions/{version}",                 "",         Group::Delete, body::SMALL),
+    row("listDiskVersions",             GET,    "/v1/disk-versions",                                          "",         Group::List,   body::SMALL),
+    row("getDiskVersion",               GET,    TENANT_VERSION,                                               "",         Group::Read,   body::SMALL),
+    row("amendTenantDiskVersion",       PATCH,  TENANT_VERSION,                                               "",         Group::Mutate, body::SMALL),
+    row("deleteTenantDiskVersion",      DELETE, TENANT_VERSION,                                               "",         Group::Delete, body::SMALL),
+    row("getDiskVersionUsage",          GET,    "/v1/disk-version-usage",                                     "",         Group::List,   body::SMALL),
     row("issueConnectTicket",           POST,   "/v1/sandboxes/{id}/connect",                                 "",         Group::Ticket, body::SMALL),
     row("issueIngressTicket",           POST,   "/v1/sandboxes/{id}/ingress",                                 "",         Group::Ticket, body::SMALL),
     row("issuePortTicket",              POST,   "/v1/sandboxes/{id}/ports/{port}/ticket",                     "",         Group::Ticket, body::SMALL),

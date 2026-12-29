@@ -39,7 +39,7 @@ use crate::store::encode;
 /// does not answer is given up to 150 s.
 pub const TAKE: Duration = Duration::from_secs(240);
 
-fn invalid(message: impl ToString) -> ApiError {
+pub(super) fn invalid(message: impl ToString) -> ApiError {
     ApiError::refused(PublicCode::InvalidRequest, message.to_string())
 }
 
@@ -51,7 +51,7 @@ fn path_of(sandbox: SandboxId) -> InternalPath {
 
 /// A sandbox of another tenant is not there, in the words of every other call on it, before
 /// anything else of the call is read.
-fn own(caller: &TenantCaller, sandbox: SandboxId) -> Result<()> {
+pub(super) fn own(caller: &TenantCaller, sandbox: SandboxId) -> Result<()> {
     if sandbox.tenant() == caller.tenant {
         Ok(())
     } else {
@@ -105,6 +105,9 @@ impl ApiService {
         check_labels(request.labels.as_ref())?;
         if let Some(secs) = request.expires_after_secs {
             version_expiry_ms(0, secs).map_err(invalid)?;
+        }
+        if request.durable == Some(true) && request.root == Some(true) {
+            return Err(invalid(agentrun_domain::ROOT_NEVER_DURABLE));
         }
         let (_, mutation) = mutation(
             caller.tenant,
@@ -548,7 +551,7 @@ impl RecordCall {
 }
 
 /// A version as its tenant is told it: how often its node changed it is the cell's own.
-fn public_version(version: &internal::DiskVersion) -> Result<public::DiskVersion> {
+pub(super) fn public_version(version: &internal::DiskVersion) -> Result<public::DiskVersion> {
     let version = internal::DiskVersion {
         amendments: None,
         ..version.clone()

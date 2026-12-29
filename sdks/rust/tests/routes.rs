@@ -24,8 +24,8 @@ use agentrun_sdk::models::{
     WarmProfileList, WarmProfileRequest,
 };
 use agentrun_sdk::{
-    Client, DiagnosticsQuery, ForkOutcome, IdempotencyKey, PageQuery, PauseOutcome, PolicyQuery,
-    RetryPolicy, SandboxId, SandboxQuery, SnapshotOutcome, TemplateName,
+    Client, DiagnosticsQuery, DiskVersionQuery, ForkOutcome, IdempotencyKey, PageQuery,
+    PauseOutcome, PolicyQuery, RetryPolicy, SandboxId, SandboxQuery, SnapshotOutcome, TemplateName,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1270,4 +1270,86 @@ async fn disk_versions_take_the_caller_s_key_and_page_past_an_empty_page() {
         None,
     );
     assert_eq!(requests.len(), 8);
+}
+
+#[tokio::test]
+async fn the_disk_versions_of_all_sandboxes_are_listed_past_an_empty_page() {
+    let version_id = format!("dv1-{SANDBOX}-0123456789abcdef0123456789abcdef");
+    let version = json!({
+        "id": version_id, "sequence": 4, "taken_at_ms": 7, "labels": {}, "keep": true,
+        "durability": "durable",
+    });
+    let found = json!({"version": version, "sandbox_id": SANDBOX, "state": "durable"});
+    let last = json!({"versions": [found], "next_cursor": null});
+    let next = format!("7.{version_id}");
+    let empty = json!({"versions": [], "next_cursor": next});
+    let usage = json!({
+        "disks": [{"sandbox_id": SANDBOX, "size_bytes": 10, "held_bytes": 3,
+                   "held_mib_seconds": 60, "dropped_versions": 2, "ended_at_ms": 9}],
+        "durable": {"versions": 1, "stored_bytes": 5, "versions_max": 100, "bytes_max": 1000},
+        "next_cursor": null,
+    });
+    let answers = (version.clone(), found.clone());
+    let mock = Mock::start(move |recorded| {
+        let paged = recorded.query.as_deref().unwrap_or_default();
+        match (recorded.method.as_str(), recorded.path.as_str()) {
+            ("GET", "/v1/disk-versions") if paged.contains("cursor") => ok(last.clone()),
+            ("GET", "/v1/disk-versions") => ok(empty.clone()),
+            ("GET", "/v1/disk-version-usage") => ok(usage.clone()),
+            ("GET", _) => ok(answers.1.clone()),
+            _ => ok(answers.0.clone()),
+        }
+    })
+    .await;
+    let client = client(&mock);
+    let query = DiskVersionQuery {
+        page: PageQuery::limit(2),
+        sandbox_id: Some(id()),
+        labels: vec![("名".to_owned(), "a=b".to_owned())],
+        state: Some(models::DiskVersionState::Durable),
+        taken_from_ms: Some(5),
+        taken_before_ms: Some(9),
+    };
+    let walked = client.iter_tenant_disk_versions(query).collect().await;
+    assert_eq!(value(&walked.unwrap()), json!([found]));
+    let one = client.get_disk_version(&version_id).await.unwrap();
+    assert_eq!(value(&one), found);
+    let amend: models::AmendDiskVersionRequest =
+        serde_json::from_value(json!({"expires_after_secs": 60})).unwrap();
+    let amended = client.amend_tenant_disk_version(&version_id, &amend).await;
+    assert_eq!(value(&amended.unwrap()), version);
+    let deleted = client.delete_tenant_disk_version(&version_id).await;
+    assert_eq!(value(&deleted.unwrap()), version);
+    let disks = client
+        .iter_disk_version_usage(PageQuery::default())
+        .collect()
+        .await;
+    assert_eq!(disks.unwrap()[0].held_mib_seconds, 60);
+    let unnamed = DiskVersionQuery {
+        labels: vec![(String::new(), "b".to_owned())],
+        ..DiskVersionQuery::default()
+    };
+    assert!(client.list_tenant_disk_versions(&unnamed).await.is_err());
+
+    let requests = mock.requests();
+    let filters = format!(
+        "limit=2&sandbox_id={SANDBOX}&label=%E5%90%8D%3Da%3Db&state=durable&taken_from_ms=5\
+         &taken_before_ms=9"
+    );
+    let base = "/v1/disk-versions";
+    expect(
+        &requests[0],
+        "GET",
+        &format!("{base}?{filters}"),
+        false,
+        None,
+    );
+    let second = format!("{base}?cursor={next}&{filters}");
+    expect(&requests[1], "GET", &second, false, None);
+    let one = format!("{base}/{version_id}");
+    expect(&requests[2], "GET", &one, false, None);
+    let amend = json!({"expires_after_secs": 60});
+    expect(&requests[3], "PATCH", &one, true, Some(amend));
+    expect(&requests[4], "DELETE", &one, true, None);
+    expect(&requests[5], "GET", "/v1/disk-version-usage", false, None);
 }

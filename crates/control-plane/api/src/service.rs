@@ -2599,6 +2599,7 @@ impl ApiService {
     }
 }
 
+pub mod disk_version_index;
 pub mod disk_versions;
 
 #[cfg(test)]

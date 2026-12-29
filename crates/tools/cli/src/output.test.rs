@@ -509,3 +509,42 @@ fn a_page_of_disk_versions_shows_the_rules_and_what_they_hold() {
     assert_eq!(listed.json()["rules"]["keep_last_count"], 3);
     assert_eq!(listed.json()["next_cursor"], "4");
 }
+
+#[test]
+fn the_disk_versions_of_a_tenant_show_their_state_and_the_usage_its_bounds() {
+    let version = serde_json::json!({
+        "id": "dv1-a", "sequence": 4, "taken_at_ms": 7, "labels": {"b": "2"}, "keep": false,
+        "durability": "local",
+    });
+    let found = serde_json::json!({
+        "version": version, "sandbox_id": "ar1-x", "state": "ended", "ended_at_ms": 9,
+    });
+    let one = Output::TenantDiskVersion(Box::new(serde_json::from_value(found.clone()).unwrap()));
+    let text = one.render(Format::Text);
+    assert!(text.contains("state            ended\n"), "{text}");
+    assert!(text.contains("sandbox_id       ar1-x\n"), "{text}");
+    assert_eq!(one.json(), found);
+
+    let list = serde_json::json!({"versions": [found], "next_cursor": "7.dv1-a"});
+    let list = Output::TenantDiskVersions(serde_json::from_value(list).unwrap());
+    let text = list.render(Format::Text);
+    let row: Vec<&str> = text.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(row, ["dv1-a", "7", "ended", "9", "b=2"]);
+    assert!(text.contains("next cursor: 7.dv1-a\n"), "{text}");
+
+    let usage = serde_json::json!({
+        "disks": [{"sandbox_id": "ar1-x", "size_bytes": 10, "held_bytes": 3,
+                   "held_mib_seconds": 60, "dropped_versions": 2}],
+        "durable": {"versions": 1, "stored_bytes": 5, "versions_max": 100, "bytes_max": 1000},
+        "next_cursor": null,
+    });
+    let usage = Output::DiskVersionUsage(serde_json::from_value(usage).unwrap());
+    let text = usage.render(Format::Text);
+    let row: Vec<&str> = text.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(row, ["ar1-x", "10", "3", "60", "2", "-"]);
+    assert!(
+        text.contains("durable: 1 of 100 versions, 5 of 1000 bytes\n"),
+        "{text}"
+    );
+    assert_eq!(usage.json()["next_cursor"], serde_json::Value::Null);
+}

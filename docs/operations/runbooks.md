@@ -61,6 +61,11 @@ host, and ask again with `?confirm=true`. Retirement withdraws the incarnation: 
    the node is retired a delete of a durable version that was taken there answers `503`, and so does a change of its
    labels, since a node that is only silent may still have the version and would record it again. A dead node that
    nobody retires therefore keeps its tenants' durable versions, and their quota, until their end times.
+   Once it is retired, its other versions are `lost` in the tenants' lists, and a create from one of them is `404`.
+
+   To take a node out of the cell that still runs, [drain it](#drain-a-node) first. A sandbox that keeps disk versions
+   does not move: it ends by its own rules or by its tenant. A version that is to outlive the node has to be durable
+   before the node is retired: `agentrun_disk_version_uploads_waiting` of the node is 0 when all that were asked for are.
 
 3. Install the new host, run host setup, start the units with the same node ID: a new incarnation registers.
 

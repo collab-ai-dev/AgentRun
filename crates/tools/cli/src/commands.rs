@@ -10,19 +10,22 @@ use agentrun_sdk::data_plane::{
     UploadOptions,
 };
 use agentrun_sdk::models::{
-    AmendDiskVersionRequest, CreateSandboxRequest, DiskVersion, DiskVersionPage,
+    AmendDiskVersionRequest, CreateSandboxRequest, DiskVersion, DiskVersionList, DiskVersionPage,
     NetworkPolicyDocument, Operation, RollbackRequest, TakeDiskVersionRequest,
     TemplateRegistration, Toolkit, ToolkitDistributionRequest, ToolkitRequest,
 };
-use agentrun_sdk::{Client, ClientBuilder, PauseOutcome, RetryPolicy, SnapshotOutcome, Uuid};
+use agentrun_sdk::{
+    Client, ClientBuilder, DiskVersionQuery, PageQuery, PauseOutcome, RetryPolicy, SnapshotOutcome,
+    Uuid,
+};
 use serde::de::DeserializeOwned;
 use snafu::ResultExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{
-    Cli, Command, DiskVersionCommand, FilesCommand, Global, MetricsArgs, OperationCommand,
-    PolicyCommand, SandboxCommand, SnapshotCommand, TemplateCommand, ToolkitCommand,
-    resume_request,
+    Cli, Command, DiskVersionCommand, DiskVersionStateArg, FilesCommand, Global, MetricsArgs,
+    OperationCommand, PolicyCommand, SandboxCommand, SnapshotCommand, TemplateCommand,
+    ToolkitCommand, resume_request,
 };
 use crate::error::{
     CliError, PolicySnafu, ReadFileSnafu, TerminalSnafu, UsageSnafu, WriteFileSnafu,
@@ -729,13 +732,14 @@ async fn disk_version(client: &Client, command: &DiskVersionCommand) -> Result<O
             keep,
             durable,
             expires_after_secs,
+            root,
         } => {
             let request = TakeDiskVersionRequest {
                 labels: labels(named),
                 keep: keep.then_some(true),
                 durable: durable.then_some(true),
                 expires_after_secs: *expires_after_secs,
-                root: None,
+                root: root.then_some(true),
             };
             one(client.take_disk_version(id, key.clone(), &request).await?)
         }
@@ -773,6 +777,46 @@ async fn disk_version(client: &Client, command: &DiskVersionCommand) -> Result<O
         }
         DiskVersionCommand::Delete { id, version_id } => {
             one(client.delete_disk_version(id, version_id).await?)
+        }
+        DiskVersionCommand::Search {
+            sandbox,
+            labels,
+            state,
+            taken_from_ms,
+            taken_before_ms,
+            list,
+        } => {
+            let query = DiskVersionQuery {
+                page: list.page(),
+                sandbox_id: *sandbox,
+                labels: labels.clone(),
+                state: state.map(DiskVersionStateArg::model),
+                taken_from_ms: *taken_from_ms,
+                taken_before_ms: *taken_before_ms,
+            };
+            print(Output::TenantDiskVersions(if list.all {
+                DiskVersionList {
+                    versions: client.iter_tenant_disk_versions(query).collect().await?,
+                    next_cursor: None,
+                }
+            } else {
+                client.list_tenant_disk_versions(&query).await?
+            }))
+        }
+        DiskVersionCommand::Get { version_id } => print(Output::TenantDiskVersion(Box::new(
+            client.get_disk_version(version_id).await?,
+        ))),
+        DiskVersionCommand::Usage(list) => {
+            let mut usage = client.disk_version_usage(&list.page()).await?;
+            if let (true, Some(cursor)) = (list.all, usage.next_cursor.take()) {
+                let rest = PageQuery {
+                    cursor: Some(cursor),
+                    limit: list.limit,
+                };
+                let rest = client.iter_disk_version_usage(rest).collect().await?;
+                usage.disks.extend(rest);
+            }
+            print(Output::DiskVersionUsage(usage))
         }
     }
 }

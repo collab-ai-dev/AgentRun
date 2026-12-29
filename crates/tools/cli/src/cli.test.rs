@@ -714,6 +714,7 @@ fn the_commands_of_disk_versions_parse_and_a_take_needs_its_key() {
         "--label",
         "a=b",
         "--keep",
+        "--root",
         "--expires-after-secs",
         "60",
     ]);
@@ -723,6 +724,7 @@ fn the_commands_of_disk_versions_parse_and_a_take_needs_its_key() {
         keep,
         durable,
         expires_after_secs,
+        root,
         ..
     }) = cli.command
     else {
@@ -731,6 +733,19 @@ fn the_commands_of_disk_versions_parse_and_a_take_needs_its_key() {
     assert_eq!(key.as_str(), "take-1");
     assert_eq!(labels, [("a".to_string(), "b".to_string())]);
     assert_eq!((keep, durable, expires_after_secs), (true, false, Some(60)));
+    assert!(root);
+    let both = [
+        "agentrun",
+        "disk-version",
+        "take",
+        SANDBOX,
+        "--key",
+        "k",
+        "--root",
+        "--durable",
+    ];
+    let both = Cli::try_parse_from(both).unwrap_err();
+    assert_eq!(both.kind(), ErrorKind::ArgumentConflict);
     let unkeyed = Cli::try_parse_from(["agentrun", "disk-version", "take", SANDBOX]).unwrap_err();
     assert_eq!(unkeyed.kind(), ErrorKind::MissingRequiredArgument);
 
@@ -788,5 +803,50 @@ fn the_commands_of_disk_versions_parse_and_a_take_needs_its_key() {
     assert!(matches!(
         cli.command,
         Command::DiskVersion(DiskVersionCommand::Delete { ref version_id, .. }) if version_id == "dv1-x"
+    ));
+
+    let search = [
+        "disk-version",
+        "search",
+        "--sandbox",
+        SANDBOX,
+        "--label",
+        "a=b",
+        "--state",
+        "lost",
+        "--taken-from-ms",
+        "5",
+        "--taken-before-ms",
+        "9",
+        "--limit",
+        "3",
+    ];
+    let Command::DiskVersion(DiskVersionCommand::Search {
+        sandbox,
+        labels,
+        state,
+        taken_from_ms,
+        taken_before_ms,
+        list,
+    }) = parse(&search).command
+    else {
+        panic!("not a search");
+    };
+    assert_eq!(sandbox.unwrap().to_string(), SANDBOX);
+    assert_eq!(labels, [("a".to_string(), "b".to_string())]);
+    assert_eq!(state.unwrap().model(), models::DiskVersionState::Lost);
+    assert_eq!(
+        (taken_from_ms, taken_before_ms, list.limit),
+        (Some(5), Some(9), Some(3))
+    );
+    let cli = parse(&["disk-version", "get", "dv1-x"]);
+    assert!(matches!(
+        cli.command,
+        Command::DiskVersion(DiskVersionCommand::Get { ref version_id }) if version_id == "dv1-x"
+    ));
+    let cli = parse(&["disk-version", "usage", "--all"]);
+    assert!(matches!(
+        cli.command,
+        Command::DiskVersion(DiskVersionCommand::Usage(ref list)) if list.all
     ));
 }

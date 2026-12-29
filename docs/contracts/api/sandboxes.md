@@ -313,7 +313,7 @@ expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at m
 | Status | Of which route | When |
 |---|---|---|
 | `200`, `201` | All; `201` is a take's | Done. `Idempotency-Replayed: true` where the key was used before for the same request |
-| `400 invalid_request` | All | A body outside its schema, a label, an end time, a limit, a cursor or a rule out of range, a mutation without a key |
+| `400 invalid_request` | All | A body outside its schema, a label, an end time, a limit, a cursor or a rule out of range, a mutation without a key; a take with `root` and `durable` |
 | `401`, `403` | All | No credential, or one that the tenant's policy does not hold |
 | `404 not_found` | All | No such sandbox of this tenant; a version that is not there, of another sandbox, past its end time or spelled another way |
 | `409 conflict`, `409 idempotency_conflict` | Mutations | The sandbox keeps no disk versions, does not run, or changed meanwhile; the key was used for another request |
@@ -321,6 +321,36 @@ expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at m
 | `410 gone` | All | The sandbox ended |
 | `429` | All | The tenant's rate |
 | `503 owner_unavailable`, `503` | All | The node does not answer, a take is to be sent again with the same key, or the version is being recorded as durable |
+
+### The disk versions of all sandboxes
+
+A cell keeps an index of the disk versions of a tenant. The standalone node has none, and answers these routes as
+`unsupported_combination`.
+
+| Route | Query or body | Answer |
+|---|---|---|
+| `GET /v1/disk-versions` | `sandbox_id`, `label` (`key=value`, at most 16, a version has all of them), `state`, `taken_from_ms`, `taken_before_ms`, `cursor`, `limit` | `{versions, next_cursor}`, newest first |
+| `GET /v1/disk-versions/{version}` | — | One of the list |
+| `PATCH`, `DELETE /v1/disk-versions/{version}` | As below the sandbox | As below the sandbox. It is the same call, and a key that was used on one of the two paths names the same request on the other |
+| `GET /v1/disk-version-usage` | `cursor`, `limit` | `{disks, durable, next_cursor}`: one row for each sandbox that keeps or kept disk versions, by its ID, and what all the durable versions take of what the policy allows |
+
+One of the list: `{version, sandbox_id, state, ended_at_ms?}`.
+
+| `state` | Meaning |
+|---|---|
+| `local`, `uploading`, `durable` | The version is there, with this durability |
+| `ended` | A delete, its end time or the end of its sandbox took it. It stays in the list for 30 days. A version that a rule dropped does not: the rows of the usage count those |
+| `lost` | Its node left the cell, and nothing but that node had it |
+
+- **The index is behind the nodes**, by some seconds as a rule. A version that was taken a moment ago is `404` by its
+  ID until its node has told of it, though a create can start from it already. A version that became durable is
+  `durable` here at once. So a client waits here for `durable`, and never asks here whether a take worked.
+- **A page can be short or empty and have a next one.** Labels and states are looked for in the versions that are
+  read, 5,000 at the most for one page. The list is at its end where `next_cursor` is null.
+- `held_mib_seconds` and `dropped_versions` of the usage never go down. They are an estimate: a node measures when
+  the versions of a sandbox change, and what happened between two measurements is not in them. They are for a
+  tenant's own planning, and no measure for a bill.
+- `sandbox_id` and a version of another tenant are `404`, before anything is asked.
 
 ## Tickets
 
