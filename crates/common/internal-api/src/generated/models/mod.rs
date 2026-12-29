@@ -449,6 +449,8 @@ pub mod node_inbound_release_result;
 pub use self::node_inbound_release_result::NodeInboundReleaseResult;
 pub mod node_instance_key;
 pub use self::node_instance_key::NodeInstanceKey;
+pub mod node_kept_versions;
+pub use self::node_kept_versions::NodeKeptVersions;
 pub mod node_kill_request;
 pub use self::node_kill_request::NodeKillRequest;
 pub mod node_live_fs;

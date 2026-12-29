@@ -6170,6 +6170,17 @@ components:
           oneOf:
             - {$ref: "#/components/schemas/NodeRunFence"}
             - {type: "null"}
+    NodeKeptVersions:
+      type: object
+      additionalProperties: false
+      required: [data_disk, root]
+      description: >-
+        What the sandbox keeps disk versions of; absent where it keeps none. No checkpoint holds
+        such a data disk and no other node has the versions, so a caller refuses by it what
+        would leave them behind.
+      properties:
+        data_disk: {type: boolean, description: "Its data disk keeps versions. The record's mounts name no data disk."}
+        root: {type: boolean, description: "Versions may hold its root."}
     NodeLiveFs:
       type: object
       additionalProperties: false
@@ -7043,6 +7054,7 @@ components:
           type: array
           maxItems: 64
           items: {$ref: "#/components/schemas/NodeMountDeclaration"}
+        kept_versions: {$ref: "#/components/schemas/NodeKeptVersions"}
         live_fs: {$ref: "#/components/schemas/NodeLiveFs"}
         toolkit_mounts:
           type: array

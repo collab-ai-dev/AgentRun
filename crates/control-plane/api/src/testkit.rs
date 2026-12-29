@@ -142,6 +142,7 @@ pub(crate) fn record(
         archive_in_flight: None,
         mounts: None,
         live_fs: None,
+        kept_versions: None,
         toolkit_mounts: None,
         export_path: None,
         exports: None,

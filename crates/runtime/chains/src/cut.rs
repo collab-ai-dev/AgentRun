@@ -13,8 +13,8 @@ use snafu::{OptionExt, ResultExt};
 use crate::chain::{DiskChain, header_of};
 use crate::error::{IoSnafu, NotSealedSnafu, RefusedSnafu, Result, UnsettledSnafu, UpdateSnafu};
 use crate::names::{
-    VERSIONED_BASE, base_name, check_name, fold_name, index_name, is_writer_of, newest_writer_name,
-    next_writer_name, writer_name,
+    VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, fold_name, index_name,
+    is_writer_of, newest_writer_name, next_writer_name, writer_name,
 };
 use crate::root::{VmDir, link_once, make_read_only, point_symlink, remove_name};
 use crate::writer::{Writer, WriterOptions, is_sealed};
@@ -123,12 +123,33 @@ impl Drive {
         size: u64,
         options: WriterOptions,
     ) -> Result<Writer> {
-        let link = self.vm.file(VERSIONED_BASE);
+        self.create_named(VERSIONED_BASE, base, size, options)
+    }
+
+    /// [`Drive::create_versioned`] for a root that keeps versions: its base is named
+    /// [`VERSIONED_ROOT_BASE`], since a VM may have both disks.
+    pub fn create_versioned_root(
+        &self,
+        base: &Path,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Writer> {
+        self.create_named(VERSIONED_ROOT_BASE, base, size, options)
+    }
+
+    fn create_named(
+        &self,
+        name: &str,
+        base: &Path,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Writer> {
+        let link = self.vm.file(name);
         std::os::unix::fs::symlink(base, &link).context(IoSnafu {
             op: "link the base",
             path: &link,
         })?;
-        self.create_over(ParentKind::RawFile, VERSIONED_BASE, size, options)
+        self.create_over(ParentKind::RawFile, name, size, options)
     }
 
     /// The name in the VM's directory of the raw file the drive's chain stands on, read from

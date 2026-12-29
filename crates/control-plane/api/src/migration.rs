@@ -259,10 +259,7 @@ impl ApiService {
                 "the source node does not own the sandbox",
             ));
         }
-        // A sandbox whose data disk keeps versions never moves: the versions are the node's.
-        if crate::data_disk::keeps_versions(&record) {
-            return Err(crate::data_disk::loses_the_disk("a move"));
-        }
+        crate::data_disk::may_move(&record)?;
         let running = match record.state {
             internal::NodeSandboxLifecycle::Running => true,
             internal::NodeSandboxLifecycle::PausedLocalReady => false,

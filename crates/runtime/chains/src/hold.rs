@@ -15,7 +15,8 @@ use crate::copy::{LinkOutcome, link_or_copy};
 use crate::cut::{BaseSource, Drive};
 use crate::error::{FormatSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::names::{
-    VERSIONED_BASE, base_name, check_name, index_name, temporary_name, writer_name,
+    VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, index_name, temporary_name,
+    writer_name,
 };
 use crate::root::{DataDirectory, DeltaRoot, VmDir, link_once, remove_tree, rename};
 use crate::writer::{Writer, WriterOptions};
@@ -299,10 +300,11 @@ fn lay_out_most(
     let (kind, base_parent) = chain.base();
     match (kind, base) {
         (ParentKind::RawFile, BaseSource::File(path)) => {
-            // The numbered name of this drive, or the fixed name of the data disk that keeps
-            // versions, which a clone may have at another place than its source had it.
+            // The numbered name of this drive, or the fixed name of a disk that keeps versions,
+            // which a clone may have at another place than its source had it.
             ensure!(
-                base_parent == base_name(drive.index()) || base_parent == VERSIONED_BASE,
+                base_parent == base_name(drive.index())
+                    || [VERSIONED_BASE, VERSIONED_ROOT_BASE].contains(&base_parent),
                 RefusedSnafu {
                     reason: "the chain's base is not the drive's base name",
                 }

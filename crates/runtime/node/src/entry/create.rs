@@ -1027,7 +1027,9 @@ impl<D: Driver + 'static> Engine<D> {
                 super::versioned::check_restore(options)?;
                 None
             }
-            None => super::versioned::check_boot(core, sandbox, &request.lifecycle, options)?,
+            None => {
+                super::versioned::check_boot(core, sandbox, &template, &request.lifecycle, options)?
+            }
         };
         let start = match warm {
             Some(_) => agentrun_mounts::StartKind::WarmStockBuild,
@@ -1179,24 +1181,14 @@ impl<D: Driver + 'static> Engine<D> {
         let base = (spec.data_disks.iter())
             .find(|disk| disk.keeps_versions)
             .map(|disk| disk.path.as_path().to_path_buf());
-        let root_base = match core.assembly.template_disk_base(&template.reference) {
-            Ok(base) => base,
-            Err(error) => {
-                self.unwind_unborn(&admitted)?;
-                return Err(Core::<D>::subsystem(
-                    "start assembly",
-                    "name the template's base",
-                    error,
-                ));
-            }
-        };
         let held = (|| {
             let data =
                 core.hold_origin(sandbox, disk_versions.as_ref(), base.as_deref(), operation)?;
             match core.hold_root_origin(
                 sandbox,
                 disk_versions.as_ref(),
-                root_base.as_deref(),
+                &template.reference,
+                &spec,
                 operation,
             ) {
                 Ok(root) => Ok((root, data)),

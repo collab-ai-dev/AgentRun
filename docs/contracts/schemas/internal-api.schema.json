@@ -8695,6 +8695,25 @@
     }
    }
   },
+  "NodeKeptVersions": {
+   "type": "object",
+   "description": "What the sandbox keeps disk versions of; absent where it keeps none. No checkpoint holds such a data disk and no other node has the versions, so a caller refuses by it what would leave them behind.",
+   "additionalProperties": false,
+   "required": [
+    "data_disk",
+    "root"
+   ],
+   "properties": {
+    "data_disk": {
+     "type": "boolean",
+     "description": "Its data disk keeps versions. The record's mounts name no data disk."
+    },
+    "root": {
+     "type": "boolean",
+     "description": "Versions may hold its root."
+    }
+   }
+  },
   "NodeLiveFs": {
    "type": "object",
    "additionalProperties": false,
@@ -11082,6 +11101,9 @@
      "items": {
       "$ref": "#/$defs/NodeMountDeclaration"
      }
+    },
+    "kept_versions": {
+     "$ref": "#/$defs/NodeKeptVersions"
     },
     "live_fs": {
      "$ref": "#/$defs/NodeLiveFs"

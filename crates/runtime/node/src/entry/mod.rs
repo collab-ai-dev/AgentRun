@@ -142,6 +142,7 @@ pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoi
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart, row_toolkits};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
+pub use versioned::row_kept_versions;
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
     WarmProfile, is_stock,

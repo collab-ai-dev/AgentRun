@@ -473,6 +473,24 @@ async fn a_sandbox_that_cannot_move_starts_no_migration() {
     state(Resuming);
     let resuming = ask(&cell, &sandbox, "one", json!({})).await;
     assert_eq!(resuming.status, StatusCode::CONFLICT, "{}", resuming.body);
+    // While it keeps versions of a disk, which stay on their node.
+    for (data_disk, root) in [(true, false), (false, true)] {
+        let keeps = |kept| {
+            let mut records = cell.nodes[0].records.lock();
+            let record = records.get_mut(&sandbox.to_string()).unwrap();
+            record.state = agentrun_internal_api::models::NodeSandboxLifecycle::Running;
+            record.kept_versions = kept;
+        };
+        keeps(Some(agentrun_internal_api::models::NodeKeptVersions {
+            data_disk,
+            root,
+        }));
+        let versions = ask(&cell, &sandbox, "one", json!({})).await;
+        keeps(None);
+        assert_eq!(versions.status, StatusCode::CONFLICT, "{}", versions.body);
+        let message = versions.body["message"].as_str().unwrap();
+        assert!(message.contains("node_local"), "{message}");
+    }
     assert_eq!(stored(&cell, &sandbox, "one").await, None);
     assert_nobody_heard(&cell);
 

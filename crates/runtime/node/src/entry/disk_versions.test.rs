@@ -62,7 +62,12 @@ fn take(mutation: crate::Mutation) -> TakeVersion {
 
 /// The guest writes one block of `byte` at `block` of its data disk.
 fn guest_writes(node: &FakeNode, id: SandboxId, block: u64, byte: u8) {
-    let disk = node.engine().core.running_disk(id).unwrap();
+    guest_writes_to(node, id, Disk::Data, block, byte);
+}
+
+/// The guest writes one block of `byte` at `block` of its disk `disk`.
+fn guest_writes_to(node: &FakeNode, id: SandboxId, disk: Disk, block: u64, byte: u8) {
+    let disk = node.engine().core.running_disk_of(id, disk).unwrap();
     // A VMM's engine has the files below its writer open; one that is opened here for a write
     // looks them up by the index of the writer's parent.
     agentrun_chains::capture::ensure_parent_index(&disk.drive).unwrap();
@@ -76,12 +81,17 @@ fn guest_writes(node: &FakeNode, id: SandboxId, block: u64, byte: u8) {
 
 /// The first byte of `block` as the version `version` reads it.
 fn version_reads(node: &FakeNode, version: &VersionView, block: u64) -> u8 {
+    version_reads_of(node, version, Disk::Data, block)
+}
+
+/// The first byte of `block` of the disk `disk` as the version `version` reads it.
+fn version_reads_of(node: &FakeNode, version: &VersionView, disk: Disk, block: u64) -> u8 {
     let store = node.engine().store_of_version(version.id).unwrap();
     let store = store.lock();
-    let head = &store.version(version.id).unwrap().cuts[&Disk::Data].head;
+    let head = &store.version(version.id).unwrap().cuts[&disk].head;
     let chain = agentrun_chains::DiskChain::from_head(store.dir().path(), head).unwrap();
-    let reader =
-        agentrun_chains::ChainReader::open(&chain, &store.dir().file("data.base")).unwrap();
+    let base = store.dir().file(&disk.base_name());
+    let reader = agentrun_chains::ChainReader::open(&chain, &base).unwrap();
     let mut bytes = vec![0u8; BLOCK as usize];
     reader.read(block * BLOCK, &mut bytes).unwrap();
     bytes[0]
@@ -587,6 +597,122 @@ fn the_versions_of_an_ended_sandbox_go_at_the_sweep() {
         .delete_disk_version(id, version.id, mutation())
         .unwrap_err();
     assert_eq!(error.http_status(), HttpStatus::NOT_FOUND, "{error}");
+}
+
+/// A node, and a running sandbox whose disk `work` keeps versions, and its root too where
+/// `root` says so.
+fn node_with_root(root: bool) -> (tempfile::TempDir, FakeNode, SandboxId) {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::local_with_mounts(adapter as _);
+    let id = sandbox();
+    let mut options = mounted(vec![versioned("work")]);
+    options.disk_versions = Some(both(root, None));
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    (dir, node, id)
+}
+
+fn both(root: bool, from: Option<DiskVersionId>) -> agentrun_domain::DiskVersionsSpec {
+    agentrun_domain::DiskVersionsSpec {
+        root,
+        root_from_version: from,
+        rules: VersionRules::default(),
+    }
+}
+
+#[test]
+fn a_row_says_what_its_sandbox_keeps_versions_of() {
+    let kept = |node: &FakeNode, id: SandboxId| {
+        let row = node.engine().core.row(&id).unwrap();
+        // The row's mounts name no data disk: they are the live mounts alone.
+        assert!(crate::entry::row_live_mounts(&row).is_none());
+        let kept = crate::entry::row_kept_versions(&row).unwrap();
+        (kept.data_disk, kept.root)
+    };
+    let (_dir, node, id) = running();
+    assert_eq!(kept(&node, id), (true, false));
+    let (_dir, node, id) = node_with_root(true);
+    assert_eq!(kept(&node, id), (true, true));
+    let alone = sandbox();
+    let mut options = mounted(Vec::new());
+    options.disk_versions = Some(both(true, None));
+    node.engine()
+        .create_with_options(node.boot_request(alone), options)
+        .unwrap();
+    assert_eq!(kept(&node, alone), (false, true));
+    let plain = sandbox();
+    node.engine().create(node.boot_request(plain)).unwrap();
+    assert_eq!(kept(&node, plain), (false, false));
+}
+
+#[test]
+fn one_version_holds_both_disks_and_a_clone_begins_with_both() {
+    let (_dir, node, source) = node_with_root(true);
+    let engine = node.engine();
+    guest_writes_to(&node, source, Disk::Root, 2, 5);
+    guest_writes_to(&node, source, Disk::Data, 2, 6);
+    let mut asked = take(mutation());
+    asked.root = true;
+    let version = engine.take_disk_version(source, asked).unwrap();
+    assert!(version.data_disk_bytes.is_some() && version.root_disk_bytes.is_some());
+    // What the source writes after the version is in neither disk of it.
+    guest_writes_to(&node, source, Disk::Root, 2, 7);
+    guest_writes_to(&node, source, Disk::Data, 2, 8);
+    let reads = |version: &VersionView, block: u64| {
+        [Disk::Root, Disk::Data].map(|disk| version_reads_of(&node, version, disk, block))
+    };
+    assert_eq!(reads(&version, 2), [5, 6]);
+
+    let clone = sandbox();
+    let mut options = mounted(vec![from_version(version.id, 1)]);
+    options.disk_versions = Some(both(true, Some(version.id)));
+    engine
+        .create_with_options(node.boot_request(clone), options)
+        .unwrap();
+    guest_writes_to(&node, clone, Disk::Root, 3, 9);
+    guest_writes_to(&node, clone, Disk::Data, 3, 10);
+    let mut asked = take(mutation());
+    asked.root = true;
+    let of_clone = engine.take_disk_version(clone, asked).unwrap();
+    assert_eq!(reads(&of_clone, 2), [5, 6]);
+    assert_eq!(reads(&of_clone, 3), [9, 10]);
+
+    // What the guest wrote over the images of its own template is a broken file system over
+    // another's, or over another version of it.
+    let core = &engine.core;
+    let mut template = core
+        .assembly
+        .resolve_template(crate::testing::TEMPLATE)
+        .unwrap();
+    core.check_root_origin(clone, version.id, &template)
+        .unwrap();
+    for identity in [Some(serde_json::json!({ "root": "sha256:other" })), None] {
+        template.identity = identity;
+        let error = core
+            .check_root_origin(clone, version.id, &template)
+            .unwrap_err();
+        assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("another template"), "{error}");
+    }
+}
+
+#[test]
+fn a_guest_that_a_cut_of_two_disks_left_stopped_runs_again_at_the_next_start() {
+    // Two disks of one moment hold a stop of the vCPUs, so a process that died inside the cut
+    // left the guest stopped. A sandbox of one disk is never stopped for a cut.
+    for (root, expected) in [(true, 1), (false, 0)] {
+        let (_dir, mut node, id) = node_with_root(root);
+        let before = node.host.calls().len();
+        node.restart();
+        let asked = node.host.calls().split_off(before);
+        let resumed = asked.iter().filter(|call| **call == "unsuspend").count();
+        assert_eq!(resumed, expected, "root {root}: {asked:?}");
+        let row = node.engine().get(id).unwrap();
+        assert_eq!(row.state(), NodeState::Running);
+    }
 }
 
 #[test]

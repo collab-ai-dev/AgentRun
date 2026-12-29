@@ -177,13 +177,11 @@ impl Model {
                 .unwrap();
             let link = run.join(format!("vm-{index}"));
             let drive = Drive::new(root.vm("vm").unwrap(), index as u32, &link);
-            // The root has its numbered base; the data disk the name that every VM gives it.
+            // Each disk has the base name that every VM gives it.
             match disk {
-                Disk::Root => drive.create(
-                    BaseSource::File(&base),
-                    BLOCKS * BLOCK,
-                    WriterOptions::default(),
-                ),
+                Disk::Root => {
+                    drive.create_versioned_root(&base, BLOCKS * BLOCK, WriterOptions::default())
+                }
                 Disk::Data => {
                     drive.create_versioned(&base, BLOCKS * BLOCK, WriterOptions::default())
                 }

@@ -25,6 +25,12 @@ pub(crate) fn kept_of(record: &SandboxRecord) -> Result<KeptVersions> {
     Ok(section_of(record)?.map_or_else(KeptVersions::default, |section| section.kept()))
 }
 
+/// What a row's sandbox keeps versions of, for the record that the node answers: its mounts name
+/// no data disk, and a caller that is not told would ask for a capture that loses it.
+pub fn row_kept_versions(entry: &SandboxEntry) -> Result<KeptVersions> {
+    kept_of(&entry.record)
+}
+
 /// Refuses the capture `capture` of the row's sandbox where it would lose a disk that keeps
 /// versions, or take the sandbox from the node that has them: before anything is written down
 /// or stopped. `archives`: its checkpoint goes to an archive, now or later.
@@ -85,6 +91,7 @@ fn versioned_mount(options: &StartOptions) -> Option<&agentrun_mounts::Declarati
 pub(crate) fn check_boot<D: Driver + 'static>(
     core: &Core<D>,
     sandbox: agentrun_identity::SandboxId,
+    template: &crate::subsystems::ResolvedTemplate,
     lifecycle: &LifecyclePolicy,
     options: &StartOptions,
 ) -> Result<Option<DiskVersionsSection>> {
@@ -116,7 +123,7 @@ pub(crate) fn check_boot<D: Driver + 'static>(
         )));
     }
     if let Some(version) = root_origin {
-        core.check_root_origin(sandbox, version)?;
+        core.check_root_origin(sandbox, version, template)?;
     }
     let origin = data
         .and_then(|mount| mount.scratch())

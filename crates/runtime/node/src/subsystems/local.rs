@@ -1383,6 +1383,8 @@ impl LocalAssembly {
                     BaseSource::File(&base),
                     self.settings.writer,
                 )
+            } else if versioned && delta.root {
+                drive.create_versioned_root(&base, slot.size_bytes, self.settings.writer)
             } else if versioned {
                 drive.create_versioned(&base, slot.size_bytes, self.settings.writer)
             } else {
@@ -3990,8 +3992,16 @@ impl StartAssembly for LocalAssembly {
         Ok(())
     }
 
-    fn template_disk_base(&self, reference: &str) -> Result<Option<PathBuf>, BoxError> {
-        Ok(self.template(reference)?.disk_base.clone())
+    fn root_base(
+        &self,
+        reference: &str,
+        size_bytes: u64,
+        beside: &Path,
+    ) -> Result<Option<PathBuf>, BoxError> {
+        match &self.template(reference)?.disk_base {
+            Some(base) => Ok(Some(base.clone())),
+            None => holes(self.data_dir_holding(beside), size_bytes).map(Some),
+        }
     }
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {

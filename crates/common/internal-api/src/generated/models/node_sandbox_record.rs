@@ -74,6 +74,8 @@ pub struct NodeSandboxRecord {
     pub archive_in_flight: Option<bool>,
     #[serde(rename = "mounts", skip_serializing_if = "Option::is_none")]
     pub mounts: Option<Vec<models::NodeMountDeclaration>>,
+    #[serde(rename = "kept_versions", skip_serializing_if = "Option::is_none")]
+    pub kept_versions: Option<models::NodeKeptVersions>,
     #[serde(rename = "live_fs", skip_serializing_if = "Option::is_none")]
     pub live_fs: Option<models::NodeLiveFs>,
     #[serde(rename = "toolkit_mounts", skip_serializing_if = "Option::is_none")]
@@ -156,6 +158,7 @@ impl NodeSandboxRecord {
             ended_here: None,
             archive_in_flight: None,
             mounts: None,
+            kept_versions: None,
             live_fs: None,
             toolkit_mounts: None,
             export_path: None,

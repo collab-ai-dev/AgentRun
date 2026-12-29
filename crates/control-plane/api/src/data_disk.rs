@@ -45,26 +45,43 @@ pub(crate) fn version_gone() -> ApiError {
     )
 }
 
-/// The disk version a text names, of `tenant`: another tenant's is not there, before any node
-/// or store is asked.
-/// Whether a sandbox's record names a data disk that keeps versions: such a disk holds the
-/// tenant's work, and no capture of this sandbox carries it.
-pub(crate) fn keeps_versions(record: &internal::NodeSandboxRecord) -> bool {
-    (record.mounts.iter().flatten()).any(|mount| mount.source.keeps_versions == Some(true))
+/// What a call that takes the sandbox without its data disk leaves behind.
+const ITS_DATA_DISK: &str = "the data disk that keeps the sandbox's disk versions";
+
+/// Refuses a fork of the sandbox of `record` where its data disk keeps versions: such a disk
+/// holds the tenant's work, no checkpoint has it, and the children would start without it. The
+/// node would refuse the capture too, but only after the fork was accepted.
+pub(crate) fn may_fork(record: &internal::NodeSandboxRecord) -> Result<()> {
+    match &record.kept_versions {
+        Some(kept) if kept.data_disk => Err(leaves_behind("a fork", ITS_DATA_DISK)),
+        _ => Ok(()),
+    }
 }
 
-/// The refusal of a call that would leave a data disk that keeps versions behind. Only a pause
-/// to memory on the node keeps it, and its message says so.
-pub(crate) fn loses_the_disk(what: &str) -> ApiError {
+/// Refuses a move of the sandbox of `record` where it keeps versions of any disk: they are the
+/// node's, and nothing takes the sandbox from it.
+pub(crate) fn may_move(record: &internal::NodeSandboxRecord) -> Result<()> {
+    match &record.kept_versions {
+        Some(kept) if kept.data_disk => Err(leaves_behind("a move", ITS_DATA_DISK)),
+        Some(_) => Err(leaves_behind("a move", "the sandbox's disk versions")),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of a call that would leave `lost` behind. Only a pause to memory on the node
+/// keeps the disk and its versions, and its message says so.
+fn leaves_behind(what: &str, lost: &str) -> ApiError {
     ApiError::refused(
         PublicCode::LifecycleConflict,
         format!(
-            "{what} would leave the data disk that keeps the sandbox's disk versions behind: \
-             only a pause to memory with retention node_local keeps it"
+            "{what} would leave {lost} behind: only a pause to memory with retention node_local \
+             keeps them"
         ),
     )
 }
 
+/// The disk version a text names, of `tenant`: another tenant's is not there, before any node
+/// or store is asked.
 pub(crate) fn version_of(tenant: TenantId, text: &str) -> Result<DiskVersionId> {
     DiskVersionId::parse(text)
         .ok()

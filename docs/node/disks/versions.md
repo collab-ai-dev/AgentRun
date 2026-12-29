@@ -89,8 +89,9 @@ the boot: it does not guess. The word is the node's; a template or a tenant that
 below 2.7 does not read it, so a create that asks for root versions on such an image is refused. Installing a
 package of 2,000 files costs 440 ms instead of 210 on Firecracker: only a guest that asked pays it.
 
-The base of the data disk that keeps versions has one name in every VM, `versioned.base`
-([chains.md](chains.md#chain-directories)): a clone may have the disk at another place than its source had it.
+The base of a disk that keeps versions has one name in every VM: `versioned.base` for the data disk and
+`versioned-root.base` for the root ([chains.md](chains.md#chain-directories)). A clone may have the disk at another
+place than its source had it, and a VM may have both.
 
 ## States
 
@@ -343,6 +344,7 @@ they name one version. The steps below hold for each disk.
 | Step | Fails as |
 |---|---|
 | Before the sandbox has a row: the version is the same tenant's (read from the ID, before any store is opened), its sandbox has a living row, the version is in that store and not past its end time, and the disk has the version's size | `404 disk_version_not_found`; another size is `400` and names the right one |
+| For a root: the sandbox of the version booted the same template with the same identity. Two templates whose writable disk is empty at first stand on one base of holes, so the base alone does not tell them apart | `400` |
 | After the run's VMM process is taken: the checks again, and the base of the disk on this node is the one that the version was cut over | `409` where the base was made again since: the version reads another one |
 | The version is held: its chain and its index are linked into a hold named after the version and the start's operation | The start is unwound |
 | The run is placed in the shard of the hold, and has each file, the index and the base by links of its own, with a new writer over the newest file | The run's directory is removed |

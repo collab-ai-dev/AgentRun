@@ -547,10 +547,16 @@ pub trait StartAssembly: Send + Sync {
         Vec::new()
     }
 
-    /// The base that the writable root of the template `reference` stands on, as this node
-    /// holds it: none where a start lays the root over holes, or where the node holds no
-    /// template. A root that begins as a disk version stands on that same base.
-    fn template_disk_base(&self, _reference: &str) -> Result<Option<std::path::PathBuf>, BoxError> {
+    /// The base that a boot lays the writable root of the template `reference` over: the
+    /// template's own image, or, where it has none, the base of holes of `size_bytes` in the
+    /// data directory of `beside`. A root that begins as a disk version, whose store is at
+    /// `beside`, stands on that same base. None where the node holds no template.
+    fn root_base(
+        &self,
+        _reference: &str,
+        _size_bytes: u64,
+        _beside: &Path,
+    ) -> Result<Option<std::path::PathBuf>, BoxError> {
         Ok(None)
     }
 

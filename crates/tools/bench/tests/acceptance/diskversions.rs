@@ -1,4 +1,6 @@
 //! further.20-disk-versions: versions of a running data disk on one node, with a real guest.
+//! further.21-disk-versions-of-two-disks: versions that hold the root, two disks cut at one
+//! instant, and a disk whose older versions went.
 //!
 //! A guest appends to a log on its data disk for the whole run. The scenario takes versions of
 //! the running disk with nothing synced, starts other sandboxes from some of them, pauses and
@@ -24,12 +26,18 @@ use crate::steps::{Ctx, id_of, model, state};
 /// How many versions the first step takes: past the files that one chain holds, so that the
 /// folds behind the takes are part of what is shown.
 const VERSIONS: usize = 40;
+/// The vCPUs of each guest: a disk has one queue for each, and with two of them there is one that
+/// serves nothing between two takes.
+const VCPUS: u32 = 2;
 /// The most files a store may have after them.
 const MOST_LAYERS: u64 = 28;
 /// The versions that clones begin as, by their place among the first [`VERSIONS`].
 const CLONED: [usize; 3] = [3, 20, 40];
 /// The space of the versions of a clone, in bytes.
 const CLONE_SPACE: u64 = 64 << 20;
+
+/// How many versions of the root and the data disk together the eighth step takes.
+const BOTH_VERSIONS: u64 = 6;
 /// How many times the control process is killed under a loop of takes.
 const KILLS: usize = 3;
 
@@ -102,7 +110,7 @@ async fn create(client: &Client, path: &str, from: Option<&str>) -> Result<Sandb
         disk["from_version"] = json!(version);
     }
     let mut request = json!({
-        "source": {"kind": "boot", "template": TEMPLATE},
+        "source": {"kind": "boot", "template": TEMPLATE, "vcpus": VCPUS},
         "data_disk": disk
     });
     // A clone takes a version or two: a small space keeps the charge of each one small.
@@ -116,6 +124,96 @@ async fn create(client: &Client, path: &str, from: Option<&str>) -> Result<Sandb
     // The ID is the answer's own field: a refusal may name a version, and with it the ID of
     // another sandbox.
     id_of(&created)
+}
+
+/// A create whose root keeps versions, or begins as the root of `from`, and that has a data
+/// disk at `path` where one is asked for.
+async fn create_root(
+    client: &Client,
+    path: Option<&str>,
+    keeps: bool,
+    from: Option<&str>,
+) -> Result<SandboxId, String> {
+    let mut versions = json!({"rules": {"max_bytes": CLONE_SPACE}});
+    if keeps {
+        versions["root"] = json!(true);
+    }
+    if let Some(version) = from {
+        versions["root_from_version"] = json!(version);
+    }
+    let mut request = json!({
+        "source": {"kind": "boot", "template": TEMPLATE, "vcpus": VCPUS},
+        "disk_versions": versions
+    });
+    if let Some(path) = path {
+        request["data_disk"] = json!({"path": path, "size_gib": 1});
+        // The source's data disk is in the version beside its root: the clone begins with both.
+        if let Some(version) = from {
+            request["data_disk"]["from_version"] = json!(version);
+        }
+    }
+    let created = client
+        .create_sandbox(&model(request)?)
+        .await
+        .ctx("a create whose root keeps versions")?;
+    id_of(&created)
+}
+
+/// Takes a version that holds the root too: its ID.
+fn take_root(node: &Node, id: &SandboxId) -> Result<String, String> {
+    let answer = call(node, "POST", id, "", Some(&json!({"root": true})))?;
+    ensure!(
+        answer.status == 201,
+        "a take of the root answered {} {}",
+        answer.status,
+        answer.body
+    );
+    answer.body["id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("a take answered no ID: {}", answer.body))
+}
+
+/// Whether the guest's root overlay is mounted `volatile`.
+async fn root_is_volatile(client: &Client, id: &SandboxId) -> Result<bool, String> {
+    let (_, out) = sh(
+        client,
+        id,
+        "grep -c ' / overlay .*volatile' /proc/self/mounts || true",
+    )
+    .await?;
+    Ok(out.trim() != "0")
+}
+
+/// Writes `n` in place in a file of the root and then in one of the data disk, each with a sync,
+/// so that the two disks are ordered: the data disk's number is never ahead of the root's.
+async fn write_both(client: &Client, id: &SandboxId, n: u64) -> Outcome {
+    let number = format!("{n:08}");
+    let (code, out) = sh(
+        client,
+        id,
+        &format!(
+            "printf %s {number} | dd of=/var/lib/counter bs=8 count=1 conv=notrunc,fsync \
+             status=none && printf %s {number} | dd of=/work/counter bs=8 count=1 \
+             conv=notrunc,fsync status=none"
+        ),
+    )
+    .await?;
+    ensure!(code == 0, "the guest did not write both counters: {out}");
+    Ok(())
+}
+
+/// The counters of the root and of the data disk, as a clone reads them.
+async fn counters(client: &Client, id: &SandboxId) -> Result<(u64, u64), String> {
+    let (_, out) = sh(
+        client,
+        id,
+        "cat /var/lib/counter 2>/dev/null; echo; cat /work/counter 2>/dev/null",
+    )
+    .await?;
+    let mut lines = out.lines();
+    let read = |text: Option<&str>| text.unwrap_or("").trim().parse::<u64>().unwrap_or(0);
+    Ok((read(lines.next()), read(lines.next())))
 }
 
 /// Waits until the guest has mounted `path`.
@@ -132,6 +230,21 @@ async fn mounted(client: &Client, id: &SandboxId, path: &str) -> Outcome {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// The files of the VM of `id` as the node names them, for the text of a failure.
+fn names_of(node: &Node, id: &SandboxId) -> String {
+    let Some(data) = node.configuration.node.data_dirs().first().cloned() else {
+        return String::new();
+    };
+    let listed = std::process::Command::new("find")
+        .arg(data.join("deltas"))
+        .args(["-path", &format!("*{id}*"), "-printf", "%P %y %i %n %l\\n"])
+        .output();
+    listed.map_or_else(
+        |error| format!("the VM's files are unreadable: {error}"),
+        |out| String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
 }
 
 /// The last number of the guest's log.
@@ -545,6 +658,272 @@ pub fn disk_versions() -> Outcome {
             })
         })(),
     );
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; "))
+    }
+}
+
+/// The disks of a sandbox after its older versions went, and versions that hold the root: on a
+/// node of their own, whose disk no clone of the other scenario fills.
+pub fn disk_versions_of_two_disks() -> Outcome {
+    crate::real::needs_real("a version of two disks is cut under a real guest")?;
+    if crate::real::backend() != Backend::Firecracker {
+        // The refusal by name is the other scenario's.
+        return Ok(());
+    }
+    let node = Node::standalone("node-a")?;
+    let mut faults: Vec<String> = Vec::new();
+    let mut step = |what: &str, outcome: Outcome| {
+        if let Err(fault) = outcome {
+            faults.push(format!("{what}: {fault}"));
+        }
+    };
+
+    // Step 1: the rules and a delete leave one version of three, and the disk still moves to a
+    // new writer: at a pause to memory, and at a take after its resume.
+    step(
+        "a pause and a take after the older versions went",
+        (|| {
+            let client = node.client()?;
+            let id = node.block_on(async {
+                let id = create(&client, "/work", None).await?;
+                mounted(&client, &id, "/work").await?;
+                Ok::<_, String>(id)
+            })?;
+            let mut taken = Vec::new();
+            for n in 1..=3 {
+                node.block_on(sh(&client, &id, &format!("echo {n} > /work/{n} && sync")))?;
+                taken.push(take(&node, &id)?);
+            }
+            let first = taken.first().cloned().unwrap_or_default();
+            let kept = call(
+                &node,
+                "PATCH",
+                &id,
+                &format!("/{first}"),
+                Some(&json!({"keep": true})),
+            )?;
+            ensure!(kept.status == 200, "the mark answered {}", kept.body);
+            node.block_on(async {
+                let clone = create(&client, "/work", Some(&first)).await?;
+                mounted(&client, &clone, "/work").await?;
+                client.delete_sandbox(&clone).await.ctx("kill the clone")?;
+                Ok::<_, String>(())
+            })?;
+            let rules = json!({"keep_last_count": 1});
+            let ruled = call(&node, "PUT", &id, "/rules", Some(&rules))?;
+            ensure!(ruled.status == 200, "the rules answered {}", ruled.body);
+            let gone = call(&node, "DELETE", &id, &format!("/{first}"), None)?;
+            ensure!(gone.status == 200, "the delete answered {}", gone.body);
+            // Calls that are refused for the disk's sake leave the guest and its disk as they are.
+            node.block_on(async {
+                let alone = json!({"retention": "node_local", "filesystem_only": true});
+                ensure!(
+                    pause(&client, &id, alone).await.is_err(),
+                    "a pause to the disk alone was answered"
+                );
+                let fork = client.fork_sandbox(&id, &model(json!({"count": 1}))?).await;
+                ensure!(fork.is_err(), "a fork left the data disk out");
+                Ok::<_, String>(())
+            })?;
+            node.block_on(crate::further::pause_resume(
+                &client,
+                &id,
+                json!({"retention": "node_local"}),
+            ))
+            .map_err(|fault| format!("{fault}; {}", names_of(&node, &id)))?;
+            take(&node, &id).map_err(|fault| format!("{fault}; {}", names_of(&node, &id)))?;
+            node.block_on(async {
+                let (_, out) = sh(&client, &id, "cat /work/1 /work/2 /work/3").await?;
+                ensure!(
+                    out.split_whitespace().eq(["1", "2", "3"]),
+                    "the disk reads {out:?}"
+                );
+                client.delete_sandbox(&id).await.ctx("kill it")
+            })
+            .map(|_| ())
+        })(),
+    );
+
+    // Step 2: takes with nothing written between them, then a pause: no queue of the disk serves a
+    // request between two moves of it.
+    step(
+        "takes and a pause of an idle disk",
+        (|| {
+            let client = node.client()?;
+            let id = node.block_on(async {
+                let id = create(&client, "/work", None).await?;
+                mounted(&client, &id, "/work").await?;
+                sh(&client, &id, "echo idle > /work/f && sync").await?;
+                Ok::<_, String>(id)
+            })?;
+            for n in 1..=4 {
+                take(&node, &id).map_err(|fault| format!("take {n}: {fault}"))?;
+            }
+            node.block_on(crate::further::pause_resume(
+                &client,
+                &id,
+                json!({"retention": "node_local"}),
+            ))
+            .map_err(|fault| format!("{fault}; {}", names_of(&node, &id)))?;
+            take(&node, &id).map_err(|fault| format!("after the resume: {fault}"))?;
+            node.block_on(async {
+                let (_, out) = sh(&client, &id, "cat /work/f").await?;
+                ensure!(out.trim() == "idle", "the disk reads {out:?}");
+                client.delete_sandbox(&id).await.ctx("kill it")
+            })
+            .map(|_| ())
+        })(),
+    );
+
+    // Step 3: the root and the data disk in one version, written in that order. A clone reads
+    // the data disk's number as the root's, or one less: never more.
+    step(
+        "the root and the data disk at one instant",
+        (|| {
+            let client = node.client()?;
+            let both = node.block_on(async {
+                let id = create_root(&client, Some("/work"), true, None).await?;
+                mounted(&client, &id, "/work").await?;
+                ensure!(
+                    !root_is_volatile(&client, &id).await?,
+                    "the root of a guest that keeps versions of it is mounted volatile"
+                );
+                let (code, out) = sh(
+                    &client,
+                    &id,
+                    "printf %s 00000000 > /var/lib/counter && printf %s 00000000 > /work/counter \
+                     && printf '#!/bin/sh\necho first\n' > /usr/local/bin/marker \
+                     && chmod +x /usr/local/bin/marker && sync",
+                )
+                .await?;
+                ensure!(code == 0, "the guest did not prepare its counters: {out}");
+                Ok::<_, String>(id)
+            })?;
+            let mut taken: Vec<String> = Vec::new();
+            for n in 1..=BOTH_VERSIONS {
+                node.block_on(write_both(&client, &both, n))?;
+                if n == 3 {
+                    node.block_on(sh(
+                        &client,
+                        &both,
+                        "printf '#!/bin/sh\necho second\n' > /usr/local/bin/marker && sync",
+                    ))?;
+                }
+                taken.push(
+                    take_root(&node, &both).map_err(|fault| format!("version {n}: {fault}"))?,
+                );
+            }
+            node.block_on(async {
+                for (at, version) in taken.iter().enumerate() {
+                    let n = at as u64 + 1;
+                    let clone = create_root(&client, Some("/work"), false, Some(version)).await?;
+                    mounted(&client, &clone, "/work").await?;
+                    let (root, data) = counters(&client, &clone).await?;
+                    ensure!(
+                        root == n && (data == n || data + 1 == n),
+                        "version {n} reads root {root} and data {data}"
+                    );
+                    // The program that was replaced before version 3 is in it and the later ones.
+                    let (_, out) = sh(&client, &clone, "marker 2>&1").await?;
+                    let expected = if n >= 3 { "second" } else { "first" };
+                    ensure!(
+                        out.trim() == expected,
+                        "version {n} runs a marker that says {out:?}"
+                    );
+                    // A clone that asked for no versions of its root has a volatile root, and a
+                    // take of the root is a conflict there.
+                    ensure!(
+                        root_is_volatile(&client, &clone).await?,
+                        "the root of a clone that keeps no versions is not volatile"
+                    );
+                    let answer = call(&node, "POST", &clone, "", Some(&json!({"root": true})))?;
+                    ensure!(
+                        answer.status == 409,
+                        "a take of the root on such a clone answered {} {}",
+                        answer.status,
+                        answer.body
+                    );
+                    client.delete_sandbox(&clone).await.ctx("kill a clone")?;
+                }
+                client.delete_sandbox(&both).await.ctx("kill the source")?;
+                Ok(())
+            })
+        })(),
+    );
+
+    // Step 4: a root that keeps versions with no data disk, and what such a version is not.
+    step(
+        "a root that keeps versions alone",
+        (|| {
+            let client = node.client()?;
+            let alone = node.block_on(create_root(&client, None, true, None))?;
+            node.block_on(async {
+                let (code, out) = sh(
+                    &client,
+                    &alone,
+                    "printf %s alone > /var/lib/counter && sync",
+                )
+                .await?;
+                ensure!(code == 0, "the guest did not write its root: {out}");
+                Ok::<_, String>(())
+            })?;
+            let version = take_root(&node, &alone)?;
+            // A pause to memory on the node, and the versions stay.
+            node.block_on(crate::further::pause_resume(
+                &client,
+                &alone,
+                json!({"retention": "node_local"}),
+            ))?;
+            let (listed, _) = list(&node, &alone)?;
+            ensure!(
+                listed == vec![version.clone()],
+                "the list after the pause is {listed:?}"
+            );
+            // A clone of a clone: each has the files of the version it began as.
+            node.block_on(async {
+                let child = create_root(&client, None, true, Some(&version)).await?;
+                let (_, out) = sh(&client, &child, "cat /var/lib/counter").await?;
+                ensure!(out.trim() == "alone", "the clone's root reads {out:?}");
+                sh(
+                    &client,
+                    &child,
+                    "printf %s child > /var/lib/counter && sync",
+                )
+                .await?;
+                let of_child = take_root(&node, &child)?;
+                let grandchild = create_root(&client, None, false, Some(&of_child)).await?;
+                let (_, out) = sh(&client, &grandchild, "cat /var/lib/counter").await?;
+                ensure!(out.trim() == "child", "the clone of a clone reads {out:?}");
+                client.delete_sandbox(&grandchild).await.ctx("kill it")?;
+                client.delete_sandbox(&child).await.ctx("kill it")?;
+                Ok::<_, String>(())
+            })?;
+            // A take without the root on a sandbox that keeps versions of its root alone holds
+            // the root all the same: there is nothing else to hold.
+            let plain = take(&node, &alone)?;
+            ensure!(plain != version, "a second take answered the first version");
+            // A root that begins as a version of a data disk alone starts nothing.
+            node.block_on(async {
+                let data = create(&client, "/work", None).await?;
+                mounted(&client, &data, "/work").await?;
+                let of_data = take(&node, &data)?;
+                match create_root(&client, None, true, Some(&of_data)).await {
+                    Err(fault) => ensure!(
+                        fault.contains("400") || fault.contains("invalid"),
+                        "a root from a version of a data disk was refused as: {fault}"
+                    ),
+                    Ok(_) => return Err("a root began as a version with no root".to_owned()),
+                }
+                client.delete_sandbox(&data).await.ctx("kill it")?;
+                client.delete_sandbox(&alone).await.ctx("kill it")?;
+                Ok(())
+            })
+        })(),
+    );
+
     if faults.is_empty() {
         Ok(())
     } else {

@@ -160,6 +160,12 @@ impl<D: Driver + 'static> Engine<D> {
         self.name_archives();
         // A guest a frozen cut left paused or frozen answers no settling ask.
         self.mend_cuts();
+        // After the open rows and the frozen cuts: a guest that a cut of two disks left
+        // stopped runs again, before anything asks it.
+        let ran = self.resume_stopped_cuts();
+        if ran > 0 {
+            tracing::info!(ran, "guests that a cut of two disks left stopped run again");
+        }
         self.rebuild_stock();
         let restated = crate::entry::admit::reconcile_admissions(core);
         if restated > 0 {

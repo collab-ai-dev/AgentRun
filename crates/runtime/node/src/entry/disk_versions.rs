@@ -20,9 +20,9 @@ use agentrun_chains::{DeltaRoot, VmDir};
 use agentrun_domain::VersionRules;
 use agentrun_error::{BoxError, InternalCode};
 use agentrun_identity::{DiskVersionId, OperationId, SandboxId, Uuid};
-use agentrun_node_store::{NodeState, OperationEntry, SandboxEntry, WriterUse};
+use agentrun_node_store::{NodeState, OperationEntry, SandboxEntry, SandboxRecord, WriterUse};
 use agentrun_vmm_driver::{CutBase, DiskCut, DiskCutRequest, Driver};
-use agentrun_vmm_ir::DriveRole;
+use agentrun_vmm_ir::{DriveRole, VmDescription, VmSpec};
 use ahash::AHashSet;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ use crate::engine::{
 use crate::entry::versioned::section_of;
 use crate::entry::{Mutation, live_row};
 use crate::error::{DiskVersionsSnafu, EngineError, Result, StoreSnafu};
-use crate::subsystems::GuestError;
+use crate::subsystems::{GuestError, ResolvedTemplate};
 use crate::versions::{
     Disk, Durability, Placement, Policy, Shared, Take, TakeCut, UploadRefused, VersionError,
     VersionRecord, VersionStore, compact, unlink,
@@ -228,6 +228,17 @@ fn busy(what: impl Into<String>) -> EngineError {
 /// A refusal that only a change of the sandbox ends.
 fn conflict(what: impl Into<String>) -> EngineError {
     refusal(InternalCode::Conflict, what)
+}
+
+/// Whether the sandbox of `record` booted `template` in this very version: by the identity of
+/// its content, which the row froze at its create, or by its name on this node where the
+/// template states none.
+fn booted_from(record: &SandboxRecord, template: &ResolvedTemplate) -> bool {
+    match (&record.template_identity, &template.identity) {
+        (Some(booted), Some(asked)) => booted.value() == asked,
+        (None, None) => record.start.template_version.as_deref() == Some(&*template.reference),
+        _ => false,
+    }
 }
 
 fn not_found(version: DiskVersionId) -> EngineError {
@@ -470,7 +481,8 @@ impl<D: Driver + 'static> Core<D> {
         match cut_bytes {
             None => Err(not_found(version)),
             Some(bytes) if bytes != size_bytes => Err(EngineError::invalid(format!(
-                "disk version {version} is of a data disk of {} GiB: a disk that begins as it                  has that size",
+                "disk version {version} is of a data disk of {} GiB: a disk that begins as it \
+                 has that size",
                 bytes >> 30
             ))),
             Some(_) => Ok(store),
@@ -478,8 +490,7 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// The store of a version whose root a start of `sandbox` may begin as: the version must
-    /// hold a root, and the rest is of its store, as for a data disk. Which template that root
-    /// stands on is checked where the boot has its template.
+    /// hold a root, and the rest is of its store, as for a data disk.
     fn root_origin_store(&self, sandbox: SandboxId, version: DiskVersionId) -> Result<Shared> {
         if version.sandbox().tenant() != sandbox.tenant() || self.row(&version.sandbox()).is_none()
         {
@@ -503,13 +514,27 @@ impl<D: Driver + 'static> Core<D> {
         }
     }
 
-    /// Checks the version that a boot's root begins as, before the sandbox has a row.
+    /// Checks the version that the root of a boot of `template` begins as, before the sandbox
+    /// has a row. The version is what its guest wrote over the images of its own template: over
+    /// the images of another one it is a broken file system, and nothing later tells the two
+    /// apart, since templates whose root is empty at first share one base.
     pub(crate) fn check_root_origin(
         &self,
         sandbox: SandboxId,
         version: DiskVersionId,
+        template: &ResolvedTemplate,
     ) -> Result<()> {
-        self.root_origin_store(sandbox, version).map(|_| ())
+        self.root_origin_store(sandbox, version)?;
+        let source = self
+            .row(&version.sandbox())
+            .ok_or_else(|| not_found(version))?;
+        if booted_from(&source.record, template) {
+            return Ok(());
+        }
+        Err(EngineError::invalid(format!(
+            "disk version {version} is of a root of another template, or of another version of \
+             it: a root begins as a version of a root of the same one"
+        )))
     }
 
     /// Checks the version that a boot's data disk begins as, before the sandbox has a row.
@@ -540,24 +565,41 @@ impl<D: Driver + 'static> Core<D> {
             return Ok(None);
         };
         let store = self.origin_store(sandbox, version, disk.size_bytes)?;
-        self.hold_cut(sandbox, store, version, Disk::Data, base, operation)
+        self.hold_cut(store, version, Disk::Data, base, operation)
             .map(Some)
     }
 
     /// Holds the version that the root of the row begins as, for the start `operation`, whose
-    /// root stands on the base `base`: none where it begins as the template's image alone.
+    /// root is that of `spec`, a VM of the template `reference`: none where it begins as the
+    /// template's image alone.
     pub(crate) fn hold_root_origin(
         &self,
         sandbox: SandboxId,
         kept: Option<&DiskVersionsSection>,
-        base: Option<&Path>,
+        reference: &str,
+        spec: &VmSpec,
         operation: OperationId,
     ) -> Result<Option<HeldOrigin>> {
         let Some(version) = kept.and_then(|kept| kept.root_origin) else {
             return Ok(None);
         };
         let store = self.root_origin_store(sandbox, version)?;
-        self.hold_cut(sandbox, store, version, Disk::Root, base, operation)
+        let size_bytes = VmDescription::new(spec.clone())
+            .map_err(|error| EngineError::invalid(error.to_string()))?
+            .layout()
+            .drive(DriveRole::TemplateDisk)
+            .map(|slot| slot.size_bytes);
+        let beside = store.lock().dir().path().to_path_buf();
+        let base = match size_bytes {
+            Some(size_bytes) => self
+                .assembly
+                .root_base(reference, size_bytes, &beside)
+                .map_err(|error| {
+                    Self::subsystem("start assembly", "name the template's base", error)
+                })?,
+            None => None,
+        };
+        self.hold_cut(store, version, Disk::Root, base.as_deref(), operation)
             .map(Some)
     }
 
@@ -566,14 +608,12 @@ impl<D: Driver + 'static> Core<D> {
     /// made again since the version was cut is refused: the version reads another one.
     fn hold_cut(
         &self,
-        sandbox: SandboxId,
         store: Shared,
         version: DiskVersionId,
         disk: Disk,
         base: Option<&Path>,
         operation: OperationId,
     ) -> Result<HeldOrigin> {
-        let _ = sandbox;
         let base = base.ok_or_else(|| {
             EngineError::invalid(format!(
                 "the {} disk begins as a version, and the VM's description has no such disk",
@@ -827,6 +867,10 @@ impl<D: Driver + 'static> Engine<D> {
                 operation: "cut the disks of a version",
                 source,
                 location: snafu::location!(),
+            })
+            .inspect_err(|error| {
+                // A take leaves no failed operation behind: this line alone says why.
+                tracing::warn!(%sandbox, %operation, ?error, "the disks of a version were not cut");
             })?;
         if cut.len() != disks.len() {
             return Err(EngineError::ambiguous(
@@ -1406,6 +1450,44 @@ impl<D: Driver + 'static> Engine<D> {
                 .join(agentrun_chains::versions::VERSIONS_DIR)
                 .join(sandbox.to_string())
         })
+    }
+
+    /// Runs every adopted guest again whose versions can hold two disks: a cut of two disks
+    /// holds a stop of the vCPUs, and a process that died inside one left the guest stopped.
+    /// It comes after the open rows are settled, so that a guest whose memory was being
+    /// captured is not run again over its own checkpoint, and before the guests are asked
+    /// anything. A guest that runs already is a success, and one that does not run again is
+    /// left to the next start: its row says what it is.
+    pub(crate) fn resume_stopped_cuts(&self) -> usize {
+        let core = &self.core;
+        let mut resumed = 0;
+        for (sandbox, _, _) in core.live.sandboxes() {
+            let Some(entry) = core.row(&sandbox) else {
+                continue;
+            };
+            let Ok(Some(kept)) = section_of(&entry.record) else {
+                continue;
+            };
+            // One disk needs no stop: the VMM seals it between two requests of the guest.
+            if !(kept.root && kept.data.is_some()) || entry.state != NodeState::Running {
+                continue;
+            }
+            if core.has_open_operation(sandbox).unwrap_or(true) {
+                continue;
+            }
+            let operation = OperationId::new_create();
+            let answered = core
+                .live
+                .with(&sandbox, |live| core.driver.unsuspend(operation, &live.vm));
+            match answered {
+                None => continue,
+                Some(Ok(())) => resumed += 1,
+                Some(Err(error)) => {
+                    tracing::warn!(%sandbox, %error, "a guest that a cut of two disks left stopped did not run again; the next start asks once more");
+                }
+            }
+        }
+        resumed
     }
 
     /// Settles the open row of a disk version that a dead process left, by one question: the

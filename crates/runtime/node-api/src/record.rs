@@ -319,6 +319,7 @@ pub(crate) fn node_record(
     let toolkits = agentrun_node::row_toolkits(entry)
         .map(|kept| crate::start::kept_toolkits(&kept))
         .unwrap_or_default();
+    let kept = agentrun_node::row_kept_versions(entry)?;
     Ok(internal::NodeSandboxRecord {
         sandbox_id: entry.sandbox_id.to_string(),
         execution_id: view.execution_id().map(|id| id.uuid()),
@@ -372,6 +373,10 @@ pub(crate) fn node_record(
         ended_here: record.ended_here,
         archive_in_flight: record.commit_may_land.then_some(true),
         mounts,
+        kept_versions: kept.any().then_some(internal::NodeKeptVersions {
+            data_disk: kept.data_disk,
+            root: kept.root,
+        }),
         live_fs,
         toolkit_mounts: toolkits.mounts,
         export_path: toolkits.export_path,

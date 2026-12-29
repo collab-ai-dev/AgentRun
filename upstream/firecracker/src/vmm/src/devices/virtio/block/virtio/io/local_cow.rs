@@ -128,6 +128,7 @@ impl LocalCowEngine {
     }
 
     /// The path of the writer the engine serves.
+    #[cfg(test)]
     pub fn writer_path(&self) -> &Path {
         self.engine.writer_path()
     }

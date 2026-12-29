@@ -1100,11 +1100,7 @@ impl ApiService {
                 "the sandbox has no running guest",
             ));
         }
-        // A fork takes a checkpoint, which no data disk goes into: the children would start
-        // without the parent's work, and the node would refuse the capture anyway.
-        if crate::data_disk::keeps_versions(&record) {
-            return Err(crate::data_disk::loses_the_disk("a fork"));
-        }
+        crate::data_disk::may_fork(&record)?;
         if request.count > 0 {
             // Each child is a sandbox of the parent's size, which the tenant may not start any
             // more where its ceiling was lowered since. A snapshot starts nothing.

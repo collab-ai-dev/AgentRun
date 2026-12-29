@@ -236,7 +236,11 @@ A seal or a switch of a multi-queue drive:
 1. The VMM pauses every worker (each settles its queue, bounded as above) and waits for all of
 them, so the cost is the slowest worker's.
 
-2. The VMM hands the update to each worker. Each engine joins a shared gate: one atomic word holds the
+2. The VMM hands the update to each worker. Firecracker is told a path alone, and tells a seal from a switch by asking
+whether the path is the file that the engine serves: by the engine's descriptor, never by the path it was opened by. The
+engine of a queue that is a switch behind holds the writer the drive left, whose name a cut removed
+([chains.md](chains.md)); it answers a switch to the drive's own writer, which the image takes as its seal.
+Each engine joins a shared gate: one atomic word holds the
 count of engines attached (bits 0 to 19), the count of engines joined (bits 20 to 39), and the flags applying,
 mutated and superseded above them. Creating an engine attaches it and dropping it detaches it. An update begins only
 when every attached engine has joined; a lone engine that is not the drive's only engine refuses the update. A
@@ -245,7 +249,9 @@ one that failed keeps it, so the next seal writes again.
 The last engine to join applies the change; a switch seals again if any engine changed the writer
 after the seal.
 
-3. The VMM resumes every worker; each leaves the update before its next request.
+3. The VMM resumes every worker; each leaves the update before its next request, and on Firecracker as it resumes. An
+engine that has not left holds every file of the chain that the drive left open: on a queue that stays idle, a fold of those
+files would free nothing.
 
 4. A held request on any engine refuses the update, and the drive stays as it was.
 

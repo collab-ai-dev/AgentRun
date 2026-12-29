@@ -109,7 +109,7 @@ take, and `ended`, whether its end is proven), `error` (or null). A repeat of a 
 **NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `envd?`, `backend`, `cpu_template`, `state`,
 `tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,
 `effective_lifecycle`, `effective_network`, `pause_kind` (or null), `resume_mode` (or null), `checkpoint_artifact_id` (or null), `memory_base?`,
-`application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
+`application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `kept_versions?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
 `exports?`, `created_at`, `updated_at`, `expires_at`.
 
 `effective_network` is the network as the request that bound it stated it (the create, the take, the restore or the last live policy update that
@@ -117,6 +117,10 @@ applied: its egress mode, required capabilities, adapter profile, inspection, pi
 node bound it to and the row's binding revision. The node keeps the statement in the row beside the digest, without the inline document (the
 selection names its digest); a live update that does not apply leaves the statement that stood. A run with no native network states the empty
 binding.
+
+`kept_versions` says what the sandbox keeps disk versions of (`data_disk`, `root`), and is absent where it keeps none. `mounts` are the live
+mounts that a restore binds again: they name no data disk. By `kept_versions` the API server refuses a fork that would leave the data disk
+behind and every move, before it accepts them, and a commit of an archive or a replica has no restore specification to make.
 
 `created_at` is when the sandbox was created: no verb moves it, a restore on another node takes it from the restore specification, and
 stock taken for a create is as old as its take. `updated_at` is the row's last write.

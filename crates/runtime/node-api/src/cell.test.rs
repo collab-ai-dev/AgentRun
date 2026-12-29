@@ -198,32 +198,24 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
 }
 
 #[test]
-fn a_record_whose_data_disk_keeps_versions_has_no_restore_specification() {
-    let disk = |keeps_versions: Option<bool>| -> internal::NodeMountDeclaration {
-        let mut mount: serde_json::Value = serde_json::json!({
-            "name": "data-disk", "guest_path": "/work", "snapshot_policy": "excluded",
-            "source": {"kind": "ephemeral", "size_bytes": 1u64 << 30, "fs": "ext4"},
-        });
-        if let Some(keeps) = keeps_versions {
-            mount["source"]["keeps_versions"] = keeps.into();
-        }
-        serde_json::from_value(mount).unwrap()
-    };
-    let record = |mount| internal::NodeSandboxRecord {
+fn a_record_of_a_sandbox_that_keeps_versions_has_no_restore_specification() {
+    let record = |kept_versions| internal::NodeSandboxRecord {
         sandbox_id: "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6".into(),
         template_ref: "t0a1b2c3/base:1".into(),
         cpu_template: "t2".into(),
-        mounts: Some(vec![mount]),
+        kept_versions,
         ..internal::NodeSandboxRecord::default()
     };
-    // A scratch disk is left out of a capture, as it was.
-    assert!(restore_spec(&record(disk(None))).is_ok());
-    let error = restore_spec(&record(disk(Some(true)))).unwrap_err();
-    assert_eq!(
-        agentrun_error::ErrorExt::status_code(&error),
-        agentrun_error::ErrorExt::status_code(&crate::NodeApiError::unsupported("x"))
-    );
-    assert!(error.to_string().contains("keeps disk versions"), "{error}");
+    assert!(restore_spec(&record(None)).is_ok());
+    for (data_disk, root) in [(true, false), (false, true), (true, true)] {
+        let kept = internal::NodeKeptVersions { data_disk, root };
+        let error = restore_spec(&record(Some(kept))).unwrap_err();
+        assert_eq!(
+            agentrun_error::ErrorExt::status_code(&error),
+            agentrun_error::ErrorExt::status_code(&crate::NodeApiError::unsupported("x"))
+        );
+        assert!(error.to_string().contains("keeps disk versions"), "{error}");
+    }
 }
 
 /// The next node sees nothing of the old run but the specification: every field that both have is

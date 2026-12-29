@@ -488,3 +488,45 @@ async fn a_call_out_of_range_or_of_another_s_version_asks_no_node() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
     assert!(asked.lock().is_empty());
 }
+
+/// A node's record says what its sandbox keeps versions of. A fork that would leave the data disk
+/// behind is refused before anything is written down, and one of a sandbox with versions of its
+/// root alone goes on.
+#[tokio::test]
+async fn a_fork_never_leaves_a_data_disk_behind() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let fork = async |kept: Option<(bool, bool)>, key: &str| {
+        cell.nodes[0]
+            .records
+            .lock()
+            .get_mut(&id.to_string())
+            .unwrap()
+            .kept_versions =
+            kept.map(
+                |(data_disk, root)| agentrun_internal_api::models::NodeKeptVersions {
+                    data_disk,
+                    root,
+                },
+            );
+        cell.call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(json!({"count": 1})),
+            &[("idempotency-key", key)],
+        )
+        .await
+    };
+    for (kept, key) in [((true, false), "a"), ((true, true), "b")] {
+        let refused = fork(Some(kept), key).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(refused.body["code"], "lifecycle_conflict");
+        let message = refused.body["message"].as_str().unwrap();
+        assert!(message.contains("node_local"), "{message}");
+    }
+    for (kept, key) in [(Some((false, true)), "c"), (None, "d")] {
+        let made = fork(kept, key).await;
+        assert_eq!(made.status, StatusCode::ACCEPTED, "{}", made.body);
+    }
+}

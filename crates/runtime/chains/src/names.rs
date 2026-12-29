@@ -5,6 +5,7 @@
 //! | `drive-<i>.cow`, `drive-<i>.<g>.cow` | A writer of drive `i` |
 //! | `drive-<i>.base` | The immutable base |
 //! | `versioned.base` | The base of the data disk that keeps versions, whatever its drive's number |
+//! | `versioned-root.base` | The base of a root that keeps versions, whatever its drive's number |
 //! | `<hold>.d<i>.cow`, `<hold>.d<i>.<attempt>.cow` | A sealed delta, under the name its child names it by |
 //! | `<name>.index` | The chain index of the sealed delta `<name>` |
 //! | `drive-<i>.fold.<name>` | A fold of `<name>` and the deltas below it |
@@ -82,6 +83,10 @@ pub fn base_name(drive: u32) -> String {
 /// for good, and the lowest one names the base: a name made of the drive's number would give a
 /// clone that has the disk at another number another drive's base, or none.
 pub const VERSIONED_BASE: &str = "versioned.base";
+
+/// The base of a root that keeps versions, in every VM, for the same reason. It is another name
+/// than the data disk's: a VM may have both, in one directory.
+pub const VERSIONED_ROOT_BASE: &str = "versioned-root.base";
 
 /// The base of drive `drive` linked into a checkpoint directory.
 pub fn image_name(drive: u32) -> String {

@@ -2051,6 +2051,33 @@ fn create_with_a_data_disk(node: &TestNode, rules: Value) -> Value {
     body
 }
 
+/// The record says what the sandbox keeps versions of, by which the API server refuses a call
+/// that would leave them behind; it says nothing where the sandbox keeps none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_says_what_its_sandbox_keeps_versions_of() {
+    let node = TestNode::new();
+    let router = node.router();
+    for root in [true, false] {
+        let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
+        if root {
+            body["workload"]["start"]["disk_versions"] = json!({"root": true});
+        }
+        let made = call(
+            &router,
+            "POST",
+            "/internal/v1/sandboxes",
+            Some(CONTROL),
+            &[],
+            Some(body),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:#}", made.body);
+        let record = &made.body["sandbox"];
+        let kept = root.then(|| json!({"data_disk": false, "root": true}));
+        assert_eq!(record.get("kept_versions"), kept.as_ref(), "{record:#}");
+    }
+}
+
 /// The five calls reach the engine with the tenant they are made for. This node runs no mount
 /// plane, so its sandbox has no data disk: what the engine answers for such a sandbox is what
 /// shows that each call arrived.

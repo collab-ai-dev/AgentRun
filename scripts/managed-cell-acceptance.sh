@@ -6537,7 +6537,43 @@ root_files() { # <sandbox id>: what the guest reads in the root's own directory,
     | tr -d '\r'
 }
 root_is_volatile() { # <sandbox id>: whether the guest's root overlay is mounted volatile
-  guest "$1" 'grep -c " / overlay .*volatile" /proc/self/mountinfo || true' | tr -d '\r'
+  guest "$1" 'grep -c " / overlay .*volatile" /proc/self/mounts || true' | tr -d '\r'
+}
+
+both_body() { # [version id]: a boot whose data disk and root keep versions, both from that one
+  local from= root=
+  [ -n "${1-}" ] && from=",\"from_version\":\"$1\"" root=",\"root_from_version\":\"$1\""
+  boot_body "" "" ",\"data_disk\":{\"path\":\"/work\",\"size_gib\":1${from}},\"disk_versions\":{\"root\":true${root}}"
+}
+
+# A sandbox whose two disks keep versions: one take holds both as they were at one instant, and
+# a clone begins with both.
+section_both_versions() {
+  local id child version status
+  if ! id="$(new_sandbox "$(both_body)")"; then
+    acc_fail "the sandbox whose two disks keep versions was not served: $(head -c 300 "${last}")"
+    return
+  fi
+  guest_writes "${id}" /var/tmp/a root-one > /dev/null
+  guest_writes "${id}" /work/a work-one > /dev/null
+  status="$(take_version "${id}" bv-take-1 '{"root":true}')"
+  status_is "a take of both disks answers 201" 201 "${status}" || { kill_sandbox "${id}"; return; }
+  version="$(field id)"
+  acc_expect "the version names the size of each disk" "true true" \
+    "$(jpy "${last}" '"{} {}".format(d.get("root_disk_bytes", 0) > 0, d.get("data_disk_bytes", 0) > 0).lower()')"
+  acc_expect "the guest runs on after the cut of both" "b" "$(guest_writes "${id}" /work/b b | tr -d '\r')"
+  guest_writes "${id}" /var/tmp/b b > /dev/null
+  if child="$(new_sandbox "$(both_body "${version}")")"; then
+    acc_expect "the clone has both disks of the version" "a=root-one a=work-one " \
+      "$(root_files "${child}")$(work_files "${child}")"
+    status="$(take_version "${child}" bv-take-child '{"root":true}')"
+    status_is "and takes both of its own" 201 "${status}"
+    kill_sandbox "${child}" > /dev/null
+  else
+    acc_fail "the clone of both disks was not served: $(head -c 300 "${last}")"
+  fi
+  status="$(kill_sandbox "${id}")"
+  status_is "the sandbox whose two disks keep versions is ended" 200 "${status}"
 }
 
 # A sandbox whose root keeps versions: the overlay keeps its syncs, a version holds what the
@@ -6555,7 +6591,7 @@ section_root_versions() {
   status_is "a take of the root answers 201" 201 "${status}" || { kill_sandbox "${id}"; return; }
   v1="$(field id)"
   acc_expect "the version names the size of the root and no data disk" "true false" \
-    "$(jpy "${last}" '"{} {}".format(d.get("root_disk_bytes", 0) > 0, "data_disk_bytes" in d)')"
+    "$(jpy "${last}" '"{} {}".format(d.get("root_disk_bytes", 0) > 0, "data_disk_bytes" in d).lower()')"
   guest_writes "${id}" /var/tmp/b two > /dev/null
   # A clone of the version: the files of the version are there, the later write is not, and
   # the clone's own root is volatile again, since its create asked for no versions.
@@ -6700,6 +6736,7 @@ section_disk_versions() {
   acc_expect "its number follows the last, the dropped ones not given again" 3 "$(field sequence)"
 
   section_root_versions
+  section_both_versions
 
   # The versions end with their sandbox.
   status="$(kill_sandbox "${id}")"
