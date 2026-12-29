@@ -69,8 +69,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate, RestoreMemory,
-    SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
+    BootVersion, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate,
+    RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::runs;
@@ -1316,10 +1316,12 @@ impl LocalAssembly {
         vm: &VmDir,
         record: &TemplateRecord,
         mut spec: VmSpec,
+        version: Option<&BootVersion<'_>>,
     ) -> Result<VmSpec, BoxError> {
         let description =
             VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         let layout = description.layout();
+        let mut began_as_version = false;
         for slot in layout.drives().iter().filter(|slot| !slot.read_only) {
             let index = u32::try_from(slot.index).map_err(|_| invalid("a drive index"))?;
             let (base, delta) = match slot.role {
@@ -1363,7 +1365,16 @@ impl LocalAssembly {
                 .data_disk
                 .and_then(|position| spec.data_disks.get(position))
                 .is_some_and(|disk| disk.keeps_versions);
-            let writer = if versioned {
+            let writer = if let Some(version) = version.filter(|_| versioned) {
+                began_as_version = true;
+                agentrun_chains::hold::lay_out_version(
+                    version.hold,
+                    version.head,
+                    &drive,
+                    BaseSource::File(&base),
+                    self.settings.writer,
+                )
+            } else if versioned {
                 drive.create_versioned(&base, slot.size_bytes, self.settings.writer)
             } else {
                 drive.create(
@@ -1374,6 +1385,11 @@ impl LocalAssembly {
             }
             .map_err(chain_error("create a drive's writer"))?;
             name_writer(&mut spec, &delta, &writer.path)?;
+        }
+        if version.is_some() && !began_as_version {
+            return Err(invalid(
+                "a disk version to begin as, and no disk that keeps versions",
+            ));
         }
         VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         Ok(spec)
@@ -3452,7 +3468,36 @@ impl StartAssembly for LocalAssembly {
         let ties: Vec<Tie<'_>> = tie.iter().map(|base| Tie::File(base)).collect();
         let root = self.place("a boot", &ties, sandbox, generation, process)?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self.lay_out_boot_in(&vm, &record, spec);
+        let laid = self.lay_out_boot_in(&vm, &record, spec, None);
+        if laid.is_err() {
+            self.discard_run(sandbox, generation, &vm);
+        }
+        laid
+    }
+
+    fn lay_out_boot_from(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        template: &ResolvedTemplate,
+        spec: VmSpec,
+        process: Option<BackendId>,
+        version: BootVersion<'_>,
+    ) -> Result<VmSpec, BoxError> {
+        let record = self.template(&template.reference)?;
+        let tie = boot_tie(&record, &spec);
+        // The run has the version's files by hard links: it lands where the hold is.
+        let mut ties: Vec<Tie<'_>> = vec![Tie::Hold(version.hold.name())];
+        ties.extend(tie.iter().map(|base| Tie::File(base)));
+        let root = self.place(
+            "a boot from a disk version",
+            &ties,
+            sandbox,
+            generation,
+            process,
+        )?;
+        let vm = self.fresh_run(root, sandbox, generation, process)?;
+        let laid = self.lay_out_boot_in(&vm, &record, spec, Some(&version));
         if laid.is_err() {
             self.discard_run(sandbox, generation, &vm);
         }

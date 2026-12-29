@@ -137,6 +137,7 @@ pub fn record() -> SandboxRecord {
         class: None,
         limits: None,
         role: None,
+        disk_versions: None,
     }
 }
 

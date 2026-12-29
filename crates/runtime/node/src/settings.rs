@@ -25,6 +25,8 @@ pub struct LaneBounds {
     pub starts: usize,
     /// Work after an answer.
     pub background: usize,
+    /// Takes of disk versions: each waits for its guest.
+    pub versions: usize,
 }
 
 impl LaneBounds {
@@ -36,12 +38,13 @@ impl LaneBounds {
             mutations: count(node.lanes.mutations),
             starts: count(node.starts_lane(cpus)),
             background: count(node.lanes.background),
+            versions: count(node.lanes.versions),
         }
     }
 
     /// The places of every lane together.
     pub fn total(&self) -> usize {
-        self.reads + self.mutations + self.starts + self.background
+        self.reads + self.mutations + self.starts + self.background + self.versions
     }
 }
 
@@ -52,6 +55,7 @@ impl Default for LaneBounds {
             mutations: 64,
             starts: 32,
             background: 8,
+            versions: 64,
         }
     }
 }

@@ -111,3 +111,22 @@ fn what_a_store_kept_on_another_disk_goes_with_it() {
     assert!(!dir.holds("data.base"));
     assert!(node.base.exists());
 }
+
+#[test]
+fn a_base_named_through_a_link_is_kept_as_the_file_and_a_foreign_name_is_left() {
+    let node = node(4);
+    let dir = VersionsDir::open(&node.root, "sbx").unwrap();
+    // A VM names its base by a symbolic link: the store keeps the file behind it.
+    let named = node.base.with_file_name("vm-base");
+    std::os::unix::fs::symlink(&node.base, &named).unwrap();
+    keep_base(&dir, "sbx", &named, "data.base").unwrap();
+    let kept = std::fs::symlink_metadata(dir.file("data.base")).unwrap();
+    assert!(kept.file_type().is_file());
+    // A symbolic link that no store made beside a base points at somebody else's file.
+    std::os::unix::fs::symlink(&node.base, dir.file("root.base")).unwrap();
+    drop_kept_bases(&dir).unwrap();
+    assert!(
+        node.base.exists(),
+        "the node's base is no store's to remove"
+    );
+}

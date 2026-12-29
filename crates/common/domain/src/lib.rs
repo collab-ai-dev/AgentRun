@@ -53,8 +53,8 @@ pub use limits::{
 pub use mount::{
     BoundSlot, GUEST_PATH_MAX_BYTES, GuestPath, MOUNT_SLOTS_MAX, MountAccess, MountSlot,
     MountSlots, ProviderName, RESERVED_GUEST_PATHS, SCRATCH_UNIT_BYTES, SUBPATH_MAX_BYTES,
-    SlotName, SlotRequest, VOLUME_MAX_BYTES, Volume, check_guest_paths, check_subpath,
-    scratch_charge_mib,
+    SlotName, SlotRequest, VOLUME_MAX_BYTES, Volume, beside_root_mib, check_guest_paths,
+    check_subpath, scratch_charge_mib,
 };
 pub use network::{
     ADAPTER_PROFILE_VERSION, DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers,

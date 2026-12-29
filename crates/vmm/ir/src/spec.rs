@@ -644,7 +644,8 @@ fn check_size(what: &'static str, size_bytes: u64, align: u64) -> Result<()> {
     Ok(())
 }
 
-/// Two drives never name one file: a VMM would open it twice.
+/// Two drives never name one file: a VMM would open it twice. Scratch disks of one shape are
+/// the exception, before their writers are laid out.
 fn check_paths(spec: &VmSpec) -> Result<()> {
     let mut seen: HashSet<&HostPath> = HashSet::new();
     let mut paths: Vec<&HostPath> = vec![&spec.tools.image.path];
@@ -660,10 +661,22 @@ fn check_paths(spec: &VmSpec) -> Result<()> {
     if let Some(overlay) = &spec.overlay {
         paths.extend(overlay.images.iter().map(|image| &image.path));
     }
-    paths.extend(spec.data_disks.iter().map(|disk| &disk.path));
+    paths.extend(
+        (spec.data_disks.iter())
+            .filter(|disk| !disk.scratch)
+            .map(|disk| &disk.path),
+    );
     for path in paths {
         if !seen.insert(path) {
             return invalid("the drives", format!("{path} is attached twice"));
+        }
+    }
+    // Two scratch disks of one shape name one shared base before their start lays a writer of
+    // its own over it for each: neither is the file that a VMM opens. A scratch disk still
+    // never names what another kind of drive does.
+    for disk in spec.data_disks.iter().filter(|disk| disk.scratch) {
+        if seen.contains(&disk.path) {
+            return invalid("the drives", format!("{} is attached twice", disk.path));
         }
     }
     Ok(())

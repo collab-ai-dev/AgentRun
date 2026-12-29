@@ -305,8 +305,85 @@ begins as: ext4, of 1 to 256 whole GiB (the most that the disk engine takes), an
 would be cut at two instants. A disk from a version names no owner and no mode, and no template's own mount names a
 version: a template outlives it.
 
+The pause that the node makes by itself, at an expiry or when idle, is one to memory on the node. Where a template's
+hook aborts the pause at an expiry and asks for the disks alone, a sandbox with a data disk is still paused to
+memory, with no hook: a pause of the disks alone would be refused, and the kill that follows a refused pause would
+end the sandbox with every version. A create whose expiry pauses to the disk alone, and a later change of the
+lifecycle to that, are refused.
+
 A plain pause under a tenant policy that archives is refused and names `node_local`: a quiet change to a local
 pause would take away the survival of the node that the tenant asked for.
+
+## A start from a version
+
+A create whose data disk names `from_version` begins that disk as the version, on the node that has it. The disk
+keeps versions itself, and the create's rules are its own.
+
+| Step | Fails as |
+|---|---|
+| Before the sandbox has a row: the version is the same tenant's (read from the ID, before any store is opened), its sandbox has a living row, the version is in that store and not past its end time, and the disk has the version's size | `404 disk_version_not_found`; another size is `400` and names the right one |
+| After the run's VMM process is taken: the checks again, and the base of the disk on this node is the one that the version was cut over | `409` where the base was made again since: the version reads another one |
+| The version is held: its chain and its index are linked into a hold named after the version and the start's operation | The start is unwound |
+| The run is placed in the shard of the hold, and has each file, the index and the base by links of its own, with a new writer over the newest file | The run's directory is removed |
+| The hold goes; an index that the start had to build is taken over by the store | Never fails the start |
+
+A version that is named is the one source of that disk: a layout that cannot read it fails, and nothing lays a fresh
+disk in its place. The guest mounts the disk at the path of the create, with no owner and no mode set, and ext4
+replays its journal at the mount. The clone's row keeps the version that its disk began as, and its first take
+writes down which files it began with, so that no fold for garbage copies them. From the hold onward the clone has
+its own links: the source may drop the version, or end with its whole store, and the clone reads on.
+
+On a node of several data directories the run goes where the version is. A template whose own root base lies in
+another one is refused there as a split start.
+
+## The calls of one sandbox
+
+Five calls, all on the node that runs the sandbox
+([contracts/api/sandboxes.md](../../contracts/api/sandboxes.md#disk-versions)). The node checks every range itself,
+whoever checked before it.
+
+**A take** runs in this order, and each step that fails leaves nothing behind:
+
+| Step | Holds | Fails as |
+|---|---|---|
+| Labels and end time are checked; a repeat of the key is answered from the journal's row | Nothing | `400`; `409 idempotency_conflict` where the key was used for another request |
+| One take of a sandbox at a time | The turn of the sandbox | `503`: take this one again |
+| The row keeps versions, the sandbox runs, the store has room for one more version | Nothing | `409`; `503` where the space is used up by versions that something holds |
+| The guest writes the disk back, within 60 s | Nothing: a kill or a pause runs beside it | `503` where it is late; `409` where it refuses or its agent is older than wire 1.5 |
+| The sandbox is locked. It is the same VM in the same run, and no other operation of it is open | The lock of the sandbox | `409` |
+| A row of the journal is opened with the new version's ID | | |
+| The disk is cut under a sealed name made from that ID | | The row is deleted; the chain is as before |
+| The store records the version, and the row is closed with the answer | | A cut with no record is noted for the next take and the row is deleted |
+| The cut is indexed, and a compaction is queued | Nothing | Never fails the take |
+
+The ID of a version is minted for each attempt and written into the journal before the cut. So a sealed name is used
+once, a repeat finds its version for as long as that version stays, and a key that was used for other labels is a
+conflict with nothing cut. The same key after a guest that was late takes the version: the failed attempt left no
+row.
+
+A take has a lane of its own, `lanes.versions` (64): it waits for a guest, and 64 slow guests must not hold the
+places of a kill.
+
+**The list** answers the versions oldest first by their sequence number, from the store alone. Its cursor is the
+sequence number that the page before ended at, in one spelling, so a page goes on correctly where versions went or
+came in between. A version past its end time is not listed and is not there for any call, before the sweep drops it.
+
+**New rules** replace the whole set under the lock of the sandbox. The charge of the row is the disks and the space
+of the versions; a larger space is admitted by the node's book as a larger sandbox is, and the row, the charge and
+the store's policy change together or not at all. The answer is the first page; the versions that the new rules no
+longer hold are dropped by the compaction behind it. Rules change on a paused sandbox too.
+
+**Amend** adds labels (the bound is on the union), marks or unmarks `keep`, and sets or takes away the end time.
+**Delete** drops a version whatever holds it and answers it as it was last. Both write one row of the journal with
+the answer, so a repeat of the key answers the same though the version is gone; any other call for a version that is
+gone is `404` with the code `disk_version_not_found`.
+
+**After a restart** an open row of a take is settled by what the store has: a version that was recorded closes the
+row with its answer, any other row is deleted and its key is free. Such a row is never counted as an open operation
+of its sandbox, so no number of interrupted takes quarantines it.
+
+**The sweep** drops versions past their end time, closes stores that nobody used for 10 minutes, and removes the
+store of a sandbox that ended, with every version in it.
 
 ## Locks
 

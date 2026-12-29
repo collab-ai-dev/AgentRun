@@ -581,3 +581,95 @@ fn a_kept_copy_under_an_unarchive_is_not_evicted() {
     assert_eq!(report.kept_evicted, 1, "{report:?}");
     assert!(!directory.exists());
 }
+
+#[test]
+fn a_store_of_disk_versions_counts_each_file_once_and_none_that_another_sandbox_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("deltas/versions/s1");
+    let hold = dir.path().join("deltas/holds/c1");
+    let other = dir.path().join("deltas/versions/s2");
+    for path in [&store, &hold, &other] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(store.join("records"), vec![1u8; 4_000]).unwrap();
+    // A sealed file that the store and the sandbox's hold link: both go with the sandbox.
+    fs::write(store.join("sealed"), vec![2u8; 40_000]).unwrap();
+    fs::hard_link(store.join("sealed"), hold.join("sealed")).unwrap();
+    // One that the store of a clone links too stays when this sandbox goes.
+    fs::write(store.join("shared"), vec![3u8; 70_000]).unwrap();
+    fs::hard_link(store.join("shared"), hold.join("shared")).unwrap();
+    fs::hard_link(store.join("shared"), other.join("shared")).unwrap();
+    let allocated = |name: &str| fs::metadata(store.join(name)).unwrap().blocks() * 512;
+    let device = fs::metadata(&store).unwrap().dev();
+    // The hold alone weighs nothing: every file of it has another name.
+    let mut bytes = checkpoint_bytes(&hold, None);
+    assert!(bytes.is_empty());
+    super::add_store(&store, &mut bytes);
+    assert_eq!(
+        bytes,
+        BTreeMap::from([(device, allocated("records") + allocated("sealed"))])
+    );
+}
+
+#[test]
+fn a_pause_with_disk_versions_weighs_them_and_they_end_with_it() {
+    use crate::testing::{live_mounts, mounted, scratch_disk};
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::local_with_mounts_tuned(adapter as _, |settings| settings.managed = true);
+    let engine = node.engine();
+    let id = sandbox();
+    let mut fields = scratch_disk("work").fields().clone();
+    let agentrun_mounts::Source::Ephemeral(spec) = &mut fields.source else {
+        unreachable!("a scratch disk")
+    };
+    spec.keeps_versions = true;
+    let mut options = mounted(vec![agentrun_mounts::Declaration::new(fields).unwrap()]);
+    options.archive_target = Some("none".to_owned());
+    engine
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    // Three versions, each with a megabyte that the guest wrote before it.
+    for round in 0..3u8 {
+        let disk = engine.core.running_disk(id).unwrap();
+        agentrun_chains::capture::ensure_parent_index(&disk.drive).unwrap();
+        let mut writer = agentrun_cow::CowEngine::open(
+            disk.drive.link(),
+            agentrun_cow::EngineOptions::default(),
+        )
+        .unwrap();
+        writer
+            .write(u64::from(round) << 20, &vec![round + 1; 1 << 20])
+            .unwrap();
+        drop(writer);
+        let take = crate::TakeVersion {
+            mutation: mutation(),
+            labels: BTreeMap::new(),
+            keep: false,
+            durable: false,
+            expires_after_secs: None,
+            root: false,
+        };
+        engine.take_disk_version(id, take).unwrap();
+    }
+    let store = engine.store_dir(id).unwrap();
+    engine.pause(id, pause_request()).unwrap();
+    let mut weighed = BTreeMap::new();
+    super::add_store(&store, &mut weighed);
+    let versions: u64 = weighed.values().sum();
+    assert!(versions >= 3 << 20, "{versions}");
+
+    read_at(&node, 970_000);
+    let report = engine.relieve_disk();
+    assert_eq!(report.paused_deleted, 1);
+    // What came back is the checkpoint and the versions.
+    assert!(
+        report.paused_deleted_bytes >= versions,
+        "{} of {versions}",
+        report.paused_deleted_bytes
+    );
+    let row = engine.get(id).unwrap();
+    assert_eq!(row.end_reason(), Some(DISK_PRESSURE));
+    assert!(!store.exists());
+}

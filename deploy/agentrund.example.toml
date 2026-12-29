@@ -67,6 +67,8 @@ starts = 0
 reads = 16
 mutations = 64
 background = 8
+# Takes of disk versions at once: each waits for its guest to write its disk back.
+versions = 64
 
 # The bounds of this node's placement, each with its own default. `worker_queue_capacity` holds
 # the creates admitted here that wait for one of `node.placement_workers` (at least that many): one

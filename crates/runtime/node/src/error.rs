@@ -383,6 +383,16 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("{what}"))]
+    DiskVersions {
+        /// What the refusal is to its caller: a version that is not here, a conflict that only
+        /// a change of the sandbox ends, or a refusal that the same call meets no more later.
+        code: InternalCode,
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the engine is stopped"))]
     Halted {
         #[snafu(implicit)]
@@ -535,6 +545,7 @@ impl ErrorExt for EngineError {
             EngineError::Refused { refusal, .. } => refusal_code(refusal.code()),
             EngineError::InvalidRequest { .. } => I::InvalidRequest,
             EngineError::Unsupported { .. } => I::Unsupported,
+            EngineError::DiskVersions { code, .. } => *code,
             EngineError::NotFound { .. } => {
                 return StatusCode::Public(PublicCode::NotFound.answer());
             }
@@ -639,6 +650,7 @@ impl ErrorExt for EngineError {
         match self {
             // What the sandbox's own guest did or said, or what holds its mounts.
             EngineError::NotCapturable { reason, .. } => Some(reason.clone()),
+            EngineError::DiskVersions { what, .. } => Some(what.clone()),
             EngineError::HookAborted { reason, .. } => {
                 Some(format!("the guest's hook refused the capture: {reason}"))
             }

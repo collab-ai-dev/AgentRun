@@ -105,6 +105,6 @@ fn the_lanes_have_one_resolver_and_the_engine_reads_it() {
     assert_eq!((lanes.starts, lanes.reads), (5, 1));
     assert_eq!(
         lanes.total(),
-        lanes.reads + lanes.mutations + lanes.starts + lanes.background
+        lanes.reads + lanes.mutations + lanes.starts + lanes.background + lanes.versions
     );
 }

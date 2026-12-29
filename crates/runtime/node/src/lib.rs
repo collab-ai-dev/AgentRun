@@ -63,6 +63,10 @@ pub use engine::{
     random_bytes, scratch_mib_of,
 };
 pub use entry::claims;
+pub use entry::disk_versions::{
+    AmendVersion, IDLE_STORE, TakeTurn, TakeTurns, TakeVersion, VersionPage, VersionView,
+    WRITE_BACK_BOUND,
+};
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
 pub use entry::pushed_tools;
 pub use entry::{

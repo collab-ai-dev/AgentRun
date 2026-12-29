@@ -9,6 +9,8 @@
     clippy::derivable_impls
 )]
 
+pub mod amend_disk_version_request;
+pub use self::amend_disk_version_request::AmendDiskVersionRequest;
 pub mod application_phase;
 pub use self::application_phase::ApplicationPhase;
 pub mod application_start;
@@ -31,12 +33,26 @@ pub mod create_sandbox_request;
 pub use self::create_sandbox_request::CreateSandboxRequest;
 pub mod create_source;
 pub use self::create_source::CreateSource;
+pub mod data_disk;
+pub use self::data_disk::DataDisk;
 pub mod data_plane;
 pub use self::data_plane::DataPlane;
 pub mod delivery;
 pub use self::delivery::Delivery;
 pub mod disk_atime;
 pub use self::disk_atime::DiskAtime;
+pub mod disk_version;
+pub use self::disk_version::DiskVersion;
+pub mod disk_version_durability;
+pub use self::disk_version_durability::DiskVersionDurability;
+pub mod disk_version_page;
+pub use self::disk_version_page::DiskVersionPage;
+pub mod disk_version_rules;
+pub use self::disk_version_rules::DiskVersionRules;
+pub mod disk_version_upload_refused;
+pub use self::disk_version_upload_refused::DiskVersionUploadRefused;
+pub mod disk_versions_request;
+pub use self::disk_versions_request::DiskVersionsRequest;
 pub mod distribution_holders;
 pub use self::distribution_holders::DistributionHolders;
 pub mod distribution_level;
@@ -301,6 +317,8 @@ pub mod startup_checkpoint;
 pub use self::startup_checkpoint::StartupCheckpoint;
 pub mod startup_restore;
 pub use self::startup_restore::StartupRestore;
+pub mod take_disk_version_request;
+pub use self::take_disk_version_request::TakeDiskVersionRequest;
 pub mod tcp_readiness;
 pub use self::tcp_readiness::TcpReadiness;
 pub mod template;

@@ -67,6 +67,15 @@ pub struct LayeredMemory {
     pub runs: Option<PathBuf>,
 }
 
+/// The disk version that a boot's data disk begins as, held for the start.
+#[derive(Clone, Copy, Debug)]
+pub struct BootVersion<'a> {
+    /// The hold that keeps the version's chain while the start runs.
+    pub hold: &'a agentrun_chains::Hold,
+    /// The newest file of the chain in the hold.
+    pub head: &'a str,
+}
+
 /// A restore laid out over a checkpoint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaidOutRestore {
@@ -240,6 +249,26 @@ pub trait StartAssembly: Send + Sync {
         spec: VmSpec,
         process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError>;
+
+    /// Lays out a boot whose data disk that keeps versions begins as the version `version`
+    /// holds: the run lands where the hold is, has the version's files by links of its own and
+    /// a writer over the newest. A version that is named is the one source of that disk: a
+    /// layout that cannot read it fails, and never lays a fresh disk in its place.
+    fn lay_out_boot_from(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+        _template: &ResolvedTemplate,
+        _spec: VmSpec,
+        _process: Option<BackendId>,
+        _version: BootVersion<'_>,
+    ) -> Result<VmSpec, BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a disk that begins as a disk version, on a node that lays out no chain"
+                .to_owned(),
+            location: snafu::location!(),
+        }))
+    }
 
     /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run
     /// of `sandbox`, into the chain directory of `process` where the start took one. Where

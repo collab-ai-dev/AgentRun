@@ -810,6 +810,181 @@ paths:
         "429": {$ref: "#/components/responses/TooManyRequests"}
         "500": {$ref: "#/components/responses/ServerError"}
         "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/disk-versions:
+    post:
+      operationId: takeDiskVersion
+      summary: Take a disk version of a running sandbox
+      description: |
+        The guest writes the data disk back, the node cuts it while the guest runs on, and the answer is the disk version: the disk as it was at the cut. The guest has 60 seconds to write back; one that takes longer answers 503 and nothing was cut.
+        A repeat under the same key answers the same disk version for as long as that version stays; a new key cuts another one. Another take of the same sandbox while one runs answers 503.
+        A disk version lies on the node of its sandbox. It is safe against the loss of that node only when its `durability` is `durable`; `uploading` is as `local`. Put what belongs together, such as an agent's session record and its files, under the data disk's one path: a disk version holds that disk and nothing else.
+      security:
+        - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TakeDiskVersionRequest"}
+      responses:
+        "201":
+          description: The disk version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    get:
+      operationId: listSandboxDiskVersions
+      summary: List the disk versions of a sandbox, oldest first
+      description: |
+        A page of the sandbox's disk versions by their `sequence`, with the rules in force, the bytes the versions hold and the layers below the running disk. A sandbox that keeps no disk versions answers an empty page.
+        The cursor is the `sequence` the last page ended at, so a page goes on correctly where versions were deleted or taken in between.
+      security:
+        - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: One page.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/disk-versions/rules:
+    put:
+      operationId: putDiskVersionRules
+      summary: Replace the rules of a sandbox's disk versions
+      description: |
+        The body replaces the whole set: a rule that it leaves out is gone, and `max_bytes` left out is the size of the disks that keep versions. Versions that the new rules no longer keep are dropped after the answer.
+        A larger `max_bytes` is admitted against the room of the node and may be refused with 503; a smaller one always holds. Works on a paused sandbox too.
+      security:
+        - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionRules"}
+      responses:
+        "200":
+          description: The first page of the list under the new rules.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v1/sandboxes/{id}/disk-versions/{version}:
+    patch:
+      operationId: amendDiskVersion
+      summary: Change the labels, the hold or the end time of a disk version
+      description: |
+        Labels are added to those the version has; a field that is absent changes nothing. `expires_after_secs` counts from this call, and 0 takes the end time away.
+        A version past its end time is not there: 404.
+      security:
+        - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/DiskVersionId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AmendDiskVersionRequest"}
+      responses:
+        "200":
+          description: The disk version.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: deleteDiskVersion
+      summary: Delete a disk version
+      description: |
+        Drops the version whatever holds it: `keep`, a rule or an end time. The answer is the version as it was last. A repeat under the same key answers the same; under a new key the version is not there: 404.
+      security:
+        - {tenantBearer: []}
+      x-agentrun-callers: [tenant]
+      parameters:
+        - {$ref: "#/components/parameters/IdempotencyKey"}
+        - {$ref: "#/components/parameters/SandboxId"}
+        - {$ref: "#/components/parameters/DiskVersionId"}
+        - {$ref: "#/components/parameters/RequestId"}
+      responses:
+        "200":
+          description: The disk version as it was last.
+          headers:
+            X-AgentRun-Request-Id: {$ref: "#/components/headers/RequestId"}
+            Idempotency-Replayed: {$ref: "#/components/headers/IdempotencyReplayed"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "410": {$ref: "#/components/responses/Gone"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
   /v1/sandboxes/{id}/connect:
     post:
       operationId: issueConnectTicket
@@ -1844,6 +2019,11 @@ components:
       in: path
       required: true
       schema: {$ref: "#/components/schemas/SandboxId"}
+    DiskVersionId:
+      name: version
+      in: path
+      required: true
+      schema: {$ref: "#/components/schemas/DiskVersionId"}
     Cursor:
       name: cursor
       in: query
@@ -1954,6 +2134,15 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorBody"}
   schemas:
+    AmendDiskVersionRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        labels: {$ref: "#/components/schemas/DiskVersionLabels", description: "Added to the version's labels: a name it has takes the new value. The bound is on the result."}
+        keep: {type: boolean, description: "True: no rule drops the version. Its end time and a delete still do."}
+        durable: {type: boolean, description: "True asks for a copy that outlives the node. False is refused: a durable version ends by a delete or its end time."}
+        expires_after_secs: {type: integer, format: int64, minimum: 0, maximum: 3153600000, description: "The version ends this many seconds after the call; 0 takes its end time away."}
     ApplicationPhase: {type: string, enum: [absent, running, stopping, starting, ready, failed]}
     ApplicationStart: {type: string, enum: [restored, started, none]}
     ApplicationStatus:
@@ -2051,6 +2240,8 @@ components:
           maxItems: 8
           items: {$ref: "#/components/schemas/ToolkitMountRequest"}
         exports: {type: string, minLength: 2, maxLength: 4096, description: The export path.}
+        data_disk: {$ref: "#/components/schemas/DataDisk", description: "Only a boot takes it: a restored sandbox has the disks of its snapshot. Warm stock serves no create that names one."}
+        disk_versions: {$ref: "#/components/schemas/DiskVersionsRequest", description: "Named only with `data_disk`."}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
         source_policy:
@@ -2064,6 +2255,17 @@ components:
       discriminator:
         propertyName: kind
         mapping: {boot: "#/components/schemas/BootSource", restore: "#/components/schemas/RestoreSource"}
+    DataDisk:
+      type: object
+      additionalProperties: false
+      description: "The one disk of a sandbox that keeps disk versions: an ext4 disk of its own at `path`, beside the root. It holds the tenant's work, so a call that would lose it (a snapshot or pause that leaves it out, a template from the sandbox) is refused as `not_capturable`. Only a boot takes it."
+      required: [path, size_gib]
+      properties:
+        path: {type: string, minLength: 2, maxLength: 4096, description: "Where the guest sees the disk: absolute, and not over, under or equal to a mount, a toolkit or an export."}
+        size_gib: {type: integer, format: int32, minimum: 1, maximum: 256, description: "With `from_version`, exactly that version's size."}
+        owner: {type: string, pattern: "^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}$", description: "For a fresh disk alone: the owner of its root, a name or a uid."}
+        mode: {type: integer, format: int64, minimum: 0, maximum: 4095, description: "For a fresh disk alone: the mode of its root."}
+        from_version: {$ref: "#/components/schemas/DiskVersionId", description: "The disk begins as this disk version of the same tenant."}
     DataPlane:
       type: object
       required: [mode, endpoint, protocol]
@@ -2083,6 +2285,62 @@ components:
           description: The only control over warm stock.
     Digest: {type: string, pattern: "^sha256:[0-9a-f]{64}$"}
     DiskAtime: {type: string, enum: [noatime, relatime]}
+    DiskVersion:
+      type: object
+      required: [id, sequence, taken_at_ms, labels, keep, durability]
+      properties:
+        id: {$ref: "#/components/schemas/DiskVersionId"}
+        sequence: {type: integer, format: int64, minimum: 0, description: "The place of the version among those of its sandbox. A number is never given twice."}
+        taken_at_ms: {type: integer, format: int64, minimum: 0}
+        data_disk_bytes: {type: integer, format: int64, minimum: 1, description: "The size of the data disk in the version; absent where it has none."}
+        root_disk_bytes: {type: integer, format: int64, minimum: 1, description: "The size of the root disk in the version; absent where it has none."}
+        labels: {$ref: "#/components/schemas/DiskVersionLabels"}
+        keep: {type: boolean}
+        durability: {$ref: "#/components/schemas/DiskVersionDurability"}
+        expires_at_ms: {type: integer, format: int64, minimum: 0, description: "From this time on the version is not there."}
+        upload_refused: {$ref: "#/components/schemas/DiskVersionUploadRefused"}
+    DiskVersionDurability:
+      type: string
+      enum: [local, uploading, durable]
+      description: "`local` and `uploading` versions are lost with their node; a `durable` one is not."
+    DiskVersionId: {type: string, pattern: "^dv1-ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}-[0-9a-f]{32}$", description: "The ID of a disk version: its sandbox's ID and a UUID of its own. One spelling."}
+    DiskVersionLabels:
+      type: object
+      maxProperties: 16
+      additionalProperties: {type: string, maxLength: 128}
+      description: At most 16 labels; a name and a value are each at most 128 characters.
+    DiskVersionPage:
+      type: object
+      required: [versions, next_cursor, rules, versions_bytes, layers]
+      properties:
+        versions:
+          type: array
+          items: {$ref: "#/components/schemas/DiskVersion"}
+        next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        rules: {$ref: "#/components/schemas/DiskVersionRules"}
+        versions_bytes: {type: integer, format: int64, minimum: 0, description: "The bytes that the sandbox's disk versions hold on the node."}
+        layers: {type: integer, format: int64, minimum: 0, description: "The layers below the running disk that keeps versions."}
+    DiskVersionRules:
+      type: object
+      additionalProperties: false
+      description: "Which disk versions stay. A version stays while `keep_last_count` or `keep_last_secs` holds it, or it is marked `keep`; with neither rule every version stays until the space is needed. Over `max_bytes` the oldest versions that nothing holds go first."
+      required: []
+      properties:
+        keep_last_count: {type: integer, format: int64, minimum: 1, maximum: 4294967295, description: "The newest this many versions stay."}
+        keep_last_secs: {type: integer, format: int64, minimum: 1, description: "Versions younger than this stay."}
+        max_bytes: {type: integer, format: int64, minimum: 1, description: "The space of the versions. Absent: the size of the disks that keep versions. It is charged to the sandbox beside its disks."}
+    DiskVersionUploadRefused:
+      type: string
+      enum: [over_quota, failed]
+      description: "Why the durable copy of a version was not made: the version stays `local`."
+    DiskVersionsRequest:
+      type: object
+      additionalProperties: false
+      description: "What of the sandbox keeps disk versions beside its data disk, and by which rules."
+      required: []
+      properties:
+        root: {type: boolean, default: false, description: "Disk versions may hold the root disk too. Each take says whether it does."}
+        rules: {$ref: "#/components/schemas/DiskVersionRules"}
     DistributionHolders:
       type: object
       required: [level, nodes]
@@ -3398,6 +3656,16 @@ components:
       required: [kind]
       properties:
         kind: {type: string, enum: [startup]}
+    TakeDiskVersionRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        labels: {$ref: "#/components/schemas/DiskVersionLabels"}
+        keep: {type: boolean, default: false, description: "No rule drops the version."}
+        durable: {type: boolean, default: false, description: "Asks for a copy that outlives the node; the version is `uploading` until it is made."}
+        expires_after_secs: {type: integer, format: int64, minimum: 1, maximum: 3153600000, description: "The version ends this many seconds after it was taken."}
+        root: {type: boolean, default: false, description: "The version holds the root disk too. Only for a sandbox created with `disk_versions.root`; such a version is never durable."}
     TcpReadiness:
       type: object
       additionalProperties: false

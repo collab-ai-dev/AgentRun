@@ -36,7 +36,8 @@ fn the_defaults_are_the_documented_ones_and_valid() {
             starts: 0,
             reads: 16,
             mutations: 64,
-            background: 8
+            background: 8,
+            versions: 64,
         }
     );
     let p = node.placement;
@@ -120,6 +121,9 @@ fn every_node_bound_is_checked_at_its_edges() {
         }),
         ("node.lanes.background", |n, bad| {
             n.lanes.background = u32::from(!bad)
+        }),
+        ("node.lanes.versions", |n, bad| {
+            n.lanes.versions = u32::from(!bad)
         }),
         ("node.placement.worker_queue_capacity", |n, bad| {
             n.placement_workers = 100;

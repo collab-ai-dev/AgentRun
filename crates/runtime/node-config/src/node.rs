@@ -155,6 +155,7 @@ impl NodeSettings {
         check.at_least("node.lanes.reads", self.lanes.reads, 1);
         check.at_least("node.lanes.mutations", self.lanes.mutations, 1);
         check.at_least("node.lanes.background", self.lanes.background, 1);
+        check.at_least("node.lanes.versions", self.lanes.versions, 1);
         let p = &self.placement;
         if self.placement_workers > 0 {
             check.rule(
@@ -214,6 +215,8 @@ pub struct LaneSettings {
     pub mutations: u32,
     /// Places of the background lane.
     pub background: u32,
+    /// Places of the lane of disk versions: each take waits for its guest in one.
+    pub versions: u32,
 }
 
 impl Default for LaneSettings {
@@ -223,6 +226,7 @@ impl Default for LaneSettings {
             reads: 16,
             mutations: 64,
             background: 8,
+            versions: 64,
         }
     }
 }

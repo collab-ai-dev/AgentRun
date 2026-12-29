@@ -28,6 +28,24 @@ pub enum LaneLabel {
     Starts,
     /// Work after an answer.
     Background,
+    /// Takes of disk versions.
+    Versions,
+}
+
+/// Why a disk version left its node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum VersionDropLabel {
+    /// No rule of its sandbox held it any more.
+    Rule,
+    /// The versions were over their space.
+    Space,
+    /// Its end time passed.
+    Expired,
+    /// Its sandbox ended.
+    Ended,
+    /// Its tenant deleted it.
+    Deleted,
 }
 
 /// Why a VMM's death ended its run.
@@ -442,6 +460,14 @@ pub struct EngineMetrics {
     /// Each call's wait for its lane.
     #[metric(buckets = LANE_WAIT_EDGES)]
     pub lane_wait_seconds: Histogram<14, LaneLabel, { LaneLabel::CARDINALITY }>,
+    /// The stores of disk versions that this process has open.
+    pub disk_version_stores: Gauge,
+    /// Disk versions recorded.
+    pub disk_versions_taken_total: Counter,
+    /// Disk versions that left the node, by why: whether tenants lose versions to the space.
+    pub disk_versions_dropped_total: Counter<VersionDropLabel, { VersionDropLabel::CARDINALITY }>,
+    /// Folds that a compaction of disk versions placed.
+    pub disk_version_folds_total: Counter,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
     /// Writes of sandbox rows, by whether the roster shows them.

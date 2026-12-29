@@ -577,9 +577,12 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
         | I::RequestDeadlineExceeded
         | I::AttemptExpired => (C::Refused, N::CapacityUnavailable),
         I::AttemptCancelled | I::Cancelled => (C::Refused, N::Cancelled),
-        I::ArtifactUnavailable | I::NoWarm | I::StockHeld | I::NotHere | I::NotHeld => {
-            (C::HostFault, N::ArtifactUnavailable)
-        }
+        I::ArtifactUnavailable
+        | I::NoWarm
+        | I::StockHeld
+        | I::NotHere
+        | I::NotHeld
+        | I::DiskVersionNotFound => (C::HostFault, N::ArtifactUnavailable),
         I::RemoteUnavailable => (C::HostFault, N::RemoteUnavailable),
         I::NetworkUnavailable => (C::HostFault, N::NetworkUnavailable),
         I::BackingFailed => (C::HostFault, N::BackingFailed),

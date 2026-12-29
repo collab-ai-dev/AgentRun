@@ -433,6 +433,10 @@ still short is left, however cold. A pass:
 qualifies when its sandbox is paused with no archive, its archive target is `none`, and no other
 sandbox names it. The sandbox ends with `end_reason: disk_pressure`.
 
+The disk versions of such a sandbox end with it, in the same pass, and they weigh in its order: each file of its
+version store counts once, also one that its checkpoint's hold links, and not one that the store of another sandbox
+links too ([node/disks/versions.md](versions.md#the-calls-of-one-sandbox)).
+
 A pass counts a checkpoint as what its deletion frees at once: the allocated bytes of the files that
 no other name links, and of the sealed deltas only it holds. A standalone node runs step 1 only, which finds nothing to
 bring forward, and deletes nothing. The bounds per pass are design goals, not measured.

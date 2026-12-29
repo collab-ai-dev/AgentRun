@@ -147,6 +147,7 @@ impl<D: Driver + 'static> Engine<D> {
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Snapshot)?;
         check_run(&entry, mutation.run)?;
+        crate::entry::versioned::keeps_the_disk(&entry, capture, false)?;
         core.admit_capture_disk("a snapshot", sandbox, entry.record.execution_generation)?;
         if let Err(reason) = core.mounts.capturable(sandbox, capture) {
             return NotCapturableSnafu { sandbox, reason }.fail();

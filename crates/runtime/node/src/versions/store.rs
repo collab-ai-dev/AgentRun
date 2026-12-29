@@ -302,6 +302,11 @@ impl VersionStore {
         self.versions.iter().find(|version| version.id == id)
     }
 
+    /// The base that the versions of `disk` stand on; none before its first version.
+    pub fn base_of(&self, disk: Disk) -> Option<&BaseIdentity> {
+        self.bases.get(&disk).map(|base| &base.base)
+    }
+
     /// The first sequence number that no version ever had.
     pub fn next_sequence(&self) -> u64 {
         self.next

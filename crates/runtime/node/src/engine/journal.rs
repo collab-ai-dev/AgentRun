@@ -81,9 +81,57 @@ pub struct ArchivePlan {
 pub struct RootfsSection {
     /// The writable disk charged, in MiB.
     pub disk_mib: u64,
-    /// What the row's scratch disks are charged beside it, in MiB; 0 where it has none.
+    /// What stands beside the root is charged, in MiB: the row's scratch disks and the space
+    /// of its disk versions; 0 where it has neither.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub scratch_mib: u64,
+}
+
+/// The `disk_versions` section the engine writes: what the sandbox keeps versions of. It is in
+/// the row, so it is there before the first version and while the sandbox is paused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskVersionsSection {
+    /// The data disk that keeps versions; none where versions have the root alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<VersionedDisk>,
+    /// Versions may have the root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
+    /// The rules in force.
+    #[serde(default)]
+    pub rules: agentrun_domain::VersionRules,
+}
+
+/// The data disk of a sandbox that keeps versions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionedDisk {
+    /// The name of its mount.
+    pub mount: String,
+    /// Its size, in bytes.
+    pub size_bytes: u64,
+    /// The version that the disk began as: the sandbox is a clone, and its first version
+    /// writes down which files it began with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<agentrun_identity::DiskVersionId>,
+}
+
+impl DiskVersionsSection {
+    /// The size of the disks that keep versions, in bytes: the space of the versions where the
+    /// rules name none.
+    pub fn disks_bytes(&self, root_bytes: u64) -> u64 {
+        let data = self.data.as_ref().map_or(0, |disk| disk.size_bytes);
+        data.saturating_add(if self.root { root_bytes } else { 0 })
+    }
+
+    /// What the sandbox keeps versions of, as a capture is judged by.
+    pub fn kept(&self) -> agentrun_mounts::KeptVersions {
+        agentrun_mounts::KeptVersions {
+            data_disk: self.data.is_some(),
+            root: self.root,
+        }
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -247,6 +295,14 @@ pub enum OperationRequest {
     TemplatePublish,
     /// A take of warm stock, recorded only where it failed and its stock is gone with it.
     Take,
+    /// A disk version that is recorded, amended or deleted, or new rules of them. A take keeps
+    /// the ID that it minted for its attempt: its row is open from before the cut to after the
+    /// record, and a start that finds it open asks the store for that ID.
+    DiskVersion {
+        /// The version; none for new rules.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<agentrun_identity::DiskVersionId>,
+    },
     /// A live network policy update: the admission it replaces and its replacement.
     NetworkPolicy {
         /// The binding revision it moves to.
@@ -281,6 +337,7 @@ impl OperationRequest {
             OperationRequest::TemplatePublish => OperationKind::TemplatePublish,
             OperationRequest::Take => OperationKind::Take,
             OperationRequest::NetworkPolicy { .. } => OperationKind::NetworkPolicy,
+            OperationRequest::DiskVersion { .. } => OperationKind::DiskVersion,
         }
     }
 

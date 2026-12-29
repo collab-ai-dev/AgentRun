@@ -284,6 +284,9 @@ pub struct SandboxRecord {
     /// What the sandbox is to the node; none for a tenant's sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<SandboxRole>,
+    /// What the sandbox keeps disk versions of, and by which rules; none where it keeps none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_versions: Option<Section>,
 }
 
 impl SandboxRecord {

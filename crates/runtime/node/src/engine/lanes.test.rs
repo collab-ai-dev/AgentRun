@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
+use crate::metrics::{LaneLabel, METRICS};
 use crate::settings::LaneBounds;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12,6 +13,7 @@ async fn a_lane_runs_at_most_its_bound_at_once() {
         mutations: 2,
         starts: 3,
         background: 1,
+        versions: 1,
     }));
     let running = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -59,6 +61,7 @@ async fn a_closed_lane_counts_its_calls_in_flight_until_they_return() {
         mutations: 1,
         starts: 1,
         background: 1,
+        versions: 1,
     }));
     assert_eq!(lanes.busy(), 0);
     let (entered, running) = std::sync::mpsc::channel();
@@ -87,4 +90,87 @@ async fn a_closed_lane_counts_its_calls_in_flight_until_they_return() {
     release.send(()).unwrap();
     call.await.unwrap().unwrap();
     assert_eq!(lanes.busy(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_of_a_version_holds_no_place_of_a_kill() {
+    let lanes = Arc::new(Lanes::new(LaneBounds {
+        reads: 1,
+        mutations: 1,
+        starts: 1,
+        background: 1,
+        versions: 1,
+    }));
+    let (entered, running) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let take = {
+        let lanes = Arc::clone(&lanes);
+        tokio::spawn(async move {
+            lanes
+                .run(LaneKind::Versions, move || {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                })
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || running.recv().unwrap())
+        .await
+        .unwrap();
+    // The take waits for its guest: a kill runs beside it.
+    lanes.run(LaneKind::Mutations, || ()).await.unwrap();
+    release.send(()).unwrap();
+    take.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_goes_and_a_call_that_panics_leave_no_gauge_up() {
+    let lanes = Arc::new(Lanes::new(LaneBounds {
+        reads: 1,
+        mutations: 1,
+        starts: 1,
+        background: 1,
+        versions: 1,
+    }));
+    // The gauges are the process's: no other test of the crate runs a call in this lane.
+    let label = LaneLabel::Background;
+    let (entered, running) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let lanes = Arc::clone(&lanes);
+        tokio::spawn(async move {
+            lanes
+                .run(LaneKind::Background, move || {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                })
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || running.recv().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(METRICS.lane_running.get(label), 1);
+    // A caller waits for the one place and goes away.
+    let waiter = {
+        let lanes = Arc::clone(&lanes);
+        tokio::spawn(async move { lanes.run(LaneKind::Background, || ()).await })
+    };
+    while METRICS.lane_waiting.get(label) == 0 {
+        tokio::task::yield_now().await;
+    }
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert_eq!(METRICS.lane_waiting.get(label), 0);
+    release.send(()).unwrap();
+    holder.await.unwrap().unwrap();
+    // A call that panics gives its place and its count back.
+    let panicked = lanes
+        .run(LaneKind::Background, || -> () {
+            panic!("a call of the test")
+        })
+        .await;
+    assert!(panicked.is_err());
+    assert_eq!(METRICS.lane_running.get(label), 0);
+    lanes.run(LaneKind::Background, || ()).await.unwrap();
 }

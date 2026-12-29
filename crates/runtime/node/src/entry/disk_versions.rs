@@ -1,0 +1,1374 @@
+//! Disk versions of a sandbox: one recorded while its guest runs on, the list, the rules, an
+//! amend and a delete, the compaction that follows each of them, and the sweep.
+//!
+//! A version is recorded in this order: the guest writes the disk back with no lock held; then,
+//! under the sandbox's lock, the journal's row is opened with a new ID for the version, the
+//! disk is cut, the store records the version, and the row is closed with the answer. The row
+//! is closed, or removed, before the lock is let go. A process that died in between left an
+//! open row: the next one closes it where the store has the version, and removes it where not.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_chains::cut::Drive;
+use agentrun_chains::versions::{
+    SourceRules, VersionSource, base_identity, release_replaced, stand_on_store,
+};
+use agentrun_chains::{DeltaRoot, VmDir};
+use agentrun_domain::VersionRules;
+use agentrun_error::{BoxError, InternalCode};
+use agentrun_identity::{DiskVersionId, OperationId, SandboxId, Uuid};
+use agentrun_node_store::{NodeState, OperationEntry, SandboxEntry, WriterUse};
+use agentrun_vmm_driver::{CutBase, DiskCut, DiskCutRequest, Driver};
+use agentrun_vmm_ir::DriveRole;
+use ahash::AHashSet;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use snafu::{IntoError, ResultExt};
+
+use crate::engine::journal::section;
+use crate::engine::{
+    Access, Core, DiskVersionsSection, Engine, OperationRequest, RootfsSection, SandboxGuard,
+    applied, begin, replay,
+};
+use crate::entry::versioned::section_of;
+use crate::entry::{Mutation, live_row};
+use crate::error::{DiskVersionsSnafu, EngineError, Result, StoreSnafu};
+use crate::subsystems::GuestError;
+use crate::versions::{
+    Disk, Durability, Placement, Policy, Shared, Take, TakeCut, UploadRefused, VersionError,
+    VersionRecord, VersionStore, compact, unlink,
+};
+
+/// The one end of the guest's part of a take, however many disks are written back and whatever
+/// the guest sends meanwhile.
+pub const WRITE_BACK_BOUND: Duration = Duration::from_secs(60);
+
+/// After how long without a call the object of a store leaves the memory. The files stay.
+pub const IDLE_STORE: Duration = Duration::from_secs(600);
+
+/// A take of a version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakeVersion {
+    /// The mutation: its operation is the caller's key, and its digest is of what it asked.
+    pub mutation: Mutation,
+    /// The tenant's labels.
+    pub labels: BTreeMap<String, String>,
+    /// Whether the version is marked to keep.
+    pub keep: bool,
+    /// Whether it is to go to the origin.
+    pub durable: bool,
+    /// After how many seconds it ends.
+    pub expires_after_secs: Option<u64>,
+    /// Whether it has the root disk too.
+    pub root: bool,
+}
+
+/// What changes of a version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmendVersion {
+    /// The mutation.
+    pub mutation: Mutation,
+    /// Labels to add; the bound is on the union.
+    pub labels: BTreeMap<String, String>,
+    /// Sets or ends the mark to keep.
+    pub keep: Option<bool>,
+    /// `true` sends it to the origin. `false` is refused: a durable version ends by a delete
+    /// or by a time.
+    pub durable: Option<bool>,
+    /// A new end, counted from now; 0 takes the end away.
+    pub expires_after_secs: Option<u64>,
+}
+
+/// A version as a call answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionView {
+    /// Its ID.
+    pub id: DiskVersionId,
+    /// Its place in the list of its sandbox.
+    pub sequence: u64,
+    /// When it was taken.
+    pub taken_at_ms: u64,
+    /// The size of its data disk; none where it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_disk_bytes: Option<u64>,
+    /// The size of its root disk; none where it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_disk_bytes: Option<u64>,
+    /// The tenant's labels.
+    pub labels: BTreeMap<String, String>,
+    /// Whether it is marked to keep.
+    pub keep: bool,
+    /// Where it is kept: `local`, `uploading` or `durable`. Only a durable version is safe
+    /// against the loss of its node.
+    pub durability: String,
+    /// When it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// Why it is local though it was to be durable: `over_quota` or `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_refused: Option<String>,
+}
+
+impl VersionView {
+    /// The view of a record.
+    pub fn of(record: &VersionRecord) -> Self {
+        let size = |disk: Disk| record.cuts.get(&disk).map(|cut| cut.size_bytes);
+        VersionView {
+            id: record.id,
+            sequence: record.sequence,
+            taken_at_ms: record.taken_at_ms,
+            data_disk_bytes: size(Disk::Data),
+            root_disk_bytes: size(Disk::Root),
+            labels: record.labels.clone(),
+            keep: record.keep,
+            durability: match record.durability {
+                Durability::Local {} => "local",
+                Durability::Uploading {} => "uploading",
+                Durability::Durable { .. } => "durable",
+            }
+            .to_owned(),
+            expires_at_ms: record.expires_at_ms,
+            upload_refused: record.upload_refused.map(|why| {
+                match why {
+                    UploadRefused::OverQuota => "over_quota",
+                    UploadRefused::Failed => "failed",
+                }
+                .to_owned()
+            }),
+        }
+    }
+}
+
+/// One page of a sandbox's versions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionPage {
+    /// The versions, oldest first.
+    pub versions: Vec<VersionView>,
+    /// The cursor of the next page: the sequence number of the last version of this one; none
+    /// where no more follow.
+    pub next_cursor: Option<u64>,
+    /// The rules in force.
+    pub rules: VersionRules,
+    /// What all versions take beside the disks themselves.
+    pub versions_bytes: u64,
+    /// The files of the newest chain of the data disk.
+    pub layers: u32,
+}
+
+/// The takes that run: one of a sandbox at a time.
+#[derive(Debug, Default)]
+pub struct TakeTurns {
+    running: Mutex<AHashSet<SandboxId>>,
+}
+
+/// The turn of one take; it is given back when this goes.
+#[derive(Debug)]
+pub struct TakeTurn<'a> {
+    turns: &'a TakeTurns,
+    sandbox: SandboxId,
+}
+
+impl TakeTurns {
+    /// The turn of a take of `sandbox`; none while another one runs.
+    pub fn enter(&self, sandbox: SandboxId) -> Option<TakeTurn<'_>> {
+        // The turn is made only where it was taken: one that is made and dropped would give
+        // back the turn of the take that runs.
+        let taken = self.running.lock().insert(sandbox);
+        taken.then(|| TakeTurn {
+            turns: self,
+            sandbox,
+        })
+    }
+
+    /// How many takes run.
+    pub fn running(&self) -> usize {
+        self.running.lock().len()
+    }
+}
+
+impl Drop for TakeTurn<'_> {
+    fn drop(&mut self) {
+        self.turns.running.lock().remove(&self.sandbox);
+    }
+}
+
+/// What a store's policy is by the rules of a row.
+pub(crate) fn policy_of(kept: &DiskVersionsSection, root_bytes: u64) -> Policy {
+    Policy {
+        call: SourceRules {
+            last: kept.rules.keep_last_count,
+            within_ms: kept
+                .rules
+                .keep_last_secs
+                .map(|secs| secs.saturating_mul(1_000)),
+        },
+        schedule: SourceRules::default(),
+        max_bytes: kept.rules.space_bytes(kept.disks_bytes(root_bytes)),
+    }
+}
+
+fn refusal(code: InternalCode, what: impl Into<String>) -> EngineError {
+    DiskVersionsSnafu {
+        code,
+        what: what.into(),
+    }
+    .build()
+}
+
+/// A refusal that the same call meets no more a moment later.
+fn busy(what: impl Into<String>) -> EngineError {
+    refusal(InternalCode::CapacityUnavailable, what)
+}
+
+/// A refusal that only a change of the sandbox ends.
+fn conflict(what: impl Into<String>) -> EngineError {
+    refusal(InternalCode::Conflict, what)
+}
+
+fn not_found(version: DiskVersionId) -> EngineError {
+    refusal(
+        InternalCode::DiskVersionNotFound,
+        format!("disk version {version} is not on this node"),
+    )
+}
+
+/// The engine's error of a store's.
+fn store_error(what: &'static str, error: VersionError) -> EngineError {
+    match &error {
+        VersionError::NotFound { id, .. } => not_found(*id),
+        VersionError::Over { .. } => conflict(error.to_string()),
+        VersionError::Invalid { .. } => EngineError::invalid(error.to_string()),
+        _ => crate::error::SubsystemSnafu {
+            subsystem: "version store",
+            what,
+        }
+        .into_error(BoxError::new(error)),
+    }
+}
+
+/// The running data disk that keeps versions: its drive in the VM's chain directory.
+pub(crate) struct RunningDisk {
+    pub(crate) index: usize,
+    pub(crate) drive: Drive,
+    pub(crate) dir: PathBuf,
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// The delta root that has the store of `sandbox`; none where it has none.
+    fn store_root(&self, sandbox: SandboxId) -> Option<&DeltaRoot> {
+        let name = sandbox.to_string();
+        self.shards.roots().find(|root| {
+            root.path()
+                .join(agentrun_chains::versions::VERSIONS_DIR)
+                .join(&name)
+                .is_dir()
+        })
+    }
+
+    /// The store of the row's sandbox: opened where no call opened it before, and made under
+    /// `make` where the sandbox has none.
+    fn version_store(
+        &self,
+        entry: &SandboxEntry,
+        kept: &DiskVersionsSection,
+        make: Option<&DeltaRoot>,
+    ) -> Result<Option<Shared>> {
+        let sandbox = entry.sandbox_id;
+        let root_bytes = crate::engine::disk_mib_of(&entry.record).saturating_mul(1 << 20);
+        let policy = policy_of(kept, root_bytes);
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        self.stores
+            .get(sandbox, now, || match self.store_root(sandbox).or(make) {
+                Some(root) => VersionStore::open(root, sandbox, policy, make.is_some()),
+                None => Ok(None),
+            })
+            .map_err(|error| store_error("open the store", error))
+    }
+
+    /// The data disk that keeps versions of the running VM of `sandbox`.
+    pub(crate) fn running_disk(&self, sandbox: SandboxId) -> Option<RunningDisk> {
+        let description = self
+            .live
+            .with(&sandbox, |live| self.driver.vm_description(&live.vm))??;
+        let layout = description.layout();
+        let position = (description.spec().data_disks)
+            .iter()
+            .position(|disk| disk.keeps_versions)?;
+        let slot = layout.drive(DriveRole::DataDisk { position })?;
+        let dir = slot.path.as_path().parent()?.to_path_buf();
+        let index = u32::try_from(slot.index).ok()?;
+        let vm = VmDir::at(&dir);
+        let link = vm.file(&format!("d{index}"));
+        Some(RunningDisk {
+            index: slot.index,
+            drive: Drive::new(vm, index, &link),
+            dir,
+        })
+    }
+
+    /// Whether an operation of `sandbox` is open in the journal.
+    fn has_open_operation(&self, sandbox: SandboxId) -> Result<bool> {
+        let open = (self.store.shard_for(&sandbox).journal())
+            .in_flight()
+            .context(StoreSnafu)?;
+        Ok(open.iter().any(|entry| entry.record.sandbox_id == sandbox))
+    }
+
+    fn drop_operation(&self, sandbox: SandboxId, operation: &OperationId) {
+        let removed = self
+            .store
+            .shard_for(&sandbox)
+            .write(WriterUse::Step, |txn| txn.delete_operation(operation));
+        if let Err(error) = removed {
+            tracing::warn!(%sandbox, %operation, %error, "the row of a disk version that was not recorded stays open; the next start removes it");
+        }
+    }
+}
+
+/// The replay of a journaled call of this module: its answer where it applied.
+fn replayed<T: serde::de::DeserializeOwned>(
+    entry: &OperationEntry,
+    mutation: &Mutation,
+) -> Result<T> {
+    if entry.record.digest != Some(mutation.digest) {
+        return Err(EngineError::IdempotencyConflict {
+            operation: mutation.operation_id,
+            location: snafu::location!(),
+        });
+    }
+    if entry.in_flight() {
+        return Err(busy(
+            "the disk version of this key is being taken: send the same key again",
+        ));
+    }
+    let answer = replay(entry)?.ok_or_else(|| {
+        EngineError::ambiguous("an applied operation of disk versions with no answer")
+    })?;
+    serde_json::from_value(answer).map_err(|error| {
+        EngineError::ambiguous(format!(
+            "the answer of an operation of disk versions: {error}"
+        ))
+    })
+}
+
+fn guest_refusal(disk: &str, error: &GuestError) -> EngineError {
+    match error {
+        GuestError::Unanswered { reason } => busy(format!(
+            "the guest did not write the disk {disk} back in time: {reason}; nothing was cut"
+        )),
+        GuestError::Cancelled => busy("the write-back of the disk was cancelled"),
+        GuestError::Unsupported { reason } => conflict(format!(
+            "the guest's agent is too old to write a disk back: {reason}"
+        )),
+        GuestError::Disqualified { .. } | GuestError::Failed { .. } => conflict(format!(
+            "the guest refuses to write the disk {disk} back: {error}"
+        )),
+    }
+}
+
+/// The data disk of a version, held for one start from before the run has a directory until it
+/// has its links.
+pub(crate) struct HeldOrigin {
+    held: crate::versions::CheckedOut,
+    store: Shared,
+}
+
+impl HeldOrigin {
+    /// What the layout of the run reads the disk from.
+    pub(crate) fn source(&self) -> crate::subsystems::BootVersion<'_> {
+        crate::subsystems::BootVersion {
+            hold: &self.held.hold,
+            head: &self.held.head,
+        }
+    }
+
+    /// Lets the hold go: the run has its links, or the start failed. Where the start built the
+    /// chain's index, the store takes it over first, and the next start finds it.
+    pub(crate) fn done(self, laid: bool) {
+        if laid && let Err(error) = self.store.lock().adopt_index(&self.held) {
+            tracing::debug!(%error, "the index a start built stays out of its store; the next start builds one");
+        }
+        if let Err(error) = self.held.release() {
+            tracing::warn!(%error, "the hold of a start stays; the sweep of holds takes it");
+        }
+    }
+}
+
+/// Whether the data disk of `sandbox` began as a version of another sandbox.
+fn began_as_version<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> bool {
+    core.row(&sandbox)
+        .and_then(|entry| section_of(&entry.record).ok().flatten())
+        .and_then(|kept| kept.data)
+        .is_some_and(|disk| disk.origin.is_some())
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// The store that has `version`: its sandbox's, which may have no living row any more.
+    fn store_of_version(&self, version: DiskVersionId) -> Result<Shared> {
+        let sandbox = version.sandbox();
+        let policy = match self.row_any(&sandbox)? {
+            Some(entry) => section_of(&entry.record)?.map(|kept| {
+                let root = crate::engine::disk_mib_of(&entry.record).saturating_mul(1 << 20);
+                policy_of(&kept, root)
+            }),
+            None => None,
+        };
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        self.stores
+            .get(sandbox, now, || match self.store_root(sandbox) {
+                Some(root) => VersionStore::open(root, sandbox, policy.unwrap_or_default(), false),
+                None => Ok(None),
+            })
+            .map_err(|error| store_error("open the store", error))?
+            .ok_or_else(|| not_found(version))
+    }
+
+    /// The store of a version that a start of `sandbox` may begin a data disk of `size_bytes`
+    /// as. Another tenant's version, one that ended, and one of a sandbox that ended are not
+    /// here; another size is refused with the right one.
+    fn origin_store(
+        &self,
+        sandbox: SandboxId,
+        version: DiskVersionId,
+        size_bytes: u64,
+    ) -> Result<Shared> {
+        // By the tenant in the ID, before the store of that sandbox is opened.
+        if version.sandbox().tenant() != sandbox.tenant() || self.row(&version.sandbox()).is_none()
+        {
+            return Err(not_found(version));
+        }
+        let store = self.store_of_version(version)?;
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        let cut_bytes = {
+            let store = store.lock();
+            store
+                .version(version)
+                .filter(|record| record.expires_at_ms.is_none_or(|at| at > now))
+                .and_then(|record| record.cuts.get(&Disk::Data))
+                .map(|cut| cut.size_bytes)
+        };
+        match cut_bytes {
+            None => Err(not_found(version)),
+            Some(bytes) if bytes != size_bytes => Err(EngineError::invalid(format!(
+                "disk version {version} is of a data disk of {} GiB: a disk that begins as it                  has that size",
+                bytes >> 30
+            ))),
+            Some(_) => Ok(store),
+        }
+    }
+
+    /// Checks the version that a boot's data disk begins as, before the sandbox has a row.
+    pub(crate) fn check_origin(
+        &self,
+        sandbox: SandboxId,
+        version: DiskVersionId,
+        size_bytes: u64,
+    ) -> Result<()> {
+        self.origin_store(sandbox, version, size_bytes).map(|_| ())
+    }
+
+    /// Holds the version that the data disk of the row begins as, for the start `operation`,
+    /// whose disk stands on the base `base`: none where it begins fresh. From here until
+    /// [`HeldOrigin::done`] nothing takes a file of the version away. A base that was made
+    /// again since the version was cut is refused: the version reads another one.
+    pub(crate) fn hold_origin(
+        &self,
+        sandbox: SandboxId,
+        kept: Option<&DiskVersionsSection>,
+        base: Option<&Path>,
+        operation: OperationId,
+    ) -> Result<Option<HeldOrigin>> {
+        let Some(disk) = kept.and_then(|kept| kept.data.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(version) = disk.origin else {
+            return Ok(None);
+        };
+        let base = base.ok_or_else(|| {
+            EngineError::invalid("a disk that begins as a version, in a VM with no such disk")
+        })?;
+        let store = self.origin_store(sandbox, version, disk.size_bytes)?;
+        let base = base_identity(base).map_err(|source| EngineError::Chain {
+            what: "name the base of the data disk".to_owned(),
+            source,
+            location: snafu::location!(),
+        })?;
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        let mut held = {
+            let store = store.lock();
+            if store.base_of(Disk::Data).is_some_and(|ours| *ours != base) {
+                return Err(conflict(format!(
+                    "disk version {version} stands on a base of this node that was made again                      since: no disk begins as it here"
+                )));
+            }
+            store
+                .check_out(version, Disk::Data, &base, &operation.to_string(), now)
+                .map_err(|error| store_error("hold a version for a start", error))?
+        };
+        // The index is built with no lock of the store: it reads the maps of every file.
+        if !held.indexed
+            && let Err(error) = held.ensure_index()
+        {
+            let _ = held.release();
+            return Err(store_error("build the index of a held version", error));
+        }
+        Ok(Some(HeldOrigin { held, store }))
+    }
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// The takes that run, for the caller that bounds them before it enters.
+    pub fn take_turns(&self) -> &TakeTurns {
+        &self.core.take_turns
+    }
+
+    /// Records a version of the disks of a running sandbox while its guest runs on. The answer
+    /// waits for no queue and no origin; the same key answers the same version for as long as
+    /// the journal keeps it.
+    pub fn take_disk_version(&self, sandbox: SandboxId, take: TakeVersion) -> Result<VersionView> {
+        let core = &self.core;
+        core.check_alive()?;
+        let mutation = take.mutation;
+        let operation = mutation.operation_id;
+        agentrun_domain::check_version_labels(&take.labels)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        let now = u64::try_from(core.now_ms()).unwrap_or(0);
+        let expires_at_ms = take
+            .expires_after_secs
+            .map(|secs| agentrun_domain::version_expiry_ms(now, secs))
+            .transpose()
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        if let Some(entry) = core.operation(&sandbox, &operation)? {
+            return replayed(&entry, &mutation);
+        }
+        let Some(_turn) = core.take_turns.enter(sandbox) else {
+            return Err(busy(
+                "another version of the sandbox is being taken: take this one again",
+            ));
+        };
+        // Once more with the turn: the call that had it may have been this key's.
+        if let Some(entry) = core.operation(&sandbox, &operation)? {
+            return replayed(&entry, &mutation);
+        }
+
+        // With no lock: what the sandbox is, and the guest's part.
+        let entry = live_row(core, sandbox)?;
+        let Some(kept) = section_of(&entry.record)? else {
+            return Err(conflict(format!(
+                "sandbox {sandbox} keeps no disk versions: its create named none"
+            )));
+        };
+        if entry.state == NodeState::Paused {
+            return Err(conflict(format!(
+                "sandbox {sandbox} is paused: a version is taken of a running sandbox"
+            )));
+        }
+        crate::entry::check_accepts(&entry, crate::entry::Command::Snapshot)?;
+        crate::entry::check_run(&entry, mutation.run)?;
+        let Some(filed) = core.live.filed(&sandbox) else {
+            return Err(EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            )));
+        };
+        if take.root && !kept.root {
+            return Err(conflict(format!(
+                "sandbox {sandbox}: versions of the root disk were not asked for at its create"
+            )));
+        }
+        let Some(data) = kept.data.as_ref().filter(|_| !take.root) else {
+            return Err(conflict("a version of the root disk is not taken here"));
+        };
+        if take.durable {
+            return Err(conflict(
+                "a durable disk version needs an origin, and this node has none for versions",
+            ));
+        }
+        let Some(disk) = core.running_disk(sandbox) else {
+            return Err(EngineError::recovering(format!(
+                "sandbox {sandbox}: the node cannot name the drive of its data disk"
+            )));
+        };
+        let root = core.root_of_path(&disk.dir).clone();
+        let Some(store) = core.version_store(&entry, &kept, Some(&root))? else {
+            return Err(EngineError::ambiguous("a version store that was not made"));
+        };
+        (store.lock().check_room()).map_err(|error| store_error("check its space", error))?;
+        let Some(target) = core.target(&entry, filed.0, filed.1) else {
+            return Err(EngineError::invalid("a running row names no execution"));
+        };
+        let wrote = Instant::now();
+        core.guest
+            .write_back_block(
+                &target,
+                &format!("{operation}"),
+                &data.mount,
+                wrote + WRITE_BACK_BOUND,
+            )
+            .map_err(|error| guest_refusal(&data.mount, &error))?;
+        let write_back = wrote.elapsed();
+
+        // Under the sandbox's lock: the same VM still, the row, the cut, the record, the row.
+        let locked = Instant::now();
+        let lock = core.lock(sandbox, Access::Mutate)?;
+        let entry = live_row(core, sandbox)?;
+        if entry.state != NodeState::Running || core.live.filed(&sandbox) != Some(filed) {
+            return Err(conflict(format!(
+                "sandbox {sandbox} was paused or started again while its guest wrote the disk \
+                 back: take the version again"
+            )));
+        }
+        if core.has_open_operation(sandbox)? {
+            return Err(busy(format!(
+                "an operation of sandbox {sandbox} is not settled: take the version again"
+            )));
+        }
+        core.admit_capture_disk("a disk version", sandbox, filed.1)?;
+        let id = DiskVersionId::new(sandbox, Uuid::now_v7());
+        let request = OperationRequest::DiskVersion { version: Some(id) };
+        let draft = begin(operation, sandbox, &request, Some(mutation.digest))?;
+        let begun = core.journal(WriterUse::Step, &draft, None)?;
+        if begun.is_replay() {
+            return replayed(begun.entry(), &mutation);
+        }
+        let journaled = locked.elapsed();
+        let recorded =
+            self.cut_and_record(sandbox, operation, id, &disk, &store, &take, expires_at_ms);
+        let record = match recorded {
+            Ok(record) => record,
+            Err(error) => {
+                core.drop_operation(sandbox, &operation);
+                return Err(error);
+            }
+        };
+        let view = VersionView::of(&record);
+        let answer = serde_json::to_value(&view)
+            .map_err(|error| EngineError::ambiguous(format!("a version's answer: {error}")))?;
+        let done = applied(&draft, Some(answer), core.now_ms());
+        // The version stands whatever this write answers: the same key finds its row open, and
+        // the next start closes it with the version.
+        core.commit(&operation, WriterUse::Step, sandbox, None, &[done], None)?;
+        let held = locked.elapsed();
+        drop(lock);
+        tracing::info!(
+            %sandbox,
+            version = %id,
+            sequence = record.sequence,
+            write_back_ms = write_back.as_millis() as u64,
+            journal_ms = journaled.as_millis() as u64,
+            lock_ms = held.as_millis() as u64,
+            "a disk version is recorded"
+        );
+        crate::metrics::METRICS.disk_versions_taken_total.inc();
+        // The index of the VM's own chain, and then the compaction, whose fold changes the
+        // numbers in that index. A failure only warns: the next cut makes it.
+        crate::entry::publish_template::index_cut(core, sandbox, operation);
+        self.queue_compaction(sandbox);
+        Ok(view)
+    }
+
+    /// Steps 12 and 13 of a take, under the sandbox's lock: the cut and the record.
+    #[allow(clippy::too_many_arguments)]
+    fn cut_and_record(
+        &self,
+        sandbox: SandboxId,
+        operation: OperationId,
+        id: DiskVersionId,
+        disk: &RunningDisk,
+        store: &Shared,
+        take: &TakeVersion,
+        expires_at_ms: Option<u64>,
+    ) -> Result<VersionRecord> {
+        let core = &self.core;
+        let index = u32::try_from(disk.index).unwrap_or(u32::MAX);
+        // The name is of the version's ID, which is never given twice.
+        let sealed = agentrun_chains::names::sealed_name(&format!("dv-{}", id.uuid()), index, None);
+        let cuts = [DiskCutRequest {
+            drive: disk.index,
+            sealed,
+        }];
+        let cut: DiskCut = core
+            .live
+            .with(&sandbox, |live| {
+                core.driver.cut_disks(operation, &live.vm, &cuts)
+            })
+            .ok_or_else(|| {
+                EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
+            })?
+            .map_err(|source| EngineError::Driver {
+                operation: "cut the data disk",
+                source,
+                location: snafu::location!(),
+            })?
+            .into_iter()
+            .next()
+            .ok_or_else(|| EngineError::ambiguous("a cut that answered no disk"))?;
+        let head = (cut.sealed.as_path().file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| EngineError::ambiguous("a cut that names no sealed file"))?;
+        let base_file: Option<&Path> = match &cut.base {
+            CutBase::File(path) => Some(path.as_path()),
+            CutBase::Device(_) => None,
+        };
+        let Some(base_file) = base_file else {
+            store.lock().note_cut(Disk::Data, &head);
+            return Err(conflict("a data disk over a device keeps no versions"));
+        };
+        let recorded = base_identity(base_file)
+            .map_err(|source| EngineError::Chain {
+                what: "name the base of the data disk".to_owned(),
+                source,
+                location: snafu::location!(),
+            })
+            .and_then(|base| {
+                let cut = TakeCut {
+                    dir: &disk.dir,
+                    head: &head,
+                    size_bytes: cut.size_bytes,
+                    base,
+                    base_file: Some(base_file),
+                    readers: 0,
+                    began_as_version: began_as_version(core, sandbox),
+                };
+                let now = u64::try_from(core.now_ms()).unwrap_or(0);
+                (store.lock())
+                    .take(&Take {
+                        id,
+                        cuts: BTreeMap::from([(Disk::Data, cut)]),
+                        source: VersionSource::Call,
+                        labels: take.labels.clone(),
+                        keep: take.keep,
+                        expires_at_ms,
+                        durable: take.durable,
+                        now_ms: now,
+                    })
+                    .map_err(|error| store_error("record a version", error))
+            });
+        if recorded.is_err() {
+            // The cut stands and loses nothing: the next version is cut over it.
+            store.lock().note_cut(Disk::Data, &head);
+        }
+        recorded
+    }
+
+    /// One page of the versions of a sandbox, oldest first, after the version of the sequence
+    /// number `cursor`, which need not exist any more. It works while the sandbox is paused.
+    pub fn disk_versions(
+        &self,
+        sandbox: SandboxId,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> Result<VersionPage> {
+        let core = &self.core;
+        core.check_alive()?;
+        let entry = live_row(core, sandbox)?;
+        self.page(&entry, cursor, limit)
+    }
+
+    fn page(&self, entry: &SandboxEntry, cursor: Option<u64>, limit: u32) -> Result<VersionPage> {
+        let core = &self.core;
+        let kept = section_of(&entry.record)?;
+        let rules = kept.as_ref().map(|kept| kept.rules).unwrap_or_default();
+        let empty = VersionPage {
+            versions: Vec::new(),
+            next_cursor: None,
+            rules,
+            versions_bytes: 0,
+            layers: 0,
+        };
+        let Some(kept) = kept else {
+            return Ok(empty);
+        };
+        let Some(store) = core.version_store(entry, &kept, None)? else {
+            return Ok(empty);
+        };
+        let now = u64::try_from(core.now_ms()).unwrap_or(0);
+        let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        let store = store.lock();
+        let mut after = (store.versions().iter())
+            .filter(|version| cursor.is_none_or(|cursor| version.sequence > cursor))
+            // From its end time on a version is not there.
+            .filter(|version| version.expires_at_ms.is_none_or(|end| end > now));
+        let versions: Vec<VersionView> = after.by_ref().take(limit).map(VersionView::of).collect();
+        let next_cursor = (after.next())
+            .and(versions.last())
+            .map(|version| version.sequence);
+        let layers = (store.chain(Disk::Data).ok().flatten()).map_or(0, |chain| {
+            u32::try_from(chain.files.len()).unwrap_or(u32::MAX)
+        });
+        Ok(VersionPage {
+            versions,
+            next_cursor,
+            rules,
+            versions_bytes: store.space().of_versions(),
+            layers,
+        })
+    }
+
+    /// Replaces the rules of a running or paused sandbox whole: a rule that is left out is
+    /// gone. The new space is admitted with the node as a create's is, before the answer;
+    /// `bound_bytes` is the most that the disks and their versions may take together. Answers
+    /// the first page of the list. What the new rules hold no more goes after the answer.
+    pub fn set_disk_version_rules(
+        &self,
+        sandbox: SandboxId,
+        mutation: Mutation,
+        rules: VersionRules,
+        bound_bytes: Option<u64>,
+    ) -> Result<VersionPage> {
+        let core = &self.core;
+        core.check_alive()?;
+        rules
+            .check()
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        let lock = core.lock(sandbox, Access::Mutate)?;
+        if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
+            return replayed(&entry, &mutation);
+        }
+        let entry = live_row(core, sandbox)?;
+        if !matches!(entry.state, NodeState::Running | NodeState::Paused) {
+            return Err(EngineError::conflict(
+                sandbox,
+                entry.state,
+                "new rules of its disk versions",
+            ));
+        }
+        let Some(mut kept) = section_of(&entry.record)? else {
+            return Err(conflict(format!(
+                "sandbox {sandbox} keeps no disk versions: its create named none"
+            )));
+        };
+        let disk_mib = crate::engine::disk_mib_of(&entry.record);
+        let disks = kept.disks_bytes(disk_mib.saturating_mul(1 << 20));
+        let before = kept.rules.space_bytes(disks);
+        let space = rules.space_bytes(disks);
+        if bound_bytes.is_some_and(|bound| disks.saturating_add(space) > bound) {
+            return Err(EngineError::invalid(format!(
+                "max_bytes of {space} beside disks of {disks} bytes is above what the \
+                 deployment lets a sandbox take"
+            )));
+        }
+        kept.rules = rules;
+        let mut draft = entry.to_draft();
+        draft.updated_at_ms = core.now_ms();
+        draft.record.disk_versions = section(&kept)?;
+        // The charge beside the root moves by what the space moves.
+        let beside = crate::engine::scratch_mib_of(&entry.record)
+            .saturating_sub(before.div_ceil(1 << 20))
+            .saturating_add(space.div_ceil(1 << 20));
+        draft.record.rootfs = section(&RootfsSection {
+            disk_mib,
+            scratch_mib: beside,
+        })?;
+        let request = OperationRequest::DiskVersion { version: None };
+        let operation = begin(
+            mutation.operation_id,
+            sandbox,
+            &request,
+            Some(mutation.digest),
+        )?;
+        // The answer is the first page as the new rules leave it once they are in force: the
+        // versions that they hold no more go after it.
+        let mut page = self.page(&entry, None, agentrun_domain::VERSION_PAGE_DEFAULT)?;
+        page.rules = rules;
+        let answer = serde_json::to_value(&page)
+            .map_err(|error| EngineError::ambiguous(format!("a page's answer: {error}")))?;
+        let done = applied(&operation, Some(answer), core.now_ms());
+        let written = if space > before {
+            core.commit_admitted(&mutation.operation_id, WriterUse::Step, draft, &[done])?
+                .map_err(|refused| {
+                    busy(format!(
+                        "the node has no room for the larger space: {refused}"
+                    ))
+                })?
+        } else {
+            core.commit(
+                &mutation.operation_id,
+                WriterUse::Step,
+                sandbox,
+                Some(draft),
+                &[done],
+                None,
+            )?
+            .ok_or_else(|| EngineError::ambiguous("new rules wrote no row"))?
+        };
+        if let Some(store) = core.stores.opened(sandbox) {
+            store
+                .lock()
+                .set_policy(policy_of(&kept, disk_mib.saturating_mul(1 << 20)));
+        }
+        drop(written);
+        drop(lock);
+        self.queue_compaction(sandbox);
+        Ok(page)
+    }
+
+    /// Changes labels, the mark to keep or the end time of a version. A version outlives the
+    /// run that it was taken in, so the call names no run.
+    pub fn amend_disk_version(
+        &self,
+        sandbox: SandboxId,
+        version: DiskVersionId,
+        amend: AmendVersion,
+    ) -> Result<VersionView> {
+        let core = &self.core;
+        core.check_alive()?;
+        let mutation = amend.mutation;
+        if version.sandbox() != sandbox {
+            return Err(not_found(version));
+        }
+        agentrun_domain::check_version_labels(&amend.labels)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        match amend.durable {
+            Some(false) => {
+                return Err(EngineError::invalid(
+                    "durable: false: a durable version ends by a delete or by a time",
+                ));
+            }
+            Some(true) => {
+                return Err(conflict(
+                    "a durable disk version needs an origin, and this node has none for versions",
+                ));
+            }
+            None => {}
+        }
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
+            return replayed(&entry, &mutation);
+        }
+        let store = self.store_of_version(version)?;
+        // The time is read under the lock, for the call that came just before the end.
+        let now = u64::try_from(core.now_ms()).unwrap_or(0);
+        let expires = match amend.expires_after_secs {
+            None => None,
+            Some(0) => Some(None),
+            Some(secs) => Some(Some(
+                agentrun_domain::version_expiry_ms(now, secs)
+                    .map_err(|error| EngineError::invalid(error.to_string()))?,
+            )),
+        };
+        let record = {
+            let mut store = store.lock();
+            let live = (store.version(version))
+                .filter(|record| record.expires_at_ms.is_none_or(|end| end > now))
+                .ok_or_else(|| not_found(version))?;
+            let mut labels = live.labels.clone();
+            labels.extend(amend.labels.clone());
+            agentrun_domain::check_version_labels(&labels)
+                .map_err(|error| EngineError::invalid(error.to_string()))?;
+            store
+                .amend(version, |record| {
+                    record.labels = labels;
+                    if let Some(keep) = amend.keep {
+                        record.keep = keep;
+                    }
+                    if let Some(expires) = expires {
+                        record.expires_at_ms = expires;
+                    }
+                })
+                .map_err(|error| store_error("amend a version", error))?
+        };
+        let view = VersionView::of(&record);
+        self.journal_applied(sandbox, &mutation, Some(version), &view)?;
+        if amend.keep == Some(false) {
+            self.queue_compaction(sandbox);
+        }
+        Ok(view)
+    }
+
+    /// Drops a version whatever holds it, the mark to keep too. Answers it as it was last.
+    /// Sandboxes that started from it are not touched.
+    pub fn delete_disk_version(
+        &self,
+        sandbox: SandboxId,
+        version: DiskVersionId,
+        mutation: Mutation,
+    ) -> Result<VersionView> {
+        let core = &self.core;
+        core.check_alive()?;
+        if version.sandbox() != sandbox {
+            return Err(not_found(version));
+        }
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
+            return replayed(&entry, &mutation);
+        }
+        let store = self.store_of_version(version)?;
+        let now = u64::try_from(core.now_ms()).unwrap_or(0);
+        let (record, gone) = {
+            let mut store = store.lock();
+            (store.version(version))
+                .filter(|record| record.expires_at_ms.is_none_or(|end| end > now))
+                .ok_or_else(|| not_found(version))?;
+            let record = store
+                .delete(version)
+                .map_err(|error| store_error("delete a version", error))?;
+            (record, store.drain_gone())
+        };
+        unlink(gone);
+        let view = VersionView::of(&record);
+        self.journal_applied(sandbox, &mutation, Some(version), &view)?;
+        crate::metrics::METRICS
+            .disk_versions_dropped_total
+            .with(crate::metrics::VersionDropLabel::Deleted)
+            .inc();
+        self.queue_compaction(sandbox);
+        Ok(view)
+    }
+
+    fn store_of_version(&self, version: DiskVersionId) -> Result<Shared> {
+        self.core.store_of_version(version)
+    }
+
+    /// Journals a call that is applied already, with its answer, in one write.
+    fn journal_applied<T: Serialize>(
+        &self,
+        sandbox: SandboxId,
+        mutation: &Mutation,
+        version: Option<DiskVersionId>,
+        answer: &T,
+    ) -> Result<()> {
+        let core = &self.core;
+        let request = OperationRequest::DiskVersion { version };
+        let operation = begin(
+            mutation.operation_id,
+            sandbox,
+            &request,
+            Some(mutation.digest),
+        )?;
+        let answer = serde_json::to_value(answer)
+            .map_err(|error| EngineError::ambiguous(format!("an answer: {error}")))?;
+        let done = applied(&operation, Some(answer), core.now_ms());
+        core.commit(
+            &mutation.operation_id,
+            WriterUse::Step,
+            sandbox,
+            None,
+            &[done],
+            None,
+        )
+        .map(drop)
+    }
+
+    /// An event of the store of `sandbox`: it waits for a compaction, and the thread that works
+    /// the queue is started where none runs.
+    pub(crate) fn queue_compaction(&self, sandbox: SandboxId) {
+        if !self.core.compactions.push(sandbox) {
+            return;
+        }
+        let engine = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("version-compact".to_owned())
+            .spawn(move || engine.work_compactions());
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "no thread for the compactions of disk versions: they run here");
+            self.work_compactions();
+        }
+    }
+
+    fn work_compactions(&self) {
+        while let Some(sandbox) = self.core.compactions.next() {
+            if !self.core.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
+            if let Err(error) = self.compact_store(sandbox) {
+                tracing::warn!(%sandbox, %error, "a compaction of disk versions failed; the next event of its store runs it again");
+            }
+        }
+    }
+
+    /// One compaction of the store of `sandbox`, where it is open or its sandbox has a row.
+    pub(crate) fn compact_store(&self, sandbox: SandboxId) -> Result<()> {
+        let core = &self.core;
+        let store = match core.stores.opened(sandbox) {
+            Some(store) => store,
+            None => {
+                let Some(entry) = core.row_any(&sandbox)? else {
+                    return Ok(());
+                };
+                let Some(kept) = section_of(&entry.record)? else {
+                    return Ok(());
+                };
+                match core.version_store(&entry, &kept, None)? {
+                    Some(store) => store,
+                    None => return Ok(()),
+                }
+            }
+        };
+        let placement = UnderVm { core, sandbox };
+        let done =
+            compact(&store, &placement).map_err(|error| store_error("compact the store", error))?;
+        let metrics = &crate::metrics::METRICS;
+        metrics
+            .disk_versions_dropped_total
+            .with(crate::metrics::VersionDropLabel::Rule)
+            .add(u64::try_from(done.dropped_by_rules).unwrap_or(0));
+        metrics
+            .disk_versions_dropped_total
+            .with(crate::metrics::VersionDropLabel::Space)
+            .add(u64::try_from(done.dropped_for_room).unwrap_or(0));
+        metrics
+            .disk_version_folds_total
+            .add(u64::try_from(done.folds.len()).unwrap_or(0));
+        if done.over {
+            tracing::warn!(%sandbox, "the disk versions of a sandbox are over their space with nothing left to drop: its next take is refused");
+        }
+        Ok(())
+    }
+
+    /// The sweep of the versions: those past their end time go, whatever holds them; the store
+    /// of a sandbox that has ended, or has no row, goes whole; the object of a store that no
+    /// call used for a while leaves the memory. The first pass of a process opens every store,
+    /// since nothing else comes back to one that no call names.
+    pub(crate) fn sweep_disk_versions(&self) {
+        let core = &self.core;
+        let now = u64::try_from(core.now_ms()).unwrap_or(0);
+        let first = !core
+            .versions_swept
+            .swap(true, std::sync::atomic::Ordering::SeqCst);
+        let mut sandboxes: Vec<SandboxId> = Vec::new();
+        for root in core.shards.roots() {
+            let Ok(entries) =
+                std::fs::read_dir(root.path().join(agentrun_chains::versions::VERSIONS_DIR))
+            else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Ok(sandbox) = name.to_string_lossy().parse::<SandboxId>() else {
+                    continue;
+                };
+                sandboxes.push(sandbox);
+            }
+        }
+        for sandbox in sandboxes {
+            // A row that cannot be read keeps the directory: it never counts as ended.
+            let Ok(row) = core.row_any(&sandbox) else {
+                continue;
+            };
+            let ended = row
+                .as_ref()
+                .is_none_or(|entry| entry.state == NodeState::Ended);
+            if ended {
+                self.end_store(sandbox);
+                continue;
+            }
+            let store = match core.stores.opened(sandbox) {
+                Some(store) => Some(store),
+                None if first => row.as_ref().and_then(|entry| {
+                    let kept = section_of(&entry.record).ok()??;
+                    core.version_store(entry, &kept, None).ok()?
+                }),
+                None => None,
+            };
+            let Some(store) = store else {
+                continue;
+            };
+            let (dropped, gone) = {
+                let mut store = store.lock();
+                let due: Vec<DiskVersionId> = (store.versions().iter())
+                    .filter(|version| version.expires_at_ms.is_some_and(|end| end <= now))
+                    .map(|version| version.id)
+                    .collect();
+                let mut dropped = 0u64;
+                for id in due {
+                    match store.delete(id) {
+                        Ok(_) => dropped += 1,
+                        Err(error) => {
+                            tracing::warn!(%sandbox, version = %id, %error, "a disk version past its end time was not dropped; the next sweep asks again");
+                        }
+                    }
+                }
+                (dropped, store.drain_gone())
+            };
+            unlink(gone);
+            if dropped > 0 {
+                crate::metrics::METRICS
+                    .disk_versions_dropped_total
+                    .with(crate::metrics::VersionDropLabel::Expired)
+                    .add(dropped);
+                self.queue_compaction(sandbox);
+            }
+        }
+        // A store with a version that has an end stays open: only an open store is swept.
+        let idle = now.saturating_sub(u64::try_from(IDLE_STORE.as_millis()).unwrap_or(u64::MAX));
+        core.stores.close_unused(idle, |store| {
+            (store.versions().iter())
+                .any(|version| version.expires_at_ms.is_some() || version.uploading())
+        });
+        crate::metrics::METRICS
+            .disk_version_stores
+            .set(i64::try_from(core.stores.open_count()).unwrap_or(i64::MAX));
+    }
+
+    /// Removes the store of a sandbox that has ended: every version, then the directory.
+    fn end_store(&self, sandbox: SandboxId) {
+        let Ok(lock) = self.core.lock(sandbox, Access::Mutate) else {
+            return;
+        };
+        let staged = self.stage_store_end(sandbox);
+        drop(lock);
+        unlink(staged.into_iter().collect());
+    }
+
+    /// Takes the store of `sandbox` away under the sandbox's lock, which the caller holds, and
+    /// answers the path to remove with no lock held. None where it has no store, or another
+    /// call holds the store: the next sweep finds it again.
+    pub(crate) fn stage_store_end(&self, sandbox: SandboxId) -> Option<PathBuf> {
+        let core = &self.core;
+        let store = match core.stores.remove(sandbox) {
+            Some(store) => Some(store),
+            None if core.stores.opened(sandbox).is_some() => None,
+            None => core.store_root(sandbox).and_then(|root| {
+                VersionStore::open(root, sandbox, Policy::default(), false)
+                    .ok()
+                    .flatten()
+            }),
+        }?;
+        let versions = store.versions().len();
+        match store.end() {
+            Ok(path) => {
+                crate::metrics::METRICS
+                    .disk_versions_dropped_total
+                    .with(crate::metrics::VersionDropLabel::Ended)
+                    .add(u64::try_from(versions).unwrap_or(0));
+                tracing::info!(%sandbox, versions, "the disk versions of an ended sandbox are gone");
+                Some(path)
+            }
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "the disk versions of an ended sandbox stay; the next sweep asks again");
+                None
+            }
+        }
+    }
+
+    /// The directory of the store of `sandbox`, where it has one.
+    pub(crate) fn store_dir(&self, sandbox: SandboxId) -> Option<PathBuf> {
+        self.core.store_root(sandbox).map(|root| {
+            root.path()
+                .join(agentrun_chains::versions::VERSIONS_DIR)
+                .join(sandbox.to_string())
+        })
+    }
+
+    /// Settles the open row of a disk version that a dead process left, by one question: the
+    /// store has the version of the row, and the row is closed with it; it has not, and the row
+    /// is removed, so that the same key starts a new attempt with a new ID.
+    pub(crate) fn settle_version_row(&self, open: &OperationEntry) -> Result<()> {
+        let core = &self.core;
+        let sandbox = open.record.sandbox_id;
+        let version = match OperationRequest::of(open) {
+            Ok(OperationRequest::DiskVersion { version }) => version,
+            _ => None,
+        };
+        let recorded = match version {
+            Some(version) => match self.store_of_version(version) {
+                Ok(store) => store.lock().version(version).map(VersionView::of),
+                Err(EngineError::DiskVersions {
+                    code: InternalCode::DiskVersionNotFound,
+                    ..
+                }) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        match recorded {
+            Some(view) => {
+                let answer = serde_json::to_value(&view).map_err(|error| {
+                    EngineError::ambiguous(format!("a version's answer: {error}"))
+                })?;
+                let done = applied(&open.to_draft(), Some(answer), core.now_ms());
+                core.commit(
+                    &open.operation_id,
+                    WriterUse::Step,
+                    sandbox,
+                    None,
+                    &[done],
+                    None,
+                )?;
+                tracing::info!(%sandbox, operation = %open.operation_id, "a disk version that a dead process recorded answers its key again");
+            }
+            None => {
+                core.store
+                    .shard_for(&sandbox)
+                    .write(WriterUse::Step, |txn| {
+                        txn.delete_operation(&open.operation_id)
+                    })
+                    .context(StoreSnafu)?;
+                tracing::info!(%sandbox, operation = %open.operation_id, "the row of a disk version that was never recorded is removed");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How a compaction meets the sandbox of its store: under the sandbox's lock, and where its VM
+/// runs, the VM's directory is brought to stand on the store's chain.
+struct UnderVm<'a, D: Driver> {
+    core: &'a Arc<Core<D>>,
+    sandbox: SandboxId,
+}
+
+/// The sandbox's lock, and its running data disk where it runs.
+struct UnderVmGuard {
+    _lock: SandboxGuard,
+    disk: Option<RunningDisk>,
+}
+
+impl<D: Driver + 'static> UnderVm<'_, D> {
+    fn stand(&self, guard: &UnderVmGuard, store: &VersionStore, disk: Disk) {
+        let Some(running) = guard.disk.as_ref().filter(|_| disk == Disk::Data) else {
+            return;
+        };
+        // A process that has not cut the disk yet leaves the VM's directory alone.
+        if let (Some(head), Some(cut)) = (store.head(disk), store.newest_cut(disk))
+            && let Err(error) = stand_on_store(&running.drive, store.dir(), head, cut)
+        {
+            tracing::warn!(sandbox = %self.sandbox, %error, "the running disk does not stand on its store's chain yet; the next compaction asks again");
+        }
+    }
+}
+
+impl<D: Driver + 'static> Placement for UnderVm<'_, D> {
+    type Guard = UnderVmGuard;
+
+    fn lock_sandbox(&self) -> Option<UnderVmGuard> {
+        let lock = self.core.lock(self.sandbox, Access::Mutate).ok()?;
+        let runs = (self.core.row(&self.sandbox))
+            .is_some_and(|entry| entry.state == NodeState::Running)
+            && !self.core.has_open_operation(self.sandbox).unwrap_or(true);
+        Some(UnderVmGuard {
+            _lock: lock,
+            disk: runs.then(|| self.core.running_disk(self.sandbox)).flatten(),
+        })
+    }
+
+    fn placed(&self, guard: &UnderVmGuard, store: &VersionStore, disk: Disk) {
+        self.stand(guard, store, disk);
+    }
+
+    fn settled(&self, guard: &UnderVmGuard, store: &VersionStore) {
+        self.stand(guard, store, Disk::Data);
+        let Some(running) = guard.disk.as_ref() else {
+            return;
+        };
+        let cuts: Vec<&str> = (Disk::ALL.iter())
+            .filter_map(|disk| store.newest_cut(*disk))
+            .collect();
+        let merging = store.root().merging();
+        match release_replaced(running.drive.vm(), &merging, &cuts) {
+            Ok(gone) => unlink(gone),
+            Err(error) => {
+                tracing::warn!(sandbox = %self.sandbox, %error, "the files that a fold replaced under a running disk stay; the next compaction frees them");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "disk_versions.test.rs"]
+mod tests;

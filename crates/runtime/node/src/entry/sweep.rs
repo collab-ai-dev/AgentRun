@@ -156,6 +156,7 @@ impl<D: Driver + 'static> Engine<D> {
         // A checkpoint the orphan sweep just removed releases its hold in the same pass.
         report.holds_released = self.release_orphan_holds();
         report.kept_copies_removed = self.remove_kept_copies();
+        self.sweep_disk_versions();
         if core.store.degraded().is_none() {
             report.ends_settled = self.report_ends();
             report.unneeded_copies_removed = self.remove_unneeded_copies();
@@ -576,6 +577,16 @@ impl<D: Driver + 'static> Engine<D> {
                 OwnPauseCause::AutoPause => CaptureKind::IdlePause,
                 _ => CaptureKind::ExpiryPause,
             };
+            // A pause of the disks alone would lose a data disk that keeps versions, and a
+            // refusal here would end the sandbox with all of them: the node pauses such a
+            // sandbox to memory, where the disk stays.
+            let disks_alone = disks_alone
+                && crate::entry::versioned::keeps_the_disk(
+                    entry,
+                    CaptureKind::DiskPause,
+                    plan.is_some(),
+                )
+                .is_ok();
             // The disk-only pause an expiry's abort falls back to runs no hook.
             let hook_timeout_ms = (cause == OwnPauseCause::ExpiryDiskPause).then_some(0);
             let mut run = prepare_pause(

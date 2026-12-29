@@ -9,7 +9,7 @@ mod chores;
 mod fence;
 mod guards;
 mod identity;
-mod journal;
+pub(crate) mod journal;
 mod lanes;
 mod live;
 mod locks;
@@ -53,8 +53,8 @@ pub use fence::{AdmissionFence, DrainProgress, FenceReason};
 pub use guards::{RestoreGates, RestorePlace, StartGuard};
 pub use identity::{NodeIdentity, OWNER_KEY_FILE, load_or_create_owner_key, random_bytes};
 pub use journal::{
-    ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, ErrorRecord, HandoffRecord,
-    OperationRequest, RootfsSection, SNAPSHOT_KIND, TimingSection,
+    ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, DiskVersionsSection, ErrorRecord,
+    HandoffRecord, OperationRequest, RootfsSection, SNAPSHOT_KIND, TimingSection, VersionedDisk,
 };
 pub use lanes::{Lane, LaneError, LaneKind, Lanes};
 pub use live::{Launch, Live, LiveVm};
@@ -335,6 +335,14 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) condemning: Mutex<()>,
     /// The condemnations the node database holds.
     pub(crate) condemnations: std::sync::atomic::AtomicU64,
+    /// The open stores of disk versions, one object for each directory.
+    pub(crate) stores: crate::versions::Stores,
+    /// The stores that wait for a compaction.
+    pub(crate) compactions: crate::versions::CompactQueue,
+    /// The takes of disk versions that run: one of a sandbox at a time.
+    pub(crate) take_turns: crate::entry::disk_versions::TakeTurns,
+    /// Whether a sweep of this process opened every store of disk versions once.
+    pub(crate) versions_swept: AtomicBool,
 }
 
 /// The control process's engine. Cloning it shares it.
@@ -580,6 +588,10 @@ impl<D: Driver + 'static> Engine<D> {
             condemnations: std::sync::atomic::AtomicU64::new(
                 u64::try_from(condemnations.len()).unwrap_or(u64::MAX),
             ),
+            stores: crate::versions::Stores::default(),
+            compactions: crate::versions::CompactQueue::default(),
+            take_turns: crate::entry::disk_versions::TakeTurns::default(),
+            versions_swept: AtomicBool::new(false),
         };
         Ok(Engine {
             core: Arc::new(core),

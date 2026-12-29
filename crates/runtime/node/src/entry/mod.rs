@@ -17,6 +17,7 @@ pub(crate) mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
 pub(crate) mod disk_settle;
+pub mod disk_versions;
 pub(crate) mod encode;
 pub(crate) mod ended;
 pub(crate) mod environment;
@@ -69,6 +70,7 @@ mod toolkit_flights;
 pub mod toolkits;
 mod touch;
 pub(crate) mod unarchive;
+pub(crate) mod versioned;
 pub(crate) mod warm;
 
 use std::collections::BTreeMap;
@@ -360,6 +362,9 @@ impl<D: agentrun_vmm_driver::Driver> Drop for HotWork<'_, D> {
 pub struct StartOptions {
     /// The request's live mounts.
     pub mounts: crate::subsystems::LiveMounts,
+    /// What the start says of disk versions: whether they may have the root, and the rules. A
+    /// data disk that keeps versions is one of the mounts.
+    pub disk_versions: Option<agentrun_domain::DiskVersionsSpec>,
     /// The network the run's egress is admitted under; none admits no native egress.
     pub network: Option<NetworkBinding>,
     /// The environment a take's application restart delivers to the guest.
@@ -473,6 +478,7 @@ impl StartOptions {
             && self.early_kill.is_none()
             && !self.restart_application
             && self.diagnostics.is_none()
+            && self.disk_versions.is_none()
             && self.toolkits.is_empty()
             && self.start.is_none()
             && self.roots == RootSet::default()

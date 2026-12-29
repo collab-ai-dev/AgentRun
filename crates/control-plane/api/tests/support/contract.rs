@@ -152,6 +152,9 @@ pub fn operations(contract: &str) -> Vec<Operation> {
 pub fn sample(schema: &str, tenant: &str) -> String {
     match schema {
         "SandboxId" => format!("ar1-{tenant}-0190f0e87c1a7000800000000-node0001"),
+        "DiskVersionId" => format!(
+            "dv1-ar1-{tenant}-0190f0e87c1a7000800000000-node0001-0190f1e2d3c47a5b8c6d7e8f90a1b2c3"
+        ),
         "OperationId" => "0190f0e87c1a70008000000000000001".to_owned(),
         "ArtifactId" => format!("art1-{tenant}-0190f0e87c1a80008000000000000001"),
         "TenantId" => tenant.to_owned(),

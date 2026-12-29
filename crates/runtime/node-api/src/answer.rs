@@ -119,7 +119,7 @@ fn internal_row(
         I::StockHeld => (W::StockHeld, 409, false),
         I::WarmNotReady => (W::WarmNotReady, 503, true),
         I::NotHere => (W::NotHere, 404, false),
-        I::NotHeld => (W::NotFound, 404, false),
+        I::NotHeld | I::DiskVersionNotFound => (W::NotFound, 404, false),
         I::NodeRegistrationRequired => (W::NodeRegistrationRequired, 409, false),
         I::NodeTagConflict => (W::NodeTagConflict, 409, false),
         I::NodeTagTaken => (W::NodeTagTaken, 409, false),

@@ -170,6 +170,27 @@ fn a_drive_is_never_attached_twice() {
 }
 
 #[test]
+fn two_scratch_disks_of_one_shape_name_one_base_before_their_writers() {
+    let mut spec = linux_spec(DIR).unwrap();
+    let scratch = |path: &HostPath| DataDisk {
+        path: path.clone(),
+        size_bytes: 1 << 20,
+        read_only: false,
+        scratch: true,
+        keeps_versions: false,
+        block_size: BlockSize::B4096,
+    };
+    let base = HostPath::new("/srv/scratch-bases/ext4-1g.img").unwrap();
+    spec.data_disks.push(scratch(&base));
+    spec.data_disks.push(scratch(&base));
+    VmDescription::new(spec.clone()).unwrap();
+    // A scratch disk on what another kind of drive names is still refused.
+    let lower = spec.overlay.as_ref().unwrap().images[0].path.clone();
+    spec.data_disks.push(scratch(&lower));
+    refuses(spec, "attached twice");
+}
+
+#[test]
 fn a_vm_has_at_most_one_nic_of_1_to_31_queue_pairs() {
     let mut spec = networked_spec(DIR).unwrap();
     spec.nics.push(spec.nics[0].clone());

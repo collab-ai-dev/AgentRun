@@ -673,6 +673,10 @@ pub(crate) fn check_env(env: &std::collections::HashMap<String, String>) -> Resu
     Ok(())
 }
 
+/// Why a cell refuses a data disk and the calls of disk versions.
+pub(crate) const DISK_VERSIONS_UNSERVED: &str =
+    "a cell serves no disk versions: a node of its own does";
+
 /// Every rule of a create that its request alone decides, before anything is read or charged. A
 /// refusal names the field.
 fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
@@ -702,7 +706,14 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
         diagnostics: _,
         memory_guard: _,
         source_policy,
+        data_disk,
+        disk_versions,
     } = request;
+    if data_disk.is_some() || disk_versions.is_some() {
+        return Err(unsupported(format!(
+            "data_disk and disk_versions: {DISK_VERSIONS_UNSERVED}"
+        )));
+    }
     if *timeout_secs == Some(0) {
         return Err(invalid("timeout_secs is at least 1"));
     }

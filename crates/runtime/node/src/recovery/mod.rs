@@ -203,6 +203,15 @@ impl<D: Driver + 'static> Engine<D> {
         let mut in_flight: HashMap<SandboxId, Vec<OperationEntry>> = HashMap::new();
         for shard in core.store.shards() {
             for operation in shard.journal().in_flight().context(StoreSnafu)? {
+                // The open row of a disk version is settled by what its store has, before
+                // anything else looks at the sandbox: it stops no other step, and no row with
+                // it open is taken for a sandbox with two operations.
+                if operation.record.kind == agentrun_node_store::OperationKind::DiskVersion {
+                    if let Err(error) = self.settle_version_row(&operation) {
+                        tracing::warn!(sandbox = %operation.record.sandbox_id, operation = %operation.operation_id, %error, "the open row of a disk version is not settled; the next start asks again");
+                    }
+                    continue;
+                }
                 in_flight
                     .entry(operation.record.sandbox_id)
                     .or_default()

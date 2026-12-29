@@ -119,6 +119,12 @@ pub fn keep_base(dir: &VersionsDir, holder: &str, base: &Path, name: &str) -> Re
     if fs::symlink_metadata(&to).is_ok() {
         return Ok(());
     }
+    // The file itself and never a name that points at it: a link to such a name would read
+    // whatever that name points at later.
+    let base = &fs::canonicalize(base).context(IoSnafu {
+        op: "find a base",
+        path: base,
+    })?;
     match fs::hard_link(base, &to) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(XDEV) => {
@@ -156,7 +162,12 @@ pub fn drop_kept_bases(dir: &VersionsDir) -> Result<()> {
             op: "read a kept base's name",
             path: &path,
         })?;
-        if target.starts_with(dir.path()) {
+        // Only a link that a store made beside a base is the store's to remove: any other
+        // name is a file of somebody else.
+        let kept_beside = target
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains(HELD_MARK));
+        if target.starts_with(dir.path()) || !kept_beside {
             continue;
         }
         remove_name(&target)?;
@@ -164,6 +175,9 @@ pub fn drop_kept_bases(dir: &VersionsDir) -> Result<()> {
     }
     Ok(())
 }
+
+/// What the name of a link that a store keeps a base by has after the base's own name.
+const HELD_MARK: &str = ".held-";
 
 /// The name of the link beside `base` that the store `holder` keeps it by.
 fn held_beside(base: &Path, holder: &str) -> Result<PathBuf> {
@@ -177,7 +191,7 @@ fn held_beside(base: &Path, holder: &str) -> Result<PathBuf> {
             reason: "a base has no file name",
         }
     );
-    Ok(base.with_file_name(format!("{name}.held-{holder}")))
+    Ok(base.with_file_name(format!("{name}{HELD_MARK}{holder}")))
 }
 
 #[cfg(test)]

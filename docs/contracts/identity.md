@@ -212,6 +212,7 @@ digest = "sha256:" + hex( SHA-256( "agentrun-request-v1" || 0x00 || route || 0x0
 | `sandboxes.pause`, `.resume`, `.rollback`, `.resize`, `.touch`, `.snapshot`, `.fork` | `POST /v1/sandboxes/{id}:<verb>` |
 | `sandboxes.patch`, `sandboxes.kill` | `PATCH`, `DELETE /v1/sandboxes/{id}` |
 | `sandboxes.environment.update`, `sandboxes.application_restart`, `sandboxes.exports` | `PUT .../environment`, `POST .../application/restart`, `POST .../exports` |
+| `sandboxes.disk_versions.take`, `.rules`, `.amend`, `.delete` | `POST .../disk-versions`, `PUT .../disk-versions/rules`, `PATCH`, `DELETE .../disk-versions/{version}`. The digest of an amend and of a delete covers the version that the path names |
 | `snapshots.delete` | `DELETE /v1/snapshots/{artifact_id}` |
 | `templates.delete`, `templates.distribution`, `templates.startup` | `DELETE`, `PUT .../distribution`, `POST .../startup` on `/v1/templates/{owner}/{name}` |
 | `toolkits.create`, `toolkits.delete`, `toolkits.distribution` | `POST /v1/toolkits`, `DELETE /v1/toolkits/{id}`, `PUT .../distribution` |

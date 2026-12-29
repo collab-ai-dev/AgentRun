@@ -25,6 +25,8 @@ pub enum LaneKind {
     Starts,
     /// The worker of an operation after its answer.
     Background,
+    /// A take of a disk version: it waits for its guest, so it shares no place with a kill.
+    Versions,
 }
 
 impl LaneKind {
@@ -35,6 +37,7 @@ impl LaneKind {
             LaneKind::Mutations => "mutations",
             LaneKind::Starts => "starts",
             LaneKind::Background => "background",
+            LaneKind::Versions => "versions",
         }
     }
 
@@ -44,6 +47,7 @@ impl LaneKind {
             LaneKind::Mutations => LaneLabel::Mutations,
             LaneKind::Starts => LaneLabel::Starts,
             LaneKind::Background => LaneLabel::Background,
+            LaneKind::Versions => LaneLabel::Versions,
         }
     }
 }
@@ -80,6 +84,36 @@ impl ErrorExt for LaneError {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// Which gauge of a lane a guard holds up.
+#[derive(Clone, Copy, Debug)]
+enum Gauged {
+    Waiting,
+    Running,
+}
+
+/// One call counted in a gauge of its lane until this goes.
+#[derive(Debug)]
+struct Counted(Gauged, LaneLabel);
+
+impl Counted {
+    fn up(gauge: Gauged, label: LaneLabel) -> Self {
+        match gauge {
+            Gauged::Waiting => METRICS.lane_waiting.with(label).inc(),
+            Gauged::Running => METRICS.lane_running.with(label).inc(),
+        }
+        Counted(gauge, label)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        match self.0 {
+            Gauged::Waiting => METRICS.lane_waiting.with(self.1).dec(),
+            Gauged::Running => METRICS.lane_running.with(self.1).dec(),
+        }
     }
 }
 
@@ -136,20 +170,21 @@ impl Lane {
         let label = self.kind.label();
         let lane = self.kind.as_str();
         let waited = Instant::now();
-        METRICS.lane_waiting.with(label).inc();
+        // Each gauge comes down when its guard goes: where the caller stops waiting, and where
+        // the call panics.
+        let waiting = Counted::up(Gauged::Waiting, label);
         let place = Arc::clone(&self.places).acquire_owned().await;
-        METRICS.lane_waiting.with(label).dec();
+        drop(waiting);
         let place = place.map_err(|_| ClosedSnafu { lane }.build())?;
         METRICS
             .lane_wait_seconds
             .with(label)
             .observe_duration(waited.elapsed());
-        METRICS.lane_running.with(label).inc();
+        let running = Counted::up(Gauged::Running, label);
         let ran = tokio::task::spawn_blocking(move || {
             let _place = place;
-            let answer = call();
-            METRICS.lane_running.with(label).dec();
-            answer
+            let _running = running;
+            call()
         })
         .await;
         ran.map_err(|_| PanickedSnafu { lane }.build())
@@ -163,20 +198,22 @@ impl Lane {
 }
 
 /// Every lane's kind.
-const LANES: [LaneKind; 4] = [
+const LANES: [LaneKind; 5] = [
     LaneKind::Reads,
     LaneKind::Mutations,
     LaneKind::Starts,
     LaneKind::Background,
+    LaneKind::Versions,
 ];
 
-/// The engine's four lanes.
+/// The engine's lanes.
 #[derive(Debug)]
 pub struct Lanes {
     reads: Lane,
     mutations: Lane,
     starts: Lane,
     background: Lane,
+    versions: Lane,
 }
 
 impl Lanes {
@@ -187,6 +224,7 @@ impl Lanes {
             mutations: Lane::new(LaneKind::Mutations, bounds.mutations),
             starts: Lane::new(LaneKind::Starts, bounds.starts),
             background: Lane::new(LaneKind::Background, bounds.background),
+            versions: Lane::new(LaneKind::Versions, bounds.versions),
         }
     }
 
@@ -197,6 +235,7 @@ impl Lanes {
             LaneKind::Mutations => &self.mutations,
             LaneKind::Starts => &self.starts,
             LaneKind::Background => &self.background,
+            LaneKind::Versions => &self.versions,
         }
     }
 

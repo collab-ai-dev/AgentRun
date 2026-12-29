@@ -41,6 +41,9 @@ text_enum! {
         NetworkPolicy => "network_policy",
         /// A take of warm stock that failed and left its stock to nobody, recorded only then.
         Take => "take",
+        /// A disk version: one recorded, amended or deleted, or new rules. The row of one that
+        /// is being recorded is open from before its cut to after its record.
+        DiskVersion => "disk_version",
     }
 }
 

@@ -171,6 +171,7 @@ impl<D: Driver + 'static> Engine<D> {
             if let (Some(plan), Some(snapshot)) = (plan, &entry.record.snapshot)
                 && !crate::entry::archive::taken_over(core, sandbox, &plan, mutation.operation_id)?
             {
+                crate::entry::versioned::keeps_the_disk(&entry, CaptureKind::Archive, true)?;
                 if let Err(reason) = core.mounts.capturable(sandbox, CaptureKind::Archive) {
                     return NotCapturableSnafu { sandbox, reason }.fail();
                 }
@@ -200,6 +201,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         check_accepts(&entry, Command::Pause)?;
         check_run(&entry, mutation.run)?;
+        if request.filesystem_only {
+            let kind = CaptureKind::DiskPause;
+            crate::entry::versioned::keeps_the_disk(&entry, kind, plan.is_some())?;
+        }
         core.admit_capture_disk("a pause", sandbox, entry.record.execution_generation)?;
         let mut run = prepare_pause(
             core,
@@ -245,6 +250,8 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
     if entry.state != NodeState::Running {
         return Err(EngineError::conflict(sandbox, entry.state, "pause"));
     }
+    // No capture loses a disk that keeps versions, or takes the sandbox from their node.
+    crate::entry::versioned::keeps_the_disk(entry, capture, archive.is_some())?;
     // A checkpoint that is archived leaves this node, whoever asked the pause.
     let archived = archive.is_some().then_some(CaptureKind::Archive);
     for capture in std::iter::once(capture).chain(archived) {

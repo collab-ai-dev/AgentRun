@@ -1,0 +1,349 @@
+//! The disk versions of one sandbox on a standalone node: take, list, rules, amend and delete.
+//!
+//! A take runs in the lane of its own, since it waits for its guest; every other call is short.
+//! Each keyed call derives its operation from the tenant, the sandbox and the key, and its
+//! digest from the route, the version it names and the body.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use agentrun_api::models as public;
+use agentrun_domain::{VersionRules, parse_version_cursor, version_page_limit};
+use agentrun_error::OperationKind;
+use agentrun_identity::{DigestRoute, DiskVersionId, SandboxId, TenantId};
+use agentrun_mounts::Declaration;
+use agentrun_node::{AmendVersion, LaneKind, TakeVersion, VersionPage, VersionView};
+use agentrun_vmm_driver::Driver;
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
+use axum::response::Response;
+use http::{HeaderMap, StatusCode};
+use snafu::ResultExt;
+
+use crate::answer::{public_response, replayable};
+use crate::boundary::public as decode;
+use crate::control::{param, query_params};
+use crate::error::{DomainSnafu, NodeApiError, Result};
+use crate::public::{mutation_of, sandbox_of};
+use crate::record::same_shape;
+use crate::server::{Shared, journaled};
+
+/// The name of the mount that a create's data disk is on the node.
+pub(crate) const DATA_DISK_MOUNT: &str = "data-disk";
+
+fn answer(result: Result<Response>) -> Response {
+    result.unwrap_or_else(|error| public_response(&error, OperationKind::Other))
+}
+
+/// The version a path names, of `sandbox` and so of its tenant: any other is not there.
+fn version_of(sandbox: SandboxId, text: &str) -> Result<DiskVersionId> {
+    DiskVersionId::parse(text)
+        .ok()
+        .filter(|version| version.sandbox() == sandbox)
+        .ok_or_else(|| NodeApiError::not_found(format!("disk version {text}")))
+}
+
+fn public_version(view: &VersionView) -> Result<public::DiskVersion> {
+    same_shape("a disk version", view)
+}
+
+fn public_rules(rules: &VersionRules) -> public::DiskVersionRules {
+    public::DiskVersionRules {
+        keep_last_count: rules.keep_last_count.map(u64::from),
+        keep_last_secs: rules.keep_last_secs,
+        max_bytes: rules.max_bytes,
+    }
+}
+
+/// The rules a body names: each at least 1, the count within what a node counts.
+pub(crate) fn rules_of(rules: &public::DiskVersionRules) -> Result<VersionRules> {
+    let keep_last_count = rules
+        .keep_last_count
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| NodeApiError::invalid("keep_last_count is at most 4,294,967,295"))?;
+    let rules = VersionRules {
+        keep_last_count,
+        keep_last_secs: rules.keep_last_secs,
+        max_bytes: rules.max_bytes,
+    };
+    rules.check().context(DomainSnafu)?;
+    Ok(rules)
+}
+
+fn public_page(page: &VersionPage) -> Result<public::DiskVersionPage> {
+    Ok(public::DiskVersionPage {
+        versions: page
+            .versions
+            .iter()
+            .map(public_version)
+            .collect::<Result<_>>()?,
+        next_cursor: page.next_cursor.map(|sequence| sequence.to_string()),
+        rules: public_rules(&page.rules),
+        versions_bytes: page.versions_bytes,
+        layers: u64::from(page.layers),
+    })
+}
+
+fn labels_of(
+    labels: Option<&std::collections::HashMap<String, String>>,
+) -> BTreeMap<String, String> {
+    labels
+        .map(|labels| {
+            labels
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The mount and the versions section a create's `data_disk` and `disk_versions` name.
+pub(crate) fn data_disk_of(
+    tenant: &TenantId,
+    disk: Option<&public::DataDisk>,
+    versions: Option<&public::DiskVersionsRequest>,
+) -> Result<(
+    Option<Declaration>,
+    Option<agentrun_domain::DiskVersionsSpec>,
+)> {
+    let Some(disk) = disk else {
+        if versions.is_some() {
+            return Err(NodeApiError::invalid(
+                "disk_versions is named only with data_disk: the data disk is what keeps versions",
+            ));
+        }
+        return Ok((None, None));
+    };
+    let from_version = disk
+        .from_version
+        .as_deref()
+        .map(|text| {
+            // Another tenant's version is not there, before any store is asked.
+            DiskVersionId::parse(text)
+                .ok()
+                .filter(|version| version.sandbox().tenant() == *tenant)
+                .ok_or_else(|| NodeApiError::not_found(format!("disk version {text}")))
+        })
+        .transpose()?;
+    let mut source = serde_json::json!({
+        "kind": "ephemeral",
+        "size_bytes": u64::from(disk.size_gib) << 30,
+        "fs": "ext4",
+        "keeps_versions": true,
+    });
+    if let Some(source) = source.as_object_mut() {
+        if let Some(owner) = &disk.owner {
+            source.insert("owner".to_owned(), serde_json::json!(owner));
+        }
+        if let Some(mode) = disk.mode {
+            source.insert("mode".to_owned(), serde_json::json!(mode));
+        }
+        if let Some(version) = from_version {
+            source.insert("from_version".to_owned(), serde_json::json!(version));
+        }
+    }
+    let declaration = same_shape::<_, Declaration>(
+        "data_disk",
+        &serde_json::json!({
+            "name": DATA_DISK_MOUNT,
+            "guest_path": disk.path,
+            "source": source,
+            "snapshot_policy": "excluded",
+        }),
+    )?;
+    let spec = match versions {
+        Some(versions) => agentrun_domain::DiskVersionsSpec {
+            root: versions.root == Some(true),
+            rules: match &versions.rules {
+                Some(rules) => rules_of(rules)?,
+                None => VersionRules::default(),
+            },
+        },
+        None => agentrun_domain::DiskVersionsSpec {
+            root: false,
+            rules: VersionRules::default(),
+        },
+    };
+    Ok((Some(declaration), Some(spec)))
+}
+
+pub(crate) async fn take<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::TakeDiskVersionRequest = decode(&body, true)?;
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesDiskVersionsTake,
+            &request,
+        )?;
+        let take = TakeVersion {
+            mutation,
+            labels: labels_of(request.labels.as_ref()),
+            keep: request.keep == Some(true),
+            durable: request.durable == Some(true),
+            expires_after_secs: request.expires_after_secs,
+            root: request.root == Some(true),
+        };
+        let (view, replayed) = shared
+            .run(LaneKind::Versions, move |engine| {
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                Ok((engine.take_disk_version(sandbox, take)?, replayed))
+            })
+            .await?;
+        Ok(replayable(
+            StatusCode::CREATED,
+            &public_version(&view)?,
+            replayed,
+        ))
+    };
+    answer(result.await)
+}
+
+pub(crate) async fn list<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let params = query_params(raw.as_deref());
+        let limit = match param(&params, "limit") {
+            Some(text) => Some(
+                text.parse::<u32>()
+                    .map_err(|_| NodeApiError::invalid("limit is 1 to 1,000"))?,
+            ),
+            None => None,
+        };
+        let limit = version_page_limit(limit).context(DomainSnafu)?;
+        let cursor = param(&params, "cursor")
+            .map(parse_version_cursor)
+            .transpose()
+            .context(DomainSnafu)?;
+        let page = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.disk_versions(sandbox, cursor, limit)?)
+            })
+            .await?;
+        Ok(replayable(StatusCode::OK, &public_page(&page)?, false))
+    };
+    answer(result.await)
+}
+
+pub(crate) async fn rules<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::DiskVersionRules = decode(&body, false)?;
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesDiskVersionsRules,
+            &request,
+        )?;
+        let rules = rules_of(&request)?;
+        let (page, replayed) = shared
+            .run(LaneKind::Mutations, move |engine| {
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                // A node of its own holds no tenant's policy: the room of the node bounds the
+                // space.
+                let page = engine.set_disk_version_rules(sandbox, mutation, rules, None)?;
+                Ok((page, replayed))
+            })
+            .await?;
+        Ok(replayable(StatusCode::OK, &public_page(&page)?, replayed))
+    };
+    answer(result.await)
+}
+
+pub(crate) async fn amend<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path((target, version)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let version = version_of(sandbox, &version)?;
+        let request: public::AmendDiskVersionRequest = decode(&body, false)?;
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesDiskVersionsAmend,
+            &serde_json::json!({ "version": version, "request": request }),
+        )?;
+        let amend = AmendVersion {
+            mutation,
+            labels: labels_of(request.labels.as_ref()),
+            keep: request.keep,
+            durable: request.durable,
+            expires_after_secs: request.expires_after_secs,
+        };
+        let (view, replayed) = shared
+            .run(LaneKind::Mutations, move |engine| {
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                Ok((
+                    engine.amend_disk_version(sandbox, version, amend)?,
+                    replayed,
+                ))
+            })
+            .await?;
+        Ok(replayable(
+            StatusCode::OK,
+            &public_version(&view)?,
+            replayed,
+        ))
+    };
+    answer(result.await)
+}
+
+pub(crate) async fn delete<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path((target, version)): Path<(String, String)>,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let version = version_of(sandbox, &version)?;
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesDiskVersionsDelete,
+            &serde_json::json!({ "version": version }),
+        )?;
+        let (view, replayed) = shared
+            .run(LaneKind::Mutations, move |engine| {
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                Ok((
+                    engine.delete_disk_version(sandbox, version, mutation)?,
+                    replayed,
+                ))
+            })
+            .await?;
+        Ok(replayable(
+            StatusCode::OK,
+            &public_version(&view)?,
+            replayed,
+        ))
+    };
+    answer(result.await)
+}

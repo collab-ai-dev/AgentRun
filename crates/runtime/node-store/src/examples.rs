@@ -302,6 +302,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         class: None,
         limits: None,
         role: None,
+        disk_versions: None,
     }
 }
 

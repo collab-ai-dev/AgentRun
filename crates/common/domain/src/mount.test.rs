@@ -302,3 +302,17 @@ fn a_scratch_disk_charges_whole_gib() {
     // The largest disk a request can name still has a charge.
     assert_eq!(scratch_charge_mib([u64::MAX]), Some(1 << 44));
 }
+
+#[test]
+fn the_space_of_versions_is_charged_beside_the_disks() {
+    assert_eq!(beside_root_mib([], None), Some(0));
+    assert_eq!(beside_root_mib([1], None), Some(1 << 10));
+    // A byte of space is a MiB, and the disk is a whole GiB.
+    assert_eq!(beside_root_mib([2 << 30], Some(1)), Some((2 << 10) + 1));
+    assert_eq!(beside_root_mib([2 << 30], Some(2 << 30)), Some(4 << 10));
+    // The largest of each still fits: a sum that does not is none, as for the disks alone.
+    assert_eq!(
+        beside_root_mib([u64::MAX], Some(u64::MAX)),
+        Some((1 << 44) + (1 << 44))
+    );
+}

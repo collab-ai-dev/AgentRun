@@ -36,6 +36,7 @@ it holds no thread, so a burst of one kind never takes the threads another needs
 | `mutations` | Kill, delete, patch, touch, pause, snapshot, cancel, take, warm kill, fence, discard, condemnations, template targets, network policy updates, the start of a fork source, a startup build or a publication | `lanes.mutations` (64) |
 | `starts` | Everything that starts a guest, whichever entry asked: a direct create or batch, a placed create, a restore, a fork child, a take that waits for its guest, an API or traffic resume, a rollback, a tenant's fork; and the artifact transfers (publish an object, seal). Each holds its place for as long as it runs | `lanes.starts`: one for each CPU, from 32 to 256 |
 | `background` | The worker of a fork source and of an archived pause after their answer, the lay-out of a pushed startup checkpoint | `lanes.background` (8) |
+| `versions` | The take of a disk version. It waits up to 60 s for its guest to write the disk back, so it shares no place with a kill or a pause | `lanes.versions` (64) |
 
 - The starts lane is the one bound on the guests the node starts at once. A restore also takes a
 place in the **restore gate**, which bounds the restores the node holds, running or waiting for a

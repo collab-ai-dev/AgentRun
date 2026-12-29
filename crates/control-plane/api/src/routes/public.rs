@@ -93,6 +93,18 @@ pub fn public_router(state: &State) -> Router<State> {
             "/v1/sandboxes/{id}/exports",
             get(exports).post(create_export),
         )
+        .route(
+            "/v1/sandboxes/{id}/disk-versions",
+            post(disk_versions_unserved).get(disk_versions_unserved),
+        )
+        .route(
+            "/v1/sandboxes/{id}/disk-versions/rules",
+            put(disk_versions_unserved),
+        )
+        .route(
+            "/v1/sandboxes/{id}/disk-versions/{version}",
+            axum::routing::patch(disk_versions_unserved).delete(disk_versions_unserved),
+        )
         .route("/v1/sandboxes/{id}/connect", post(connect))
         .route("/v1/sandboxes/{id}/ingress", post(ingress))
         .route("/v1/sandboxes/{id}/ports/{port}/ticket", post(port_ticket))
@@ -567,6 +579,34 @@ async fn sentry_dumps(
         let sandbox = sandbox_id(&id)?;
         let request: public::SandboxSentryDumpsRequest = decode_public(body)?;
         Answer::ok(&s.service.sentry_dumps(&caller, sandbox, request).await?)
+    })
+    .await
+}
+
+/// A cell serves no disk versions: no node of a cell is asked for one, and a create that names
+/// a data disk is refused the same way. The caller learns it of a sandbox of its own that
+/// runs, as on any other route: another's is not there, and an archived one is to be resumed.
+async fn disk_versions_unserved(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    Path(ids): Path<Vec<String>>,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(ids.first().map_or("", String::as_str))?;
+        let missing = || ApiError::refused(PublicCode::NotFound, "no such disk version");
+        // The version's spelling is read before a peer is asked; whose it is, after the
+        // sandbox turned out to be the caller's.
+        let version = (ids.get(1))
+            .map(|version| agentrun_identity::DiskVersionId::parse(version).map_err(|_| missing()))
+            .transpose()?;
+        s.service.owner_node(&caller, sandbox).await?;
+        if version.is_some_and(|version| version.sandbox() != sandbox) {
+            return Err(missing());
+        }
+        Err(ApiError::refused(
+            PublicCode::UnsupportedCombination,
+            crate::create::DISK_VERSIONS_UNSERVED,
+        ))
     })
     .await
 }

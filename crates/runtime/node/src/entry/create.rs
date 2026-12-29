@@ -1020,6 +1020,15 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             },
         )?;
+        // What the boot asks of disk versions is settled before the sandbox has a row; stock
+        // keeps none.
+        let disk_versions = match warm {
+            Some(_) => {
+                super::versioned::check_restore(options)?;
+                None
+            }
+            None => super::versioned::check_boot(core, sandbox, &request.lifecycle, options)?,
+        };
         let start = match warm {
             Some(_) => agentrun_mounts::StartKind::WarmStockBuild,
             None => agentrun_mounts::StartKind::Boot,
@@ -1055,6 +1064,10 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        record.disk_versions = match &disk_versions {
+            Some(kept) => section(kept)?,
+            None => None,
+        };
         self.envd_of(
             sandbox,
             options,
@@ -1158,9 +1171,36 @@ impl<D: Driver + 'static> Engine<D> {
             },
         };
         timeline.lap(PhaseLabel::VmmProcess);
-        let laid = match core
-            .assembly
-            .lay_out_boot(sandbox, generation, &template, spec, process.id())
+        // A data disk that begins as a version: the version is held from here until the run has
+        // its links, and it is the one source of that disk.
+        let base = (spec.data_disks.iter())
+            .find(|disk| disk.keeps_versions)
+            .map(|disk| disk.path.as_path().to_path_buf());
+        let origin =
+            match core.hold_origin(sandbox, disk_versions.as_ref(), base.as_deref(), operation) {
+                Ok(origin) => origin,
+                Err(error) => {
+                    self.unwind_unborn(&admitted)?;
+                    return Err(error);
+                }
+            };
+        let laid_out = match &origin {
+            Some(origin) => core.assembly.lay_out_boot_from(
+                sandbox,
+                generation,
+                &template,
+                spec,
+                process.id(),
+                origin.source(),
+            ),
+            None => core
+                .assembly
+                .lay_out_boot(sandbox, generation, &template, spec, process.id()),
+        };
+        if let Some(origin) = origin {
+            origin.done(laid_out.is_ok());
+        }
+        let laid = match laid_out
             .map_err(|error| Core::<D>::subsystem("start assembly", "lay out a boot", error))
             .and_then(|spec| {
                 VmDescription::new(spec).map_err(|error| EngineError::invalid(error.to_string()))
@@ -1453,6 +1493,7 @@ impl<D: Driver + 'static> Engine<D> {
                 )));
             }
         }
+        super::versioned::check_restore(options)?;
         // The scratch disks are the checkpoint's drives, fresh over their bases: those the start
         // names, or else those its capture dropped.
         let carrying;
@@ -2437,7 +2478,8 @@ fn template_facts(template: &ResolvedTemplate) -> TemplateFacts {
     }
 }
 
-/// Records what the scratch disks among `mounts` charge the row beside its root.
+/// Records what the scratch disks among `mounts`, and the space of the row's disk versions,
+/// charge the row beside its root.
 fn charge_scratch(
     record: &mut SandboxRecord,
     mounts: &[agentrun_mounts::Declaration],
@@ -2446,10 +2488,15 @@ fn charge_scratch(
         .iter()
         .filter_map(|declaration| declaration.scratch())
         .map(|spec| spec.size_bytes);
-    let scratch_mib = agentrun_domain::scratch_charge_mib(sizes)
-        .ok_or_else(|| EngineError::invalid("the scratch disks are larger than any volume"))?;
+    // The space of its disk versions stands beside the root too: what the rules name, else
+    // the size of the disks that keep versions.
+    let disk_mib = crate::engine::disk_mib_of(record);
+    let versions = super::versioned::section_of(record)?
+        .map(|kept| (kept.rules).space_bytes(kept.disks_bytes(disk_mib.saturating_mul(1 << 20))));
+    let scratch_mib = agentrun_domain::beside_root_mib(sizes, versions).ok_or_else(|| {
+        EngineError::invalid("the disks beside the root are larger than any volume")
+    })?;
     if scratch_mib > 0 {
-        let disk_mib = crate::engine::disk_mib_of(record);
         record.rootfs = section(&RootfsSection {
             disk_mib,
             scratch_mib,
@@ -2544,6 +2591,7 @@ fn new_record<D: Driver + 'static>(
         class: Some(request.class),
         limits: (request.limits != SandboxLimits::UNLIMITED).then_some(request.limits),
         role: None,
+        disk_versions: None,
     })
 }
 

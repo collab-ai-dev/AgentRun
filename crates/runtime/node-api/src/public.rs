@@ -100,6 +100,19 @@ impl PublicRoutes {
                 "/v1/sandboxes/{target}/exports",
                 get(exports_read::<D>).post(sub_resource::<D>),
             )
+            .route(
+                "/v1/sandboxes/{target}/disk-versions",
+                post(crate::disk_versions::take::<D>).get(crate::disk_versions::list::<D>),
+            )
+            .route(
+                "/v1/sandboxes/{target}/disk-versions/rules",
+                axum::routing::put(crate::disk_versions::rules::<D>),
+            )
+            .route(
+                "/v1/sandboxes/{target}/disk-versions/{version}",
+                axum::routing::patch(crate::disk_versions::amend::<D>)
+                    .delete(crate::disk_versions::delete::<D>),
+            )
             .route("/v1/operations/{*rest}", any(not_offered::<D>))
             .route("/v1/snapshots", get(list_snapshots::<D>))
             .route(
@@ -167,7 +180,7 @@ fn answer(result: Result<Response>, kind: OperationKind) -> Response {
 }
 
 /// The caller's tenant, and the sandbox a path names, which must be the tenant's.
-fn sandbox_of<D: Driver + 'static>(
+pub(crate) fn sandbox_of<D: Driver + 'static>(
     shared: &Shared<D>,
     headers: &HeaderMap,
     id: &str,
@@ -182,7 +195,7 @@ fn sandbox_of<D: Driver + 'static>(
 
 /// The mutation of a keyed request: its operation from the tenant, the sandbox and the key, its
 /// digest from the route and the body.
-fn mutation_of<T: serde::Serialize>(
+pub(crate) fn mutation_of<T: serde::Serialize>(
     headers: &HeaderMap,
     tenant: TenantId,
     sandbox: &SandboxId,

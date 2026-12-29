@@ -35,9 +35,9 @@ pub use agentrun_node_channel::records::peer::{
     ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
 };
 pub use assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate, RestoreMemory,
-    RunningClosure, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk, ServedImage,
-    StartAssembly, TemplateHooks,
+    BootVersion, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate,
+    RestoreMemory, RunningClosure, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk,
+    ServedImage, StartAssembly, TemplateHooks,
 };
 pub use backings::{
     BackingConnection, BackingHold, BackingKind, DeviceIncarnation, ExpectedVmm, OpenedMemory,

@@ -34,6 +34,18 @@ pub fn scratch_charge_mib(sizes: impl IntoIterator<Item = u64>) -> Option<u64> {
     })
 }
 
+/// What stands beside the root of a sandbox charges the guest volume of its node, in MiB: its
+/// scratch and data disks of `sizes` bytes, each at the whole GiB that a node lays it at, and
+/// the space of its disk versions, `versions_bytes`, rounded up to a MiB. The API server asks
+/// placement for this much, and a node charges its row the same. None where the sum does not
+/// fit.
+pub fn beside_root_mib(
+    sizes: impl IntoIterator<Item = u64>,
+    versions_bytes: Option<u64>,
+) -> Option<u64> {
+    scratch_charge_mib(sizes)?.checked_add(versions_bytes.unwrap_or(0).div_ceil(1 << 20))
+}
+
 /// The guest directories no mount, export or toolkit path may be at, under or above: the
 /// pseudo-filesystems, the agent's own state, and the kernel's files, which a guest that updates
 /// itself writes.
