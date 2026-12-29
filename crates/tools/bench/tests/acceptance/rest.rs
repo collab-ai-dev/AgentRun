@@ -1595,6 +1595,13 @@ fn delayed_collector_delete() -> Outcome {
     };
     crate::node::until("the node lets the publication's files go", SETTLE, || {
         let_go().len() >= 2
+    })
+    .map_err(|error| {
+        let kept = files_ending(&store, "").into_iter().filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            released.iter().any(|key| object_of(key) == name)
+        });
+        format!("{error}; it has {:?}", kept.collect::<Vec<_>>())
     })?;
     let released = let_go();
 

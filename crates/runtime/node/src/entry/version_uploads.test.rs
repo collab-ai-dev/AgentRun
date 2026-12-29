@@ -8,6 +8,7 @@ use super::*;
 use crate::EngineError;
 use crate::entry::disk_versions::tests::{guest_writes, pause, take, versioned};
 use crate::entry::disk_versions::{AmendVersion, VersionView};
+use crate::entry::owners::{Except, Gathered};
 use crate::testing::{FakeNode, live_mounts, mounted, mutation, sandbox};
 use crate::versions::testing::{Far, Says};
 use crate::versions::{CommitAnswer, SendRefused};
@@ -380,6 +381,30 @@ fn what_an_upload_needs_at_the_origin_is_claimed_while_it_needs_it() {
     bed.end();
     bed.engine().sweep_disk_versions();
     assert!(claimed().is_empty());
+}
+
+#[test]
+fn the_claim_of_a_boot_beside_the_stores_is_no_store_that_cannot_be_read() {
+    let bed = Bed::new();
+    let core = &bed.engine().core;
+    let gathered = || core.gather_owners(Except::Nothing);
+    // As every start of a node leaves it: the directory of the stores, with the boot named.
+    let stores = |root: &agentrun_chains::DeltaRoot| root.versions().unwrap();
+    for stores in core.shards.roots().map(stores) {
+        crate::versions::claim_stores(&stores, "a boot of the host").unwrap();
+        assert!(stores.join(agentrun_chains::BOOT_FILE).is_file());
+    }
+    assert!(core.version_paths().unwrap().is_empty());
+    let owners = gathered().unwrap();
+    assert!(matches!(owners, Gathered::Owners(_)), "{owners:?}");
+
+    let version = bed.durable(1, 1);
+    bed.upload(1);
+    let claimed = core.version_paths().unwrap();
+    let copies = &bed.far.records.lock()[&version.id].copies;
+    assert_eq!(claimed.len(), copies.len());
+    let owners = gathered().unwrap();
+    assert!(matches!(owners, Gathered::Owners(_)), "{owners:?}");
 }
 
 #[test]

@@ -41,6 +41,11 @@ impl<D: Driver + 'static> Core<D> {
     }
 }
 
+/// The sandbox whose store of versions is at `store`; none where the name is no sandbox's.
+fn sandbox_of(store: &Path) -> Option<SandboxId> {
+    store.file_name()?.to_str()?.parse().ok()
+}
+
 /// The entries of `dir`; none where it is not there, or no more.
 pub(crate) fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let listed = match std::fs::read_dir(dir) {
@@ -73,7 +78,10 @@ impl<D: Driver + 'static> Core<D> {
         };
         let mut stores = Vec::new();
         for root in self.shards.roots() {
-            stores.extend(listed(&root.path().join(VERSIONS_DIR), &mut failed));
+            let mut named = listed(&root.path().join(VERSIONS_DIR), &mut failed);
+            // Beside the stores is the file that names the boot of the host: it is no store.
+            named.retain(|store| sandbox_of(store).is_some());
+            stores.append(&mut named);
         }
         for store in &stores {
             for upload in listed(&store.join(UPLOAD_DIR), &mut failed) {
