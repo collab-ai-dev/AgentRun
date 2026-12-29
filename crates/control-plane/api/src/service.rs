@@ -2598,6 +2598,8 @@ impl ApiService {
     }
 }
 
+pub mod disk_versions;
+
 #[cfg(test)]
 #[path = "service.test.rs"]
 mod tests;

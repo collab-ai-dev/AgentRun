@@ -1144,3 +1144,130 @@ async fn metrics_come_as_the_process_served_them() {
     let error = client(&refused).metrics("/internal/v1/metrics").await;
     assert_eq!(error.unwrap_err().status(), Some(403));
 }
+
+#[tokio::test]
+async fn disk_versions_take_the_caller_s_key_and_page_past_an_empty_page() {
+    let version_id = format!("dv1-{SANDBOX}-0123456789abcdef0123456789abcdef");
+    let version: models::DiskVersion = serde_json::from_value(json!({
+        "id": version_id, "sequence": 4, "taken_at_ms": 7, "data_disk_bytes": 1_073_741_824,
+        "labels": {"名": "值"}, "keep": true, "durability": "local",
+    }))
+    .unwrap();
+    let page = |versions: Vec<models::DiskVersion>, next: Option<&str>| models::DiskVersionPage {
+        versions,
+        next_cursor: next.map(str::to_owned),
+        rules: models::DiskVersionRules::default(),
+        versions_bytes: 4096,
+        layers: 2,
+    };
+    let (taken, listed) = (value(&version), value(&page(vec![version.clone()], None)));
+    let (empty, last) = (
+        value(&page(Vec::new(), Some("4"))),
+        value(&page(vec![version.clone()], None)),
+    );
+    let mock = Mock::start(move |recorded| {
+        let paged = recorded.query.as_deref().unwrap_or_default();
+        match (
+            recorded.method.as_str(),
+            recorded.path.ends_with("/disk-versions"),
+        ) {
+            ("POST", _) => status(201, taken.clone()),
+            ("GET", _) if paged.contains("limit=1") && !paged.contains("cursor") => {
+                ok(empty.clone())
+            }
+            ("GET", _) if paged.contains("cursor=4") => ok(last.clone()),
+            ("GET", true) | ("PUT", _) => ok(listed.clone()),
+            _ => ok(taken.clone()),
+        }
+    })
+    .await;
+    let client = client(&mock);
+    let key = IdempotencyKey::parse("take-0001").unwrap();
+    let take: models::TakeDiskVersionRequest =
+        serde_json::from_value(json!({"labels": {"名": "值"}, "keep": true})).unwrap();
+    assert_eq!(
+        client.take_disk_version(&id(), key, &take).await.unwrap(),
+        version
+    );
+    let all = client
+        .list_disk_versions(&id(), &PageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!((all.versions.len(), all.layers), (1, 2));
+    // A page with nothing on it and a cursor is not the end.
+    let walked = client
+        .iter_disk_versions(&id(), PageQuery::limit(1))
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(walked, vec![version.clone()]);
+    let rules: models::DiskVersionRules =
+        serde_json::from_value(json!({"keep_last_count": 3})).unwrap();
+    client.set_disk_version_rules(&id(), &rules).await.unwrap();
+    let amend: models::AmendDiskVersionRequest =
+        serde_json::from_value(json!({"keep": false})).unwrap();
+    assert_eq!(
+        client
+            .amend_disk_version(&id(), &version_id, &amend)
+            .await
+            .unwrap(),
+        version
+    );
+    assert_eq!(
+        client
+            .delete_disk_version(&id(), &version_id)
+            .await
+            .unwrap(),
+        version
+    );
+    // An ID is one segment of the path, whatever is in it.
+    client.delete_disk_version(&id(), "a/b?c").await.unwrap();
+    assert!(client.delete_disk_version(&id(), "").await.is_err());
+
+    let requests = mock.requests();
+    let base = format!("/v1/sandboxes/{SANDBOX}/disk-versions");
+    assert_eq!(requests[0].header("idempotency-key"), Some("take-0001"));
+    assert_eq!(
+        (requests[0].method.as_str(), requests[0].target.as_str()),
+        ("POST", base.as_str())
+    );
+    assert_eq!(requests[0].json(), value(&take));
+    expect(&requests[1], "GET", &base, false, None);
+    expect(&requests[2], "GET", &format!("{base}?limit=1"), false, None);
+    expect(
+        &requests[3],
+        "GET",
+        &format!("{base}?cursor=4&limit=1"),
+        false,
+        None,
+    );
+    expect(
+        &requests[4],
+        "PUT",
+        &format!("{base}/rules"),
+        true,
+        Some(json!({"keep_last_count": 3})),
+    );
+    expect(
+        &requests[5],
+        "PATCH",
+        &format!("{base}/{version_id}"),
+        true,
+        Some(json!({"keep": false})),
+    );
+    expect(
+        &requests[6],
+        "DELETE",
+        &format!("{base}/{version_id}"),
+        true,
+        None,
+    );
+    expect(
+        &requests[7],
+        "DELETE",
+        &format!("{base}/a%2Fb%3Fc"),
+        true,
+        None,
+    );
+    assert_eq!(requests.len(), 8);
+}

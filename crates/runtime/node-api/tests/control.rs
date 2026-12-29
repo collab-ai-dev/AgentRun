@@ -2038,3 +2038,206 @@ async fn a_stop_cancels_a_create_held_at_readiness_and_waits_for_its_lane() {
     assert!(!created, "a cancelled create answers no sandbox");
     assert!(!engine.is_alive());
 }
+
+/// The create of a cell for a sandbox whose data disk keeps versions.
+fn create_with_a_data_disk(node: &TestNode, rules: Value) -> Value {
+    let mut body = create_body(node, agentrun_identity::Uuid::now_v7());
+    body["resources"]["disk_mib"] = json!(8_192);
+    body["workload"]["start"]["mounts"] = json!([{
+        "name": "data-disk", "guest_path": "/work", "snapshot_policy": "excluded",
+        "source": {"kind": "ephemeral", "size_bytes": 1u64 << 30, "fs": "ext4", "keeps_versions": true},
+    }]);
+    body["workload"]["start"]["disk_versions"] = json!({ "rules": rules });
+    body
+}
+
+/// The five calls reach the engine with the tenant they are made for. This node runs no mount
+/// plane, so its sandbox has no data disk: what the engine answers for such a sandbox is what
+/// shows that each call arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_server_of_a_cell_asks_for_the_disk_versions_of_a_sandbox() {
+    let node = TestNode::new();
+    let router = node.router();
+    let ask = async |method: &str, path: String, body: Option<Value>| {
+        call(&router, method, &path, Some(CONTROL), &[], body).await
+    };
+    let body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    let created = ask("POST", "/internal/v1/sandboxes".to_owned(), Some(body)).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:#}", created.body);
+    let id = created.body["sandbox"]["sandbox_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let versions = format!("/internal/v1/sandboxes/{id}/disk-versions");
+    let of_tenant = format!("{versions}?tenant_id={}", tenant());
+
+    let page = ask("GET", of_tenant.clone(), None).await;
+    assert_eq!(page.status, StatusCode::OK, "{:#}", page.body);
+    valid::<internal::DiskVersionPage>(&page.body);
+    assert_eq!(page.body["versions"], json!([]));
+    // The last page names no cursor.
+    assert_eq!(page.body.get("next_cursor"), None);
+    let within = ask("GET", format!("{of_tenant}&limit=1000&cursor=7"), None).await;
+    assert_eq!(within.status, StatusCode::OK, "{:#}", within.body);
+    for query in ["limit=0", "limit=1001", "cursor=07"] {
+        let refused = ask("GET", format!("{of_tenant}&{query}"), None).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    // A list names its tenant.
+    let unnamed = ask("GET", versions.clone(), None).await;
+    assert_eq!(
+        unnamed.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        unnamed.body
+    );
+
+    let version = format!("dv1-{id}-0190f1e2d3c47a5b8c6d7e8f90a1b2c3");
+    let take =
+        json!({"mutation": mutation(tenant()), "take": {"labels": {"名": "值"}, "keep": true}});
+    let rules = json!({"mutation": mutation(tenant()), "rules": {"keep_last_count": 3},
+                       "bound_bytes": 2u64 << 30});
+    let amend = json!({"mutation": mutation(tenant()), "amend": {"keep": false}});
+    let delete = json!({"mutation": mutation(tenant())});
+    for (method, path, body, status) in [
+        ("POST", versions.clone(), take, StatusCode::CONFLICT),
+        (
+            "PUT",
+            format!("{versions}/rules"),
+            rules,
+            StatusCode::CONFLICT,
+        ),
+        (
+            "PATCH",
+            format!("{versions}/{version}"),
+            amend,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "DELETE",
+            format!("{versions}/{version}"),
+            delete,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let answer = ask(method, path.clone(), Some(body)).await;
+        assert_eq!(answer.status, status, "{method} {path}: {:#}", answer.body);
+    }
+    // A body that the contract does not know, and rules that hold nothing.
+    for (method, path, body) in [
+        (
+            "POST",
+            versions.clone(),
+            json!({"mutation": mutation(tenant()), "take": {"keeps": true}}),
+        ),
+        ("POST", versions.clone(), json!({"take": {}})),
+        (
+            "PUT",
+            format!("{versions}/rules"),
+            json!({"mutation": mutation(tenant()), "rules": {"keep_last_count": 0}}),
+        ),
+    ] {
+        let refused = ask(method, path.clone(), Some(body)).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{method} {path}: {:#}",
+            refused.body
+        );
+    }
+
+    // Another tenant's words find no sandbox, on every route.
+    let foreign = ask(
+        "GET",
+        format!("{versions}?tenant_id={}", other_tenant()),
+        None,
+    )
+    .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{:#}", foreign.body);
+    for (method, path, body) in [
+        (
+            "POST",
+            versions.clone(),
+            json!({"mutation": mutation(other_tenant()), "take": {}}),
+        ),
+        (
+            "PUT",
+            format!("{versions}/rules"),
+            json!({"mutation": mutation(other_tenant()), "rules": {}}),
+        ),
+        (
+            "PATCH",
+            format!("{versions}/{version}"),
+            json!({"mutation": mutation(other_tenant()), "amend": {}}),
+        ),
+        (
+            "DELETE",
+            format!("{versions}/{version}"),
+            json!({"mutation": mutation(other_tenant())}),
+        ),
+    ] {
+        let foreign = ask(method, path.clone(), Some(body)).await;
+        assert_eq!(
+            foreign.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path}: {:#}",
+            foreign.body
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boot_of_a_cell_keeps_versions_only_of_a_data_disk() {
+    let node = TestNode::new();
+    let router = node.router();
+    // Rules and no disk that keeps versions.
+    let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    body["workload"]["start"]["disk_versions"] = json!({"rules": {"keep_last_count": 3}});
+    let refused = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        refused.body
+    );
+    // A rule of 0 holds nothing, whatever the disk.
+    let body = create_with_a_data_disk(&node, json!({"keep_last_count": 0}));
+    let refused = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        refused.body
+    );
+    // A whole boot with its disk is read as the contract says, and reaches the engine: this
+    // node runs no mount plane, so it is refused there and not as a request that is wrong.
+    let body = create_with_a_data_disk(&node, json!({"keep_last_count": 5}));
+    valid::<internal::NodeCreateRequest>(&body);
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_ne!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+    assert_ne!(answer.status, StatusCode::BAD_REQUEST, "{:#}", answer.body);
+}

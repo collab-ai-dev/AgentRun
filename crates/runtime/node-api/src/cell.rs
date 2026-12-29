@@ -65,10 +65,20 @@ const SPEC_KEYS: [&str; 20] = [
     "diagnostics",
 ];
 
-/// The restore specification of a node record: its keys a restore carries.
+/// The restore specification of a node record: its keys a restore carries. A record whose data
+/// disk keeps versions has none.
 pub(crate) fn restore_spec(
     record: &internal::NodeSandboxRecord,
 ) -> Result<internal::SandboxRestoreSpec> {
+    // The specification carries no versions, and a restore lays no disk that keeps them: a
+    // sandbox restored from it would have lost its data disk without a word.
+    let keeps = |mount: &internal::NodeMountDeclaration| mount.source.keeps_versions == Some(true);
+    if record.mounts.iter().flatten().any(keeps) {
+        return Err(NodeApiError::unsupported(format!(
+            "a restore of sandbox {}: its data disk keeps disk versions, which stay on its node",
+            record.sandbox_id
+        )));
+    }
     let value = serde_json::to_value(record)
         .map_err(|error| NodeApiError::invalid(format!("a node record: {error}")))?;
     let kept: serde_json::Map<String, serde_json::Value> = value

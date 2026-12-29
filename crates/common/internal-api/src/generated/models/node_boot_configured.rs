@@ -20,6 +20,8 @@ pub struct NodeBootConfigured {
     pub toolkit_mounts: Option<Vec<models::NodeToolkitMount>>,
     #[serde(rename = "export_path", skip_serializing_if = "Option::is_none")]
     pub export_path: Option<String>,
+    #[serde(rename = "disk_versions", skip_serializing_if = "Option::is_none")]
+    pub disk_versions: Option<models::NodeDiskVersions>,
     #[serde(rename = "warm", skip_serializing_if = "Option::is_none")]
     pub warm: Option<models::NodeWarmSpec>,
     #[serde(rename = "vcpus_max", skip_serializing_if = "Option::is_none")]
@@ -38,6 +40,7 @@ impl NodeBootConfigured {
             live_fs: None,
             toolkit_mounts: None,
             export_path: None,
+            disk_versions: None,
             warm: None,
             vcpus_max: None,
             mem_resize: None,

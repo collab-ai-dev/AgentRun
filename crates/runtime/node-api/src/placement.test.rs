@@ -107,6 +107,40 @@ fn engine_refusals_travel_as_typed_rejections() {
 }
 
 #[test]
+fn a_start_from_a_disk_version_that_is_not_here_is_rejected_as_such_in_every_phase() {
+    for phase in [
+        RefusalPhase::DirectCreate,
+        RefusalPhase::TicketAdmission,
+        RefusalPhase::CreateWithOffer,
+    ] {
+        let gone = engine(EngineError::DiskVersions {
+            code: InternalCode::DiskVersionNotFound,
+            what: "disk version v is not on this node".to_owned(),
+            location: snafu::location!(),
+        });
+        let reply = reply_of_error("op", &gone, phase);
+        assert_eq!(code(&reply), wire::RejectionCode::DiskVersionNotFound);
+        let wire::create_reply::Outcome::Rejected(rejection) = outcome(&reply) else {
+            unreachable!()
+        };
+        assert_eq!(rejection.retry_after_ms, 0);
+        assert!(rejection.subject.is_none());
+    }
+    // Any other refusal of the disk versions is no such answer.
+    let over = engine(EngineError::DiskVersions {
+        code: InternalCode::Conflict,
+        what: "x".to_owned(),
+        location: snafu::location!(),
+    });
+    let reply = reply_of_error("op", &over, RefusalPhase::DirectCreate);
+    assert!(!matches!(
+        outcome(&reply),
+        wire::create_reply::Outcome::Rejected(rejection)
+            if rejection.code == wire::RejectionCode::DiskVersionNotFound as i32
+    ));
+}
+
+#[test]
 fn a_start_from_a_startup_checkpoint_not_built_yet_is_rejected_as_such() {
     // Not a failure of the host after admission: the scheduler answers `snapshot_not_ready`
     // only from a rejection of that code.

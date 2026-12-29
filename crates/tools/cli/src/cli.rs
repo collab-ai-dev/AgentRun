@@ -82,6 +82,9 @@ pub enum Command {
     /// push to the nodes ahead of starts, delete.
     #[command(subcommand)]
     Toolkit(ToolkitCommand),
+    /// Disk versions of a sandbox's data disk: take, list, set the rules, amend, delete.
+    #[command(subcommand, name = "disk-version")]
+    DiskVersion(DiskVersionCommand),
     /// Operations: read one, or wait for its end.
     #[command(subcommand)]
     Operation(OperationCommand),
@@ -337,10 +340,49 @@ pub struct CreateArgs {
     /// How long the server waits for the guest to be ready, in seconds.
     #[arg(long)]
     pub ready_timeout_secs: Option<u64>,
+    /// A data disk at this guest path, which keeps disk versions. Only a boot takes one.
+    #[arg(long, requires = "data_disk_gib", conflicts_with_all = ["snapshot", "startup"])]
+    pub data_disk: Option<String>,
+    /// The size of the data disk, in GiB (1 to 256); with `--from-version`, that version's.
+    #[arg(long, requires = "data_disk", value_parser = clap::value_parser!(u32).range(1..=256))]
+    pub data_disk_gib: Option<u32>,
+    /// The data disk begins as this disk version of the tenant.
+    #[arg(long, requires = "data_disk")]
+    pub from_version: Option<String>,
+    #[command(flatten)]
+    pub rules: RulesArgs,
     /// The whole create request as a JSON file, in place of every other option.
     #[arg(long, conflicts_with_all = ["template", "snapshot", "startup", "vcpus", "mem_mib",
-        "warm", "labels", "env", "ttl_secs", "on_expiry", "class", "ready_timeout_secs"])]
+        "warm", "labels", "env", "ttl_secs", "on_expiry", "class", "ready_timeout_secs",
+        "data_disk", "data_disk_gib", "from_version", "keep_last_count", "keep_last_secs",
+        "versions_max_bytes"])]
     pub request: Option<PathBuf>,
+}
+
+/// The rules of a sandbox's disk versions.
+#[derive(Clone, Debug, Default, Args)]
+pub struct RulesArgs {
+    /// The newest this many disk versions stay.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=4_294_967_295))]
+    pub keep_last_count: Option<u64>,
+    /// Disk versions younger than this many seconds stay.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub keep_last_secs: Option<u64>,
+    /// The space of the disk versions, in bytes; the size of the disk where it is left out.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub versions_max_bytes: Option<u64>,
+}
+
+impl RulesArgs {
+    /// The rules the options name; `None` where they name none.
+    pub fn rules(&self) -> Option<models::DiskVersionRules> {
+        let rules = models::DiskVersionRules {
+            keep_last_count: self.keep_last_count,
+            keep_last_secs: self.keep_last_secs,
+            max_bytes: self.versions_max_bytes,
+        };
+        (rules != models::DiskVersionRules::default()).then_some(rules)
+    }
 }
 
 impl CreateArgs {
@@ -410,6 +452,25 @@ impl CreateArgs {
             Class::BestEffort => models::SandboxClass::BestEffort,
         });
         request.timeout_secs = self.ready_timeout_secs;
+        match (&self.data_disk, self.data_disk_gib) {
+            (Some(path), Some(size_gib)) => {
+                request.data_disk = Some(models::DataDisk {
+                    from_version: self.from_version.clone(),
+                    ..models::DataDisk::new(path.clone(), size_gib)
+                });
+                request.disk_versions =
+                    (self.rules.rules()).map(|rules| models::DiskVersionsRequest {
+                        root: None,
+                        rules: Some(rules),
+                    });
+            }
+            _ if self.rules.rules().is_some() => {
+                return Err(
+                    "the rules of disk versions are of a data disk: give --data-disk".to_string(),
+                );
+            }
+            _ => {}
+        }
         Ok(Some(request))
     }
 }
@@ -755,6 +816,69 @@ pub enum ToolkitCommand {
     Unpush { toolkit_id: String },
     /// Deletes a toolkit: no new sandbox may mount it.
     Delete { toolkit_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiskVersionCommand {
+    /// Takes a disk version of a running sandbox's data disk.
+    Take {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The idempotency key of this take. The same key answers the same disk version; a new
+        /// key cuts another one, so send a take that failed again with its key.
+        #[arg(long, value_parser = parse_key)]
+        key: IdempotencyKey,
+        /// A label `name=value`; repeated.
+        #[arg(long = "label", value_parser = parse_key_value)]
+        labels: Vec<(String, String)>,
+        /// No rule drops the disk version.
+        #[arg(long)]
+        keep: bool,
+        /// Asks for a copy that outlives the node.
+        #[arg(long)]
+        durable: bool,
+        /// The disk version ends this many seconds after it was taken.
+        #[arg(long)]
+        expires_after_secs: Option<u64>,
+    },
+    /// Lists a sandbox's disk versions, oldest first, with the rules in force.
+    List {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        #[command(flatten)]
+        list: ListArgs,
+    },
+    /// Replaces the whole set of rules: a rule that is not given is gone.
+    Rules {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        #[command(flatten)]
+        rules: RulesArgs,
+    },
+    /// Adds labels to a disk version, sets or clears its mark and its end time.
+    Amend {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        version_id: String,
+        /// A label `name=value`, added to those it has; repeated.
+        #[arg(long = "label", value_parser = parse_key_value)]
+        labels: Vec<(String, String)>,
+        /// Whether a rule may drop it: `true` marks it, `false` takes the mark away.
+        #[arg(long)]
+        keep: Option<bool>,
+        /// Asks for a copy that outlives the node.
+        #[arg(long)]
+        durable: bool,
+        /// It ends this many seconds from now; 0 takes its end time away.
+        #[arg(long)]
+        expires_after_secs: Option<u64>,
+    },
+    /// Drops a disk version, whatever holds it.
+    Delete {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        version_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

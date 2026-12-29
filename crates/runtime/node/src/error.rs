@@ -525,6 +525,7 @@ pub fn refusal_code(code: RefusalCode) -> InternalCode {
         RefusalCode::WarmCeiling => InternalCode::WarmCeiling,
         RefusalCode::NodeInfeasible => InternalCode::NodeInfeasible,
         RefusalCode::SnapshotNotReady => InternalCode::ArtifactUnavailable,
+        RefusalCode::DiskVersionNotFound => InternalCode::DiskVersionNotFound,
         RefusalCode::CreateCancelled => InternalCode::AttemptCancelled,
         RefusalCode::RequestDeadlineExceeded | RefusalCode::OfferInvalidOrExpired => {
             InternalCode::RequestDeadlineExceeded

@@ -101,6 +101,20 @@ impl ControlVerbs {
                 get(exports_read::<D>).post(export::<D>),
             )
             .route(
+                "/internal/v1/sandboxes/{target}/disk-versions",
+                post(crate::disk_versions::cell_take::<D>)
+                    .get(crate::disk_versions::cell_list::<D>),
+            )
+            .route(
+                "/internal/v1/sandboxes/{target}/disk-versions/rules",
+                put(crate::disk_versions::cell_rules::<D>),
+            )
+            .route(
+                "/internal/v1/sandboxes/{target}/disk-versions/{version}",
+                axum::routing::patch(crate::disk_versions::cell_amend::<D>)
+                    .delete(crate::disk_versions::cell_delete::<D>),
+            )
+            .route(
                 "/internal/v1/sandboxes/{target}/usage",
                 get(usage_read::<D>),
             )
@@ -211,7 +225,7 @@ fn wire(error: &NodeApiError, kind: OperationKind) -> Response {
 }
 
 /// The answer of a handler's result.
-fn answer(result: Result<Response>, kind: OperationKind) -> Response {
+pub(crate) fn answer(result: Result<Response>, kind: OperationKind) -> Response {
     match result {
         Ok(response) => response,
         Err(error) => wire(&error, kind),
@@ -251,14 +265,14 @@ pub(crate) fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'
         .map(|(_, value)| value.as_str())
 }
 
-fn tenant_of(params: &[(String, String)]) -> Result<TenantId> {
+pub(crate) fn tenant_of(params: &[(String, String)]) -> Result<TenantId> {
     let text =
         param(params, "tenant_id").ok_or_else(|| NodeApiError::invalid("tenant_id is required"))?;
     TenantId::parse(text).context(IdentitySnafu { what: "tenant" })
 }
 
 /// A sandbox of another tenant than the request's is not here.
-fn check_tenant(sandbox: &SandboxId, tenant: &str) -> Result<()> {
+pub(crate) fn check_tenant(sandbox: &SandboxId, tenant: &str) -> Result<()> {
     if sandbox.tenant().as_str() == tenant {
         Ok(())
     } else {
@@ -267,7 +281,7 @@ fn check_tenant(sandbox: &SandboxId, tenant: &str) -> Result<()> {
 }
 
 /// The engine's mutation of a node mutation request.
-fn mutation_of(
+pub(crate) fn mutation_of(
     request: &internal::NodeMutationRequest,
     sandbox: &SandboxId,
     run: Option<ExecutionId>,

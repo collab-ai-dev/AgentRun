@@ -24,13 +24,13 @@ use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, Unpl
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_domain::{BootShape, Budget, MemResize, ReturnMargin, TemplatePin, VcpusResize};
 use agentrun_error::{Condition, PublicCode};
-use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
+use agentrun_identity::{ArtifactId, DiskVersionId, NodeId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::start_vm::start_vm;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, ResourceMeaning,
-    ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unmet, Unplaced, VCPU, VirtRequirement,
-    standard_catalog, unmet_trait,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, RejectionCode,
+    ResourceMeaning, ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unmet, Unplaced, VCPU,
+    VirtRequirement, standard_catalog, unmet_trait,
 };
 use agentrun_telemetry::current_request_id;
 
@@ -41,15 +41,17 @@ use crate::census::{Census, Class};
 use crate::clock::Clock;
 use crate::config::{ClassLimits, ClassRate, class_rank};
 use crate::convert;
+use crate::data_disk::DataDisk;
 use crate::error::{ApiError, Result};
 use crate::fence::{self, Asked};
-use crate::metrics::NodeAnswerLabel;
+use crate::metrics::{Doubt, NodeAnswerLabel};
 use crate::nodes::{NodeTable, kind_of};
-use crate::owner::OwnerResolution;
+use crate::owner::{OwnerResolution, Unresolved, unresolved};
 use crate::placement::Placer;
 use crate::policy::TenantCaller;
 use crate::profiles::SourceText;
 use crate::quota::{Charged, QuotaGate};
+use crate::registry::TagNode;
 use crate::slots;
 use crate::targets::{self, Allowed, Memory, Needs, Room};
 use crate::tickets::TicketIssue;
@@ -282,6 +284,34 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
     Ok(())
 }
 
+/// Binds a create's data disk to its start: the disk as a mount of the node, the rules of its
+/// versions, what both take of a node's disk beside the root, and a node that keeps versions.
+fn bind_data_disk(start: &mut Start, disk: &DataDisk) -> Result<()> {
+    let (mounts, versions) = match &mut start.start {
+        internal::NodeStart::NodeBootConfigured(s) => (&mut s.mounts, &mut s.disk_versions),
+        internal::NodeStart::NodeBootRegistered(s) => (&mut s.mounts, &mut s.disk_versions),
+        internal::NodeStart::NodeRestoreStartupLocal(_)
+        | internal::NodeStart::NodeRestoreStartupRegistered(_)
+        | internal::NodeStart::NodeRestoreSnapshotConfigured(_)
+        | internal::NodeStart::NodeRestoreSnapshotRegistered(_) => {
+            return Err(invalid(
+                "only a boot takes data_disk: a restored sandbox has the disks of its snapshot",
+            ));
+        }
+    };
+    let mounts = mounts.get_or_insert_with(Vec::new);
+    mounts.push(disk.mount.clone());
+    *versions = Some(disk.versions.clone());
+    let sizes = mounts
+        .iter()
+        .filter(|mount| mount.source.kind == internal::NodeMountSourceKind::Ephemeral)
+        .filter_map(|mount| mount.source.size_bytes);
+    start.scratch_mib = agentrun_domain::beside_root_mib(sizes, Some(disk.space_bytes))
+        .ok_or_else(|| invalid("data_disk: the disks are larger than any volume"))?;
+    start.needs.versions = true;
+    Ok(())
+}
+
 /// The most toolkit mounts one create names.
 pub const TOOLKIT_MOUNTS_MAX: usize = 8;
 
@@ -339,6 +369,7 @@ fn check_start_paths(
         .iter()
         .map(|m| m.path.as_str())
         .chain(request.exports.as_deref())
+        .chain(request.data_disk.as_ref().map(|disk| disk.path.as_str()))
         .chain(live.iter().filter_map(|m| m.guest_path.as_deref()))
         .chain(open.filter_map(|slot| Some(slot.guest_path()?.as_str())));
     let mut paths = Vec::new();
@@ -674,9 +705,6 @@ pub(crate) fn check_env(env: &std::collections::HashMap<String, String>) -> Resu
 }
 
 /// Why a cell refuses a data disk and the calls of disk versions.
-pub(crate) const DISK_VERSIONS_UNSERVED: &str =
-    "a cell serves no disk versions: a node of its own does";
-
 /// Every rule of a create that its request alone decides, before anything is read or charged. A
 /// refusal names the field.
 fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
@@ -706,14 +734,10 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
         diagnostics: _,
         memory_guard: _,
         source_policy,
-        data_disk,
-        disk_versions,
+        // Bound by `data_disk::of_request`, with the tenant's policy.
+        data_disk: _,
+        disk_versions: _,
     } = request;
-    if data_disk.is_some() || disk_versions.is_some() {
-        return Err(unsupported(format!(
-            "data_disk and disk_versions: {DISK_VERSIONS_UNSERVED}"
-        )));
-    }
     if *timeout_secs == Some(0) {
         return Err(invalid("timeout_secs is at least 1"));
     }
@@ -915,6 +939,20 @@ impl CreateBoundary {
         Some(census.uncovered(&self.catalog.names().prepared()))
     }
 
+    /// The node that holds `version`, by the tag in the version's ID alone: its sandbox was born
+    /// there and never moves, so no store is read. A node that left the cell took its versions
+    /// with it, and a table that may be older than the node says nothing.
+    async fn version_node(&self, version: &DiskVersionId) -> Result<NodeId> {
+        match self.owner.registry().tag_node(&version.sandbox()).await {
+            TagNode::Node(node) => Ok(node.node_id.clone()),
+            TagNode::Unknown => Err(crate::data_disk::version_gone()),
+            TagNode::NotCallable(_) => {
+                Err(unresolved(Unresolved::OwnerUnavailable(Doubt::NotAdmitted)))
+            }
+            TagNode::Behind => Err(unresolved(Unresolved::OwnerUnavailable(Doubt::TableBehind))),
+        }
+    }
+
     /// Creates a sandbox for `caller` and answers its record once the guest is ready.
     pub async fn create(
         self: &Arc<Self>,
@@ -975,6 +1013,14 @@ impl CreateBoundary {
             slots::bind(&slots, request.mounts.as_mut())?;
         }
         bind_mounts(&mut start, &request)?;
+        let data_disk = crate::data_disk::of_request(caller.tenant, policy, &request)?;
+        if let Some(disk) = &data_disk {
+            bind_data_disk(&mut start, disk)?;
+            if let Some(version) = &disk.from_version {
+                let node = answered_within(waited.share(), self.version_node(version)).await?;
+                start.needs.node = Some(node);
+            }
+        }
         if mode.warm.is_some() {
             start.needs.mounts = slots::stock_demand(&slots);
         }
@@ -1041,8 +1087,16 @@ impl CreateBoundary {
                 .transpose()?,
             remote_memory,
             rootfs,
-            archive_target: policy.archive_target,
-            archive_after_secs: crate::pause::own_pause_delay(policy),
+            // A disk that keeps versions stays on its node: nothing of the sandbox is archived,
+            // now or later, and a pause that would archive it is refused by name.
+            archive_target: match data_disk {
+                Some(_) => internal::ArchiveTarget::None,
+                None => policy.archive_target,
+            },
+            archive_after_secs: match data_disk {
+                Some(_) => None,
+                None => crate::pause::own_pause_delay(policy),
+            },
             replica_period_secs: policy.replica_period_secs,
             env: request.env.clone(),
         };
@@ -1639,6 +1693,7 @@ impl CreateBoundary {
                     warm: None,
                     vcpus_max,
                     mem_resize,
+                    disk_versions: None,
                 }),
                 vcpus,
                 mem_mib,
@@ -1670,6 +1725,7 @@ impl CreateBoundary {
                         warm: None,
                         vcpus_max,
                         mem_resize,
+                        disk_versions: None,
                     }),
                     vcpus,
                     mem_mib,
@@ -1773,6 +1829,7 @@ impl CreateBoundary {
                 warm: None,
                 vcpus_max: None,
                 mem_resize: None,
+                disk_versions: None,
             }),
             budget_ms: millis(budget),
             effective_lifecycle: self.lifecycle(None)?,
@@ -2696,6 +2753,10 @@ pub fn refusal(why: &Reason) -> ApiError {
             "the guest did not become ready",
         ),
         Reason::Unsupported => unsupported("no node of this cell can ever take the create"),
+        Reason::Rejected {
+            code: RejectionCode::DiskVersionNotFound,
+            ..
+        } => crate::data_disk::version_gone(),
         // A node's words are for the operator: they may name the node's own files.
         Reason::Rejected {
             code,

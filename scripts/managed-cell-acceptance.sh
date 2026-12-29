@@ -40,7 +40,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
          [--store-postgres FILE [--store-replicas]]
          [--store-drill --postgres-stop CMD --postgres-start CMD [--postgres-failover CMD]]
          [--lifecycle-drills] [--tls [--renewals SECS]] [--cloud-hv BIN --cloud-hv-kernel VMLINUX]
-         [--tools-envd DRIVE]
+         [--tools-envd DRIVE] [--disk-versions [--version-creates N]]
 
   --image FILE        the scratch filesystem's backing file (made here, removed at the end)
   --mount DIR         where the scratch is mounted: absent or empty, at most 46 bytes
@@ -82,6 +82,9 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
                       --store-replicas runs two store replicas behind a TCP proxy
   --store-drill       database failures (ends); needs --store-replicas and the commands
   --lifecycle-drills  races across two replicas and two nodes (ends)
+  --disk-versions     a data disk that keeps versions, in a cell of at least two nodes: takes,
+                      pages, creates from versions, rules, and the calls that are refused (ends)
+  --version-creates N how many sandboxes start from one version, one after the other (6)
   --tls               every internal hop mutual TLS
   --renewals SECS     under a load of SECS, every certificate of the cell ends after 10 minutes and
                       is renewed each 4 minutes (with --tls; ends)
@@ -141,6 +144,8 @@ pg_stop=""
 pg_start=""
 pg_failover=""
 lifecycle=0
+disk_versions=0
+version_creates=6
 tls=0
 renewals=0
 cloud_hv=""
@@ -196,6 +201,8 @@ while (( $# > 0 )); do
     --postgres-start) need "$1" $#; pg_start="$2"; shift 2 ;;
     --postgres-failover) need "$1" $#; pg_failover="$2"; shift 2 ;;
     --lifecycle-drills) lifecycle=1; shift ;;
+    --disk-versions) disk_versions=1; shift ;;
+    --version-creates) need "$1" $#; version_creates="$2"; shift 2 ;;
     --tls) tls=1; shift ;;
     --renewals) need "$1" $#; renewals="$2"; shift 2 ;;
     --cloud-hv) need "$1" $#; cloud_hv="$2"; shift 2 ;;
@@ -330,6 +337,12 @@ fi
 if [[ -n "${port_base}" ]]; then
   [[ "${port_base}" =~ ^[0-9]+$ ]] && (( port_base > 0 )) || refuse "--port-base takes a positive port"
 fi
+if (( disk_versions )); then
+  (( nodes < 2 )) && refuse "--disk-versions needs at least two nodes"
+  (( collection || warm || e2b || migration || fault || burst || replicas_drill || host_loss \
+     || store_drill || lifecycle || renewals )) && refuse "--disk-versions ends the run and shares the cell with no other drill"
+  [[ "${version_creates}" =~ ^[1-9][0-9]?$ ]] || refuse "--version-creates takes 1 to 99"
+fi
 # A second API replica: the replicas section, the lifecycle races and the store drill's replicas.
 api_replicas=0
 (( replicas_drill || lifecycle )) && api_replicas=1
@@ -339,7 +352,7 @@ redis=0
 # An origin: every mode that archives, moves or shares templates across nodes.
 origin=0
 (( collection || warm || e2b || migration || lifecycle || store_drill || fault || burst || host_loss \
-   || replicas_drill || paused_relief )) && origin=1
+   || replicas_drill || paused_relief || disk_versions )) && origin=1
 acc_args_checked
 
 # ---------------------------------------------------------------------------------------------
@@ -443,7 +456,7 @@ read -r guest_profile adapter_version <<< "$(acc_native_profile)"
 adapter_version="${adapter_version:-1}"
 
 acc_note "managed cell: ${nodes} node(s), port base ${port_base}, slot ${ACC_SLOT:-0}, report ${report_dir}"
-acc_note "modes: collection=${collection} warm=${warm} e2b=${e2b} migration=${migration} live-mounts=${live_mounts} toolkits=${toolkits} fault=${fault} burst=${burst} replicas=${replicas_drill} host-loss=${host_loss} lifecycle=${lifecycle} store-drill=${store_drill} tls=${tls} cloud-hv=${cloud_hv:+1}"
+acc_note "modes: collection=${collection} warm=${warm} e2b=${e2b} migration=${migration} live-mounts=${live_mounts} toolkits=${toolkits} fault=${fault} burst=${burst} replicas=${replicas_drill} host-loss=${host_loss} lifecycle=${lifecycle} disk-versions=${disk_versions} store-drill=${store_drill} tls=${tls} cloud-hv=${cloud_hv:+1}"
 (( collection_skipped )) && acc_skip "--collection: the collection runs on one node only"
 
 # ---------------------------------------------------------------------------------------------
@@ -1631,6 +1644,8 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     # A shape no node can host.
     (( warm )) && printf 'sandbox_mem_mib_max = %s\n' $(( 32 * memtotal_mib ))
     (( host_loss )) && printf 'replica_period_secs = 30\n'
+    # Small numbers, so that the drill meets them.
+    (( disk_versions )) && printf 'data_disk_gib_max = 8\ndisk_version_keep_last_count = 30\n'
     (( e2b )) && printf 'e2b_key_file = "%s"\narchive_after_secs = 600\n' "${secrets}/e2b-key"
     if (( paused_relief )); then
       printf '\n[[tenants]]\nname = "%s"\nauth_epoch = 1\nrevoked = false\ntoken_file = "%s"\n' \
@@ -6490,6 +6505,160 @@ e2b_inline_archived_resume() { # after the e2b drill, which registered its templ
 }
 
 # ---------------------------------------------------------------------------------------------
+# --disk-versions: a data disk that keeps versions, in a cell.
+
+versions_call() { # <method> <sandbox id> [path after /disk-versions] [body]: prints the status
+  api "$1" "/v1/sandboxes/$2/disk-versions${3-}" "${4-}"
+}
+take_version() { # <sandbox id> <key> [body]: prints the status; the version in ${last}
+  MC_KEY="$2" versions_call POST "$1" "" "${3:-${empty_body}}"
+}
+listed_versions() { # <sandbox id>: the sequences the list answers, oldest first, in one line
+  versions_call GET "$1" "?limit=1000" > /dev/null
+  jpy "${last}" '" ".join(str(v["sequence"]) for v in d["versions"]) if d else "unanswered"'
+}
+versions_are() { [[ "$(listed_versions "$1")" == "$2" ]]; } # <sandbox id> <sequences>
+version_body() { # <version id>: a boot whose data disk begins as it
+  boot_body "" "" ",\"data_disk\":{\"path\":\"/work\",\"size_gib\":1,\"from_version\":\"$1\"}"
+}
+work_files() { # <sandbox id>: what the guest reads on its data disk, in one line
+  guest "$1" 'cd /work && for f in a b c; do [ -f "$f" ] && printf "%s=%s " "$f" "$(cat "$f")"; done' | tr -d '\r'
+}
+
+section_disk_versions() {
+  acc_note "disk versions: a data disk in a cell of ${nodes} nodes, ${version_creates} creates from one version"
+  local id status k v1 v2 v3 again page cursor seen i child at paused
+  local disk=',"data_disk":{"path":"/work","size_gib":1},"disk_versions":{"rules":{"keep_last_count":5}}'
+  status="$(create "$(boot_body "" "" ',"data_disk":{"path":"/work","size_gib":9}')")"
+  status_is "a data disk above the tenant's 8 GiB answers 400" 400 "${status}"
+  status="$(create "$(boot_body "" "" ',"disk_versions":{"rules":{"keep_last_count":5}}')")"
+  status_is "rules of disk versions without a data disk answer 400" 400 "${status}"
+  if ! id="$(new_sandbox "$(boot_body "" "" "${disk}")")"; then
+    acc_fail "the sandbox with a data disk was not served: $(head -c 300 "${last}")"
+    return
+  fi
+  k="$(owner_index "${id}")"
+  status="$(versions_call GET "${id}")"
+  status_is "the list of a new sandbox answers 200" 200 "${status}"
+  acc_expect "it has no version, and the rules of its create" "0 5" \
+    "$(jpy "${last}" 'f"{len(d[\"versions\"])} {d[\"rules\"].get(\"keep_last_count\")}"')"
+  status="$(create "$(boot_body "" "" ',"data_disk":{"path":"/work","size_gib":1}')" "${work}/dv-default.json")"
+  if [[ "${status}" == 201 ]]; then
+    child="$(jv "${work}/dv-default.json" sandbox_id)"
+    versions_call GET "${child}" > /dev/null
+    acc_expect "a data disk without rules keeps the tenant's 30 versions" 30 "$(field rules.keep_last_count)"
+    kill_sandbox "${child}" > /dev/null
+  else
+    acc_fail "a data disk without rules was not served: ${status} $(head -c 300 "${work}/dv-default.json")"
+  fi
+
+  # Three versions, one take sent twice.
+  acc_expect "the guest writes its data disk" "one" "$(guest_writes "${id}" /work/a one | tr -d '\r')"
+  status="$(take_version "${id}" dv-take-1 '{"labels":{"step":"one"},"keep":true}')"
+  status_is "a take answers 201" 201 "${status}" || { kill_sandbox "${id}" > /dev/null; return; }
+  v1="$(field id)"
+  acc_expect "the version is marked and labelled" "true one" "$(field keep) $(field labels.step)"
+  guest_writes "${id}" /work/b two > /dev/null
+  take_version "${id}" dv-take-1 '{"labels":{"step":"one"},"keep":true}' > /dev/null
+  again="$(field id)"
+  acc_expect "the same take sent again answers the same version" "${v1}" "${again}"
+  acc_expect "and cut no second one" "1" "$(listed_versions "${id}")"
+  status="$(take_version "${id}" dv-take-1 '{"labels":{"step":"other"}}')"
+  status_is "the key of a take with another body answers 409" 409 "${status}"
+  status="$(take_version "${id}" dv-take-2)"
+  status_is "a second take answers 201" 201 "${status}"
+  v2="$(field id)"
+
+  # Pages of one, with a take in between: each version once, the new one included.
+  versions_call GET "${id}" "?limit=1" > /dev/null
+  seen="$(jpy "${last}" '" ".join(str(v["sequence"]) for v in d["versions"])')"
+  cursor="$(field next_cursor)"
+  guest_writes "${id}" /work/c three > /dev/null
+  status="$(take_version "${id}" dv-take-3)"
+  status_is "a take between two pages answers 201" 201 "${status}"
+  v3="$(field id)"
+  for (( i = 0; i < 8 && ${#cursor} > 0; i++ )); do
+    versions_call GET "${id}" "?limit=1&cursor=${cursor}" > /dev/null
+    page="$(jpy "${last}" '" ".join(str(v["sequence"]) for v in d["versions"])')"
+    seen="${seen}${page:+ ${page}}"
+    cursor="$(field next_cursor)"
+  done
+  acc_expect "the pages name each version once, and the one taken in between" "1 2 3" "${seen}"
+
+  # Creates from the first version: each on the version's node, with the disk as it was then.
+  for (( i = 1; i <= version_creates; i++ )); do
+    if ! child="$(new_sandbox "$(version_body "${v1}")")"; then
+      acc_fail "create ${i} from the first version was not served: $(head -c 300 "${last}")"
+      continue
+    fi
+    at="$(owner_index "${child}")"
+    acc_expect "create ${i} from the first version runs on the version's node" "${k}" "${at}"
+    acc_expect "its disk is the first version's" "a=one " "$(work_files "${child}")"
+    if (( i == 1 )); then
+      guest_writes "${child}" /work/a changed > /dev/null
+      acc_expect "a write of the clone leaves the source's disk alone" "a=one b=two c=three " "$(work_files "${id}")"
+    fi
+    kill_sandbox "${child}" > /dev/null
+  done
+  acc_expect "the clones took no version of the source" "1 2 3" "$(listed_versions "${id}")"
+
+  # New rules replace the old: the newest one stays, and the marked one.
+  status="$(MC_KEY=dv-rules-1 versions_call PUT "${id}" /rules '{"keep_last_count":1}')"
+  status_is "new rules answer 200" 200 "${status}"
+  check "under a count of 1 the marked version and the newest stay" mc_until 30 versions_are "${id}" "1 3"
+  status="$(create "$(version_body "${v2}")")"
+  status_is "a create from the version the rules dropped answers 404" 404 "${status}"
+  acc_expect "its refusal is coded not_found" not_found "$(field code)"
+  status="$(MC_KEY=dv-delete-1 versions_call DELETE "${id}" "/${v1}")"
+  status_is "a delete of the marked version answers 200" 200 "${status}"
+  status="$(MC_KEY=dv-amend-1 versions_call PATCH "${id}" "/${v1}" '{"keep":false}')"
+  status_is "a change of the deleted version answers 404" 404 "${status}"
+  status="$(versions_call GET "$(other_id "${id}")")"
+  status_is "the versions of a sandbox that does not exist answer 404" 404 "${status}"
+
+  # The calls that would leave the disk out are refused, and the sandbox runs on.
+  status="$(pause "${id}")"
+  status_is "a pause that the tenant's policy archives answers 409" 409 "${status}"
+  acc_expect "its refusal names the pause that keeps the disk" true \
+    "$(jpy "${last}" '"node_local" in d.get("message", "")')"
+  status="$(pause "${id}" '{"kind":"filesystem_only","retention":"node_local"}')"
+  status_is "a pause to the disks alone answers 409" 409 "${status}"
+  status="$(api POST "/v1/sandboxes/${id}:fork" '{"count":1}')"
+  status_is "a fork answers 409" 409 "${status}"
+  status="$(migrate "${id}" "${node_ids[$(next_node "${k}")]}")"
+  status_is "a move to the other node answers 409" 409 "${status}"
+  acc_expect "after the refusals the sandbox runs, on its node" "running ${k}" "$(state_of "${id}") $(owner_index "${id}")"
+
+  # A pause to memory on the node keeps the disk and the versions.
+  status="$(pause "${id}" '{"retention":"node_local"}')"
+  status_is "a pause to memory on the node answers 200" 200 "${status}"
+  status="$(take_version "${id}" dv-take-paused)"
+  status_is "a take of a paused sandbox answers 409" 409 "${status}"
+  acc_expect "the list of a paused sandbox answers" "3" "$(listed_versions "${id}")"
+  if paused="$(new_sandbox "$(version_body "${v3}")")"; then
+    acc_expect "a create from the paused sandbox's version runs on its node" "${k}" "$(owner_index "${paused}")"
+    acc_expect "its disk is the third version's" "a=one b=two c=three " "$(work_files "${paused}")"
+    kill_sandbox "${paused}" > /dev/null
+  else
+    acc_fail "a create from the paused sandbox's version was not served: $(head -c 300 "${last}")"
+  fi
+  status="$(resume "${id}")"
+  status_is "the resume answers 200" 200 "${status}"
+  acc_expect "after the resume the disk is as it was" "a=one b=two c=three " "$(work_files "${id}")"
+  status="$(take_version "${id}" dv-take-4)"
+  status_is "a take after the resume answers 201" 201 "${status}"
+  acc_expect "its number follows the last, the dropped ones not given again" 4 "$(field sequence)"
+
+  # The versions end with their sandbox.
+  status="$(kill_sandbox "${id}")"
+  status_is "the kill answers 200" 200 "${status}"
+  status="$(create "$(version_body "${v3}")")"
+  status_is "a create from a version of the ended sandbox answers 404" 404 "${status}"
+  acc_expect "the message says why a version may be gone" true \
+    "$(jpy "${last}" '"its sandbox ended" in d.get("message", "")')"
+}
+
+# ---------------------------------------------------------------------------------------------
 # The run: the first create and the node's own snapshot with one node, the other nodes join, then
 # either one mode that ends the run or the default path.
 
@@ -6512,7 +6681,7 @@ done
 
 # A mode runs from the cell as it stands now and ends the run; the teardown (on EXIT) records
 # the result.
-if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle || renewals )); then
+if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle || renewals || disk_versions )); then
   export_cell
   if (( migration )); then
     section_migration
@@ -6542,6 +6711,8 @@ if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill 
     section_lifecycle_races
   elif (( renewals )); then
     section_renewals
+  elif (( disk_versions )); then
+    section_disk_versions
   fi
   exit 0
 fi

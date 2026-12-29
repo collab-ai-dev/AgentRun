@@ -38,6 +38,7 @@ fn the_legal_phases_follow_the_table() {
         (RefusalCode::InvalidRequest, &[D, T, O]),
         (RefusalCode::NodeIncarnationMismatch, &[D, T, O]),
         (RefusalCode::OfferInvalidOrExpired, &[O]),
+        (RefusalCode::DiskVersionNotFound, &[D, T, O]),
     ];
     assert_eq!(table.len(), RefusalCode::ALL.len());
     for (code, legal) in table {

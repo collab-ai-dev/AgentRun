@@ -301,7 +301,8 @@ impl From<RefusalCode> for CreateRefusal {
             | RefusalCode::StaleGeneration
             | RefusalCode::DuplicateConflict
             | RefusalCode::NodeIncarnationMismatch
-            | RefusalCode::OfferInvalidOrExpired => CreateRefusal::Other,
+            | RefusalCode::OfferInvalidOrExpired
+            | RefusalCode::DiskVersionNotFound => CreateRefusal::Other,
         }
     }
 }

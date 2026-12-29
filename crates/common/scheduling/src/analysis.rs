@@ -848,8 +848,8 @@ pub enum Selection {
     },
     /// No node can ever take it: it ends `unsupported`.
     Unsupported,
-    /// No active node is in view, or a node that could take it drains or withdrew a backend it
-    /// needs: it returns to the queue.
+    /// No active node is in view, the node it names is not, or a node that could take it drains
+    /// or withdrew a backend it needs: it returns to the queue.
     Requeue,
     /// Every feasible node is tripped with its trial out: it waits for a trial to end.
     AwaitingTrial,
@@ -867,7 +867,9 @@ impl Selector {
     pub fn offer(&mut self, operation: &OperationId, node: &NodeKey, assessment: Assessment) {
         match assessment {
             Assessment::Infeasible(why) => {
-                if why != Infeasibility::NotPlaceable {
+                // A create that names its node is judged by that node alone: any other is
+                // no node that could take it, and says nothing of whether one can.
+                if !matches!(why, Infeasibility::NotPlaceable | Infeasibility::Pinned) {
                     self.placeable_seen += 1;
                 }
                 if matches!(

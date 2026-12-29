@@ -1,5 +1,6 @@
 //! Each command, run over the SDK.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,8 +10,9 @@ use agentrun_sdk::data_plane::{
     UploadOptions,
 };
 use agentrun_sdk::models::{
-    CreateSandboxRequest, NetworkPolicyDocument, Operation, RollbackRequest, TemplateRegistration,
-    Toolkit, ToolkitDistributionRequest, ToolkitRequest,
+    AmendDiskVersionRequest, CreateSandboxRequest, DiskVersion, DiskVersionPage,
+    NetworkPolicyDocument, Operation, RollbackRequest, TakeDiskVersionRequest,
+    TemplateRegistration, Toolkit, ToolkitDistributionRequest, ToolkitRequest,
 };
 use agentrun_sdk::{Client, ClientBuilder, PauseOutcome, RetryPolicy, SnapshotOutcome, Uuid};
 use serde::de::DeserializeOwned;
@@ -18,8 +20,9 @@ use snafu::ResultExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{
-    Cli, Command, FilesCommand, Global, MetricsArgs, OperationCommand, PolicyCommand,
-    SandboxCommand, SnapshotCommand, TemplateCommand, ToolkitCommand, resume_request,
+    Cli, Command, DiskVersionCommand, FilesCommand, Global, MetricsArgs, OperationCommand,
+    PolicyCommand, SandboxCommand, SnapshotCommand, TemplateCommand, ToolkitCommand,
+    resume_request,
 };
 use crate::error::{
     CliError, PolicySnafu, ReadFileSnafu, TerminalSnafu, UsageSnafu, WriteFileSnafu,
@@ -139,6 +142,7 @@ pub async fn run(cli: &Cli) -> Result<Outcome, CliError> {
         Command::Desktop(command) => crate::desktop::run(&client(global)?, command).await,
         Command::Snapshot(command) => snapshot(&client(global)?, command).await,
         Command::Toolkit(command) => toolkit(&client(global)?, command).await,
+        Command::DiskVersion(command) => disk_version(&client(global)?, command).await,
         Command::Operation(command) => operation(&client(global)?, command).await,
         Command::Metrics(args) => metrics(global, args).await,
     }
@@ -703,6 +707,73 @@ async fn snapshot(client: &Client, command: &SnapshotCommand) -> Result<Outcome,
         SnapshotCommand::Delete { artifact_id } => print(Output::Snapshot(Box::new(
             client.delete_snapshot(artifact_id).await?,
         ))),
+    }
+}
+
+async fn disk_version(client: &Client, command: &DiskVersionCommand) -> Result<Outcome, CliError> {
+    let labels = |labels: &[(String, String)]| {
+        (!labels.is_empty()).then(|| labels.iter().cloned().collect::<HashMap<_, _>>())
+    };
+    let one = |version: DiskVersion| print(Output::DiskVersion(Box::new(version)));
+    let page = |page: DiskVersionPage| {
+        print(Output::DiskVersions {
+            next_cursor: page.next_cursor.clone(),
+            page: Box::new(page),
+        })
+    };
+    match command {
+        DiskVersionCommand::Take {
+            id,
+            key,
+            labels: named,
+            keep,
+            durable,
+            expires_after_secs,
+        } => {
+            let request = TakeDiskVersionRequest {
+                labels: labels(named),
+                keep: keep.then_some(true),
+                durable: durable.then_some(true),
+                expires_after_secs: *expires_after_secs,
+                root: None,
+            };
+            one(client.take_disk_version(id, key.clone(), &request).await?)
+        }
+        DiskVersionCommand::List { id, list } if list.all => {
+            let first = client.list_disk_versions(id, &list.page()).await?;
+            let versions = client.iter_disk_versions(id, list.page()).collect().await?;
+            page(DiskVersionPage {
+                versions,
+                next_cursor: None,
+                ..first
+            })
+        }
+        DiskVersionCommand::List { id, list } => {
+            page(client.list_disk_versions(id, &list.page()).await?)
+        }
+        DiskVersionCommand::Rules { id, rules } => {
+            let rules = rules.rules().unwrap_or_default();
+            page(client.set_disk_version_rules(id, &rules).await?)
+        }
+        DiskVersionCommand::Amend {
+            id,
+            version_id,
+            labels: named,
+            keep,
+            durable,
+            expires_after_secs,
+        } => {
+            let request = AmendDiskVersionRequest {
+                labels: labels(named),
+                keep: *keep,
+                durable: durable.then_some(true),
+                expires_after_secs: *expires_after_secs,
+            };
+            one(client.amend_disk_version(id, version_id, &request).await?)
+        }
+        DiskVersionCommand::Delete { id, version_id } => {
+            one(client.delete_disk_version(id, version_id).await?)
+        }
     }
 }
 

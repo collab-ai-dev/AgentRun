@@ -391,6 +391,7 @@ fn rejection_code(code: RefusalCode) -> wire::RejectionCode {
         R::InvalidRequest => W::InvalidRequest,
         R::NodeIncarnationMismatch => W::NodeIncarnationMismatch,
         R::OfferInvalidOrExpired => W::OfferInvalidOrExpired,
+        R::DiskVersionNotFound => W::DiskVersionNotFound,
     }
 }
 
@@ -577,12 +578,12 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
         | I::RequestDeadlineExceeded
         | I::AttemptExpired => (C::Refused, N::CapacityUnavailable),
         I::AttemptCancelled | I::Cancelled => (C::Refused, N::Cancelled),
-        I::ArtifactUnavailable
-        | I::NoWarm
-        | I::StockHeld
-        | I::NotHere
-        | I::NotHeld
-        | I::DiskVersionNotFound => (C::HostFault, N::ArtifactUnavailable),
+        I::ArtifactUnavailable | I::NoWarm | I::StockHeld | I::NotHere | I::NotHeld => {
+            (C::HostFault, N::ArtifactUnavailable)
+        }
+        // The refusal of its own ends a create before this; any other call that meets it
+        // named something that is not there.
+        I::DiskVersionNotFound => (C::Invalid, N::InvalidRequest),
         I::RemoteUnavailable => (C::HostFault, N::RemoteUnavailable),
         I::NetworkUnavailable => (C::HostFault, N::NetworkUnavailable),
         I::BackingFailed => (C::HostFault, N::BackingFailed),
@@ -622,6 +623,13 @@ fn refusal_of(error: &NodeApiError) -> Option<Refusal> {
                 RefusalCode::DuplicateConflict,
                 engine.to_string(),
             )),
+            // The disk version a data disk begins as is not in this node's stores: the scheduler
+            // ends the create on that, and holds nothing against this node.
+            EngineError::DiskVersions {
+                code: InternalCode::DiskVersionNotFound,
+                what,
+                ..
+            } => Some(Refusal::new(RefusalCode::DiskVersionNotFound, what.clone())),
             // A start from a startup checkpoint the node has not built yet is the scheduler's
             // to answer as such, never a fault of this host: nothing was started.
             EngineError::SnapshotNotReady { template, .. } => Some(

@@ -44,6 +44,8 @@ pub enum RefusalCode {
     NodeIncarnationMismatch,
     /// The offer the create redeems is unknown or expired.
     OfferInvalidOrExpired,
+    /// The disk version the create starts a disk from is not on this node.
+    DiskVersionNotFound,
 }
 
 /// The phase a refusal answers.
@@ -78,6 +80,7 @@ impl From<agentrun_scheduling::RejectionCode> for RefusalCode {
             C::WarmCeiling => RefusalCode::WarmCeiling,
             C::SnapshotNotReady => RefusalCode::SnapshotNotReady,
             C::NodeFault => RefusalCode::NodeFault,
+            C::DiskVersionNotFound => RefusalCode::DiskVersionNotFound,
         }
     }
 }
@@ -125,7 +128,7 @@ pub const COMMIT_REPLAY_TTL_MS: u64 = 15 * 60 * 1_000;
 
 impl RefusalCode {
     /// Every code.
-    pub const ALL: [RefusalCode; 17] = [
+    pub const ALL: [RefusalCode; 18] = [
         RefusalCode::CapacityUnavailable,
         RefusalCode::NodeBusy,
         RefusalCode::NodeFault,
@@ -143,6 +146,7 @@ impl RefusalCode {
         RefusalCode::InvalidRequest,
         RefusalCode::NodeIncarnationMismatch,
         RefusalCode::OfferInvalidOrExpired,
+        RefusalCode::DiskVersionNotFound,
     ];
 
     /// The code's text.
@@ -165,6 +169,7 @@ impl RefusalCode {
             RefusalCode::InvalidRequest => "invalid_request",
             RefusalCode::NodeIncarnationMismatch => "node_incarnation_mismatch",
             RefusalCode::OfferInvalidOrExpired => "offer_invalid_or_expired",
+            RefusalCode::DiskVersionNotFound => "disk_version_not_found",
         }
     }
 
@@ -187,6 +192,7 @@ impl RefusalCode {
             RefusalCode::StaticInfeasible => matches!(phase, DirectCreate | TicketAdmission),
             RefusalCode::OfferInvalidOrExpired => matches!(phase, CreateWithOffer),
             RefusalCode::NodeBusy
+            | RefusalCode::DiskVersionNotFound
             | RefusalCode::NodeDraining
             | RefusalCode::CatalogIncompatible
             | RefusalCode::NodeInfeasible
@@ -219,7 +225,8 @@ impl RefusalCode {
             | RefusalCode::DuplicateConflict
             | RefusalCode::InvalidRequest
             | RefusalCode::NodeIncarnationMismatch
-            | RefusalCode::OfferInvalidOrExpired => SchedulerMemory::Nothing,
+            | RefusalCode::OfferInvalidOrExpired
+            | RefusalCode::DiskVersionNotFound => SchedulerMemory::Nothing,
         }
     }
 

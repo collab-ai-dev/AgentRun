@@ -56,6 +56,139 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ApplicationStatus"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/sandboxes/{sandbox_id}/disk-versions:
+    post:
+      operationId: postInternalSandboxesSandboxIdDiskVersions
+      summary: Take a disk version of a running sandbox
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionTakeRequest"}
+      responses:
+        "201":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: getInternalSandboxesSandboxIdDiskVersions
+      summary: List the disk versions of a sandbox, oldest first
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: tenant_id
+          in: query
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: cursor
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 20}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 1000}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/sandboxes/{sandbox_id}/disk-versions/rules:
+    put:
+      operationId: putInternalSandboxesSandboxIdDiskVersionsRules
+      summary: Replace the rules of a sandbox's disk versions
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionRulesRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/sandboxes/{sandbox_id}/disk-versions/{version_id}:
+    patch:
+      operationId: patchInternalSandboxesSandboxIdDiskVersionsVersionId
+      summary: Change the labels, the mark or the end time of a disk version
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: version_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionAmendRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: deleteInternalSandboxesSandboxIdDiskVersionsVersionId
+      summary: Drop a disk version whatever holds it
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: version_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionDeleteRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/sandboxes/{sandbox_id}/environment:
     get:
       operationId: getInternalSandboxesSandboxIdEnvironment
@@ -4477,6 +4610,15 @@ components:
       enum: [killed, expired, host_lost]
       description: "host_lost: an operator retired the incarnation that ran the sandbox, and nothing of it was left elsewhere."
     DiskAtime: {type: string, enum: [noatime, relatime]}
+    DiskVersion: {"type": "object", "additionalProperties": false, "required": ["id", "sequence", "taken_at_ms", "labels", "keep", "durability"], "properties": {"id": {"$ref": "#/components/schemas/DiskVersionId"}, "sequence": {"type": "integer", "format": "int64", "minimum": 0}, "taken_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "data_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "root_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durability": {"$ref": "#/components/schemas/DiskVersionDurability"}, "expires_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "upload_refused": {"$ref": "#/components/schemas/DiskVersionUploadRefused"}}}
+    DiskVersionAmend: {"type": "object", "additionalProperties": false, "required": [], "properties": {"labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durable": {"type": "boolean"}, "expires_after_secs": {"type": "integer", "format": "int64", "minimum": 0, "maximum": 3153600000}}}
+    DiskVersionDurability: {"type": "string", "enum": ["local", "uploading", "durable"]}
+    DiskVersionId: {"type": "string", "pattern": "^dv1-ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}-[0-9a-f]{32}$"}
+    DiskVersionLabels: {"type": "object", "maxProperties": 16, "additionalProperties": {"type": "string", "maxLength": 128}}
+    DiskVersionPage: {"type": "object", "additionalProperties": false, "required": ["versions", "rules", "versions_bytes", "layers"], "properties": {"versions": {"type": "array", "items": {"$ref": "#/components/schemas/DiskVersion"}}, "next_cursor": {"type": "string", "minLength": 1, "maxLength": 20, "description": "The cursor of the next page; absent at the end."}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "versions_bytes": {"type": "integer", "format": "int64", "minimum": 0}, "layers": {"type": "integer", "format": "int64", "minimum": 0}}}
+    DiskVersionRules: {"type": "object", "additionalProperties": false, "required": [], "properties": {"keep_last_count": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 4294967295}, "keep_last_secs": {"type": "integer", "format": "int64", "minimum": 1}, "max_bytes": {"type": "integer", "format": "int64", "minimum": 1}}}
+    DiskVersionTake: {"type": "object", "additionalProperties": false, "required": [], "properties": {"labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durable": {"type": "boolean"}, "expires_after_secs": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 3153600000}, "root": {"type": "boolean"}}}
+    DiskVersionUploadRefused: {"type": "string", "enum": ["over_quota", "failed"]}
     Disposition: {type: string, enum: [applied, not_applied, gone, indeterminate]}
     DistributionLevel: {type: string, enum: [head, hot, disk, full]}
     EgressMode: {type: string, enum: [native]}
@@ -5655,6 +5797,7 @@ components:
           maxItems: 8
           items: {$ref: "#/components/schemas/NodeToolkitMount"}
         export_path: {type: string, minLength: 2, maxLength: 4096}
+        disk_versions: {$ref: "#/components/schemas/NodeDiskVersions"}
         warm: {$ref: "#/components/schemas/NodeWarmSpec"}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_resize: {$ref: "#/components/schemas/MemResize"}
@@ -5683,6 +5826,7 @@ components:
           maxItems: 8
           items: {$ref: "#/components/schemas/NodeToolkitMount"}
         export_path: {type: string, minLength: 2, maxLength: 4096}
+        disk_versions: {$ref: "#/components/schemas/NodeDiskVersions"}
         warm: {$ref: "#/components/schemas/NodeWarmSpec"}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_resize: {$ref: "#/components/schemas/MemResize"}
@@ -5889,6 +6033,11 @@ components:
         agent_ready_us: {type: integer, format: int64, minimum: 0}
         running_commit_us: {type: integer, format: int64, minimum: 0}
         total_us: {type: integer, format: int64, minimum: 0}
+    NodeDiskVersionAmendRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "amend"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "amend": {"$ref": "#/components/schemas/DiskVersionAmend"}}}
+    NodeDiskVersionDeleteRequest: {"type": "object", "additionalProperties": false, "required": ["mutation"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}}}
+    NodeDiskVersionRulesRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "rules"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "bound_bytes": {"type": "integer", "format": "int64", "minimum": 0, "description": "The most bytes that the disks that keep versions and the space of their versions take together, by the tenant's policy; absent: the room of the node alone bounds them."}}}
+    NodeDiskVersionTakeRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "take"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "take": {"$ref": "#/components/schemas/DiskVersionTake"}}}
+    NodeDiskVersions: {"type": "object", "additionalProperties": false, "required": [], "description": "What of a boot keeps disk versions beside its data disk, and by which rules.", "properties": {"root": {"type": "boolean"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}}}
     NodeDiscardRunAnswer:
       type: object
       additionalProperties: false
@@ -6147,6 +6296,8 @@ components:
         fs: {$ref: "#/components/schemas/NodeMountEphemeralFs"}
         owner: {type: string, pattern: "^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}$"}
         mode: {type: integer, format: int64, minimum: 0, maximum: 4095}
+        keeps_versions: {type: boolean, description: "An ephemeral disk that keeps disk versions: no capture leaves it out."}
+        from_version: {$ref: "#/components/schemas/DiskVersionId"}
         access: {$ref: "#/components/schemas/NodeMountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
         secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
@@ -8925,6 +9076,8 @@ components:
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         virt: {$ref: "#/components/schemas/TenantVirt"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
+        data_disk_gib_max: {type: integer, format: int64, minimum: 0, description: "The most GiB that the data disk of a sandbox and the space of its disk versions take together; 0 lets the tenant have neither. Absent: 64."}
+        disk_version_keep_last_count: {type: integer, format: int64, minimum: 0, maximum: 4294967295, description: "The newest this many disk versions stay, where a create's rules name neither a count nor a time; 0 fills in none. Absent: 100."}
         config_revision:
           description: The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
           type: integer

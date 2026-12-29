@@ -15,6 +15,9 @@ pub enum NodeCapability<'a> {
     /// `capture.disk`: it takes the disk of a guest that runs on, apart from its memory. A
     /// template is published from such a cut.
     DiskCapture,
+    /// `disk.versions`: its backend cuts a disk of a running guest under a name that stays, so
+    /// a data disk there keeps versions.
+    DiskVersions,
     /// `build.toolkit`: it builds toolkit images and stores them in the cell's durable origin.
     ToolkitBuild,
 }
@@ -42,6 +45,7 @@ impl fmt::Display for NodeCapability<'_> {
                 write!(f, "guest.{system}.{architecture}")
             }
             NodeCapability::DiskCapture => f.write_str("capture.disk"),
+            NodeCapability::DiskVersions => f.write_str("disk.versions"),
             NodeCapability::ToolkitBuild => f.write_str("build.toolkit"),
         }
     }

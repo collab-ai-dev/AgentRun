@@ -656,6 +656,7 @@ fn each_refusal_code_keeps_its_number() {
         (Code::WarmCeiling, 15),
         (Code::SnapshotNotReady, 16),
         (Code::NodeFault, 17),
+        (Code::DiskVersionNotFound, 18),
     ];
     assert_eq!(numbers.len(), Code::ALL.len());
     for (code, number) in numbers {

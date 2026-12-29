@@ -694,6 +694,39 @@ fn a_census_counts_only_nodes_that_can_serve_the_create() {
 }
 
 #[test]
+fn a_create_that_names_its_node_looks_at_that_node_alone_and_waits_for_it() {
+    let mut fixture = Fixture::new(300, 256);
+    let named = fixture.nodes[117].key.clone();
+    fixture.constraints.pinned_node = Some(named.node_id.clone());
+    let list = fixture.list();
+    let sample = fixture.run_on(&list, 1);
+    assert_eq!(sample.looked, 1, "no walk over nodes that cannot take it");
+    let Selection::Candidates { immediate, .. } = &sample.selection else {
+        panic!("{:?}", sample.selection);
+    };
+    assert_eq!(immediate.len(), 1);
+    assert_eq!(immediate[0].rank.node, named);
+
+    // Its node is silent: the create waits for it, whatever the other nodes are.
+    fixture.nodes[117].placeable = false;
+    fixture.nodes[117].live = false;
+    let list = fixture.list();
+    assert_eq!(fixture.run_on(&list, 1).selection, Selection::Requeue);
+
+    // Its node is there and can never take it: that is said at once.
+    fixture.nodes[117].placeable = true;
+    fixture.nodes[117].live = true;
+    fixture.request = memory(1 << 20);
+    let list = fixture.list();
+    assert_eq!(fixture.run_on(&list, 1).selection, Selection::Unsupported);
+
+    // A node that the cell does not list is waited for as a silent one is.
+    fixture.constraints.pinned_node = Some(key("node-gone", 1).node_id);
+    let sample = fixture.run_on(&list, 1);
+    assert_eq!((sample.looked, sample.selection), (0, Selection::Requeue));
+}
+
+#[test]
 fn a_census_does_not_overflow_on_nodes_without_end() {
     let mut fixture = Fixture::new(1_000, 0);
     for node in &mut fixture.nodes {

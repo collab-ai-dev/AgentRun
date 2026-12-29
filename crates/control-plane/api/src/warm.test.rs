@@ -23,6 +23,7 @@ fn a_boot_builds_stock_and_a_node_local_startup_restore_does_not() {
         warm: None,
         vcpus_max: None,
         mem_resize: None,
+        disk_versions: None,
     });
     set_warm(&mut boot, spec("local:base")).unwrap();
     let internal::NodeStart::NodeBootConfigured(boot) = boot else {

@@ -88,11 +88,13 @@ pub enum RejectionCode {
     SnapshotNotReady,
     /// The node failed before admission.
     NodeFault,
+    /// The disk version the create starts a disk from is not on the node.
+    DiskVersionNotFound,
 }
 
 impl RejectionCode {
     /// Every code.
-    pub const ALL: [RejectionCode; 17] = [
+    pub const ALL: [RejectionCode; 18] = [
         RejectionCode::CapacityUnavailable,
         RejectionCode::NodeBusy,
         RejectionCode::NodeDraining,
@@ -110,6 +112,7 @@ impl RejectionCode {
         RejectionCode::WarmCeiling,
         RejectionCode::SnapshotNotReady,
         RejectionCode::NodeFault,
+        RejectionCode::DiskVersionNotFound,
     ];
 
     /// The code's text.
@@ -132,6 +135,7 @@ impl RejectionCode {
             RejectionCode::WarmCeiling => "warm_ceiling",
             RejectionCode::SnapshotNotReady => "snapshot_not_ready",
             RejectionCode::NodeFault => "node_fault",
+            RejectionCode::DiskVersionNotFound => "disk_version_not_found",
         }
     }
 
@@ -147,6 +151,7 @@ impl RejectionCode {
             C::StaticInfeasible => matches!(phase, P::DirectCreate | P::TicketAdmission),
             C::OfferInvalidOrExpired => matches!(phase, P::CreateWithOffer),
             C::NodeBusy
+            | C::DiskVersionNotFound
             | C::NodeDraining
             | C::CatalogIncompatible
             | C::NodeInfeasible
@@ -167,6 +172,16 @@ impl RejectionCode {
         } else {
             RejectionCode::InvalidRequest
         }
+    }
+
+    /// Whether a refusal of this code, as read in its phase, ends the create: no other node is
+    /// tried. A request that no node runs is one; so is a disk version that is not where the
+    /// create was sent for it.
+    pub const fn ends_create(self) -> bool {
+        matches!(
+            self,
+            RejectionCode::InvalidRequest | RejectionCode::DiskVersionNotFound
+        )
     }
 
     /// What the refusal memory keeps of this code, if anything.

@@ -29,6 +29,66 @@
    }
   },
   {
+   "path": "/internal/v1/sandboxes/{sandbox_id}/disk-versions",
+   "method": "POST",
+   "summary": "Take a disk version of a running sandbox",
+   "credential": [
+    "nodeControl"
+   ],
+   "request": "NodeDiskVersionTakeRequest",
+   "answers": {
+    "201": "DiskVersion"
+   }
+  },
+  {
+   "path": "/internal/v1/sandboxes/{sandbox_id}/disk-versions",
+   "method": "GET",
+   "summary": "List the disk versions of a sandbox, oldest first",
+   "credential": [
+    "nodeControl"
+   ],
+   "request": null,
+   "answers": {
+    "200": "DiskVersionPage"
+   }
+  },
+  {
+   "path": "/internal/v1/sandboxes/{sandbox_id}/disk-versions/rules",
+   "method": "PUT",
+   "summary": "Replace the rules of a sandbox's disk versions",
+   "credential": [
+    "nodeControl"
+   ],
+   "request": "NodeDiskVersionRulesRequest",
+   "answers": {
+    "200": "DiskVersionPage"
+   }
+  },
+  {
+   "path": "/internal/v1/sandboxes/{sandbox_id}/disk-versions/{version_id}",
+   "method": "PATCH",
+   "summary": "Change the labels, the mark or the end time of a disk version",
+   "credential": [
+    "nodeControl"
+   ],
+   "request": "NodeDiskVersionAmendRequest",
+   "answers": {
+    "200": "DiskVersion"
+   }
+  },
+  {
+   "path": "/internal/v1/sandboxes/{sandbox_id}/disk-versions/{version_id}",
+   "method": "DELETE",
+   "summary": "Drop a disk version whatever holds it",
+   "credential": [
+    "nodeControl"
+   ],
+   "request": "NodeDiskVersionDeleteRequest",
+   "answers": {
+    "200": "DiskVersion"
+   }
+  },
+  {
    "path": "/internal/v1/sandboxes/{sandbox_id}/environment",
    "method": "GET",
    "summary": "Read environment delivery status without secret values",
@@ -7649,6 +7709,9 @@
     },
     "mem_resize": {
      "$ref": "#/$defs/MemResize"
+    },
+    "disk_versions": {
+     "$ref": "#/$defs/NodeDiskVersions"
     }
    }
   },
@@ -7725,6 +7788,9 @@
     },
     "mem_resize": {
      "$ref": "#/$defs/MemResize"
+    },
+    "disk_versions": {
+     "$ref": "#/$defs/NodeDiskVersions"
     }
    }
   },
@@ -9023,6 +9089,13 @@
     "secret_ref": {
      "type": "string",
      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "keeps_versions": {
+     "type": "boolean",
+     "description": "An ephemeral disk that keeps disk versions: no capture leaves it out."
+    },
+    "from_version": {
+     "$ref": "#/$defs/DiskVersionId"
     }
    }
   },
@@ -16650,6 +16723,19 @@
     "updated_at": {
      "type": "integer",
      "format": "int64"
+    },
+    "data_disk_gib_max": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "The most GiB that the data disk of a sandbox and the space of its disk versions take together; 0 lets the tenant have neither. Absent: 64."
+    },
+    "disk_version_keep_last_count": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "maximum": 4294967295,
+     "description": "The newest this many disk versions stay, where a create's rules name neither a count nor a time; 0 fills in none. Absent: 100."
     }
    }
   },
@@ -17838,6 +17924,274 @@
     }
    },
    "description": "Answered with ETag \"<epoch>.<revision>\"; a matching If-None-Match answers 304 with no body. The revision moves when a policy or a warm profile changes and when a template record a profile needs changes."
+  },
+  "DiskVersion": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "id",
+    "sequence",
+    "taken_at_ms",
+    "labels",
+    "keep",
+    "durability"
+   ],
+   "properties": {
+    "id": {
+     "$ref": "#/$defs/DiskVersionId"
+    },
+    "sequence": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "taken_at_ms": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "data_disk_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "root_disk_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "labels": {
+     "$ref": "#/$defs/DiskVersionLabels"
+    },
+    "keep": {
+     "type": "boolean"
+    },
+    "durability": {
+     "$ref": "#/$defs/DiskVersionDurability"
+    },
+    "expires_at_ms": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "upload_refused": {
+     "$ref": "#/$defs/DiskVersionUploadRefused"
+    }
+   }
+  },
+  "DiskVersionAmend": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [],
+   "properties": {
+    "labels": {
+     "$ref": "#/$defs/DiskVersionLabels"
+    },
+    "keep": {
+     "type": "boolean"
+    },
+    "durable": {
+     "type": "boolean"
+    },
+    "expires_after_secs": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "maximum": 3153600000
+    }
+   }
+  },
+  "DiskVersionDurability": {
+   "type": "string",
+   "enum": [
+    "local",
+    "uploading",
+    "durable"
+   ]
+  },
+  "DiskVersionId": {
+   "type": "string",
+   "pattern": "^dv1-ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}-[0-9a-f]{32}$"
+  },
+  "DiskVersionLabels": {
+   "type": "object",
+   "maxProperties": 16,
+   "additionalProperties": {
+    "type": "string",
+    "maxLength": 128
+   }
+  },
+  "DiskVersionPage": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "versions",
+    "rules",
+    "versions_bytes",
+    "layers"
+   ],
+   "properties": {
+    "versions": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/DiskVersion"
+     }
+    },
+    "next_cursor": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 20,
+     "description": "The cursor of the next page; absent at the end."
+    },
+    "rules": {
+     "$ref": "#/$defs/DiskVersionRules"
+    },
+    "versions_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "layers": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    }
+   }
+  },
+  "DiskVersionRules": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [],
+   "properties": {
+    "keep_last_count": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1,
+     "maximum": 4294967295
+    },
+    "keep_last_secs": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "max_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    }
+   }
+  },
+  "DiskVersionTake": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [],
+   "properties": {
+    "labels": {
+     "$ref": "#/$defs/DiskVersionLabels"
+    },
+    "keep": {
+     "type": "boolean"
+    },
+    "durable": {
+     "type": "boolean"
+    },
+    "expires_after_secs": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1,
+     "maximum": 3153600000
+    },
+    "root": {
+     "type": "boolean"
+    }
+   }
+  },
+  "DiskVersionUploadRefused": {
+   "type": "string",
+   "enum": [
+    "over_quota",
+    "failed"
+   ]
+  },
+  "NodeDiskVersionAmendRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "mutation",
+    "amend"
+   ],
+   "properties": {
+    "mutation": {
+     "$ref": "#/$defs/NodeMutationRequest"
+    },
+    "amend": {
+     "$ref": "#/$defs/DiskVersionAmend"
+    }
+   }
+  },
+  "NodeDiskVersionDeleteRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "mutation"
+   ],
+   "properties": {
+    "mutation": {
+     "$ref": "#/$defs/NodeMutationRequest"
+    }
+   }
+  },
+  "NodeDiskVersionRulesRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "mutation",
+    "rules"
+   ],
+   "properties": {
+    "mutation": {
+     "$ref": "#/$defs/NodeMutationRequest"
+    },
+    "rules": {
+     "$ref": "#/$defs/DiskVersionRules"
+    },
+    "bound_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "The most bytes that the disks that keep versions and the space of their versions take together, by the tenant's policy; absent: the room of the node alone bounds them."
+    }
+   }
+  },
+  "NodeDiskVersionTakeRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "mutation",
+    "take"
+   ],
+   "properties": {
+    "mutation": {
+     "$ref": "#/$defs/NodeMutationRequest"
+    },
+    "take": {
+     "$ref": "#/$defs/DiskVersionTake"
+    }
+   }
+  },
+  "NodeDiskVersions": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [],
+   "description": "What of a boot keeps disk versions beside its data disk, and by which rules.",
+   "properties": {
+    "root": {
+     "type": "boolean"
+    },
+    "rules": {
+     "$ref": "#/$defs/DiskVersionRules"
+    }
+   }
   }
  }
 }

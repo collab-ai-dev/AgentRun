@@ -28,6 +28,11 @@ pub struct NodeMountSource {
     pub owner: Option<String>,
     #[serde(rename = "mode", skip_serializing_if = "Option::is_none")]
     pub mode: Option<u64>,
+    /// An ephemeral disk that keeps disk versions: no capture leaves it out.
+    #[serde(rename = "keeps_versions", skip_serializing_if = "Option::is_none")]
+    pub keeps_versions: Option<bool>,
+    #[serde(rename = "from_version", skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<String>,
     #[serde(rename = "access", skip_serializing_if = "Option::is_none")]
     pub access: Option<models::NodeMountAccess>,
     #[serde(rename = "subpath", skip_serializing_if = "Option::is_none")]
@@ -50,6 +55,8 @@ impl NodeMountSource {
             fs: None,
             owner: None,
             mode: None,
+            keeps_versions: None,
+            from_version: None,
             access: None,
             subpath: None,
             secret_ref: None,

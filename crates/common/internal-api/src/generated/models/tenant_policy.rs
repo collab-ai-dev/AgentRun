@@ -53,6 +53,15 @@ pub struct TenantPolicy {
         skip_serializing_if = "Option::is_none"
     )]
     pub replica_period_secs: Option<u64>,
+    /// The most GiB that the data disk of a sandbox and the space of its disk versions take together; 0 lets the tenant have neither. Absent: 64.
+    #[serde(rename = "data_disk_gib_max", skip_serializing_if = "Option::is_none")]
+    pub data_disk_gib_max: Option<u64>,
+    /// The newest this many disk versions stay, where a create's rules name neither a count nor a time; 0 fills in none. Absent: 100.
+    #[serde(
+        rename = "disk_version_keep_last_count",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disk_version_keep_last_count: Option<u64>,
     /// The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
     #[serde(rename = "config_revision", skip_serializing_if = "Option::is_none")]
     pub config_revision: Option<u64>,
@@ -107,6 +116,8 @@ impl TenantPolicy {
             rootfs,
             virt,
             replica_period_secs: None,
+            data_disk_gib_max: None,
+            disk_version_keep_last_count: None,
             config_revision: None,
             updated_at,
         }

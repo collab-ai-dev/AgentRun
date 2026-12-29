@@ -36,6 +36,7 @@ store from the operating system's random source, again on a collision, at most 8
 | `archive_target`, `archive_after_secs` | Where and when a pause archives by default |
 | `replica_period_secs` | Protection rounds by default ([lifecycle/protection-and-host-loss.md](../../lifecycle/protection-and-host-loss.md)) |
 | `fork_max`, `sandbox_vcpus_max`, `sandbox_mem_mib_max` | Bounds of one request (100, 32, 65,536) |
+| `data_disk_gib_max`, `disk_version_keep_last_count` | The most GiB that a sandbox's data disk and the space of its disk versions take together (64; 0: neither), and the newest disk versions that stay where a create's rules name neither a count nor a time (100; 0: none filled in) ([api/sandboxes.md](sandboxes.md#disk-versions)) |
 | `default_class`, `max_class` | Classes |
 | `remote_memory`, `root` | The backends the tenant's sandboxes may use; a request narrows them, never widens (defaults: `device`; `served` and `assembled`) |
 | `virt` | The kind of node the tenant's sandboxes run on: `any` (default), `hardware` or `pvm` ([control-plane/scheduling.md](../../control-plane/scheduling.md)) |

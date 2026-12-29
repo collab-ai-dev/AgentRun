@@ -132,7 +132,7 @@ worker and nodes ([contracts/node-control.md](node-control.md), [contracts/place
 | `archive_settling` | A resume found an archive whose commit may have been sent, and could not settle it in two passes, or the node has no archive authority; a move of a paused sandbox while the store of a live mount lacks a change | `owner_unavailable` (503, retryable) |
 | `not_held` | A kill of an ended row: the node holds no run | (resolution reads the row or the anchor) |
 | `disk_version_not_found` | A disk version that is not on this node: never taken, deleted, past its end time, another tenant's, or of an ended sandbox. "The sandbox is not here" is `not_here`, which alone makes the API server look for another owner | `not_found` (404) |
-| Every placement `RejectionCode` ([schemas/placement.proto](schemas/placement.proto)) | A node refused a placed create | The scheduler places again; when no node admits before the deadline, `capacity_unavailable`. Three keep their own meaning: `invalid_request` fails the create `invalid_request`, `snapshot_not_ready` answers `snapshot_not_ready`, `create_cancelled` ends a cancelled attempt |
+| Every placement `RejectionCode` ([schemas/placement.proto](schemas/placement.proto)) | A node refused a placed create | The scheduler places again; when no node admits before the deadline, `capacity_unavailable`. Four keep their own meaning: `invalid_request` fails the create `invalid_request`, `disk_version_not_found` fails it `not_found` without another node being tried, `snapshot_not_ready` answers `snapshot_not_ready`, `create_cancelled` ends a cancelled attempt |
 
 ### The node's answers on the wire
 

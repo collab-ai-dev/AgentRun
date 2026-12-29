@@ -95,15 +95,15 @@ pub fn public_router(state: &State) -> Router<State> {
         )
         .route(
             "/v1/sandboxes/{id}/disk-versions",
-            post(disk_versions_unserved).get(disk_versions_unserved),
+            post(take_disk_version).get(disk_versions),
         )
         .route(
             "/v1/sandboxes/{id}/disk-versions/rules",
-            put(disk_versions_unserved),
+            put(put_disk_version_rules),
         )
         .route(
             "/v1/sandboxes/{id}/disk-versions/{version}",
-            axum::routing::patch(disk_versions_unserved).delete(disk_versions_unserved),
+            axum::routing::patch(amend_disk_version).delete(delete_disk_version),
         )
         .route("/v1/sandboxes/{id}/connect", post(connect))
         .route("/v1/sandboxes/{id}/ingress", post(ingress))
@@ -583,30 +583,100 @@ async fn sentry_dumps(
     .await
 }
 
-/// A cell serves no disk versions: no node of a cell is asked for one, and a create that names
-/// a data disk is refused the same way. The caller learns it of a sandbox of its own that
-/// runs, as on any other route: another's is not there, and an archived one is to be resumed.
-async fn disk_versions_unserved(
+async fn take_disk_version(
     Axum(s): Axum<State>,
     Extension(caller): Extension<TenantCaller>,
-    Path(ids): Path<Vec<String>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Received,
 ) -> Response {
     tenant_route(caller, OTHER, async |caller| {
-        let sandbox = sandbox_id(ids.first().map_or("", String::as_str))?;
-        let missing = || ApiError::refused(PublicCode::NotFound, "no such disk version");
-        // The version's spelling is read before a peer is asked; whose it is, after the
-        // sandbox turned out to be the caller's.
-        let version = (ids.get(1))
-            .map(|version| agentrun_identity::DiskVersionId::parse(version).map_err(|_| missing()))
-            .transpose()?;
-        s.service.owner_node(&caller, sandbox).await?;
-        if version.is_some_and(|version| version.sandbox() != sandbox) {
-            return Err(missing());
-        }
-        Err(ApiError::refused(
-            PublicCode::UnsupportedCombination,
-            crate::create::DISK_VERSIONS_UNSERVED,
-        ))
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let request: public::TakeDiskVersionRequest = decode_public(body)?;
+        let reply = s
+            .service
+            .take_disk_version(&caller, sandbox, request, &key)
+            .await?;
+        Ok(Answer::json(reply.status, &reply.body)?.replayed(reply.replayed))
+    })
+    .await
+}
+
+async fn disk_versions(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let pairs = pairs(uri.query())?;
+        only(&pairs, &["cursor", "limit"])?;
+        let (cursor, limit) = (single(&pairs, "cursor")?, single(&pairs, "limit")?);
+        Answer::ok(
+            &s.service
+                .disk_versions(&caller, sandbox, cursor, limit)
+                .await?,
+        )
+    })
+    .await
+}
+
+async fn put_disk_version_rules(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Received,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let request: public::DiskVersionRules = decode_public(body)?;
+        let reply = s
+            .service
+            .set_disk_version_rules(&caller, sandbox, request, &key)
+            .await?;
+        Ok(Answer::ok(&reply.body)?.replayed(reply.replayed))
+    })
+    .await
+}
+
+async fn amend_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path((id, version)): Path<(String, String)>,
+    body: Received,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let request: public::AmendDiskVersionRequest = decode_public(body)?;
+        let amended = s
+            .service
+            .amend_disk_version(&caller, sandbox, &version, request, &key)
+            .await?;
+        Ok(Answer::ok(&amended.body)?.replayed(amended.replayed))
+    })
+    .await
+}
+
+async fn delete_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path((id, version)): Path<(String, String)>,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let dropped = s
+            .service
+            .delete_disk_version(&caller, sandbox, &version, &key)
+            .await?;
+        Ok(Answer::ok(&dropped.body)?.replayed(dropped.replayed))
     })
     .await
 }

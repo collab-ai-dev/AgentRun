@@ -17,6 +17,7 @@
 mod client;
 pub mod data_plane;
 mod desktop;
+mod disk_versions;
 mod endpoint;
 mod error;
 mod operations;

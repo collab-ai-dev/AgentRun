@@ -294,6 +294,7 @@ A refusal travels as a reply, never as a transport status, so a scheduler can te
 | `request_deadline_exceeded` | All | None |
 | `sender_mismatch`, `stale_generation`, `duplicate_conflict`, `invalid_request`, `node_incarnation_mismatch` | All | None |
 | `offer_invalid_or_expired` | Offer | None |
+| `disk_version_not_found` | All | None: it ends the create, no other node is tried, and nothing is held against the node |
 
 The phases are `direct_create` (a `TryCreate`), `ticket_admission` (a wait ticket) and `create_with_offer`; a code illegal in its phase is replaced by
 `invalid_request`, which fails the create, and the refusal's detail names the code it replaced. A create with an offer that

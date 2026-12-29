@@ -522,8 +522,16 @@ fn a_create_goes_to_the_one_node_that_presents_what_it_needs() {
         );
         let rig = Rig::new([fits, lacks.clone()]);
         assert_eq!(all_to(&rig, &constraints), "fits", "{what}");
+        let pinned = constraints.pinned_node.is_some();
         let alone = Rig::new([lacks]).ask(1, PLAIN, size(16), constraints, NOW);
-        assert_eq!(why(&alone), &Unsent::Fail(Reason::Unsupported), "{what}");
+        // A create that names its node waits for it: a node that is not in view may register
+        // again, and no other node says anything of whether it can take the create.
+        let ends = if pinned {
+            Unsent::Requeue(Requeue::NoRoom)
+        } else {
+            Unsent::Fail(Reason::Unsupported)
+        };
+        assert_eq!(why(&alone), &ends, "{what}");
     }
 }
 

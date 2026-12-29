@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use agentrun_sdk::CertificateDescriptor;
 use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult};
 use agentrun_sdk::models::{
-    ConnectTicket, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
-    Template, TemplateVersion, Toolkit,
+    ConnectTicket, DiskVersion, DiskVersionPage, NetworkBindingStatus, NetworkPolicyVersion,
+    Operation, Sandbox, Snapshot, Template, TemplateVersion, Toolkit,
 };
 use clap::ValueEnum;
 use serde::Serialize;
@@ -63,6 +63,12 @@ pub enum Output {
     },
     Toolkits {
         toolkits: Vec<Toolkit>,
+        next_cursor: Option<String>,
+    },
+    DiskVersion(Box<DiskVersion>),
+    /// A page of a sandbox's disk versions, with the rules in force and what they hold.
+    DiskVersions {
+        page: Box<DiskVersionPage>,
         next_cursor: Option<String>,
     },
     PolicyVersion {
@@ -165,8 +171,11 @@ pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
 }
 
 fn labels(sandbox: &Sandbox) -> String {
-    let mut labels: Vec<_> = sandbox
-        .labels
+    label_text(&sandbox.labels)
+}
+
+fn label_text(labels: &std::collections::HashMap<String, String>) -> String {
+    let mut labels: Vec<_> = labels
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
@@ -303,6 +312,8 @@ impl Output {
                 toolkits,
                 next_cursor,
             } => json!({"toolkits": toolkits, "next_cursor": next_cursor}),
+            Output::DiskVersion(version) => value(version.as_ref()),
+            Output::DiskVersions { page, .. } => value(page.as_ref()),
             Output::PolicyVersion { version, created } => {
                 let mut value = value(version.as_ref());
                 if let (Some(created), Value::Object(map)) = (created, &mut value) {
@@ -556,6 +567,55 @@ impl Output {
                 let mut out = table(
                     &["ARTIFACT_ID", "STATE", "SANDBOX_ID", "CREATED_AT_MS"],
                     &rows,
+                );
+                next(&mut out, next_cursor);
+                out
+            }
+            Output::DiskVersion(version) => pairs(&[
+                ("id", version.id.clone()),
+                ("sequence", version.sequence.to_string()),
+                ("taken_at_ms", version.taken_at_ms.to_string()),
+                ("data_disk_bytes", or_dash(version.data_disk_bytes)),
+                ("root_disk_bytes", or_dash(version.root_disk_bytes)),
+                ("keep", version.keep.to_string()),
+                ("durability", wire(&version.durability)),
+                ("expires_at_ms", or_dash(version.expires_at_ms)),
+                ("labels", label_text(&version.labels)),
+            ]),
+            Output::DiskVersions { page, next_cursor } => {
+                let row = |version: &DiskVersion| {
+                    vec![
+                        version.id.clone(),
+                        version.sequence.to_string(),
+                        version.taken_at_ms.to_string(),
+                        version.keep.to_string(),
+                        wire(&version.durability),
+                        or_dash(version.expires_at_ms),
+                    ]
+                };
+                let mut out = table(
+                    &[
+                        "ID",
+                        "SEQUENCE",
+                        "TAKEN_AT_MS",
+                        "KEEP",
+                        "DURABILITY",
+                        "EXPIRES_AT_MS",
+                    ],
+                    &page.versions.iter().map(row).collect::<Vec<_>>(),
+                );
+                let rules = &page.rules;
+                let _ = writeln!(
+                    out,
+                    "rules: keep_last_count {}, keep_last_secs {}, max_bytes {}",
+                    or_dash(rules.keep_last_count),
+                    or_dash(rules.keep_last_secs),
+                    or_dash(rules.max_bytes),
+                );
+                let _ = writeln!(
+                    out,
+                    "versions_bytes: {}, layers: {}",
+                    page.versions_bytes, page.layers
                 );
                 next(&mut out, next_cursor);
                 out

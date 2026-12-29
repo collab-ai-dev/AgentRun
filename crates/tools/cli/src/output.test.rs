@@ -474,3 +474,38 @@ fn a_finished_build_prints_the_version_it_made() {
         "{text}"
     );
 }
+
+#[test]
+fn a_page_of_disk_versions_shows_the_rules_and_what_they_hold() {
+    let version: DiskVersion = serde_json::from_value(serde_json::json!({
+        "id": "dv1-a", "sequence": 4, "taken_at_ms": 7, "data_disk_bytes": 1_073_741_824u64,
+        "labels": {"b": "2", "a": "1"}, "keep": true, "durability": "local",
+    }))
+    .unwrap();
+    let one = Output::DiskVersion(Box::new(version.clone()));
+    let text = one.render(Format::Text);
+    assert!(text.contains("durability       local\n"), "{text}");
+    assert!(text.contains("labels           a=1,b=2\n"), "{text}");
+    assert!(text.contains("root_disk_bytes  -\n"), "{text}");
+    assert_eq!(one.json()["sequence"], 4);
+
+    let page: DiskVersionPage = serde_json::from_value(serde_json::json!({
+        "versions": [version], "next_cursor": "4", "rules": {"keep_last_count": 3},
+        "versions_bytes": 4096, "layers": 2,
+    }))
+    .unwrap();
+    let listed = Output::DiskVersions {
+        next_cursor: page.next_cursor.clone(),
+        page: Box::new(page),
+    };
+    let text = listed.render(Format::Text);
+    assert!(text.contains("dv1-a"), "{text}");
+    assert!(
+        text.contains("rules: keep_last_count 3, keep_last_secs -, max_bytes -\n"),
+        "{text}"
+    );
+    assert!(text.contains("versions_bytes: 4096, layers: 2\n"), "{text}");
+    assert!(text.contains("next cursor: 4\n"), "{text}");
+    assert_eq!(listed.json()["rules"]["keep_last_count"], 3);
+    assert_eq!(listed.json()["next_cursor"], "4");
+}

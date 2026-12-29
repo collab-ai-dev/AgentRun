@@ -385,6 +385,23 @@ of its sandbox, so no number of interrupted takes quarantines it.
 **The sweep** drops versions past their end time, closes stores that nobody used for 10 minutes, and removes the
 store of a sandbox that ended, with every version in it.
 
+## In a cell
+
+The API server of a cell is the first to check a create and a call, and the node is the second
+([contracts/api/sandboxes.md](../../contracts/api/sandboxes.md#disk-versions)).
+
+| What | Who decides, and how |
+|---|---|
+| Which node takes a create with a data disk | A node states `disk.versions` when its backend cuts a running disk under a name that stays. The create asks placement for that capability, one for each backend |
+| Which node takes a create from a version | The node whose tag is in the version's ID: a sandbox that keeps versions never moves, so the version is where its sandbox was born. The create is pinned to it, and placement judges that node alone: silent or full, the create waits; a node that can never take it ends the create at once |
+| The node has not the version | It refuses with `disk_version_not_found`, a placement refusal of its own that is legal in every phase. The scheduler ends the create on it, tries no other node and holds nothing against this one; the tenant reads `404`, "the disk version this create starts a disk from is not there: its rules dropped it, it was deleted, or its sandbox ended" |
+| What the node is told | The disk as a mount named `data-disk` whose source says `keeps_versions` (and `from_version`), and `disk_versions` with the rules. The API server writes the space down: `max_bytes`, or the size of the disk |
+| The room | The root, the disk and the space of the versions, asked of placement and charged to the node's row alike |
+| The archive | None: the workload names no archive target and no archive delay, whatever the tenant's policy says, and a tenant whose sandboxes are replicated has no data disk |
+| Warm stock | Serves no such create: stock has no disk that keeps versions |
+| A restore elsewhere | The node builds no restore specification of a record whose data disk keeps versions: a sandbox restored from one would have lost the disk without a word |
+| The calls of one sandbox | Sent to the owner as any other verb of a sandbox: the node that a hint names first, another one only after that node disowned the run. A take has 240 s, since the guest has 60 s of it and a VMM that does not answer up to 150 s |
+
 ## Locks
 
 The order is fixed: the lane of takes, the sandbox, the store of the source, the store of the clone, files.

@@ -144,13 +144,13 @@ REG_DRILLS=(
   cell-cloudhv cell-e2b-cloudhv cell-migration-cloudhv
   linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
   aio cell-host-loss cell-lifecycle cell-fault cell-replicas cell-postgres cell-store cell-burst
-  cell-renewals
+  cell-renewals cell-versions
 )
 # The options of the cell drill that no entry above uses, each with the reason.
 # --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
 # --paused-relief: disk-pressure covers the relief on one node
 # --postgres-failover: needs a second database host
-# --keep --size --scratch-fs --port-base: how a run is set up
+# --keep --size --scratch-fs --port-base --version-creates: how a run is set up
 # The OCI layouts the template drills read, each saved once per host from the host's docker.
 REG_OCI_IMAGES=(ubuntu=ubuntu:24.04 debian=debian:bookworm-slim alpine=alpine:3.20 python=python:3.12-alpine)
 # The AIO image, release 1.11.0.
@@ -162,7 +162,7 @@ drill_planes() {
     cell-warm | cell-join | cell-migration | cell-migration-s3 | cell-migration-held | cell-migration-cloudhv) echo 3 ;;
     cell-migration-mounts | cell-migration-toolkits | cell-mounts) echo 3 ;;
     cell-host-loss) echo 3 ;;
-    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals) echo 2 ;;
+    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals | cell-versions) echo 2 ;;
     cloudhv-driver) echo 0 ;;
     *) echo 1 ;;
   esac
@@ -189,6 +189,7 @@ reg_tag() {
     cell-migration-cloudhv) echo cmc ;;
     cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
     cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;; cell-renewals) echo crn ;;
+    cell-versions) echo cdv ;;
     *) echo "$1" ;;
   esac
 }
@@ -216,13 +217,13 @@ reg_drills_of() {
   case "$1" in
     *.md | skills/* | fixtures/* | .github/* | crates/*/*/tests/* | *.test.rs | *.test.py) echo none ;;
     crates/control-plane/sim/* | crates/control-plane/operator/* | crates/tools/* | crates/data-plane/desktop-gateway/*) echo none ;;
-    crates/control-plane/store/*) echo cell cell-collection cell-lifecycle cell-postgres cell-store ;;
+    crates/control-plane/store/*) echo cell cell-collection cell-lifecycle cell-postgres cell-store cell-versions ;;
     crates/control-plane/collector/*) echo cell-collection ;;
     crates/control-plane/derived/*) echo cell cell-warm cell-replicas ;;
     crates/control-plane/e2b/*) echo cell-e2b cell-e2b-cloudhv ;;
     crates/control-plane/admin/*) echo cell-warm cell-join cell-migration cell-host-loss cell-lifecycle ;;
-    crates/control-plane/placement/* | crates/control-plane/placement-actor/*) echo cell cell-warm cell-fault cell-burst ;;
-    crates/control-plane/*) echo cell cell-lifecycle cell-replicas cell-fault cell-migration cell-warm cell-e2b ;;
+    crates/control-plane/placement/* | crates/control-plane/placement-actor/*) echo cell cell-warm cell-fault cell-burst cell-versions ;;
+    crates/control-plane/*) echo cell cell-lifecycle cell-replicas cell-fault cell-migration cell-warm cell-e2b cell-versions ;;
     crates/data-plane/ingress/*) echo cell cell-e2b ;;
     crates/runtime/egress/* | crates/runtime/net/*)
       # A guest's network: its policy and restarts, a joined node, a fork and an image with a
@@ -877,6 +878,7 @@ reg_argv() {
     cell-replicas) REG_ARGV+=("${base[@]}" --replicas) ;;
     cell-burst) REG_ARGV+=("${base[@]}" --burst) ;;
     cell-renewals) REG_ARGV+=("${base[@]}" --nodes 2 --tls --renewals 900) ;;
+    cell-versions) REG_ARGV+=("${base[@]}" --nodes 2 --disk-versions) ;;
     cell-postgres) REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas) ;;
     cell-store)
       REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas --store-drill

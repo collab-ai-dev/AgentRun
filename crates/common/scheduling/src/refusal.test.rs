@@ -385,3 +385,23 @@ fn a_refused_template_spares_the_creates_of_another() {
     assert!(memory.excludes(&query(&on("base", "t9")), &revisions(1, 1), now));
     assert!(!memory.excludes(&query(&on("other", "t2")), &revisions(1, 1), now));
 }
+
+/// A disk version that is not where the create was sent for it is said in any phase, ends the
+/// create as a request that no node runs does, and is nothing a scheduler remembers of the node.
+#[test]
+fn a_version_that_is_not_there_is_legal_in_every_phase_and_ends_the_create() {
+    let code = RejectionCode::DiskVersionNotFound;
+    assert_eq!(code.as_str(), "disk_version_not_found");
+    for phase in [
+        RejectionPhase::DirectCreate,
+        RejectionPhase::TicketAdmission,
+        RejectionPhase::CreateWithOffer,
+    ] {
+        assert_eq!(code.in_phase(phase), code, "{phase:?}");
+    }
+    assert_eq!(code.remembered(), None);
+    let ends: Vec<_> = (RejectionCode::ALL.into_iter())
+        .filter(|code| code.ends_create())
+        .collect();
+    assert_eq!(ends, [RejectionCode::InvalidRequest, code]);
+}

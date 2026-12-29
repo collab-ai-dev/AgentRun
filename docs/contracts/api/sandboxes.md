@@ -240,10 +240,10 @@ or of a network policy; these are always "disk versions".
 
 | Create field | Limits |
 |---|---|
-| `data_disk.path` | Absolute, 2 to 4,096 characters, and not the path of a mount |
+| `data_disk.path` | Absolute, 2 to 4,096 characters, and not over, under or equal to a mount, a toolkit or an export |
 | `data_disk.size_gib` | 1 to 256 |
 | `data_disk.owner`, `data_disk.mode` | For a fresh disk alone: a name or uid of at most 32 characters, and 0 to 07777 |
-| `data_disk.from_version` | A disk version of the same tenant, on this node: the disk begins as it and keeps versions itself. `size_gib` is the version's (`400` names the right one). Another tenant's version, one past its end time, and one of a sandbox that ended are `404 disk_version_not_found`; `409` where the node's base of such a disk was made again since the version |
+| `data_disk.from_version` | A disk version of the same tenant: the disk begins as it and keeps versions itself. `size_gib` is the version's (`400` names the right one). Another tenant's version, one past its end time, and one of a sandbox that ended are `404 disk_version_not_found`; `409` where the node's base of such a disk was made again since the version |
 | `disk_versions.root` | Disk versions may hold the root too |
 | `disk_versions.rules` | `keep_last_count`, `keep_last_secs`, `max_bytes`, each at least 1. `max_bytes` absent is the size of the disk, and it is charged to the sandbox beside the disk |
 
@@ -276,8 +276,34 @@ expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at m
 - A sandbox that keeps disk versions pauses without an archive. A node of a cell that is short of disk may end
   such a paused sandbox (`end_reason: disk_pressure`), and its disk versions end with it.
 
-A standalone node serves these routes. A cell refuses them, and a create that names `data_disk` or `disk_versions`,
-as `unsupported_combination`.
+**In a cell** the API server checks every range before it asks a node, and the node checks again:
+
+- A create that names `data_disk` goes only to a node that states `disk.versions`
+  ([contracts/fact-plane.md](../fact-plane.md)); where no node of the cell does, it is `400` at once.
+- A create whose disk names `from_version` starts on the node that holds the version. The node is read from the
+  version's ID, and no store is asked. While that node is silent or full the create waits for it within its own
+  time; a node that left the cell took its versions with it (`404`); and where this replica's list of nodes may be
+  older than the node, the answer is `503` and never `404`.
+- The tenant's policy bounds the disk and the space of its versions together (`data_disk_gib_max`, 64 GiB; 0 lets
+  the tenant have neither), at the create and at new rules. Where rules name neither `keep_last_count` nor
+  `keep_last_secs`, the policy's `disk_version_keep_last_count` (100; 0 fills in none) is the count.
+- A tenant whose policy replicates its sandboxes (`replica_period_secs`) has no data disk: a replica does not carry
+  one (`unsupported_combination`). `disk_versions.root` is `unsupported_combination` too.
+- Nothing of such a sandbox is archived: its create names no archive target to its node, whatever the tenant's
+  policy says, and a pause that asks for an archive is refused by name.
+- The five routes go to the node that runs the sandbox. A take has 240 s there, any other call 15 s.
+
+| Status | Of which route | When |
+|---|---|---|
+| `200`, `201` | All; `201` is a take's | Done. `Idempotency-Replayed: true` where the key was used before for the same request |
+| `400 invalid_request` | All | A body outside its schema, a label, an end time, a limit, a cursor or a rule out of range, a mutation without a key |
+| `401`, `403` | All | No credential, or one that the tenant's policy does not hold |
+| `404 not_found` | All | No such sandbox of this tenant; a version that is not there, of another sandbox, past its end time or spelled another way |
+| `409 conflict`, `409 idempotency_conflict` | Mutations | The sandbox keeps no disk versions, does not run, or changed meanwhile; the key was used for another request |
+| `409 not_capturable`, `409 unsupported_combination` | A take, an amend | The guest cannot write back; `durable` or `root` where the deployment has neither |
+| `410 gone` | All | The sandbox ended |
+| `429` | All | The tenant's rate |
+| `503 owner_unavailable`, `503` | All | The node does not answer, or a take is to be sent again with the same key |
 
 ## Tickets
 

@@ -729,6 +729,7 @@ fn configured_boot() -> Start {
             warm: None,
             vcpus_max: None,
             mem_resize: None,
+            disk_versions: None,
         }),
         vcpus: 1,
         mem_mib: 512,

@@ -34,6 +34,7 @@ pub mod clock;
 pub mod config;
 pub mod convert;
 pub mod create;
+pub mod data_disk;
 pub mod derived;
 pub mod discovery;
 mod error;

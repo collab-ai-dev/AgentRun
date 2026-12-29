@@ -11,7 +11,7 @@ use agentrun_cp_placement::engine::Reason;
 use agentrun_error::{HttpStatus, OperationKind, PublicCode};
 use agentrun_identity::OperationId;
 use agentrun_metrics::{Collection, Counter, Histogram, LabelSet};
-use agentrun_scheduling::{FailureClass, Unplaced};
+use agentrun_scheduling::{FailureClass, RejectionCode, Unplaced};
 use agentrun_telemetry::current_request_id;
 use tokio::time::Instant;
 
@@ -353,6 +353,10 @@ impl CreateTimes {
         self.placement = Some(match why {
             Reason::QueueFull => CreateEnd::QueueFull,
             Reason::QuotaExceeded => CreateEnd::Quota,
+            Reason::Rejected {
+                code: RejectionCode::DiskVersionNotFound,
+                ..
+            } => CreateEnd::Denied,
             Reason::Unsupported | Reason::Rejected { .. } => CreateEnd::Invalid,
             Reason::Unplaced(Unplaced::OutcomeAmbiguous)
             | Reason::Failed {

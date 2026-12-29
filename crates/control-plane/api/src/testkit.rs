@@ -51,6 +51,8 @@ pub(crate) fn policy(tenant: &str, epoch: u64, revoked: bool) -> internal::Tenan
         rootfs: vec![internal::RootfsRealization::Served],
         virt: internal::TenantVirt::Any,
         replica_period_secs: None,
+        data_disk_gib_max: None,
+        disk_version_keep_last_count: None,
         config_revision: None,
         updated_at: 0,
     }
