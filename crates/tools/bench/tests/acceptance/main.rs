@@ -19,6 +19,7 @@ mod churn;
 mod cli;
 mod cold;
 mod dirty;
+mod diskversions;
 mod epoch;
 mod facade;
 mod fixtures;

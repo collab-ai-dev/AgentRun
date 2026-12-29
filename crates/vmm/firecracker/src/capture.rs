@@ -634,7 +634,6 @@ impl FirecrackerDriver {
                     // The engine stands on the files that the chain's names give only where the
                     // parent's index names them: it is built again where the capture before this
                     // one left folds in the VM's directory.
-                    share_chain_files(&self.host, inner, drive);
                     if let Err(error) = ensure_parent_index(&drive.drive) {
                         tracing::warn!(
                             backend_id = %inner.backend_id,
@@ -643,6 +642,9 @@ impl FirecrackerDriver {
                             "a drive's parent index was not built; its cut adds a layer to the engine's chain"
                         );
                     }
+                    // After the index: one that was built just now is a new file, which the
+                    // VMM's group has to read as well.
+                    share_chain_files(&self.host, inner, drive);
                     // A sealed delta is named for its hold: the checkpoint directory's name.
                     let hold = hold_of_checkpoint(request.dir).unwrap_or_else(|| name.clone());
                     let name = sealed_name(&hold, drive.drive.index(), None);
@@ -1377,7 +1379,6 @@ impl FirecrackerDriver {
                     format!("the sealed name {} was used before", cut.sealed),
                 ));
             }
-            share_chain_files(&self.host, inner, drive);
             if let Err(error) = ensure_parent_index(&drive.drive) {
                 tracing::warn!(
                     backend_id = %inner.backend_id,
@@ -1386,6 +1387,9 @@ impl FirecrackerDriver {
                     "a drive's parent index was not built; its cut adds a layer to the engine's chain"
                 );
             }
+            // After the index: one that was built just now is a new file, which the VMM's
+            // group has to read as well.
+            share_chain_files(&self.host, inner, drive);
             drive
                 .drive
                 .chain()

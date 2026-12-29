@@ -401,6 +401,13 @@ fn further() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(900)),
         Scenario::run(
+            "further.20-disk-versions",
+            "R1",
+            "Versions of a running data disk, and disks that begin as one",
+            crate::diskversions::disk_versions,
+        )
+        .within(Duration::from_secs(1200)),
+        Scenario::run(
             "further.09-startup-hinting",
             "R2",
             "Startup hinting run",

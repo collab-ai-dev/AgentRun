@@ -165,10 +165,17 @@ fn a_name_that_no_chain_reaches_goes_and_another_drives_files_stay() {
     // What a kill after an exchange leaves: a sealed name that no writer's chain has.
     std::fs::copy(drive.vm().file(&names[0]), drive.vm().file("left.d0.cow")).unwrap();
     std::fs::write(drive.vm().file("left.d0.cow.index"), b"index").unwrap();
+    // The writer and a layer of the guest's memory are no disk's files.
+    for memory in ["memory.cow", "hold-1.m.cow", "memory.fold.hold-1.m.cow"] {
+        std::fs::write(drive.vm().file(memory), b"memory").unwrap();
+    }
     let before = (updater.read_all(), other.read_all());
     let head = names[2].clone();
     let stood = stand_on_store(&drive, &store, &head, &head).unwrap();
     assert_eq!((stood.exchanged, stood.removed), (0, 1));
+    for memory in ["memory.cow", "hold-1.m.cow", "memory.fold.hold-1.m.cow"] {
+        assert!(drive.vm().file(memory).exists(), "{memory}");
+    }
     assert!(!drive.vm().file("left.d0.cow").exists());
     assert!(!drive.vm().file("left.d0.cow.index").exists());
     assert!(drive.vm().file("other.d1.cow").exists());

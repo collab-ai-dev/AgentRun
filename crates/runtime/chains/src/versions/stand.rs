@@ -144,13 +144,28 @@ fn drive_of_writer(name: &str) -> Option<u32> {
     crate::names::is_writer_of(name, drive).then_some(drive)
 }
 
-/// The sealed deltas that the VM's directory names: every `.cow` that is no writer and no fold
-/// kept apart.
+/// The sealed deltas of the VM's drives that its directory names: `<name>.d<i>.cow` and
+/// `<name>.d<i>.<attempt>.cow`. Any other file is not a disk's: the writer and the layers of the
+/// guest's memory end in `.cow` as well, and no chain of a drive reaches them.
 fn sealed_names(vm: &VmDir) -> Result<Vec<String>> {
     Ok(names(vm)?
         .into_iter()
-        .filter(|name| name.ends_with(".cow") && !name.starts_with("drive-"))
+        .filter(|name| !name.starts_with("drive-") && is_sealed_of_a_drive(name))
         .collect())
+}
+
+fn is_sealed_of_a_drive(name: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let Some(rest) = name.strip_suffix(".cow") else {
+        return false;
+    };
+    let mut parts = rest.rsplit('.');
+    let drive = |part: &str| part.strip_prefix('d').is_some_and(digits);
+    match (parts.next(), parts.next()) {
+        (Some(last), _) if drive(last) => true,
+        (Some(attempt), Some(before)) => digits(attempt) && drive(before),
+        _ => false,
+    }
 }
 
 /// The regular files of the VM's directory, temporary names left out.
