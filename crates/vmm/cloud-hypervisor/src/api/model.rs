@@ -124,6 +124,9 @@ pub struct DiskConfig {
     pub guest_block_size: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_optimal_io_size: Option<u64>,
+    /// The drive offers its guest no flush.
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_guest_flush: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limiter_config: Option<RateLimiterConfig>,
 }
@@ -321,6 +324,10 @@ pub struct LocalCowUpdate {
     pub switch: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// How long the update waits for the drive's requests before the VMM refuses it; without
+    /// it, as long as a pause of the VM does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
 }
 
 impl LocalCowUpdate {
@@ -331,6 +338,7 @@ impl LocalCowUpdate {
             seal: true,
             switch: false,
             path: None,
+            settle_ms: None,
         }
     }
 
@@ -341,6 +349,7 @@ impl LocalCowUpdate {
             seal: false,
             switch: true,
             path: Some(path.into()),
+            settle_ms: None,
         }
     }
 }

@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use crate::ensure;
 use crate::further::{pause, sh};
 use crate::node::{Node, TEMPLATE, TENANT_TOKEN};
-use crate::real::Backend;
 use crate::runner::Outcome;
 use crate::steps::{Ctx, id_of, model, state};
 
@@ -299,16 +298,6 @@ pub fn disk_versions() -> Outcome {
     crate::real::needs_real("a disk version is cut under a real guest that writes its disk back")?;
     let mut node = Node::standalone("node-a")?;
     let client = node.client()?;
-    if crate::real::backend() != Backend::Firecracker {
-        // A backend that cuts no running disk refuses the create by name.
-        return match node.block_on(create(&client, "/work", None)) {
-            Err(fault) if fault.contains("unsupported_combination") => Ok(()),
-            Err(fault) => Err(format!(
-                "a data disk on this backend was refused as: {fault}"
-            )),
-            Ok(_) => Err("a data disk on a backend that cuts no running disk".to_owned()),
-        };
-    }
     let mut faults: Vec<String> = Vec::new();
     let mut step = |what: &str, outcome: Outcome| {
         if let Err(fault) = outcome {
@@ -669,10 +658,6 @@ pub fn disk_versions() -> Outcome {
 /// node of their own, whose disk no clone of the other scenario fills.
 pub fn disk_versions_of_two_disks() -> Outcome {
     crate::real::needs_real("a version of two disks is cut under a real guest")?;
-    if crate::real::backend() != Backend::Firecracker {
-        // The refusal by name is the other scenario's.
-        return Ok(());
-    }
     let node = Node::standalone("node-a")?;
     let mut faults: Vec<String> = Vec::new();
     let mut step = |what: &str, outcome: Outcome| {

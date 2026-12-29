@@ -211,8 +211,7 @@ allocates and completes, or fails with the block's ownership unchanged.
 ## Cancellation and shutdown
 
 - **Settle.** Before a seal or a switch, the VMM settles the drive: it drains the engine's
-completions for at most `local_cow.settle_wait_ms` (150) on Firecracker, and within upstream's pause bounds on Cloud
-Hypervisor ([chains.md](chains.md#bounded-drain)), then publishes every completion to the used
+completions for a bounded time ([chains.md](chains.md#bounded-drain)), then publishes every completion to the used
 ring. A request still held after the bound refuses the seal or the switch, and the drive keeps
 its writer ([chains.md](chains.md#bounded-drain)). A seal or a switch is refused while the engine is
 fatal or holds any request that is pending, started, or completed and not yet taken.

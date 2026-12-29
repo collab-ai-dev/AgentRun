@@ -31,9 +31,10 @@ fn the_defaults_are_the_documented_ones() {
         (
             c.disk_queues,
             c.guest_disk_read_ahead_kib,
-            c.burst_restores_at
+            c.burst_restores_at,
+            c.guest_flush
         ),
-        (4, 1_024, 10)
+        (4, 1_024, 10, false)
     );
     assert_eq!(
         (c.api_ready_timeout_ms, c.guest_boot_timeout_secs),

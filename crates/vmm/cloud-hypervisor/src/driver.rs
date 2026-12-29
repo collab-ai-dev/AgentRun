@@ -814,6 +814,7 @@ impl Inner {
             max_phys_bits: self.config.max_phys_bits,
             disk_queues: self.config.disk_queues,
             optimal_io_bytes: self.config.optimal_io_bytes(),
+            guest_flush: self.config.guest_flush,
             free_page_reporting: self.config.balloon_free_page_reporting,
             desktop: (description.spec().runtime.os == GuestOs::Macos)
                 .then(|| self.desktop(&taken.run_dir, taken.backend_id))
@@ -2026,6 +2027,16 @@ impl Driver for CloudHypervisorDriver {
     fn cut_root(&self, op: OperationId, vm: &ChVm) -> Result<agentrun_vmm_driver::RootCut> {
         let _ = op;
         self.inner.cut_root(vm)
+    }
+
+    fn cut_disks(
+        &self,
+        op: OperationId,
+        vm: &ChVm,
+        cuts: &[agentrun_vmm_driver::DiskCutRequest],
+    ) -> Result<Vec<agentrun_vmm_driver::DiskCut>> {
+        let _ = op;
+        self.inner.cut_disks(vm, cuts)
     }
 
     fn index_disks(&self, op: OperationId, vm: &ChVm) -> Result<()> {

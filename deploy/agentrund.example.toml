@@ -349,6 +349,9 @@ kind = "linux"
 # kernel = "/opt/agentrun/kernels/vmlinux-6.6-cloudhv"
 # boot_args = "console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
 # api_ready_timeout_ms = 15000
+# Whether a Linux guest's disks offer it a flush. Nothing on a node outlives a loss of its power,
+# so a flush only costs the guest's syncs their time.
+# guest_flush = false
 
 # The CPU templates this node may pin a guest to.
 #

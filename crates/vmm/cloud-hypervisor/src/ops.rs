@@ -48,13 +48,15 @@ use crate::spawn::{staged_pointer_socket, staged_vsock_socket};
 use crate::translate;
 use crate::vm::{ChVm, VmPhase};
 
-/// How long a drive update of a running guest may take: the drive's drain (30 s) and the
-/// update's join (10 s).
+/// How long the VMM's queues have to join a drive's update.
+pub(crate) const JOIN_BOUND: Duration = Duration::from_secs(10);
+/// How long a drive update of a running guest may take where its request bounds nothing: the
+/// drive's drain (30 s) and the update's join.
 pub const DRIVE_UPDATE_BOUND: Duration = Duration::from_secs(40);
-/// The step of a memory resize.
 /// How long the VMM is given to answer the request that says an earlier drive update ended.
 const SERVES_BOUND: Duration = Duration::from_secs(30);
 
+/// The step of a memory resize.
 pub const MEMORY_STEP_BYTES: u64 = 128 << 20;
 /// The most bytes one read of a round's copy takes.
 pub const ROUND_COPY_CHUNK: usize = 1 << 20;
@@ -73,6 +75,9 @@ pub struct LocalCowUpdater<'a> {
     owner: Option<(u32, u32)>,
     /// The VMM's process, whose open files say which writer it serves.
     pid: u32,
+    /// How long the VMM waits for the drive's requests before it refuses the update; its own
+    /// bound where none is named.
+    settle: Option<Duration>,
 }
 
 impl<'a> LocalCowUpdater<'a> {
@@ -91,7 +96,15 @@ impl<'a> LocalCowUpdater<'a> {
             deadline,
             owner,
             pid,
+            settle: None,
         }
+    }
+
+    /// Has the VMM refuse an update whose drive still has requests of the guest after `wait`.
+    #[must_use]
+    pub fn settling(mut self, wait: Duration) -> Self {
+        self.settle = Some(wait);
+        self
     }
 }
 
@@ -111,7 +124,7 @@ impl DriveUpdater for LocalCowUpdater<'_> {
     }
 
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
-        let body = match update {
+        let mut body = match update {
             DriveUpdate::Seal => LocalCowUpdate::seal(&self.id),
             DriveUpdate::Switch { child } => {
                 // The VMM opens its new writer to read and write it, as its own account.
@@ -136,6 +149,8 @@ impl DriveUpdater for LocalCowUpdater<'_> {
                 )));
             }
         };
+        body.settle_ms =
+            (self.settle).map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
         self.api
             .put(endpoint::LOCAL_COW_UPDATE, &body, &[], self.deadline)
             .map(drop)
@@ -163,7 +178,7 @@ pub fn chain_drive(run_dir: &Path, slot: &DriveSlot) -> std::io::Result<Drive> {
     Ok(Drive::new(VmDir::at(dir), index, &link))
 }
 
-fn chain_failed(
+pub(crate) fn chain_failed(
     operation: &'static str,
     disposition: Disposition,
 ) -> impl Fn(agentrun_chains::ChainError) -> DriverError {
@@ -251,7 +266,7 @@ impl Inner {
     }
 
     /// The VMM's account, where this process can give it files (it runs as user 0).
-    fn vmm_owner(&self, vm: &ChVm) -> Result<Option<(u32, u32)>> {
+    pub(crate) fn vmm_owner(&self, vm: &ChVm) -> Result<Option<(u32, u32)>> {
         if !rustix::process::geteuid().is_root() {
             return Ok(None);
         }
@@ -494,6 +509,10 @@ impl Inner {
                                 description.spec().boot.vcpus_max(),
                             ),
                             self.config.optimal_io_bytes(),
+                            translate::no_guest_flush(
+                                description.spec().runtime.os,
+                                self.config.guest_flush,
+                            ),
                         )
                     })
                     .collect(),
@@ -665,7 +684,7 @@ impl Inner {
 
     // ---- captures
 
-    fn chain_drives(
+    pub(crate) fn chain_drives(
         &self,
         vm: &ChVm,
         description: &VmDescription,

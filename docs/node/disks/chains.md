@@ -131,10 +131,12 @@ the pin; a file base keeps a hard link, or across disks a copy, in `retained-bas
 
 ### Bounded drain
 
-On Firecracker, a cut of a running guest's drive waits at most `settle_wait_ms` (150) for the requests the drive holds. The
-bound is chosen under the 200 ms a user may notice; design goal, not measured. On Cloud Hypervisor the drive's own pause bounds
-the wait, as upstream's block device does: up to 30 s for its requests and 10 s for the update's join
-([vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md)).
+A cut of a running guest's drive waits at most 150 ms for the requests the drive holds. The bound is chosen under the
+200 ms a user may notice; design goal, not measured. On Cloud Hypervisor it is `local_cow.settle_wait_ms`, sent with each
+cut of a running drive (`settle_ms`); on Firecracker it is a constant of the VMM. A capture of a stopped Cloud Hypervisor
+guest names no bound, so upstream's holds there: up to 30 s for the requests and 10 s for the update's join
+([vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md)). So does it for the stop of the vCPUs around a cut of two disks,
+which waits for every device's requests.
 
 | Outcome | Result |
 |---|---|

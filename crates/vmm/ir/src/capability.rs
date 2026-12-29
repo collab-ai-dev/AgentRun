@@ -290,7 +290,7 @@ impl CapabilityMatrix {
             free_page_reporting: Feature::new(Support::Yes, true),
             dirty_tracking: true,
             disk_capture: false,
-            disk_versions: false,
+            disk_versions: true,
             vcpu_resize: Feature::new(Support::AfterProof, true),
             memory_grow: Feature::new(Support::AfterProof, true),
             memory_shrink: Feature::new(Support::AfterProof, true),

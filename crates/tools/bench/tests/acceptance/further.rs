@@ -2,7 +2,7 @@
 //! owner manifest, its memory layout, and its cgroup leaf.
 //!
 //! - further.09-startup-hinting: one shed per startup build, none after restores;
-//! - further.08-scratch-disks: the scratch disk's life (Firecracker), refused elsewhere;
+//! - further.08-scratch-disks: the scratch disk's life;
 //! - further.02-service-classes: OOM score, CPU share, reclaim age and disk ceiling per class.
 
 use std::path::PathBuf;
@@ -439,20 +439,6 @@ pub(crate) fn sample_record(node: &Node, client: &Client) -> Result<Value, Strin
     Ok(record)
 }
 
-/// On a backend with no scratch disk, the node's create of one is refused naming it.
-fn scratch_refused(node: &Node, client: &Client) -> Outcome {
-    let record = sample_record(node, client)?;
-    let answer = boot_on_node(node, &record, json!([scratch_mount_declaration()]))?;
-    let text = answer.body.to_string();
-    ensure!(
-        text.contains("unsupported_combination") && text.contains("scratch disk"),
-        "a scratch disk on this backend answered {} {text}",
-        answer.status
-    );
-    ensure!(node.live_vmms() == 0, "the refused create left a VMM");
-    Ok(())
-}
-
 /// Waits up to 15 s for `/scratch` to be mounted; answers its type and options.
 async fn scratch_mounted(client: &Client, id: &SandboxId) -> Result<(String, String), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -557,9 +543,6 @@ pub fn scratch_disks() -> Outcome {
     crate::real::needs_real("a scratch disk is an ext4 image a real guest mounts")?;
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
-    if crate::real::backend() != Backend::Firecracker {
-        return scratch_refused(&node, &client);
-    }
     let mut faults = Vec::new();
     // A create with a live filesystem and a scratch disk is refused, leaving no VMM.
     let with_live = node.block_on(async {

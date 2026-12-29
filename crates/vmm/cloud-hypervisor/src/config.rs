@@ -77,6 +77,12 @@ pub struct CloudHypervisorConfig {
     pub disk_queues: u32,
     /// `vmm.cloud_hv.guest_disk_read_ahead_kib`.
     pub guest_disk_read_ahead_kib: u32,
+    /// `vmm.cloud_hv.guest_flush`: a Linux guest's disks offer it a flush.
+    pub guest_flush: bool,
+    /// `local_cow.settle_wait_ms`: how long the VMM waits for a drive's own requests before it
+    /// refuses a cut. A request that hangs in the host's disk holds the VMM's thread for no
+    /// longer, and the cut is tried again.
+    pub settle_wait: Duration,
     /// `vmm.cloud_hv.burst_restores_at`; 0 turns the read advice off.
     pub burst_restores_at: u32,
     pub timeouts: Timeouts,
@@ -154,6 +160,8 @@ impl CloudHypervisorConfig {
             max_sandbox_connections: 1024,
             disk_queues: DEFAULT_DISK_QUEUES,
             guest_disk_read_ahead_kib: DEFAULT_READ_AHEAD_KIB,
+            guest_flush: false,
+            settle_wait: Duration::from_millis(150),
             burst_restores_at: DEFAULT_BURST_RESTORES_AT,
             timeouts: Timeouts::cloud_hypervisor(DEFAULT_API_READY),
             pool: PoolConfig::default(),

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use agentrun_chains::VmDir;
+use agentrun_chains::cut::Drive;
 use agentrun_chains::writer::{Writer, WriterOptions, is_sealed};
 use agentrun_cow::delta::ParentKind;
 use agentrun_domain::{SandboxLimits, Size, TokenRate};
@@ -25,9 +27,9 @@ use agentrun_vmm_driver::jail::cgroup::CgroupTree;
 use agentrun_vmm_driver::pool::PoolConfig;
 use agentrun_vmm_driver::timeouts::Timeouts;
 use agentrun_vmm_driver::{
-    CaptureForm, CaptureRequest, CreateRequest, DiskFate, Disposition, Driver, DriverError,
-    MemoryForm, MemorySource, NetworkAttachment, ResizeRequest, RestoreRequest, RoundRequest,
-    StartRequest, Vm,
+    CaptureForm, CaptureRequest, CreateRequest, CutBase, DiskCutRequest, DiskFate, Disposition,
+    Driver, DriverError, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest,
+    RestoreRequest, RoundRequest, StartRequest, Vm,
 };
 use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
@@ -371,6 +373,11 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
     assert_eq!(disks[1]["num_queues"], 4.min(vcpus));
     assert_eq!(disks[1]["guest_block_size"], 4096);
     assert_eq!(disks[1]["guest_optimal_io_size"], 512 * 1024);
+    // Nothing on the host outlives a loss of its power: a Linux guest is offered no flush, on
+    // the read-only disks neither.
+    for disk in disks {
+        assert_eq!(disk["no_guest_flush"], true);
+    }
     let link = PathBuf::from(disks[1]["path"].as_str().unwrap());
     assert_eq!(link, vm.run_dir().join("drive-1"));
     assert_eq!(
@@ -767,6 +774,171 @@ fn a_frozen_cut_seals_the_root_between_a_suspend_and_an_unsuspend() {
         cut.writer.as_path()
     );
     assert_eq!(vm.phase(), VmPhase::Running);
+}
+
+/// A Linux guest with a writable data disk on a chain of its own beside the root's, over the
+/// base name of a disk that keeps versions; and that drive's index.
+fn with_versioned_disk(node: &Node) -> (VmDescription, usize) {
+    node.make_writer();
+    let dir = node.path("chain");
+    let mut spec = linux_spec(&node.chain_dir()).unwrap();
+    let disk = |path: &Path| agentrun_vmm_ir::DataDisk {
+        path: HostPath::from_path(path).unwrap(),
+        size_bytes: 1 << 26,
+        read_only: false,
+        scratch: false,
+        keeps_versions: false,
+        block_size: agentrun_vmm_ir::BlockSize::B4096,
+    };
+    // The drive's place is the layout's: read it before the writer gets its name.
+    spec.data_disks.push(disk(&dir.join("placeholder")));
+    let index = node
+        .description(spec.clone())
+        .layout()
+        .drives()
+        .iter()
+        .find(|slot| matches!(slot.role, agentrun_vmm_ir::DriveRole::DataDisk { .. }))
+        .unwrap()
+        .index;
+    let base = node.path("data.img");
+    File::create(&base).unwrap().set_len(1 << 26).unwrap();
+    let writer = Drive::new(
+        VmDir::at(&dir),
+        u32::try_from(index).unwrap(),
+        &node.path("setup-data-link"),
+    )
+    .create_versioned(
+        &base,
+        1 << 26,
+        WriterOptions {
+            allocate_ahead: 0,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
+    spec.data_disks[0] = disk(&writer.path);
+    (node.description(spec), index)
+}
+
+fn disk_cut(drive: usize, sealed: &str) -> DiskCutRequest {
+    DiskCutRequest {
+        drive,
+        sealed: sealed.to_owned(),
+    }
+}
+
+#[test]
+fn a_list_of_disks_is_cut_under_the_names_given_while_the_guest_runs() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let chain = fs::canonicalize(node.path("chain")).unwrap();
+    // The data disk alone: one update of its drive, and no stop of the guest.
+    let before = api.endpoints().len();
+    let cuts = node
+        .driver
+        .cut_disks(op(), &vm, &[disk_cut(data, "v1.data.cow")])
+        .unwrap();
+    assert_eq!(api.endpoints()[before..], ["vm.local-cow-update"]);
+    let update = body(&api, "vm.local-cow-update");
+    assert_eq!(update["id"], format!("d{data}"));
+    // A request that hangs in the host's disk holds the VMM no longer than that.
+    assert_eq!(update["settle_ms"], 150);
+    let [cut] = cuts.as_slice() else {
+        panic!("one disk was asked for");
+    };
+    assert_eq!(cut.drive, data);
+    assert_eq!(
+        fs::canonicalize(cut.sealed.as_path()).unwrap(),
+        chain.join("v1.data.cow")
+    );
+    assert!(is_sealed(cut.sealed.as_path()).unwrap());
+    assert!(!is_sealed(cut.writer.as_path()).unwrap());
+    assert_eq!(cut.size_bytes, 1 << 26);
+    assert!(
+        matches!(&cut.base, CutBase::File(base) if base.as_str().ends_with("/versioned.base")),
+        "{:?}",
+        cut.base
+    );
+    assert!(cut.takes_folds);
+
+    // Two disks are cut under one stop of the vCPUs, which run again after the last cut.
+    let before = api.endpoints().len();
+    let both = node
+        .driver
+        .cut_disks(
+            op(),
+            &vm,
+            &[disk_cut(1, "v2.root.cow"), disk_cut(data, "v2.data.cow")],
+        )
+        .unwrap();
+    assert_eq!(
+        api.endpoints()[before..],
+        [
+            "vm.pause",
+            "vm.local-cow-update",
+            "vm.local-cow-update",
+            "vm.resume"
+        ]
+    );
+    assert_eq!(
+        both.iter().map(|cut| cut.drive).collect::<Vec<_>>(),
+        [1, data]
+    );
+    assert!(
+        matches!(&both[0].base, CutBase::File(base) if base.as_str().ends_with("/drive-0.base"))
+    );
+    assert_eq!(vm.phase(), VmPhase::Running);
+
+    // A name that was used, a drive named twice, and a drive that is no chain are refused
+    // before the VMM is asked for anything.
+    let before = api.endpoints().len();
+    for refused in [
+        vec![disk_cut(1, "v3.root.cow"), disk_cut(data, "v1.data.cow")],
+        vec![disk_cut(data, "v3.a.cow"), disk_cut(data, "v3.b.cow")],
+        vec![disk_cut(1, "v3.root.cow"), disk_cut(0, "v3.tools.cow")],
+    ] {
+        let error = node.driver.cut_disks(op(), &vm, &refused).unwrap_err();
+        assert_ne!(error.disposition(), Disposition::Indeterminate, "{error:?}");
+    }
+    assert_eq!(api.endpoints().len(), before);
+    assert!(!chain.join("v3.root.cow").exists());
+}
+
+#[test]
+fn a_disk_whose_request_hangs_keeps_its_writer_and_the_guest_runs() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let writer = fs::canonicalize(node.path("chain"))
+        .unwrap()
+        .join(format!("drive-{data}.cow"));
+    api.script(
+        "vm.local-cow-update",
+        Reply::Status(500, "the drive still has requests after 150ms".into()),
+    );
+    let error = node
+        .driver
+        .cut_disks(op(), &vm, &[disk_cut(data, "w1.data.cow")])
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert_eq!(vm.phase(), VmPhase::Running);
+    // The fake VMM is no process whose files can be read, so nobody can say which writer it
+    // serves: the old writer is not sealed, and every file of the move is kept.
+    assert!(!is_sealed(&writer).unwrap());
+    assert!(node.path("chain").join("w1.data.cow").exists());
+}
+
+#[test]
+fn a_node_may_offer_its_linux_guests_a_flush() {
+    let node = node_with(|config| config.guest_flush = true);
+    let vm = node.create(&node.linux()).unwrap();
+    let config = body(&api(&node, &vm), "vm.create");
+    for disk in config["disks"].as_array().unwrap() {
+        assert!(disk.get("no_guest_flush").is_none(), "{disk}");
+    }
 }
 
 #[test]
