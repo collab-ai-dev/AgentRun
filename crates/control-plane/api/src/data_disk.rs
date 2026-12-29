@@ -47,6 +47,24 @@ pub(crate) fn version_gone() -> ApiError {
 
 /// The disk version a text names, of `tenant`: another tenant's is not there, before any node
 /// or store is asked.
+/// Whether a sandbox's record names a data disk that keeps versions: such a disk holds the
+/// tenant's work, and no capture of this sandbox carries it.
+pub(crate) fn keeps_versions(record: &internal::NodeSandboxRecord) -> bool {
+    (record.mounts.iter().flatten()).any(|mount| mount.source.keeps_versions == Some(true))
+}
+
+/// The refusal of a call that would leave a data disk that keeps versions behind. Only a pause
+/// to memory on the node keeps it, and its message says so.
+pub(crate) fn loses_the_disk(what: &str) -> ApiError {
+    ApiError::refused(
+        PublicCode::LifecycleConflict,
+        format!(
+            "{what} would leave the data disk that keeps the sandbox's disk versions behind: \
+             only a pause to memory with retention node_local keeps it"
+        ),
+    )
+}
+
 pub(crate) fn version_of(tenant: TenantId, text: &str) -> Result<DiskVersionId> {
     DiskVersionId::parse(text)
         .ok()
@@ -88,17 +106,27 @@ pub(crate) fn kept_count(policy: &internal::TenantPolicy) -> Option<u32> {
     u32::try_from(count).ok().filter(|count| *count > 0)
 }
 
-/// What a create asks of the disk that keeps its versions.
+/// What a create asks of disk versions: its data disk, its root, or both.
 #[derive(Clone, Debug)]
 pub(crate) struct DataDisk {
-    /// The disk as a mount of the node.
-    pub mount: internal::NodeMountDeclaration,
+    /// The data disk as a mount of the node; none where versions have the root alone.
+    pub mount: Option<internal::NodeMountDeclaration>,
     /// What keeps versions, and by which rules: the space is written down.
     pub versions: internal::NodeDiskVersions,
     /// The space of its versions.
     pub space_bytes: u64,
-    /// The version it begins as.
+    /// The version its data disk begins as.
     pub from_version: Option<DiskVersionId>,
+    /// The version its root begins as.
+    pub root_from_version: Option<DiskVersionId>,
+}
+
+impl DataDisk {
+    /// The version its disks begin as: a create is placed on that version's node. Both name the
+    /// same version or one of them names none, as `of_request` has checked.
+    pub fn origin(&self) -> Option<DiskVersionId> {
+        self.from_version.or(self.root_from_version)
+    }
 }
 
 /// The data disk of `request`, for a tenant of `policy`; none where it names none.
@@ -107,12 +135,18 @@ pub(crate) fn of_request(
     policy: &internal::TenantPolicy,
     request: &public::CreateSandboxRequest,
 ) -> Result<Option<DataDisk>> {
+    let asked = request.disk_versions.as_ref();
+    let roots = asked.is_some_and(|versions| {
+        versions.root == Some(true) || versions.root_from_version.is_some()
+    });
     let Some(disk) = &request.data_disk else {
-        return match request.disk_versions {
-            Some(_) => Err(invalid(
-                "disk_versions is named only with data_disk: the data disk is what keeps versions",
+        return match (asked, roots) {
+            // Versions of the root alone: no data disk, and the rules are of the root.
+            (Some(_), true) => of_root(tenant, policy, request),
+            (Some(_), false) => Err(invalid(
+                "disk_versions names neither data_disk nor the root: name what keeps versions",
             )),
-            None => Ok(None),
+            (None, _) => Ok(None),
         };
     };
     if !matches!(request.source, public::CreateSource::BootSource(_)) {
@@ -148,10 +182,6 @@ pub(crate) fn of_request(
             "data_disk.owner and data_disk.mode are of a fresh disk alone: one that begins as a \
              disk version has the owner and the mode of that version",
         ));
-    }
-    let asked = request.disk_versions.as_ref();
-    if asked.and_then(|versions| versions.root) == Some(true) {
-        return Err(unsupported("disk versions of the root disk"));
     }
     if policy.replica_period_secs.is_some() {
         return Err(unsupported(
@@ -202,18 +232,95 @@ pub(crate) fn of_request(
             "snapshot_policy": "excluded",
         }),
     )?;
+    let root = root_of(tenant, asked)?;
+    if let (Some(data), Some(root)) = (from_version, root.1)
+        && data != root
+    {
+        return Err(invalid(
+            "data_disk.from_version and disk_versions.root_from_version name two versions: a \
+             create begins as one version, which may hold both disks",
+        ));
+    }
     Ok(Some(DataDisk {
-        mount,
+        mount: Some(mount),
         versions: internal::NodeDiskVersions {
-            root: None,
-            rules: Some(internal::DiskVersionRules {
-                keep_last_count: rules.keep_last_count.map(u64::from),
-                keep_last_secs: rules.keep_last_secs,
-                max_bytes: rules.max_bytes,
-            }),
+            root: root.0.then_some(true),
+            root_from_version: root.1.map(|version| version.to_string()),
+            rules: Some(wire_rules(&rules)),
         },
         space_bytes,
         from_version,
+        root_from_version: root.1,
+    }))
+}
+
+/// The rules as the node reads them.
+fn wire_rules(rules: &VersionRules) -> internal::DiskVersionRules {
+    internal::DiskVersionRules {
+        keep_last_count: rules.keep_last_count.map(u64::from),
+        keep_last_secs: rules.keep_last_secs,
+        max_bytes: rules.max_bytes,
+    }
+}
+
+/// What a create asks of the root: whether it keeps versions, and the version it begins as.
+fn root_of(
+    tenant: TenantId,
+    asked: Option<&public::DiskVersionsRequest>,
+) -> Result<(bool, Option<DiskVersionId>)> {
+    let Some(asked) = asked else {
+        return Ok((false, None));
+    };
+    let origin = (asked.root_from_version.as_deref())
+        .map(|text| version_of(tenant, text))
+        .transpose()?;
+    Ok((asked.root == Some(true), origin))
+}
+
+/// A create whose versions have the root alone: no data disk, and the rules are of the root.
+/// The root's size is the template's, which the node knows, so the space of the versions is
+/// left to the node and nothing is taken off the create's volume here.
+fn of_root(
+    tenant: TenantId,
+    policy: &internal::TenantPolicy,
+    request: &public::CreateSandboxRequest,
+) -> Result<Option<DataDisk>> {
+    if !matches!(request.source, public::CreateSource::BootSource(_)) {
+        return Err(invalid(
+            "only a boot keeps versions of its root: a restored sandbox has the disks of its \
+             snapshot",
+        ));
+    }
+    if most_bytes(policy) == 0 {
+        return Err(invalid(
+            "disk_versions: the tenant's policy allows no data disk and no disk versions",
+        ));
+    }
+    if policy.replica_period_secs.is_some() {
+        return Err(unsupported(
+            "disk versions under a policy that replicates the tenant's sandboxes: a replica \
+             does not carry a disk that keeps versions",
+        ));
+    }
+    let asked = request.disk_versions.as_ref();
+    let mut rules = match asked.and_then(|versions| versions.rules.as_ref()) {
+        Some(rules) => rules_of(rules)?,
+        None => VersionRules::default(),
+    };
+    if rules.keep_last_count.is_none() && rules.keep_last_secs.is_none() {
+        rules.keep_last_count = kept_count(policy);
+    }
+    let (root, origin) = root_of(tenant, asked)?;
+    Ok(Some(DataDisk {
+        mount: None,
+        versions: internal::NodeDiskVersions {
+            root: root.then_some(true),
+            root_from_version: origin.map(|version| version.to_string()),
+            rules: Some(wire_rules(&rules)),
+        },
+        space_bytes: 0,
+        from_version: None,
+        root_from_version: origin,
     }))
 }
 

@@ -284,8 +284,9 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
     Ok(())
 }
 
-/// Binds a create's data disk to its start: the disk as a mount of the node, the rules of its
-/// versions, what both take of a node's disk beside the root, and a node that keeps versions.
+/// Binds what a create keeps versions of to its start: its data disk as a mount of the node,
+/// the rules of its versions, what both take of a node's disk beside the root, and a node that
+/// keeps versions.
 fn bind_data_disk(start: &mut Start, disk: &DataDisk) -> Result<()> {
     let (mounts, versions) = match &mut start.start {
         internal::NodeStart::NodeBootConfigured(s) => (&mut s.mounts, &mut s.disk_versions),
@@ -300,7 +301,9 @@ fn bind_data_disk(start: &mut Start, disk: &DataDisk) -> Result<()> {
         }
     };
     let mounts = mounts.get_or_insert_with(Vec::new);
-    mounts.push(disk.mount.clone());
+    if let Some(mount) = &disk.mount {
+        mounts.push(mount.clone());
+    }
     *versions = Some(disk.versions.clone());
     let sizes = mounts
         .iter()
@@ -1016,7 +1019,7 @@ impl CreateBoundary {
         let data_disk = crate::data_disk::of_request(caller.tenant, policy, &request)?;
         if let Some(disk) = &data_disk {
             bind_data_disk(&mut start, disk)?;
-            if let Some(version) = &disk.from_version {
+            if let Some(version) = &disk.origin() {
                 let node = answered_within(waited.share(), self.version_node(version)).await?;
                 start.needs.node = Some(node);
             }

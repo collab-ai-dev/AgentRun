@@ -827,6 +827,53 @@ impl SimBackend {
                 "the drive update was refused",
             ));
         }
+        // Several disks are of one moment: the vCPUs stop for their cuts and run again
+        // whatever the cuts answered, also where the stop itself answered an error.
+        if drives.len() < 2 || vm.state() != VmState::Running {
+            return self.cut_each(vm, &drives, cuts);
+        }
+        let id = Some(vm.backend_id);
+        self.host.reach("cut_stop", Edge::Entry, id);
+        vm.process.set_state(VmState::Suspended);
+        let stopped = match self.host.take_fault(Call::CutStop, id) {
+            Some(Fault::CutStopFails) => Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the stop of the vCPUs was refused",
+            )),
+            _ => Ok(()),
+        };
+        let done = match &stopped {
+            Ok(()) => self.cut_each(vm, &drives, cuts),
+            Err(_) => Ok(Vec::new()),
+        };
+        let resumed = agentrun_vmm_driver::resume_after_stop(|| {
+            match self.host.take_fault(Call::CutResume, id) {
+                Some(Fault::CutResumeFails) => Err(()),
+                _ => Ok(()),
+            }
+        });
+        if resumed.is_err() {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::Indeterminate,
+                "the vCPUs were not resumed after the cut",
+            ));
+        }
+        vm.process.set_state(VmState::Running);
+        self.host.reach("cut_stop", Edge::Return, id);
+        stopped?;
+        done
+    }
+
+    /// Cuts each of `drives`, which were checked, in order.
+    fn cut_each(
+        &self,
+        vm: &SimVm,
+        drives: &[agentrun_chains::Drive],
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
+        let operation = "cut_disks";
         let mut done = Vec::with_capacity(cuts.len());
         for (place, (drive, request)) in drives.iter().zip(cuts).enumerate() {
             if place > 0

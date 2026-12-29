@@ -1343,6 +1343,12 @@ impl FirecrackerDriver {
 
     /// Cuts the disks `cuts` of a running VM, in order. Every disk is checked first: it is a
     /// local delta, its name is free, and its chain has room for one more file.
+    ///
+    /// Two disks or more are cut under one stop of the vCPUs, so that they are of one moment:
+    /// between two cuts a guest could sync a write to the disk that is cut already and then
+    /// write to the other, and the cuts would have the later write without the earlier. The
+    /// vCPUs run again whatever the cuts answered, and also where the stop itself answered an
+    /// error, since it may have stopped them all the same.
     pub(crate) fn cut_drives(
         &self,
         operation: &'static str,
@@ -1350,7 +1356,7 @@ impl FirecrackerDriver {
         cuts: &[DiskCutRequest],
     ) -> Result<Vec<DiskCut>> {
         // The VM's state is held for the whole cut: no other operation of the VM runs beside it.
-        let state = inner.state.lock();
+        let mut state = inner.state.lock();
         if !matches!(state.phase, Phase::Running | Phase::Suspended) {
             return Err(DriverError::failed(
                 operation,
@@ -1404,6 +1410,54 @@ impl FirecrackerDriver {
                 })?;
             chosen.push(drive);
         }
+        // One disk needs no stop: the VMM seals it between two requests of the guest.
+        let stops = chosen.len() > 1 && state.phase == Phase::Running;
+        if !stops {
+            return self.cut_chosen(operation, inner, chosen, cuts);
+        }
+        let stopped_at = std::time::Instant::now();
+        let stopped = self.pause(inner, operation);
+        let done = match &stopped {
+            Ok(()) => self.cut_chosen(operation, inner, chosen, cuts),
+            Err(_) => Ok(Vec::new()),
+        };
+        let resumed = agentrun_vmm_driver::resume_after_stop(|| self.resume(inner, operation));
+        let stop = stopped_at.elapsed();
+        match resumed {
+            Ok(tries) => tracing::debug!(
+                backend_id = %inner.backend_id,
+                disks = cuts.len(),
+                stop_us = u64::try_from(stop.as_micros()).unwrap_or(u64::MAX),
+                tries,
+                "the vCPUs were stopped for a cut of several disks"
+            ),
+            Err(error) => {
+                // The guest stays stopped; the phase says so, and a resume of the VM starts it.
+                state.phase = Phase::Suspended;
+                tracing::error!(
+                    backend_id = %inner.backend_id,
+                    %error,
+                    "the vCPUs were not resumed after a cut of several disks"
+                );
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Indeterminate,
+                    format!("the vCPUs were not resumed after the cut: {error}"),
+                ));
+            }
+        }
+        stopped?;
+        done
+    }
+
+    /// Cuts each of `chosen`, which were checked, in order.
+    fn cut_chosen(
+        &self,
+        operation: &'static str,
+        inner: &VmInner,
+        chosen: Vec<&DeltaDrive>,
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
         let mut done = Vec::with_capacity(cuts.len());
         for (place, (drive, request)) in chosen.into_iter().zip(cuts).enumerate() {
             let mut updater = drive.updater(

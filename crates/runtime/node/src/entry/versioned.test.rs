@@ -82,6 +82,7 @@ fn a_boot_writes_down_what_keeps_versions_and_charges_their_space() {
     let named = sandbox();
     options.disk_versions = Some(DiskVersionsSpec {
         root: false,
+        root_from_version: None,
         rules: VersionRules {
             keep_last_count: Some(3),
             keep_last_secs: None,
@@ -119,7 +120,13 @@ fn a_boot_writes_down_what_keeps_versions_and_charges_their_space() {
 #[test]
 fn what_can_only_fail_later_is_refused_before_the_sandbox_has_a_row() {
     let (_dir, node) = node();
-    let rules = |rules: VersionRules| Some(DiskVersionsSpec { root: false, rules });
+    let rules = |rules: VersionRules| {
+        Some(DiskVersionsSpec {
+            root: false,
+            root_from_version: None,
+            rules,
+        })
+    };
     let refused = |request: Option<crate::CreateRequest>, options: crate::StartOptions| {
         let id = sandbox();
         let request = request.unwrap_or_else(|| node.boot_request(id));
@@ -281,4 +288,67 @@ fn an_expiry_whose_hook_asks_for_the_disks_alone_pauses_a_data_disk_to_memory() 
     );
     node.engine().resume(id, mutation()).unwrap();
     assert_eq!(state(&node, id), NodeState::Running);
+}
+
+#[test]
+fn a_boot_keeps_versions_of_its_root_alone_and_says_so_in_its_vm() {
+    let (_dir, node) = node();
+    let engine = node.engine();
+    // No data disk, and the root keeps versions: the row's section says root and no disk.
+    let id = sandbox();
+    let mut options = crate::StartOptions {
+        disk_versions: Some(DiskVersionsSpec {
+            root: true,
+            root_from_version: None,
+            rules: VersionRules::default(),
+        }),
+        ..crate::StartOptions::default()
+    };
+    let created = engine
+        .create_with_options(node.boot_request(id), options.clone())
+        .unwrap();
+    let row = engine.core.row(&id).unwrap();
+    let kept = section_of(&row.record).unwrap().unwrap();
+    assert!(kept.root && kept.data.is_none());
+    assert_eq!(
+        kept_of(&row.record).unwrap(),
+        KeptVersions {
+            data_disk: false,
+            root: true
+        }
+    );
+    // The VM's description carries the flag, which the kernel's command line is rendered from.
+    let backend = created.sandbox.backend_id().unwrap();
+    assert!(
+        node.host
+            .description(backend)
+            .unwrap()
+            .spec()
+            .root_keeps_versions
+    );
+    // The root is a chain of its own: the node can name its drive for a cut.
+    assert!(
+        engine
+            .core
+            .running_disk_of(id, crate::versions::Disk::Root)
+            .is_some()
+    );
+
+    // A root that begins as a version that is not there is refused before the row.
+    let other = sandbox();
+    options.disk_versions = Some(DiskVersionsSpec {
+        root: true,
+        root_from_version: Some(agentrun_identity::DiskVersionId::new(
+            other,
+            agentrun_identity::Uuid::now_v7(),
+        )),
+        rules: VersionRules::default(),
+    });
+    let error = engine
+        .create_with_options(node.boot_request(sandbox()), options)
+        .unwrap_err();
+    assert!(error.to_string().contains("disk version"), "{error}");
+
+    // A sandbox whose root keeps versions is paused and captured as any other.
+    engine.pause(id, pause(true)).unwrap();
 }

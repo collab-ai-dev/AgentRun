@@ -114,6 +114,21 @@ fn root_argument(root: &str) -> Option<(Option<&str>, &str)> {
     })
 }
 
+/// The device of the root's own disk, as a mount of it names it (`/dev/vdb`): a block device or
+/// a whole disk. None where the root is no disk of this guest.
+pub fn root_device(boot: &BootArguments) -> Option<String> {
+    let device = match root_argument(&boot.root)? {
+        (Some("block" | "whole_disk"), device) => device,
+        (None, device) if device.starts_with("/dev/") => device,
+        _ => return None,
+    };
+    Some(if device.starts_with("/dev/") {
+        device.to_owned()
+    } else {
+        format!("/dev/{device}")
+    })
+}
+
 /// The root's evidence. `held` says whether the kernel holds a layer device (an exclusive open
 /// answers busy): only those are named.
 pub fn rootfs(

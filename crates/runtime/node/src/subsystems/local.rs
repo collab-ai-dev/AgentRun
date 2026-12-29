@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    BootVersion, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate,
+    BootVersions, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate,
     RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
@@ -1316,12 +1316,12 @@ impl LocalAssembly {
         vm: &VmDir,
         record: &TemplateRecord,
         mut spec: VmSpec,
-        version: Option<&BootVersion<'_>>,
+        versions: BootVersions<'_>,
     ) -> Result<VmSpec, BoxError> {
         let description =
             VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         let layout = description.layout();
-        let mut began_as_version = false;
+        let mut began_as_version = 0usize;
         for slot in layout.drives().iter().filter(|slot| !slot.read_only) {
             let index = u32::try_from(slot.index).map_err(|_| invalid("a drive index"))?;
             let (base, delta) = match slot.role {
@@ -1361,12 +1361,21 @@ impl LocalAssembly {
             let drive = drive_of(vm, index);
             // A disk that keeps versions stands on the base name that such a disk has in every
             // VM: a version of it is laid out under another sandbox's VM as it is.
-            let versioned = delta
-                .data_disk
-                .and_then(|position| spec.data_disks.get(position))
-                .is_some_and(|disk| disk.keeps_versions);
-            let writer = if let Some(version) = version.filter(|_| versioned) {
-                began_as_version = true;
+            let versioned = if delta.root {
+                spec.root_keeps_versions
+            } else {
+                delta
+                    .data_disk
+                    .and_then(|position| spec.data_disks.get(position))
+                    .is_some_and(|disk| disk.keeps_versions)
+            };
+            let begins_as = if delta.root {
+                versions.root
+            } else {
+                versions.data
+            };
+            let writer = if let Some(version) = begins_as {
+                began_as_version += 1;
                 agentrun_chains::hold::lay_out_version(
                     version.hold,
                     version.head,
@@ -1386,9 +1395,10 @@ impl LocalAssembly {
             .map_err(chain_error("create a drive's writer"))?;
             name_writer(&mut spec, &delta, &writer.path)?;
         }
-        if version.is_some() && !began_as_version {
+        let asked = usize::from(versions.root.is_some()) + usize::from(versions.data.is_some());
+        if asked != began_as_version {
             return Err(invalid(
-                "a disk version to begin as, and no disk that keeps versions",
+                "a disk version to begin as, and no such disk in the VM's description",
             ));
         }
         VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
@@ -3468,7 +3478,15 @@ impl StartAssembly for LocalAssembly {
         let ties: Vec<Tie<'_>> = tie.iter().map(|base| Tie::File(base)).collect();
         let root = self.place("a boot", &ties, sandbox, generation, process)?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self.lay_out_boot_in(&vm, &record, spec, None);
+        let laid = self.lay_out_boot_in(
+            &vm,
+            &record,
+            spec,
+            BootVersions {
+                root: None,
+                data: None,
+            },
+        );
         if laid.is_err() {
             self.discard_run(sandbox, generation, &vm);
         }
@@ -3482,12 +3500,15 @@ impl StartAssembly for LocalAssembly {
         template: &ResolvedTemplate,
         spec: VmSpec,
         process: Option<BackendId>,
-        version: BootVersion<'_>,
+        versions: BootVersions<'_>,
     ) -> Result<VmSpec, BoxError> {
         let record = self.template(&template.reference)?;
         let tie = boot_tie(&record, &spec);
-        // The run has the version's files by hard links: it lands where the hold is.
-        let mut ties: Vec<Tie<'_>> = vec![Tie::Hold(version.hold.name())];
+        // The run has the versions' files by hard links: it lands where their holds are.
+        let mut ties: Vec<Tie<'_>> = versions
+            .holds()
+            .map(|hold| Tie::Hold(hold.name()))
+            .collect();
         ties.extend(tie.iter().map(|base| Tie::File(base)));
         let root = self.place(
             "a boot from a disk version",
@@ -3497,7 +3518,7 @@ impl StartAssembly for LocalAssembly {
             process,
         )?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self.lay_out_boot_in(&vm, &record, spec, Some(&version));
+        let laid = self.lay_out_boot_in(&vm, &record, spec, versions);
         if laid.is_err() {
             self.discard_run(sandbox, generation, &vm);
         }
@@ -3967,6 +3988,10 @@ impl StartAssembly for LocalAssembly {
         fs::rename(&staged, &path).map_err(io_error("place a template's head record", &path))?;
         self.with_heads(|heads| heads.insert(template.reference.clone(), record));
         Ok(())
+    }
+
+    fn template_disk_base(&self, reference: &str) -> Result<Option<PathBuf>, BoxError> {
+        Ok(self.template(reference)?.disk_base.clone())
     }
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {

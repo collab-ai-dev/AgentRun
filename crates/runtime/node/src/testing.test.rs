@@ -2473,14 +2473,16 @@ impl GuestAgent for FakeGuest {
         &self,
         target: &GuestTarget,
         key: &str,
-        name: &str,
+        name: Option<&str>,
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         let (answer, during) = {
             let mut script = self.script.lock();
-            script
-                .write_backs
-                .push((target.sandbox_id, key.to_owned(), name.to_owned()));
+            script.write_backs.push((
+                target.sandbox_id,
+                key.to_owned(),
+                name.unwrap_or("root").to_owned(),
+            ));
             (
                 script.write_back_answers.pop_front(),
                 script.during_write_back.clone(),

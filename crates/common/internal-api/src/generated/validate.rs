@@ -13896,6 +13896,9 @@ fn check_node_disk_versions(v: &Value, at: &At<'_>) -> R {
             "root" => {
                 refuse(!(x621.is_boolean()), at622, "not boolean")?;
             }
+            "root_from_version" => {
+                check_disk_version_id(x621, at622)?;
+            }
             "rules" => {
                 check_disk_version_rules(x621, at622)?;
             }

@@ -6518,11 +6518,61 @@ listed_versions() { # <sandbox id>: the sequences the list answers, oldest first
   jpy "${last}" '" ".join(str(v["sequence"]) for v in d["versions"]) if d else "unanswered"'
 }
 versions_are() { [[ "$(listed_versions "$1")" == "$2" ]]; } # <sandbox id> <sequences>
+version_body_root() { # <version id>: a boot whose root begins as the root of that version
+  boot_body "" "" ",\"disk_versions\":{\"root_from_version\":\"$1\"}"
+}
 version_body() { # <version id>: a boot whose data disk begins as it
   boot_body "" "" ",\"data_disk\":{\"path\":\"/work\",\"size_gib\":1,\"from_version\":\"$1\"}"
 }
 work_files() { # <sandbox id>: what the guest reads on its data disk, in one line
   guest "$1" 'cd /work && for f in a b c; do [ -f "$f" ] && printf "%s=%s " "$f" "$(cat "$f")"; done' | tr -d '\r'
+}
+root_body() { # [version id]: a boot that keeps versions of its root, over that version
+  local from=
+  [ -n "${1-}" ] && from=",\"root_from_version\":\"$1\""
+  boot_body "" "" ",\"disk_versions\":{\"root\":true${from}}"
+}
+root_files() { # <sandbox id>: what the guest reads in the root's own directory, in one line
+  guest "$1" 'cd /var/tmp && for f in a b c; do [ -f "$f" ] && printf "%s=%s " "$f" "$(cat "$f")"; done' \
+    | tr -d '\r'
+}
+root_is_volatile() { # <sandbox id>: whether the guest's root overlay is mounted volatile
+  guest "$1" 'grep -c " / overlay .*volatile" /proc/self/mountinfo || true' | tr -d '\r'
+}
+
+# A sandbox whose root keeps versions: the overlay keeps its syncs, a version holds what the
+# guest installed in its root, and a clone of that version boots with those files.
+section_root_versions() {
+  local id child v1 status
+  if ! id="$(new_sandbox "$(root_body)")"; then
+    acc_fail "the sandbox whose root keeps versions was not served: $(head -c 300 "${last}")"
+    return
+  fi
+  acc_expect "its root overlay keeps its syncs" 0 "$(root_is_volatile "${id}")"
+  acc_expect "the guest writes its root" "one" \
+    "$(guest_writes "${id}" /var/tmp/a one | tr -d '\r')"
+  status="$(take_version "${id}" rv-take-1 '{"root":true}')"
+  status_is "a take of the root answers 201" 201 "${status}" || { kill_sandbox "${id}"; return; }
+  v1="$(field id)"
+  acc_expect "the version names the size of the root and no data disk" "true false" \
+    "$(jpy "${last}" '"{} {}".format(d.get("root_disk_bytes", 0) > 0, "data_disk_bytes" in d)')"
+  guest_writes "${id}" /var/tmp/b two > /dev/null
+  # A clone of the version: the files of the version are there, the later write is not, and
+  # the clone's own root is volatile again, since its create asked for no versions.
+  if child="$(new_sandbox "$(version_body_root "${v1}")")"; then
+    acc_expect "the clone's root has the files of the version" "a=one " "$(root_files "${child}")"
+    acc_expect "and the clone's root is volatile" 1 "$(root_is_volatile "${child}")"
+    status="$(take_version "${child}" rv-take-child '{"root":true}')"
+    status_is "a take of the root on a clone that asked for none answers 409" 409 "${status}"
+    kill_sandbox "${child}" > /dev/null
+  else
+    acc_fail "the clone of a root version was not served: $(head -c 300 "${last}")"
+  fi
+  acc_expect "the source's root is as the guest left it" "a=one b=two " "$(root_files "${id}")"
+  status="$(take_version "${id}" rv-take-2 '{"root":true,"durable":true}')"
+  status_is "a durable version of the root answers 409" 409 "${status}"
+  status="$(kill_sandbox "${id}")"
+  status_is "the sandbox whose root keeps versions is ended" 200 "${status}"
 }
 
 section_disk_versions() {
@@ -6541,7 +6591,7 @@ section_disk_versions() {
   status="$(versions_call GET "${id}")"
   status_is "the list of a new sandbox answers 200" 200 "${status}"
   acc_expect "it has no version, and the rules of its create" "0 5" \
-    "$(jpy "${last}" 'f"{len(d[\"versions\"])} {d[\"rules\"].get(\"keep_last_count\")}"')"
+    "$(jpy "${last}" "f'{len(d[\"versions\"])} {d[\"rules\"][\"keep_last_count\"]}'")"
   status="$(create "$(boot_body "" "" ',"data_disk":{"path":"/work","size_gib":1}')" "${work}/dv-default.json")"
   if [[ "${status}" == 201 ]]; then
     child="$(jv "${work}/dv-default.json" sandbox_id)"
@@ -6562,7 +6612,7 @@ section_disk_versions() {
   take_version "${id}" dv-take-1 '{"labels":{"step":"one"},"keep":true}' > /dev/null
   again="$(field id)"
   acc_expect "the same take sent again answers the same version" "${v1}" "${again}"
-  acc_expect "and cut no second one" "1" "$(listed_versions "${id}")"
+  acc_expect "and cut no second one" "0" "$(listed_versions "${id}")"
   status="$(take_version "${id}" dv-take-1 '{"labels":{"step":"other"}}')"
   status_is "the key of a take with another body answers 409" 409 "${status}"
   status="$(take_version "${id}" dv-take-2)"
@@ -6583,7 +6633,7 @@ section_disk_versions() {
     seen="${seen}${page:+ ${page}}"
     cursor="$(field next_cursor)"
   done
-  acc_expect "the pages name each version once, and the one taken in between" "1 2 3" "${seen}"
+  acc_expect "the pages name each version once, and the one taken in between" "0 1 2" "${seen}"
 
   # Creates from the first version: each on the version's node, with the disk as it was then.
   for (( i = 1; i <= version_creates; i++ )); do
@@ -6600,12 +6650,12 @@ section_disk_versions() {
     fi
     kill_sandbox "${child}" > /dev/null
   done
-  acc_expect "the clones took no version of the source" "1 2 3" "$(listed_versions "${id}")"
+  acc_expect "the clones took no version of the source" "0 1 2" "$(listed_versions "${id}")"
 
   # New rules replace the old: the newest one stays, and the marked one.
   status="$(MC_KEY=dv-rules-1 versions_call PUT "${id}" /rules '{"keep_last_count":1}')"
   status_is "new rules answer 200" 200 "${status}"
-  check "under a count of 1 the marked version and the newest stay" mc_until 30 versions_are "${id}" "1 3"
+  check "under a count of 1 the marked version and the newest stay" mc_until 30 versions_are "${id}" "0 2"
   status="$(create "$(version_body "${v2}")")"
   status_is "a create from the version the rules dropped answers 404" 404 "${status}"
   acc_expect "its refusal is coded not_found" not_found "$(field code)"
@@ -6634,7 +6684,7 @@ section_disk_versions() {
   status_is "a pause to memory on the node answers 200" 200 "${status}"
   status="$(take_version "${id}" dv-take-paused)"
   status_is "a take of a paused sandbox answers 409" 409 "${status}"
-  acc_expect "the list of a paused sandbox answers" "3" "$(listed_versions "${id}")"
+  acc_expect "the list of a paused sandbox answers the one that is left" "2" "$(listed_versions "${id}")"
   if paused="$(new_sandbox "$(version_body "${v3}")")"; then
     acc_expect "a create from the paused sandbox's version runs on its node" "${k}" "$(owner_index "${paused}")"
     acc_expect "its disk is the third version's" "a=one b=two c=three " "$(work_files "${paused}")"
@@ -6647,7 +6697,9 @@ section_disk_versions() {
   acc_expect "after the resume the disk is as it was" "a=one b=two c=three " "$(work_files "${id}")"
   status="$(take_version "${id}" dv-take-4)"
   status_is "a take after the resume answers 201" 201 "${status}"
-  acc_expect "its number follows the last, the dropped ones not given again" 4 "$(field sequence)"
+  acc_expect "its number follows the last, the dropped ones not given again" 3 "$(field sequence)"
+
+  section_root_versions
 
   # The versions end with their sandbox.
   status="$(kill_sandbox "${id}")"

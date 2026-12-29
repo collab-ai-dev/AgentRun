@@ -455,6 +455,11 @@ pub struct VmSpec {
     pub dev_shm_mib: Option<u32>,
     /// Whether the guest runs its workload under the sentry.
     pub sentry: bool,
+    /// Whether the root keeps versions: its disk is laid out so that versions of it can be
+    /// taken while the guest runs, and the guest's root overlay keeps its syncs, so that a cut
+    /// of the disk holds what the guest wrote back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_keeps_versions: bool,
 }
 
 /// A checked VM description.

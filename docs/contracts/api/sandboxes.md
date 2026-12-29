@@ -244,10 +244,13 @@ or of a network policy; these are always "disk versions".
 | `data_disk.size_gib` | 1 to 256 |
 | `data_disk.owner`, `data_disk.mode` | For a fresh disk alone: a name or uid of at most 32 characters, and 0 to 07777 |
 | `data_disk.from_version` | A disk version of the same tenant: the disk begins as it and keeps versions itself. `size_gib` is the version's (`400` names the right one). Another tenant's version, one past its end time, and one of a sandbox that ended are `404 disk_version_not_found`; `409` where the node's base of such a disk was made again since the version |
-| `disk_versions.root` | Disk versions may hold the root too |
+| `disk_versions.root` | Disk versions may hold the root too. Such a root keeps the syncs of its overlay, which costs writes, and its versions hold everything the guest wrote to the root: credentials, shell history, logs |
+| `disk_versions.root_from_version` | A disk version of the same tenant that holds a root: the root begins as it, over the same template's image. Named without `root` the sandbox keeps no versions of its own root. The create starts on the version's node. A version that holds no root is `400` |
 | `disk_versions.rules` | `keep_last_count`, `keep_last_secs`, `max_bytes`, each at least 1. `max_bytes` absent is the size of the disk, and it is charged to the sandbox beside the disk |
 
-Only a boot takes them, and warm stock serves no such create. `disk_versions` without `data_disk` is `400`.
+Only a boot takes them, and warm stock serves no such create. `disk_versions` that names neither `data_disk` nor
+the root is `400`. A version holds the data disk, the root, or both: a take says `root` where the sandbox asked for
+root versions, and a sandbox that keeps versions of its root alone takes the root at every take.
 
 | Route | Body | Answer |
 |---|---|---|
@@ -264,14 +267,16 @@ expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at m
   key it cuts another one. The key of a take is therefore never optional in a client.
 - **A disk version is safe against the loss of its node only when `durability` is `durable`.** `uploading` is as
   `local`.
-- **A disk version holds the data disk and nothing else.** What belongs together, such as an agent's session record
-  and its files, belongs under the one path.
+- **A disk version holds the data disk, and the root where the create asked for it.** What belongs together, such
+  as an agent's session record and its files, belongs under the one path. A version that holds the root is never
+  durable.
 - A take answers `409` where the sandbox keeps no disk versions, is not running, changed while its guest wrote back,
   or its guest refuses; `503` (try again with the same key) where the guest needs more than 60 s, another take of
   the sandbox runs, or the space is used up by versions that something holds.
 - A version that is not there, of another sandbox, past its end time or spelled another way is `404`.
-- Calls that would lose the data disk are refused as `not_capturable`: a snapshot, a fork, a pause to the disk
-  alone or with an archive, a template with memory. A pause to memory with `retention: node_local` keeps it.
+- Calls that would lose the data disk are refused as `not_capturable`: a snapshot, a fork, a move, a pause to the
+  disk alone or with an archive, a template with memory. A pause to memory with `retention: node_local` keeps it.
+  A sandbox that keeps versions of its root alone is captured as any other, and its children keep no versions.
 
 - A sandbox that keeps disk versions pauses without an archive. A node of a cell that is short of disk may end
   such a paused sandbox (`end_reason: disk_pressure`), and its disk versions end with it.
@@ -287,8 +292,8 @@ expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at m
 - The tenant's policy bounds the disk and the space of its versions together (`data_disk_gib_max`, 64 GiB; 0 lets
   the tenant have neither), at the create and at new rules. Where rules name neither `keep_last_count` nor
   `keep_last_secs`, the policy's `disk_version_keep_last_count` (100; 0 fills in none) is the count.
-- A tenant whose policy replicates its sandboxes (`replica_period_secs`) has no data disk: a replica does not carry
-  one (`unsupported_combination`). `disk_versions.root` is `unsupported_combination` too.
+- A tenant whose policy replicates its sandboxes (`replica_period_secs`) has no data disk and no root versions: a
+  replica does not carry a disk that keeps versions (`unsupported_combination`).
 - Nothing of such a sandbox is archived: its create names no archive target to its node, whatever the tenant's
   policy says, and a pause that asks for an archive is refused by name.
 - The five routes go to the node that runs the sandbox. A take has 240 s there, any other call 15 s.

@@ -1615,6 +1615,38 @@ fn two_disks_are_cut_in_one_call_and_a_fault_between_them_keeps_the_first() {
     // The root cut is the case of one disk, and counts in the same chain.
     let root_cut = node.backend.cut_root(op(), &vm).unwrap();
     assert!(root_cut.writer.as_path().ends_with("drive-0.4.cow"));
+
+    // Two disks are cut under one stop of the vCPUs, which run again whatever happened: where
+    // the stop answered an error nothing is cut, and the resume is made all the same.
+    node.host.inject_for(vm.backend_id(), Fault::CutStopFails);
+    let both = [request(root, "d.d0.cow"), request(data, "d.d5.cow")];
+    let error = node.backend.cut_disks(op(), &vm, &both).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(!chain.join("d.d0.cow").exists() && !chain.join("d.d5.cow").exists());
+    // A resume that fails twice is made a third time.
+    for _ in 0..2 {
+        node.host.inject_for(vm.backend_id(), Fault::CutResumeFails);
+    }
+    node.backend.cut_disks(op(), &vm, &both).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    // After three failures the cuts stand, the call cannot say so, and the guest is stopped
+    // until somebody resumes it: a VM that says what it is.
+    for _ in 0..3 {
+        node.host.inject_for(vm.backend_id(), Fault::CutResumeFails);
+    }
+    let later = [request(root, "e.d0.cow"), request(data, "e.d5.cow")];
+    let error = node.backend.cut_disks(op(), &vm, &later).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert_eq!(vm.state(), VmState::Suspended);
+    assert!(chain.join("e.d0.cow").exists() && chain.join("e.d5.cow").exists());
+    node.backend.unsuspend(op(), &vm).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    // One disk stops nothing: no fault of the stop is met.
+    node.host.inject_for(vm.backend_id(), Fault::CutStopFails);
+    node.backend
+        .cut_disks(op(), &vm, &[request(data, "f.d5.cow")])
+        .unwrap();
     node.backend.kill(op(), vm).unwrap();
 }
 

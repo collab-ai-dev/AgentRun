@@ -1178,7 +1178,9 @@ fn disk(name: &str, device: &str, path: &str) -> MountBlockRequest {
 }
 
 fn write_back(name: &str) -> WriteBackBlockRequest {
-    WriteBackBlockRequest { name: name.into() }
+    WriteBackBlockRequest {
+        name: Some(name.into()),
+    }
 }
 
 /// Makes the next write-back hang: the first end tells that it began, the second lets it go.
@@ -1205,7 +1207,7 @@ fn a_write_back_syncs_the_disk_s_own_filesystem_and_names_what_it_cannot() {
     sys.calls();
     // Mounted: one syncfs of the path, and nothing else is written back or frozen.
     let answer = storage.write_back_block(&sys, &write_back("work")).unwrap();
-    assert_eq!(answer.name, "work");
+    assert_eq!(answer.name.as_deref(), Some("work"));
     assert_eq!(sys.calls(), ["syncfs /work"]);
     // Each call writes back what is dirty by then: none is answered from an earlier one.
     storage.write_back_block(&sys, &write_back("work")).unwrap();
@@ -1328,4 +1330,49 @@ fn a_write_back_that_comes_while_one_runs_begins_after_it() {
         !after.is_empty() && after.len() <= 2 && after.iter().all(|call| call == "syncfs /work"),
         "{after:?}"
     );
+}
+
+#[test]
+fn a_write_back_without_a_name_syncs_the_filesystem_under_the_root_s_overlay() {
+    use agentrun_guest_wire::AgentErrorCode;
+    use agentrun_guest_wire::operations::WriteBackBlockRequest;
+    let root = WriteBackBlockRequest::default();
+    let sys = FakeSys::default();
+    // A guest whose root is no disk: there is nothing under an overlay to write back.
+    let storage = Storage::new(Places::root(), None);
+    let none = storage.write_back_block(&sys, &root).unwrap_err();
+    assert_eq!(none.code, AgentErrorCode::NotFound);
+
+    let storage =
+        Storage::new(Places::root(), None).with_root_device_of(Some("/dev/vda".to_owned()));
+    sys.mount("/dev/vda", ROOT_DISK_PATH, "ext4", Flags::default(), "")
+        .unwrap();
+    sys.calls();
+    // The disk under the overlay, not the overlay: a sync of a volatile overlay writes nothing.
+    let answer = storage.write_back_block(&sys, &root).unwrap();
+    assert_eq!(answer.name, None);
+    assert_eq!(sys.calls(), [format!("syncfs {ROOT_DISK_PATH}")]);
+    // Each call writes back what is dirty by then.
+    storage.write_back_block(&sys, &root).unwrap();
+    assert_eq!(sys.calls(), [format!("syncfs {ROOT_DISK_PATH}")]);
+    // A device that fails is the call's failure, and no name of a disk is in the message.
+    sys.broken.lock().push("/dev/vda".into());
+    let failed = storage.write_back_block(&sys, &root).unwrap_err();
+    assert_eq!(failed.code, AgentErrorCode::Internal);
+    assert!(failed.message.contains("/dev/vda"), "{failed:?}");
+    sys.broken.lock().clear();
+    // Another filesystem over the path: the root's own disk is not the one on top.
+    sys.mount("tmpfs", ROOT_DISK_PATH, "tmpfs", Flags::default(), "")
+        .unwrap();
+    sys.calls();
+    let covered = storage.write_back_block(&sys, &root).unwrap_err();
+    assert_eq!(covered.code, AgentErrorCode::Conflict);
+    assert!(covered.message.contains(ROOT_DISK_PATH), "{covered:?}");
+    // A disk of the same guest is written back by name, as before.
+    storage
+        .mount_block(&sys, &disk("work", "/dev/vdb", "/work"))
+        .unwrap();
+    sys.calls();
+    storage.write_back_block(&sys, &write_back("work")).unwrap();
+    assert_eq!(sys.calls(), ["syncfs /work"]);
 }

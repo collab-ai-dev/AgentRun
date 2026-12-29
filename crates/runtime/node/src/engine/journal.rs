@@ -98,6 +98,10 @@ pub struct DiskVersionsSection {
     /// Versions may have the root.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root: bool,
+    /// The version whose root this sandbox's root began as: the sandbox is a clone of that
+    /// version's root, over the same template's image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_origin: Option<agentrun_identity::DiskVersionId>,
     /// The rules in force.
     #[serde(default)]
     pub rules: agentrun_domain::VersionRules,

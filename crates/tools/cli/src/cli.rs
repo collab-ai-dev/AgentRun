@@ -349,6 +349,12 @@ pub struct CreateArgs {
     /// The data disk begins as this disk version of the tenant.
     #[arg(long, requires = "data_disk")]
     pub from_version: Option<String>,
+    /// The sandbox keeps disk versions of its root disk too. Only a boot takes it.
+    #[arg(long, default_value_t = false)]
+    pub root_versions: bool,
+    /// The root begins as the root of this disk version of the tenant.
+    #[arg(long, value_name = "ID")]
+    pub root_from_version: Option<String>,
     #[command(flatten)]
     pub rules: RulesArgs,
     /// The whole create request as a JSON file, in place of every other option.
@@ -452,24 +458,32 @@ impl CreateArgs {
             Class::BestEffort => models::SandboxClass::BestEffort,
         });
         request.timeout_secs = self.ready_timeout_secs;
+        let roots = self.root_versions || self.root_from_version.is_some();
         match (&self.data_disk, self.data_disk_gib) {
             (Some(path), Some(size_gib)) => {
                 request.data_disk = Some(models::DataDisk {
                     from_version: self.from_version.clone(),
                     ..models::DataDisk::new(path.clone(), size_gib)
                 });
-                request.disk_versions =
-                    (self.rules.rules()).map(|rules| models::DiskVersionsRequest {
-                        root: None,
-                        rules: Some(rules),
-                    });
             }
-            _ if self.rules.rules().is_some() => {
+            _ if self.rules.rules().is_some() && !roots => {
                 return Err(
-                    "the rules of disk versions are of a data disk: give --data-disk".to_string(),
+                    "the rules of disk versions are of a data disk or of the root: give \
+                     --data-disk or --root-versions"
+                        .to_string(),
                 );
             }
+            _ if self.from_version.is_some() => {
+                return Err("--from-version is of a data disk: give --data-disk".to_string());
+            }
             _ => {}
+        }
+        if request.data_disk.is_some() || roots {
+            request.disk_versions = Some(models::DiskVersionsRequest {
+                root: self.root_versions.then_some(true),
+                root_from_version: self.root_from_version.clone(),
+                rules: self.rules.rules(),
+            });
         }
         Ok(Some(request))
     }

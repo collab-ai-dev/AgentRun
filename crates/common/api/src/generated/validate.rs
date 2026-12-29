@@ -3156,6 +3156,9 @@ fn check_disk_versions_request(v: &Value, at: &At<'_>) -> R {
             "root" => {
                 refuse(!(x52.is_boolean()), at53, "not boolean")?;
             }
+            "root_from_version" => {
+                check_disk_version_id(x52, at53)?;
+            }
             "rules" => {
                 check_disk_version_rules(x52, at53)?;
             }

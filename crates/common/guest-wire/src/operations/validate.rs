@@ -9743,7 +9743,6 @@ fn check_workspace_request(v: &Value, at: &At<'_>) -> R {
 
 fn check_write_back_block_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    refuse(missing(v, "name"), at, "missing field name")?;
     for (k817, x818) in v.as_object().into_iter().flatten() {
         let at819 = &At::Key(at, k817);
         match k817.as_str() {
@@ -9765,7 +9764,6 @@ fn check_write_back_block_request(v: &Value, at: &At<'_>) -> R {
 
 fn check_write_back_block_response(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    refuse(missing(v, "name"), at, "missing field name")?;
     for (k820, x821) in v.as_object().into_iter().flatten() {
         let at822 = &At::Key(at, k820);
         match k820.as_str() {

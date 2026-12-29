@@ -6037,7 +6037,7 @@ components:
     NodeDiskVersionDeleteRequest: {"type": "object", "additionalProperties": false, "required": ["mutation"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}}}
     NodeDiskVersionRulesRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "rules"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "bound_bytes": {"type": "integer", "format": "int64", "minimum": 0, "description": "The most bytes that the disks that keep versions and the space of their versions take together, by the tenant's policy; absent: the room of the node alone bounds them."}}}
     NodeDiskVersionTakeRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "take"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "take": {"$ref": "#/components/schemas/DiskVersionTake"}}}
-    NodeDiskVersions: {"type": "object", "additionalProperties": false, "required": [], "description": "What of a boot keeps disk versions beside its data disk, and by which rules.", "properties": {"root": {"type": "boolean"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}}}
+    NodeDiskVersions: {"type": "object", "additionalProperties": false, "required": [], "description": "What of a boot keeps disk versions beside its data disk, where its root begins, and by which rules.", "properties": {"root": {"type": "boolean"}, "root_from_version": {"$ref": "#/components/schemas/DiskVersionId"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}}}
     NodeDiscardRunAnswer:
       type: object
       additionalProperties: false

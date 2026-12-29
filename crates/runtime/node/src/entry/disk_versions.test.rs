@@ -34,8 +34,11 @@ fn node_with(rules: Option<VersionRules>) -> (tempfile::TempDir, FakeNode, Sandb
     let node = FakeNode::local_with_mounts(adapter as _);
     let id = sandbox();
     let mut options = mounted(vec![versioned("work")]);
-    options.disk_versions =
-        rules.map(|rules| agentrun_domain::DiskVersionsSpec { root: false, rules });
+    options.disk_versions = rules.map(|rules| agentrun_domain::DiskVersionsSpec {
+        root: false,
+        root_from_version: None,
+        rules,
+    });
     node.engine()
         .create_with_options(node.boot_request(id), options)
         .unwrap();

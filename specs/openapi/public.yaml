@@ -2241,7 +2241,7 @@ components:
           items: {$ref: "#/components/schemas/ToolkitMountRequest"}
         exports: {type: string, minLength: 2, maxLength: 4096, description: The export path.}
         data_disk: {$ref: "#/components/schemas/DataDisk", description: "Only a boot takes it: a restored sandbox has the disks of its snapshot. Warm stock serves no create that names one."}
-        disk_versions: {$ref: "#/components/schemas/DiskVersionsRequest", description: "Named only with `data_disk`."}
+        disk_versions: {$ref: "#/components/schemas/DiskVersionsRequest", description: "Named with `data_disk`, or with `root` or `root_from_version` for the root alone."}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
         source_policy:
@@ -2336,10 +2336,11 @@ components:
     DiskVersionsRequest:
       type: object
       additionalProperties: false
-      description: "What of the sandbox keeps disk versions beside its data disk, and by which rules."
+      description: "What of the sandbox keeps disk versions beside its data disk, where the root begins, and by which rules."
       required: []
       properties:
-        root: {type: boolean, default: false, description: "Disk versions may hold the root disk too. Each take says whether it does."}
+        root: {type: boolean, default: false, description: "Disk versions may hold the root disk too. Each take says whether it does. A root that keeps versions mounts its overlay so that the guest's syncs reach its disk, which costs writes; and the version holds everything the guest wrote to its root, credentials, shell history and logs included."}
+        root_from_version: {$ref: "#/components/schemas/DiskVersionId", description: "The root begins as the root of this disk version of the same tenant, over the template's image: the sandbox starts with the files that version held. The version must hold a root, and name the same template version; the create is placed on the version's node. Named without `root` the clone keeps no versions of its own root."}
         rules: {$ref: "#/components/schemas/DiskVersionRules"}
     DistributionHolders:
       type: object

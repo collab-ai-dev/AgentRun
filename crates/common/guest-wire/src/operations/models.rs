@@ -3764,18 +3764,28 @@ pub struct WorkspaceRequest {
     pub workspace_id: String,
 }
 
-/// Write the filesystem of one scratch disk back to its device, with syncfs, while every program runs on: nothing is frozen and no other filesystem is written back. The answer comes when everything that was dirty at the request is on the device, so a cut of the disk after it holds each write that had returned in the guest before the request. A request that finds a write-back of its disk under way waits for it and then takes part in one that begins after its arrival, never in the running one; each request has a key of its own and no answer is remembered. A disk that is not mounted answers not_found, and one whose path has another filesystem mounted over it conflict. An unmount of the disk waits for its write-backs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Write the filesystem of one scratch disk back to its device, with syncfs, while every program runs on: nothing is frozen and no other filesystem is written back. The answer comes when everything that was dirty at the request is on the device, so a cut of the disk after it holds each write that had returned in the guest before the request. A request that finds a write-back of its disk under way waits for it and then takes part in one that begins after its arrival, never in the running one; each request has a key of its own and no answer is remembered. A disk that is not mounted answers not_found, and one whose path has another filesystem mounted over it conflict. An unmount of the disk waits for its write-backs. Without a name the disk is the root's: the filesystem under the root's overlay is written back, which holds the overlay's upper files whether or not the overlay keeps its syncs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WriteBackBlockRequest {
-    pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WriteBackBlockResponse {
-    /// The disk that was written back, which the caller compares with the one it asked for.
-    pub name: String,
+    /// The disk that was written back, which the caller compares with the one it asked for; absent for the root's.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
 }
 
 /// A required field whose value may be `null`: absent is refused.

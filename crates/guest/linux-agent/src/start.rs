@@ -226,7 +226,8 @@ mod linux {
                     .clone()
                     .map(|sentry| Arc::new(sentry) as Arc<dyn crate::storage::Release>),
             )
-            .with_disk_noatime(boot.disk_atime == agentrun_guest_wire::boot::DiskAtime::Noatime),
+            .with_disk_noatime(boot.disk_atime == agentrun_guest_wire::boot::DiskAtime::Noatime)
+            .with_root_device_of(crate::mounts::root_device(&boot)),
             places,
             resize: crate::memory::Resize::of_guest(
                 pid1,

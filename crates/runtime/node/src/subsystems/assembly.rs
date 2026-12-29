@@ -76,6 +76,26 @@ pub struct BootVersion<'a> {
     pub head: &'a str,
 }
 
+/// The versions a boot's disks begin as: each disk at most one, and at least one of them is
+/// there where a start lays out from versions at all.
+#[derive(Clone, Copy, Debug)]
+pub struct BootVersions<'a> {
+    /// The version the root begins as.
+    pub root: Option<BootVersion<'a>>,
+    /// The version the data disk begins as.
+    pub data: Option<BootVersion<'a>>,
+}
+
+impl<'a> BootVersions<'a> {
+    /// The holds of the versions, in the order the layout ties them.
+    pub fn holds(&self) -> impl Iterator<Item = &'a agentrun_chains::Hold> {
+        [self.root, self.data]
+            .into_iter()
+            .flatten()
+            .map(|version| version.hold)
+    }
+}
+
 /// A restore laid out over a checkpoint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaidOutRestore {
@@ -261,7 +281,7 @@ pub trait StartAssembly: Send + Sync {
         _template: &ResolvedTemplate,
         _spec: VmSpec,
         _process: Option<BackendId>,
-        _version: BootVersion<'_>,
+        _versions: BootVersions<'_>,
     ) -> Result<VmSpec, BoxError> {
         Err(BoxError::new(crate::error::EngineError::Unsupported {
             what: "a disk that begins as a disk version, on a node that lays out no chain"
@@ -525,6 +545,13 @@ pub trait StartAssembly: Send + Sync {
     /// The templates held at their head.
     fn template_heads(&self) -> Vec<super::local::TemplateHeadRecord> {
         Vec::new()
+    }
+
+    /// The base that the writable root of the template `reference` stands on, as this node
+    /// holds it: none where a start lays the root over holes, or where the node holds no
+    /// template. A root that begins as a disk version stands on that same base.
+    fn template_disk_base(&self, _reference: &str) -> Result<Option<std::path::PathBuf>, BoxError> {
+        Ok(None)
     }
 
     /// Whether the template `reference` is held at its head.

@@ -99,7 +99,8 @@ pub(crate) fn check_boot<D: Driver + 'static>(
     }
     let spec: Option<DiskVersionsSpec> = options.disk_versions;
     let root = spec.is_some_and(|spec| spec.root);
-    if data.is_none() && !root {
+    let root_origin = spec.and_then(|spec| spec.root_from_version);
+    if data.is_none() && !root && root_origin.is_none() {
         return match spec {
             Some(_) => Err(EngineError::invalid(
                 "rules of disk versions are named and no disk keeps versions",
@@ -114,8 +115,8 @@ pub(crate) fn check_boot<D: Driver + 'static>(
             matrix.backend
         )));
     }
-    if root {
-        return Err(unsupported("disk versions of the root disk"));
+    if let Some(version) = root_origin {
+        core.check_root_origin(sandbox, version)?;
     }
     let origin = data
         .and_then(|mount| mount.scratch())
@@ -148,6 +149,7 @@ pub(crate) fn check_boot<D: Driver + 'static>(
             })
         }),
         root,
+        root_origin,
         rules,
     };
     check_lifecycle(

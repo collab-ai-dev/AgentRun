@@ -1013,7 +1013,7 @@ pub(crate) fn workload_start(
     let (source, vcpus_max, resize, mounts, registered, warm) = match &workload.start {
         internal::NodeStart::NodeBootConfigured(boot) => {
             toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
-            disk_versions = crate::disk_versions::spec_of(boot.disk_versions.as_ref())?;
+            disk_versions = crate::disk_versions::spec_of(&tenant, boot.disk_versions.as_ref())?;
             let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
             let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
             let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
@@ -1042,7 +1042,7 @@ pub(crate) fn workload_start(
         ),
         internal::NodeStart::NodeBootRegistered(boot) => {
             toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
-            disk_versions = crate::disk_versions::spec_of(boot.disk_versions.as_ref())?;
+            disk_versions = crate::disk_versions::spec_of(&tenant, boot.disk_versions.as_ref())?;
             application = start_of(boot.application.as_ref())?;
             let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
             let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();

@@ -620,7 +620,7 @@ fn a_create_names_its_data_disk_its_version_and_its_rules() {
     let request = args.request().unwrap().unwrap();
     let disk = request.data_disk.unwrap();
     assert_eq!((disk.path.as_str(), disk.size_gib), ("/work", 4));
-    assert_eq!(disk.from_version, Some(version));
+    assert_eq!(disk.from_version.as_deref(), Some(version.as_str()));
     let rules = request.disk_versions.unwrap().rules.unwrap();
     assert_eq!(
         (rules.keep_last_count, rules.max_bytes),
@@ -637,7 +637,33 @@ fn a_create_names_its_data_disk_its_version_and_its_rules() {
         "1",
     ]);
     let request = args.unwrap().request().unwrap().unwrap();
-    assert!(request.data_disk.is_some() && request.disk_versions.is_none());
+    let versions = request.disk_versions.as_ref().unwrap();
+    assert!(request.data_disk.is_some() && versions.rules.is_none() && versions.root.is_none());
+
+    // Versions of the root alone: no data disk, and the root named in the versions.
+    let args = create(&[
+        "--template",
+        "base",
+        "--root-versions",
+        "--keep-last-count",
+        "3",
+    ])
+    .unwrap();
+    let request = args.request().unwrap().unwrap();
+    let versions = request.disk_versions.unwrap();
+    assert!(request.data_disk.is_none() && versions.root == Some(true));
+    assert_eq!(
+        versions.rules.and_then(|rules| rules.keep_last_count),
+        Some(3)
+    );
+    // A root that begins as a version keeps no versions of its own unless it says so.
+    let args = create(&["--template", "base", "--root-from-version", &version]).unwrap();
+    let request = args.request().unwrap().unwrap();
+    let versions = request.disk_versions.unwrap();
+    assert_eq!(
+        (versions.root, versions.root_from_version),
+        (None, Some(version.clone()))
+    );
 
     // A disk needs its size, a size its disk, and a restore has the disks of its snapshot.
     for refused in [

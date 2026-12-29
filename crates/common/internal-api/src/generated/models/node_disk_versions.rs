@@ -3,21 +3,24 @@
 use crate::models;
 use serde::{Deserialize, Serialize};
 
-/// NodeDiskVersions : What of a boot keeps disk versions beside its data disk, and by which rules.
+/// NodeDiskVersions : What of a boot keeps disk versions beside its data disk, where its root begins, and by which rules.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeDiskVersions {
     #[serde(rename = "root", skip_serializing_if = "Option::is_none")]
     pub root: Option<bool>,
+    #[serde(rename = "root_from_version", skip_serializing_if = "Option::is_none")]
+    pub root_from_version: Option<String>,
     #[serde(rename = "rules", skip_serializing_if = "Option::is_none")]
     pub rules: Option<models::DiskVersionRules>,
 }
 
 impl NodeDiskVersions {
-    /// What of a boot keeps disk versions beside its data disk, and by which rules.
+    /// What of a boot keeps disk versions beside its data disk, where its root begins, and by which rules.
     pub fn new() -> NodeDiskVersions {
         NodeDiskVersions {
             root: None,
+            root_from_version: None,
             rules: None,
         }
     }

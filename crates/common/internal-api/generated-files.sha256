@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-a40df3187f3d11b603d54bd3a2094e0183e5066ef76c69e0e6a38c921de0c7a7  ../../../specs/openapi/internal.yaml
+e3a686c0afe0c33d4e08eb8ac4f586e88277c0c03634e20e5be6bd0f6a3359ab  ../../../specs/openapi/internal.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -220,7 +220,7 @@ dd8a015489bb2630a2226b0bd93328c12abd311debe2942b75549cc44ee2b7bb  src/generated/
 7fa46b39cddb1383f592668dff29d1e5bf0824e61a3ea9cb66c0bef5283cf9cf  src/generated/models/node_disk_version_delete_request.rs
 1ce9738f5d5a7f05d824ddf20db0e2f5cfa0ec7946a1c685bb45f170a3842300  src/generated/models/node_disk_version_rules_request.rs
 c9b5686350690b763bf10267c472b8c1d253ab790e06d6bd2ae7ec08dbb342fc  src/generated/models/node_disk_version_take_request.rs
-93fe45e3c8bac125379ec9fe4bf351729df69a77040e46ff8fd8ed112f9f7e68  src/generated/models/node_disk_versions.rs
+cef3e46e6caf374f4dd5c7ab2315172c3f8657386025f05d16bdd1b042c7bf3d  src/generated/models/node_disk_versions.rs
 6e449e71ac309cbc52bd82edacc4970fddd0bc4a0846be398a98c68ae56f01cb  src/generated/models/node_effective_network.rs
 92bdae2d73ee290a3cee47ce232db2db181b4d83f945873021592b69b2b18e19  src/generated/models/node_export.rs
 579a61082683f52f59d2825ec7d68fe90bf2bfc685125f1ddb8baf8b3b221d77  src/generated/models/node_export_request.rs
@@ -536,4 +536,4 @@ beed2036d4a7847c068a9850e7a7c93df80919ea66d48c8be2442bde76dd3de6  src/generated/
 1bf1eaf2c418a7b3ff02f7bd7307e5dd0ad5caca1e27b11bb418757b643c3098  src/generated/models/warm_stock_listed.rs
 1aca10db665f9b7b9f1d2dc9f513d49287e54a0a9b391af31eb45891fd98390f  src/generated/models/warm_template_kind.rs
 80819dc3c04a5073a3c7752ce494f4c58fbfb335435fd5bff9ba9ad374a8f1f2  src/generated/models/warm_template_view.rs
-0bb8b74922c31e1610dc4eed99953e94a8d30e4fc7816c72bb1fdb79c4aa7a57  src/generated/validate.rs
+128f7ad6a5ce55960f25bed1539d58bae1f7294419f9e2cc34cd688e614450e3  src/generated/validate.rs

@@ -183,3 +183,46 @@ fn a_base_command_line_keeps_what_the_node_does_not_render() {
     assert!(sentry_owns("nosmt=force"));
     assert!(!sentry_owns("nosmtx"));
 }
+
+#[test]
+fn a_root_that_keeps_its_syncs_is_one_word_and_one_set_of_overlay_options() {
+    let mut arguments = BootArguments {
+        root: "block:/dev/vda".to_owned(),
+        lower: "/dev/vdc".to_owned(),
+        ..BootArguments::default()
+    };
+    assert!(
+        !arguments
+            .render()
+            .unwrap()
+            .contains(&"agentrun_root_syncs=1".to_owned())
+    );
+    arguments.root_syncs = true;
+    let rendered = arguments.render().unwrap();
+    assert!(
+        rendered.contains(&"agentrun_root_syncs=1".to_owned()),
+        "{rendered:?}"
+    );
+    // What the node renders, the init and the agent read.
+    let read = BootArguments::parse(&rendered.join(" ")).unwrap();
+    assert_eq!(read, arguments);
+    // Any other value is no setting: a guest that guessed would sync nothing.
+    for word in [
+        "agentrun_root_syncs=0",
+        "agentrun_root_syncs",
+        "agentrun_root_syncs=yes",
+    ] {
+        let line = format!(
+            "agentrun_root={} agentrun_lower=/dev/vdc {word}",
+            arguments.root
+        );
+        assert!(BootArguments::parse(&line).is_err(), "{word}");
+    }
+    // The overlay's options: the only difference is `volatile`.
+    assert_eq!(
+        overlay_tail(false),
+        format!("{},volatile", overlay_tail(true))
+    );
+    // A base command line cannot set it: the node renders it.
+    assert!(base_command_line("agentrun_root_syncs=1", false).is_err());
+}

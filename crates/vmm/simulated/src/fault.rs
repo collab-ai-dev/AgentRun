@@ -45,6 +45,12 @@ pub enum Fault {
     /// In a cut of several disks, the cut of a disk after the first is refused: the cuts before
     /// it stand, and the call answers `indeterminate`.
     LaterCutFails,
+    /// The stop of the vCPUs that a cut of several disks holds answers an error, and the guest
+    /// may be stopped all the same.
+    CutStopFails,
+    /// One try of the resume after such a stop fails. Armed three times, the guest stays
+    /// stopped.
+    CutResumeFails,
     /// A shed of the guest's free pages fails with this disposition.
     ShedFails(Disposition),
 }
@@ -67,6 +73,8 @@ impl Fault {
             Fault::GiveBackFails => call == Call::GiveBack,
             Fault::CutFails => call == Call::Cut,
             Fault::LaterCutFails => call == Call::LaterCut,
+            Fault::CutStopFails => call == Call::CutStop,
+            Fault::CutResumeFails => call == Call::CutResume,
             Fault::ShedFails(_) => call == Call::Shed,
         }
     }
@@ -86,6 +94,8 @@ pub(crate) enum Call {
     GiveBack,
     Cut,
     LaterCut,
+    CutStop,
+    CutResume,
     Shed,
 }
 

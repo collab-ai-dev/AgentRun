@@ -651,6 +651,7 @@ impl<D: Driver + 'static> Engine<D> {
             disk_atime: shape.disk_atime,
             dev_shm_mib: shape.dev_shm_mib,
             sentry: shape.boot_args.is_some(),
+            root_keeps_versions: false,
         };
         let description = VmDescription::new(spec.clone())
             .map_err(|error| invalid(format!("the template's VM: {error}")))?;

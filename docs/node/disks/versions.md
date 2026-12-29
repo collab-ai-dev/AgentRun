@@ -61,14 +61,33 @@ the root that a publication takes is the same call with one disk.
 | Every disk of the list is checked: it is a local chain, its sealed name is free in the VM's directory and not given twice in the call, and its chain has room for one more file ([chains.md](chains.md#chain-directories)) | Anything: `not_applied` | Nothing was cut, and the guest was not asked for anything |
 | The disks are cut in the order given, each as [a cut](chains.md#bounded-drain) with its bounded drain | The first cut: `not_applied`, or `indeterminate` where the answer to the switch never came. A later one: `indeterminate` | The disks cut before it stay cut. Their sealed files are in the VM's chain, under everything that the guest writes from there, so no byte is lost; the caller takes no version of them and uses new names for its next call |
 
-Before the cut the node has the guest write the disk back: `write_back_block` of the guest's wire, by the disk's
-name, under a key that is new for each call ([guest/linux-agent.md](../../guest/linux-agent.md)). Programs run on
-through it. The cut is made only after its answer, and the answer must name the disk that was asked for. A guest
-whose agent speaks a wire before 1.5 is not asked and no cut is made: without the write-back the version would lack
-the guest's last seconds, and nobody could tell.
+Before the cut the node has the guest write each file system of the version back: `write_back_block` of the guest's
+wire, by the disk's name and without a name for the root, under a key that is new for each call and each disk
+([guest/linux-agent.md](../../guest/linux-agent.md)). Programs run on through it. The cut is made only after its
+answer, and the answer must name the disk that was asked for. A guest whose agent speaks a wire before 1.5 is not
+asked and no cut is made: without the write-back the version would lack the guest's last seconds, and nobody could
+tell.
+
+**Two disks are of one moment.** Where a call cuts two disks the driver stops the guest's vCPUs after the checks
+and before the first cut, and runs them again after the last: between two cuts a guest could sync a write to the
+disk that is cut already and then write to the other, and the version would hold the later write without the
+earlier. One disk needs no stop, since the VMM seals it between two requests of the guest. The resume is tried
+three times and is made also where the stop itself answered an error, which may have stopped them all the same:
+the failure of a cut is worth less than a guest that stays stopped. After three failed resumes the guest is
+suspended, and the call answers `indeterminate` with that said; a resume of the sandbox starts it again. Both VMMs
+and the simulated backend take the resume from one shared function, so that all three try the same number of
+times.
 
 A backend states `disk_versions` where it does this: Firecracker and the simulated backend, whose disks are the node's
 own chain files. Cloud Hypervisor does not yet.
+
+**The root of a guest that keeps versions of it keeps the syncs of its overlay.** Its create sets
+`root_keeps_versions` in the VM's description, the node writes `agentrun_root_syncs=1` on the kernel's command
+line, and the init and the tenant's own init mount the overlay without `volatile`, so that a sync of the guest
+reaches the disk under it ([guest/linux-agent.md](../../guest/linux-agent.md)). Any other value of the word fails
+the boot: it does not guess. The word is the node's; a template or a tenant that names it is refused. A tools drive
+below 2.7 does not read it, so a create that asks for root versions on such an image is refused. Installing a
+package of 2,000 files costs 440 ms instead of 210 on Firecracker: only a guest that asked pays it.
 
 The base of the data disk that keeps versions has one name in every VM, `versioned.base`
 ([chains.md](chains.md#chain-directories)): a clone may have the disk at another place than its source had it.
@@ -317,7 +336,9 @@ pause would take away the survival of the node that the tenant asked for.
 ## A start from a version
 
 A create whose data disk names `from_version` begins that disk as the version, on the node that has it. The disk
-keeps versions itself, and the create's rules are its own.
+keeps versions itself, and the create's rules are its own. A create whose `disk_versions.root_from_version` names a
+version begins its root as the root of that version, over the same template's image; both may be named, and then
+they name one version. The steps below hold for each disk.
 
 | Step | Fails as |
 |---|---|
@@ -326,6 +347,14 @@ keeps versions itself, and the create's rules are its own.
 | The version is held: its chain and its index are linked into a hold named after the version and the start's operation | The start is unwound |
 | The run is placed in the shard of the hold, and has each file, the index and the base by links of its own, with a new writer over the newest file | The run's directory is removed |
 | The hold goes; an index that the start had to build is taken over by the store | Never fails the start |
+
+A root that begins as a version is held and laid out the same way, over the base that the template's own writable
+root stands on ([roots.md](roots.md)): the version must hold a root, and the base must be of the kind it was cut
+over. What the version holds is everything the guest had written to its root, credentials, shell history, logs and
+the lock files of programs that were running among it; the template's start command runs over those files. A clone
+keeps versions of its own root only where its own create says `root`, and a take with the root on one that did not
+ask is a conflict. A version that holds the root is never durable: its layer would stand on the node's own image of
+the template.
 
 A version that is named is the one source of that disk: a layout that cannot read it fails, and nothing lays a fresh
 disk in its place. The guest mounts the disk at the path of the create, with no owner and no mode set, and ext4

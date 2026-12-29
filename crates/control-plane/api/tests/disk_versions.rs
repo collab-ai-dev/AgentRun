@@ -119,12 +119,7 @@ async fn what_the_request_alone_decides_is_refused_before_a_node_is_asked() {
         (
             json!({"disk_versions": {}}),
             StatusCode::BAD_REQUEST,
-            "only with data_disk",
-        ),
-        (
-            json!({"data_disk": {"path": "/work", "size_gib": 1}, "disk_versions": {"root": true}}),
-            StatusCode::BAD_REQUEST,
-            "root disk",
+            "neither data_disk nor the root",
         ),
         (
             json!({"data_disk": {"path": "/proc/work", "size_gib": 1}}),

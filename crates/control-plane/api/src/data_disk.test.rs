@@ -13,9 +13,14 @@ fn tenant() -> TenantId {
 
 /// A version of a sandbox of `tenant`.
 fn version(tenant: &str) -> String {
+    numbered_version(tenant, 7)
+}
+
+/// The version `number` of a sandbox of `tenant`: two numbers are two versions.
+fn numbered_version(tenant: &str, number: u128) -> String {
     let sandbox =
         SandboxId::parse(&format!("ar1-{tenant}-0123456789abcdefghijklmno-nodeaaaa")).unwrap();
-    DiskVersionId::new(sandbox, Uuid::from_bytes(7u128.to_be_bytes())).to_string()
+    DiskVersionId::new(sandbox, Uuid::from_bytes(number.to_be_bytes())).to_string()
 }
 
 fn request(more: Value) -> public::CreateSandboxRequest {
@@ -40,7 +45,28 @@ fn a_create_that_names_no_disk_has_none() {
     assert!(disk(json!({})).unwrap().is_none());
     let (code, message) = refused(json!({"disk_versions": {}}));
     assert_eq!(code, PublicCode::InvalidRequest);
-    assert!(message.contains("only with data_disk"), "{message}");
+    assert!(
+        message.contains("neither data_disk nor the root"),
+        "{message}"
+    );
+    // Versions of the root alone: no mount, and the rules of the create.
+    let root = disk(json!({"disk_versions": {"root": true, "rules": {"keep_last_count": 4}}}))
+        .unwrap()
+        .unwrap();
+    assert!(root.mount.is_none() && root.space_bytes == 0);
+    assert_eq!(root.versions.root, Some(true));
+    assert_eq!(
+        root.versions
+            .rules
+            .as_ref()
+            .and_then(|rules| rules.keep_last_count),
+        Some(4)
+    );
+    // A root that begins as a version: the create goes to that version's node.
+    let begins = disk(json!({"disk_versions": {"root_from_version": version(TENANT)}}))
+        .unwrap()
+        .unwrap();
+    assert!(begins.origin().is_some() && begins.versions.root.is_none());
 }
 
 #[test]
@@ -139,9 +165,10 @@ fn what_a_cell_cannot_keep_is_refused_by_name() {
     let own = version(TENANT);
     for (more, code, says) in [
         (
-            json!({"data_disk": {"path": "/work", "size_gib": 1}, "disk_versions": {"root": true}}),
-            PublicCode::UnsupportedCombination,
-            "root disk",
+            json!({"data_disk": {"path": "/work", "size_gib": 1, "from_version": own},
+                   "disk_versions": {"root_from_version": numbered_version(TENANT, 8)}}),
+            PublicCode::InvalidRequest,
+            "two versions",
         ),
         (
             json!({"data_disk": {"path": "/work", "size_gib": 1},

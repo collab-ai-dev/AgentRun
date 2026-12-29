@@ -102,6 +102,7 @@ fn labels_of(
 
 /// What a boot that the API server of a cell sends keeps versions of, and by which rules.
 pub(crate) fn spec_of(
+    tenant: &TenantId,
     versions: Option<&internal::NodeDiskVersions>,
 ) -> Result<Option<agentrun_domain::DiskVersionsSpec>> {
     let Some(versions) = versions else {
@@ -113,6 +114,9 @@ pub(crate) fn spec_of(
     };
     Ok(Some(agentrun_domain::DiskVersionsSpec {
         root: versions.root == Some(true),
+        root_from_version: (versions.root_from_version.as_deref())
+            .map(|text| version_named(tenant, text))
+            .transpose()?,
         rules,
     }))
 }
@@ -127,23 +131,22 @@ pub(crate) fn data_disk_of(
     Option<agentrun_domain::DiskVersionsSpec>,
 )> {
     let Some(disk) = disk else {
-        if versions.is_some() {
-            return Err(NodeApiError::invalid(
-                "disk_versions is named only with data_disk: the data disk is what keeps versions",
-            ));
-        }
-        return Ok((None, None));
+        let roots = versions.is_some_and(|versions| {
+            versions.root == Some(true) || versions.root_from_version.is_some()
+        });
+        return match (versions, roots) {
+            // Versions of the root alone: the rules are of the root, and there is no mount.
+            (Some(versions), true) => Ok((None, Some(spec_of_request(tenant, versions)?))),
+            (Some(_), false) => Err(NodeApiError::invalid(
+                "disk_versions names neither data_disk nor the root: name what keeps versions",
+            )),
+            (None, _) => Ok((None, None)),
+        };
     };
     let from_version = disk
         .from_version
         .as_deref()
-        .map(|text| {
-            // Another tenant's version is not there, before any store is asked.
-            DiskVersionId::parse(text)
-                .ok()
-                .filter(|version| version.sandbox().tenant() == *tenant)
-                .ok_or_else(|| NodeApiError::not_found(format!("disk version {text}")))
-        })
+        .map(|text| version_named(tenant, text))
         .transpose()?;
     if from_version.is_some() && (disk.owner.is_some() || disk.mode.is_some()) {
         return Err(NodeApiError::invalid(
@@ -178,19 +181,36 @@ pub(crate) fn data_disk_of(
         }),
     )?;
     let spec = match versions {
-        Some(versions) => agentrun_domain::DiskVersionsSpec {
-            root: versions.root == Some(true),
-            rules: match &versions.rules {
-                Some(rules) => rules_of(rules)?,
-                None => VersionRules::default(),
-            },
-        },
-        None => agentrun_domain::DiskVersionsSpec {
-            root: false,
-            rules: VersionRules::default(),
-        },
+        Some(versions) => spec_of_request(tenant, versions)?,
+        None => agentrun_domain::DiskVersionsSpec::default(),
     };
     Ok((Some(declaration), Some(spec)))
+}
+
+/// What a create of the node's own API asks of disk versions.
+fn spec_of_request(
+    tenant: &TenantId,
+    versions: &public::DiskVersionsRequest,
+) -> Result<agentrun_domain::DiskVersionsSpec> {
+    Ok(agentrun_domain::DiskVersionsSpec {
+        root: versions.root == Some(true),
+        root_from_version: (versions.root_from_version.as_deref())
+            .map(|text| version_named(tenant, text))
+            .transpose()?,
+        rules: match &versions.rules {
+            Some(rules) => rules_of(rules)?,
+            None => VersionRules::default(),
+        },
+    })
+}
+
+/// The version `text` names, of `tenant`: another tenant's version is not there, before any
+/// store is asked.
+fn version_named(tenant: &TenantId, text: &str) -> Result<DiskVersionId> {
+    DiskVersionId::parse(text)
+        .ok()
+        .filter(|version| version.sandbox().tenant() == *tenant)
+        .ok_or_else(|| NodeApiError::not_found(format!("disk version {text}")))
 }
 
 /// The cursor and the limit of a list's query.

@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-a0317c971583c7e45b9ca8cbe03a698e0c061469a48c09e3ceadb46d1fa18768  ../../../specs/openapi/public.yaml
+f2a2b96453edb4fd35381d65aabcf9028801a315e273ef8b5b3e135ada9392c3  ../../../specs/openapi/public.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -32,7 +32,7 @@ f58dfe397507d6e7bdcacd2ae7630c962bd02ac5aa48ea7e94f090e7e8801b0b  src/generated/
 1b43f817acce397e1d42d864c43a4b20624e227ffca0498afa28de22a1269cd8  src/generated/models/disk_version_page.rs
 6a898db9611764c9ace4a17d89769e903dd88fce06e925813ce7cc38a7dde33d  src/generated/models/disk_version_rules.rs
 8248293cf915448eb33c3c88a70b8df73863776672dad432cd9b43902820b84e  src/generated/models/disk_version_upload_refused.rs
-669fa2dc26276e042bf9996aae1869dbcb2f908ede2b869dea383c1f85c141df  src/generated/models/disk_versions_request.rs
+eec7402110a18740f88a43e7f749da3bf3c249382698feab184535ff11311b01  src/generated/models/disk_versions_request.rs
 e328c83d74563e0ab6c5735318aac0792861538fe417a98450ae7caed6eebf2d  src/generated/models/distribution_holders.rs
 e307eff83c1954e5bd35e74724842f6a3ad70f8b25637fc7ed3f6437ef07f158  src/generated/models/distribution_level.rs
 b9ba5aecbb25bab4a492ba4107d54c035c334679e763a7b5a1a2e918bde4b9d9  src/generated/models/effective_network.rs
@@ -220,4 +220,4 @@ af747082ae3548721379c0ee79fd676c4690a61fabd14397b1f934ad2f536dfc  src/generated/
 cc3996d8517102b5154512d07d7a5b2be759a6b5563eecee62216f7fc5abad2b  src/generated/models/warm_profile_request.rs
 5b373d86b1df3b1af3e9fec9841414d5bb268f823458e07ffad672dd4974e914  src/generated/models/warm_restore_start.rs
 2fd3d455d288e5f5e32c41ac3ffba9f50e32be447b6cd6caa05e8945825028cb  src/generated/models/warm_source.rs
-d0507f1d260cc99623eee8bdefe4830a64a6f33babef72d2a4e509773f1879ec  src/generated/validate.rs
+1cfed0747ae40d57e804a9d8570234445d433be723418bacd21c132350403734  src/generated/validate.rs

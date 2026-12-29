@@ -156,8 +156,12 @@ impl AgentRequest {
     pub fn required_wire(&self) -> GuestWireVersion {
         match self {
             // An agent that does not know it is never asked: a cut without the write-back
-            // would lack the guest's last seconds, and nobody could tell.
-            AgentRequest::WriteBackBlock(_) => GuestWireVersion { major: 1, minor: 5 },
+            // would lack the guest's last seconds, and nobody could tell. A request without a
+            // name, which means the root, came with the minor after it.
+            AgentRequest::WriteBackBlock(request) => GuestWireVersion {
+                major: 1,
+                minor: if request.name.is_none() { 6 } else { 5 },
+            },
             AgentRequest::MountNfs(mount)
                 if mount.servers_replaced.is_some()
                     || mount

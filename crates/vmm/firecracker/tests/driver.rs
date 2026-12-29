@@ -2277,11 +2277,14 @@ fn a_list_of_disks_is_cut_under_the_names_given_while_the_guest_runs() {
             &[disk_cut(1, "v2.root.cow"), disk_cut(data, "v2.data.cow")],
         )
         .unwrap();
+    // Two disks are cut under one stop of the vCPUs, which run again after the last cut.
     assert_eq!(
         vmm.lines(),
         [
+            "PATCH /vm".to_owned(),
             "PATCH /drives/d1".to_owned(),
-            format!("PATCH /drives/d{data}")
+            format!("PATCH /drives/d{data}"),
+            "PATCH /vm".to_owned()
         ]
     );
     assert!(both[0].writer.as_str().ends_with("drive-1.1.cow"));

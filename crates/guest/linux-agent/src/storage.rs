@@ -62,6 +62,9 @@ mod write_back;
 
 use write_back::WriteBacks;
 
+/// Where the root's own disk is mounted, under the overlay the guest sees as its root.
+pub use agentrun_guest_wire::boot::STORAGE_ROOT as ROOT_DISK_PATH;
+
 /// Where the tree of toolkit mounts is mounted.
 pub const TOOLKITS_TREE: &str = "/run/agentrun-storage/toolkits";
 /// Where a writable toolkit mount's upper lives: on the root's disk.
@@ -254,6 +257,10 @@ pub struct Storage {
     disk_noatime: bool,
     /// How long an unmount waits for a disk's write-backs; none is the default.
     write_back_wait: Option<Duration>,
+    /// The root's own device, as the boot names it; none where the root is no disk.
+    root_device: Option<String>,
+    /// The write-backs of the root, which no unmount closes.
+    root_backs: Arc<WriteBacks>,
 }
 
 impl std::fmt::Debug for Storage {
@@ -407,6 +414,13 @@ impl Storage {
             release,
             ..Storage::default()
         }
+    }
+
+    /// The root's disk, which a write-back without a name writes back; none where the root is
+    /// no disk of this guest.
+    pub fn with_root_device_of(mut self, device: Option<String>) -> Self {
+        self.root_device = device;
+        self
     }
 
     /// Scratch disks mount `noatime` where `noatime`, else with the kernel's `relatime`.
@@ -1015,7 +1029,9 @@ impl Storage {
         sys: &dyn MountSys,
         request: &WriteBackBlockRequest,
     ) -> Result<WriteBackBlockResponse, AgentError> {
-        let name = &request.name;
+        let Some(name) = request.name.as_ref() else {
+            return self.write_back_root(sys);
+        };
         let (call, device, path) = {
             let blocks = self.blocks.lock();
             let Some(held) = blocks.get(name).filter(|held| held.mounted) else {
@@ -1040,7 +1056,32 @@ impl Storage {
             ))),
             Err(error) => Err(failed(&format!("cannot write {device} back"), error)),
         })?;
-        Ok(WriteBackBlockResponse { name: name.clone() })
+        Ok(WriteBackBlockResponse {
+            name: Some(name.clone()),
+        })
+    }
+
+    /// Writes back the filesystem under the root's overlay, which holds the overlay's upper
+    /// files: `syncfs` of the overlay itself writes nothing where it was mounted `volatile`,
+    /// and the direct way is right in both cases.
+    fn write_back_root(&self, sys: &dyn MountSys) -> Result<WriteBackBlockResponse, AgentError> {
+        let device = self.root_device.as_ref().ok_or_else(|| {
+            agentrun_agent_core::not_found(
+                "the root is no disk of this guest: its command line names none",
+            )
+        })?;
+        let backs = Arc::clone(&self.root_backs);
+        let call = backs.enter().ok_or_else(|| {
+            agentrun_agent_core::conflict("the root's write-backs are closed".to_owned())
+        })?;
+        call.run(|| match sys.write_back(ROOT_DISK_PATH, device) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(agentrun_agent_core::conflict(format!(
+                "another filesystem is mounted over the root's disk at {ROOT_DISK_PATH}"
+            ))),
+            Err(error) => Err(failed(&format!("cannot write {device} back"), error)),
+        })?;
+        Ok(WriteBackBlockResponse { name: None })
     }
 
     /// Answers `unmount_block`.

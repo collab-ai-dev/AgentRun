@@ -72,6 +72,9 @@ pub struct DiskVersionsSpec {
     /// Versions may have the root disk; each take says whether its version does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root: bool,
+    /// The disk version whose root the sandbox's root begins as, over the template's image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_from_version: Option<agentrun_identity::DiskVersionId>,
     /// The rules.
     #[serde(default)]
     pub rules: VersionRules,

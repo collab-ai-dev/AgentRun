@@ -593,11 +593,13 @@ pub trait GuestAgent: Send + Sync {
     /// earlier write-back stands for this one. A guest whose agent cannot do it refuses, and
     /// the caller then takes no cut: without the write-back the cut would lack the last
     /// seconds, and nobody could tell.
+    /// `name` is none for the root: the agent writes back the filesystem under the root's
+    /// overlay, where the overlay's upper files live.
     fn write_back_block(
         &self,
         _target: &GuestTarget,
         _key: &str,
-        _name: &str,
+        _name: Option<&str>,
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         Err(GuestError::Unanswered {

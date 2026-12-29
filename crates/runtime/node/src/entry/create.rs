@@ -1125,6 +1125,9 @@ impl<D: Driver + 'static> Engine<D> {
         let template_disks = spec.data_disks.len();
         spec.data_disks.extend(mounted.data_disks.iter().cloned());
         spec.filesystems.extend(mounted.filesystems.iter().cloned());
+        // A root that keeps versions is laid out as a chain of its own, and its guest keeps the
+        // syncs of its overlay, so that a cut of the disk holds what the guest wrote back.
+        spec.root_keeps_versions = disk_versions.as_ref().is_some_and(|kept| kept.root);
 
         // A NIC takes a stocked process born holding a slot's TAP queue, with that slot, where
         // the driver keeps one; else its slot's TAP queue and the hub are lent for the start,
@@ -1171,32 +1174,66 @@ impl<D: Driver + 'static> Engine<D> {
             },
         };
         timeline.lap(PhaseLabel::VmmProcess);
-        // A data disk that begins as a version: the version is held from here until the run has
-        // its links, and it is the one source of that disk.
+        // A disk that begins as a version: the version is held from here until the run has its
+        // links, and it is the one source of that disk.
         let base = (spec.data_disks.iter())
             .find(|disk| disk.keeps_versions)
             .map(|disk| disk.path.as_path().to_path_buf());
-        let origin =
-            match core.hold_origin(sandbox, disk_versions.as_ref(), base.as_deref(), operation) {
-                Ok(origin) => origin,
+        let root_base = match core.assembly.template_disk_base(&template.reference) {
+            Ok(base) => base,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(Core::<D>::subsystem(
+                    "start assembly",
+                    "name the template's base",
+                    error,
+                ));
+            }
+        };
+        let held = (|| {
+            let data =
+                core.hold_origin(sandbox, disk_versions.as_ref(), base.as_deref(), operation)?;
+            match core.hold_root_origin(
+                sandbox,
+                disk_versions.as_ref(),
+                root_base.as_deref(),
+                operation,
+            ) {
+                Ok(root) => Ok((root, data)),
                 Err(error) => {
-                    self.unwind_unborn(&admitted)?;
-                    return Err(error);
+                    if let Some(data) = data {
+                        data.done(false);
+                    }
+                    Err(error)
                 }
-            };
-        let laid_out = match &origin {
-            Some(origin) => core.assembly.lay_out_boot_from(
+            }
+        })();
+        let (root_origin, origin) = match held {
+            Ok(held) => held,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        let laid_out = if root_origin.is_some() || origin.is_some() {
+            core.assembly.lay_out_boot_from(
                 sandbox,
                 generation,
                 &template,
                 spec,
                 process.id(),
-                origin.source(),
-            ),
-            None => core
-                .assembly
-                .lay_out_boot(sandbox, generation, &template, spec, process.id()),
+                crate::subsystems::BootVersions {
+                    root: root_origin.as_ref().map(|origin| origin.source()),
+                    data: origin.as_ref().map(|origin| origin.source()),
+                },
+            )
+        } else {
+            core.assembly
+                .lay_out_boot(sandbox, generation, &template, spec, process.id())
         };
+        if let Some(origin) = root_origin {
+            origin.done(laid_out.is_ok());
+        }
         if let Some(origin) = origin {
             origin.done(laid_out.is_ok());
         }

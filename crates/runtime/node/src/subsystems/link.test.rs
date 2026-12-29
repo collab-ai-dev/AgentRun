@@ -251,9 +251,9 @@ mod fake_agent {
                         // It names the disk it wrote back; for the disk `swapped` another.
                         Asked::WriteBackBlock(asked) => AgentResponse::BlockWrittenBack(
                             agentrun_guest_wire::operations::WriteBackBlockResponse {
-                                name: match asked.name.as_str() {
-                                    "swapped" => "other".to_owned(),
-                                    name => name.to_owned(),
+                                name: match asked.name.as_deref() {
+                                    Some("swapped") => Some("other".to_owned()),
+                                    name => name.map(str::to_owned),
                                 },
                             },
                         ),
@@ -384,7 +384,7 @@ fn a_disk_is_written_back_by_an_agent_that_knows_how_and_never_asked_of_an_older
         agentrun_agent_link::LinkConfig::default(),
     );
     let error = guest
-        .write_back_block(&target_at(socket), "take-1", "work", soon())
+        .write_back_block(&target_at(socket), "take-1", Some("work"), soon())
         .unwrap_err();
     match &error {
         GuestError::Unsupported { reason } => assert!(reason.contains("1.5"), "{reason}"),
@@ -397,16 +397,16 @@ fn a_disk_is_written_back_by_an_agent_that_knows_how_and_never_asked_of_an_older
     let (socket, agent) = fake_agent::start(&runtime, dir.path(), current);
     let target = target_at(socket);
     guest
-        .write_back_block(&target, "take-1", "work", soon())
+        .write_back_block(&target, "take-1", Some("work"), soon())
         .unwrap();
     guest
-        .write_back_block(&target, "take-2", "work", soon())
+        .write_back_block(&target, "take-2", Some("work"), soon())
         .unwrap();
     let asked: Vec<_> = agent.taken.lock().iter().map(|(_, name)| *name).collect();
     assert_eq!(asked, ["write_back_block", "write_back_block"]);
     // An answer that names another disk is no answer for this one.
     let error = guest
-        .write_back_block(&target, "take-3", "swapped", soon())
+        .write_back_block(&target, "take-3", Some("swapped"), soon())
         .unwrap_err();
     assert!(
         matches!(&error, GuestError::Unanswered { reason } if reason.contains("other")),

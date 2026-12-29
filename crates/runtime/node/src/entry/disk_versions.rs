@@ -292,14 +292,28 @@ impl<D: Driver + 'static> Core<D> {
 
     /// The data disk that keeps versions of the running VM of `sandbox`.
     pub(crate) fn running_disk(&self, sandbox: SandboxId) -> Option<RunningDisk> {
+        self.running_disk_of(sandbox, Disk::Data)
+    }
+
+    /// The drive of `disk` of the running VM of `sandbox`, where that disk keeps versions.
+    pub(crate) fn running_disk_of(&self, sandbox: SandboxId, disk: Disk) -> Option<RunningDisk> {
         let description = self
             .live
             .with(&sandbox, |live| self.driver.vm_description(&live.vm))??;
         let layout = description.layout();
-        let position = (description.spec().data_disks)
-            .iter()
-            .position(|disk| disk.keeps_versions)?;
-        let slot = layout.drive(DriveRole::DataDisk { position })?;
+        let role = match disk {
+            Disk::Root => {
+                description.spec().root_keeps_versions.then_some(())?;
+                DriveRole::TemplateDisk
+            }
+            Disk::Data => {
+                let position = (description.spec().data_disks)
+                    .iter()
+                    .position(|disk| disk.keeps_versions)?;
+                DriveRole::DataDisk { position }
+            }
+        };
+        let slot = layout.drive(role)?;
         let dir = slot.path.as_path().parent()?.to_path_buf();
         let index = u32::try_from(slot.index).ok()?;
         let vm = VmDir::at(&dir);
@@ -400,11 +414,12 @@ impl HeldOrigin {
 }
 
 /// Whether the data disk of `sandbox` began as a version of another sandbox.
-fn began_as_version<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> bool {
-    core.row(&sandbox)
-        .and_then(|entry| section_of(&entry.record).ok().flatten())
-        .and_then(|kept| kept.data)
-        .is_some_and(|disk| disk.origin.is_some())
+fn began_as_version<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId, disk: Disk) -> bool {
+    let kept = (core.row(&sandbox)).and_then(|entry| section_of(&entry.record).ok().flatten());
+    kept.is_some_and(|kept| match disk {
+        Disk::Root => kept.root_origin.is_some(),
+        Disk::Data => kept.data.is_some_and(|disk| disk.origin.is_some()),
+    })
 }
 
 impl<D: Driver + 'static> Core<D> {
@@ -462,6 +477,41 @@ impl<D: Driver + 'static> Core<D> {
         }
     }
 
+    /// The store of a version whose root a start of `sandbox` may begin as: the version must
+    /// hold a root, and the rest is of its store, as for a data disk. Which template that root
+    /// stands on is checked where the boot has its template.
+    fn root_origin_store(&self, sandbox: SandboxId, version: DiskVersionId) -> Result<Shared> {
+        if version.sandbox().tenant() != sandbox.tenant() || self.row(&version.sandbox()).is_none()
+        {
+            return Err(not_found(version));
+        }
+        let store = self.store_of_version(version)?;
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        let has_root = {
+            let store = store.lock();
+            store
+                .version(version)
+                .filter(|record| record.expires_at_ms.is_none_or(|at| at > now))
+                .map(|record| record.cuts.contains_key(&Disk::Root))
+        };
+        match has_root {
+            None => Err(not_found(version)),
+            Some(false) => Err(EngineError::invalid(format!(
+                "disk version {version} holds no root: a root begins as a version of a root"
+            ))),
+            Some(true) => Ok(store),
+        }
+    }
+
+    /// Checks the version that a boot's root begins as, before the sandbox has a row.
+    pub(crate) fn check_root_origin(
+        &self,
+        sandbox: SandboxId,
+        version: DiskVersionId,
+    ) -> Result<()> {
+        self.root_origin_store(sandbox, version).map(|_| ())
+    }
+
     /// Checks the version that a boot's data disk begins as, before the sandbox has a row.
     pub(crate) fn check_origin(
         &self,
@@ -489,25 +539,63 @@ impl<D: Driver + 'static> Core<D> {
         let Some(version) = disk.origin else {
             return Ok(None);
         };
-        let base = base.ok_or_else(|| {
-            EngineError::invalid("a disk that begins as a version, in a VM with no such disk")
-        })?;
         let store = self.origin_store(sandbox, version, disk.size_bytes)?;
+        self.hold_cut(sandbox, store, version, Disk::Data, base, operation)
+            .map(Some)
+    }
+
+    /// Holds the version that the root of the row begins as, for the start `operation`, whose
+    /// root stands on the base `base`: none where it begins as the template's image alone.
+    pub(crate) fn hold_root_origin(
+        &self,
+        sandbox: SandboxId,
+        kept: Option<&DiskVersionsSection>,
+        base: Option<&Path>,
+        operation: OperationId,
+    ) -> Result<Option<HeldOrigin>> {
+        let Some(version) = kept.and_then(|kept| kept.root_origin) else {
+            return Ok(None);
+        };
+        let store = self.root_origin_store(sandbox, version)?;
+        self.hold_cut(sandbox, store, version, Disk::Root, base, operation)
+            .map(Some)
+    }
+
+    /// Holds the cut of `disk` in `version`, whose disk stands on the base `base`. From here
+    /// until [`HeldOrigin::done`] nothing takes a file of the version away. A base that was
+    /// made again since the version was cut is refused: the version reads another one.
+    fn hold_cut(
+        &self,
+        sandbox: SandboxId,
+        store: Shared,
+        version: DiskVersionId,
+        disk: Disk,
+        base: Option<&Path>,
+        operation: OperationId,
+    ) -> Result<HeldOrigin> {
+        let _ = sandbox;
+        let base = base.ok_or_else(|| {
+            EngineError::invalid(format!(
+                "the {} disk begins as a version, and the VM's description has no such disk",
+                disk.name()
+            ))
+        })?;
         let base = base_identity(base).map_err(|source| EngineError::Chain {
-            what: "name the base of the data disk".to_owned(),
+            what: format!("name the base of the {} disk", disk.name()),
             source,
             location: snafu::location!(),
         })?;
         let now = u64::try_from(self.now_ms()).unwrap_or(0);
         let mut held = {
             let store = store.lock();
-            if store.base_of(Disk::Data).is_some_and(|ours| *ours != base) {
+            if store.base_of(disk).is_some_and(|ours| *ours != base) {
                 return Err(conflict(format!(
-                    "disk version {version} stands on a base of this node that was made again                      since: no disk begins as it here"
+                    "disk version {version} stands on a base of this node that was made again \
+                     since: no disk begins as it here"
                 )));
             }
             store
-                .check_out(version, Disk::Data, &base, &operation.to_string(), now)
+                .check_out(version, disk, &base, &operation.to_string(), now)
                 .map_err(|error| store_error("hold a version for a start", error))?
         };
         // The index is built with no lock of the store: it reads the maps of every file.
@@ -517,7 +605,7 @@ impl<D: Driver + 'static> Core<D> {
             let _ = held.release();
             return Err(store_error("build the index of a held version", error));
         }
-        Ok(Some(HeldOrigin { held, store }))
+        Ok(HeldOrigin { held, store })
     }
 }
 
@@ -580,20 +668,42 @@ impl<D: Driver + 'static> Engine<D> {
                 "sandbox {sandbox}: versions of the root disk were not asked for at its create"
             )));
         }
-        let Some(data) = kept.data.as_ref().filter(|_| !take.root) else {
-            return Err(conflict("a version of the root disk is not taken here"));
-        };
+        // The root is in the version where the call asks for it, and where the sandbox keeps
+        // versions of its root alone.
+        let roots = take.root || (kept.root && kept.data.is_none());
+        let data = kept.data.as_ref();
+        if !roots && data.is_none() {
+            return Err(conflict(format!(
+                "sandbox {sandbox} keeps versions of its root alone: ask for the root"
+            )));
+        }
+        if take.durable && roots {
+            return Err(conflict(
+                "a version that holds the root is never durable: its layer would stand on the \
+                 node's own image of the template",
+            ));
+        }
         if take.durable {
             return Err(conflict(
                 "a durable disk version needs an origin, and this node has none for versions",
             ));
         }
-        let Some(disk) = core.running_disk(sandbox) else {
-            return Err(EngineError::recovering(format!(
-                "sandbox {sandbox}: the node cannot name the drive of its data disk"
-            )));
-        };
-        let root = core.root_of_path(&disk.dir).clone();
+        // The root is written back and cut first, and the data disk after it.
+        let mut disks: Vec<(Disk, RunningDisk)> = Vec::with_capacity(2);
+        for disk in [Disk::Root]
+            .into_iter()
+            .filter(|_| roots)
+            .chain([Disk::Data].into_iter().filter(|_| data.is_some()))
+        {
+            let Some(running) = core.running_disk_of(sandbox, disk) else {
+                return Err(EngineError::recovering(format!(
+                    "sandbox {sandbox}: the node cannot name the drive of its {} disk",
+                    disk.name()
+                )));
+            };
+            disks.push((disk, running));
+        }
+        let root = core.root_of_path(&disks[0].1.dir).clone();
         let Some(store) = core.version_store(&entry, &kept, Some(&root))? else {
             return Err(EngineError::ambiguous("a version store that was not made"));
         };
@@ -601,15 +711,23 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(target) = core.target(&entry, filed.0, filed.1) else {
             return Err(EngineError::invalid("a running row names no execution"));
         };
+        // Every file system of the version is written back while the guest runs, before the
+        // one stop that the cuts hold.
         let wrote = Instant::now();
-        core.guest
-            .write_back_block(
-                &target,
-                &format!("{operation}"),
-                &data.mount,
-                wrote + WRITE_BACK_BOUND,
-            )
-            .map_err(|error| guest_refusal(&data.mount, &error))?;
+        for (disk, _) in &disks {
+            let name = match disk {
+                Disk::Root => None,
+                Disk::Data => Some(data.map_or("", |data| data.mount.as_str())),
+            };
+            core.guest
+                .write_back_block(
+                    &target,
+                    &format!("{operation}-{}", disk.name()),
+                    name,
+                    wrote + WRITE_BACK_BOUND,
+                )
+                .map_err(|error| guest_refusal(name.unwrap_or("root"), &error))?;
+        }
         let write_back = wrote.elapsed();
 
         // Under the sandbox's lock: the same VM still, the row, the cut, the record, the row.
@@ -637,7 +755,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let journaled = locked.elapsed();
         let recorded =
-            self.cut_and_record(sandbox, operation, id, &disk, &store, &take, expires_at_ms);
+            self.cut_and_record(sandbox, operation, id, &disks, &store, &take, expires_at_ms);
         let record = match recorded {
             Ok(record) => record,
             Err(error) => {
@@ -671,27 +789,33 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(view)
     }
 
-    /// Steps 12 and 13 of a take, under the sandbox's lock: the cut and the record.
+    /// Steps 12 and 13 of a take, under the sandbox's lock: the cuts of its disks, of one
+    /// moment where there are two, and the record.
     #[allow(clippy::too_many_arguments)]
     fn cut_and_record(
         &self,
         sandbox: SandboxId,
         operation: OperationId,
         id: DiskVersionId,
-        disk: &RunningDisk,
+        disks: &[(Disk, RunningDisk)],
         store: &Shared,
         take: &TakeVersion,
         expires_at_ms: Option<u64>,
     ) -> Result<VersionRecord> {
         let core = &self.core;
-        let index = u32::try_from(disk.index).unwrap_or(u32::MAX);
-        // The name is of the version's ID, which is never given twice.
-        let sealed = agentrun_chains::names::sealed_name(&format!("dv-{}", id.uuid()), index, None);
-        let cuts = [DiskCutRequest {
-            drive: disk.index,
-            sealed,
-        }];
-        let cut: DiskCut = core
+        let cuts: Vec<DiskCutRequest> = disks
+            .iter()
+            .map(|(_, disk)| DiskCutRequest {
+                drive: disk.index,
+                // The name is of the version's ID, which is never given twice.
+                sealed: agentrun_chains::names::sealed_name(
+                    &format!("dv-{}", id.uuid()),
+                    u32::try_from(disk.index).unwrap_or(u32::MAX),
+                    None,
+                ),
+            })
+            .collect();
+        let cut: Vec<DiskCut> = core
             .live
             .with(&sandbox, |live| {
                 core.driver.cut_disks(operation, &live.vm, &cuts)
@@ -700,57 +824,86 @@ impl<D: Driver + 'static> Engine<D> {
                 EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
             })?
             .map_err(|source| EngineError::Driver {
-                operation: "cut the data disk",
+                operation: "cut the disks of a version",
                 source,
                 location: snafu::location!(),
-            })?
-            .into_iter()
-            .next()
-            .ok_or_else(|| EngineError::ambiguous("a cut that answered no disk"))?;
-        let head = (cut.sealed.as_path().file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .ok_or_else(|| EngineError::ambiguous("a cut that names no sealed file"))?;
-        let base_file: Option<&Path> = match &cut.base {
-            CutBase::File(path) => Some(path.as_path()),
-            CutBase::Device(_) => None,
+            })?;
+        if cut.len() != disks.len() {
+            return Err(EngineError::ambiguous(
+                "a cut that answered another number of disks",
+            ));
+        }
+        // What the cuts left, so that a record that fails leaves the chains as the next cut
+        // finds them.
+        let mut heads: Vec<(Disk, String)> = Vec::with_capacity(cut.len());
+        let mut taken: BTreeMap<Disk, TakeCut<'_>> = BTreeMap::new();
+        let mut bases: Vec<(Disk, Option<std::path::PathBuf>)> = Vec::with_capacity(cut.len());
+        for ((disk, _), cut) in disks.iter().zip(&cut) {
+            let head = (cut.sealed.as_path().file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| EngineError::ambiguous("a cut that names no sealed file"))?;
+            heads.push((*disk, head));
+            bases.push((
+                *disk,
+                match &cut.base {
+                    CutBase::File(path) => Some(path.as_path().to_path_buf()),
+                    CutBase::Device(_) => None,
+                },
+            ));
+        }
+        let note_cuts = || {
+            let mut store = store.lock();
+            for (disk, head) in &heads {
+                store.note_cut(*disk, head);
+            }
         };
-        let Some(base_file) = base_file else {
-            store.lock().note_cut(Disk::Data, &head);
-            return Err(conflict("a data disk over a device keeps no versions"));
-        };
-        let recorded = base_identity(base_file)
-            .map_err(|source| EngineError::Chain {
-                what: "name the base of the data disk".to_owned(),
-                source,
-                location: snafu::location!(),
-            })
-            .and_then(|base| {
-                let cut = TakeCut {
-                    dir: &disk.dir,
-                    head: &head,
-                    size_bytes: cut.size_bytes,
-                    base,
-                    base_file: Some(base_file),
-                    readers: 0,
-                    began_as_version: began_as_version(core, sandbox),
+        let recorded = (|| {
+            for (((disk, running), cut), (_, base_file)) in disks.iter().zip(&cut).zip(&bases) {
+                let head = (heads.iter())
+                    .find(|(named, _)| named == disk)
+                    .map(|(_, head)| head.as_str())
+                    .ok_or_else(|| EngineError::ambiguous("a cut without its sealed name"))?;
+                let Some(base_file) = base_file.as_deref() else {
+                    return Err(conflict(format!(
+                        "a {} disk over a device keeps no versions",
+                        disk.name()
+                    )));
                 };
-                let now = u64::try_from(core.now_ms()).unwrap_or(0);
-                (store.lock())
-                    .take(&Take {
-                        id,
-                        cuts: BTreeMap::from([(Disk::Data, cut)]),
-                        source: VersionSource::Call,
-                        labels: take.labels.clone(),
-                        keep: take.keep,
-                        expires_at_ms,
-                        durable: take.durable,
-                        now_ms: now,
-                    })
-                    .map_err(|error| store_error("record a version", error))
-            });
+                let base = base_identity(base_file).map_err(|source| EngineError::Chain {
+                    what: format!("name the base of the {} disk", disk.name()),
+                    source,
+                    location: snafu::location!(),
+                })?;
+                taken.insert(
+                    *disk,
+                    TakeCut {
+                        dir: &running.dir,
+                        head,
+                        size_bytes: cut.size_bytes,
+                        base,
+                        base_file: Some(base_file),
+                        readers: 0,
+                        began_as_version: began_as_version(core, sandbox, *disk),
+                    },
+                );
+            }
+            let now = u64::try_from(core.now_ms()).unwrap_or(0);
+            (store.lock())
+                .take(&Take {
+                    id,
+                    cuts: taken,
+                    source: VersionSource::Call,
+                    labels: take.labels.clone(),
+                    keep: take.keep,
+                    expires_at_ms,
+                    durable: take.durable,
+                    now_ms: now,
+                })
+                .map_err(|error| store_error("record a version", error))
+        })();
         if recorded.is_err() {
-            // The cut stands and loses nothing: the next version is cut over it.
-            store.lock().note_cut(Disk::Data, &head);
+            // The cuts stand and lose nothing: the next version is cut over them.
+            note_cuts();
         }
         recorded
     }

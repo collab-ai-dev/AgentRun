@@ -32,7 +32,7 @@ impl GuestWireVersion {
     /// The wire this build speaks: minor 3 adds the reclaim step `stop_reclaim`; minor 4 a
     /// cached NFS mount's bounds, `cache_secs` and `cache_lookups`; minor 5 the write-back of
     /// one disk, `write_back_block`.
-    pub const CURRENT: GuestWireVersion = GuestWireVersion { major: 1, minor: 5 };
+    pub const CURRENT: GuestWireVersion = GuestWireVersion { major: 1, minor: 6 };
 
     /// The majors whose host side this build carries, which a node advertises.
     pub const SPOKEN_MAJORS: [u32; 1] = [1];
