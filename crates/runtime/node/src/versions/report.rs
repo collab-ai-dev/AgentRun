@@ -211,6 +211,8 @@ struct State {
     queued: AHashSet<SandboxId>,
     /// When the first of the changes that wait came.
     since: Option<Instant>,
+    /// When the oldest change came that the cell has not said it knows.
+    behind: Option<Instant>,
 }
 
 impl State {
@@ -220,6 +222,7 @@ impl State {
         }
         let first = self.since.is_none();
         self.since.get_or_insert(now);
+        self.behind.get_or_insert(now);
         first
     }
 }
@@ -294,6 +297,12 @@ impl Reports {
     /// How many sandboxes wait to be told of.
     pub fn waiting(&self) -> usize {
         self.state.lock().changed.len()
+    }
+
+    /// How long ago the oldest change came that the cell has not said it knows; none where it
+    /// knows them all.
+    pub fn behind(&self) -> Option<std::time::Duration> {
+        self.state.lock().behind.map(|since| since.elapsed())
     }
 
     /// Sleeps until `until`, or until something changed where nothing had. `false` where the
@@ -372,12 +381,19 @@ impl Reports {
             filled.full = left > 0;
         }
         filled.full |= filled.sent.iter().any(|sent| sent.more);
+        if filled.changes.is_empty() && state.changed.is_empty() {
+            state.behind = None;
+        }
         (!filled.changes.is_empty()).then_some(filled)
     }
 
     /// The cell answered: what it did not ask for whole counts as told.
     fn answered(&self, filled: Filled, whole: &[SandboxId]) {
         let mut state = self.state.lock();
+        if !filled.full {
+            // What waits now came while the report was on its way.
+            state.behind = (!state.changed.is_empty()).then(Instant::now);
+        }
         for ((sandbox, change), sent) in filled.changes.into_iter().zip(filled.sent) {
             if change.gone {
                 // Only where it was not made again meanwhile.

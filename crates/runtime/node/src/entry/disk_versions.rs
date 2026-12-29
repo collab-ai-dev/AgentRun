@@ -7,7 +7,9 @@
 //! is closed, or removed, before the lock is let go. A process that died in between left an
 //! open row: the next one closes it where the store has the version, and removes it where not.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,11 +17,12 @@ use std::time::{Duration, Instant};
 
 use agentrun_chains::cut::Drive;
 use agentrun_chains::versions::{
-    BaseIdentity, SourceRules, VersionSource, base_identity, release_replaced, stand_on_store,
+    BaseIdentity, SourceRules, VersionSource, base_identity, release_replaced, replaced_bytes,
+    stand_on_store,
 };
 use agentrun_chains::{DeltaRoot, VmDir};
 use agentrun_domain::VersionRules;
-use agentrun_error::{BoxError, InternalCode};
+use agentrun_error::{BoxError, Disposition, InternalCode};
 use agentrun_identity::{DiskVersionId, OperationId, SandboxId, Uuid};
 use agentrun_node_store::{NodeState, OperationEntry, SandboxEntry, SandboxRecord, WriterUse};
 use agentrun_vmm_driver::{CutBase, DiskCut, DiskCutRequest, Driver};
@@ -40,6 +43,7 @@ use crate::entry::versioned::section_of;
 use crate::entry::{Mutation, live_row};
 use crate::error::{DiskVersionsSnafu, EngineError, Result, StoreSnafu};
 use crate::ledger::Need;
+use crate::metrics::{METRICS, VersionTakeAt, VersionTakeStep};
 use crate::subsystems::{GuestError, ResolvedTemplate};
 use crate::versions::{
     AfterTurn, Compaction, Disk, Durability, Placement, Policy, Shared, Take, TakeCut,
@@ -286,6 +290,18 @@ pub(crate) fn store_error(what: &'static str, error: VersionError) -> EngineErro
     }
 }
 
+/// Notes how long the step `step` of a take took.
+fn took(step: VersionTakeStep, time: Duration) {
+    (METRICS.disk_version_take_step_seconds)
+        .with(step)
+        .observe_duration(time);
+}
+
+/// The bytes that the file `path` takes on its disk; none where it is gone.
+fn allocated(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |meta| meta.blocks() * 512)
+}
+
 /// The running data disk that keeps versions: its drive in the VM's chain directory.
 pub(crate) struct RunningDisk {
     pub(crate) index: usize,
@@ -376,7 +392,7 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// Whether an operation of `sandbox` is open in the journal.
-    fn has_open_operation(&self, sandbox: SandboxId) -> Result<bool> {
+    pub(crate) fn has_open_operation(&self, sandbox: SandboxId) -> Result<bool> {
         let open = (self.store.shard_for(&sandbox).journal())
             .in_flight()
             .context(StoreSnafu)?;
@@ -780,6 +796,21 @@ impl<D: Driver + 'static> Engine<D> {
     /// waits for no queue and no origin; the same key answers the same version for as long as
     /// the journal keeps it.
     pub fn take_disk_version(&self, sandbox: SandboxId, take: TakeVersion) -> Result<VersionView> {
+        let at = Cell::new(VersionTakeAt::Request);
+        self.take_in_steps(sandbox, take, &at).inspect_err(|_| {
+            (METRICS.disk_version_takes_refused_total)
+                .with(at.get())
+                .inc();
+        })
+    }
+
+    /// The take, with `at` the place where a refusal would come from.
+    fn take_in_steps(
+        &self,
+        sandbox: SandboxId,
+        take: TakeVersion,
+        at: &Cell<VersionTakeAt>,
+    ) -> Result<VersionView> {
         let core = &self.core;
         core.check_alive()?;
         let mutation = take.mutation;
@@ -867,7 +898,9 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(store) = core.version_store(&entry, &kept, Some(&root))? else {
             return Err(EngineError::ambiguous("a version store that was not made"));
         };
+        at.set(VersionTakeAt::Space);
         (store.lock().check_room()).map_err(|error| store_error("check its space", error))?;
+        at.set(VersionTakeAt::Guest);
         let Some(target) = core.target(&entry, filed.0, filed.1) else {
             return Err(EngineError::invalid("a running row names no execution"));
         };
@@ -889,6 +922,8 @@ impl<D: Driver + 'static> Engine<D> {
                 .map_err(|error| guest_refusal(name.unwrap_or("root"), &error))?;
         }
         let write_back = wrote.elapsed();
+        took(VersionTakeStep::WriteBack, write_back);
+        at.set(VersionTakeAt::Sandbox);
 
         // Under the sandbox's lock: the same VM still, the row, the cut, the record, the row.
         let locked = Instant::now();
@@ -905,6 +940,7 @@ impl<D: Driver + 'static> Engine<D> {
                 "an operation of sandbox {sandbox} is not settled: take the version again"
             )));
         }
+        at.set(VersionTakeAt::Node);
         core.admit_capture_disk("a disk version", sandbox, filed.1)?;
         let id = DiskVersionId::new(sandbox, Uuid::now_v7());
         let request = OperationRequest::DiskVersion { version: Some(id) };
@@ -914,8 +950,18 @@ impl<D: Driver + 'static> Engine<D> {
             return replayed(begun.entry(), &mutation);
         }
         let journaled = locked.elapsed();
-        let recorded =
-            self.cut_and_record(sandbox, operation, id, &disks, &store, &take, expires_at_ms);
+        took(VersionTakeStep::Journal, journaled);
+        at.set(VersionTakeAt::Cut);
+        let recorded = self.cut_and_record(
+            sandbox,
+            operation,
+            id,
+            &disks,
+            &store,
+            &take,
+            expires_at_ms,
+            at,
+        );
         let record = match recorded {
             Ok(record) => record,
             Err(error) => {
@@ -932,6 +978,7 @@ impl<D: Driver + 'static> Engine<D> {
         core.commit(&operation, WriterUse::Step, sandbox, None, &[done], None)?;
         let held = locked.elapsed();
         drop(lock);
+        took(VersionTakeStep::Lock, held);
         tracing::info!(
             %sandbox,
             version = %id,
@@ -941,7 +988,7 @@ impl<D: Driver + 'static> Engine<D> {
             lock_ms = held.as_millis() as u64,
             "a disk version is recorded"
         );
-        crate::metrics::METRICS.disk_versions_taken_total.inc();
+        METRICS.disk_versions_taken_total.inc();
         // The index of the VM's own chain, and then the compaction, whose fold changes the
         // numbers in that index. A failure only warns: the next cut makes it.
         crate::entry::publish_template::index_cut(core, sandbox, operation);
@@ -964,6 +1011,7 @@ impl<D: Driver + 'static> Engine<D> {
         store: &Shared,
         take: &TakeVersion,
         expires_at_ms: Option<u64>,
+        at: &Cell<VersionTakeAt>,
     ) -> Result<VersionRecord> {
         let core = &self.core;
         let cuts: Vec<DiskCutRequest> = disks
@@ -978,6 +1026,8 @@ impl<D: Driver + 'static> Engine<D> {
                 ),
             })
             .collect();
+        let began = Instant::now();
+        let generation = core.live.filed(&sandbox).map(|(_, generation)| generation);
         let cut: Vec<DiskCut> = core
             .live
             .with(&sandbox, |live| {
@@ -992,9 +1042,20 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             })
             .inspect_err(|error| {
+                // Two disks are cut in one stop of the vCPUs: nobody can say that a guest runs
+                // whose cut ended in an unknown way.
+                if let (EngineError::Driver { source, .. }, Some(generation)) = (error, generation)
+                    && cuts.len() > 1
+                    && source.disposition() != Disposition::NotApplied
+                {
+                    core.stopped_guests.note(sandbox, generation);
+                }
                 // A take leaves no failed operation behind: this line alone says why.
                 tracing::warn!(%sandbox, %operation, ?error, "the disks of a version were not cut");
             })?;
+        took(VersionTakeStep::Cut, began.elapsed());
+        at.set(VersionTakeAt::Record);
+        let began = Instant::now();
         if cut.len() != disks.len() {
             return Err(EngineError::ambiguous(
                 "a cut that answered another number of disks",
@@ -1071,6 +1132,10 @@ impl<D: Driver + 'static> Engine<D> {
         if recorded.is_err() {
             // The cuts stand and lose nothing: the next version is cut over them.
             note_cuts();
+        } else {
+            took(VersionTakeStep::Record, began.elapsed());
+            let sealed = cut.iter().map(|cut| allocated(cut.sealed.as_path())).sum();
+            METRICS.disk_version_sealed_bytes_total.add(sealed);
         }
         recorded
     }
@@ -1487,6 +1552,10 @@ impl<D: Driver + 'static> Engine<D> {
         metrics
             .disk_version_folds_total
             .add(u64::try_from(done.folds.len()).unwrap_or(0));
+        metrics.disk_version_folded_bytes_total.add(
+            done.copied_blocks
+                .saturating_mul(agentrun_cow::delta::BLOCK),
+        );
         metrics
             .disk_version_given_back_bytes_total
             .add(done.given_back);
@@ -1531,6 +1600,7 @@ impl<D: Driver + 'static> Engine<D> {
         let age = oldest.map_or(0, |since| since.elapsed().as_secs());
         (metrics.disk_version_compaction_oldest_seconds)
             .set(i64::try_from(age).unwrap_or(i64::MAX));
+        let mut replaced = 0;
         for sandbox in sandboxes {
             // A row that cannot be read keeps the directory: it never counts as ended.
             let Ok(row) = core.row_any(&sandbox) else {
@@ -1557,7 +1627,14 @@ impl<D: Driver + 'static> Engine<D> {
             if self.drop_expired(sandbox, &store, now) > 0 {
                 self.queue_compaction(sandbox);
             }
+            // Both disks of a VM have one directory.
+            let running =
+                (core.running_disk(sandbox)).or_else(|| core.running_disk_of(sandbox, Disk::Root));
+            if let Some(running) = running {
+                replaced += replaced_bytes(running.drive.vm());
+            }
         }
+        (metrics.disk_version_replaced_bytes).set(i64::try_from(replaced).unwrap_or(i64::MAX));
         // A store with a version that has an end stays open: only an open store is swept.
         let idle = now.saturating_sub(u64::try_from(IDLE_STORE.as_millis()).unwrap_or(u64::MAX));
         core.stores.close_unused(idle, |store| {

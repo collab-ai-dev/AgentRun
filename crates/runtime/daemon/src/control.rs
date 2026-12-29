@@ -188,6 +188,11 @@ pub fn claim_caches(configuration: &NodeConfiguration, boot: &str) -> Result<()>
         let claimed = agentrun_node::versions::claim_stores(&versions, boot)
             .map_err(boxed("claim the version stores for this boot of the host"))?;
         if let Some((counted, discarded)) = claimed.filter(|(counted, _)| counted.stores > 0) {
+            // A durable one is at the origin still, and a new node reads it there.
+            agentrun_node::METRICS
+                .disk_versions_dropped_total
+                .with(agentrun_node::VersionDropLabel::HostReset)
+                .add(counted.local + counted.uploading + counted.unreadable);
             tracing::warn!(
                 dir = %versions.display(),
                 discarded = %discarded.display(),

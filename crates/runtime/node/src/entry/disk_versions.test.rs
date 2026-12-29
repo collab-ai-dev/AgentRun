@@ -601,7 +601,7 @@ fn the_versions_of_an_ended_sandbox_go_at_the_sweep() {
 
 /// A node, and a running sandbox whose disk `work` keeps versions, and its root too where
 /// `root` says so.
-fn node_with_root(root: bool) -> (tempfile::TempDir, FakeNode, SandboxId) {
+pub(crate) fn node_with_root(root: bool) -> (tempfile::TempDir, FakeNode, SandboxId) {
     let dir = tempfile::tempdir().unwrap();
     let adapter = live_mounts(dir.path(), 4);
     adapter.plane().reconcile(&|_| false).unwrap();

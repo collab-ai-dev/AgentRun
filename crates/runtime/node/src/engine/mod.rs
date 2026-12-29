@@ -355,6 +355,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) imports: crate::versions::Imports,
     /// The stores that wait for a compaction.
     pub(crate) compactions: crate::versions::CompactQueue,
+    /// The guests that a cut of two disks may have left stopped.
+    pub(crate) stopped_guests: crate::entry::StoppedGuests,
     /// The stores whose versions wait for the origin.
     pub(crate) uploads: crate::versions::Lanes,
     /// What the cell was told of the disk versions here, and what it is told next.
@@ -621,6 +623,7 @@ impl<D: Driver + 'static> Engine<D> {
             stores: crate::versions::Stores::default(),
             imports: crate::versions::Imports::default(),
             compactions: crate::versions::CompactQueue::default(),
+            stopped_guests: crate::entry::StoppedGuests::default(),
             uploads: crate::versions::Lanes::default(),
             reports: Arc::default(),
             began_ms,
@@ -730,6 +733,13 @@ impl<D: Driver + 'static> Engine<D> {
             settings.data_dirs.as_slice()
         };
         let mut devices = Vec::with_capacity(dirs.len());
+        if let Some(free) = (dirs.iter())
+            .filter_map(|dir| core.disk.free_inodes(dir))
+            .min()
+        {
+            (crate::metrics::METRICS.data_dir_free_inodes)
+                .set(i64::try_from(free).unwrap_or(i64::MAX));
+        }
         let (mut size, mut available, mut measured) = (0u64, 0u64, false);
         for dir in dirs {
             let device = std::fs::metadata(dir).ok().map(|metadata| metadata.dev());

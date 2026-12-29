@@ -74,7 +74,10 @@ disk that is cut already and then write to the other, and the version would hold
 earlier. One disk needs no stop, since the VMM seals it between two requests of the guest. The resume is tried
 three times and is made also where the stop itself answered an error, which may have stopped them all the same:
 the failure of a cut is worth less than a guest that stays stopped. After three failed resumes the guest is
-suspended, and the call answers `indeterminate` with that said; a resume of the sandbox starts it again. Both VMMs
+suspended, and the call answers `indeterminate` with that said. The node keeps such a guest in a list in memory, and
+the sweep asks its VMM again every 10 s, under the sandbox's lock and on a thread of its own, until the guest runs.
+A guest that was paused or started again meanwhile leaves the list unasked: its memory may have been saved, and it
+must write nothing after that. A process that starts asks every guest whose versions can hold two disks. Both VMMs
 and the simulated backend take the resume from one shared function, so that all three try the same number of
 times.
 

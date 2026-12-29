@@ -716,6 +716,11 @@ impl DiskMeter for Statvfs {
             available: stat.f_bavail.saturating_mul(stat.f_frsize),
         })
     }
+
+    fn free_inodes(&self, dir: &Path) -> Option<u64> {
+        let stat = rustix::fs::statvfs(dir).ok()?;
+        (stat.f_files > 0).then_some(stat.f_favail)
+    }
 }
 
 /// The simulated host's filesystems, as a scenario filled them.

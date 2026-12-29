@@ -46,6 +46,44 @@ pub enum VersionDropLabel {
     Ended,
     /// Its tenant deleted it.
     Deleted,
+    /// The host was reset: a file of before it may lack what its header says it has.
+    HostReset,
+}
+
+/// Where a take of a disk version was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "at")]
+pub enum VersionTakeAt {
+    /// The call, or what the sandbox is.
+    Request,
+    /// The room of the sandbox's versions.
+    Space,
+    /// The guest did not write its file systems back.
+    Guest,
+    /// Another operation of the sandbox, or another run of it.
+    Sandbox,
+    /// The node's disk, or its database.
+    Node,
+    /// The cut: a request of the disk did not end, or the chain is full.
+    Cut,
+    /// The record.
+    Record,
+}
+
+/// A step of a take of a disk version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum VersionTakeStep {
+    /// The guest writes its file systems back, and runs on.
+    WriteBack,
+    /// The wait for the sandbox's lock, and the open row.
+    Journal,
+    /// The cut of the disks.
+    Cut,
+    /// The files and the record of the version.
+    Record,
+    /// The whole time under the sandbox's lock.
+    Lock,
 }
 
 /// How the upload of a disk version ended.
@@ -498,6 +536,11 @@ pub const ENVD_PHASE_EDGES: [f64; 12] = [
 pub const VERSION_IMPORT_EDGES: [f64; 10] =
     [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 180.0, 600.0];
 
+/// 12 edges from 250 µs to a minute.
+pub const VERSION_TAKE_EDGES: [f64; 12] = [
+    0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.1, 0.5, 2.5, 10.0, 60.0,
+];
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -521,6 +564,22 @@ pub struct EngineMetrics {
     pub disk_version_stores: Gauge,
     /// Disk versions recorded.
     pub disk_versions_taken_total: Counter,
+    /// Takes of disk versions that recorded none, by where they were refused.
+    pub disk_version_takes_refused_total: Counter<VersionTakeAt, { VersionTakeAt::CARDINALITY }>,
+    /// How long each step of a take took.
+    #[metric(buckets = VERSION_TAKE_EDGES)]
+    pub disk_version_take_step_seconds:
+        Histogram<12, VersionTakeStep, { VersionTakeStep::CARDINALITY }>,
+    /// Bytes of the files that takes of disk versions sealed.
+    pub disk_version_sealed_bytes_total: Counter,
+    /// Bytes that folds of disk versions wrote: something is folded twice where they are many
+    /// times what was sealed.
+    pub disk_version_folded_bytes_total: Counter,
+    /// Bytes of files that a fold replaced and that a running VMM still reads: no sandbox is
+    /// charged for them.
+    pub disk_version_replaced_bytes: Gauge,
+    /// Guests that a cut of two disks may have left stopped, which the sweep runs again.
+    pub stopped_guests: Gauge,
     /// Disk versions that left the node, by why: whether tenants lose versions to the space.
     pub disk_versions_dropped_total: Counter<VersionDropLabel, { VersionDropLabel::CARDINALITY }>,
     /// Folds that a compaction of disk versions placed.
@@ -552,6 +611,8 @@ pub struct EngineMetrics {
     pub disk_version_import_seconds: Histogram<10>,
     /// The sandboxes whose disk versions changed and that the cell is not told of yet.
     pub disk_version_lists_waiting: Gauge,
+    /// How long ago the oldest change came that the cell has not said it knows.
+    pub disk_version_list_oldest_seconds: Gauge,
     /// Calls that told the cell of disk versions, by how they ended.
     pub disk_version_reports_total: Counter<VersionReportEnd, { VersionReportEnd::CARDINALITY }>,
     /// Sandboxes whose versions the cell asked for whole: after a restart it has some otherwise,
@@ -680,6 +741,9 @@ pub struct EngineMetrics {
     pub disk_pressure: Gauge,
     /// The disk's reading, in millionths used.
     pub disk_used_ppm: Gauge,
+    /// The free inodes of the data directory that has the fewest: a chain is many small files,
+    /// and a file system without inodes is full with room to spare.
+    pub data_dir_free_inodes: Gauge,
     /// The checkpoints of moved sandboxes that this node keeps until the sandbox runs elsewhere.
     pub handoff_exports_held: Gauge,
     /// The bytes the disk guard evicted, of every kind.

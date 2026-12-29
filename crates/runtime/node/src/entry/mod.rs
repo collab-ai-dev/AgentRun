@@ -65,6 +65,7 @@ pub(crate) mod served_hold;
 pub(crate) mod slots;
 pub(crate) mod snapshot;
 mod startup;
+mod stopped_guests;
 mod sweep;
 mod toolkit_flights;
 pub mod toolkits;
@@ -153,6 +154,7 @@ pub use warm::{
 };
 
 pub(crate) use kill::{EndRecord, end_run, end_run_as};
+pub(crate) use stopped_guests::StoppedGuests;
 
 use crate::clock::after_secs;
 use crate::engine::{Core, Engine, next_generation};

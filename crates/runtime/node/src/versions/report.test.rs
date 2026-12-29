@@ -360,6 +360,7 @@ fn whatever_becomes_of_a_report_the_cell_has_the_list_in_the_end() {
             bed.cell.fates.lock().push_back(fate);
             let (told, due) = bed.later(GATHER);
             assert_eq!((told.unanswered, due), (1, AFTER_NO_ANSWER));
+            assert!(bed.node.reports.behind().is_some());
             if changes_meanwhile {
                 bed.node.take(of, 3);
             }
@@ -368,6 +369,7 @@ fn whatever_becomes_of_a_report_the_cell_has_the_list_in_the_end() {
             let (told, _) = bed.later(GATHER);
             assert_eq!((told, bed.cell.calls().len()), (ToldNow::default(), 0));
             bed.settle();
+            assert_eq!(bed.node.reports.behind(), None, "the cell knows all");
             has_all_of(&bed.cell, &bed.node);
             let ended = DiskVersionId::new(of, uuid(1));
             assert_eq!(bed.cell.row(of).ended.get(&ended), Some(&5), "{fate:?}");

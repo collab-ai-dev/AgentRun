@@ -156,6 +156,7 @@ impl<D: Driver + 'static> Engine<D> {
         // A checkpoint the orphan sweep just removed releases its hold in the same pass.
         report.holds_released = self.release_orphan_holds();
         report.kept_copies_removed = self.remove_kept_copies();
+        self.run_stopped_guests();
         self.sweep_disk_versions();
         core.sweep_imports();
         if core.store.degraded().is_none() {

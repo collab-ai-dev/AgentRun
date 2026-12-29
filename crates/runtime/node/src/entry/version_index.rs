@@ -115,6 +115,8 @@ impl<D: Driver + 'static> Engine<D> {
         METRICS.disk_version_lists_asked_whole_total.add(told.whole);
         let waiting = i64::try_from(core.reports.waiting()).unwrap_or(i64::MAX);
         METRICS.disk_version_lists_waiting.set(waiting);
+        let behind = core.reports.behind().map_or(0, |behind| behind.as_secs());
+        (METRICS.disk_version_list_oldest_seconds).set(i64::try_from(behind).unwrap_or(i64::MAX));
         due
     }
 }

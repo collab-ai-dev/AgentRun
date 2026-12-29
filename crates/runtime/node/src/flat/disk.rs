@@ -46,6 +46,13 @@ impl DiskReading {
 pub trait DiskMeter: Send + Sync {
     /// The reading of the filesystem that holds `dir`; none where it cannot be measured.
     fn measure(&self, dir: &Path) -> Option<DiskReading>;
+
+    /// The free inodes of the filesystem that holds `dir`; none where it does not say, as one
+    /// that makes them on demand.
+    fn free_inodes(&self, dir: &Path) -> Option<u64> {
+        let _ = dir;
+        None
+    }
 }
 
 /// The judge of a data directory's room: its filesystem is no fuller than the refusal

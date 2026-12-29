@@ -110,6 +110,10 @@ pub enum FakeFault {
     /// The next description of a checkpoint answers, then the checkpoint's files go: a relief
     /// that takes a kept copy just after a check of it.
     FilesGoAfterDescribe,
+    /// The next cut of disks ends with this disposition after the guest was stopped for it.
+    CutFails(Disposition),
+    /// The next call that runs a stopped guest again is not answered.
+    ResumeFails,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -1026,7 +1030,14 @@ impl Driver for FakeDriver {
 
     fn unsuspend(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
         self.call("unsuspend");
-        self.live(vm, "unsuspend")
+        self.live(vm, "unsuspend")?;
+        match self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ResumeFails))
+        {
+            Some(_) => Err(failed("unsuspend", Disposition::Indeterminate)),
+            None => Ok(()),
+        }
     }
 
     fn takes_rounds(&self, vm: &FakeVm) -> bool {
@@ -1113,6 +1124,11 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<Vec<agentrun_vmm_driver::DiskCut>> {
         self.call("cut_disks");
         self.live(vm, "cut_disks")?;
+        if let Some(FakeFault::CutFails(disposition)) =
+            (self.host).take(|fault| matches!(fault, FakeFault::CutFails(_)))
+        {
+            return Err(failed("cut_disks", disposition));
+        }
         let failed = |error: String| {
             agentrun_vmm_driver::DriverError::failed("cut_disks", Disposition::NotApplied, error)
         };
