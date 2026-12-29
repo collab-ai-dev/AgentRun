@@ -19,8 +19,7 @@ use std::time::Duration;
 use agentrun_artifact_format::{ObjectName, PublicationRoot, root_name};
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, TenantId};
 use agentrun_origin::{
-    CopyKey, DurableLocation, Origin, PartPermits, PutOutcome, ReadBounds, RootCopy, Upload,
-    UploadOutcome,
+    CopyKey, DurableLocation, Origin, PartPermits, PutOutcome, ReadBounds, RootCopy, UploadOutcome,
 };
 use agentrun_remote_reads::{
     MissingReport, ObjectRef, Permit, ReadKind, RequestClass, RequestScheduler,
@@ -34,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::documents::{DocumentFetches, DocumentKind, HeldDocument};
 use crate::error::{OriginSnafu, RemoteError, Result};
 use crate::fill::{Fills, assemble};
+use crate::open_uploads::OpenUploads;
 
 /// Objects fetched at once by one `FetchFiles`.
 pub const FILES_AT_ONCE: usize = 4;
@@ -104,6 +104,7 @@ pub struct DurableOrigin {
     documents: DocumentFetches,
     fills: Arc<Fills>,
     fetches: AtomicU64,
+    uploads: OpenUploads,
     peers: std::sync::OnceLock<DocumentPeers>,
     report: Option<Arc<dyn MissingReport>>,
 }
@@ -276,6 +277,7 @@ impl DurableOrigin {
             documents,
             fills,
             fetches: AtomicU64::new(0),
+            uploads: OpenUploads::default(),
             peers: std::sync::OnceLock::new(),
             report: None,
         }
@@ -302,8 +304,16 @@ impl DurableOrigin {
         &self.documents
     }
 
-    /// Stores `objects` in order; refused at the first that fails.
+    /// Gives up what stands open of the uploads of `keys`: nobody stores them again. Answers
+    /// those that could not be ended.
+    pub async fn give_up_uploads(&self, keys: &[String]) -> Vec<String> {
+        self.uploads.give_up(&self.origin, keys).await
+    }
+
+    /// Stores `objects` in order; refused at the first that fails. An object that names its copy
+    /// goes on where an earlier store of the copy stopped.
     pub async fn store(&self, objects: Vec<(String, StoreSource)>) -> Result<StoreReport> {
+        self.uploads.sweep(&self.origin).await;
         let mut report = StoreReport::default();
         let permits = Arc::new(PublishPermits::new(self.scheduler.clone()));
         for (key, source) in objects {
@@ -324,16 +334,11 @@ impl DurableOrigin {
                     let file = open_sized(&path, size).await?;
                     match CopyKey::parse(&key) {
                         Some(CopyKey::Object(copy)) => {
-                            let upload = Upload {
-                                origin: &self.origin,
-                                copy,
-                                size,
-                                resume: None,
-                            };
-                            let sent = upload
-                                .send(Arc::new(file), Arc::clone(&permits))
-                                .await
-                                .context(OriginSnafu)?;
+                            let (file, permits) = (Arc::new(file), Arc::clone(&permits));
+                            let sent = self
+                                .uploads
+                                .send(&self.origin, copy, size, file, permits)
+                                .await?;
                             match sent.outcome {
                                 UploadOutcome::Stored => report.sent_bytes += size,
                                 UploadOutcome::AlreadyPresent => report.present_bytes += size,

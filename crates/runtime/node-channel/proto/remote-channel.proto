@@ -250,7 +250,7 @@ message VerifyObject {
 }
 
 // Uploads in the node's durable origin, by the key each is to, and its upload
-// id.
+// id: empty for what the remote process remembers of a Store of the key.
 message AbortUploads {
   map<string, string> uploads = 1;
 }

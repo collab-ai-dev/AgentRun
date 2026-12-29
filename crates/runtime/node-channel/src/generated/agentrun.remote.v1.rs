@@ -313,7 +313,7 @@ pub struct VerifyObject {
     pub size: u64,
 }
 /// Uploads in the node's durable origin, by the key each is to, and its upload
-/// id.
+/// id: empty for what the remote process remembers of a Store of the key.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AbortUploads {
     #[prost(map = "string, string", tag = "1")]
