@@ -10,7 +10,7 @@ use agentrun_cow::chain_index::OWNER_ZERO;
 use agentrun_cow::delta::{BLOCK, PartKind};
 use snafu::{ResultExt, ensure};
 
-use crate::chain::{DiskChain, read_exact};
+use crate::chain::{DiskChain, data_blocks, read_exact};
 use crate::error::{IoSnafu, RefusedSnafu, Result};
 use crate::index::{Owners, index_fits, read_index, sealed_map};
 
@@ -115,6 +115,32 @@ impl ChainContent {
             OWNER_ZERO => Owner::Zero,
             position => Owner::Data(usize::from(position) - 1),
         })
+    }
+
+    /// Every block that may hold anything but zeros: those whose newest owner has data, and the
+    /// data of `base` that no file covers. Runs in ascending order that do not touch.
+    pub fn held_blocks(&self, base: &Path) -> Result<Vec<Range<u64>>> {
+        let based = data_blocks(base, self.size)?;
+        let mut based = based.iter().peekable();
+        let mut held: Vec<Range<u64>> = Vec::new();
+        for block in 0..self.blocks() {
+            while based.peek().is_some_and(|run| run.end <= block) {
+                based.next();
+            }
+            let has = match self.owner(block) {
+                Some(Owner::Data(_)) => true,
+                Some(Owner::Base) => based.peek().is_some_and(|run| run.start <= block),
+                _ => false,
+            };
+            if !has {
+                continue;
+            }
+            match held.last_mut() {
+                Some(last) if last.end == block => last.end += 1,
+                _ => held.push(block..block + 1),
+            }
+        }
+        Ok(held)
     }
 
     /// Fills `buf` with whole blocks from `offset` on: one read for each run that one file has.

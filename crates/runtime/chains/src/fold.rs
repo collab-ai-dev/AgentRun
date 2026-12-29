@@ -18,6 +18,7 @@ use crate::error::{DeltaSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::index::sealed_map;
 use crate::names::temporary_name;
 use crate::root::{make_read_only, remove_name, rename};
+use crate::versions::IMPORTED_LEVEL;
 
 /// The default fan-in of a fold tier (`local_cow.fold_fanin`).
 pub const FOLD_FANIN: usize = 4;
@@ -57,7 +58,8 @@ impl FoldPolicy {
     /// each window a position in the chain as the folds before it left it. A window is the whole
     /// first run of at least `fanin` deltas of the lowest level that has one, so one fold may
     /// cascade into the next level; past `hold_most`, the oldest deltas fold into one so that
-    /// `hold_most` remain.
+    /// `hold_most` remain. An import at the bottom is the content of a whole disk: no fold takes
+    /// it in, or a capture would copy all of it.
     pub fn plan(&self, levels: &[u8]) -> Vec<FoldWindow> {
         let fanin = self.fanin.max(2);
         let hold_most = self.hold_most.max(1);
@@ -80,17 +82,29 @@ impl FoldPolicy {
                 break;
             };
             windows.push(FoldWindow { newest, oldest });
-            levels.splice(newest..=oldest, [level.saturating_add(1)]);
+            levels.splice(newest..=oldest, [folded_level(level)]);
         }
-        if levels.len() > hold_most {
-            let newest = hold_most - 1;
-            let oldest = levels.len() - 1;
-            let level = levels[newest..].iter().copied().max().unwrap_or(0);
-            windows.push(FoldWindow { newest, oldest });
-            levels.splice(newest..=oldest, [level.saturating_add(1)]);
+        // An import stays below the fold and is one of those that remain.
+        let imported = usize::from(levels.last() == Some(&IMPORTED_LEVEL));
+        if levels.len() > hold_most
+            && let Some(newest) = (hold_most - 1).checked_sub(imported)
+        {
+            let oldest = levels.len() - 1 - imported;
+            if newest < oldest {
+                windows.push(FoldWindow { newest, oldest });
+            }
         }
         windows
     }
+}
+
+/// The level of a fold whose highest delta has `highest`: one more, and never an import's unless
+/// it took an import in.
+fn folded_level(highest: u8) -> u8 {
+    if highest >= IMPORTED_LEVEL {
+        return IMPORTED_LEVEL;
+    }
+    (highest + 1).min(IMPORTED_LEVEL - 1)
 }
 
 /// A fold written and renamed into place.
@@ -204,12 +218,7 @@ fn stage_fold(
         });
     }
     let (newest, oldest) = (&folded[0], &folded[folded.len() - 1]);
-    let level = folded
-        .iter()
-        .map(|d| d.level())
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let level = folded_level(folded.iter().map(|d| d.level()).max().unwrap_or(0));
     let header = DeltaHeader {
         size: oldest.header.size,
         sealed: false,

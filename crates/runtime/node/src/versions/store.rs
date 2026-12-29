@@ -785,53 +785,16 @@ impl VersionStore {
                 what: "check the base of a disk",
             })?;
         }
-        // The owner is a small file of the operation: a start that died leaves a hold whose
-        // owner the next start of the process has removed, and the sweep of holds takes it.
-        let owner = self.root.merging().join(format!("start-{operation}"));
-        std::fs::write(&owner, b"").map_err(|error| {
-            super::error::RecordSnafu {
-                file: owner.display().to_string(),
-                reason: error.to_string(),
-            }
-            .build()
-        })?;
-        let name = format!("{}-{}-{operation}", id.uuid(), disk.name());
-        let held = Hold::create(&self.root, &name, &owner)
-            .and_then(|hold| {
-                let linked = hold.link_chain(self.dir.path(), &cut.head).and_then(|_| {
-                    let index = agentrun_chains::names::index_name(&cut.head);
-                    let from = self.dir.file(&index);
-                    if !from.exists() {
-                        return Ok(false);
-                    }
-                    agentrun_chains::link_or_copy(&from, &hold.dir().join(&index))?;
-                    Ok(true)
-                });
-                match linked {
-                    Ok(indexed) => Ok((hold, indexed)),
-                    Err(error) => {
-                        let _ = hold.release();
-                        Err(error)
-                    }
-                }
-            })
-            .context(ChainSnafu {
-                what: "hold a version for a start",
-            });
-        match held {
-            Ok((hold, indexed)) => Ok(CheckedOut {
-                hold,
-                disk,
-                head: cut.head.clone(),
-                size_bytes: cut.size_bytes,
-                owner,
-                indexed,
-            }),
-            Err(error) => {
-                let _ = std::fs::remove_file(&owner);
-                Err(error)
-            }
-        }
+        let name = format!("{}-{}", id.uuid(), disk.name());
+        hold_chain(
+            &self.root,
+            self.dir.path(),
+            &name,
+            disk,
+            &cut.head,
+            cut.size_bytes,
+            operation,
+        )
     }
 
     /// Takes the index that a start built in its hold over into the store, where the head's
@@ -912,6 +875,67 @@ impl VersionStore {
         self.dir.stage_end(&self.root).context(ChainSnafu {
             what: "take its directory away",
         })
+    }
+}
+
+/// Links the chain that `head` heads in `dir`, and its index where it has one, into a hold of
+/// `root` that the operation `operation` owns, named by `name` and the operation: the disk `disk`
+/// for one start. A failure leaves no hold.
+pub(super) fn hold_chain(
+    root: &DeltaRoot,
+    dir: &Path,
+    name: &str,
+    disk: Disk,
+    head: &str,
+    size_bytes: u64,
+    operation: &str,
+) -> Result<CheckedOut> {
+    // The owner is a small file of the operation: a start that died leaves a hold whose
+    // owner the next start of the process has removed, and the sweep of holds takes it. Each
+    // disk of the start has one of its own, since each hold goes with its own.
+    let owner = (root.merging()).join(format!("start-{operation}-{}", disk.name()));
+    std::fs::write(&owner, b"").map_err(|error| {
+        super::error::RecordSnafu {
+            file: owner.display().to_string(),
+            reason: error.to_string(),
+        }
+        .build()
+    })?;
+    let held = Hold::create(root, &format!("{name}-{operation}"), &owner)
+        .and_then(|hold| {
+            let linked = hold.link_chain(dir, head).and_then(|_| {
+                let index = agentrun_chains::names::index_name(head);
+                let from = dir.join(&index);
+                if !from.exists() {
+                    return Ok(false);
+                }
+                agentrun_chains::link_or_copy(&from, &hold.dir().join(&index))?;
+                Ok(true)
+            });
+            match linked {
+                Ok(indexed) => Ok((hold, indexed)),
+                Err(error) => {
+                    let _ = hold.release();
+                    Err(error)
+                }
+            }
+        })
+        .context(ChainSnafu {
+            what: "hold a version for a start",
+        });
+    match held {
+        Ok((hold, indexed)) => Ok(CheckedOut {
+            hold,
+            disk,
+            head: head.to_owned(),
+            size_bytes,
+            owner,
+            indexed,
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_file(&owner);
+            Err(error)
+        }
     }
 }
 

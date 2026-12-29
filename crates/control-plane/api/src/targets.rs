@@ -472,6 +472,15 @@ pub fn targets(
         .collect()
 }
 
+/// Whether `node` takes creates now and has room for `request`, as the nodes' reports say. A node
+/// that this replica does not hear has none.
+pub(crate) fn has_room(facts: &NodeList, node: &NodeId, request: &ResourceVector) -> bool {
+    let ask = facts.ask(request);
+    facts
+        .places_of(node)
+        .any(|place| facts.copies(place, &ask).is_some_and(|copies| copies > 0))
+}
+
 /// Refuses a start that no node of the cell takes, before anything is charged for it.
 ///
 /// Where no node takes creates now nothing is decided: placement waits for one. Where some do,

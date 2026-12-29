@@ -453,6 +453,8 @@ pub mod node_disk_version_take_request;
 pub use self::node_disk_version_take_request::NodeDiskVersionTakeRequest;
 pub mod node_disk_versions;
 pub use self::node_disk_versions::NodeDiskVersions;
+pub mod node_durable_version;
+pub use self::node_durable_version::NodeDurableVersion;
 pub mod node_effective_network;
 pub use self::node_effective_network::NodeEffectiveNetwork;
 pub mod node_export;

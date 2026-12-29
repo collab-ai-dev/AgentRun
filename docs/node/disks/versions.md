@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. Built in stages: a start of a durable version on another node is not there yet, and this page grows with it. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
 | Scope | Versions of a guest's data disk and of its root, taken while the guest runs: what a version is, the version store of a sandbox on its node, folds behind the answers, the rules that hold versions, the space they are sold, what a reset of the host ends, and the calls that would lose a data disk |
 | Owner area | storage |
 | Depends on | [node/disks/chains.md](chains.md), [node/disks/roots.md](roots.md), [node/mounts.md](../mounts.md#scratch-disks), [node/admission-and-capacity.md](../admission-and-capacity.md), [decisions/storage.md](../../decisions/storage.md) |
@@ -128,6 +128,28 @@ did), its labels, `keep`, where it is kept, and its end time. A reader refuses a
 field that comes later is a new format for every node; a record that cannot be read fails the open of its own
 store with the name of the file, and fails nothing else. The records are files beside the links and not rows of
 the node store: links and records end together, and an open needs nothing but the directory.
+
+**The bytes of a record** are one JSON object, UTF-8, with no space between its parts and its keys in this order. A key
+that may be absent is left out and never written as null:
+
+| Key | Value |
+|---|---|
+| `id` | The version's ID ([contracts/identity.md](../../contracts/identity.md#operations)) |
+| `sequence` | Its number |
+| `cuts` | One or two disks, `root` before `data`; each is `{"head": file name, "size_bytes": number}` |
+| `source` | `call` or `schedule` |
+| `taken_at_ms` | Milliseconds since 1970 |
+| `labels` | Names and their texts, sorted by the bytes of the name; `{}` with none |
+| `keep` | `true` or `false` |
+| `durability` | `{"state":"local"}`, `{"state":"uploading"}`, or `{"state":"durable","chain":{"document": digest, "layers": [...]}}`. A layer is `{"level": number, "blocks": digest}`, the oldest first; `blocks` is absent where the node does not have the block set, and `layers` where it knows the document alone |
+| `expires_at_ms` | Absent where nothing ends it |
+| `upload_refused` | `over_quota` or `failed`; else absent |
+| `amendments` | How often a call changed it; absent where none did |
+
+**The bytes of a block set**, a file `<digest>.blocks`, are its runs in ascending order, each two 64-bit little-endian
+numbers: the first block and the one after the last, in blocks of 4 KiB. There is no header. No run is empty and no two
+runs touch; a reader refuses any other content, and a length that is no multiple of 16. The digest is the SHA-256 of
+these bytes.
 
 The two halves live in two crates. `agentrun-chains` owns the files, the counts, the choice of a fold, the rules
 as pure functions, the write and the placement of a fold, and how a running VM comes to stand on one.
@@ -338,8 +360,9 @@ pause would take away the survival of the node that the tenant asked for.
 
 A create whose data disk names `from_version` begins that disk as the version, on the node that has it. The disk
 keeps versions itself, and the create's rules are its own. A create whose `disk_versions.root_from_version` names a
-version begins its root as the root of that version, over the same template's image; both may be named, and then
-they name one version. The steps below hold for each disk.
+version begins its root as the root of that version, over the same template's image. Both may be named, and they may
+name two versions. The steps below hold for each disk, on a node that has the version's files; a node that has not
+makes an import first ([below](#a-start-where-the-files-are-not)).
 
 | Step | Fails as |
 |---|---|
@@ -364,8 +387,9 @@ replays its journal at the mount. The clone's row keeps the version that its dis
 writes down which files it began with, so that no fold for garbage copies them. From the hold onward the clone has
 its own links: the source may drop the version, or end with its whole store, and the clone reads on.
 
-On a node of several data directories the run goes where the version is. A template whose own root base lies in
-another one is refused there as a split start.
+On a node of several data directories the run goes where the version is, unless its root ties it to another one: a
+root that begins as a version lies where that version is, and a template whose root lies over an image of its own
+lies where the image is. The data disk's version is then copied there once, as an import.
 
 ## The calls of one sandbox
 
@@ -424,8 +448,12 @@ The API server of a cell is the first to check a create and a call, and the node
 | What | Who decides, and how |
 |---|---|
 | Which node takes a create with a data disk | A node states `disk.versions` when its backend cuts a running disk under a name that stays. The create asks placement for that capability, one for each backend |
-| Which node takes a create from a version | The node whose tag is in the version's ID: a sandbox that keeps versions never moves, so the version is where its sandbox was born. The create is pinned to it, and placement judges that node alone: silent or full, the create waits; a node that can never take it ends the create at once |
-| The node has not the version | It refuses with `disk_version_not_found`, a placement refusal of its own that is legal in every phase. The scheduler ends the create on it, tries no other node and holds nothing against this one; the tenant reads `404`, "the disk version this create starts a disk from is not there: its rules dropped it, it was deleted, or its sandbox ended" |
+| Which node takes a create from a version | The node whose tag is in the version's ID: a sandbox that keeps versions never moves, so the version is where its sandbox was born. No store is read for it. The create is pinned to that node, and placement judges that node alone: the create waits for it, and a node that can never take it ends the create at once. Where the root and the data disk begin as two versions, the root's says the node |
+| That node is full, takes no creates or is not heard | The API server reads the version's record at the control store, for 2 s at the longest. A durable version of the data disk goes, with the record and without the pin, to any node that reads its origin. One that is not durable, or whose record cannot be read, waits for its node |
+| That node left the cell | The same read. No record is `404`, and a record that cannot be read is `503`: the version may exist |
+| The node has not the version | It refuses with `disk_version_not_found`, a placement refusal of its own that is legal in every phase. The scheduler ends the placement on it, tries no other node and holds nothing against this one. For a data disk's version the API server then reads the record, and places the create once more where there is one: an attempt of its own with a new operation and a new sandbox ID, in the time that the first one left, and with the pin where the root begins as another version. There is no third one, and a failed answer names the sandboxes of both. Without a record the tenant reads `404`, "the disk version this create starts a disk from is not there: its rules dropped it, it was deleted, or its sandbox ended"; a record that cannot be read is `503` |
+| A version with a root | Is never durable: nothing of the above but its own node starts it, and a node that has it not is `404` at once |
+| One origin | A start reads one origin: a template that is kept at another one than the version is `400` |
 | What the node is told | The disk as a mount named `data-disk` whose source says `keeps_versions` (and `from_version`), and `disk_versions` with the rules. The API server writes the space down: `max_bytes`, or the size of the disk |
 | The room | The root, the disk and the space of the versions, asked of placement and charged to the node's row alike |
 | The archive | None: the workload names no archive target and no archive delay, whatever the tenant's policy says, and a tenant whose sandboxes are replicated has no data disk |
@@ -488,6 +516,40 @@ be made safe. A node without an origin keeps nothing.
 upload or a kept document names, the staged ones first. A document that cannot be read fails the whole claim: the
 collector takes nothing then, and `agentrun_disk_version_documents_unreadable` is above 0
 ([operations/runbooks.md](../../operations/runbooks.md#a-document-of-a-disk-version-cannot-be-read)).
+
+## A start where the files are not
+
+A data disk may begin as a version whose files this node has not, where the create brings the version's record
+along, or whose files lie in another data directory than the one that the root ties the run to. The node first makes an
+**import** of it: the whole content of the disk as one sealed file, over an image of holes, with its index beside it.
+Then the start goes on as [above](#a-start-from-a-version), with the import in the place of the version's store. The
+guest runs only when all of the disk is on the node, so its reads and writes never wait for the origin.
+
+| Rule | Why |
+|---|---|
+| Each block is written once, from the newest layer that has it | A layer above another one makes the older bytes worthless |
+| The file stands on holes, and never on an image of the node's own | A block that nobody wrote must read as zero, whatever tables an image of this node has there |
+| An import is one for all the starts that name the version, and they share its page cache | Eight starts at once read the origin once |
+| It is a job of the node and no part of a start: it has 600 s, or 10 s for each GiB that it fetches where that is more. A start waits for it with no thread and as long as the start itself may, and the import goes on when all of them have gone | A version that takes longer than one create may wait could otherwise never be started here |
+| It holds no version, sends nothing and is in no list. It goes 600 s after the last start that asked for it; the disks that began with it have links of their own | It is a cache, and not a copy that somebody owns |
+| The node's own files come first, also where a record came along | A copy on the disk costs less than a read of the origin |
+
+An import from the origin takes these steps, and the failure of any leaves nothing behind:
+
+| Step | Fails as |
+|---|---|
+| The record's origin is the one this node reads, the size is the size of the create's disk, and every object has a copy | `node_infeasible` with the origin named; `400` that names the right size; `503` |
+| The objects are claimed: until the import ends, no condemnation of the origin's collector passes this node by | `503` where the collector has them already |
+| The document is read and compared with the digest that is its name, and its size with the record's | `503` |
+| Room for the encoded layers is taken from the disk's ledger, and the layers are read, four at a time and in ranges | `503`, to be sent again |
+| Room for the file is taken, for the bytes that the layers map and at most the size of the disk; the file is written, sealed and indexed | `503`, to be sent again |
+
+They lie in `imports/` of the delta root, each in a directory with a name of its own attempt. What a process finds
+there at its start is moved aside before the first start is admitted, and removed behind it: nothing says any more
+what such a file has.
+
+A disk that began with an import is a disk like any other. It keeps versions, no fold for garbage copies the file it
+began with, and its first durable version is one layer of the whole disk, as the first one of every store is.
 
 ## Locks
 

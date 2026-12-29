@@ -73,7 +73,8 @@ impl DataDirectory {
     }
 }
 
-/// A delta root: `vms/`, `holds/`, `pins/`, `merging/`, `device-bases/` and `versions/`.
+/// A delta root: `vms/`, `holds/`, `pins/`, `merging/`, `device-bases/`, `versions/` and, once
+/// a disk version came from elsewhere, `imports/`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DeltaRoot {
     path: PathBuf,

@@ -197,6 +197,7 @@ impl<D: Driver + 'static> Engine<D> {
         // Before anything restores, captures or pins: what a gone VMM or a crashed capture
         // left in the delta roots belongs to no one now.
         report.deltas_swept = self.sweep_delta_roots(&found);
+        self.core.leave_old_imports();
         let mut owned: HashMap<SandboxId, Vec<DiscoveredVm>> = HashMap::new();
         for vm in found.owned {
             owned

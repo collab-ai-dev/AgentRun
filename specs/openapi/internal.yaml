@@ -6290,7 +6290,23 @@ components:
     NodeDiskVersionDeleteRequest: {"type": "object", "additionalProperties": false, "required": ["mutation"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}}}
     NodeDiskVersionRulesRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "rules"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "bound_bytes": {"type": "integer", "format": "int64", "minimum": 0, "description": "The most bytes that the disks that keep versions and the space of their versions take together, by the tenant's policy; absent: the room of the node alone bounds them."}}}
     NodeDiskVersionTakeRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "take"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "take": {"$ref": "#/components/schemas/DiskVersionTake"}}}
-    NodeDiskVersions: {"type": "object", "additionalProperties": false, "required": [], "description": "What of a boot keeps disk versions beside its data disk, where its root begins, and by which rules.", "properties": {"root": {"type": "boolean"}, "root_from_version": {"$ref": "#/components/schemas/DiskVersionId"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}}}
+    NodeDiskVersions: {"type": "object", "additionalProperties": false, "required": [], "description": "What of a boot keeps disk versions beside its data disk, where its root begins, and by which rules.", "properties": {"root": {"type": "boolean"}, "root_from_version": {"$ref": "#/components/schemas/DiskVersionId"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "durable": {"$ref": "#/components/schemas/NodeDurableVersion"}}}
+    NodeDurableVersion:
+      type: object
+      additionalProperties: false
+      required: [version_id, size_bytes, origin_id, document, objects]
+      description: The version that the data disk begins as, where the origin has it. A node that has the version itself starts from its own files and reads nothing of this.
+      properties:
+        version_id: {$ref: "#/components/schemas/DiskVersionId"}
+        size_bytes: {type: integer, format: int64, minimum: 1, description: The size of the disk that the version is of.}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 65
+          description: The document and every layer it names, each with its newest copy at the origin.
+          items: {$ref: "#/components/schemas/DiskVersionObject"}
     NodeDiscardRunAnswer:
       type: object
       additionalProperties: false

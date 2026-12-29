@@ -7,6 +7,7 @@ use agentrun_node_store::{SandboxEntry, SandboxRecord};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Core, DiskVersionsSection, VersionedDisk};
+use crate::entry::version_imports::Wanted;
 use crate::entry::{ExpiryAction, LifecyclePolicy, StartOptions};
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 
@@ -128,8 +129,16 @@ pub(crate) fn check_boot<D: Driver + 'static>(
     let origin = data
         .and_then(|mount| mount.scratch())
         .and_then(|disk| Some((disk.from_version?, disk.size_bytes)));
+    let origin_document = origin
+        .and_then(|(version, _)| options.durable_of(version))
+        .map(|durable| durable.document.clone());
     if let Some((version, size_bytes)) = origin {
-        core.check_origin(sandbox, version, size_bytes)?;
+        let wanted = Wanted {
+            version,
+            size_bytes,
+            document: origin_document.as_deref(),
+        };
+        core.check_data_origin(sandbox, wanted, &template.reference, root_origin)?;
     }
     let rules = spec.map(|spec| spec.rules).unwrap_or_default();
     rules
@@ -153,6 +162,7 @@ pub(crate) fn check_boot<D: Driver + 'static>(
                 mount: mount.name().to_string(),
                 size_bytes: mount.scratch()?.size_bytes,
                 origin: mount.scratch()?.from_version,
+                origin_document,
             })
         }),
         root,

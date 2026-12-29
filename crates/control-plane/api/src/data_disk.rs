@@ -36,7 +36,7 @@ pub(crate) fn no_such_version(text: &str) -> ApiError {
     ApiError::refused(PublicCode::NotFound, format!("no such disk version {text}"))
 }
 
-/// A disk version whose node has left the cell: nothing holds it any more.
+/// A disk version that no node has and that the control store does not know.
 pub(crate) fn version_gone() -> ApiError {
     ApiError::refused(
         PublicCode::NotFound,
@@ -130,6 +130,8 @@ pub(crate) struct DataDisk {
     pub mount: Option<internal::NodeMountDeclaration>,
     /// What keeps versions, and by which rules: the space is written down.
     pub versions: internal::NodeDiskVersions,
+    /// The size of the data disk; 0 without one.
+    pub size_bytes: u64,
     /// The space of its versions.
     pub space_bytes: u64,
     /// The version its data disk begins as.
@@ -139,10 +141,16 @@ pub(crate) struct DataDisk {
 }
 
 impl DataDisk {
-    /// The version its disks begin as: a create is placed on that version's node. Both name the
-    /// same version or one of them names none, as `of_request` has checked.
+    /// The version whose node the create goes to: that of its root, which is nowhere else, before
+    /// that of its data disk.
     pub fn origin(&self) -> Option<DiskVersionId> {
-        self.from_version.or(self.root_from_version)
+        self.root_from_version.or(self.from_version)
+    }
+
+    /// The version of the data disk, where another node than its own may start it: a version
+    /// that the root begins as too is on its own node and nowhere else.
+    pub fn may_be_elsewhere(&self) -> Option<DiskVersionId> {
+        (self.from_version).filter(|version| self.root_from_version != Some(*version))
     }
 }
 
@@ -250,21 +258,15 @@ pub(crate) fn of_request(
         }),
     )?;
     let root = root_of(tenant, asked)?;
-    if let (Some(data), Some(root)) = (from_version, root.1)
-        && data != root
-    {
-        return Err(invalid(
-            "data_disk.from_version and disk_versions.root_from_version name two versions: a \
-             create begins as one version, which may hold both disks",
-        ));
-    }
     Ok(Some(DataDisk {
         mount: Some(mount),
         versions: internal::NodeDiskVersions {
             root: root.0.then_some(true),
             root_from_version: root.1.map(|version| version.to_string()),
             rules: Some(wire_rules(&rules)),
+            durable: None,
         },
+        size_bytes,
         space_bytes,
         from_version,
         root_from_version: root.1,
@@ -334,7 +336,9 @@ fn of_root(
             root: root.then_some(true),
             root_from_version: origin.map(|version| version.to_string()),
             rules: Some(wire_rules(&rules)),
+            durable: None,
         },
+        size_bytes: 0,
         space_bytes: 0,
         from_version: None,
         root_from_version: origin,

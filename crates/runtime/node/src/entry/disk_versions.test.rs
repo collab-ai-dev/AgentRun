@@ -80,7 +80,7 @@ fn guest_writes_to(node: &FakeNode, id: SandboxId, disk: Disk, block: u64, byte:
 }
 
 /// The first byte of `block` as the version `version` reads it.
-fn version_reads(node: &FakeNode, version: &VersionView, block: u64) -> u8 {
+pub(crate) fn version_reads(node: &FakeNode, version: &VersionView, block: u64) -> u8 {
     version_reads_of(node, version, Disk::Data, block)
 }
 
@@ -759,7 +759,7 @@ fn a_row_that_a_dead_process_left_open_is_settled_by_what_the_store_has() {
 }
 
 /// A mount `work` that begins as `version`, of `gib` GiB.
-fn from_version(version: DiskVersionId, gib: u64) -> Declaration {
+pub(crate) fn from_version(version: DiskVersionId, gib: u64) -> Declaration {
     let mut fields = scratch_disk("work").fields().clone();
     let agentrun_mounts::Source::Ephemeral(spec) = &mut fields.source else {
         unreachable!("a scratch disk")
@@ -786,7 +786,7 @@ fn clone_of(node: &FakeNode, version: DiskVersionId) -> SandboxId {
 }
 
 /// How many names the holds and the run directories of the node have.
-fn holds_and_runs(node: &FakeNode) -> (usize, usize) {
+pub(crate) fn holds_and_runs(node: &FakeNode) -> (usize, usize) {
     let count = |dir: std::path::PathBuf| std::fs::read_dir(dir).map_or(0, |names| names.count());
     let core = &node.engine().core;
     (core.shards.roots())
@@ -858,6 +858,15 @@ fn clones_of_a_version_write_for_themselves_and_read_on_when_the_source_is_gone(
 fn a_start_from_a_version_that_it_may_not_have_leaves_no_row_no_hold_and_no_directory() {
     let (_dir, node, source) = running();
     let engine = node.engine();
+    // The base has data, as one with a file system has: an image of holes is the same one
+    // whenever it was made.
+    let disk = engine.core.running_disk_of(source, Disk::Data).unwrap();
+    let base = disk.drive.vm().path().join("versioned.base");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(&base, mode).unwrap();
+    let base = std::fs::File::options().write(true).open(&base).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&base, &[1u8; BLOCK as usize], 0).unwrap();
+    drop(base);
     let mut ends = take(mutation());
     ends.expires_after_secs = Some(30);
     let ending = engine.take_disk_version(source, ends).unwrap();

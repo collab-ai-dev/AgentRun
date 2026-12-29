@@ -216,7 +216,7 @@ fn refused(error: NodeApiError) -> Response {
 }
 
 /// The wire answer of an error; an unknown action answers `501`, never `404`.
-fn wire(error: &NodeApiError, kind: OperationKind) -> Response {
+pub(crate) fn wire(error: &NodeApiError, kind: OperationKind) -> Response {
     let mut answer = node_answer(error, kind);
     if matches!(error, NodeApiError::UnknownAction { .. }) {
         answer.status = StatusCode::NOT_IMPLEMENTED;

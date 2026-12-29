@@ -59,7 +59,7 @@ use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
-use agentrun_layer_codec::{ChainReader, ReadScratch};
+use agentrun_layer_codec::ChainReader;
 use agentrun_publication::store::FileSource;
 use agentrun_vmm_driver::{Capture, DiskFate, MemoryForm};
 use agentrun_vmm_ir::{DriveRole, HostPath, RestoreMode, Root, RootBacking, VmDescription, VmSpec};
@@ -73,6 +73,7 @@ use crate::subsystems::assembly::{
     RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
+use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
 use crate::subsystems::runs;
 use crate::subsystems::served::ServedRuns;
 
@@ -705,9 +706,6 @@ fn io_error<'a>(what: &'static str, path: &'a Path) -> impl FnOnce(io::Error) ->
 fn invalid(what: impl Into<String>) -> BoxError {
     boxed(EngineError::invalid(what))
 }
-
-/// The bytes an import reads and writes at once.
-const IMPORT_CHUNK: u64 = 1 << 20;
 
 /// Distinguishes the import directories of one process.
 static IMPORTS: AtomicU64 = AtomicU64::new(0);
@@ -1376,11 +1374,12 @@ impl LocalAssembly {
             };
             let writer = if let Some(version) = begins_as {
                 began_as_version += 1;
+                let base = version.base.unwrap_or(&base);
                 agentrun_chains::hold::lay_out_version(
                     version.hold,
                     version.head,
                     &drive,
-                    BaseSource::File(&base),
+                    BaseSource::File(base),
                     self.settings.writer,
                 )
             } else if versioned && delta.root {
@@ -3231,33 +3230,7 @@ impl LocalAssembly {
             .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
         let mut engine = CowEngine::open(&writer.path, EngineOptions::default())
             .map_err(|error| import_error("open an import's delta")(BoxError::new(error)))?;
-        let mut scratch = ReadScratch::new();
-        let mut buffer = vec![0u8; usize::try_from(IMPORT_CHUNK).unwrap_or(1 << 20)];
-        let sector = agentrun_layer_codec::SECTOR;
-        for mapping in reader.view() {
-            let start = mapping.offset().saturating_mul(sector);
-            let end = mapping.end().saturating_mul(sector).min(size);
-            let mut at = start;
-            while at < end {
-                let step = (end - at).min(IMPORT_CHUNK);
-                if mapping.zeroed() {
-                    engine
-                        .discard(at, step)
-                        .map_err(|error| import_error("zero a run")(BoxError::new(error)))?;
-                } else {
-                    let piece = buffer
-                        .get_mut(..usize::try_from(step).unwrap_or(0))
-                        .unwrap_or_default();
-                    reader
-                        .read(at, piece, &mut scratch)
-                        .map_err(|error| import_error("read a layer")(BoxError::new(error)))?;
-                    engine
-                        .write(at, piece)
-                        .map_err(|error| import_error("write a run")(BoxError::new(error)))?;
-                }
-                at += step;
-            }
-        }
+        crate::subsystems::disk_import::copy_layers(&reader, &mut engine, size)?;
         engine
             .flush()
             .and_then(|()| engine.seal())
@@ -4002,6 +3975,29 @@ impl StartAssembly for LocalAssembly {
             Some(base) => Ok(Some(base.clone())),
             None => holes(self.data_dir_holding(beside), size_bytes).map(Some),
         }
+    }
+
+    fn boot_root(&self, reference: &str) -> Result<Option<PathBuf>, BoxError> {
+        let record = self.template(reference)?;
+        let tie = boot_tie(&record, &record.spec);
+        let root = tie.and_then(|base| self.shards.of_path(&base));
+        Ok(root.map(|root| root.path().to_path_buf()))
+    }
+
+    fn holes(&self, size_bytes: u64, beside: &Path) -> Result<PathBuf, BoxError> {
+        holes(self.data_dir_holding(beside), size_bytes)
+    }
+
+    fn import_disk(
+        &self,
+        dir: &Path,
+        name: &str,
+        size_bytes: u64,
+        content: DiskContent<'_>,
+        room: &mut AskRoom<'_>,
+    ) -> Result<(), BoxError> {
+        let holes = holes(self.data_dir_holding(dir), size_bytes)?;
+        write_disk(dir, name, &holes, content, self.settings.writer, room)
     }
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {

@@ -62,6 +62,18 @@ pub enum VersionUploadEnd {
     Deleted,
 }
 
+/// How the import of a disk version ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum VersionImportEnd {
+    /// It was read from the origin.
+    Fetched,
+    /// It was copied from another data directory of the node.
+    Copied,
+    /// It was not made: the starts that waited for it are refused.
+    Failed,
+}
+
 /// Which part of an upload of a disk version is tried again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "step")]
@@ -472,6 +484,10 @@ pub const ENVD_PHASE_EDGES: [f64; 12] = [
     0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 5.0, 10.0, 30.0,
 ];
 
+/// 10 edges from a quarter of a second to ten minutes.
+pub const VERSION_IMPORT_EDGES: [f64; 10] =
+    [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 180.0, 600.0];
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -512,6 +528,12 @@ pub struct EngineMetrics {
     /// Turns of uploads that failed and come again, by the part that failed.
     pub disk_version_upload_retries_total:
         Counter<VersionUploadRetry, { VersionUploadRetry::CARDINALITY }>,
+    /// Disk versions brought to where a start needs them, by how that ended.
+    pub disk_version_imports_ended_total:
+        Counter<VersionImportEnd, { VersionImportEnd::CARDINALITY }>,
+    /// How long each of them took, whoever waited.
+    #[metric(buckets = VERSION_IMPORT_EDGES)]
+    pub disk_version_import_seconds: Histogram<10>,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
     /// Writes of sandbox rows, by whether the roster shows them.

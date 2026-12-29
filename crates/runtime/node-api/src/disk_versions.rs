@@ -11,10 +11,12 @@ use std::sync::Arc;
 use agentrun_api::models as public;
 use agentrun_domain::{VersionRules, parse_version_cursor, version_page_limit};
 use agentrun_error::OperationKind;
-use agentrun_identity::{DigestRoute, DiskVersionId, SandboxId, TenantId};
+use agentrun_identity::{CopyId, DigestRoute, DiskVersionId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_mounts::Declaration;
-use agentrun_node::{AmendVersion, LaneKind, TakeVersion, VersionPage, VersionView};
+use agentrun_node::{
+    AmendVersion, DurableObject, DurableVersion, LaneKind, TakeVersion, VersionPage, VersionView,
+};
 use agentrun_vmm_driver::Driver;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
@@ -123,6 +125,39 @@ pub(crate) fn spec_of(
             .map(|text| version_named(tenant, text))
             .transpose()?,
         rules,
+    }))
+}
+
+/// The version a boot's data disk begins as, as the origin has it, where the API server of the
+/// cell sent it along.
+pub(crate) fn durable_of(
+    tenant: &TenantId,
+    versions: Option<&internal::NodeDiskVersions>,
+) -> Result<Option<DurableVersion>> {
+    let Some(durable) = versions.and_then(|versions| versions.durable.as_ref()) else {
+        return Ok(None);
+    };
+    let objects = durable
+        .objects
+        .iter()
+        .map(|object| {
+            let copy = object.copy.as_deref().map(CopyId::parse).transpose();
+            let copy = copy.map_err(|error| {
+                NodeApiError::invalid(format!("disk_versions.durable: {}: {error}", object.name))
+            })?;
+            Ok(DurableObject {
+                name: object.name.clone(),
+                bytes: object.bytes,
+                copy,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(DurableVersion {
+        version: version_named(tenant, &durable.version_id)?,
+        size_bytes: durable.size_bytes,
+        origin: durable.origin_id.clone(),
+        document: durable.document.clone(),
+        objects,
     }))
 }
 
@@ -561,3 +596,7 @@ pub(crate) async fn cell_delete<D: Driver + 'static>(
     };
     cell_answer(result.await)
 }
+
+#[cfg(test)]
+#[path = "disk_versions.test.rs"]
+mod tests;

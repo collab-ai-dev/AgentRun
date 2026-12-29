@@ -69,6 +69,7 @@ pub use entry::disk_versions::{
 };
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
 pub use entry::pushed_tools;
+pub use entry::version_imports::{DurableObject, DurableVersion, VersionImport};
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
     CancelOutcome, CarriedFile, Command, CondemnationMode, CondemnedObject, CreateOutcome,

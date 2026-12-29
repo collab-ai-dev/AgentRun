@@ -346,6 +346,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) condemnations: std::sync::atomic::AtomicU64,
     /// The open stores of disk versions, one object for each directory.
     pub(crate) stores: crate::versions::Stores,
+    /// The disk versions that came from elsewhere.
+    pub(crate) imports: crate::versions::Imports,
     /// The stores that wait for a compaction.
     pub(crate) compactions: crate::versions::CompactQueue,
     /// The stores whose versions wait for the origin.
@@ -608,6 +610,7 @@ impl<D: Driver + 'static> Engine<D> {
                 u64::try_from(condemnations.len()).unwrap_or(u64::MAX),
             ),
             stores: crate::versions::Stores::default(),
+            imports: crate::versions::Imports::default(),
             compactions: crate::versions::CompactQueue::default(),
             uploads: crate::versions::Lanes::default(),
             began_ms,

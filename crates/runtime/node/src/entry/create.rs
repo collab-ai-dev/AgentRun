@@ -1182,8 +1182,13 @@ impl<D: Driver + 'static> Engine<D> {
             .find(|disk| disk.keeps_versions)
             .map(|disk| disk.path.as_path().to_path_buf());
         let held = (|| {
-            let data =
-                core.hold_origin(sandbox, disk_versions.as_ref(), base.as_deref(), operation)?;
+            let data = core.hold_origin(
+                sandbox,
+                disk_versions.as_ref(),
+                &template.reference,
+                base.as_deref(),
+                operation,
+            )?;
             match core.hold_root_origin(
                 sandbox,
                 disk_versions.as_ref(),

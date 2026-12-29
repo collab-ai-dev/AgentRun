@@ -70,6 +70,8 @@ use crate::start::{Attempt, Bind, WorkloadStart, workload_start};
 mod fetch;
 mod offers;
 
+pub(crate) use self::fetch::with_version;
+
 use fetch::{Fetches, Missing};
 
 /// How long the end of a create is kept for a query.
@@ -1168,7 +1170,7 @@ async fn started<D: Driver + 'static>(
         let bound = fetch::network(shared, &tenant, &network, left);
         start.options.network = unless_cancelled(&run.cancelled, bound).await??;
     }
-    let mut fetched = false;
+    let mut asked_for = fetch::Asked::default();
     loop {
         let missing = {
             let worker = shared.placement.workers.acquire();
@@ -1179,14 +1181,16 @@ async fn started<D: Driver + 'static>(
             let mut asked = start.clone();
             let ran = shared.run(LaneKind::Starts, move |engine| {
                 asked.create.budget = budget.saturating_sub(received.elapsed());
-                start_accepted(&task, engine, &operation, asked, &accepted, fetched)
+                start_accepted(&task, engine, &operation, asked, &accepted, asked_for)
             });
             match ran.await.map_err(Arc::new)? {
                 Step::Done(reply) => return Ok(reply),
                 Step::Lacks(missing) => missing,
             }
         };
-        fetched = true;
+        // One thing is missing at a time: where the version of a disk has to be is known once
+        // the template is here. So a start asks again until it lacks nothing.
+        asked_for.note(&missing);
         let left = budget.saturating_sub(run.received.elapsed());
         let fetch = fetch::fetch(shared, &mut start, missing, left);
         unless_cancelled(&run.cancelled, fetch).await??;
@@ -1201,15 +1205,15 @@ enum Step {
     Lacks(Missing),
 }
 
-/// Starts an accepted create in the room held for it, unless it lacks what was not `fetched`
-/// yet.
+/// Starts an accepted create in the room held for it, unless it lacks what it was not
+/// `asked_for` yet.
 fn start_accepted<D: Driver + 'static>(
     shared: &Shared<D>,
     engine: &Engine<D>,
     operation: &str,
     start: WorkloadStart,
     accepted: &AcceptedCreate<D>,
-    fetched: bool,
+    asked_for: fetch::Asked,
 ) -> Result<Step, NodeApiError> {
     if start.create.budget.is_zero() {
         return Err(NodeApiError::from(EngineError::Refused {
@@ -1220,7 +1224,7 @@ fn start_accepted<D: Driver + 'static>(
             location: snafu::location!(),
         }));
     }
-    if !fetched && let Some(missing) = fetch::missing(engine, &start) {
+    if let Some(missing) = fetch::missing(engine, &start, asked_for)? {
         return Ok(Step::Lacks(missing));
     }
     let owner = &shared.owner;

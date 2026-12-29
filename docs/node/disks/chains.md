@@ -36,6 +36,7 @@ delta root ([roots.md](roots.md#data-directories)):
 | `pins/<name>/` | A pin: the chain of one cut, which a publication reads while the cut's VM may end |
 | `merging/` | A fold while it is written, and the directory in which the resume of an archive stages its import |
 | `versions/<sandbox>/` | The store of one sandbox's disk versions: links of the sealed deltas its versions stand on, and their records ([versions.md](versions.md#the-version-store)) |
+| `imports/<import>/` | A disk version that came from the origin or from another data directory: one sealed file, its index and its base by a link ([versions.md](versions.md#a-start-where-the-files-are-not)) |
 | `retained-bases/` of the VM's data directory | The file bases that pins retain: a hard link where the base is on that filesystem, else a copy of the base's data and holes ([roots.md](roots.md#copies-across-disks)); a pin holds a symlink to it |
 
 A hold's name is its checkpoint directory's name, or a cut's name. A sealed delta is `<hold>.d<i>.cow`; a second sealing attempt of
@@ -43,7 +44,7 @@ one capture is `<hold>.d<i>.<attempt>.cow`, and a memory layer `<hold>.m.cow` or
 one more than the largest generation that has a name in the VM's directory. The generations have gaps: a cut removes the name of the
 writer that it sealed, so the newest writer is the one of the largest generation and not the last of an unbroken count.
 
-Only the node lists or passes through `holds/`, `pins/`, `merging/` and `versions/` (mode `0700`). A VMM passes
+Only the node lists or passes through `holds/`, `pins/`, `merging/`, `versions/` and `imports/` (mode `0700`). A VMM passes
 through `vms/` to its own directory and lists none. No chain directory changes under a reader's feet, so none takes a lock: a VM's directory gains names while its VMM runs (the deltas its
 captures seal, their indexes and folds) and loses a name only in two ways: an index that the next one replaces, or a delta that a fold replaced
 (the rebase below), removed only after the index naming the fold is written. The VMM opens only the files its current index names and never lists

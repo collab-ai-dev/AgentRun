@@ -13,6 +13,8 @@ pub struct NodeDiskVersions {
     pub root_from_version: Option<String>,
     #[serde(rename = "rules", skip_serializing_if = "Option::is_none")]
     pub rules: Option<models::DiskVersionRules>,
+    #[serde(rename = "durable", skip_serializing_if = "Option::is_none")]
+    pub durable: Option<models::NodeDurableVersion>,
 }
 
 impl NodeDiskVersions {
@@ -22,6 +24,7 @@ impl NodeDiskVersions {
             root: None,
             root_from_version: None,
             rules: None,
+            durable: None,
         }
     }
 }

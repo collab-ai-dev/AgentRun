@@ -12,6 +12,7 @@
 mod assembly;
 mod backings;
 pub(crate) mod chain_documents;
+pub mod disk_import;
 mod guest;
 mod health;
 mod link;

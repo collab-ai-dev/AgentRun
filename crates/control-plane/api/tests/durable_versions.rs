@@ -1,6 +1,8 @@
 //! Durable disk versions behind the API server: a change and a delete go to the node that took
 //! the version and then to its record at the control store, and each answer says what holds,
-//! whatever became of the node, of its copy and of the record. The store is the real one.
+//! whatever became of the node, of its copy and of the record. A create from one goes to that
+//! node, and with the record to another one where that node cannot take it. The store is the
+//! real one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -10,7 +12,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use agentrun_cp_api::registry::TagNode;
+use agentrun_cp_placement::engine::{PlaceRequest, Reason};
 use agentrun_identity::{DiskVersionId, ObjectDigest, SandboxId, Uuid};
+use agentrun_scheduling::{RejectionCode, ResourceVector};
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
@@ -496,4 +500,251 @@ fn uuid7_at(at_ms: i64) -> Uuid {
     bytes[6] = 0x70;
     bytes[8] = 0x80;
     Uuid::from_bytes(bytes)
+}
+
+/// A placement that ends since a node has not the version.
+fn not_here(on: usize) -> Script {
+    Script::Fail {
+        attempts: vec![on],
+        why: Reason::Rejected {
+            code: RejectionCode::DiskVersionNotFound,
+            detail: "disk version x is not on this node".to_owned(),
+            by_node: true,
+        },
+    }
+}
+
+/// What a create from a version came to.
+struct Started {
+    reply: Reply,
+    /// What the placement step was asked, with each start.
+    asked: Vec<(PlaceRequest, Value)>,
+}
+
+impl Started {
+    /// The node each placement was pinned to.
+    fn pins(&self) -> Vec<Option<String>> {
+        let pin = |request: &PlaceRequest| request.constraints.pinned_node.clone();
+        (self.asked.iter())
+            .map(|(request, _)| pin(request).map(|node| node.to_string()))
+            .collect()
+    }
+
+    fn records(&self) -> Vec<Value> {
+        (self.asked.iter())
+            .map(|(_, start)| start["disk_versions"]["durable"].clone())
+            .collect()
+    }
+}
+
+impl Bed {
+    /// A create whose data disk begins as `version` and whose root as `root`.
+    async fn start(&self, version: DiskVersionId, root: Option<DiskVersionId>) -> Started {
+        self.start_of(version, root, 1).await
+    }
+
+    async fn start_of(
+        &self,
+        version: DiskVersionId,
+        root: Option<DiskVersionId>,
+        gib: u64,
+    ) -> Started {
+        let mut body = json!({
+            "source": {"kind": "boot", "template": "base"},
+            "data_disk": {"path": "/work", "size_gib": gib, "from_version": version},
+        });
+        if let Some(root) = root {
+            body["disk_versions"] = json!({"root_from_version": root});
+        }
+        self.cell.placer.requests.lock().clear();
+        let token = Some(TENANT_TOKEN);
+        let reply = (self.cell)
+            .call(Method::POST, "/v1/sandboxes", token, Some(body))
+            .await;
+        let requests = std::mem::take(&mut *self.cell.placer.requests.lock());
+        let start = |request: PlaceRequest| {
+            let workload: Value = serde_json::from_slice(&request.workload).unwrap();
+            (request, workload["start"].clone())
+        };
+        Started {
+            reply,
+            asked: requests.into_iter().map(start).collect(),
+        }
+    }
+
+    /// The version's node takes creates and has no room for one.
+    fn fills(&self) {
+        let node = &self.cell.nodes[0];
+        (self.cell.placer).restate(node, |fact| fact.free = ResourceVector::of(&[]).unwrap());
+    }
+
+    /// The store answers all but the reads of a version.
+    fn records_are_away(&self) {
+        let away = || async { refusal(StatusCode::SERVICE_UNAVAILABLE, "store_unavailable") };
+        let router = Router::new()
+            .route(
+                "/internal/v1/disk-versions/{version}",
+                axum::routing::get(away),
+            )
+            .fallback_service(self.cell.store.clone());
+        self.cell.transport.serve(STORE, router);
+    }
+
+    fn home(&self) -> Option<String> {
+        Some(self.cell.nodes[0].node_id.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_version_whose_node_has_room_starts_there_and_nobody_asks_the_store() {
+    let bed = Bed::new().await;
+    let version = bed.durable(1, None).await;
+    bed.records_are_away();
+    let started = bed.start(version, None).await;
+    assert_eq!(started.reply.status, StatusCode::CREATED);
+    assert_eq!(started.pins(), [bed.home()]);
+    assert_eq!(started.records(), [Value::Null]);
+}
+
+#[tokio::test]
+async fn a_durable_version_of_a_full_or_a_silent_node_starts_elsewhere_and_another_one_waits() {
+    let bed = Bed::new().await;
+    let version = bed.durable(1, None).await;
+    let local = bed.version(2);
+    bed.node.hold(local, "local", None);
+    for silent in [false, true] {
+        match silent {
+            false => bed.fills(),
+            true => drop(bed.cell.placer.facts.lock().remove(0)),
+        }
+        let started = bed.start(version, None).await;
+        assert_eq!(started.reply.status, StatusCode::CREATED);
+        assert_eq!(started.pins(), [None]);
+        // The start has what a node needs that has nothing of the version, and goes to one that
+        // reads its origin.
+        let (request, _) = &started.asked[0];
+        assert_eq!(request.constraints.origin.as_deref(), Some("o1"));
+        let record = &started.records()[0];
+        assert_eq!(record["version_id"], version.to_string());
+        assert_eq!(record["size_bytes"], GIB);
+        assert_eq!(record["origin_id"], "o1");
+        assert_eq!(record["objects"].as_array().unwrap().len(), 2);
+
+        // One that is on its node alone waits for it.
+        let started = bed.start(local, None).await;
+        assert_eq!(started.pins(), [bed.home()]);
+        assert_eq!(started.records(), [Value::Null]);
+    }
+    // The size is the version's, and the refusal names it.
+    let started = bed.start_of(version, None, 2).await;
+    answered(&started.reply, StatusCode::BAD_REQUEST, "invalid_request");
+    let message = started.reply.body["message"].as_str().unwrap();
+    assert!(message.contains("a disk of 1 GiB"), "{message}");
+    assert!(started.asked.is_empty());
+    // A store that cannot be read is no reason to fail: the version's node may take it yet.
+    bed.records_are_away();
+    let started = bed.start(version, None).await;
+    assert_eq!(started.pins(), [bed.home()]);
+}
+
+#[tokio::test]
+async fn a_version_that_its_node_has_not_is_placed_once_more_with_its_record() {
+    let bed = Bed::new().await;
+    let version = bed.durable(1, None).await;
+    bed.cell.placer.push(not_here(0));
+    bed.cell.placer.push(Script::Ready { on: 1 });
+    let started = bed.start(version, None).await;
+    assert_eq!(
+        started.reply.status,
+        StatusCode::CREATED,
+        "{}",
+        started.reply.body
+    );
+    assert_eq!(started.pins(), [bed.home(), None]);
+    let records = started.records();
+    assert_eq!(records[0], Value::Null);
+    assert_eq!(records[1]["version_id"], version.to_string());
+    // An attempt of its own, within the time of the first.
+    let (first, second) = (&started.asked[0].0, &started.asked[1].0);
+    assert_ne!(first.operation, second.operation);
+    assert_eq!(first.arrival, second.arrival);
+    assert!(second.not_after <= first.not_after);
+
+    // Never a third time, and a failed answer names the sandboxes of both.
+    bed.cell.placer.push(not_here(0));
+    bed.cell.placer.push(not_here(1));
+    let started = bed.start(version, None).await;
+    answered(&started.reply, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(started.asked.len(), 2);
+    let tenant = bed.sandbox.tenant();
+    let ids = [0, 1].map(|n: usize| {
+        let operation = started.asked[n].0.operation;
+        json!(bed.cell.nodes[n].attempt(tenant, operation))
+    });
+    assert_eq!(started.reply.body["sandbox_ids"], json!(ids));
+
+    // No record: it is gone.
+    bed.cell.placer.push(not_here(0));
+    let started = bed.start(bed.version(2), None).await;
+    answered(&started.reply, StatusCode::NOT_FOUND, "not_found");
+    let message = started.reply.body["message"].as_str().unwrap();
+    assert!(message.contains("its rules dropped it"), "{message}");
+    assert_eq!(started.asked.len(), 1);
+
+    // Nobody can say: the create is to be sent again.
+    bed.records_are_away();
+    bed.cell.placer.push(not_here(0));
+    let started = bed.start(version, None).await;
+    assert_eq!(started.reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(started.reply.body["retryable"], true);
+    assert_eq!(started.asked.len(), 1);
+}
+
+#[tokio::test]
+async fn a_root_s_version_keeps_the_create_on_its_node() {
+    let bed = Bed::new().await;
+    let version = bed.durable(1, None).await;
+    let root = bed.version(2);
+    // Two versions: the second placement has the record and the pin.
+    bed.cell.placer.push(not_here(0));
+    let started = bed.start(version, Some(root)).await;
+    assert_eq!(started.reply.status, StatusCode::CREATED);
+    assert_eq!(started.pins(), [bed.home(), bed.home()]);
+    assert_eq!(started.records()[1]["version_id"], version.to_string());
+    // A full node of the root is waited for.
+    bed.fills();
+    let started = bed.start(version, Some(root)).await;
+    assert_eq!(started.pins(), [bed.home()]);
+    assert_eq!(started.records(), [Value::Null]);
+    // One version for both disks was never uploaded: no second try.
+    bed.cell.placer.push(not_here(0));
+    let started = bed.start(root, Some(root)).await;
+    answered(&started.reply, StatusCode::NOT_FOUND, "not_found");
+    assert_eq!(started.asked.len(), 1);
+}
+
+#[tokio::test]
+async fn a_durable_version_outlives_its_node() {
+    let bed = Bed::new().await;
+    let version = bed.durable(1, None).await;
+    bed.retired().await;
+    bed.cell.placer.push(Script::Ready { on: 1 });
+    let started = bed.start(version, None).await;
+    assert_eq!(
+        started.reply.status,
+        StatusCode::CREATED,
+        "{}",
+        started.reply.body
+    );
+    assert_eq!(started.pins(), [None]);
+    assert_eq!(started.records()[0]["version_id"], version.to_string());
+    // A version of that node which nobody uploaded went with it, and so did every root.
+    let gone = bed.start(bed.version(2), None).await;
+    answered(&gone.reply, StatusCode::NOT_FOUND, "not_found");
+    let gone = bed.start(version, Some(bed.version(2))).await;
+    answered(&gone.reply, StatusCode::NOT_FOUND, "not_found");
+    assert!(gone.asked.is_empty());
+    bed.records_are_away();
+    let unread = bed.start(version, None).await;
+    assert_eq!(unread.reply.status, StatusCode::SERVICE_UNAVAILABLE);
 }

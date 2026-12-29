@@ -119,6 +119,9 @@ pub struct VersionedDisk {
     /// writes down which files it began with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<agentrun_identity::DiskVersionId>,
+    /// The name of that version's document at the origin, where the start brought it along.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_document: Option<String>,
 }
 
 impl DiskVersionsSection {

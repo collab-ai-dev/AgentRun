@@ -67,6 +67,13 @@ pub struct LayeredMemory {
     pub runs: Option<PathBuf>,
 }
 
+fn no_chains(what: &str) -> BoxError {
+    BoxError::new(crate::error::EngineError::Unsupported {
+        what: format!("{what}, on a node that lays out no chain"),
+        location: snafu::location!(),
+    })
+}
+
 /// The disk version that a boot's data disk begins as, held for the start.
 #[derive(Clone, Copy, Debug)]
 pub struct BootVersion<'a> {
@@ -74,6 +81,8 @@ pub struct BootVersion<'a> {
     pub hold: &'a agentrun_chains::Hold,
     /// The newest file of the chain in the hold.
     pub head: &'a str,
+    /// The file that the chain stands on, where it is not the one the disk has of its own.
+    pub base: Option<&'a Path>,
 }
 
 /// The versions a boot's disks begin as: each disk at most one, and at least one of them is
@@ -283,11 +292,33 @@ pub trait StartAssembly: Send + Sync {
         _process: Option<BackendId>,
         _versions: BootVersions<'_>,
     ) -> Result<VmSpec, BoxError> {
-        Err(BoxError::new(crate::error::EngineError::Unsupported {
-            what: "a disk that begins as a disk version, on a node that lays out no chain"
-                .to_owned(),
-            location: snafu::location!(),
-        }))
+        Err(no_chains("a disk that begins as a disk version"))
+    }
+
+    /// The delta root that a boot of the template `reference` lands in whatever else it begins
+    /// with, since its root lies over an image there; none where no image ties it.
+    fn boot_root(&self, _reference: &str) -> Result<Option<PathBuf>, BoxError> {
+        Ok(None)
+    }
+
+    /// The image of holes of `size_bytes` in the data directory that holds `beside`.
+    fn holes(&self, _size_bytes: u64, _beside: &Path) -> Result<PathBuf, BoxError> {
+        Err(no_chains("an image of holes"))
+    }
+
+    /// Writes the whole content of a disk of `size_bytes` as the one sealed file `name` in the
+    /// directory `dir`, over the image of holes of its data directory, with the file's index
+    /// beside it. `room` is asked for the bytes of the file before the first of them is written.
+    /// A failure leaves what it wrote: the caller removes the directory.
+    fn import_disk(
+        &self,
+        _dir: &Path,
+        _name: &str,
+        _size_bytes: u64,
+        _content: crate::subsystems::disk_import::DiskContent<'_>,
+        _room: &mut crate::subsystems::disk_import::AskRoom<'_>,
+    ) -> Result<(), BoxError> {
+        Err(no_chains("a disk that comes from elsewhere"))
     }
 
     /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run

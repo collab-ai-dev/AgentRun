@@ -36,7 +36,7 @@ async fn the_starts_of_a_template_share_one_pull_which_outlives_the_ones_that_ga
     let (pull, go) = held(&ran);
     let lead = {
         let fetches = Arc::clone(&fetches);
-        tokio::spawn(async move { fetches.join("t", "o", 8, pull).await })
+        tokio::spawn(async move { fetches.join("t", Some("o"), 8, pull).await })
     };
     while ran.load(Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
@@ -44,12 +44,15 @@ async fn the_starts_of_a_template_share_one_pull_which_outlives_the_ones_that_ga
     // The start that led it leaves; one that joins gives up at its deadline.
     lead.abort();
     let never = || unreachable!("one pull runs");
-    let short = tokio::time::timeout(Duration::from_millis(20), fetches.join("t", "o", 8, never));
+    let short = tokio::time::timeout(
+        Duration::from_millis(20),
+        fetches.join("t", Some("o"), 8, never),
+    );
     assert!(short.await.is_err());
     let waits: Vec<_> = (0..32)
         .map(|_| {
             let fetches = Arc::clone(&fetches);
-            tokio::spawn(async move { fetches.join("t", "o", 8, never).await })
+            tokio::spawn(async move { fetches.join("t", Some("o"), 8, never).await })
         })
         .collect();
     tokio::task::yield_now().await;
@@ -73,13 +76,15 @@ async fn an_origin_s_pulls_are_bounded_and_another_s_are_not_theirs() {
         let (pull, go) = held(&ran);
         let fetches = Arc::clone(&fetches);
         let wait =
-            tokio::spawn(async move { fetches.join(&format!("t{n}"), "slow", 2, pull).await });
+            tokio::spawn(
+                async move { fetches.join(&format!("t{n}"), Some("slow"), 2, pull).await },
+            );
         going.push((wait, go));
     }
     while ran.load(Ordering::SeqCst) < 2 {
         tokio::task::yield_now().await;
     }
-    let refused = fetches.join("t2", "slow", 2, || Ok(())).await;
+    let refused = fetches.join("t2", Some("slow"), 2, || Ok(())).await;
     assert_eq!(
         code(&refused),
         (
@@ -87,7 +92,10 @@ async fn an_origin_s_pulls_are_bounded_and_another_s_are_not_theirs() {
             Some(RefusalSubject::Origin("slow".to_owned()))
         )
     );
-    fetches.join("t2", "other", 2, || Ok(())).await.unwrap();
+    fetches
+        .join("t2", Some("other"), 2, || Ok(()))
+        .await
+        .unwrap();
     for (wait, go) in going {
         go.send(()).unwrap();
         wait.await.unwrap().unwrap();
@@ -100,12 +108,32 @@ async fn every_start_that_waited_hears_why_its_pull_failed_and_the_next_pulls_ag
     // A start that comes once the failure is told never hears of it.
     for _ in 0..200 {
         let failed = fetches
-            .join("t", "o", 8, || Err(NodeApiError::invalid("no such root")))
+            .join("t", Some("o"), 8, || {
+                Err(NodeApiError::invalid("no such root"))
+            })
             .await;
         assert!(failed.unwrap_err().to_string().contains("no such root"));
-        fetches.join("t", "o", 8, || Ok(())).await.unwrap();
+        fetches.join("t", Some("o"), 8, || Ok(())).await.unwrap();
     }
-    let panicked = fetches.join("t", "o", 8, || panic!("a bug")).await;
+    let panicked = fetches.join("t", Some("o"), 8, || panic!("a bug")).await;
     assert_eq!(code(&panicked).0, RefusalCode::NodeFault);
-    fetches.join("t", "o", 8, || Ok(())).await.unwrap();
+    fetches.join("t", Some("o"), 8, || Ok(())).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_copy_within_the_node_is_bounded_and_its_refusal_names_no_origin() {
+    let fetches = Arc::new(Fetches::default());
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (copy, go) = held(&ran);
+    let first = {
+        let fetches = Arc::clone(&fetches);
+        tokio::spawn(async move { fetches.join("a", None, 1, copy).await })
+    };
+    while ran.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let refused = fetches.join("b", None, 1, || Ok(())).await;
+    assert_eq!(code(&refused), (RefusalCode::NodeBusy, None));
+    go.send(()).unwrap();
+    first.await.unwrap().unwrap();
 }

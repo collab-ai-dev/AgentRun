@@ -94,7 +94,7 @@ fn a_disk_on_another_base_is_refused_and_leaves_nothing() {
     let head = bench.cut();
     let mut take = bench.take(&head, 9);
     if let Some(cut) = take.cuts.get_mut(&Disk::Data) {
-        cut.base = BaseIdentity::Holes { bytes: 16 * BLOCK };
+        cut.base = BaseIdentity::Holes { bytes: 32 * BLOCK };
     }
     let before = deltas(&store);
     let error = store.take(&take).unwrap_err();
@@ -357,7 +357,7 @@ fn a_refused_check_leaves_no_hold() {
     let mut store = bench.store(Policy::default());
     let id = bench.version(&mut store, 0, 1);
     let base = agentrun_chains::versions::base_identity(&bench.base).unwrap();
-    let other = BaseIdentity::Holes { bytes: 16 * BLOCK };
+    let other = BaseIdentity::Holes { bytes: 32 * BLOCK };
     store
         .amend(id, |record| record.expires_at_ms = Some(500))
         .unwrap();

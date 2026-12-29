@@ -5,7 +5,8 @@
 //!
 //! A version that is to be durable waits for the origin: what its store keeps for that
 //! ([`uploads`]), which of the waiting ones has its turn ([`schedule`]), what a turn does
-//! ([`turn`]), and which stores have their turns at once ([`lanes`]).
+//! ([`turn`]), and which stores have their turns at once ([`lanes`]). A version that comes the
+//! other way, from the origin or another data directory, is an import ([`imports`]).
 //!
 //! One process has one store object for a directory. A caller holds it under one lock, and
 //! under that lock only names, counts, links, renames and small records are touched: whatever
@@ -14,6 +15,7 @@
 pub mod claim;
 pub mod compact;
 pub mod error;
+pub mod imports;
 pub mod lanes;
 pub mod record;
 pub mod schedule;
@@ -25,6 +27,7 @@ pub mod uploads;
 pub use claim::{DiscardedVersions, claim_stores};
 pub use compact::{Compaction, NoVm, Placement, compact};
 pub use error::{OverWhy, VersionError};
+pub use imports::{IMPORT_KEPT, Import, ImportKey, ImportedFrom, Imports};
 pub use lanes::{LANES, Lanes, Work};
 pub(crate) use record::is_zero;
 pub use record::{

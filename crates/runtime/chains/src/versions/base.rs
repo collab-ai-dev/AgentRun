@@ -87,12 +87,17 @@ impl DiskBase {
 }
 
 /// The identity of the file base `base`: its size and its modification time to the nanosecond,
-/// which is what a scratch base of this node has of its own.
+/// which is what a scratch base of this node has of its own. A file that has no block of its
+/// disk reads as zeros from end to end: it is the image of holes, whichever file of that size it
+/// is and whenever it was made.
 pub fn base_identity(base: &Path) -> Result<BaseIdentity> {
     let meta = fs::metadata(base).context(IoSnafu {
         op: "stat a base",
         path: base,
     })?;
+    if meta.blocks() == 0 && meta.len() > 0 {
+        return Ok(BaseIdentity::Holes { bytes: meta.len() });
+    }
     let (bytes, modified_s, modified_ns) = file_fingerprint(&meta);
     Ok(BaseIdentity::File {
         bytes,

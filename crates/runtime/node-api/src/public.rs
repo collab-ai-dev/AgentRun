@@ -296,18 +296,20 @@ async fn create<D: Driver + 'static>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let created = create_inner(&shared, &headers, &body).await;
-    if let Err(error) = &created {
-        crate::placement::count_refused(error);
+    match create_inner(&shared, &headers, &body).await {
+        Ok(response) => response,
+        Err(error) => {
+            crate::placement::count_refused(&error);
+            crate::control::wire(&error, OperationKind::Create)
+        }
     }
-    answer(created, OperationKind::Create)
 }
 
 async fn create_inner<D: Driver + 'static>(
-    shared: &Shared<D>,
+    shared: &Arc<Shared<D>>,
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<Response> {
+) -> Result<Response, Arc<NodeApiError>> {
     let entered = Instant::now();
     let tenant = shared.credentials.tenant(headers)?;
     let request: public::CreateSandboxRequest = decode(body, false)?;
@@ -317,7 +319,7 @@ async fn create_inner<D: Driver + 'static>(
         .min(CREATE_WAIT)
         .min(shared.engine.settings().max_create_budget);
     if wait.is_zero() {
-        return Err(NodeApiError::invalid("timeout_secs is at least 1"));
+        return Err(NodeApiError::invalid("timeout_secs is at least 1").into());
     }
     let sandbox = SandboxId::standalone_create(tenant, shared.engine.identity().node_tag());
     let mut start = public_start(
@@ -328,6 +330,8 @@ async fn create_inner<D: Driver + 'static>(
         shared.settings.native(),
     )?;
     let owner = shared.owner.clone();
+    let left = crate::placement::with_version(shared, &start.create, &start.options, wait).await;
+    start.create.budget = left?;
     let submitted = Instant::now();
     let request_took = submitted.saturating_duration_since(entered);
     let (mut record, sandbox, dispatch_took, returned) = shared

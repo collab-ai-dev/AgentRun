@@ -18303,6 +18303,12 @@
     },
     "rules": {
      "$ref": "#/$defs/DiskVersionRules"
+    },
+    "root_from_version": {
+     "$ref": "#/$defs/DiskVersionId"
+    },
+    "durable": {
+     "$ref": "#/$defs/NodeDurableVersion"
     }
    }
   },
@@ -18635,6 +18641,44 @@
     },
     "commit": {
      "$ref": "#/$defs/DiskVersionCommitRequest"
+    }
+   }
+  },
+  "NodeDurableVersion": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "version_id",
+    "size_bytes",
+    "origin_id",
+    "document",
+    "objects"
+   ],
+   "description": "The version that the data disk begins as, where the origin has it. A node that has the version itself starts from its own files and reads nothing of this.",
+   "properties": {
+    "version_id": {
+     "$ref": "#/$defs/DiskVersionId"
+    },
+    "size_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1,
+     "description": "The size of the disk that the version is of."
+    },
+    "origin_id": {
+     "$ref": "#/$defs/OriginId"
+    },
+    "document": {
+     "$ref": "#/$defs/ManifestDigest"
+    },
+    "objects": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 65,
+     "description": "The document and every layer it names, each with its newest copy at the origin.",
+     "items": {
+      "$ref": "#/$defs/DiskVersionObject"
+     }
     }
    }
   }

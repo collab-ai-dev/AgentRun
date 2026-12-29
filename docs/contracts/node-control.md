@@ -94,7 +94,7 @@ says: request objects refuse unknown fields, integers only, times in Unix millis
 | `archive_after_secs`, `replica_period_secs` | int, optional | Pause and protection timers |
 | `env` | map text → text, optional | The environment ([guest/linux-agent.md](../guest/linux-agent.md)) |
 | `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path` | optional | Mount declarations ([node/mounts.md](../node/mounts.md)) |
-| `disk_versions` (of `boot_configured` and `boot_registered` alone) | `{root?, rules?}`, optional | The rules of the disk versions of the boot's data disk: the ephemeral mount whose source says `keeps_versions`, which may name `from_version` ([node/disks/versions.md](../node/disks/versions.md)). A workload with such a mount names no archive target, no archive delay and no replica period |
+| `disk_versions` (of `boot_configured` and `boot_registered` alone) | `{root?, root_from_version?, rules?, durable?}`, optional | The rules of the disk versions of the boot's data disk: the ephemeral mount whose source says `keeps_versions`, which may name `from_version`. `durable` is what the control store has of that version, its origin, its size, its document and each object with its copy: a node without the version's files reads them there ([node/disks/versions.md](../node/disks/versions.md)). A workload with such a mount names no archive target, no archive delay and no replica period |
 
 **Configured starts** (`boot_configured`, `restore_startup_local`, `restore_snapshot_configured`) carry `application`, the start in the
 template start's shape: the node fills it from its configuration's template; a request that names a different start is refused.

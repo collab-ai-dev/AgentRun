@@ -70,6 +70,7 @@ mod toolkit_flights;
 pub mod toolkits;
 mod touch;
 pub(crate) mod unarchive;
+pub mod version_imports;
 mod version_uploads;
 pub(crate) mod versioned;
 pub(crate) mod warm;
@@ -367,6 +368,9 @@ pub struct StartOptions {
     /// What the start says of disk versions: whether they may have the root, and the rules. A
     /// data disk that keeps versions is one of the mounts.
     pub disk_versions: Option<agentrun_domain::DiskVersionsSpec>,
+    /// The version that the data disk begins as, where the origin has it: read by a node that
+    /// has no file of the version.
+    pub durable_version: Option<version_imports::DurableVersion>,
     /// The network the run's egress is admitted under; none admits no native egress.
     pub network: Option<NetworkBinding>,
     /// The environment a take's application restart delivers to the guest.
@@ -469,6 +473,14 @@ pub struct ArchivedLease {
 }
 
 impl StartOptions {
+    /// What the start brought along of `version`, where the origin has it.
+    pub(crate) fn durable_of(
+        &self,
+        version: agentrun_identity::DiskVersionId,
+    ) -> Option<&version_imports::DurableVersion> {
+        (self.durable_version.as_ref()).filter(|durable| durable.version == version)
+    }
+
     /// Whether the start binds nothing beside its request.
     pub fn is_empty(&self) -> bool {
         self.mounts.is_empty()

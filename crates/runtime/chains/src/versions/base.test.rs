@@ -79,6 +79,30 @@ fn a_base_built_again_at_its_path_is_another_base() {
 }
 
 #[test]
+fn an_image_of_holes_is_the_same_base_whenever_it_was_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let holes = |name: &str, bytes: u64| {
+        let path = dir.path().join(name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+        path
+    };
+    let first = base_identity(&holes("a", 1 << 20)).unwrap();
+    assert_eq!(first, BaseIdentity::Holes { bytes: 1 << 20 });
+    let later = holes("b", 1 << 20);
+    std::fs::File::options()
+        .write(true)
+        .open(&later)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(base_identity(&later).unwrap(), first);
+    assert_ne!(base_identity(&holes("c", 1 << 21)).unwrap(), first);
+}
+
+#[test]
 fn a_kept_base_is_a_link_that_outlives_the_cache() {
     let node = node(4);
     let dir = VersionsDir::open(&node.root, "sbx").unwrap();

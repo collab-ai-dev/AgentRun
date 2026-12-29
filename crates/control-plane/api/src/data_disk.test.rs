@@ -165,12 +165,6 @@ fn what_a_cell_cannot_keep_is_refused_by_name() {
     let own = version(TENANT);
     for (more, code, says) in [
         (
-            json!({"data_disk": {"path": "/work", "size_gib": 1, "from_version": own},
-                   "disk_versions": {"root_from_version": numbered_version(TENANT, 8)}}),
-            PublicCode::InvalidRequest,
-            "two versions",
-        ),
-        (
             json!({"data_disk": {"path": "/work", "size_gib": 1},
                    "disk_versions": {"rules": {"keep_last_count": 4294967296u64}}}),
             PublicCode::InvalidRequest,
@@ -233,4 +227,30 @@ fn a_disk_that_begins_as_a_version_names_it_and_a_replicated_tenant_has_none() {
         PublicCode::UnsupportedCombination
     );
     assert!(error.to_string().contains("replica"), "{error}");
+}
+
+#[test]
+fn the_root_s_version_says_the_node_and_the_data_disk_s_alone_may_be_elsewhere() {
+    let id = |text: &str| Some(DiskVersionId::parse(text).unwrap());
+    let (data, root) = (version(TENANT), numbered_version(TENANT, 8));
+    let begins = |data: Option<&str>, root: Option<&str>| {
+        let mut more = json!({
+            "data_disk": {"path": "/work", "size_gib": 1}, "disk_versions": {},
+        });
+        if let Some(data) = data {
+            more["data_disk"]["from_version"] = json!(data);
+        }
+        if let Some(root) = root {
+            more["disk_versions"]["root_from_version"] = json!(root);
+        }
+        let disk = disk(more).unwrap().unwrap();
+        assert_eq!(disk.size_bytes, GIB);
+        (disk.origin(), disk.may_be_elsewhere())
+    };
+    assert_eq!(begins(None, None), (None, None));
+    assert_eq!(begins(Some(&data), None), (id(&data), id(&data)));
+    assert_eq!(begins(None, Some(&root)), (id(&root), None));
+    assert_eq!(begins(Some(&data), Some(&root)), (id(&root), id(&data)));
+    // One version of both disks was never uploaded.
+    assert_eq!(begins(Some(&root), Some(&root)), (id(&root), None));
 }

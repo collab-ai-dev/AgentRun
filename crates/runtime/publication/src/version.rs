@@ -16,7 +16,7 @@ use std::path::Path;
 use agentrun_artifact_format::{
     CHAIN_MAJOR, DiskChainDocument, DiskLayer, FilesystemProfile, Frozen, ObjectName, RootRole,
 };
-use agentrun_chains::{ChainContent, DiskChain, Owner, data_blocks, owned_blocks};
+use agentrun_chains::{ChainContent, DiskChain, Owner, owned_blocks};
 use agentrun_cow::delta::BLOCK;
 use agentrun_identity::{ObjectDigest, TenantId};
 use agentrun_layer_codec::{LSMT_SLOT, LayerError};
@@ -321,24 +321,9 @@ fn differing(
 /// Every block that may hold anything but zeros: those whose newest owner has data, and the data
 /// of the base that no file covers.
 fn whole(content: &ChainContent, base: &Path) -> Result<BlockSet> {
-    let mut based = BlockSet::new();
-    for run in data_blocks(base, content.size()).context(ChainSnafu)? {
-        based.push(run);
-    }
-    let mut runs = based.runs().iter().peekable();
     let mut all = BlockSet::new();
-    for block in 0..content.blocks() {
-        while runs.peek().is_some_and(|run| run.end <= block) {
-            runs.next();
-        }
-        let has = match content.owner(block) {
-            Some(Owner::Data(_)) => true,
-            Some(Owner::Base) => runs.peek().is_some_and(|run| run.start <= block),
-            _ => false,
-        };
-        if has {
-            all.push(block..block + 1);
-        }
+    for run in content.held_blocks(base).context(ChainSnafu)? {
+        all.push(run);
     }
     Ok(all)
 }

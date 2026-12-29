@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_chains::cut::Drive;
 use agentrun_chains::versions::{
-    SourceRules, VersionSource, base_identity, release_replaced, stand_on_store,
+    BaseIdentity, SourceRules, VersionSource, base_identity, release_replaced, stand_on_store,
 };
 use agentrun_chains::{DeltaRoot, VmDir};
 use agentrun_domain::VersionRules;
@@ -33,6 +33,7 @@ use crate::engine::{
     Access, Core, DiskVersionsSection, Engine, OperationRequest, RootfsSection, SandboxGuard,
     applied, begin, replay,
 };
+use crate::entry::version_imports::{DataOrigin, Wanted, another_size, base_under};
 use crate::entry::versioned::section_of;
 use crate::entry::{Mutation, live_row};
 use crate::error::{DiskVersionsSnafu, EngineError, Result, StoreSnafu};
@@ -263,6 +264,14 @@ fn not_found(version: DiskVersionId) -> EngineError {
     )
 }
 
+/// The refusal of a start that begins before its disk version is here: the import it waited for
+/// went meanwhile, or it did not wait for one.
+fn on_its_way(version: DiskVersionId) -> EngineError {
+    busy(format!(
+        "disk version {version} is not where the sandbox lands yet: send the same call again"
+    ))
+}
+
 /// The engine's error of a store's.
 pub(crate) fn store_error(what: &'static str, error: VersionError) -> EngineError {
     match &error {
@@ -286,7 +295,7 @@ pub(crate) struct RunningDisk {
 
 impl<D: Driver + 'static> Core<D> {
     /// The delta root that has the store of `sandbox`; none where it has none.
-    fn store_root(&self, sandbox: SandboxId) -> Option<&DeltaRoot> {
+    pub(crate) fn store_root(&self, sandbox: SandboxId) -> Option<&DeltaRoot> {
         let name = sandbox.to_string();
         self.shards.roots().find(|root| {
             root.path()
@@ -415,7 +424,10 @@ fn guest_refusal(disk: &str, error: &GuestError) -> EngineError {
 /// has its links.
 pub(crate) struct HeldOrigin {
     held: crate::versions::CheckedOut,
-    store: Shared,
+    /// The store it is of; none for an import, which has its index already.
+    store: Option<Shared>,
+    /// What the chain stands on, where it is not the base that the disk has of its own.
+    base: Option<PathBuf>,
 }
 
 impl HeldOrigin {
@@ -424,13 +436,17 @@ impl HeldOrigin {
         crate::subsystems::BootVersion {
             hold: &self.held.hold,
             head: &self.held.head,
+            base: self.base.as_deref(),
         }
     }
 
     /// Lets the hold go: the run has its links, or the start failed. Where the start built the
     /// chain's index, the store takes it over first, and the next start finds it.
     pub(crate) fn done(self, laid: bool) {
-        if laid && let Err(error) = self.store.lock().adopt_index(&self.held) {
+        if laid
+            && let Some(store) = &self.store
+            && let Err(error) = store.lock().adopt_index(&self.held)
+        {
             tracing::debug!(%error, "the index a start built stays out of its store; the next start builds one");
         }
         if let Err(error) = self.held.release() {
@@ -450,7 +466,7 @@ fn began_as_version<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId, dis
 
 impl<D: Driver + 'static> Core<D> {
     /// The store that has `version`: its sandbox's, which may have no living row any more.
-    fn store_of_version(&self, version: DiskVersionId) -> Result<Shared> {
+    pub(crate) fn store_of_version(&self, version: DiskVersionId) -> Result<Shared> {
         self.store_of(version.sandbox())?
             .ok_or_else(|| not_found(version))
     }
@@ -496,7 +512,7 @@ impl<D: Driver + 'static> Core<D> {
     /// The store of a version that a start of `sandbox` may begin a data disk of `size_bytes`
     /// as. Another tenant's version, one that ended, and one of a sandbox that ended are not
     /// here; another size is refused with the right one.
-    fn origin_store(
+    pub(crate) fn origin_store(
         &self,
         sandbox: SandboxId,
         version: DiskVersionId,
@@ -519,11 +535,7 @@ impl<D: Driver + 'static> Core<D> {
         };
         match cut_bytes {
             None => Err(not_found(version)),
-            Some(bytes) if bytes != size_bytes => Err(EngineError::invalid(format!(
-                "disk version {version} is of a data disk of {} GiB: a disk that begins as it \
-                 has that size",
-                bytes >> 30
-            ))),
+            Some(bytes) if bytes != size_bytes => Err(another_size(version, bytes)),
             Some(_) => Ok(store),
         }
     }
@@ -576,24 +588,32 @@ impl<D: Driver + 'static> Core<D> {
         )))
     }
 
-    /// Checks the version that a boot's data disk begins as, before the sandbox has a row.
-    pub(crate) fn check_origin(
+    /// Checks the version that the data disk of a boot of the template `reference` begins as,
+    /// before the sandbox has a row; `root_from` is the version its root begins as.
+    pub(crate) fn check_data_origin(
         &self,
         sandbox: SandboxId,
-        version: DiskVersionId,
-        size_bytes: u64,
+        wanted: Wanted<'_>,
+        reference: &str,
+        root_from: Option<DiskVersionId>,
     ) -> Result<()> {
-        self.origin_store(sandbox, version, size_bytes).map(|_| ())
+        let tied = self.tied_root(reference, root_from)?;
+        match self.data_origin(sandbox, wanted, tied)? {
+            DataOrigin::Store(_) | DataOrigin::Import(_) => Ok(()),
+            DataOrigin::Lacks(_) => Err(on_its_way(wanted.version)),
+        }
     }
 
-    /// Holds the version that the data disk of the row begins as, for the start `operation`,
-    /// whose disk stands on the base `base`: none where it begins fresh. From here until
-    /// [`HeldOrigin::done`] nothing takes a file of the version away. A base that was made
-    /// again since the version was cut is refused: the version reads another one.
+    /// Holds the version that the data disk of the row begins as, for the start `operation` of
+    /// the template `reference`, whose disk has the base `base` of its own: none where it begins
+    /// fresh. From here until [`HeldOrigin::done`] nothing takes a file of the version away. A
+    /// base that was made again since the version was cut is refused: the version reads another
+    /// one.
     pub(crate) fn hold_origin(
         &self,
         sandbox: SandboxId,
         kept: Option<&DiskVersionsSection>,
+        reference: &str,
         base: Option<&Path>,
         operation: OperationId,
     ) -> Result<Option<HeldOrigin>> {
@@ -603,9 +623,52 @@ impl<D: Driver + 'static> Core<D> {
         let Some(version) = disk.origin else {
             return Ok(None);
         };
-        let store = self.origin_store(sandbox, version, disk.size_bytes)?;
-        self.hold_cut(store, version, Disk::Data, base, operation)
-            .map(Some)
+        let wanted = Wanted {
+            version,
+            size_bytes: disk.size_bytes,
+            document: disk.origin_document.as_deref(),
+        };
+        let tied = self.tied_root(reference, kept.and_then(|kept| kept.root_origin))?;
+        let key = match self.data_origin(sandbox, wanted, tied)? {
+            DataOrigin::Store(store) => {
+                let (under, dir) = {
+                    let store = store.lock();
+                    let under = store.base_of(Disk::Data).cloned();
+                    (under, store.dir().path().to_path_buf())
+                };
+                let under = base_under(self, under.as_ref(), disk.size_bytes, &dir)?;
+                let base = under.as_deref().or(base);
+                let held = self.hold_cut(store, version, Disk::Data, base, operation)?;
+                return Ok(Some(HeldOrigin {
+                    base: under,
+                    ..held
+                }));
+            }
+            DataOrigin::Import(key) => key,
+            DataOrigin::Lacks(_) => return Err(on_its_way(version)),
+        };
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        let root = (self.shards.roots())
+            .find(|root| root.path() == key.root)
+            .ok_or_else(|| on_its_way(version))?;
+        let held = (self.imports)
+            .hold(&key, root, &operation.to_string(), now)
+            .map_err(|error| store_error("hold an import for a start", error))?
+            .ok_or_else(|| on_its_way(version))?;
+        let holes = Some(BaseIdentity::Holes {
+            bytes: disk.size_bytes,
+        });
+        match base_under(self, holes.as_ref(), disk.size_bytes, held.hold.dir()) {
+            Ok(base) => Ok(Some(HeldOrigin {
+                held,
+                store: None,
+                base,
+            })),
+            Err(error) => {
+                let _ = held.release();
+                Err(error)
+            }
+        }
     }
 
     /// Holds the version that the root of the row begins as, for the start `operation`, whose
@@ -684,7 +747,11 @@ impl<D: Driver + 'static> Core<D> {
             let _ = held.release();
             return Err(store_error("build the index of a held version", error));
         }
-        Ok(HeldOrigin { held, store })
+        Ok(HeldOrigin {
+            held,
+            store: Some(store),
+            base: None,
+        })
     }
 }
 
