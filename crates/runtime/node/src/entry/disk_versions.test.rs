@@ -932,3 +932,62 @@ fn a_start_from_a_version_that_it_may_not_have_leaves_no_row_no_hold_and_no_dire
     assert_eq!(error.http_status(), HttpStatus::CONFLICT, "{error}");
     assert!(error.to_string().contains("made again"), "{error}");
 }
+
+/// The sealed files below the writer of `disk` of the running VM of `id`.
+fn files_of(node: &FakeNode, id: SandboxId, disk: Disk) -> usize {
+    let running = node.engine().core.running_disk_of(id, disk).unwrap();
+    running.drive.chain().unwrap().sealed().len()
+}
+
+#[test]
+fn both_disks_of_a_running_guest_stand_on_the_folds_of_their_versions() {
+    let (_dir, node, id) = node_with_root(true);
+    let engine = node.engine();
+    for n in 0..40u8 {
+        let block = u64::from(n % 8);
+        guest_writes_to(&node, id, Disk::Root, block, n);
+        guest_writes_to(&node, id, Disk::Data, block, n);
+        let mut asked = take(mutation());
+        asked.root = true;
+        engine
+            .take_disk_version(id, asked)
+            .unwrap_or_else(|error| panic!("take {n}: {error:?}"));
+        engine.compact_store(id).unwrap();
+        for disk in Disk::ALL {
+            let files = files_of(&node, id, disk);
+            let most = agentrun_chains::versions::MOST_FILES;
+            assert!(files <= most, "take {n}: {files} files, {disk:?}");
+        }
+    }
+    let page = engine.disk_versions(id, None, 100).unwrap();
+    assert_eq!(page.versions.len(), 40);
+}
+
+#[test]
+fn a_disk_with_as_many_files_as_it_can_have_is_refused_before_the_guest_is_asked() {
+    let (_dir, node, id) = running();
+    let engine = node.engine();
+    // Cuts that no version recorded: they are the guest's own, and no fold goes into them.
+    let index = engine.core.running_disk(id).unwrap().index;
+    for n in 0..31 {
+        let cut = DiskCutRequest {
+            drive: index,
+            sealed: format!("other-{n}.d{index}.cow"),
+        };
+        (engine.core.live)
+            .with(&id, |live| {
+                let operation = OperationId::new_create();
+                engine.core.driver.cut_disks(operation, &live.vm, &[cut])
+            })
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(files_of(&node, id, Disk::Data), 31);
+    let error = engine.take_disk_version(id, take(mutation())).unwrap_err();
+    assert_eq!(error.http_status(), HttpStatus::CONFLICT, "{error}");
+    assert!(
+        error.to_string().contains("a pause and a resume"),
+        "{error}"
+    );
+    assert_eq!(write_backs(&node), 0, "the guest was not asked");
+}

@@ -24,7 +24,9 @@ pub mod unwritten;
 pub use base::{
     BaseIdentity, DiskBase, base_identity, drop_kept_bases, file_fingerprint, keep_base,
 };
-pub use choice::{ChainFile, FoldLimits, FoldPick, FoldWhy, IMPORTED_LEVEL, choose_fold};
+pub use choice::{
+    ChainFile, FoldLimits, FoldPick, FoldWhy, IMPORTED_LEVEL, MOST_FILES, choose_fold,
+};
 pub use counts::{Counted, CountedFile, count_store, file_of, release_head};
 pub use dir::{
     GIVEN_FILE, PRESENT_FILE, RECORD_SUFFIX, UPLOAD_DIR, UPLOADED_FILE, VERSIONS_DIR, VersionsDir,

@@ -268,11 +268,14 @@ writer of the next cut looks the names below its parent up again
 touched: the tenant deleted the newest version, or a cut stood and was not recorded. Each file that a name gave
 up keeps one more name in `vms/<vm>/replaced/<head of the newest cut>/<inode>`, so that the node frees its
 blocks after the next cut and not the VMM on the thread that closes it; that space is the sandbox's until then.
+This is done for each disk that keeps versions, the root as the data disk: a disk that is left out goes on over the
+files that it was cut over, and is full after 31 cuts, however short its chain in the store is.
 
 The bound of the folds (28) lies below the bound of the engine (32 files with the writer), so three takes fit
 while a fold is written. A take that finds no room is refused before the guest is asked for anything, and says
-which of two things holds: the folds are behind (retryable, "take it again"), or the VM's own chain is full and
-folds cannot go into it (a conflict: a pause and a resume make room).
+which of two things holds. The store's newest chain has more than 28 files: the folds are behind (503, "take it
+again"). It has fewer: the VM's own chain is full and folds cannot go into it (409: a pause and a resume make room).
+The refusal queues the compaction in both cases.
 
 ## What a file never wrote
 

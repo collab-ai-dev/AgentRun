@@ -37,6 +37,8 @@ const CLONE_SPACE: u64 = 64 << 20;
 
 /// How many versions of the root and the data disk together the eighth step takes.
 const BOTH_VERSIONS: u64 = 6;
+/// Versions of both disks of one running guest, more than the 31 files that a chain has room for.
+const MANY_VERSIONS: u64 = 36;
 /// How many times the control process is killed under a loop of takes.
 const KILLS: usize = 3;
 
@@ -839,7 +841,52 @@ pub fn disk_versions_of_two_disks() -> Outcome {
         })(),
     );
 
-    // Step 4: a root that keeps versions with no data disk, and what such a version is not.
+    // Step 4: a chain has room for 31 files below its writer. Each disk stands on the folds of
+    // its versions while its guest runs, so takes go on past that.
+    step(
+        "more versions of both disks than a chain has files",
+        (|| {
+            let client = node.client()?;
+            let source = node.block_on(async {
+                let id = create_root(&client, Some("/work"), true, None).await?;
+                mounted(&client, &id, "/work").await?;
+                Ok::<_, String>(id)
+            })?;
+            let mut last = String::new();
+            for n in 1..=MANY_VERSIONS {
+                node.block_on(write_both(&client, &source, n))?;
+                let until = Instant::now() + Duration::from_secs(30);
+                last = loop {
+                    match take_root(&node, &source) {
+                        Ok(version) => break version,
+                        // The folds may be behind for a moment: the same take works later.
+                        Err(fault) if fault.contains("folded") && Instant::now() < until => {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        Err(fault) => return Err(format!("version {n}: {fault}")),
+                    }
+                };
+            }
+            node.block_on(async {
+                let clone = create_root(&client, Some("/work"), false, Some(&last)).await?;
+                mounted(&client, &clone, "/work").await?;
+                let (root, data) = counters(&client, &clone).await?;
+                let n = MANY_VERSIONS;
+                ensure!(
+                    root == n && (data == n || data + 1 == n),
+                    "version {n} reads root {root} and data {data}"
+                );
+                client.delete_sandbox(&clone).await.ctx("kill the clone")?;
+                client
+                    .delete_sandbox(&source)
+                    .await
+                    .ctx("kill the source")?;
+                Ok(())
+            })
+        })(),
+    );
+
+    // Step 5: a root that keeps versions with no data disk, and what such a version is not.
     step(
         "a root that keeps versions alone",
         (|| {

@@ -23,6 +23,10 @@ pub struct ChainFile {
 /// The level of an imported file, which no fold by count takes in.
 pub const IMPORTED_LEVEL: u8 = 100;
 
+/// The most files that the newest chain of a disk keeps: the engine reads 31 and the writer, so
+/// three takes fit while a fold is written.
+pub const MOST_FILES: usize = 28;
+
 /// What the choice is allowed to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FoldLimits {
@@ -42,7 +46,7 @@ impl Default for FoldLimits {
     fn default() -> Self {
         FoldLimits {
             fanin: 6,
-            most_files: 28,
+            most_files: MOST_FILES,
             garbage_percent: 200,
             inherited_too: false,
         }

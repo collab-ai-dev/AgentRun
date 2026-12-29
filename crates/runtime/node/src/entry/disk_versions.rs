@@ -20,7 +20,7 @@ use agentrun_chains::versions::{
     BaseIdentity, SourceRules, VersionSource, base_identity, release_replaced, replaced_bytes,
     stand_on_store,
 };
-use agentrun_chains::{DeltaRoot, VmDir};
+use agentrun_chains::{DeltaRoot, DiskChain, VmDir};
 use agentrun_domain::VersionRules;
 use agentrun_error::{BoxError, Disposition, InternalCode};
 use agentrun_identity::{DiskVersionId, OperationId, SandboxId, Uuid};
@@ -900,6 +900,10 @@ impl<D: Driver + 'static> Engine<D> {
         };
         at.set(VersionTakeAt::Space);
         (store.lock().check_room()).map_err(|error| store_error("check its space", error))?;
+        at.set(VersionTakeAt::Chain);
+        for (disk, running) in &disks {
+            self.check_chain(sandbox, *disk, running, &store)?;
+        }
         at.set(VersionTakeAt::Guest);
         let Some(target) = core.target(&entry, filed.0, filed.1) else {
             return Err(EngineError::invalid("a running row names no execution"));
@@ -997,6 +1001,46 @@ impl<D: Driver + 'static> Engine<D> {
             self.queue_upload(sandbox);
         }
         Ok(view)
+    }
+
+    /// Refuses a take where the chain of the running disk has no room for one more file, before
+    /// the guest is asked for anything: the driver would refuse it after the guest's part.
+    fn check_chain(
+        &self,
+        sandbox: SandboxId,
+        disk: Disk,
+        running: &RunningDisk,
+        store: &Shared,
+    ) -> Result<()> {
+        // A chain that cannot be read here is one whose names a fold exchanges just now: the
+        // driver looks again under the sandbox's lock.
+        let full = |chain: &DiskChain| {
+            let room = chain.check_room_for_cut();
+            matches!(room, Err(agentrun_chains::ChainError::ChainFull { .. }))
+        };
+        if !running.drive.chain().is_ok_and(|chain| full(&chain)) {
+            return Ok(());
+        }
+        // Whatever holds the folds back, a turn of the compaction finds it.
+        self.queue_compaction(sandbox);
+        let files = {
+            let store = store.lock();
+            let chain = store.head(disk).map(|head| {
+                DiskChain::from_head(store.dir().path(), head).map(|chain| chain.sealed().len())
+            });
+            chain.and_then(|files| files.ok()).unwrap_or(0)
+        };
+        if files > agentrun_chains::versions::MOST_FILES {
+            return Err(busy(format!(
+                "the versions of the {} disk are being folded: take the version again",
+                disk.name()
+            )));
+        }
+        Err(conflict(format!(
+            "the {} disk of the running guest has as many files as it can: a pause and a resume \
+             make room",
+            disk.name()
+        )))
     }
 
     /// Steps 12 and 13 of a take, under the sandbox's lock: the cuts of its disks, of one
@@ -1184,7 +1228,8 @@ impl<D: Driver + 'static> Engine<D> {
         let next_cursor = (after.next())
             .and(versions.last())
             .map(|version| version.sequence);
-        let layers = (store.chain(Disk::Data).ok().flatten()).map_or(0, |chain| {
+        let newest = |disk| store.chain(disk).ok().flatten();
+        let layers = (newest(Disk::Data).or_else(|| newest(Disk::Root))).map_or(0, |chain| {
             u32::try_from(chain.files.len()).unwrap_or(u32::MAX)
         });
         Ok(VersionPage {
@@ -1839,22 +1884,22 @@ struct UnderVm<'a, D: Driver> {
     sandbox: SandboxId,
 }
 
-/// The sandbox's lock, and its running data disk where it runs.
+/// The sandbox's lock, and its disks that keep versions where it runs.
 struct UnderVmGuard {
     _lock: SandboxGuard,
-    disk: Option<RunningDisk>,
+    disks: Vec<(Disk, RunningDisk)>,
 }
 
 impl<D: Driver + 'static> UnderVm<'_, D> {
     fn stand(&self, guard: &UnderVmGuard, store: &VersionStore, disk: Disk) {
-        let Some(running) = guard.disk.as_ref().filter(|_| disk == Disk::Data) else {
+        let Some((_, running)) = guard.disks.iter().find(|(runs, _)| *runs == disk) else {
             return;
         };
         // A process that has not cut the disk yet leaves the VM's directory alone.
         if let (Some(head), Some(cut)) = (store.head(disk), store.newest_cut(disk))
             && let Err(error) = stand_on_store(&running.drive, store.dir(), head, cut)
         {
-            tracing::warn!(sandbox = %self.sandbox, %error, "the running disk does not stand on its store's chain yet; the next compaction asks again");
+            tracing::warn!(sandbox = %self.sandbox, %error, disk = disk.name(), "the running disk does not stand on its store's chain yet; the next compaction asks again");
         }
     }
 }
@@ -1867,10 +1912,12 @@ impl<D: Driver + 'static> Placement for UnderVm<'_, D> {
         let runs = (self.core.row(&self.sandbox))
             .is_some_and(|entry| entry.state == NodeState::Running)
             && !self.core.has_open_operation(self.sandbox).unwrap_or(true);
-        Some(UnderVmGuard {
-            _lock: lock,
-            disk: runs.then(|| self.core.running_disk(self.sandbox)).flatten(),
-        })
+        // Each disk stands on its own chain of the store. One that is left out goes on over the
+        // files that it was cut over, and is full after 31 cuts.
+        let disks = (Disk::ALL.iter().filter(|_| runs))
+            .filter_map(|disk| Some((*disk, self.core.running_disk_of(self.sandbox, *disk)?)))
+            .collect();
+        Some(UnderVmGuard { _lock: lock, disks })
     }
 
     fn placed(&self, guard: &UnderVmGuard, store: &VersionStore, disk: Disk) {
@@ -1891,8 +1938,11 @@ impl<D: Driver + 'static> Placement for UnderVm<'_, D> {
     }
 
     fn settled(&self, guard: &UnderVmGuard, store: &VersionStore) {
-        self.stand(guard, store, Disk::Data);
-        let Some(running) = guard.disk.as_ref() else {
+        for disk in Disk::ALL {
+            self.stand(guard, store, disk);
+        }
+        // Both disks of a VM have one directory.
+        let Some((_, running)) = guard.disks.first() else {
             return;
         };
         let cuts: Vec<&str> = (Disk::ALL.iter())

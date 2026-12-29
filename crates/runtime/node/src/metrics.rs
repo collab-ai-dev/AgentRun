@@ -58,13 +58,15 @@ pub enum VersionTakeAt {
     Request,
     /// The room of the sandbox's versions.
     Space,
+    /// A disk has as many files as it can: the folds are behind, or cannot go into it.
+    Chain,
     /// The guest did not write its file systems back.
     Guest,
     /// Another operation of the sandbox, or another run of it.
     Sandbox,
     /// The node's disk, or its database.
     Node,
-    /// The cut: a request of the disk did not end, or the chain is full.
+    /// The cut: a request of the disk did not end.
     Cut,
     /// The record.
     Record,
