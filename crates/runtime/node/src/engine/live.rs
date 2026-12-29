@@ -6,6 +6,7 @@
 //! it back then, never before. A capture that ends its VMM holds the release until it sealed what
 //! the VMM wrote: an exit during the seal only marks the launch, and the seal releases it.
 
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
@@ -41,10 +42,36 @@ pub struct Launch {
     pub sealing: bool,
 }
 
+/// A filed handle. A call of its VMM holds this lock and not the registry's: a VMM that is slow
+/// to answer holds up its own sandbox alone.
+#[derive(Debug)]
+struct Filed<V> {
+    backend_id: BackendId,
+    generation: ExecutionGeneration,
+    /// None once an operation took the handle.
+    vm: RwLock<Option<LiveVm<V>>>,
+}
+
+impl<V> Filed<V> {
+    fn new(vm: LiveVm<V>) -> Arc<Self> {
+        Arc::new(Filed {
+            backend_id: vm.backend_id,
+            generation: vm.generation,
+            vm: RwLock::new(Some(vm)),
+        })
+    }
+
+    /// Takes the handle out once the calls that run on it have ended.
+    fn take(&self) -> Option<LiveVm<V>> {
+        let mut vm = self.vm.write().unwrap_or_else(PoisonError::into_inner);
+        vm.take()
+    }
+}
+
 /// The handles and launches.
 #[derive(Debug)]
 pub struct Live<V> {
-    vms: Mutex<AHashMap<SandboxId, LiveVm<V>>>,
+    vms: Mutex<AHashMap<SandboxId, Arc<Filed<V>>>>,
     launches: Mutex<AHashMap<BackendId, Launch>>,
     /// The VMMs that outlive their `SIGKILL`, each with when it was kept.
     outliving: Mutex<AHashMap<BackendId, (LiveVm<V>, Instant)>>,
@@ -64,12 +91,15 @@ impl<V> Live<V> {
     /// Files a handle. A handle already filed for the sandbox is given back: a caller files
     /// only after it took the one before.
     pub fn file(&self, sandbox: SandboxId, vm: LiveVm<V>) -> Option<LiveVm<V>> {
-        self.vms.lock().insert(sandbox, vm)
+        let before = self.vms.lock().insert(sandbox, Filed::new(vm));
+        before.and_then(|filed| filed.take())
     }
 
-    /// Takes the sandbox's handle out for a call.
+    /// Takes the sandbox's handle out for a call. It waits for the calls of [`Live::with`] that
+    /// run on it.
     pub fn take(&self, sandbox: &SandboxId) -> Option<LiveVm<V>> {
-        self.vms.lock().remove(sandbox)
+        let filed = self.vms.lock().remove(sandbox);
+        filed.and_then(|filed| filed.take())
     }
 
     /// The VMM whose handle is filed for the sandbox.
@@ -80,10 +110,12 @@ impl<V> Live<V> {
             .map(|live| (live.backend_id, live.generation))
     }
 
-    /// Runs `f` on the filed handle of the sandbox, under the registry's lock: only for a call
-    /// that does not block.
+    /// Runs `f` on the filed handle of the sandbox. The handle stays filed, and others read it
+    /// meanwhile; whoever takes it waits for `f`.
     pub fn with<R>(&self, sandbox: &SandboxId, f: impl FnOnce(&LiveVm<V>) -> R) -> Option<R> {
-        self.vms.lock().get(sandbox).map(f)
+        let filed = self.vms.lock().get(sandbox).map(Arc::clone)?;
+        let vm = filed.vm.read().unwrap_or_else(PoisonError::into_inner);
+        vm.as_ref().map(f)
     }
 
     /// The sandboxes whose handles are filed.

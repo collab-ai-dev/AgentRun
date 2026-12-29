@@ -205,7 +205,7 @@ state, grouped:
 
 | Group | Holds |
 |---|---|
-| Live sandboxes | VMM handles, live launches, per-sandbox locks, running creates and restores, the exit watch, the SDK daemon watches, own pauses waiting for a retry |
+| Live sandboxes | VMM handles (each with a lock of its own, which a call of that VMM holds: the lock over all of them is for the lookup alone, so a VMM that is slow to answer holds up its own sandbox), live launches, per-sandbox locks, running creates and restores, the exit watch, the SDK daemon watches, own pauses waiting for a retry |
 | Reconciliation | The recovery gate, start progress, keeper and sweep passes, unreserved launches, unaccounted VMMs, unrecorded kills |
 | Publishing | Due publications and archives, the publication schedule and workers |
 | Catalog | Templates, tools drives, realizations, flat memory images, filled memory parts, held manifests, startup checkpoints, condemnations |
