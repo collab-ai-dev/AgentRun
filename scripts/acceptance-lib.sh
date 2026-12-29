@@ -1398,6 +1398,7 @@ acc_start_remote() {
   ACC_REMOTE_BIN["${run_dir}"]="${binary}"
   mkdir -p "${run_dir}"
   printf '%s\n' "${binary}" > "${run_dir}/.acc-remote-binary"
+  printf '%s\n' "$@" > "${run_dir}/.acc-remote-start"
   acc_unit_bounds "${ACC_TREE}/deploy/systemd/agentrund-remote.service"
   local -a environment=(env "RUST_LOG=${ACC_REMOTE_LOG:-agentrun=info,warn}")
   [[ -n "${ACC_REMOTE_MALLOC_CONF:-}" ]] && environment+=("MALLOC_CONF=${ACC_REMOTE_MALLOC_CONF}")
@@ -1821,19 +1822,86 @@ acc_remote_serving() {
 
 # acc_close_backings <run-dir>: what a teardown runs once the node's guests are gone and before its
 # remote process stops: the remote process closes every backing, then releases the devices it
-# stocked. Skipped where no remote process of this run listens.
+# stocked. One that was killed left its devices to the next process of its node, and no process
+# comes after a drill: it is started once more, here, and takes them back. A device that a record
+# of the node still names afterwards fails the run. Skipped where no remote process of this run
+# listens and none was started.
 acc_close_backings() {
-  local run_dir="${1%/}" out
+  local run_dir="${1%/}" out left system_dir="" word
+  local -a start=()
+  if [[ -f "${run_dir}/.acc-remote-start" ]]; then
+    while IFS= read -r word; do start+=("${word}"); done < "${run_dir}/.acc-remote-start"
+  fi
+  if (( ${#start[@]} > 0 )) && ! acc_alive "${start[0]}-remote"; then
+    acc_note "${start[0]}'s remote process has ended: another one takes back the devices it left"
+    acc_start_remote "${start[@]}"
+    if ! out="$(acc_wait_remote "${run_dir}" "${start[0]}-remote" 120 2>&1)"; then
+      acc_fail "no remote process takes back the devices that ${start[0]}'s left: ${out//$'\n'/ }"
+      return 1
+    fi
+  fi
   if [[ ! -S "${run_dir}/remote.sock" ]]; then
     acc_note "no remote process listens at ${run_dir}: no backing to close"
     return 0
   fi
-  if out="$(acc_remote_ask "${run_dir}" close-backings 2>&1)"; then
-    acc_note "the remote process at ${run_dir} closed its backings${out:+: ${out//$'\n'/ }}"
-    return 0
+  if ! out="$(acc_remote_ask "${run_dir}" close-backings 2>&1)"; then
+    acc_fail "the remote process at ${run_dir} did not close its backings: ${out//$'\n'/ }"
+    return 1
   fi
-  acc_fail "the remote process at ${run_dir} did not close its backings: ${out//$'\n'/ }"
-  return 1
+  acc_note "the remote process at ${run_dir} closed its backings${out:+: ${out//$'\n'/ }}"
+  (( ${#start[@]} > 0 )) && system_dir="$(acc_toml_get "${start[3]}" node system_dir "")"
+  [[ -n "${system_dir}" ]] || return 0
+  left="$(acc_recorded_devices "${system_dir}")"
+  if [[ -n "${left}" ]]; then
+    acc_fail "the remote process at ${run_dir} closed its backings and left devices: ${left//$'\n'/; }"
+    return 1
+  fi
+}
+
+# acc_recorded_devices <system-dir>: the ublk devices of this host that the records of a node's
+# system directory name, as "<number> <record>".
+acc_recorded_devices() {
+  python3 -I - "$1" "${ACC_DEV_DIR:-/dev}" <<'PY'
+import json, os, sys
+
+system, devices = sys.argv[1:3]
+
+
+def numbers(value):
+    """The device numbers anywhere in a record."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if key == "device_id" and isinstance(inner, int):
+                yield inner
+            else:
+                yield from numbers(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from numbers(inner)
+
+
+found = []
+for name in ("device-stock", "started-disks"):
+    path = os.path.join(system, name)
+    for record in os.listdir(path) if os.path.isdir(path) else []:
+        if record.isdigit():
+            found.append((int(record), os.path.join(name, record)))
+for name in ("memory-backings", "root-backings"):
+    for parent, _, files in os.walk(os.path.join(system, name)):
+        for record in ("device.json", "worker.lowers.json"):
+            if record not in files:
+                continue
+            path = os.path.join(parent, record)
+            try:
+                with open(path) as handle:
+                    named = set(numbers(json.load(handle)))
+            except (OSError, ValueError):
+                continue
+            found.extend((number, os.path.relpath(path, system)) for number in named)
+for number, record in sorted(found):
+    if os.path.exists(os.path.join(devices, f"ublkc{number}")):
+        print(number, record)
+PY
 }
 
 # ----------------------------------------------------------------------------------------------
@@ -2107,18 +2175,30 @@ acc_check_exit_snapshot() {
   fi
 }
 
-# acc_ublk_devices [since-epoch]: the host's ublk block devices as "<device>\t<made, epoch>",
-# those made at or after since only. A count of leaks is believed only against timestamps: another
-# tenant's devices are on the same host.
+# acc_ublk_devices: every ublk device of the host as "<number>\t<made, epoch>\t<who holds it>",
+# `-` where nobody does, after a line of headings.
 acc_ublk_devices() {
-  local since="${1:-0}" device made
-  for device in /dev/ublkb*; do
-    [[ -b "${device}" ]] || continue
-    made="$(stat -c %W "${device}" 2>/dev/null)"
-    [[ "${made}" =~ ^[1-9][0-9]*$ ]] || made="$(stat -c %Z "${device}")"
-    (( made >= since )) && printf '%s\t%s\n' "${device}" "${made}"
+  local device made holders
+  printf 'device\tmade_s\tholders\n'
+  for device in "${ACC_DEV_DIR:-/dev}"/ublkc*; do
+    [[ -e "${device}" ]] || continue
+    made="$(stat -c %Z "${device}" 2>/dev/null || echo 0)"
+    holders="$(fuser "${device}" 2>/dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+$' | tr '\n' ',' | sed 's/,$//')"
+    printf '%s\t%s\t%s\n' "${device##*/ublkc}" "${made}" "${holders:--}"
   done
-  return 0
+}
+
+# acc_ublk_left <before> <since-epoch> <after>: the numbers of the devices of the list <after> that
+# the list <before> has not, that were made at or after since and that nobody holds: what a run left
+# behind. Any other new device is another tenant's of this host, named on standard error: check the
+# times before believing a leak.
+acc_ublk_left() {
+  awk -F '\t' -v since="$2" '
+    FILENAME == ARGV[1] { if (FNR > 1) before[$1 "\t" $2] = 1; next }
+    FNR > 1 && !(($1 "\t" $2) in before) {
+      if ($2 >= since && $3 == "-") print $1
+      else printf "not this run'"'"'s: ublk %s made at %s held by %s\n", $1, $2, $3 > "/dev/stderr"
+    }' "$1" "$3"
 }
 
 # ----------------------------------------------------------------------------------------------

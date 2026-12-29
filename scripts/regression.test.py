@@ -125,6 +125,12 @@ class Changed(unittest.TestCase):
             self.assertLessEqual({"native-egress", "native-epoch", "linux-kvm"}, set(network), file)
             self.assertNotIn("disk-pressure", network, file)
         self.assertIn("cell-postgres", self.picks("crates/control-plane/store/src/x.rs"))
+        for file in ("node/src/versions/x.rs", "node/src/entry/version_x.rs", "chains/src/versions/x.rs"):
+            self.assertEqual(
+                self.picks(f"crates/runtime/{file}"),
+                [name for name in NAMES if name.startswith(("linux-kvm", "cell-versions"))],
+                file,
+            )
         self.assertEqual(
             self.picks("scripts/paged-checkpoint-acceptance.sh"),
             [name for name in NAMES if name.startswith("paged-")],

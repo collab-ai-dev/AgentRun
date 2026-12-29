@@ -492,6 +492,60 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
         survives = 'sleep() { :; }\nkill() { [[ "$1" == -KILL && "$2" == "$(cat "${T}/pager")" ]] || builtin kill "$@"; }'
         self.broken(self.lost(survives), "processes of the lost node run on")
 
+    # -- the devices that a killed remote process leaves
+
+    def devices(self, stubs, body):
+        for name in ("device-stock", "memory-backings/a", "root-backings/b/c", "dev"):
+            os.makedirs(os.path.join(self.dir.name, "sys", name), exist_ok=True)
+        self.write("sys/device-stock/3", "mark\n")
+        self.write("sys/memory-backings/a/device.json", json.dumps({"device_id": 4, "mark": 9}))
+        self.write("sys/root-backings/b/c/device.json", json.dumps({"device_id": 5, "mark": 9}))
+        self.write("sys/root-backings/b/c/worker.lowers.json", json.dumps({"lowers": [{"device_id": 6}, {"device_id": 7}]}))
+        # The device 7 went, and its record is a leftover that names none of this host.
+        for number in (3, 4, 5, 6):
+            self.write(f"sys/dev/ublkc{number}", "")
+        base = """
+ACC_DEV_DIR="${T}/sys/dev"
+rm -rf "${T}/run" "${T}/started"
+mkdir -p "${T}/run"
+printf '%s\\n' node log agentrund node.toml 0 > "${T}/run/.acc-remote-start"
+alive=0
+acc_alive() { (( alive )); }
+acc_start_remote() { alive=1; printf '%s\\n' "$*" > "${T}/started"; }
+acc_wait_remote() { return 0; }
+acc_toml_get() { echo "${T}/sys"; }
+acc_remote_ask() { rm -f "${T}"/sys/dev/*; }
+# A socket's file outlives its process.
+python3 -c 'import os, socket, sys; os.chdir(sys.argv[1]); socket.socket(socket.AF_UNIX).bind("remote.sock")' "${T}/run"
+"""
+        return self.verdicts("acceptance-lib.sh", ["acc_recorded_devices", "acc_close_backings"], base + stubs, body)
+
+    def test_a_killed_remote_process_gives_its_devices_back_or_fails_its_drill(self):
+        body = """
+check "the backings are closed" acc_close_backings "${T}/run"
+check "another process was started" grep -qx "node log agentrund node.toml 0" "${T}/started"
+"""
+        self.sound(self.devices("", body))
+        self.broken(self.devices("acc_remote_ask() { :; }", body), "left devices: 3 device-stock/3; 4 memory-backings/a/device.json; 5 ")
+        self.broken(self.devices("acc_remote_ask() { echo busy; return 1; }", body), "did not close its backings: busy")
+        self.broken(self.devices("acc_wait_remote() { echo ended; return 1; }", body), "takes back the devices that node's left: ended")
+
+    def test_a_process_that_runs_is_not_started_twice(self):
+        body = """
+check "the backings are closed" acc_close_backings "${T}/run"
+check "no other process was started" test ! -e "${T}/started"
+"""
+        self.sound(self.devices("alive=1", body))
+
+    def test_a_device_that_a_run_left_is_told_from_another_tenant_s(self):
+        heading = "device\tmade_s\tholders\n"
+        self.write("before.tsv", heading + "0\t100\t-\n1\t100\t42\n")
+        after = "0\t100\t-\n1\t250\t-\n2\t150\t-\n3\t250\t42\n4\t260\t-\n"
+        self.write("after.tsv", heading + after)
+        body = 'acc_expect "left" "1 4 " "$(acc_ublk_left "${T}/before.tsv" 200 "${T}/after.tsv" 2> "${T}/others" | tr "\\n" " ")"\n'
+        body += 'acc_expect "named" 2 "$(grep -c "not this run" "${T}/others")"\n'
+        self.sound(self.verdicts("acceptance-lib.sh", ["acc_ublk_left"], "", body))
+
     def test_a_stopped_process_goes_on_however_its_drill_ends(self):
         for drill, name, setup in (
             (REPLICA, "continue_stopped", "stopped_pid={pid}"),

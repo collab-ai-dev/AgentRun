@@ -2364,9 +2364,7 @@ teardown() {
     (( toolkit_server_started )) && acc_stop toolkit-server
     stop_s3
     for (( k = 0; k < nodes; k++ )); do
-      # What the lost node's remote process served ended with it.
-      grep -qxF -- "${node_ids[k]}" "${report_dir}/host-loss/lost-node" 2>/dev/null \
-        || acc_close_backings "$(node_run "$k")"
+      acc_close_backings "$(node_run "$k")"
       acc_stop_checked "$(node_stem "$k")-remote"
     done
     [[ -d "${config_dir}" ]] && cp -r "${config_dir}" "${report_dir}/" 2>/dev/null

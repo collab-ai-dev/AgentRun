@@ -108,7 +108,8 @@
 # name, status, seconds, the slot it ran in, its steps failed, unported and skipped, its result),
 # <drill>/ (each drill's own report) and <item>.log. An item's result is the last RESULT line of its
 # log, and its status comes from that line's counts and its exit: FAIL, PARTIAL when nothing failed
-# and a step did not run because AgentRun lacks what it needs, PASS, or SKIP. Exit 0 when no item
+# and a step did not run because AgentRun lacks what it needs, PASS, or SKIP. The row `devices` is
+# no item: it fails where the host has ublk devices of this run left at its end. Exit 0 when no item
 # failed, 1 when any did, 2 on a usage error.
 #
 # Deliberately no `set -e`: an item that fails never stops the run; only a precondition does.
@@ -144,7 +145,7 @@ REG_DRILLS=(
   cell-cloudhv cell-e2b-cloudhv cell-migration-cloudhv
   linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
   aio cell-host-loss cell-lifecycle cell-fault cell-replicas cell-postgres cell-store cell-burst
-  cell-renewals cell-versions
+  cell-renewals cell-versions cell-versions-cloudhv
 )
 # The options of the cell drill that no entry above uses, each with the reason.
 # --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
@@ -162,7 +163,8 @@ drill_planes() {
     cell-warm | cell-join | cell-migration | cell-migration-s3 | cell-migration-held | cell-migration-cloudhv) echo 3 ;;
     cell-migration-mounts | cell-migration-toolkits | cell-mounts) echo 3 ;;
     cell-host-loss) echo 3 ;;
-    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals | cell-versions) echo 2 ;;
+    managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals) echo 2 ;;
+    cell-versions | cell-versions-cloudhv) echo 2 ;;
     cloudhv-driver) echo 0 ;;
     *) echo 1 ;;
   esac
@@ -189,7 +191,7 @@ reg_tag() {
     cell-migration-cloudhv) echo cmc ;;
     cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
     cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;; cell-renewals) echo crn ;;
-    cell-versions) echo cdv ;;
+    cell-versions) echo cdv ;; cell-versions-cloudhv) echo cvc ;;
     *) echo "$1" ;;
   esac
 }
@@ -231,6 +233,10 @@ reg_drills_of() {
       echo linux-kvm linux-kvm-cloudhv native-egress native-epoch cell cell-e2b cell-lifecycle aio ;;
     crates/runtime/mounts/* | crates/runtime/mount-server/*)
       echo cell-mounts cell-migration-mounts cell-migration-toolkits cell-join cell-e2b ;;
+    crates/runtime/node/src/versions/* | crates/runtime/node/src/versions.rs | crates/runtime/node/src/entry/version* \
+      | crates/runtime/node/src/entry/disk_versions.rs | crates/runtime/chains/src/versions/* | crates/runtime/chains/src/versions.rs)
+      # A disk's versions: on one node, and in a cell that loses a node.
+      echo linux-kvm linux-kvm-cloudhv cell-versions cell-versions-cloudhv ;;
     crates/sentry/*) echo sentry sentry-cloudhv ;;
     scripts/acceptance-lib.sh | scripts/acceptance-env.sh | scripts/regression.sh) echo all ;;
     scripts/managed-cell-warm-acceptance.sh) echo cell-warm cell-join cell-mounts ;;
@@ -879,6 +885,7 @@ reg_argv() {
     cell-burst) REG_ARGV+=("${base[@]}" --burst) ;;
     cell-renewals) REG_ARGV+=("${base[@]}" --nodes 2 --tls --renewals 900) ;;
     cell-versions) REG_ARGV+=("${base[@]}" --nodes 2 --disk-versions) ;;
+    cell-versions-cloudhv) REG_ARGV+=("${base[@]}" --nodes 2 --disk-versions "${ch[@]}") ;;
     cell-postgres) REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas) ;;
     cell-store)
       REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas --store-drill
@@ -1144,6 +1151,10 @@ reg_wait() { # <pid...>: waits for each, through signals
 # ----------------------------------------------------------------------------------------------
 # The phases.
 
+# The host's ublk devices before the first item: what is new after the last one is this run's.
+acc_ublk_devices > "${run}/ublk-before.tsv"
+began_s="$(date +%s)"
+
 # First, alone: the authoritative single-node populations, and the burst.
 for item in "${selected[@]}"; do
   reg_alone "${item}" || continue
@@ -1191,6 +1202,16 @@ elif (( suites == 0 )) && [[ "${drills}" == all ]]; then
   reg_record suites SKIP 0 - "not asked for (--suites)"
 fi
 
+# A device that a killed process served outlives it, and holds the memory of its queues until the
+# host starts again. No item runs any more, so one that nobody holds is left behind.
+acc_ublk_devices > "${report_dir}/ublk-after.tsv"
+left_devices="$(acc_ublk_left "${run}/ublk-before.tsv" "${began_s}" "${report_dir}/ublk-after.tsv" 2>/dev/null | tr '\n' ' ')"
+if [[ -n "${left_devices}" ]]; then
+  reg_record devices FAIL 0 - "the host keeps ublk devices that this run made: ${left_devices}(ublk-after.tsv)"
+else
+  reg_record devices PASS 0 - "no ublk device of this run is left on the host"
+fi
+
 # An item a termination kept from running is a failed one, not a missing row.
 for item in "${selected[@]}"; do
   [[ -f "${run}/rows/${item}" ]] || reg_record "${item}" FAIL 0 - "terminated before it ran"
@@ -1199,7 +1220,7 @@ done
 # The verdict table, in the order of the list, and the RESULT line.
 {
   printf '# name\tstatus\tseconds\tslot\tfailed\tunported\tskipped\tresult\n'
-  for item in "${REG_DRILLS[@]}" ci suites; do
+  for item in "${REG_DRILLS[@]}" ci suites devices; do
     [[ -f "${run}/rows/${item}" ]] && cat "${run}/rows/${item}"
   done
 } > "${tsv}.tmp" && mv "${tsv}.tmp" "${tsv}"
