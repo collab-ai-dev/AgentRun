@@ -7,7 +7,7 @@ use agentrun_node_store::{SandboxEntry, SandboxRecord};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Core, DiskVersionsSection, VersionedDisk};
-use crate::entry::version_imports::Wanted;
+use crate::entry::version_imports::{DurableVersion, Wanted};
 use crate::entry::{ExpiryAction, LifecyclePolicy, StartOptions};
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 
@@ -129,9 +129,9 @@ pub(crate) fn check_boot<D: Driver + 'static>(
     let origin = data
         .and_then(|mount| mount.scratch())
         .and_then(|disk| Some((disk.from_version?, disk.size_bytes)));
-    let origin_document = origin
-        .and_then(|(version, _)| options.durable_of(version))
-        .map(|durable| durable.document.clone());
+    let durable = origin.and_then(|(version, _)| options.durable_of(version));
+    let origin_document = durable.map(|durable| durable.document.clone());
+    let origin_document_bytes = durable.and_then(DurableVersion::document_bytes);
     if let Some((version, size_bytes)) = origin {
         let wanted = Wanted {
             version,
@@ -163,6 +163,7 @@ pub(crate) fn check_boot<D: Driver + 'static>(
                 size_bytes: mount.scratch()?.size_bytes,
                 origin: mount.scratch()?.from_version,
                 origin_document,
+                origin_document_bytes,
             })
         }),
         root,

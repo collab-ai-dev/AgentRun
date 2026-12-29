@@ -511,7 +511,7 @@ asks for it is `409`.
 
 **What is stored.** One compressed layer with the bytes that the version adds to the durable version under it, and a
 chain document that names every layer from the oldest on. The first durable version of a store is one layer of the whole
-disk. Fifteen layers of one level on top of a chain and the new one become one layer of the next level, so a chain
+disk, unless its disk began as a version that the origin has ([below](#the-first-durable-version-of-a-clone)). Fifteen layers of one level on top of a chain and the new one become one layer of the next level, so a chain
 grows with the logarithm of the versions. It begins anew, with one layer of the whole disk, when it would be deeper
 than a chain may be, when its layers together would hold more than twice what the disk holds, or when a layer of the
 version under it is not at the origin any more. A chain has no base of its own: what no layer has reads as zero.
@@ -559,6 +559,22 @@ upload or a kept document names, the staged ones first. A document that cannot b
 collector takes nothing then, and `agentrun_disk_version_documents_unreadable` is above 0
 ([operations/runbooks.md](../../operations/runbooks.md#a-document-of-a-disk-version-cannot-be-read)).
 
+### The first durable version of a clone
+
+The origin has most of a clone's disk already where the version it began as is durable, or one under that. When the
+first upload of the clone has its turn, and not at its start, the node looks for it:
+
+| The disk began as | Found by | Then |
+|---|---|---|
+| A version whose store is on this node | The first file of the clone's chain, from the newest down, that is the newest file of a durable version of the source's store, or of its last upload. A file's name stands for one content in every store | The document and the block sets are linked into the clone's store, and its `uploaded.json` names them |
+| An import from the origin | The import's file, which has its name from the document | The document is read from the origin once more. Which blocks its layers have nobody here knows, so none of them is joined with a later one |
+
+The upload then goes over that chain: it sends what the clone wrote, as one layer. Both store locks are held for the
+links, the source's first; that is the one place where two are. The objects are claimed until the clone's store names
+the document. A clone that never makes a version durable claims nothing at the origin and costs its start nothing.
+Where the chain is not found (the source dropped the version, or ended, or a fold took the file in), and where
+anything fails, the upload is of the whole disk. That costs bandwidth and nothing else.
+
 ## A start where the files are not
 
 A data disk may begin as a version whose files this node has not, where the create brings the version's record
@@ -591,7 +607,8 @@ there at its start is moved aside before the first start is admitted, and remove
 what such a file has.
 
 A disk that began with an import is a disk like any other. It keeps versions, no fold for garbage copies the file it
-began with, and its first durable version is one layer of the whole disk, as the first one of every store is.
+began with, and its first durable version goes over the chain that the import came from
+([above](#the-first-durable-version-of-a-clone)).
 
 ## What the cell is told
 

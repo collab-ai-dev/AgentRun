@@ -49,6 +49,15 @@ pub struct DurableVersion {
     pub objects: Vec<DurableObject>,
 }
 
+impl DurableVersion {
+    /// The size of its chain document, where its record names the document.
+    pub(crate) fn document_bytes(&self) -> Option<u64> {
+        (self.objects.iter())
+            .find(|object| object.name == self.document)
+            .map(|object| object.bytes)
+    }
+}
+
 /// One object of a durable version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DurableObject {
@@ -626,4 +635,4 @@ pub(crate) fn base_under<D: Driver + 'static>(
 
 #[cfg(test)]
 #[path = "version_imports.test.rs"]
-mod tests;
+pub(crate) mod tests;

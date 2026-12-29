@@ -245,6 +245,9 @@ impl<D: Driver + 'static> Engine<D> {
                 return Some(now_ms().saturating_add(AFTER_A_FAULT_MS));
             }
         };
+        if !work.state.is_staged() {
+            self.go_over_what_it_began_as(sandbox, &store);
+        }
         let turned = work.state.turn(&store, &up);
         drop(store);
         self.note_turn(sandbox, &turned);

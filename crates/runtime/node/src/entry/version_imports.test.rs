@@ -31,16 +31,16 @@ fn node(far: &Arc<Far>, data_dirs: &[PathBuf]) -> (tempfile::TempDir, FakeNode) 
 
 /// A node whose sandbox made a version durable, and another node that reads the same origin and
 /// has no file of it.
-struct Bed {
+pub(crate) struct Bed {
     _dirs: Vec<tempfile::TempDir>,
-    source: FakeNode,
-    id: SandboxId,
-    far: Arc<Far>,
-    here: FakeNode,
+    pub(crate) source: FakeNode,
+    pub(crate) id: SandboxId,
+    pub(crate) far: Arc<Far>,
+    pub(crate) here: FakeNode,
 }
 
 impl Bed {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let far = Arc::new(Far::default());
         let (first, source) = node(&far, &[]);
         let id = sandbox();
@@ -60,12 +60,12 @@ impl Bed {
         }
     }
 
-    fn durable(&self) -> VersionView {
+    pub(crate) fn durable(&self) -> VersionView {
         make_durable(&self.source, self.id)
     }
 
     /// What the control store answers of `version`; the other node's origin has its objects.
-    fn record(&self, version: &VersionView) -> DurableVersion {
+    pub(crate) fn record(&self, version: &VersionView) -> DurableVersion {
         let recorded = self.far.records.lock()[&version.id].clone();
         let objects = self.far.objects.lock();
         let place = self.here.dir.path().join("origin");
@@ -91,7 +91,7 @@ impl Bed {
         }
     }
 
-    fn fetches(&self) -> u64 {
+    pub(crate) fn fetches(&self) -> u64 {
         self.here.remote.fetches.load(Ordering::SeqCst)
     }
 
@@ -110,7 +110,7 @@ impl Bed {
 }
 
 /// A durable version of what the guest of `id` has written.
-fn make_durable(node: &FakeNode, id: SandboxId) -> VersionView {
+pub(crate) fn make_durable(node: &FakeNode, id: SandboxId) -> VersionView {
     let mut asked = take(mutation());
     asked.durable = true;
     let version = node.engine().take_disk_version(id, asked).unwrap();
@@ -133,7 +133,7 @@ fn options(disk: Declaration, durable: Option<DurableVersion>) -> StartOptions {
 
 /// Starts a sandbox from `version` as a placed start does: it asks what it lacks first, and
 /// waits for that.
-fn start(
+pub(crate) fn start(
     node: &FakeNode,
     version: DiskVersionId,
     durable: Option<DurableVersion>,

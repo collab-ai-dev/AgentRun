@@ -306,6 +306,11 @@ impl UploadState {
         self.schedule.wake_at(now_ms)
     }
 
+    /// Whether a version is encoded and on its way.
+    pub(crate) fn is_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
     /// The turn of `version` failed, for the tests of who keeps this; answers the next one.
     #[cfg(test)]
     pub(crate) fn fail_for_test(

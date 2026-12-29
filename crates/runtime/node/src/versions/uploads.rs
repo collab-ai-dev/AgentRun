@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use super::error::{ChainSnafu, InvalidSnafu, NotFoundSnafu, RecordSnafu, Result};
-use super::record::{Disk, Durability, DurableChain, UploadRefused, VersionRecord};
+use super::record::{Disk, Durability, DurableChain, UploadRefused, VersionRecord, document_name};
 use super::store::VersionStore;
 
 /// The chain that the last upload of the data disk left at the origin.
@@ -94,6 +94,91 @@ impl VersionStore {
     /// The chain that the last upload left at the origin.
     pub fn uploaded(&self) -> Option<&Uploaded> {
         self.uploaded.as_ref()
+    }
+
+    /// The files that the oldest version which waits stands on, newest first, where no upload of
+    /// this store came before it; none where one did, and where nothing waits.
+    pub(crate) fn first_to_go_over(&self) -> Result<Vec<String>> {
+        let waits = self.versions.iter().find(|version| version.uploading());
+        let Some(cut) = waits.and_then(|version| version.cuts.get(&Disk::Data)) else {
+            return Ok(Vec::new());
+        };
+        if self.uploaded.is_some() {
+            return Ok(Vec::new());
+        }
+        let chain = DiskChain::from_head(self.dir.path(), &cut.head).context(ChainSnafu {
+            what: "walk the chain of an upload",
+        })?;
+        Ok(chain
+            .sealed()
+            .iter()
+            .map(|delta| delta.name.clone())
+            .collect())
+    }
+
+    /// The first of `names` that is the newest file of a version of this store which the origin
+    /// has, and what it has of it.
+    pub(crate) fn durable_under(&self, names: &[String]) -> Option<Uploaded> {
+        let of_version = |name: &String| {
+            self.versions.iter().rev().find_map(|version| {
+                let head = &version.cuts.get(&Disk::Data)?.head;
+                match &version.durability {
+                    Durability::Durable { chain } if head == name && !chain.layers.is_empty() => {
+                        Some(chain)
+                    }
+                    _ => None,
+                }
+            })
+        };
+        let of_last = |name: &String| {
+            (self.uploaded.as_ref())
+                .filter(|uploaded| uploaded.head.as_ref() == Some(name))
+                .map(|uploaded| &uploaded.chain)
+        };
+        names.iter().find_map(|name| {
+            let chain = of_version(name).or_else(|| of_last(name))?;
+            Some(Uploaded {
+                head: Some(name.clone()),
+                chain: chain.clone(),
+            })
+        })
+    }
+
+    /// Lets the next upload go over `found`, whose newest file this store has and whose document
+    /// and block sets lie in `from`. `false` where an upload of this store came before, and where
+    /// a fold took that file in meanwhile.
+    pub(crate) fn go_over(&mut self, found: Uploaded, from: &Path) -> Result<bool> {
+        let Some(head) = (found.head.clone()).filter(|head| self.counted.files.contains_key(head))
+        else {
+            return Ok(false);
+        };
+        if self.uploaded.is_some() {
+            return Ok(false);
+        }
+        let taken = self.take_chain_over(&found, from);
+        if taken.is_err() {
+            // What was linked is reached by nothing: it goes.
+            self.rebuild()?;
+        } else {
+            self.counted.add_head(&head, Vec::new());
+            self.uploaded = Some(found);
+        }
+        taken.map(|()| true)
+    }
+
+    fn take_chain_over(&self, found: &Uploaded, from: &Path) -> Result<()> {
+        let document = document_name(&found.chain.document);
+        for name in found.chain.files() {
+            let path = from.join(&name);
+            // A block set that is not there costs a join; the document has to be.
+            if self.dir.holds(&name) || (name != document && !path.exists()) {
+                continue;
+            }
+            link_or_copy(&path, &self.dir.file(&name)).context(ChainSnafu {
+                what: "take over the chain that a clone began as",
+            })?;
+        }
+        self.put_uploaded(found)
     }
 
     /// The versions that wait for the origin, oldest first. One past its end time waits no more.
