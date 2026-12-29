@@ -7,6 +7,9 @@
 //! and that each clone has the mark of its version; that the host was busy is told and is no
 //! failure here.
 //!
+//! A node sells the whole size of each disk, so the directory of the run needs 40 GiB free, of
+//! which the default flags write less than 2.
+//!
 //! Environment, defaults in brackets:
 //!
 //! - `AGENTRUN_ACCEPTANCE_VERSIONS_IO`, `…_VERSIONS_START`: the flags of the two parts, separated
