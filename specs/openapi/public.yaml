@@ -1293,7 +1293,7 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
   /v1/disk-version-usage:
     get:
-      operationId: getDiskVersionUsage
+      operationId: listDiskVersionUsage
       summary: What the tenant's disk versions take, a page of sandboxes at a time
       description: |
         An estimate for the tenant's own planning, and no measure for a bill: a node measures now and then, and what changed between two measurements is not in it. `held_mib_seconds` and `dropped_versions` never go down.

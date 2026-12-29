@@ -128,7 +128,7 @@ pub const PUBLIC: &[Row] = &[
     row("getDiskVersion",               GET,    TENANT_VERSION,                                               "",         Group::Read,   body::SMALL),
     row("amendTenantDiskVersion",       PATCH,  TENANT_VERSION,                                               "",         Group::Mutate, body::SMALL),
     row("deleteTenantDiskVersion",      DELETE, TENANT_VERSION,                                               "",         Group::Delete, body::SMALL),
-    row("getDiskVersionUsage",          GET,    "/v1/disk-version-usage",                                     "",         Group::List,   body::SMALL),
+    row("listDiskVersionUsage",         GET,    "/v1/disk-version-usage",                                     "",         Group::List,   body::SMALL),
     row("issueConnectTicket",           POST,   "/v1/sandboxes/{id}/connect",                                 "",         Group::Ticket, body::SMALL),
     row("issueIngressTicket",           POST,   "/v1/sandboxes/{id}/ingress",                                 "",         Group::Ticket, body::SMALL),
     row("issuePortTicket",              POST,   "/v1/sandboxes/{id}/ports/{port}/ticket",                     "",         Group::Ticket, body::SMALL),

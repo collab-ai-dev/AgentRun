@@ -7,7 +7,7 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use agentrun_identity::TenantId;
+use agentrun_identity::{ObjectDigest, TenantId};
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
 use support::contract::{Operation, filled, operations, sample, sample_body};
@@ -21,6 +21,7 @@ const HOST: &str = "tools.example.com";
 struct Things {
     owner: TenantId,
     sandbox: [String; 2],
+    disk_version: [String; 2],
     operation: [String; 2],
     snapshot: [String; 2],
     toolkit: [String; 2],
@@ -39,6 +40,26 @@ fn near(id: &str) -> String {
     format!("{head}{}", if last == "0" { "1" } else { "0" })
 }
 
+/// A disk version of `sandbox`, of which its node, the first one, has told the cell. It holds
+/// nothing yet, so its usage is the same at every look.
+async fn disk_version(cell: &Cell, sandbox: &str) -> String {
+    let id = format!("dv1-{sandbox}-0190f1e2d3c47a5b8c6d7e8f90a1b2c4");
+    let version = json!({
+        "id": id, "sequence": 0, "taken_at_ms": 1_000, "data_disk_bytes": 1 << 30,
+        "labels": {}, "keep": false, "durability": "local",
+    });
+    let digest = ObjectDigest::of_bytes(id.as_bytes());
+    let report = json!({"disks": [{
+        "sandbox_id": sandbox, "digest": digest, "size_bytes": 1 << 30, "held_bytes": 0,
+        "versions": [version],
+    }]});
+    let token = Some(cell.nodes[0].identity_token.as_str());
+    let path = "/internal/v1/disk-versions:report";
+    let reply = cell.call(Method::POST, path, token, Some(report)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    id
+}
+
 /// Tenant acme with one of everything.
 async fn things(cell: &Cell) -> Things {
     let owner = cell.tenant();
@@ -53,7 +74,9 @@ async fn things(cell: &Cell) -> Things {
         revision: 1,
     };
     let snapshot = ready_checkpoint(&cell.store, owner, of).await;
+    cell.placer.push(Script::Ready { on: 0 });
     let sandbox = cell.create().await.to_string();
+    let disk_version = disk_version(cell, &sandbox).await;
     let own = async |method: Method, path: &str, body: Value| {
         let named = [("idempotency-key", "own")];
         let reply = cell
@@ -81,6 +104,7 @@ async fn things(cell: &Cell) -> Things {
     Things {
         owner,
         sandbox: [sandbox, absent],
+        disk_version: [disk_version, sample("DiskVersionId", owner.as_str())],
         operation: [operation.clone(), near(&operation)],
         snapshot: [snapshot.clone(), near(&snapshot)],
         toolkit: [toolkit.clone(), near(&toolkit)],
@@ -91,10 +115,11 @@ async fn things(cell: &Cell) -> Things {
 }
 
 impl Things {
-    /// The object that the parameter `name` of `operation` names, and one that nobody has; none
+    /// The object that the parameter `name` of `operation`, an `of`, names, and one that nobody has; none
     /// for a parameter that is no object's name.
-    fn named(&self, operation: &Operation, name: &str) -> Option<&[String; 2]> {
+    fn named(&self, operation: &Operation, name: &str, of: &str) -> Option<&[String; 2]> {
         Some(match name {
+            _ if of == "DiskVersionId" => &self.disk_version,
             "id" if operation.path.starts_with("/v1/operations/") => &self.operation,
             "id" | "sandbox_id" => &self.sandbox,
             "operation_id" => &self.operation,
@@ -113,8 +138,8 @@ impl Things {
     fn path(&self, operation: &Operation, absent: usize) -> Option<String> {
         let mut path = operation.path.clone();
         let mut names = false;
-        for (name, _) in &operation.parameters {
-            if let Some(object) = self.named(operation, name) {
+        for (name, of) in &operation.parameters {
+            if let Some(object) = self.named(operation, name, of) {
                 path = path.replace(&format!("{{{name}}}"), &object[absent]);
                 names = true;
             }
@@ -162,6 +187,8 @@ impl Things {
     fn same_words(&self, body: &Value) -> Value {
         let mut words = body.to_string();
         for named in [
+            // Its ID has the sandbox's in it.
+            &self.disk_version,
             &self.sandbox,
             &self.operation,
             &self.snapshot,
@@ -271,6 +298,15 @@ async fn another_tenant_s_object_answers_as_one_that_nobody_has_on_every_route()
         }
     }
     assert!(asked.len() > 40, "{asked:?}");
+    for name in [
+        "getDiskVersion",
+        "amendDiskVersion",
+        "deleteDiskVersion",
+        "amendTenantDiskVersion",
+        "deleteTenantDiskVersion",
+    ] {
+        assert!(asked.contains(name), "{name}: {asked:?}");
+    }
     assert_eq!(view(&cell, &things).await, before);
 }
 
@@ -353,5 +389,5 @@ async fn a_list_names_nothing_of_another_tenant() {
             assert!(!holds(&reply.body), "{path}: {}", reply.body);
         }
     }
-    assert_eq!(asked, 6);
+    assert_eq!(asked, 8);
 }
