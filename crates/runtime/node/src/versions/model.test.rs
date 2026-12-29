@@ -1,6 +1,7 @@
 //! The model of the version store: the real copy-on-write engine over small disks, a random
 //! series of writes, takes, deletes, clones, restarts and pauses, and beside it a plain array
-//! of bytes for each disk, each version and each clone. A failure prints its seed.
+//! of bytes for each disk, each version and each clone. Versions of the data disk go to an
+//! origin too, whose copy is read by one that has nothing of the node. A failure prints its seed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -20,7 +21,8 @@ use parking_lot::Mutex;
 use super::compact::{Placement, compact};
 use super::record::Disk;
 use super::store::{Policy, Take, TakeCut, VersionStore, unlink};
-use super::testing::{BLOCK, Engine, deltas, new_id, sandbox};
+use super::testing::{BLOCK, Engine, Far, Says, deltas, new_id, sandbox};
+use super::turn::{Ended, SendRefused, UploadState};
 
 const BLOCKS: u64 = 512;
 const DISK: usize = (BLOCKS * BLOCK) as usize;
@@ -83,6 +85,9 @@ struct Stats {
     opened: usize,
     paused: usize,
     compared: usize,
+    uploaded: usize,
+    joined: usize,
+    let_go: usize,
 }
 
 impl std::ops::AddAssign<&Stats> for Stats {
@@ -97,6 +102,9 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.opened += other.opened;
         self.paused += other.paused;
         self.compared += other.compared;
+        self.uploaded += other.uploaded;
+        self.joined += other.joined;
+        self.let_go += other.let_go;
     }
 }
 
@@ -155,6 +163,10 @@ struct Model {
     versions: BTreeMap<DiskVersionId, BTreeMap<Disk, Vec<u8>>>,
     started: Vec<Started>,
     sequences: BTreeSet<u64>,
+    far: Far,
+    uploads: UploadState,
+    /// What the versions at the origin hold, those too that their node has dropped.
+    safe: BTreeMap<DiskVersionId, Vec<u8>>,
     fault: Fault,
     stats: Stats,
 }
@@ -226,6 +238,9 @@ impl Model {
             versions: BTreeMap::new(),
             started: Vec::new(),
             sequences: BTreeSet::new(),
+            far: Far::default(),
+            uploads: UploadState::default(),
+            safe: BTreeMap::new(),
             fault,
             stats: Stats::default(),
         }
@@ -306,7 +321,10 @@ impl Model {
             labels: BTreeMap::new(),
             keep: self.rng.one_in(40),
             expires_at_ms: None,
-            durable: false,
+            durable: places
+                .iter()
+                .all(|place| self.sides[*place].disk == Disk::Data)
+                && self.rng.one_in(6),
             now_ms: self.step,
         };
         let record = self.store.lock().take(&take).unwrap();
@@ -338,6 +356,57 @@ impl Model {
         unlink(gone);
         self.versions.remove(&id);
         self.stats.deleted += 1;
+    }
+
+    /// One turn of the uploads, which may meet a cell or an origin that does not answer. A
+    /// version of the data disk may be asked for later too, when newer ones are safe already.
+    fn upload(&mut self) {
+        if self.rng.one_in(4)
+            && let Some(id) = self.random_version()
+        {
+            let mut store = self.store.lock();
+            let data = store.version(id).is_some_and(|version| {
+                version.cuts.len() == 1 && version.cuts.contains_key(&Disk::Data)
+            });
+            if data {
+                store.request_upload(id).unwrap();
+            }
+        }
+        if self.rng.one_in(6) {
+            let says = if self.rng.one_in(2) {
+                Says::Lost
+            } else {
+                Says::Nothing
+            };
+            self.far.says.lock().push_back(says);
+        }
+        *self.far.away.lock() = self.rng.one_in(6).then(|| SendRefused {
+            operator: false,
+            reason: "away".to_owned(),
+        });
+        let stop = agentrun_publication::Stop::new();
+        let turned = self
+            .far
+            .with(&stop, |up| self.uploads.turn(&self.store, up));
+        if let Some(next) = turned.next_ms {
+            self.far
+                .now_ms
+                .fetch_max(next, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some((id, Some(ended))) = turned.version {
+            assert_eq!(ended, Ended::Durable, "{turned:?}");
+            let bytes = self.versions[&id][&Disk::Data].clone();
+            assert!(self.far.read(id) == bytes, "the version {id} at the origin");
+            assert!(self.far.depth(id) <= 64);
+            self.safe.insert(id, bytes);
+            self.stats.uploaded += 1;
+            let store = self.store.lock();
+            let levels = store.uploaded().map(|uploaded| &uploaded.chain.layers);
+            self.stats.joined += usize::from(
+                levels.is_some_and(|layers| layers.iter().any(|l| (1..255).contains(&l.level))),
+            );
+        }
+        self.far.says.lock().clear();
     }
 
     /// Starts a VM from one disk of a random version, at another place than its source had it.
@@ -403,7 +472,10 @@ impl Model {
         assert_eq!(again.counted(), store.counted(), "the counts after an open");
         assert_eq!(again.next_sequence(), store.next_sequence());
         assert_eq!(again.space().all_bytes, store.space().all_bytes);
+        assert_eq!(again.uploaded(), store.uploaded(), "the last upload");
         *store = again;
+        // What the process knew of its uploads went with it.
+        self.uploads = UploadState::default();
         self.stats.opened += 1;
     }
 
@@ -462,6 +534,7 @@ impl Model {
         assert!(!done.not_placed, "a fold was not placed");
         self.stats.by_rules += done.dropped_by_rules;
         self.stats.for_room += done.dropped_for_room;
+        self.stats.let_go += usize::from(done.let_uploaded_go);
         self.stats.folds += done.folds.len();
         let store = self.store.lock();
         self.versions.retain(|id, _| store.version(*id).is_some());
@@ -501,6 +574,7 @@ impl Model {
         // of their blocks is what the store says.
         let names: Vec<String> = store.counted().files.keys().cloned().collect();
         assert_eq!(deltas(&store), names, "the files of the store");
+        assert_eq!(store.dir().uploading(), store.uploading(), "`upload/`");
         let again = VersionStore::open(&self.root, sandbox(), self.policy, true)
             .unwrap()
             .unwrap();
@@ -538,6 +612,12 @@ impl Model {
             }
         }
         drop(store);
+        for (id, bytes) in &self.safe {
+            assert!(
+                self.far.read(*id) == *bytes,
+                "the version {id} at the origin"
+            );
+        }
         for (place, started) in self.started.iter_mut().enumerate() {
             assert!(
                 started.engine.read_all() == started.bytes,
@@ -572,6 +652,9 @@ impl Model {
             vec![0]
         };
         self.take(&places);
+        if self.rng.one_in(3) {
+            self.upload();
+        }
         if self.rng.one_in(12) {
             self.delete();
         }
@@ -642,6 +725,8 @@ fn one_disk_reads_right_whatever_is_taken_dropped_folded_and_started() {
     assert!(stats.folds > 10, "{stats:?}");
     assert!(stats.deleted > 0 && stats.clones > 0, "{stats:?}");
     assert!(stats.opened > 0 && stats.paused > 0, "{stats:?}");
+    assert!(stats.uploaded > 100 && stats.joined > 0, "{stats:?}");
+    assert!(stats.let_go > 0, "{stats:?}");
 }
 
 #[test]
@@ -657,6 +742,7 @@ fn two_disks_read_right_whichever_of_them_a_version_has() {
         );
     }
     assert!(stats.takes > 400 && stats.folds > 10, "{stats:?}");
+    assert!(stats.uploaded > 20, "{stats:?}");
     assert!(stats.by_rules > 0 && stats.for_room > 0, "{stats:?}");
     assert!(
         stats.clones > 0 && stats.opened > 0 && stats.paused > 0,

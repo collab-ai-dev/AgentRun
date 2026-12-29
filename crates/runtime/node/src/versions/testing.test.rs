@@ -1,9 +1,11 @@
 //! What the tests of the version store share: one drive with the real copy-on-write engine over
 //! a small base, cut by cut, and the takes of its cuts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served};
 use agentrun_chains::versions::{VersionSource, base_identity};
@@ -12,10 +14,15 @@ use agentrun_chains::{
 };
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
 use agentrun_error::BoxError;
-use agentrun_identity::{DiskVersionId, SandboxId, Uuid};
+use agentrun_identity::{CopyId, DiskVersionId, ObjectDigest, SandboxId, Uuid};
+use agentrun_publication::{Compression, Stop};
+use parking_lot::Mutex;
 
-use super::record::Disk;
+use super::record::{Disk, VersionRecord};
 use super::store::{CheckedOut, Policy, Take, TakeCut, VersionStore};
+use super::turn::{
+    CommitAnswer, Room, SendRefused, Uploader, VersionAuthority, VersionCommit, VersionOrigin,
+};
 
 pub(crate) const BLOCK: u64 = 4096;
 
@@ -61,6 +68,15 @@ pub(crate) struct Bench {
 
 pub(crate) fn sandbox() -> SandboxId {
     SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
+}
+
+/// The `n`th version of the sandbox, for a test that needs IDs and no versions.
+pub(crate) fn version_id(n: u8) -> DiskVersionId {
+    let mut bytes = [0u8; 16];
+    bytes[6] = 0x70;
+    bytes[8] = 0x80;
+    bytes[15] = n;
+    DiskVersionId::new(sandbox(), Uuid::from_bytes(bytes))
 }
 
 pub(crate) fn new_id() -> DiskVersionId {
@@ -274,5 +290,206 @@ impl Engine {
         let mut bytes = vec![0u8; self.engine.size() as usize];
         self.engine.read(0, &mut bytes).unwrap();
         bytes
+    }
+}
+
+/// What the control store says to a commit in place of what it would say.
+#[derive(Debug)]
+pub(crate) enum Says {
+    /// Nothing, and the commit was not applied.
+    Nothing,
+    /// Nothing, though the commit was applied.
+    Lost,
+    /// This.
+    Answer(CommitAnswer),
+}
+
+/// A record of a durable version, as the cell has it.
+#[derive(Clone, Debug)]
+pub(crate) struct Recorded {
+    pub(crate) version: VersionRecord,
+    pub(crate) document: ObjectDigest,
+    pub(crate) copies: BTreeMap<String, CopyId>,
+}
+
+/// A cell and its origin, as an upload sees them.
+#[derive(Debug, Default)]
+pub(crate) struct Far {
+    pub(crate) now_ms: AtomicU64,
+    /// The objects at the origin, by their keys.
+    pub(crate) objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// The copies that the control store knows, by their objects' names.
+    pub(crate) present: Mutex<BTreeMap<String, CopyId>>,
+    pub(crate) records: Mutex<BTreeMap<DiskVersionId, Recorded>>,
+    pub(crate) deleted: Mutex<BTreeSet<DiskVersionId>>,
+    /// What the next commits are answered: those with their objects sent, and the questions.
+    pub(crate) says: Mutex<VecDeque<Says>>,
+    pub(crate) says_first: Mutex<VecDeque<CommitAnswer>>,
+    /// Whether the origin answers no send, and why.
+    pub(crate) away: Mutex<Option<SendRefused>>,
+    /// Each commit: whether its objects were sent, and until when it is good.
+    pub(crate) commits: Mutex<Vec<(bool, u64)>>,
+    pub(crate) let_go: Mutex<Vec<String>>,
+    pub(crate) full: Mutex<bool>,
+    /// The bytes that were sent.
+    pub(crate) sent_bytes: AtomicU64,
+}
+
+impl VersionAuthority for Far {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn commit(&self, commit: &VersionCommit<'_>) -> Result<CommitAnswer, BoxError> {
+        self.commits.lock().push((commit.sent, commit.not_after_ms));
+        let nothing = || {
+            BoxError::new(crate::error::EngineError::invalid(
+                "the cell does not answer",
+            ))
+        };
+        if commit.sent {
+            match self.says.lock().pop_front() {
+                Some(Says::Nothing) => return Err(nothing()),
+                Some(Says::Answer(answer)) => return Ok(answer),
+                Some(Says::Lost) => {
+                    self.apply(commit);
+                    return Err(nothing());
+                }
+                None => {}
+            }
+        } else if let Some(answer) = self.says_first.lock().pop_front() {
+            return Ok(answer);
+        }
+        Ok(self.apply(commit))
+    }
+
+    fn present(
+        &self,
+        names: &[agentrun_artifact_format::ObjectName],
+    ) -> Result<Vec<Option<CopyId>>, BoxError> {
+        let present = self.present.lock();
+        Ok(names
+            .iter()
+            .map(|name| present.get(&name.to_string()).copied())
+            .collect())
+    }
+}
+
+impl Far {
+    fn apply(&self, commit: &VersionCommit<'_>) -> CommitAnswer {
+        let id = commit.version.id;
+        if self.deleted.lock().contains(&id) {
+            return CommitAnswer::Deleted;
+        }
+        let mut records = self.records.lock();
+        if let Some(recorded) = records.get(&id) {
+            return CommitAnswer::Committed {
+                document: recorded.document,
+            };
+        }
+        assert_eq!(commit.objects.len(), {
+            let names: BTreeSet<String> =
+                commit.objects.iter().map(|o| o.name.to_string()).collect();
+            names.len()
+        });
+        if !commit.sent {
+            assert!(commit.objects.iter().all(|o| o.copy.is_none() && !o.new));
+            return CommitAnswer::Fits;
+        }
+        let mut copies = BTreeMap::new();
+        let mut present = self.present.lock();
+        for object in &commit.objects {
+            let copy = object.copy.expect("a sent object names its copy");
+            let name = object.name.to_string();
+            let key = format!("objects/{name}.{copy}");
+            let bytes = self.objects.lock().get(&key).map(Vec::len);
+            assert_eq!(bytes, Some(object.bytes as usize), "{name} was sent");
+            assert_eq!(object.new, present.get(&name) != Some(&copy), "{name}");
+            present.insert(name.clone(), copy);
+            copies.insert(name, copy);
+        }
+        records.insert(
+            id,
+            Recorded {
+                version: commit.version.clone(),
+                document: commit.document,
+                copies,
+            },
+        );
+        CommitAnswer::Committed {
+            document: commit.document,
+        }
+    }
+
+    /// The disk of a recorded version, read by one that has nothing of its node.
+    pub(crate) fn read(&self, id: DiskVersionId) -> Vec<u8> {
+        let recorded = self.records.lock()[&id].clone();
+        let objects = self.objects.lock();
+        let fetch = |name: &str| {
+            let copy = recorded.copies.get(name);
+            let copy = copy.unwrap_or_else(|| panic!("the record of {id} holds no {name}"));
+            objects[&format!("objects/{name}.{copy}")].clone()
+        };
+        let document = fetch(&recorded.document.to_string());
+        let document = agentrun_artifact_format::DiskChainDocument::decode(&document).unwrap();
+        let layers: Vec<Vec<u8>> = document
+            .lowers
+            .iter()
+            .map(|layer| fetch(&layer.name.to_string()))
+            .collect();
+        let reader = agentrun_layer_codec::ChainReader::open(&document, layers).unwrap();
+        let mut bytes = vec![0u8; document.virtual_size as usize];
+        let mut scratch = agentrun_layer_codec::ReadScratch::new();
+        reader.read(0, &mut bytes, &mut scratch).unwrap();
+        bytes
+    }
+
+    /// The layers of the chain that the record of `id` names.
+    pub(crate) fn depth(&self, id: DiskVersionId) -> usize {
+        self.records.lock()[&id].copies.len() - 1
+    }
+
+    /// Runs `turn` with what a node's uploads have.
+    pub(crate) fn with<T>(&self, stop: &Stop, turn: impl FnOnce(&Uploader<'_>) -> T) -> T {
+        turn(&Uploader {
+            cell: self,
+            origin: self,
+            room: self,
+            now_ms: &|| self.now_ms.load(Ordering::SeqCst),
+            producer: "agentrun-test 1",
+            compression: Compression::Lz4,
+            stop,
+        })
+    }
+}
+
+impl VersionOrigin for Far {
+    fn send(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        _digest: &str,
+        _bound: Duration,
+    ) -> Result<(), SendRefused> {
+        if let Some(refused) = self.away.lock().clone() {
+            return Err(refused);
+        }
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        self.sent_bytes.fetch_add(size, Ordering::SeqCst);
+        assert!(self.objects.lock().insert(key.to_owned(), bytes).is_none());
+        Ok(())
+    }
+
+    fn let_go(&self, keys: &[String]) {
+        self.let_go.lock().extend_from_slice(keys);
+    }
+}
+
+impl Room for Far {
+    fn hold<'a>(&'a self, dir: &Path, _bytes: u64) -> Option<Box<dyn std::fmt::Debug + 'a>> {
+        assert!(dir.is_dir());
+        (!*self.full.lock()).then(|| Box::new(()) as _)
     }
 }

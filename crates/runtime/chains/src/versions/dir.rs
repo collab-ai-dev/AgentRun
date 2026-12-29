@@ -283,6 +283,32 @@ impl VersionsDir {
         })
     }
 
+    /// The bytes of the small file `name`, or `None` where the store has none.
+    pub fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.file(name);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context(IoSnafu {
+                op: "read a file of a version store",
+                path: &path,
+            }),
+        }
+    }
+
+    /// Writes the small file `name`, by a rename.
+    pub fn put_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        check_name(name)?;
+        let staged = self.file(&temporary_name(name, "put"));
+        fs::write(&staged, bytes).context(IoSnafu {
+            op: "write a file of a version store",
+            path: &staged,
+        })?;
+        rename(&staged, &self.file(name)).inspect_err(|_| {
+            let _ = fs::remove_file(&staged);
+        })
+    }
+
     /// Makes `upload/`, before the record of a version that is to be durable.
     pub fn open_upload(&self) -> Result<PathBuf> {
         let path = self.file(UPLOAD_DIR);

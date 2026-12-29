@@ -63,7 +63,7 @@ fn a_durable_record_names_its_document_and_its_layers() {
                 document: "sha256:aa".to_owned(),
                 layers: vec![DurableLayer {
                     level: 0,
-                    blocks: "sha256:bb".to_owned(),
+                    blocks: Some("sha256:bb".to_owned()),
                 }],
             },
         },

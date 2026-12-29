@@ -19,6 +19,7 @@ use super::error::{
     ChainSnafu, HeadKnownSnafu, InvalidSnafu, KnownSnafu, NotFoundSnafu, OverSnafu, OverWhy, Result,
 };
 use super::record::{CutRecord, Disk, Durability, VersionRecord};
+use super::uploads::Uploaded;
 
 /// What a sandbox lets its versions take, and which of them its rules hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,15 +155,15 @@ impl CheckedOut {
 #[derive(Debug)]
 pub struct VersionStore {
     root: DeltaRoot,
-    dir: VersionsDir,
+    pub(super) dir: VersionsDir,
     sandbox: SandboxId,
     policy: Policy,
     /// The records, oldest first.
-    versions: Vec<VersionRecord>,
+    pub(super) versions: Vec<VersionRecord>,
     /// The first sequence number that no version ever had.
     next: u64,
-    counted: Counted,
-    bases: BTreeMap<Disk, DiskBase>,
+    pub(super) counted: Counted,
+    pub(super) bases: BTreeMap<Disk, DiskBase>,
     inherited: BTreeMap<Disk, Vec<u64>>,
     /// What the map of a file owns as data and as zeros, by its inode: read once for each file.
     maps: AHashMap<u64, (u64, u64)>,
@@ -173,6 +174,10 @@ pub struct VersionStore {
     present_bytes: u64,
     /// What holds the space, where the last compaction ended over it.
     over: Option<OverWhy>,
+    /// The chain that the next upload of the data disk goes over.
+    pub(super) uploaded: Option<Uploaded>,
+    /// The versions whose commit is on its way to the control store, or was never answered.
+    pub(super) committing: Vec<DiskVersionId>,
     /// What left the store and waits to be unlinked with no lock held.
     gone: Vec<PathBuf>,
 }
@@ -210,6 +215,8 @@ impl VersionStore {
             newest_cut: BTreeMap::new(),
             present_bytes: 0,
             over: None,
+            uploaded: None,
+            committing: Vec::new(),
             gone: Vec::new(),
         };
         store.rebuild()?;
@@ -266,8 +273,13 @@ impl VersionStore {
             heads.extend(version.cuts.values().map(|cut| cut.head.clone()));
             if let Durability::Durable { chain } = &version.durability {
                 kept.push(format!("{}.document", chain.document));
-                kept.extend(chain.layers.iter().map(|l| format!("{}.blocks", l.blocks)));
+                kept.extend(chain.files());
             }
+        }
+        self.uploaded = self.read_uploaded()?;
+        if let Some(uploaded) = &self.uploaded {
+            kept.extend(uploaded.chain.files());
+            heads.extend(uploaded.head.clone());
         }
         self.counted = count_store(&self.dir, &heads, &kept).context(ChainSnafu {
             what: "count its files",
@@ -540,6 +552,12 @@ impl VersionStore {
         record.id = old.id;
         record.sequence = old.sequence;
         record.cuts = old.cuts.clone();
+        if record.uploading() && !old.uploading() {
+            // Before the record: the cleanup of an ended sandbox looks at the directory alone.
+            self.dir.open_upload().context(ChainSnafu {
+                what: "open its upload directory",
+            })?;
+        }
         self.dir
             .write_record(record.sequence, &record.encode()?)
             .context(ChainSnafu {
@@ -573,13 +591,14 @@ impl VersionStore {
         for cut in record.cuts.values() {
             freed.extend(release_head(&mut self.counted, &cut.head));
         }
+        freed.extend(self.left_by_upload(&record));
         self.out(&freed)?;
         Ok(record)
     }
 
     /// Takes `names` out of the store: renamed into `merging/`, to be unlinked by whoever
     /// drains them. An inherited file's number leaves its list before its last name can go.
-    fn out(&mut self, names: &[String]) -> Result<()> {
+    pub(super) fn out(&mut self, names: &[String]) -> Result<()> {
         let gone = take_out(&self.root, &self.dir, names).context(ChainSnafu {
             what: "take files out",
         })?;

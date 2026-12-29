@@ -52,8 +52,10 @@ pub struct CutRecord {
 pub struct DurableLayer {
     /// Its fold level.
     pub level: u8,
-    /// Which blocks it owns, by the name of its block set.
-    pub blocks: String,
+    /// Which blocks it owns, by the name of its block set; absent where this node did not
+    /// encode it and cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<String>,
 }
 
 /// The chain of a durable version at the origin.
@@ -66,6 +68,30 @@ pub struct DurableChain {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<DurableLayer>,
 }
+
+impl DurableChain {
+    /// The names of the files that a store keeps of it: its document, and the block set of each
+    /// layer that has one.
+    pub fn files(&self) -> Vec<String> {
+        let sets = self.layers.iter().filter_map(|layer| layer.blocks.as_ref());
+        std::iter::once(document_name(&self.document))
+            .chain(sets.map(|blocks| blocks_name(blocks)))
+            .collect()
+    }
+}
+
+/// The file name of the document `document`, a digest, in a store.
+pub fn document_name(document: &str) -> String {
+    format!("{document}{DOCUMENT_SUFFIX}")
+}
+
+/// The file name of the block set `blocks`, a digest, in a store.
+pub fn blocks_name(blocks: &str) -> String {
+    format!("{blocks}.blocks")
+}
+
+/// What the name of a chain document ends with in a store.
+pub const DOCUMENT_SUFFIX: &str = ".document";
 
 /// Where a version is kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

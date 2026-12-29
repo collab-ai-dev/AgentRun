@@ -65,6 +65,8 @@ pub struct Compaction {
     pub dropped_by_rules: usize,
     /// The versions that went for room.
     pub dropped_for_room: usize,
+    /// Whether the files of the version that was sent last went for room.
+    pub let_uploaded_go: bool,
     /// The folds that were placed, in order.
     pub folds: Vec<(Disk, FoldWhy)>,
     /// The blocks the folds copied.
@@ -172,6 +174,16 @@ fn make_room<P: Placement>(
                 return Ok(false);
             }
             Step::Nothing => {}
+        }
+        // A help for the next upload is no promise: it goes before a version does.
+        let (let_go, gone) = {
+            let mut store = store.lock();
+            (store.let_uploaded_go()?, store.drain_gone())
+        };
+        unlink(gone);
+        if let_go {
+            done.let_uploaded_go = true;
+            continue;
         }
         let (dropped, gone) = {
             let mut store = store.lock();
