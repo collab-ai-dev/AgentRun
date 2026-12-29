@@ -1574,6 +1574,25 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ArchiveCommitAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions:commit:
+    post:
+      operationId: postInternalDiskVersionsCommit
+      summary: Ask whether a disk version would be recorded, and record one whose objects are at the origin
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-callers: [node]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionCommitRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionCommitAnswer"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/archives:handoff:
     post:
       operationId: postInternalArchivesHandoff
@@ -1978,6 +1997,115 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/StoreHandoffAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/commits:
+    post:
+      operationId: postInternalDiskVersionsCommits
+      summary: Apply one node's commit of a disk version in one transaction
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/StoreDiskVersionCommit"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionCommitAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/expirations:
+    post:
+      operationId: postInternalDiskVersionsExpirations
+      summary: End a page of the durable disk versions whose end time is long past, each in a transaction of its own
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionExpiryRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionExpiryAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/{version}:
+    get:
+      operationId: getInternalDiskVersionsVersion
+      summary: Read the record of a durable disk version whose end time has not come
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+        - name: tenant_id
+          in: query
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionRecord"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/{version}:amend:
+    post:
+      operationId: postInternalDiskVersionsVersionAmend
+      summary: Give the record of a durable disk version a new end time, labels or keep
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionRecordAmend"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionRecordAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/{version}:release:
+    post:
+      operationId: postInternalDiskVersionsVersionRelease
+      summary: Release the record of a deleted disk version, and keep it from being recorded again
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionRecordRelease"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionRecordAnswer"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/handoffs:
     get:
@@ -4201,7 +4329,7 @@ components:
         size: {type: integer, format: int64, minimum: 0}
         media_type: {type: string, minLength: 1, maxLength: 256}
     ArtifactId: {type: string, pattern: "^art1-(pub-)?[a-z0-9]{8}-[0-9a-f]{32}$"}
-    ArtifactKind: {type: string, enum: [rootfs, snapshot, toolkit]}
+    ArtifactKind: {type: string, enum: [rootfs, snapshot, toolkit, disk_version]}
     ArtifactManifest:
       type: object
       additionalProperties: false
@@ -4610,7 +4738,7 @@ components:
       enum: [killed, expired, host_lost]
       description: "host_lost: an operator retired the incarnation that ran the sandbox, and nothing of it was left elsewhere."
     DiskAtime: {type: string, enum: [noatime, relatime]}
-    DiskVersion: {"type": "object", "additionalProperties": false, "required": ["id", "sequence", "taken_at_ms", "labels", "keep", "durability"], "properties": {"id": {"$ref": "#/components/schemas/DiskVersionId"}, "sequence": {"type": "integer", "format": "int64", "minimum": 0}, "taken_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "data_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "root_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durability": {"$ref": "#/components/schemas/DiskVersionDurability"}, "expires_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "upload_refused": {"$ref": "#/components/schemas/DiskVersionUploadRefused"}}}
+    DiskVersion: {"type": "object", "additionalProperties": false, "required": ["id", "sequence", "taken_at_ms", "labels", "keep", "durability"], "properties": {"id": {"$ref": "#/components/schemas/DiskVersionId"}, "sequence": {"type": "integer", "format": "int64", "minimum": 0}, "taken_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "data_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "root_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durability": {"$ref": "#/components/schemas/DiskVersionDurability"}, "expires_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "upload_refused": {"$ref": "#/components/schemas/DiskVersionUploadRefused"}, "amendments": {"type": "integer", "format": "int64", "minimum": 0, "description": "How often its node changed its labels, its mark or its end time; absent: never. Of two answers about one version the one with the higher count is the later one. No tenant is told it."}}}
     DiskVersionAmend: {"type": "object", "additionalProperties": false, "required": [], "properties": {"labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durable": {"type": "boolean"}, "expires_after_secs": {"type": "integer", "format": "int64", "minimum": 0, "maximum": 3153600000}}}
     DiskVersionDurability: {"type": "string", "enum": ["local", "uploading", "durable"]}
     DiskVersionId: {"type": "string", "pattern": "^dv1-ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}-[0-9a-f]{32}$"}
@@ -4619,6 +4747,131 @@ components:
     DiskVersionRules: {"type": "object", "additionalProperties": false, "required": [], "properties": {"keep_last_count": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 4294967295}, "keep_last_secs": {"type": "integer", "format": "int64", "minimum": 1}, "max_bytes": {"type": "integer", "format": "int64", "minimum": 1}}}
     DiskVersionTake: {"type": "object", "additionalProperties": false, "required": [], "properties": {"labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durable": {"type": "boolean"}, "expires_after_secs": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 3153600000}, "root": {"type": "boolean"}}}
     DiskVersionUploadRefused: {"type": "string", "enum": ["over_quota", "failed"]}
+    DiskVersionObject:
+      type: object
+      additionalProperties: false
+      description: One object of a durable disk version, its document or a layer.
+      required: [name, bytes]
+      properties:
+        name: {$ref: "#/components/schemas/OriginObjectName"}
+        bytes: {type: integer, format: int64, minimum: 1}
+        copy: {$ref: "#/components/schemas/CopyId"}
+        new: {type: boolean, description: "In a commit: the upload stored the copy and reuses none that was present."}
+    DiskVersionCommitRequest:
+      type: object
+      additionalProperties: false
+      required: [version, origin_id, document, objects, commit_not_after, sent]
+      properties:
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 65
+          description: The document and every layer it names, each once. With `sent` each names its copy at the origin.
+          items: {$ref: "#/components/schemas/DiskVersionObject"}
+        commit_not_after: {type: integer, format: int64, minimum: 0, description: "Unix milliseconds. The store records nothing past it, by its own clock."}
+        sent: {type: boolean, description: "Whether the objects are at the origin. Without it the store writes nothing and says whether the version would fit."}
+    DiskVersionCommitOutcome:
+      type: string
+      enum: [committed, fits, over_quota, deleted, expired, late, superseded, stale_copies]
+      description: "`deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written."
+    DiskVersionCommitAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/DiskVersionCommitOutcome"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        store_time_ms: {type: integer, format: int64, minimum: 0, description: "With `late` only: the store's clock."}
+        stale:
+          type: array
+          maxItems: 65
+          description: With `stale_copies` only, the objects to store again.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    DiskVersionRecord:
+      type: object
+      additionalProperties: false
+      description: What a node needs to start a disk from a durable version that it does not hold.
+      required: [version, origin_id, document, objects]
+      properties:
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 65
+          description: The document and every layer it names, each with its newest copy at the origin; one without a copy was lost there.
+          items: {$ref: "#/components/schemas/DiskVersionObject"}
+    DiskVersionRecordAmend:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, operation_id, request_digest]
+      description: "`version` or `alone`, and never both."
+      properties:
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        request_digest: {$ref: "#/components/schemas/ManifestDigest"}
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        alone: {$ref: "#/components/schemas/DiskVersionRecordAlone"}
+    DiskVersionRecordAlone:
+      type: object
+      additionalProperties: false
+      required: [only_later]
+      description: What the tenant asked for, where no node holds the version or the node is silent. The store counts the time by its own clock.
+      properties:
+        expires_after_secs: {type: integer, format: int64, minimum: 0, maximum: 3153600000}
+        labels: {$ref: "#/components/schemas/DiskVersionLabels"}
+        keep: {type: boolean}
+        only_later: {type: boolean, description: "Refuse an earlier end time: the node may still hold the version and would keep it past that."}
+    DiskVersionRecordRelease:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, operation_id, request_digest]
+      properties:
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        request_digest: {$ref: "#/components/schemas/ManifestDigest"}
+        version: {$ref: "#/components/schemas/DiskVersion"}
+    DiskVersionRecordAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/DiskVersionRecordOutcome"}
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        replayed: {type: boolean, description: "The call was applied before, under the same operation."}
+    DiskVersionRecordOutcome:
+      type: string
+      enum: [done, not_found, ended, earlier]
+      description: "`not_found`: no record, and nothing says that the version ended, so it may still be on its way. `ended`: it was deleted, or its end time has come. `earlier`: the end time asked for lies before the one that stands, and `only_later` was set."
+    DiskVersionExpiryRequest:
+      type: object
+      additionalProperties: false
+      required: [grace_secs, limit]
+      properties:
+        grace_secs: {type: integer, format: int64, minimum: 0, maximum: 86400}
+        limit: {type: integer, format: int32, minimum: 1, maximum: 256}
+        after: {$ref: "#/components/schemas/DiskVersionExpiryPlace"}
+    DiskVersionExpiryPlace:
+      type: object
+      additionalProperties: false
+      required: [expires_at_ms, version]
+      properties:
+        expires_at_ms: {type: integer, format: int64, minimum: 0}
+        version: {$ref: "#/components/schemas/DiskVersionId"}
+    DiskVersionExpiryAnswer:
+      type: object
+      additionalProperties: false
+      required: [ended, failed]
+      properties:
+        ended: {type: integer, format: int64, minimum: 0}
+        failed: {type: integer, format: int64, minimum: 0, description: "Versions that could not be ended: the store's log names each, and the next round tries them again."}
+        next:
+          description: Where the next page begins; absent after the last.
+          $ref: "#/components/schemas/DiskVersionExpiryPlace"
     Disposition: {type: string, enum: [applied, not_applied, gone, indeterminate]}
     DistributionLevel: {type: string, enum: [head, hot, disk, full]}
     EgressMode: {type: string, enum: [native]}
@@ -8452,6 +8705,13 @@ components:
       properties:
         caller: {$ref: "#/components/schemas/NodeInstanceKey"}
         commit: {$ref: "#/components/schemas/ArchiveCommitRequest"}
+    StoreDiskVersionCommit:
+      type: object
+      additionalProperties: false
+      required: [caller, commit]
+      properties:
+        caller: {$ref: "#/components/schemas/NodeInstanceKey"}
+        commit: {$ref: "#/components/schemas/DiskVersionCommitRequest"}
     StoreDistributedTemplates:
       type: object
       additionalProperties: false
@@ -9090,6 +9350,8 @@ components:
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         data_disk_gib_max: {type: integer, format: int64, minimum: 0, description: "The most GiB that the data disk of a sandbox and the space of its disk versions take together; 0 lets the tenant have neither. Absent: 64."}
         disk_version_keep_last_count: {type: integer, format: int64, minimum: 0, maximum: 4294967295, description: "The newest this many disk versions stay, where a create's rules name neither a count nor a time; 0 fills in none. Absent: 100."}
+        durable_disk_version_gib_max: {type: integer, format: int64, minimum: 0, description: "The most GiB that the distinct objects of the tenant's durable disk versions take at the origin; 0 lets the tenant have none. Absent: 1024."}
+        durable_disk_version_max: {type: integer, format: int64, minimum: 0, description: "The most durable disk versions of the tenant; 0 lets it have none. Absent: 10000."}
         config_revision:
           description: The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
           type: integer

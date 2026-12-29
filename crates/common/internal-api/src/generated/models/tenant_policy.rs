@@ -62,6 +62,18 @@ pub struct TenantPolicy {
         skip_serializing_if = "Option::is_none"
     )]
     pub disk_version_keep_last_count: Option<u64>,
+    /// The most GiB that the distinct objects of the tenant's durable disk versions take at the origin; 0 lets the tenant have none. Absent: 1024.
+    #[serde(
+        rename = "durable_disk_version_gib_max",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub durable_disk_version_gib_max: Option<u64>,
+    /// The most durable disk versions of the tenant; 0 lets it have none. Absent: 10000.
+    #[serde(
+        rename = "durable_disk_version_max",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub durable_disk_version_max: Option<u64>,
     /// The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
     #[serde(rename = "config_revision", skip_serializing_if = "Option::is_none")]
     pub config_revision: Option<u64>,
@@ -118,6 +130,8 @@ impl TenantPolicy {
             replica_period_secs: None,
             data_disk_gib_max: None,
             disk_version_keep_last_count: None,
+            durable_disk_version_gib_max: None,
+            durable_disk_version_max: None,
             config_revision: None,
             updated_at,
         }

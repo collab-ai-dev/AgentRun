@@ -64,6 +64,7 @@ fn labels_are_counted_in_characters() {
 #[test]
 fn an_end_time_is_whole_seconds_from_one_second_to_a_hundred_years() {
     assert_eq!(version_expiry_ms(5_000, 1).unwrap(), 6_000);
+    assert_eq!(version_expiry_ms(5_001, 1).unwrap(), 7_000);
     assert_eq!(
         version_expiry_ms(0, VERSION_EXPIRES_MAX_SECS).unwrap(),
         VERSION_EXPIRES_MAX_SECS * 1_000

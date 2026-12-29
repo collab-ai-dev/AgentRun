@@ -446,6 +446,15 @@ pub trait Tx {
         column: &'static str,
         delta: i64,
     ) -> Result<Option<i64>>;
+
+    /// Adds `delta` to an integer column of the matching rows in place; how many rows.
+    fn add_where(
+        &mut self,
+        table: Table,
+        filter: &[Cond],
+        column: &'static str,
+        delta: i64,
+    ) -> Result<u64>;
 }
 
 /// The start of a statement, on one line, for an error. The text holds placeholders and no value.

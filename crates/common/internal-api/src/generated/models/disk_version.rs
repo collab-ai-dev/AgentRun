@@ -26,6 +26,9 @@ pub struct DiskVersion {
     pub expires_at_ms: Option<u64>,
     #[serde(rename = "upload_refused", skip_serializing_if = "Option::is_none")]
     pub upload_refused: Option<models::DiskVersionUploadRefused>,
+    /// How often its node changed its labels, its mark or its end time; absent: never. Of two answers about one version the one with the higher count is the later one. No tenant is told it.
+    #[serde(rename = "amendments", skip_serializing_if = "Option::is_none")]
+    pub amendments: Option<u64>,
 }
 
 impl DiskVersion {
@@ -48,6 +51,7 @@ impl DiskVersion {
             durability,
             expires_at_ms: None,
             upload_refused: None,
+            amendments: None,
         }
     }
 }

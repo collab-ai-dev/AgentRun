@@ -57,6 +57,11 @@ node by itself: one that comes back may still read what was condemned.
 host, and ask again with `?confirm=true`. Retirement withdraws the incarnation: replicated sandboxes restore elsewhere in the next rounds; archived ones resume on demand; every other anchored sandbox there gets its tombstone
 (`host_lost`) within a minute ([control-plane/facts.md](../control-plane/facts.md#retirement)). `agentrun_admin_retired_unsettled` is 0 once nothing is left there. Retire only a host that is gone or powered off.
 
+   Its disk versions: the local ones and those still on their way are lost with it, and the durable ones stay. Until
+   the node is retired a delete of a durable version that was taken there answers `503`, and so does a change of its
+   labels, since a node that is only silent may still have the version and would record it again. A dead node that
+   nobody retires therefore keeps its tenants' durable versions, and their quota, until their end times.
+
 3. Install the new host, run host setup, start the units with the same node ID: a new incarnation registers.
 
 ## Restore the control store

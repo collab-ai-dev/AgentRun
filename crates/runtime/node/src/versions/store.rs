@@ -489,6 +489,7 @@ impl VersionStore {
             },
             expires_at_ms: take.expires_at_ms,
             upload_refused: None,
+            amendments: 0,
         };
         self.dir
             .write_record(record.sequence, &record.encode()?)

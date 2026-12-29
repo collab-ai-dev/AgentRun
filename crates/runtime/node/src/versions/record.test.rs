@@ -21,6 +21,7 @@ fn record() -> VersionRecord {
         durability: Durability::LOCAL,
         expires_at_ms: None,
         upload_refused: None,
+        amendments: 0,
     }
 }
 

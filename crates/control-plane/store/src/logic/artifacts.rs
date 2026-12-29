@@ -125,6 +125,7 @@ fn kind_text(kind: ArtifactKind) -> &'static str {
         ArtifactKind::Rootfs => "rootfs",
         ArtifactKind::Snapshot => "snapshot",
         ArtifactKind::Toolkit => "toolkit",
+        ArtifactKind::DiskVersion => "disk_version",
     }
 }
 
@@ -567,6 +568,12 @@ pub fn stage(
     pushed: Pushed,
 ) -> Result<InternalArtifactRecord> {
     check_id(&request.artifact_id, &request.tenant_id)?;
+    if request.kind == ArtifactKind::DiskVersion {
+        return refuse(
+            Refusal::InvalidRequest,
+            "a disk version is recorded by its commit and staged by nothing",
+        );
+    }
     if (request.kind == ArtifactKind::Toolkit) != request.toolkit.is_some() {
         return refuse(
             Refusal::InvalidRequest,
@@ -744,6 +751,9 @@ pub fn manifest_digest(manifest: &ArtifactManifest) -> Result<String> {
         ArtifactKind::Rootfs => FormatKind::Rootfs,
         ArtifactKind::Snapshot => FormatKind::Snapshot,
         ArtifactKind::Toolkit => FormatKind::Toolkit,
+        ArtifactKind::DiskVersion => {
+            return bad("a disk version has a document and no manifest".to_owned());
+        }
     };
     match (Manifest {
         artifact_id: id,
@@ -889,22 +899,24 @@ pub fn ask_names(
     copies: Option<&[ObjectCopyRef]>,
     tenant: &str,
 ) -> Result<NamesAsked> {
-    let copies = copies.filter(|copies| !copies.is_empty());
-    let names = match copies {
-        Some(copies) => copies
-            .iter()
-            .filter(|c| c.new != Some(true))
-            .map(|c| c.name.clone())
-            .collect(),
-        None => manifest
-            .blobs
-            .iter()
-            .map(|b| blob_name(&b.digest))
-            .collect(),
-    };
+    if let Some(copies) = copies.filter(|copies| !copies.is_empty()) {
+        return ask_copies(tx, copies, tenant);
+    }
+    let blobs = manifest.blobs.iter();
+    let names = blobs.map(|b| blob_name(&b.digest)).collect();
     Ok(NamesAsked {
         unreadable: unreadable(tx, &names, tenant)?,
-        copies: copies.is_some(),
+        copies: false,
+    })
+}
+
+/// [`ask_names`] of a closure that names a copy of each of its objects.
+pub fn ask_copies(tx: &mut dyn Tx, copies: &[ObjectCopyRef], tenant: &str) -> Result<NamesAsked> {
+    let reused = copies.iter().filter(|c| c.new != Some(true));
+    let names = reused.map(|c| c.name.clone()).collect();
+    Ok(NamesAsked {
+        unreadable: unreadable(tx, &names, tenant)?,
+        copies: true,
     })
 }
 
@@ -912,7 +924,7 @@ impl NamesAsked {
     /// Refuses a closure that names an object of another tenant alone. A copy that it reuses is
     /// told as one that is taken: its node stores one of its own, which proves that it holds the
     /// bytes, and nobody learns who else does.
-    fn check(self) -> Result<()> {
+    pub(super) fn check(self) -> Result<()> {
         let Some(name) = self.unreadable.first() else {
             return Ok(());
         };
@@ -1281,9 +1293,11 @@ pub fn query(
         .when(Cond::Eq("recovery", Value::Int(0)))
         .asc("artifact_id")
         .limit(limit + 1);
-    if let Some(kind) = request.kind {
-        page = page.when(Cond::Eq("kind", Value::text(kind_text(kind))));
-    }
+    // Disk versions have a list of their own, which knows when one ends.
+    page = page.when(match request.kind {
+        Some(kind) => Cond::Eq("kind", Value::text(kind_text(kind))),
+        None => Cond::Ne("kind", Value::text(kind_text(ArtifactKind::DiskVersion))),
+    });
     if let Some(after) = &request.after {
         page = page.when(Cond::Gt("artifact_id", Value::text(after)));
     }

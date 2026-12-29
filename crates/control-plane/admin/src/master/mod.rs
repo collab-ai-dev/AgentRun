@@ -4,7 +4,7 @@
 //! | Round | Steps, in order |
 //! |---|---|
 //! | Contacts ([`contact`]) | Each node's last contact to the store, then its deadlines to the mirror |
-//! | Judgement ([`MasterRound`]) | Watch the admitted nodes; [`reap`]; [`settle`]; [`targets`]; [`quota`]; [`tombstones`]; [`retired`]; [`notices`] |
+//! | Judgement ([`MasterRound`]) | Watch the admitted nodes; [`reap`]; [`settle`]; [`targets`]; [`quota`]; [`tombstones`]; [`expiry`]; [`retired`]; [`notices`] |
 //! | Moves ([`moves`]) | [`replicas`]; [`handoffs`]; [`evacuation`] |
 //!
 //! Each step has a time budget. One that needs more ends where it is, keeps where it stopped, and
@@ -34,6 +34,7 @@ use crate::tenure::Held;
 
 pub mod contact;
 pub mod evacuation;
+pub mod expiry;
 pub mod handoffs;
 pub mod moves;
 pub mod notices;
@@ -61,6 +62,7 @@ mod budget {
     pub const TARGETS: Duration = Duration::from_secs(5);
     pub const QUOTA: Duration = Duration::from_secs(5);
     pub const PRUNE: Duration = Duration::from_secs(2);
+    pub const EXPIRE: Duration = Duration::from_secs(5);
     pub const RETIRED: Duration = Duration::from_secs(5);
     pub const NOTICES: Duration = Duration::from_secs(10);
 }
@@ -238,6 +240,7 @@ struct Memory {
     reap: reap::ReapMemory,
     targets: targets::TargetsMemory,
     tombstones: tombstones::PruneMemory,
+    expiry: expiry::ExpiryMemory,
     quota: quota::QuotaMemory,
     settle: settle::SettleMemory,
     retired: retired::RetiredMemory,
@@ -307,6 +310,8 @@ impl<P: Ports> MasterRound<P> {
         round.step(Step::Quota, budget::QUOTA, body).await?;
         let body = tombstones::run(ctx, &mut memory.tombstones, held);
         round.step(Step::Prune, budget::PRUNE, body).await?;
+        let body = expiry::run(ctx, &mut memory.expiry, held);
+        round.step(Step::Expire, budget::EXPIRE, body).await?;
         // What ends with a lost host owes notices, which go out behind it.
         let body = retired::run(ctx, &mut memory.retired, held);
         round.step(Step::Retired, budget::RETIRED, body).await?;

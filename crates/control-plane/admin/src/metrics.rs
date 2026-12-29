@@ -32,6 +32,8 @@ pub enum Step {
     Targets,
     Quota,
     Prune,
+    /// Durable disk versions past their end time.
+    Expire,
     Retired,
     Notices,
     Replicas,
@@ -288,6 +290,13 @@ pub struct AdminMetrics {
     pub toolkit_build_seconds: Histogram<12, BuildOutcome, { BuildOutcome::CARDINALITY }>,
     /// Expired tombstones the lost-node reap wrote.
     pub tombstones_total: Counter<(), 1>,
+    /// Durable disk versions ended at their end time.
+    pub disk_versions_expired_total: Counter<(), 1>,
+    /// Durable disk versions past their end time that could not be ended.
+    pub disk_version_expiry_failures_total: Counter<(), 1>,
+    /// How long past its due time the version is at which the last pass over them stopped; 0
+    /// once a pass has come to the end.
+    pub disk_version_expiry_behind_seconds: Gauge<(), 1>,
     /// Rounds the reap stopped judging because too many probes failed.
     pub reap_halts_total: Counter<(), 1>,
     /// Probes, by outcome.

@@ -861,6 +861,18 @@
    }
   },
   {
+   "path": "/internal/v1/disk-versions:commit",
+   "method": "POST",
+   "summary": "Ask whether a disk version would be recorded, and record one whose objects are at the origin",
+   "credential": [
+    "nodeIdentity"
+   ],
+   "request": "DiskVersionCommitRequest",
+   "answers": {
+    "200": "DiskVersionCommitAnswer"
+   }
+  },
+  {
    "path": "/internal/v1/archives:handoff",
    "method": "POST",
    "summary": "Commit the checkpoint a node keeps of a sandbox it hands to another node",
@@ -1098,6 +1110,66 @@
    "request": "StoreHandoffCommit",
    "answers": {
     "200": "StoreHandoffAnswer"
+   }
+  },
+  {
+   "path": "/internal/v1/disk-versions/commits",
+   "method": "POST",
+   "summary": "Apply one node's commit of a disk version in one transaction",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "StoreDiskVersionCommit",
+   "answers": {
+    "200": "DiskVersionCommitAnswer"
+   }
+  },
+  {
+   "path": "/internal/v1/disk-versions/expirations",
+   "method": "POST",
+   "summary": "End a page of the durable disk versions whose end time is long past, each in a transaction of its own",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "DiskVersionExpiryRequest",
+   "answers": {
+    "200": "DiskVersionExpiryAnswer"
+   }
+  },
+  {
+   "path": "/internal/v1/disk-versions/{version}",
+   "method": "GET",
+   "summary": "Read the record of a durable disk version whose end time has not come",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": null,
+   "answers": {
+    "200": "DiskVersionRecord"
+   }
+  },
+  {
+   "path": "/internal/v1/disk-versions/{version}:amend",
+   "method": "POST",
+   "summary": "Give the record of a durable disk version a new end time, labels or keep",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "DiskVersionRecordAmend",
+   "answers": {
+    "200": "DiskVersionRecordAnswer"
+   }
+  },
+  {
+   "path": "/internal/v1/disk-versions/{version}:release",
+   "method": "POST",
+   "summary": "Release the record of a deleted disk version, and keep it from being recorded again",
+   "credential": [
+    "internalBearer"
+   ],
+   "request": "DiskVersionRecordRelease",
+   "answers": {
+    "200": "DiskVersionRecordAnswer"
    }
   },
   {
@@ -3040,7 +3112,8 @@
    "enum": [
     "rootfs",
     "snapshot",
-    "toolkit"
+    "toolkit",
+    "disk_version"
    ]
   },
   "ArtifactManifest": {
@@ -16758,6 +16831,18 @@
      "minimum": 0,
      "maximum": 4294967295,
      "description": "The newest this many disk versions stay, where a create's rules name neither a count nor a time; 0 fills in none. Absent: 100."
+    },
+    "durable_disk_version_gib_max": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "The most GiB that the distinct objects of the tenant's durable disk versions take at the origin; 0 lets the tenant have none. Absent: 1024."
+    },
+    "durable_disk_version_max": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "The most durable disk versions of the tenant; 0 lets it have none. Absent: 10000."
     }
    }
   },
@@ -17998,6 +18083,12 @@
     },
     "upload_refused": {
      "$ref": "#/$defs/DiskVersionUploadRefused"
+    },
+    "amendments": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "How often its node changed its labels, its mark or its end time; absent: never. Of two answers about one version the one with the higher count is the later one. No tenant is told it."
     }
    }
   },
@@ -18212,6 +18303,337 @@
     },
     "rules": {
      "$ref": "#/$defs/DiskVersionRules"
+    }
+   }
+  },
+  "DiskVersionObject": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "One object of a durable disk version, its document or a layer.",
+   "required": [
+    "name",
+    "bytes"
+   ],
+   "properties": {
+    "name": {
+     "$ref": "#/$defs/OriginObjectName"
+    },
+    "bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "copy": {
+     "$ref": "#/$defs/CopyId"
+    },
+    "new": {
+     "type": "boolean",
+     "description": "In a commit: the upload stored the copy and reuses none that was present."
+    }
+   }
+  },
+  "DiskVersionCommitRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "version",
+    "origin_id",
+    "document",
+    "objects",
+    "commit_not_after",
+    "sent"
+   ],
+   "properties": {
+    "version": {
+     "$ref": "#/$defs/DiskVersion"
+    },
+    "origin_id": {
+     "$ref": "#/$defs/OriginId"
+    },
+    "document": {
+     "$ref": "#/$defs/ManifestDigest"
+    },
+    "objects": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 65,
+     "description": "The document and every layer it names, each once. With `sent` each names its copy at the origin.",
+     "items": {
+      "$ref": "#/$defs/DiskVersionObject"
+     }
+    },
+    "commit_not_after": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "Unix milliseconds. The store records nothing past it, by its own clock."
+    },
+    "sent": {
+     "type": "boolean",
+     "description": "Whether the objects are at the origin. Without it the store writes nothing and says whether the version would fit."
+    }
+   }
+  },
+  "DiskVersionCommitOutcome": {
+   "type": "string",
+   "enum": [
+    "committed",
+    "fits",
+    "over_quota",
+    "deleted",
+    "expired",
+    "late",
+    "superseded",
+    "stale_copies"
+   ],
+   "description": "`deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written."
+  },
+  "DiskVersionCommitAnswer": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "outcome"
+   ],
+   "properties": {
+    "outcome": {
+     "$ref": "#/$defs/DiskVersionCommitOutcome"
+    },
+    "document": {
+     "$ref": "#/$defs/ManifestDigest"
+    },
+    "store_time_ms": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "With `late` only: the store's clock."
+    },
+    "stale": {
+     "type": "array",
+     "maxItems": 65,
+     "description": "With `stale_copies` only, the objects to store again.",
+     "items": {
+      "$ref": "#/$defs/OriginObjectName"
+     }
+    }
+   }
+  },
+  "DiskVersionRecord": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "What a node needs to start a disk from a durable version that it does not hold.",
+   "required": [
+    "version",
+    "origin_id",
+    "document",
+    "objects"
+   ],
+   "properties": {
+    "version": {
+     "$ref": "#/$defs/DiskVersion"
+    },
+    "origin_id": {
+     "$ref": "#/$defs/OriginId"
+    },
+    "document": {
+     "$ref": "#/$defs/ManifestDigest"
+    },
+    "objects": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 65,
+     "description": "The document and every layer it names, each with its newest copy at the origin; one without a copy was lost there.",
+     "items": {
+      "$ref": "#/$defs/DiskVersionObject"
+     }
+    }
+   }
+  },
+  "DiskVersionRecordAmend": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tenant_id",
+    "operation_id",
+    "request_digest"
+   ],
+   "description": "`version` or `alone`, and never both.",
+   "properties": {
+    "tenant_id": {
+     "$ref": "#/$defs/TenantId"
+    },
+    "operation_id": {
+     "$ref": "#/$defs/OperationId"
+    },
+    "request_digest": {
+     "$ref": "#/$defs/ManifestDigest"
+    },
+    "version": {
+     "$ref": "#/$defs/DiskVersion"
+    },
+    "alone": {
+     "$ref": "#/$defs/DiskVersionRecordAlone"
+    }
+   }
+  },
+  "DiskVersionRecordAlone": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "only_later"
+   ],
+   "description": "What the tenant asked for, where no node holds the version or the node is silent. The store counts the time by its own clock.",
+   "properties": {
+    "expires_after_secs": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "maximum": 3153600000
+    },
+    "labels": {
+     "$ref": "#/$defs/DiskVersionLabels"
+    },
+    "keep": {
+     "type": "boolean"
+    },
+    "only_later": {
+     "type": "boolean",
+     "description": "Refuse an earlier end time: the node may still hold the version and would keep it past that."
+    }
+   }
+  },
+  "DiskVersionRecordRelease": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tenant_id",
+    "operation_id",
+    "request_digest"
+   ],
+   "properties": {
+    "tenant_id": {
+     "$ref": "#/$defs/TenantId"
+    },
+    "operation_id": {
+     "$ref": "#/$defs/OperationId"
+    },
+    "request_digest": {
+     "$ref": "#/$defs/ManifestDigest"
+    },
+    "version": {
+     "$ref": "#/$defs/DiskVersion"
+    }
+   }
+  },
+  "DiskVersionRecordAnswer": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "outcome"
+   ],
+   "properties": {
+    "outcome": {
+     "$ref": "#/$defs/DiskVersionRecordOutcome"
+    },
+    "version": {
+     "$ref": "#/$defs/DiskVersion"
+    },
+    "replayed": {
+     "type": "boolean",
+     "description": "The call was applied before, under the same operation."
+    }
+   }
+  },
+  "DiskVersionRecordOutcome": {
+   "type": "string",
+   "enum": [
+    "done",
+    "not_found",
+    "ended",
+    "earlier"
+   ],
+   "description": "`not_found`: no record, and nothing says that the version ended, so it may still be on its way. `ended`: it was deleted, or its end time has come. `earlier`: the end time asked for lies before the one that stands, and `only_later` was set."
+  },
+  "DiskVersionExpiryRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "grace_secs",
+    "limit"
+   ],
+   "properties": {
+    "grace_secs": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "maximum": 86400
+    },
+    "limit": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 256
+    },
+    "after": {
+     "$ref": "#/$defs/DiskVersionExpiryPlace"
+    }
+   }
+  },
+  "DiskVersionExpiryPlace": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "expires_at_ms",
+    "version"
+   ],
+   "properties": {
+    "expires_at_ms": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "version": {
+     "$ref": "#/$defs/DiskVersionId"
+    }
+   }
+  },
+  "DiskVersionExpiryAnswer": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "ended",
+    "failed"
+   ],
+   "properties": {
+    "ended": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0
+    },
+    "failed": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 0,
+     "description": "Versions that could not be ended: the store's log names each, and the next round tries them again."
+    },
+    "next": {
+     "description": "Where the next page begins; absent after the last.",
+     "$ref": "#/$defs/DiskVersionExpiryPlace"
+    }
+   }
+  },
+  "StoreDiskVersionCommit": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "caller",
+    "commit"
+   ],
+   "properties": {
+    "caller": {
+     "$ref": "#/$defs/NodeInstanceKey"
+    },
+    "commit": {
+     "$ref": "#/$defs/DiskVersionCommitRequest"
     }
    }
   }

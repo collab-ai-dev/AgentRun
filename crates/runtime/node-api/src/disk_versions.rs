@@ -45,8 +45,13 @@ fn version_of(sandbox: SandboxId, text: &str) -> Result<DiskVersionId> {
         .ok_or_else(|| NodeApiError::not_found(format!("disk version {text}")))
 }
 
+/// What a tenant is told of it: how often it was changed is the cell's own.
 fn public_version(view: &VersionView) -> Result<public::DiskVersion> {
-    same_shape("a disk version", view)
+    let view = VersionView {
+        amendments: 0,
+        ..view.clone()
+    };
+    same_shape("a disk version", &view)
 }
 
 fn public_rules(rules: &VersionRules) -> public::DiskVersionRules {

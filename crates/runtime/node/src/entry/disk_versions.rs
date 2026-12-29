@@ -111,6 +111,9 @@ pub struct VersionView {
     /// Why it is local though it was to be durable: `over_quota` or `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_refused: Option<String>,
+    /// How often a call changed it: of two answers the later one has the higher count.
+    #[serde(default, skip_serializing_if = "crate::versions::is_zero")]
+    pub amendments: u64,
 }
 
 impl VersionView {
@@ -139,6 +142,7 @@ impl VersionView {
                 }
                 .to_owned()
             }),
+            amendments: record.amendments,
         }
     }
 }
@@ -1159,6 +1163,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .map_err(|error| EngineError::invalid(error.to_string()))?;
             store
                 .amend(version, |record| {
+                    record.amendments += 1;
                     record.labels = labels;
                     if let Some(keep) = amend.keep {
                         record.keep = keep;

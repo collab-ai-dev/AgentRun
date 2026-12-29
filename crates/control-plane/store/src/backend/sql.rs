@@ -597,4 +597,21 @@ impl<E: Engine> Tx for E {
         let rows = self.rows(&text.sql, &text.params, &[ColumnType::Int])?;
         Ok(scalar(rows))
     }
+
+    fn add_where(
+        &mut self,
+        table: Table,
+        filter: &[Cond],
+        column: &'static str,
+        delta: i64,
+    ) -> Result<u64> {
+        let def = table.def();
+        let mut text = Text::new(
+            self.dialect(),
+            format!("UPDATE {} SET {column} = {column} + ", def.name),
+        );
+        text.bind(Param::One(Value::Int(delta)));
+        text.filter(def, filter);
+        self.execute(&text.sql, &text.params)
+    }
 }

@@ -194,7 +194,7 @@ pub struct ApiService {
     toolkit_seal: ArcSwap<SealKeys>,
 }
 
-fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
+pub(crate) fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
     let value = serde_json::to_value(body).map_err(|error| ApiError::Encode {
         what: "request",
         error,

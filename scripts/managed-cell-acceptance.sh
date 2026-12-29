@@ -6541,9 +6541,11 @@ root_is_volatile() { # <sandbox id>: whether the guest's root overlay is mounted
 }
 
 both_body() { # [version id]: a boot whose data disk and root keep versions, both from that one
-  local from= root=
+  # The space of the versions is as large as both disks where nothing names it, and the volume of
+  # this drill has no room for two such sandboxes.
+  local from= root= rules='"rules":{"max_bytes":1073741824}'
   [ -n "${1-}" ] && from=",\"from_version\":\"$1\"" root=",\"root_from_version\":\"$1\""
-  boot_body "" "" ",\"data_disk\":{\"path\":\"/work\",\"size_gib\":1${from}},\"disk_versions\":{\"root\":true${root}}"
+  boot_body "" "" ",\"data_disk\":{\"path\":\"/work\",\"size_gib\":1${from}},\"disk_versions\":{\"root\":true${root},${rules}}"
 }
 
 # A sandbox whose two disks keep versions: one take holds both as they were at one instant, and

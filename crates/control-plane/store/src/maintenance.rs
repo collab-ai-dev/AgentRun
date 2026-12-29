@@ -28,7 +28,7 @@ use snafu::ResultExt;
 use crate::backend::{Access, Clock, Database, Row, SystemClock, Tx, Value};
 use crate::config::{self, BackendSettings};
 use crate::error::{BadBackupSnafu, ReadFileSnafu, Result, StoreError, WriteFileSnafu};
-use crate::logic::{anchors, handoffs};
+use crate::logic::{anchors, disk_versions, handoffs};
 use crate::schema::{LAYOUT, Table};
 
 /// The first field of a backup's header.
@@ -334,6 +334,7 @@ fn unreadable(tx: &mut dyn Tx) -> Result<Vec<String>> {
     };
     check(Table::Anchors, &|row| anchors::of_row(row).map(drop))?;
     check(Table::Handoffs, &|row| handoffs::of_row(row).map(drop))?;
+    found.append(&mut disk_versions::miscounted(tx)?);
     Ok(found)
 }
 

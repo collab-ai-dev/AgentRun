@@ -53,6 +53,8 @@ pub(crate) fn policy(tenant: &str, epoch: u64, revoked: bool) -> internal::Tenan
         replica_period_secs: None,
         data_disk_gib_max: None,
         disk_version_keep_last_count: None,
+        durable_disk_version_gib_max: None,
+        durable_disk_version_max: None,
         config_revision: None,
         updated_at: 0,
     }

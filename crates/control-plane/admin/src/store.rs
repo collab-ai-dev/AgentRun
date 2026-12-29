@@ -8,13 +8,14 @@ use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyRequest,
-    ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress, ExpiredOperationPage,
-    HandoffRecoveryPage, InternalArtifactRecord, InternalOperationView, NodeContactQuery,
-    NodeContactStates, NodeContacts, NodeContactsRecorded, NodeInstanceKey, NodeNotice,
-    NodeNoticeBatch, NodeNoticePage, NodeWatchBatch, OperationEventBatch, OperationFailureRequest,
-    OperationKind, OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits,
-    ReapLease, ReapLeaseClaim, RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled,
-    SandboxAnchor, SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
+    ArtifactSealRequest, DiskVersionExpiryAnswer, DiskVersionExpiryRequest, Evacuation,
+    EvacuationPage, EvacuationProgress, ExpiredOperationPage, HandoffRecoveryPage,
+    InternalArtifactRecord, InternalOperationView, NodeContactQuery, NodeContactStates,
+    NodeContacts, NodeContactsRecorded, NodeInstanceKey, NodeNotice, NodeNoticeBatch,
+    NodeNoticePage, NodeWatchBatch, OperationEventBatch, OperationFailureRequest, OperationKind,
+    OperationLease, OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease,
+    ReapLeaseClaim, RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled, SandboxAnchor,
+    SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
     StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
     StoreWarmProfile, TenantPolicySnapshot, ToolkitReadyRequest, ToolsReleases,
 };
@@ -169,6 +170,12 @@ pub trait StoreApi: Send + Sync + 'static {
         &self,
         request: &AnchorPruneRequest,
     ) -> impl Future<Output = CallResult<AnchorPruneAnswer>> + Send;
+
+    /// Ends the durable disk versions of one page that are past their end time.
+    fn expire_disk_versions(
+        &self,
+        request: &DiskVersionExpiryRequest,
+    ) -> impl Future<Output = CallResult<DiskVersionExpiryAnswer>> + Send;
 
     /// A page of unfinished handoff recoveries.
     fn handoffs(
@@ -550,6 +557,15 @@ impl StoreApi for HttpStore {
     async fn prune(&self, request: &AnchorPruneRequest) -> CallResult<AnchorPruneAnswer> {
         let path = InternalPath::new("/internal/v1/anchors/prune");
         self.json("prune tombstones", Method::POST, path, Some(request))
+            .await
+    }
+
+    async fn expire_disk_versions(
+        &self,
+        request: &DiskVersionExpiryRequest,
+    ) -> CallResult<DiskVersionExpiryAnswer> {
+        let path = InternalPath::new("/internal/v1/disk-versions/expirations");
+        self.json("end disk versions", Method::POST, path, Some(request))
             .await
     }
 

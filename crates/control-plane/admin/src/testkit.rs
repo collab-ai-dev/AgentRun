@@ -240,6 +240,12 @@ pub struct StoreState {
     /// How long a prune takes.
     pub prunes_take: Duration,
     pub prunes: usize,
+    /// The answers of the next pages of ended disk versions; then empty ones.
+    pub expiry_answers: Vec<DiskVersionExpiryAnswer>,
+    /// How long one page takes.
+    pub expiries_take: Duration,
+    /// The pages asked for.
+    pub expiries: Vec<DiskVersionExpiryRequest>,
     pub handoffs: Vec<HandoffRecovery>,
     pub evacuations: Vec<Evacuation>,
     pub progress: Vec<(String, EvacuationProgress)>,
@@ -852,6 +858,25 @@ impl StoreApi for FakeStore {
         };
         let more = pruned >= u64::from(request.limit);
         Ok(AnchorPruneAnswer { pruned, more })
+    }
+
+    async fn expire_disk_versions(
+        &self,
+        request: &DiskVersionExpiryRequest,
+    ) -> CallResult<DiskVersionExpiryAnswer> {
+        let takes = {
+            let mut s = self.state.lock();
+            s.expiries.push(request.clone());
+            s.expiries_take
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
+        let mut s = self.state.lock();
+        if s.expiry_answers.is_empty() {
+            return Ok(DiskVersionExpiryAnswer::new(0, 0));
+        }
+        Ok(s.expiry_answers.remove(0))
     }
 
     async fn handoffs(&self, after: Option<&str>, limit: u32) -> CallResult<HandoffRecoveryPage> {

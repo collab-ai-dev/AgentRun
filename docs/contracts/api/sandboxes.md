@@ -296,7 +296,19 @@ expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at m
   replica does not carry a disk that keeps versions (`unsupported_combination`).
 - Nothing of such a sandbox is archived: its create names no archive target to its node, whatever the tenant's
   policy says, and a pause that asks for an archive is refused by name.
-- The five routes go to the node that runs the sandbox. A take has 240 s there, any other call 15 s.
+- A take, the list and new rules go to the node that runs the sandbox; an amend and a delete go to the node the
+  version is on, whatever became of the sandbox. A take has 240 s there, any other call 15 s.
+- **A durable version outlives its sandbox and its node.** It ends by a delete or at its end time. An amend and a
+  delete work for as long as it is there: on its node first, and then on its record in the control store
+  ([control-plane/store.md](../../control-plane/store.md)). Where the node has dropped its own copy or has left the
+  cell, the record alone is changed. While the node does not answer, a delete is `503`, since the node could record
+  the version again, and an amend is `503` but for one: a later end time, or none, is promised at once.
+- While a version is being recorded as durable, a delete and a new end time of it answer `503`: the same call works
+  a moment later.
+- A tenant's durable versions are bounded by the policy (`durable_disk_version_gib_max`, 1,024 GiB,
+  and `durable_disk_version_max`, 10,000): objects that versions share count once. A version that does not fit stays on its node
+  as `local` with `upload_refused: over_quota`, and nothing tries it again until an amend asks with `durable: true`.
+- An end time is a whole second: it is never before the time that was asked for, and less than a second after it.
 
 | Status | Of which route | When |
 |---|---|---|
@@ -308,7 +320,7 @@ expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at m
 | `409 not_capturable`, `409 unsupported_combination` | A take, an amend | The guest cannot write back; `durable` or `root` where the deployment has neither |
 | `410 gone` | All | The sandbox ended |
 | `429` | All | The tenant's rate |
-| `503 owner_unavailable`, `503` | All | The node does not answer, or a take is to be sent again with the same key |
+| `503 owner_unavailable`, `503` | All | The node does not answer, a take is to be sent again with the same key, or the version is being recorded as durable |
 
 ## Tickets
 

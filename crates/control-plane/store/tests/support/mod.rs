@@ -1190,4 +1190,38 @@ impl Tx for Counting<'_> {
     ) -> Answer<Option<i64>> {
         self.tx.add(table, key, column, delta)
     }
+
+    fn add_where(
+        &mut self,
+        table: Table,
+        of: &[Cond],
+        column: &'static str,
+        delta: i64,
+    ) -> Answer<u64> {
+        self.tx.add_where(table, of, column, delta)
+    }
+}
+
+/// Registers [`TENANT`] by its ID, with a policy that lets it have this much of durable disk
+/// versions.
+pub fn allow_versions(h: &Harness, gib: u64, versions: u64) {
+    let mut policy = tenant_policy(TENANT, "none");
+    policy["durable_disk_version_gib_max"] = json!(gib);
+    policy["durable_disk_version_max"] = json!(versions);
+    h.write(|tx| {
+        let tenant = vec![
+            Cell::text(TENANT),
+            Cell::text("the-tenant"),
+            Cell::Int(0),
+            Cell::Int(0),
+        ];
+        tx.insert_new(&Row::new(Table::Tenants, tenant)?)?;
+        let policy = vec![Cell::text(TENANT), Cell::text(policy.to_string())];
+        let row = Row::new(Table::TenantPolicies, policy)?;
+        if !tx.update(&row)? {
+            tx.insert(&row)?;
+        }
+        Ok(())
+    })
+    .unwrap();
 }

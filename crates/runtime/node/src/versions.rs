@@ -16,6 +16,7 @@ pub mod store;
 pub use claim::{DiscardedVersions, claim_stores};
 pub use compact::{Compaction, NoVm, Placement, compact};
 pub use error::{OverWhy, VersionError};
+pub(crate) use record::is_zero;
 pub use record::{
     CutRecord, Disk, Durability, DurableChain, DurableLayer, UploadRefused, VersionRecord,
 };

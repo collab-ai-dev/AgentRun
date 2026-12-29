@@ -21,6 +21,7 @@ pub mod archives;
 pub mod artifacts;
 pub mod condemnations;
 pub mod copies;
+pub mod disk_versions;
 pub mod evacuations;
 pub mod handoffs;
 pub mod network;

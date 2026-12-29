@@ -175,6 +175,8 @@ counted!("store", STORE, StoreApi for FakeStore {
     archived_counts() -> CallResult<ArchivedAnchorCounts>;
     anchor_states(query: &AnchorStateQuery) sends query -> CallResult<AnchorStates>;
     prune(request: &AnchorPruneRequest) sends request -> CallResult<AnchorPruneAnswer>;
+    expire_disk_versions(request: &DiskVersionExpiryRequest) sends request
+        -> CallResult<DiskVersionExpiryAnswer>;
     handoffs(after: Option<&str>, limit: u32) -> CallResult<HandoffRecoveryPage>;
     evacuations(after: Option<&str>, limit: u32) -> CallResult<EvacuationPage>;
     evacuation_progress(node: &str, progress: &EvacuationProgress) sends progress
@@ -362,7 +364,7 @@ impl Round {
     }
 }
 
-const STEPS: [(Step, &str); 12] = [
+const STEPS: [(Step, &str); 13] = [
     (Step::Contacts, "contacts"),
     (Step::Deadlines, "deadlines"),
     (Step::Reap, "reap"),
@@ -370,6 +372,7 @@ const STEPS: [(Step, &str); 12] = [
     (Step::Targets, "targets"),
     (Step::Quota, "quota"),
     (Step::Prune, "prune"),
+    (Step::Expire, "expire"),
     (Step::Retired, "retired"),
     (Step::Notices, "notices"),
     (Step::Replicas, "replicas"),
@@ -831,14 +834,14 @@ async fn a_round_costs_a_small_cell_no_more_calls_than_this() {
     let most = [
         ("contacts, first", [2, nodes, 0, 0]),
         ("contacts, later", [2, 0, 0, 0]),
-        ("judgement, takeover", [12 + open, 1, nodes + open, 0]),
+        ("judgement, takeover", [13 + open, 1, nodes + open, 0]),
         ("judgement, at rest", [10, 1, 0, 0]),
         ("moves, at rest", [4, 0, 0, 0]),
         ("warm, first", [0, 0, 0, profiles]),
         // The names are asked again, and each profile lacks two.
         ("warm, stocking", [0, 0, 0, 3 * profiles]),
         ("warm, at rest", [0, 0, 0, 0]),
-        ("judgement, nodes silent for an hour", [11, 1, 0, 0]),
+        ("judgement, nodes silent for an hour", [12, 1, 0, 0]),
         ("builds, until all ended", [5 + 10 * open, 0, 5 * open, 0]),
     ];
     assert_eq!(rounds.len(), most.len());

@@ -96,13 +96,17 @@ pub fn check_version_labels(labels: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// When a version that is to end `after_secs` from `now_ms` ends, in Unix milliseconds: whole
-/// seconds, from 1 s to 100 years.
+/// When a version that is to end `after_secs` from `now_ms` ends, in Unix milliseconds: from 1 s
+/// to 100 years, and at a whole second, never before the time that was asked for. The record at
+/// the control store holds seconds, so a version ends at one time wherever it is read.
 pub fn version_expiry_ms(now_ms: u64, after_secs: u64) -> Result<u64> {
     if !(1..=VERSION_EXPIRES_MAX_SECS).contains(&after_secs) {
         return invalid("expires_after_secs", "from 1 second to 100 years");
     }
-    Ok(now_ms.saturating_add(after_secs.saturating_mul(1_000)))
+    Ok(now_ms
+        .div_ceil(1_000)
+        .saturating_add(after_secs)
+        .saturating_mul(1_000))
 }
 
 /// The limit of a page: 100 where none is named, else 1 to 1,000.

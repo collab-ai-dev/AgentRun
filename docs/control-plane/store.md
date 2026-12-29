@@ -114,6 +114,7 @@ A write takes its locks in this order, and never another:
 | A reap or a collection | The tenure row: exclusive for its holder's writes, shared for a fence |
 | An operation update or lease | The operation |
 | An artifact transition | The artifact; for a ready transition, its parent first |
+| A commit, a new end time, a release or the expiry of a durable disk version | The node (shared), for a commit; then the version's artifact, the version's row, the tenant's count of disk versions, the copies |
 | A template registration or record | The template name, then the tools release (shared) |
 
 ### Errors and unknown commits
@@ -142,6 +143,8 @@ the first attempt committed:
 | A tombstone | The deleting operation |
 | A replica commit | The recovery checkpoint's artifact ID (derived from the sandbox, the tenancy and the round): a commit whose artifact is recorded answers `committed` and writes nothing |
 | A registration | The node ID and the instance |
+| A commit of a disk version | The artifact ID, derived from the version's: a commit of a recorded version answers `committed` with the document that is recorded |
+| A new end time or the release of a disk version | `operation_id`, kept for 7 days on the version's row; the same key with another `request_digest` answers `idempotency_conflict` |
 
 A call whose thread panicked answers `503`, retryable: it may have panicked after its commit.
 
@@ -245,7 +248,7 @@ An archive names the policy it runs under by digest. Where the cell does not hol
 
 | Table | Columns | Writer | Notes |
 |---|---|---|---|
-| `artifacts` | `artifact_id` PK, `tenant_id`, `kind` (`rootfs`, `snapshot`, `toolkit`; a checkpoint, a replica and a fork source are `snapshot`), `state` ([artifacts/README.md](../artifacts/README.md#registry-states)), `manifest_digest`, `parent_id` FK, `refcount`, `operation_id` FK, `ready_revision`, `recovery` (0/1: it is a sandbox's checkpoint), `releasing_origin` (the origin a released record waits on; none once it ended), `purged_at`, `body` (recovery binding, agent wire, boot fingerprint, held root and holders) | API server, admin worker, archive commit; a condemnation for `purging` and `purged` | Indexes by tenant, state and kind; by parent; released records by origin and age, purged ones by age, both partial. `refcount` moves in place, never from a read record. |
+| `artifacts` | `artifact_id` PK, `tenant_id`, `kind` (`rootfs`, `snapshot`, `toolkit`, `disk_version`; a checkpoint, a replica and a fork source are `snapshot`), `state` ([artifacts/README.md](../artifacts/README.md#registry-states)), `manifest_digest`, `parent_id` FK, `refcount`, `operation_id` FK, `ready_revision`, `recovery` (0/1: it is a sandbox's checkpoint), `releasing_origin` (the origin a released record waits on; none once it ended), `purged_at`, `body` (recovery binding, agent wire, boot fingerprint, held root and holders) | API server, admin worker, archive commit; a condemnation for `purging` and `purged` | Indexes by tenant, state and kind; by parent; released records by origin and age, purged ones by age, both partial. `refcount` moves in place, never from a read record. |
 | `artifact_contents` | `artifact_id` PK FK, `manifest` (the canonical manifest), `objects` (the objects its root names) | Seal, ready | A read that omits the manifest reads `objects` alone |
 | `artifact_refs` | PK (`artifact_id`, `holder`), `kind` (`operation`: the staging operation, which counts for no holder; `anchor`: an anchor's archive, pending restore or replica; `parent`: a ready artifact's parent; `template`; `template-startup`) | API server, admin worker | Index by holder. A delete refuses an artifact with any reference but its `operation` one. |
 | `artifact_grants` | PK (`artifact_id`, `grantee`) | Template registration only | Fixed when the artifact is made; index by grantee |
@@ -263,6 +266,41 @@ An archive names the policy it runs under by digest. Where the cell does not hol
 | `toolkit_hosts` | `host` PK | Operator |
 | `tools_releases` | `release` PK, `state` (`staged`, `active`, `retired`), `body` (images by system and architecture, digests, agent wire, envd version), `active_since` | Operator |
 | `network_policy_contents`, `network_policy_versions`, `network_policy_changes`, `tenant_network_catalogs` | Immutable normalized content (one row per tenant and digest, `used_at` moves with each use); tenant-owned named versions with a publication or retirement revision; an append-only change log; a per-tenant epoch and revision | API server; at most 10,000 versions, 10,000 contents and 100,000 changes per tenant |
+
+### Disk versions
+
+| Table | Columns | Notes |
+|---|---|---|
+| `disk_versions` | `version_id` PK (it begins with the sandbox's ID, so the versions of a sandbox are one range), `tenant_id`, `taken_at_ms`, `durability`, `expires_at`, `due_at` (the end time again, of a durable version that has not ended), `ended_at`, `calls` (the keys that changed the record, for 7 days), `body` | The row of a durable version is part of its record: a commit writes it, and it holds the version's one end time, in whole seconds |
+| `disk_version_tenants` | `tenant_id` PK, `versions`, `stored_bytes` | What the tenant's durable versions take together. Its lock makes the commits and releases of one tenant count one after the other |
+| `disk_version_objects` | PK (`tenant_id`, `origin`, `object_name`), `bytes`, `versions` | How many durable versions reach an object: it is counted once, and goes with the last of them |
+| `disk_version_disks` | `sandbox_id` PK, `tenant_id`, `node_id`, `digest`, `size_bytes`, `held_bytes`, `held_mib_secs`, `dropped`, `measured_at`, `open`, `ended_at` | The disks of one sandbox that keeps versions, as its node reported them |
+
+**A durable version's record** is its row in `disk_versions` and an artifact of the kind `disk_version`, whose ID is derived from
+the version's. The artifact has no manifest: its `rootfs_chain` names the chain document, its location is the document's copy, and it
+reaches the document and every layer, at most 65 objects, which the collector then keeps like those of any other record.
+
+A commit takes these steps in one transaction, about 20 statements whatever the tenant has:
+
+| # | Step | If not |
+|---|---|---|
+| 1 | The version ID gives the sandbox, the tenant and the artifact. Each object has a digest or a name that this tenant assigned, and the document is among them | `400` |
+| 2 | The calling run of the node is admitted | `superseded` |
+| 3 | The sandbox was born on that node | `403` |
+| 4 | The artifact is not there yet | Ready: `committed`, with the recorded document. Any other state: `deleted` |
+| 5 | The version's row has not ended; the version's end time is ahead; `commit_not_after` is ahead, by a day at the most | `deleted`; `expired`; `late`, with the store's time |
+| 6 | One more version, and the bytes of the objects that no version of the tenant reaches yet, fit the tenant's policy. No policy: nothing fits | `over_quota` |
+| 7 | With `sent: false` the answer is `fits`, and nothing is written | |
+| 8 | The version's row, the tenant's count, the artifact and its objects are written, and every copy is bound | A copy that a condemnation took: `stale_copies` |
+
+- **A row that ended stays 30 days**, and a commit that finds it records nothing. A release writes that row also where no record was
+made, if the node said that it had the version; a version that neither the node nor the store knows leaves none. A node
+that is cut off for longer than 30 days and then commits a version that was deleted meanwhile makes it again, and
+a second delete ends it.
+- **The end time is read again under the lock.** A call that gives a version more time is refused from the end time on, also while the record is still there.
+The admin worker asks each minute for what is 10 minutes past its time, and each version is ended in a transaction of its own; one that
+cannot be ended is named in the log and passed by.
+- `agentrun-store-maintenance integrity` compares every tenant's count with the rows it counts.
 
 ### Bookkeeping
 
@@ -283,6 +321,7 @@ by its own clock, and leaves a row that another transaction holds to the next pa
 | A node incarnation that another one replaced | 7 days after its withdrawal, once no anchor and no evacuation names it; a retired one stays |
 | A purged artifact record with its manifest and grants | 7 days after its purge, once no record names it as its parent. What it reached is dropped at the purge |
 | A purged condemnation | 7 days after its purge, at most 100 of an origin a pass. The latest one of an origin stays: the next is numbered after it |
+| The row of a disk version that ended | 30 days after its end |
 | The row of a `deleted` copy | 90 days after its decision, and not while its origin has an unfinished condemnation. The row is the only proof against a registration that names the copy late |
 
 | The content of a network policy that came with an archive | 7 days after its last use, once no anchor and no named version holds it. A tenant at its bound drops those unused for an hour |
@@ -365,8 +404,8 @@ Every store route, its request and answer types are in [contracts/schemas/intern
 
 | Role | Routes |
 |---|---|
-| API server | Tenants and policies, node registration and watch, operations, archives and handoffs, anchors, artifact reads, templates, network policies, the toolkit catalog, a toolkit's delete and push flag, tools release reads |
-| Admin worker | Pending operations and leases, the node watch and the nodes' contacts, the tenant policy snapshot, the reap tenure, artifact staging and transitions, a published version's registration, toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived counts and anchor states, evacuation progress, node notices, node retirement |
+| API server | Tenants and policies, node registration and watch, operations, archives and handoffs, anchors, artifact reads, templates, commits and records of disk versions, network policies, the toolkit catalog, a toolkit's delete and push flag, tools release reads |
+| Admin worker | Pending operations and leases, the node watch and the nodes' contacts, the tenant policy snapshot, the reap tenure, artifact staging and transitions, a published version's registration, toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived counts and anchor states, evacuation progress, node notices, node retirement, the expiry of disk versions |
 | Collector | An origin's tenure, copies, condemnations; the node watch |
 | Scraper | `/internal/v1/metrics` |
 
@@ -447,7 +486,7 @@ by their reason.
 | `backup --to FILE`, `backup --into DIR [--keep N]` | A logical copy read in one snapshot while the store serves: a header, each row as a JSON line, a trailer with row counts and a digest; one zstd stream. It is written under another name, put on disk and read again before it takes its own name, which no file may hold yet. `--keep` removes the oldest copies of the directory only after that. `--metrics-file` writes the time, rows and bytes for a collector of text files |
 | `drill --from FILE`, `drill --newest-in DIR` | Restores a copy into a scratch SQLite database and checks it. The live database is not touched |
 | `restore --from FILE` | Loads a copy into a database that holds no table, in one transaction, and starts a new epoch. A copy of either backend restores into either |
-| `integrity` | Layout, storage checks, stamps, and that every row reads |
+| `integrity` | Layout, storage checks, stamps, that every row reads, and that every count of disk versions is the number of rows it counts |
 | `new-epoch` | After the database's own recovery to an earlier time, where the timeline did not change |
 
 A copy loses what was written after it. PostgreSQL's replication and point-in-time recovery lose less and stay the first choice; the copy is what is left when they fail together with the server.

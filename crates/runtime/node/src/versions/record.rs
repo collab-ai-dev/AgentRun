@@ -125,6 +125,13 @@ pub struct VersionRecord {
     /// Why it is local though it was to be durable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_refused: Option<UploadRefused>,
+    /// How often a call changed it. Two answers about it may arrive elsewhere in either order.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub amendments: u64,
+}
+
+pub(crate) fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl VersionRecord {
