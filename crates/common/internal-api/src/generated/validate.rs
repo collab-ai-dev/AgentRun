@@ -1274,6 +1274,7 @@ pub const ENUMERATIONS: &[(&str, &[&str])] = &[
             "late",
             "superseded",
             "stale_copies",
+            "foreign",
         ],
     ),
     ("DiskVersionDurability", &["local", "uploading", "durable"]),
@@ -8644,6 +8645,7 @@ fn check_disk_version_commit_outcome(v: &Value, at: &At<'_>) -> R {
                     | "late"
                     | "superseded"
                     | "stale_copies"
+                    | "foreign"
             )
         )),
         at,

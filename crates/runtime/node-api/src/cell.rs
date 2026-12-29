@@ -10,6 +10,7 @@
 //!   bound to another tag closes the admission fence ([`NodeApi::tag_conflict`]).
 //! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
 //!   checkpoint's record as its seal wrote it, and its publication's status.
+//! - Durable disk versions (`disk-versions:commit`): from the version's record in its store.
 //!
 //! The node records no compatibility or boot fingerprint of a checkpoint: each is the canonical
 //! digest of what the node does record (the backend, the CPU template and the agent wire; the
@@ -18,18 +19,20 @@
 use std::collections::HashMap;
 
 use agentrun_artifact_format::ObjectName;
-use agentrun_identity::{CopyId, NodeTag, Uuid};
+use agentrun_identity::{CopyId, NodeTag, ObjectDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::PolicyCatalog;
 use agentrun_node::subsystems::ArchiveAttempt;
+use agentrun_node::versions::{CommitAnswer, VersionCommit};
 use agentrun_node::{
     CondemnationMode, CondemnedObject, Engine, FenceReason, LaneKind, PublicationStatus,
+    VersionView,
 };
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::error::{LaunchSnafu, NodeApiError, Result};
-use crate::record::{Owner, beside, node_record};
+use crate::record::{Owner, beside, node_record, same_shape};
 use crate::server::NodeApi;
 use crate::start::{digest_of, inline_content};
 
@@ -589,6 +592,51 @@ pub fn replica_answer(
         // The round ends without a replica, and the next one stores what this one could not name.
         internal::ReplicaCommitOutcome::StaleCopies => A::Stale,
     }
+}
+
+/// `disk-versions:commit` of `commit`, whose objects are at `origin`.
+pub fn version_commit(
+    commit: &VersionCommit<'_>,
+    origin: &str,
+) -> Result<internal::DiskVersionCommitRequest> {
+    let objects = commit.objects.iter().map(|object| {
+        // The question before the sending has no copies: it says nothing of them.
+        let copy = object.copy.map(|copy| copy.to_string());
+        internal::DiskVersionObject {
+            new: copy.is_some().then_some(object.new),
+            copy,
+            ..internal::DiskVersionObject::new(object.name.to_string(), object.bytes)
+        }
+    });
+    Ok(internal::DiskVersionCommitRequest {
+        version: same_shape("a disk version", &VersionView::of(commit.version))?,
+        origin_id: origin.to_owned(),
+        document: commit.document.to_string(),
+        objects: objects.collect(),
+        commit_not_after: commit.not_after_ms,
+        sent: commit.sent,
+    })
+}
+
+/// The engine's reading of a `disk-versions:commit` answer; none where it lacks what its
+/// outcome needs, and then the node asks again.
+pub fn version_commit_answer(answer: &internal::DiskVersionCommitAnswer) -> Option<CommitAnswer> {
+    use internal::DiskVersionCommitOutcome as Outcome;
+    Some(match answer.outcome {
+        Outcome::Committed => CommitAnswer::Committed {
+            document: ObjectDigest::parse(answer.document.as_deref()?).ok()?,
+        },
+        Outcome::Fits => CommitAnswer::Fits,
+        Outcome::OverQuota => CommitAnswer::OverQuota,
+        Outcome::Deleted => CommitAnswer::Deleted,
+        Outcome::Expired => CommitAnswer::Expired,
+        Outcome::Late => CommitAnswer::Late {
+            store_time_ms: answer.store_time_ms?,
+        },
+        Outcome::Superseded => CommitAnswer::Superseded,
+        Outcome::StaleCopies => CommitAnswer::StaleCopies(answer.stale.clone().unwrap_or_default()),
+        Outcome::Foreign => CommitAnswer::Foreign,
+    })
 }
 
 /// `archives:abandon` of `attempt`, whose attempt the node names `attempt_id`.

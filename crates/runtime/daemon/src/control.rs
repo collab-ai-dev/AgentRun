@@ -1536,6 +1536,8 @@ impl<B: Backend> ControlProcess<B> {
         });
         let archives =
             cell_archives::<B>(cell.clone(), &settings.system_dir, Arc::clone(&interfaces));
+        let versions_cell =
+            crate::version_calls::cell_versions(cell.as_ref(), settings.durable_origin.as_deref());
         let mounts = Arc::new(crate::mounts::NodeMounts::compose(
             &configuration,
             &driver,
@@ -1569,6 +1571,7 @@ impl<B: Backend> ControlProcess<B> {
         parts.mounts = mounts.engine_plane();
         parts.sessions = Arc::clone(&net) as _;
         parts.remote = Arc::new(remote.clone());
+        parts.version_origin = Arc::new(remote.clone());
         // A start of a published checkpoint the node does not hold reads its root through the
         // remote process; one only peers hold, from what its hold imported into the store.
         let published =
@@ -1580,6 +1583,9 @@ impl<B: Backend> ControlProcess<B> {
         parts.publication = Arc::new(RemotePublication::new(remote).with_rounds(rounds));
         if let Some(archives) = archives {
             parts.archives = archives;
+        }
+        if let Some(cell) = versions_cell {
+            parts.version_cell = cell;
         }
         parts.policies.clone_from(&policies);
         let engine = Engine::new(parts).map_err(boxed("build the engine"))?;

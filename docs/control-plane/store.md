@@ -286,7 +286,7 @@ A commit takes these steps in one transaction, about 20 statements whatever the 
 |---|---|---|
 | 1 | The version ID gives the sandbox, the tenant and the artifact. Each object has a digest or a name that this tenant assigned, and the document is among them | `400` |
 | 2 | The calling run of the node is admitted | `superseded` |
-| 3 | The sandbox was born on that node | `403` |
+| 3 | The sandbox was born on that node | `foreign` |
 | 4 | The artifact is not there yet | Ready: `committed`, with the recorded document. Any other state: `deleted` |
 | 5 | The version's row has not ended; the version's end time is ahead; `commit_not_after` is ahead, by a day at the most | `deleted`; `expired`; `late`, with the store's time |
 | 6 | One more version, and the bytes of the objects that no version of the tenant reaches yet, fit the tenant's policy. No policy: nothing fits | `over_quota` |

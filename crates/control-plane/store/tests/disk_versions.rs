@@ -296,9 +296,8 @@ async fn only_the_sandbox_s_own_node_records_a_version_and_only_a_whole_one() {
     let b = node("node-b", 2);
     register(&h, &b, "tagbbbbb").await;
     let good = Take::new(&sandbox(TAG, 1), 1, MIB);
-    h.post(COMMITS, API, good.body(&b))
-        .await
-        .refused(403, "forbidden");
+    // An answer and no refusal: a node takes no refusal for a word about its version.
+    assert_eq!(outcome(&h, &b, &good).await, "foreign");
     let old = node("node-a", 9);
     assert_eq!(outcome(&h, &old, &good).await, "superseded");
 

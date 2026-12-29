@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. Built in stages: the claim of a directory for one boot, the settling of a cut, the charge of scratch disks and the version store with its compaction stand; the calls and the durable versions follow, and this page grows with each. |
+| Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. Built in stages: a start of a durable version on another node is not there yet, and this page grows with it. |
 | Scope | Versions of a guest's data disk and of its root, taken while the guest runs: what a version is, the version store of a sandbox on its node, folds behind the answers, the rules that hold versions, the space they are sold, what a reset of the host ends, and the calls that would lose a data disk |
 | Owner area | storage |
 | Depends on | [node/disks/chains.md](chains.md), [node/disks/roots.md](roots.md), [node/mounts.md](../mounts.md#scratch-disks), [node/admission-and-capacity.md](../admission-and-capacity.md), [decisions/storage.md](../../decisions/storage.md) |
@@ -432,6 +432,62 @@ The API server of a cell is the first to check a create and a call, and the node
 | Warm stock | Serves no such create: stock has no disk that keeps versions |
 | A restore elsewhere | The node builds no restore specification of a record whose data disk keeps versions: a sandbox restored from one would have lost the disk without a word |
 | The calls of one sandbox | Sent to the owner as any other verb of a sandbox: the node that a hint names first, another one only after that node disowned the run. A take has 240 s, since the guest has 60 s of it and a VMM that does not answer up to 150 s |
+
+## Durable versions
+
+A version that its tenant asked to be durable is encoded, sent to the origin and then recorded in the control store, all
+of it behind the answer of the call. A node needs a cell and an origin for it; without either, a take or an amend that
+asks for it is `409`.
+
+**What is stored.** One compressed layer with the bytes that the version adds to the durable version under it, and a
+chain document that names every layer from the oldest on. The first durable version of a store is one layer of the whole
+disk. Fifteen layers of one level on top of a chain and the new one become one layer of the next level, so a chain
+grows with the logarithm of the versions. It begins anew, with one layer of the whole disk, when it would be deeper
+than a chain may be, when its layers together would hold more than twice what the disk holds, or when a layer of the
+version under it is not at the origin any more. A chain has no base of its own: what no layer has reads as zero.
+
+**One turn** takes one version of one store as far as it gets:
+
+| # | Step | If it fails |
+|---|---|---|
+| 1 | Encode into `upload/`, with room reserved on that disk. Every byte is read through the version's own files and checked against their maps | Three in a row, and the next version has the turn. A file that is lost or refuses its content: the version stays `local`, `upload_refused: failed` |
+| 2 | Ask the control store whether it would record the version | `over_quota`: the version stays `local` and says so. No answer: the same version again |
+| 3 | Ask which layers of the earlier version are at the origin | A layer that is not there four times in a row: the chain begins anew |
+| 4 | Send what is not there: the layer, then the document. The remote process moves the bytes, in the class of publications, and goes on with a large object where an earlier send stopped | Three sends in a row, then the next version; the staged files stay |
+| 5 | Commit: the version as it is now, each object with its copy | See below |
+| 6 | The answer is written into the version's record; the document and the block sets of the layer stay in the store for the next version | |
+
+A failure sets the time of the next turn of the store: 15 s, doubling to 300 s for an encode, 15 s for a send. No outage
+ends an upload, and one version that cannot be uploaded holds up no later one.
+
+**While a commit has no answer** nobody knows what the control store has. From its first try until an answer, a delete
+or an amend of that version is a `503` that may be sent again. A process that starts again sends the commit of each
+version that waits before it takes a new end time for it, for 300 s at the most.
+
+**What an answer means:**
+
+| Answer | Then |
+|---|---|
+| `committed` | The version is durable, with the document that the answer names. Where that is one of an earlier try, the chain of the next version begins anew, since this node does not have its block sets |
+| `deleted`, `expired` | The version has ended, and the node drops it |
+| `late` | The node's clock is behind the store's. The node takes the difference into its next time bound, and sends again |
+| `stale_copies` | A collector took a copy. The objects are stored again under new copies, three times |
+| `superseded` | A newer run of this node was admitted: this one waits for its operator |
+| `foreign` | The sandbox was born on another node: the version stays `local`. No refusal means this, a `403` least of all: it may be of the node's certificate |
+
+**Turns.** Four threads of a low priority serve all stores, one store at a time each. A free thread goes to the tenant
+with the fewest turns running, and of its stores to the one that is due the longest.
+
+**When the sandbox ends** first, its versions that wait stay on the node with their store, and the node is charged for
+those files (`left` in [node/admission-and-capacity.md](../admission-and-capacity.md)) until the last of them is
+durable or given up. The other versions go. A sweep does not ask such a store for room: it is what the tenant asked to
+be made safe. A node without an origin keeps nothing.
+
+**Claims.** The origin's collector asks the node before it takes an object
+([artifacts/collection.md](../../artifacts/collection.md)). The node claims every object that a staged
+upload or a kept document names, the staged ones first. A document that cannot be read fails the whole claim: the
+collector takes nothing then, and `agentrun_disk_version_documents_unreadable` is above 0
+([operations/runbooks.md](../../operations/runbooks.md#a-document-of-a-disk-version-cannot-be-read)).
 
 ## Locks
 

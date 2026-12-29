@@ -3,6 +3,7 @@
 //! https, cleartext otherwise), and over it:
 //!
 //! - the engine's [`ArchiveAuthority`] (`archives:commit`, `archives:abandon`, `archives:fail`);
+//!   its calls for disk versions are in [`crate::version_calls`];
 //! - the control-plane link ([`start_link`]): the registration loop, which registers until the
 //!   cell accepts and adopts what the answer carries, and registers again only when a call is
 //!   answered `node_registration_required` (a transport failure never drops a registered node
@@ -242,6 +243,21 @@ impl CellClient {
             registration.require();
         }
         Ok((status, body))
+    }
+}
+
+impl agentrun_remote::copies::CellCalls for CellClient {
+    fn post<'a>(
+        &'a self,
+        path: &'a str,
+        body: &'a serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = std::result::Result<(u16, Bytes), BoxError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let (status, answer) = CellClient::post(self, path, body).await?;
+            Ok((status.as_u16(), answer))
+        })
     }
 }
 

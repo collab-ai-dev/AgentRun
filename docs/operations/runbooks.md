@@ -160,6 +160,21 @@ that does not decode, with its key.
 4. `agentrund claims --config FILE --delete TABLE/KEY` deletes that row; a row that reads is refused. The next sweep removes
 the row's checkpoint where nothing else names it, once it is older than `lifecycle.orphan_age_guard_secs`.
 
+## A document of a disk version cannot be read
+
+`agentrun_disk_version_documents_unreadable` above 0: the node cannot say which objects at the origin its disk versions
+stand on. It answers no claim, so the collector takes nothing in the whole cell. Nothing is lost while it stands.
+
+1. The node's log names the file, `<digest>.document` in a version store or in its `upload/`, and why it does not read:
+the disk, the mode, or bytes that are not what the name says.
+
+2. A disk that does not read is a disk to replace: drain the node ([Drain a node](#drain-a-node)). A document can be
+fetched again: its name is its digest, and the origin has it under `objects/sha256:<digest>.<copy>`. Put it there with
+the node's owner and mode, written beside it and renamed.
+
+3. Where the origin does not have it either, no durable version names it: move the file out of the store. Do not remove
+it before a sweep of the node has passed and the metric is 0.
+
 ## An SDK user is not served
 
 Four conditions cover most of what a user of the E2B SDK sees. The numbers are where to start, not measured limits.

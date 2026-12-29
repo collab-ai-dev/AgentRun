@@ -435,10 +435,7 @@ pub fn commit(
         return Ok(answer(Outcome::Superseded));
     }
     if !bears_tag(tx, &caller.node_id, &asked.tag)? {
-        return refuse(
-            Refusal::Forbidden,
-            "the version's sandbox was born on another node",
-        );
+        return Ok(answer(Outcome::Foreign));
     }
     let artifact_id = ArtifactId::disk_version(asked.id).to_string();
     if let Some(artifact) = artifacts::load(tx, &artifact_id, Lock::Update, false)? {

@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// DiskVersionCommitOutcome : `deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written.
-/// `deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written.
+/// DiskVersionCommitOutcome : `deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written. `foreign`: the sandbox of the version was born on another node, and this one never commits it; no refusal says so, since one may be of the credential and pass.
+/// `deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written. `foreign`: the sandbox of the version was born on another node, and this one never commits it; no refusal says so, since one may be of the credential and pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum DiskVersionCommitOutcome {
     #[serde(rename = "committed")]
@@ -22,6 +22,8 @@ pub enum DiskVersionCommitOutcome {
     Superseded,
     #[serde(rename = "stale_copies")]
     StaleCopies,
+    #[serde(rename = "foreign")]
+    Foreign,
 }
 
 impl std::fmt::Display for DiskVersionCommitOutcome {
@@ -35,6 +37,7 @@ impl std::fmt::Display for DiskVersionCommitOutcome {
             Self::Late => write!(f, "late"),
             Self::Superseded => write!(f, "superseded"),
             Self::StaleCopies => write!(f, "stale_copies"),
+            Self::Foreign => write!(f, "foreign"),
         }
     }
 }

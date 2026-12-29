@@ -4775,8 +4775,8 @@ components:
         sent: {type: boolean, description: "Whether the objects are at the origin. Without it the store writes nothing and says whether the version would fit."}
     DiskVersionCommitOutcome:
       type: string
-      enum: [committed, fits, over_quota, deleted, expired, late, superseded, stale_copies]
-      description: "`deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written."
+      enum: [committed, fits, over_quota, deleted, expired, late, superseded, stale_copies, foreign]
+      description: "`deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written. `foreign`: the sandbox of the version was born on another node, and this one never commits it; no refusal says so, since one may be of the credential and pass."
     DiskVersionCommitAnswer:
       type: object
       additionalProperties: false
