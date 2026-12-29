@@ -83,7 +83,8 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
   --store-drill       database failures (ends); needs --store-replicas and the commands
   --lifecycle-drills  races across two replicas and two nodes (ends)
   --disk-versions     a data disk that keeps versions, in a cell of at least two nodes: takes,
-                      pages, creates from versions, rules, and the calls that are refused (ends)
+                      pages, creates from versions, rules, the calls that are refused, and durable
+                      versions on another node and after their sandbox (ends)
   --version-creates N how many sandboxes start from one version, one after the other (6)
   --tls               every internal hop mutual TLS
   --renewals SECS     under a load of SECS, every certificate of the cell ends after 10 minutes and
@@ -1645,7 +1646,7 @@ write_api_config() { # <file> <port> <replica id> <boot snapshot file>
     (( warm )) && printf 'sandbox_mem_mib_max = %s\n' $(( 32 * memtotal_mib ))
     (( host_loss )) && printf 'replica_period_secs = 30\n'
     # Small numbers, so that the drill meets them.
-    (( disk_versions )) && printf 'data_disk_gib_max = 8\ndisk_version_keep_last_count = 30\n'
+    (( disk_versions )) && printf 'data_disk_gib_max = 8\ndisk_version_keep_last_count = 30\ndurable_disk_version_max = 3\n'
     (( e2b )) && printf 'e2b_key_file = "%s"\narchive_after_secs = 600\n' "${secrets}/e2b-key"
     if (( paused_relief )); then
       printf '\n[[tenants]]\nname = "%s"\nauth_epoch = 1\nrevoked = false\ntoken_file = "%s"\n' \
@@ -6608,9 +6609,183 @@ section_root_versions() {
   fi
   acc_expect "the source's root is as the guest left it" "a=one b=two " "$(root_files "${id}")"
   status="$(take_version "${id}" rv-take-2 '{"root":true,"durable":true}')"
-  status_is "a durable version of the root answers 409" 409 "${status}"
+  status_is "a durable version of the root answers 400" 400 "${status}"
+  acc_expect "the message says that a root is never durable" true \
+    "$(jpy "${last}" '"never durable" in d.get("message", "")')"
   status="$(kill_sandbox "${id}")"
   status_is "the sandbox whose root keeps versions is ended" 200 "${status}"
+}
+
+version_field() { # <sandbox id> <version id> <field>: what the list says of the version
+  versions_call GET "$1" "?limit=1000" > /dev/null
+  jpy "${last}" "' '.join(str(v.get('$3', '')) for v in d.get('versions', []) if v['id'] == '$2')"
+}
+version_is() { # <sandbox id> <version id> <field> <value>
+  [[ "$(version_field "$1" "$2" "$3")" == "$4" ]]
+}
+amend_version() { # <sandbox id> <version id> <key> <body>: prints the status
+  MC_KEY="$3" versions_call PATCH "$1" "/$2" "$4"
+}
+imports_fetched() { # <node index>: how many disk versions the node has read from the origin
+  node_metrics "$1" "${work}/dv-imports.prom" > /dev/null
+  metric_value "${work}/dv-imports.prom" agentrun_disk_version_imports_ended_total 'end="fetched"'
+}
+
+# Durable versions: they are uploaded behind the take, start on a node that has nothing of them,
+# and outlive their sandbox.
+section_durable_versions() {
+  local id child status k other v1 v2 v3 v4 before i
+  local disk=',"data_disk":{"path":"/work","size_gib":1},"disk_versions":{"rules":{"keep_last_count":10}}'
+  if ! id="$(new_sandbox "$(boot_body "" "" "${disk}")")"; then
+    acc_fail "the sandbox of the durable versions was not served: $(head -c 300 "${last}")"
+    return
+  fi
+  k="$(owner_index "${id}")"
+  other="$(next_node "${k}")"
+  guest_writes "${id}" /work/a one > /dev/null
+  status="$(take_version "${id}" du-take-1 '{"durable":true}')"
+  status_is "a take of a durable version answers 201" 201 "${status}" || { kill_sandbox "${id}"; return; }
+  v1="$(field id)"
+  acc_expect "its answer waits for no upload" uploading "$(field durability)"
+  check "the version is durable within 60 s" mc_until 60 version_is "${id}" "${v1}" durability durable
+  guest_writes "${id}" /work/b two > /dev/null
+  take_version "${id}" du-take-2 > /dev/null
+  v2="$(field id)"
+  acc_expect "a take that does not ask stays on its node" local "$(field durability)"
+  status="$(amend_version "${id}" "${v2}" du-amend-2 '{"durable":true}')"
+  status_is "asking for it later answers 200" 200 "${status}"
+  check "and it is durable within 60 s" mc_until 60 version_is "${id}" "${v2}" durability durable
+  guest_writes "${id}" /work/c three > /dev/null
+  take_version "${id}" du-take-3 '{"durable":true}' > /dev/null
+  v3="$(field id)"
+  check "a third one is durable within 60 s" mc_until 60 version_is "${id}" "${v3}" durability durable
+  take_version "${id}" du-take-4 '{"durable":true}' > /dev/null
+  v4="$(field id)"
+  check "one above the tenant's three stays local and says why" \
+    mc_until 60 version_is "${id}" "${v4}" upload_refused over_quota
+  acc_expect "it is no less a version of its node" local "$(version_field "${id}" "${v4}" durability)"
+
+  # The node that took them takes no creates: a durable version starts on the other one.
+  status="$(node_admin "${k}" POST /v1/drain '{}')"
+  status_is "the versions' node is drained" 200 "${status}"
+  before="$(imports_fetched "${other}")"
+  for i in 1 2; do
+    # The API server hears of the drain with the node's next frame.
+    status="$(create_retried "$(boot_body "" "" ",\"timeout_secs\":10,\"data_disk\":{\"path\":\"/work\",\"size_gib\":1,\"from_version\":\"${v1}\"}")" 40)"
+    if ! status_is "create ${i} from a version of the drained node is served" 201 "${status}"; then
+      continue
+    fi
+    child="$(field sandbox_id)"
+    acc_expect "it runs on the other node" "${other}" "$(owner_index "${child}")"
+    acc_expect "and its disk is the version's" "a=one " "$(work_files "${child}")"
+    acc_expect "the guest writes it" "b" "$(guest_writes "${child}" /work/b b | tr -d '\r')"
+    status="$(take_version "${child}" "du-take-child-${i}")"
+    status_is "a take of the clone answers 201" 201 "${status}"
+    kill_sandbox "${child}" > /dev/null
+  done
+  acc_expect "the two of them read the origin once" 1 "$(( $(imports_fetched "${other}") - ${before:-0} ))"
+  status="$(create "$(boot_body "" "" ",\"timeout_secs\":5,\"data_disk\":{\"path\":\"/work\",\"size_gib\":1,\"from_version\":\"${v4}\"}")")"
+  status_is "a create from a version that only the drained node has answers 503" 503 "${status}"
+  acc_expect "and may be sent again" true "$(field retryable)"
+  status="$(node_admin "${k}" DELETE /v1/drain)"
+  status_is "the node is undrained" 200 "${status}"
+  acc_expect "the source ran on all the while" "a=one b=two c=three " "$(work_files "${id}")"
+
+  # The source ends, and the durable versions stay.
+  status="$(kill_sandbox "${id}")"
+  status_is "the source of the durable versions is ended" 200 "${status}"
+  if child="$(new_sandbox "$(version_body "${v2}")")"; then
+    acc_expect "a durable version starts after its sandbox ended" "a=one b=two " "$(work_files "${child}")"
+    kill_sandbox "${child}" > /dev/null
+  else
+    acc_fail "a create from a durable version of an ended sandbox was not served: $(head -c 300 "${last}")"
+  fi
+  status="$(create "$(version_body "${v4}")")"
+  status_is "one that was not durable ended with it: 404" 404 "${status}"
+  status="$(amend_version "${id}" "${v1}" du-amend-1 '{"expires_after_secs":3600,"labels":{"step":"one"}}')"
+  status_is "more time for a version of the ended sandbox answers 200" 200 "${status}"
+  acc_expect "with its new label" "durable one" "$(field durability) $(field labels.step)"
+  status="$(amend_version "${id}" "${v3}" du-amend-3 '{"expires_after_secs":1}')"
+  status_is "an end in one second answers 200" 200 "${status}"
+  sleep 2
+  status="$(create "$(version_body "${v3}")")"
+  status_is "a version past its end starts nothing" 404 "${status}"
+  status="$(MC_KEY=du-delete-2 versions_call DELETE "${id}" "/${v2}")"
+  status_is "a delete of a version of the ended sandbox answers 200" 200 "${status}"
+  status="$(create "$(version_body "${v2}")")"
+  status_is "and it starts nothing any more" 404 "${status}"
+  if (( nodes > 1 )); then section_lost_versions "${v1}"; fi
+}
+
+tenant_versions() { # <query>: sequence:state of each version the tenant's list answers, newest first
+  api GET "/v1/disk-versions?limit=1000&$1" > /dev/null
+  jpy "${last}" '" ".join("{}:{}".format(v["version"]["sequence"], v["state"]) for v in d["versions"]) if "versions" in d else "unanswered"'
+}
+tenant_versions_are() { [[ "$(tenant_versions "$1")" == "$2" ]]; } # <query> <list>
+tenant_version() { # <method> <version id> [body]: a call by the version's ID alone; the status
+  api "$1" "/v1/disk-versions/$2" "${3-}"
+}
+create_answers() { # <body> <status>: whether a create answers it now
+  [[ "$(create "$1")" == "$2" ]]
+}
+
+# The loss of a node: its three processes die, and its operator retires it. What was durable starts
+# on the other node and is deleted there; what was not is lost, and the tenant's list says so.
+section_lost_versions() { # <a durable version>
+  local id child status k other local_version durable i held
+  if ! id="$(new_sandbox "$(version_body "$1")")"; then
+    acc_fail "the sandbox whose node is lost was not served: $(head -c 300 "${last}")"
+    return
+  fi
+  k="$(owner_index "${id}")"
+  other="$(next_node "${k}")"
+  take_version "${id}" lv-take-1 '{"labels":{"step":"local"}}' > /dev/null
+  local_version="$(field id)"
+  guest_writes "${id}" /work/b two > /dev/null
+  take_version "${id}" lv-take-2 '{"durable":true,"labels":{"step":"kept"}}' > /dev/null
+  durable="$(field id)"
+  check "the tenant's list has both within 60 s, one of them durable" \
+    mc_until 60 tenant_versions_are "sandbox_id=${id}" "1:durable 0:local"
+  acc_expect "a label finds the one that has it, in whatever sandbox" "1:durable" "$(tenant_versions "label=step%3Dkept")"
+  status="$(tenant_version GET "${local_version}")"
+  status_is "a version is read by its ID alone" 200 "${status}"
+  acc_expect "with its sandbox" "${id}" "$(field sandbox_id)"
+  status="$(api GET /v1/disk-version-usage)"
+  status_is "the usage of the disk versions answers 200" 200 "${status}"
+  held="$(jpy "${last}" "sum(1 for v in d.get('disks', []) if v['sandbox_id'] == '${id}' and v['held_bytes'] > 0)")"
+  acc_expect "it has a row for the sandbox" 1 "${held}"
+
+  kill -KILL "$(pid_of "$(node_stem "$k")")" "$(pid_of "$(node_stem "$k")-net")" "$(pid_of "$(node_stem "$k")-remote")" 2>/dev/null
+  acc_note "${node_ids[k]} is lost: its three processes are killed"
+  for i in 1 2; do
+    status="$(create_retried "$(version_body "${durable}")" 90)"
+    if ! status_is "create ${i} from a durable version of the lost node is served" 201 "${status}"; then
+      continue
+    fi
+    child="$(field sandbox_id)"
+    acc_expect "it runs on the other node" "${other}" "$(owner_index "${child}")"
+    acc_expect "and its disk is the version's" "a=one b=two " "$(work_files "${child}")"
+    kill_sandbox "${child}" > /dev/null
+  done
+  status="$(MC_KEY=lv-delete-early tenant_version DELETE "${durable}")"
+  status_is "while nobody retired the node a delete answers 503" 503 "${status}"
+
+  status="$(store_call "${secrets}/store-admin-token" DELETE "/internal/v1/registry/nodes/${node_ids[k]}/incarnations/${node_uids[k]}?confirm=true")"
+  status_is "the lost node is retired" 200 "${status}"
+  acc_expect "the list says what is lost and what is not" "1:durable 0:lost" "$(tenant_versions "sandbox_id=${id}")"
+  acc_expect "and finds the lost ones by their state" "0:lost" "$(tenant_versions "sandbox_id=${id}&state=lost")"
+  check "a create from the lost version answers 404 once the API server knows of it" \
+    mc_until 60 create_answers "$(version_body "${local_version}")" 404
+  status="$(MC_KEY=lv-delete-1 tenant_version DELETE "${durable}")"
+  status_is "a delete of the durable version answers 200" 200 "${status}"
+  acc_expect "with the version as it was" "durable kept" "$(field durability) $(field labels.step)"
+  acc_expect "the list says that it ended" "1:ended 0:lost" "$(tenant_versions "sandbox_id=${id}")"
+  status="$(create "$(version_body "${durable}")")"
+  status_is "and it starts nothing any more" 404 "${status}"
+  status="$(MC_KEY=lv-delete-2 tenant_version DELETE "${durable}")"
+  status_is "a second delete answers 404" 404 "${status}"
+  # The remote process of the lost node left the devices of its guests: the next one gives them back.
+  start_remote "$k"
 }
 
 section_disk_versions() {
@@ -6738,7 +6913,6 @@ section_disk_versions() {
   acc_expect "its number follows the last, the dropped ones not given again" 3 "$(field sequence)"
 
   section_root_versions
-  section_both_versions
 
   # The versions end with their sandbox.
   status="$(kill_sandbox "${id}")"
@@ -6747,6 +6921,10 @@ section_disk_versions() {
   status_is "a create from a version of the ended sandbox answers 404" 404 "${status}"
   acc_expect "the message says why a version may be gone" true \
     "$(jpy "${last}" '"its sandbox ended" in d.get("message", "")')"
+
+  # Only now: beside the sandbox above, one node of this drill has no room for two of these.
+  section_both_versions
+  section_durable_versions
 }
 
 # ---------------------------------------------------------------------------------------------
