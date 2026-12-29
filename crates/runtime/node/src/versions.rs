@@ -28,7 +28,7 @@ pub mod turn;
 pub mod uploads;
 
 pub use claim::{DiscardedVersions, claim_stores};
-pub use compact::{Compaction, NoVm, Placement, compact, learn_present};
+pub use compact::{Compaction, NoVm, Placement, compact, compact_turn, learn_present};
 pub use error::{OverWhy, VersionError};
 pub use imports::{IMPORT_KEPT, Import, ImportKey, ImportedFrom, Imports};
 pub use lanes::{LANES, Lanes, Work};
@@ -41,7 +41,7 @@ pub use report::{
     RosterPage, VersionIndex, sum_of,
 };
 pub use schedule::{Failure, Schedule, Turn};
-pub use slots::{CompactQueue, Shared, Stores};
+pub use slots::{AfterTurn, COMPACT_THREADS, CompactQueue, Shared, Stores};
 pub use store::{ChainView, CheckedOut, Policy, Take, TakeCut, VersionStore, unlink};
 pub use turn::{
     CommitAnswer, CommitObject, Ended, NoVersionAuthority, Room, SendRefused, Turned, UploadState,

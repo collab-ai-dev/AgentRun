@@ -8,6 +8,7 @@
 //! open row: the next one closes it where the store has the version, and removes it where not.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,13 +35,15 @@ use crate::engine::{
     applied, begin, replay,
 };
 use crate::entry::version_imports::{DataOrigin, Wanted, another_size, base_under};
+use crate::entry::version_uploads::lower_priority;
 use crate::entry::versioned::section_of;
 use crate::entry::{Mutation, live_row};
 use crate::error::{DiskVersionsSnafu, EngineError, Result, StoreSnafu};
+use crate::ledger::Need;
 use crate::subsystems::{GuestError, ResolvedTemplate};
 use crate::versions::{
-    Disk, Durability, Placement, Policy, Shared, Take, TakeCut, UploadRefused, VersionError,
-    VersionRecord, VersionStore, compact, learn_present, unlink,
+    AfterTurn, Compaction, Disk, Durability, Placement, Policy, Shared, Take, TakeCut,
+    UploadRefused, VersionError, VersionRecord, VersionStore, compact_turn, learn_present, unlink,
 };
 
 /// The one end of the guest's part of a take, however many disks are written back and whatever
@@ -781,6 +784,10 @@ impl<D: Driver + 'static> Engine<D> {
         core.check_alive()?;
         let mutation = take.mutation;
         let operation = mutation.operation_id;
+        if take.durable && take.root {
+            // No sandbox could serve it, whatever disks it keeps.
+            return Err(EngineError::invalid(agentrun_domain::ROOT_NEVER_DURABLE));
+        }
         agentrun_domain::check_version_labels(&take.labels)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         let now = u64::try_from(core.now_ms()).unwrap_or(0);
@@ -834,10 +841,6 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(conflict(format!(
                 "sandbox {sandbox} keeps versions of its root alone: ask for the root"
             )));
-        }
-        if take.durable && take.root {
-            // No sandbox could serve it.
-            return Err(EngineError::invalid(agentrun_domain::ROOT_NEVER_DURABLE));
         }
         if take.durable && roots {
             return Err(root_is_never_durable());
@@ -1401,7 +1404,10 @@ impl<D: Driver + 'static> Engine<D> {
         let engine = self.clone();
         let spawned = std::thread::Builder::new()
             .name("version-compact".to_owned())
-            .spawn(move || engine.work_compactions());
+            .spawn(move || {
+                lower_priority();
+                engine.work_compactions();
+            });
         if let Err(error) = spawned {
             tracing::warn!(%error, "no thread for the compactions of disk versions: they run here");
             self.work_compactions();
@@ -1410,36 +1416,65 @@ impl<D: Driver + 'static> Engine<D> {
 
     fn work_compactions(&self) {
         while let Some(sandbox) = self.core.compactions.next() {
-            if !self.core.alive.load(std::sync::atomic::Ordering::SeqCst) {
-                continue;
+            let after = if self.core.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                self.compaction_turn(sandbox)
+            } else {
+                AfterTurn::Rests
+            };
+            self.core.compactions.done(sandbox, after);
+        }
+    }
+
+    fn compaction_turn(&self, sandbox: SandboxId) -> AfterTurn {
+        // A panic would leave the queue without its thread, and every store with it.
+        let turned = catch_unwind(AssertUnwindSafe(|| self.compact_store_once(sandbox)));
+        match turned {
+            Ok(Ok(done)) if done.more => AfterTurn::Again,
+            Ok(Ok(done)) if done.no_room => {
+                tracing::info!(%sandbox, "the node has no room for a fold of disk versions: the next sweep asks again");
+                AfterTurn::WaitsForRoom
             }
-            if let Err(error) = self.compact_store(sandbox) {
+            Ok(Ok(_)) => AfterTurn::Rests,
+            Ok(Err(error)) => {
                 tracing::warn!(%sandbox, %error, "a compaction of disk versions failed; the next event of its store runs it again");
+                AfterTurn::Rests
+            }
+            Err(_) => {
+                tracing::error!(%sandbox, "a compaction of disk versions panicked; the next event of its store runs it again");
+                AfterTurn::Rests
             }
         }
     }
 
-    /// One compaction of the store of `sandbox`, where it is open or its sandbox has a row.
+    /// The whole compaction of the store of `sandbox`, turn by turn.
+    #[cfg(test)]
     pub(crate) fn compact_store(&self, sandbox: SandboxId) -> Result<()> {
+        while self.compact_store_once(sandbox)?.more {}
+        Ok(())
+    }
+
+    /// One turn of the compaction of the store of `sandbox`, where it is open or its sandbox has
+    /// a row.
+    fn compact_store_once(&self, sandbox: SandboxId) -> Result<Compaction> {
         let core = &self.core;
         let store = match core.stores.opened(sandbox) {
             Some(store) => store,
             None => {
                 let Some(entry) = core.row_any(&sandbox)? else {
-                    return Ok(());
+                    return Ok(Compaction::default());
                 };
                 let Some(kept) = section_of(&entry.record)? else {
-                    return Ok(());
+                    return Ok(Compaction::default());
                 };
                 match core.version_store(&entry, &kept, None)? {
                     Some(store) => store,
-                    None => return Ok(()),
+                    None => return Ok(Compaction::default()),
                 }
             }
         };
         let placement = UnderVm { core, sandbox };
-        let done =
-            compact(&store, &placement).map_err(|error| store_error("compact the store", error))?;
+        let done = compact_turn(&store, &placement)
+            .map_err(|error| store_error("compact the store", error))?;
         let metrics = &crate::metrics::METRICS;
         metrics
             .disk_versions_dropped_total
@@ -1452,10 +1487,13 @@ impl<D: Driver + 'static> Engine<D> {
         metrics
             .disk_version_folds_total
             .add(u64::try_from(done.folds.len()).unwrap_or(0));
-        if done.over {
+        metrics
+            .disk_version_given_back_bytes_total
+            .add(done.given_back);
+        if done.over && !done.more {
             tracing::warn!(%sandbox, "the disk versions of a sandbox are over their space with nothing left to drop: its next take is refused");
         }
-        Ok(())
+        Ok(done)
     }
 
     /// The sweep of the versions: those past their end time go, whatever holds them; the store
@@ -1484,6 +1522,15 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         self.note_uploads(now);
+        for sandbox in core.compactions.take_without_room() {
+            self.queue_compaction(sandbox);
+        }
+        let (waiting, oldest) = core.compactions.waiting();
+        let metrics = &crate::metrics::METRICS;
+        (metrics.disk_version_compactions_waiting).set(i64::try_from(waiting).unwrap_or(i64::MAX));
+        let age = oldest.map_or(0, |since| since.elapsed().as_secs());
+        (metrics.disk_version_compaction_oldest_seconds)
+            .set(i64::try_from(age).unwrap_or(i64::MAX));
         for sandbox in sandboxes {
             // A row that cannot be read keeps the directory: it never counts as ended.
             let Ok(row) = core.row_any(&sandbox) else {
@@ -1751,6 +1798,19 @@ impl<D: Driver + 'static> Placement for UnderVm<'_, D> {
 
     fn placed(&self, guard: &UnderVmGuard, store: &VersionStore, disk: Disk) {
         self.stand(guard, store, disk);
+    }
+
+    fn room(&self, dir: &Path, bytes: u64, frees: bool) -> Option<Box<dyn std::fmt::Debug + '_>> {
+        let need = Need {
+            output: bytes,
+            ..Need::default()
+        };
+        let charge = if frees {
+            self.core.ledger.relieving(dir, &need)
+        } else {
+            self.core.ledger.background(dir, &need)
+        };
+        Some(Box::new(charge.ok()?))
     }
 
     fn settled(&self, guard: &UnderVmGuard, store: &VersionStore) {

@@ -128,20 +128,70 @@ fn a_store_that_nobody_uses_is_closed_and_opened_again_at_the_next_call() {
 #[test]
 fn a_store_waits_for_its_compaction_once_and_one_thread_works_the_queue() {
     let queue = CompactQueue::default();
-    assert!(queue.is_empty());
+    assert_eq!(queue.waiting(), (0, None));
     // The first event starts the thread; the others find one.
     assert!(queue.push(sandbox()));
     assert!(!queue.push(sandbox()));
     assert!(!queue.push(other()));
-    assert_eq!(queue.len(), 2);
+    let (waiting, oldest) = queue.waiting();
+    assert_eq!(waiting, 2);
+    assert!(oldest.is_some());
     assert_eq!(queue.next(), Some(sandbox()));
     // An event for the store that is being worked on puts it in again, behind the others.
     assert!(!queue.push(sandbox()));
+    queue.done(sandbox(), AfterTurn::Rests);
     assert_eq!(queue.next(), Some(other()));
+    // So does more work in it.
+    queue.done(other(), AfterTurn::Again);
     assert_eq!(queue.next(), Some(sandbox()));
+    queue.done(sandbox(), AfterTurn::Rests);
+    assert_eq!(queue.next(), Some(other()));
+    queue.done(other(), AfterTurn::Rests);
     // The queue is empty and the thread is gone in one step: the next event starts one.
     assert_eq!(queue.next(), None);
     assert!(queue.push(other()));
     assert_eq!(queue.next(), Some(other()));
+    queue.done(other(), AfterTurn::Rests);
     assert_eq!(queue.next(), None);
+}
+
+#[test]
+fn a_store_whose_fold_found_no_room_waits_until_it_is_asked_for_or_has_an_event() {
+    let queue = CompactQueue::default();
+    assert!(queue.push(sandbox()));
+    assert_eq!(queue.next(), Some(sandbox()));
+    queue.done(sandbox(), AfterTurn::WaitsForRoom);
+    assert_eq!(queue.waiting(), (1, None));
+    // The thread does not turn round and round on a full node.
+    assert_eq!(queue.next(), None);
+    assert_eq!(queue.take_without_room(), [sandbox()]);
+    assert!(queue.take_without_room().is_empty());
+    // An event that came during the turn has it in the queue: it waits there alone.
+    assert!(queue.push(sandbox()));
+    assert_eq!(queue.next(), Some(sandbox()));
+    assert!(!queue.push(sandbox()));
+    queue.done(sandbox(), AfterTurn::WaitsForRoom);
+    assert!(queue.take_without_room().is_empty());
+    assert_eq!(queue.next(), Some(sandbox()));
+    queue.done(sandbox(), AfterTurn::WaitsForRoom);
+    assert_eq!(queue.next(), None);
+    assert!(queue.push(sandbox()));
+    assert!(queue.take_without_room().is_empty());
+}
+
+#[test]
+fn a_store_has_one_turn_at_a_time_on_two_threads() {
+    let queue = CompactQueue::new(2);
+    assert!(queue.push(sandbox()));
+    assert!(queue.push(other()));
+    assert!(!queue.push(other()));
+    assert_eq!(queue.next(), Some(sandbox()));
+    // The second thread finds the other store, and then only the one that is worked on.
+    assert_eq!(queue.next(), Some(other()));
+    assert!(!queue.push(sandbox()));
+    queue.done(other(), AfterTurn::Rests);
+    assert_eq!(queue.next(), None);
+    // The first thread takes it once its turn is over.
+    queue.done(sandbox(), AfterTurn::Rests);
+    assert_eq!(queue.next(), Some(sandbox()));
 }

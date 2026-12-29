@@ -525,6 +525,12 @@ pub struct EngineMetrics {
     pub disk_versions_dropped_total: Counter<VersionDropLabel, { VersionDropLabel::CARDINALITY }>,
     /// Folds that a compaction of disk versions placed.
     pub disk_version_folds_total: Counter,
+    /// Bytes that sealed files of disk versions had on the disk, never wrote and gave back.
+    pub disk_version_given_back_bytes_total: Counter,
+    /// The stores of disk versions that wait for a turn of their compaction.
+    pub disk_version_compactions_waiting: Gauge,
+    /// How long the first of them has waited: one thread is too few where this grows.
+    pub disk_version_compaction_oldest_seconds: Gauge,
     /// Files that name objects of disk versions at the origin and cannot be read: until there is
     /// none, this node answers no claim, and the origin's collector takes nothing.
     pub disk_version_documents_unreadable: Gauge,

@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use agentrun_identity::SandboxId;
 use ahash::{AHashMap, AHashSet};
@@ -130,59 +131,127 @@ impl Stores {
     }
 }
 
-/// The stores that wait for a compaction. A store is in the queue at most once: an event for a
-/// store that waits already adds nothing, and one for the store that is being worked on puts
-/// it in again behind the others. One thread works the queue: the event that finds none starts
-/// it, and it ends when the queue is empty. "The queue is empty" and "there is no thread any
-/// more" are one step under the queue's lock, so no event falls between them.
-#[derive(Debug, Default)]
+/// How many threads of a node compact its stores. More of them put more I/O beside the guests:
+/// the age of the queue's oldest entry says whether one is too few.
+pub const COMPACT_THREADS: usize = 1;
+
+/// How a turn of a store ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterTurn {
+    /// The store is as it should be until its next event.
+    Rests,
+    /// It has more to do: its next turn comes behind the stores that wait.
+    Again,
+    /// The node had no room for its fold: it waits until somebody asks for it again.
+    WaitsForRoom,
+}
+
+/// The stores that wait for a turn of their compaction. A store is in the queue at most once: an
+/// event for a store that waits already adds nothing, and one for the store that is being worked
+/// on puts it in again behind the others. A store has one turn at a time, whatever the number of
+/// threads. The event that finds too few threads starts one, and a thread ends when it finds
+/// nothing to take: "there is nothing to take" and "there is one thread less" are one step under
+/// the queue's lock, so no event falls between them.
+#[derive(Debug)]
 pub struct CompactQueue {
+    threads: usize,
     state: Mutex<QueueState>,
 }
 
 #[derive(Debug, Default)]
 struct QueueState {
-    waiting: VecDeque<SandboxId>,
+    /// The stores that wait, each with the time since when.
+    waiting: VecDeque<(SandboxId, Instant)>,
     queued: AHashSet<SandboxId>,
-    working: bool,
+    working: AHashSet<SandboxId>,
+    /// The stores whose fold found no room.
+    without_room: AHashSet<SandboxId>,
+    threads: usize,
+}
+
+impl Default for CompactQueue {
+    fn default() -> Self {
+        CompactQueue::new(COMPACT_THREADS)
+    }
+}
+
+impl QueueState {
+    fn put(&mut self, sandbox: SandboxId) {
+        self.without_room.remove(&sandbox);
+        if self.queued.insert(sandbox) {
+            self.waiting.push_back((sandbox, Instant::now()));
+        }
+    }
 }
 
 impl CompactQueue {
-    /// An event of the store of `sandbox`. `true` where the caller has to start the thread
-    /// that works the queue.
+    /// A queue that at most `threads` threads work, and at least one.
+    pub fn new(threads: usize) -> Self {
+        CompactQueue {
+            threads: threads.max(1),
+            state: Mutex::default(),
+        }
+    }
+
+    /// An event of the store of `sandbox`. `true` where the caller has to start a thread that
+    /// works the queue.
     #[must_use = "the caller starts the worker where this is true"]
     pub fn push(&self, sandbox: SandboxId) -> bool {
         let mut state = self.state.lock();
-        if state.queued.insert(sandbox) {
-            state.waiting.push_back(sandbox);
-        }
-        !std::mem::replace(&mut state.working, true)
+        state.put(sandbox);
+        let starts = state.threads < self.threads;
+        state.threads += usize::from(starts);
+        starts
     }
 
-    /// The next store for the working thread, or `None`: the thread ends, and the next event
-    /// starts a new one.
+    /// The next store for a working thread, which ends its turn by [`Self::done`]; or `None`:
+    /// the thread ends, and the next event starts a new one. A store that has its turn on
+    /// another thread is passed over: that thread takes it afterwards.
     pub fn next(&self) -> Option<SandboxId> {
         let mut state = self.state.lock();
-        match state.waiting.pop_front() {
-            Some(sandbox) => {
+        let at = (state.waiting.iter()).position(|(one, _)| !state.working.contains(one));
+        match at.and_then(|at| state.waiting.remove(at)) {
+            Some((sandbox, _)) => {
                 state.queued.remove(&sandbox);
+                state.working.insert(sandbox);
                 Some(sandbox)
             }
             None => {
-                state.working = false;
+                state.threads = state.threads.saturating_sub(1);
                 None
             }
         }
     }
 
-    /// How many stores wait.
-    pub fn len(&self) -> usize {
-        self.state.lock().waiting.len()
+    /// The turn of `sandbox` is over.
+    pub fn done(&self, sandbox: SandboxId, after: AfterTurn) {
+        let mut state = self.state.lock();
+        state.working.remove(&sandbox);
+        match after {
+            AfterTurn::Rests => {}
+            AfterTurn::Again => state.put(sandbox),
+            AfterTurn::WaitsForRoom => {
+                // An event that came meanwhile has it in the queue already.
+                if !state.queued.contains(&sandbox) {
+                    state.without_room.insert(sandbox);
+                }
+            }
+        }
     }
 
-    /// Whether no store waits.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// The stores whose fold found no room: the caller queues each again.
+    pub fn take_without_room(&self) -> Vec<SandboxId> {
+        self.state.lock().without_room.drain().collect()
+    }
+
+    /// How many stores wait, those without room among them, and since when the first of the
+    /// queue does.
+    pub fn waiting(&self) -> (usize, Option<Instant>) {
+        let state = self.state.lock();
+        (
+            state.waiting.len() + state.without_room.len(),
+            state.waiting.front().map(|(_, since)| *since),
+        )
     }
 }
 

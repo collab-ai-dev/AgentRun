@@ -78,8 +78,10 @@ suspended, and the call answers `indeterminate` with that said; a resume of the 
 and the simulated backend take the resume from one shared function, so that all three try the same number of
 times.
 
-A backend states `disk_versions` where it does this: Firecracker and the simulated backend, whose disks are the node's
-own chain files. Cloud Hypervisor does not yet.
+A backend states `disk_versions` where it does this: Firecracker, Cloud Hypervisor (Linux guests), and the simulated
+backend, whose disks are the node's own chain files. The two VMMs differ in one point: the stop of a Cloud Hypervisor
+guest waits for the requests of all its devices, up to 30 s where one hangs in the host's disk, and the cut of two
+disks is refused then with the guest running again.
 
 **The root of a guest that keeps versions of it keeps the syncs of its overlay.** Its create sets
 `root_keeps_versions` in the VM's description, the node writes `agentrun_root_syncs=1` on the kernel's command
@@ -205,9 +207,15 @@ directory.
 **When a store is compacted.** After a take, after new rules, after `keep` is taken off, after a delete, after an
 end time, after a finished upload. There is no timer: a rule about time counts back from the newest version, so
 without one of these events nothing changes. A store waits in the queue at most once; an event for the store
-that is being worked on puts it in again behind the others. One thread works the queue for the whole node, at
-the lowest priority: the event that finds none starts it, and it ends when the queue is empty, which is one step
-with "there is no thread any more" under the queue's lock.
+that is being worked on puts it in again behind the others. One thread works the queue for the whole node, at a
+nice value ten above the process's: the event that finds none starts it, and it ends when the queue is empty, which
+is one step with "there is no thread any more" under the queue's lock.
+
+The stores have turns. A turn writes one fold at the most, and a store with more to do goes behind the others: a
+disk of a terabyte costs a small one the wait for one fold, not for a whole compaction. The number of threads is an
+argument of the queue with the value 1, since more of them put more I/O beside the guests;
+`agentrun_disk_version_compaction_oldest_seconds` says whether one is too few. A store has one turn at a time,
+whatever the number.
 
 ## Folds
 
@@ -227,7 +235,7 @@ entries: it is there for the reader.
 
 3. **The bound.** With more than 28 files, the oldest ones from place 28 on are folded.
 
-4. Else nothing. The root comes before the data disk, one fold at a time, until none is left.
+4. Else nothing. The root comes before the data disk, one fold a turn, until none is left.
 
 The test for garbage reads the sizes first: the distinct blocks of a run are at least the largest, over its
 files, of the file's own data less the zeros of every newer file of the run. The data and the zeros are what the
@@ -239,6 +247,15 @@ store's, and checks that the files of the run are still neighbours of the newest
 is removed at once, the compaction ends, and no version is dropped for room after it. The file that had the
 newest name of the run gets one more name in `merging/` before the rename, so that the rename frees nothing under
 the locks. The placement is refused where the sandbox does not run on the VM that the fold was made for.
+
+**Room.** Before a fold is written its largest size, the data of the files that it joins, is asked of the node's
+maintenance ledger. A fold for depth or for the bound is admitted as every background job is. A fold for garbage
+gives back more than it takes, so it is admitted wherever the filesystem can hold it, also above the level at which
+other work stops: a full node needs it most. Where there is no room the compaction ends, no version is dropped for
+room after it, and the next sweep asks again.
+
+**Reads ahead.** A sealed file is cold, since its writer went past the page cache. While it copies, a fold asks the
+kernel for the next 8 MiB of its runs (`POSIX_FADV_WILLNEED`), so that small runs are not read one at a time.
 
 The running VM is told nothing. From the store's newest head down, each name of the VM's directory that reads
 another file than the store's is exchanged for the store's file, the oldest first; then every sealed name that
@@ -253,6 +270,23 @@ The bound of the folds (28) lies below the bound of the engine (32 files with th
 while a fold is written. A take that finds no room is refused before the guest is asked for anything, and says
 which of two things holds: the folds are behind (retryable, "take it again"), or the VM's own chain is full and
 folds cannot go into it (a conflict: a pause and a resume make room).
+
+## What a file never wrote
+
+A writer allocates a whole chunk (`local_cow.allocate_ahead_kib`, 32 KiB) at its first write into it, so a version of
+scattered small writes takes several times what it holds. Its file is sealed and gets no write any more. At the end
+of a compaction, and before a version is dropped for room, each file of the store that was not looked at before gives
+back what it never wrote: over each run of blocks that its map does not own, in a chunk that has a data block, a hole
+is punched.
+
+- The map decides, never what a block reads as: an owned zero and a block that nobody owns are two things.
+- A file that takes less than a quarter more than its data, its map pages and its header is left as it is. So is one
+that a fold wrote, which has no gaps, and a file of the run that the next fold replaces: folds come first.
+- One turn makes 100 holes at the most. A kill in the middle leaves a file that reads the same, and the next look
+goes over it again.
+- Owner and mode stay, and the time of the last change is put back: the encoder knows a sealed file by its inode,
+its length and that time.
+- Every chain that links the file gains by it, those of clones too.
 
 ## Rules
 
@@ -294,13 +328,18 @@ read only where the plain sum is above the bound. One compaction of a store runs
 
 ```text
 drop every version that no rule holds
-while a fold at 200 % is there: write it, place it        not placed -> stop
+while a fold at 200 % is there: write it, place it        not placed, or no room -> stop
 while the versions take more than max_bytes:
-    fold at 150 % (at 100 % where nothing may be dropped)  placed -> again, not placed -> stop
-    in a clone: the same with the files it began with      placed -> again, not placed -> stop
+    fold at 150 % (at 100 % where nothing may be dropped)  placed -> again, not placed, or no room -> stop
+    in a clone: the same with the files it began with      placed -> again, not placed, or no room -> stop
+    else give back what the files never wrote              -> again, once for each file
+    else let the files of the last upload go               -> again
     else drop one version for room                         -> again
     else the store is over its space; stop
+give back what the files never wrote
 ```
+
+Each fold, and each 100 holes, ends the turn of the store; its next turn begins at the top.
 
 For room the oldest version of a schedule goes first, then the oldest of a call; never one with `keep`, one on
 its way to the origin, or the newest of a disk. Where only those are left, the newest of a disk that is not the

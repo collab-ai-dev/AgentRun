@@ -84,8 +84,23 @@ pub(crate) fn new_id() -> DiskVersionId {
     DiskVersionId::new(sandbox(), Uuid::now_v7())
 }
 
+/// Another sandbox, for a test of several stores.
+pub(crate) fn sandbox_of(n: u8) -> SandboxId {
+    let text = format!("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7x{n}");
+    SandboxId::parse(&text).unwrap()
+}
+
 impl Bench {
     pub(crate) fn new(blocks: u64) -> Self {
+        Self::allocating(blocks, 0)
+    }
+
+    /// A drive whose writers allocate 32 KiB at a first write, as those of a guest do.
+    pub(crate) fn with_chunks(blocks: u64) -> Self {
+        Self::allocating(blocks, WriterOptions::default().allocate_ahead)
+    }
+
+    fn allocating(blocks: u64, allocate_ahead: u8) -> Self {
         let dir = crate::testing::extent_dir("versions-");
         let data = DataDirectory::open(&dir.path().join("data")).unwrap();
         let root = data.delta_root().unwrap();
@@ -102,7 +117,7 @@ impl Bench {
                 &base,
                 blocks * BLOCK,
                 WriterOptions {
-                    allocate_ahead: 0,
+                    allocate_ahead,
                     ..WriterOptions::default()
                 },
             )
@@ -233,6 +248,16 @@ impl Bench {
     /// Whether `merging/` holds nothing.
     pub(crate) fn merging_is_empty(&self) -> bool {
         fs::read_dir(self.root.merging()).unwrap().next().is_none()
+    }
+}
+
+/// Lets this process write the sealed files of `store`. A node runs as user 0, whom their mode
+/// does not stop; a test is somebody else.
+pub(crate) fn as_the_node(store: &VersionStore) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in deltas(store) {
+        let file = store.dir().file(&name);
+        fs::set_permissions(file, fs::Permissions::from_mode(0o640)).unwrap();
     }
 }
 

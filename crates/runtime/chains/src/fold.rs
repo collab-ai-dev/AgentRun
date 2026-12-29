@@ -26,6 +26,11 @@ pub const FOLD_FANIN: usize = 4;
 /// The largest copy a fold makes at once: 1 MiB.
 const COPY_BLOCKS: u64 = 256;
 
+/// How far ahead of its copy a fold asks the disk for what it reads next: 8 MiB. A sealed file
+/// is cold, since its writer went past the page cache, and small runs read one at a time leave
+/// a disk idle most of the time.
+const AHEAD_BLOCKS: u64 = 2048;
+
 /// The bound a capture keeps its hold within.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FoldPolicy {
@@ -316,6 +321,7 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
     let mut merged = OwnershipMap::new(header.size).context(FormatSnafu)?;
     let mut buffer = vec![0u8; (COPY_BLOCKS * BLOCK) as usize];
     let mut copied = 0;
+    let mut runs: Vec<Run> = Vec::new();
     for page in 0..layout.map_pages() {
         // A page every folded delta inherits whole owns nothing in the fold.
         if sources.iter().all(|s| s.map.page_is_inherit(page)) {
@@ -324,7 +330,8 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
         let first = page * MAP_PAGE;
         let end = (first + MAP_PAGE).min(layout.blocks);
         // The newest owner of each block, and the runs of data to copy from one source.
-        let mut run: Option<(usize, u64, u64)> = None;
+        runs.clear();
+        let mut run: Option<Run> = None;
         for block in first..=end {
             let owner = (block < end)
                 .then(|| {
@@ -344,19 +351,33 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
                 Some((k, Ownership::Data)) => Some(k),
                 _ => None,
             };
-            let extends =
-                matches!((run, data), (Some((k, _, len)), Some(d)) if k == d && len < COPY_BLOCKS);
-            if extends {
-                if let Some((_, _, len)) = run.as_mut() {
-                    *len += 1;
-                }
+            if let (Some(run), Some(source)) = (run.as_mut(), data)
+                && run.source == source
+                && run.blocks < COPY_BLOCKS
+            {
+                run.blocks += 1;
                 continue;
             }
-            if let Some((k, start, len)) = run.take() {
-                copy_run(&sources[k], &io, path, &layout, start, len, &mut buffer)?;
-                copied += len;
+            runs.extend(run.take());
+            run = data.map(|source| Run {
+                source,
+                start: block,
+                blocks: 1,
+            });
+        }
+        let mut announced = 0;
+        let mut ahead = 0;
+        for (at, run) in runs.iter().enumerate() {
+            while let Some(next) = runs.get(announced)
+                && (announced <= at || ahead < AHEAD_BLOCKS)
+            {
+                announce(&sources[next.source], next);
+                ahead += next.blocks;
+                announced += 1;
             }
-            run = data.map(|k| (k, block, 1));
+            copy_run(&sources[run.source], &io, path, &layout, run, &mut buffer)?;
+            ahead -= run.blocks;
+            copied += run.blocks;
         }
         if !merged.page_is_inherit(page) {
             write_map_pages(&io, &layout, [page], |p, out| {
@@ -371,17 +392,43 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
     Ok(copied)
 }
 
-/// Copies `len` blocks from `start` of `source`'s payload into the fold's payload.
+/// Data blocks that a fold copies at once.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    /// The place of the file that has them, among the sources.
+    source: usize,
+    start: u64,
+    blocks: u64,
+}
+
+/// Asks the kernel to read `run` of `source` now: the copy finds it in the page cache. It is a
+/// hint, and nothing depends on its answer.
+fn announce(source: &Source, run: &Run) {
+    #[cfg(target_os = "linux")]
+    {
+        let offset = source.header.payload_offset() + run.start * BLOCK;
+        let _ = rustix::fs::fadvise(
+            &source.file,
+            offset,
+            std::num::NonZeroU64::new(run.blocks * BLOCK),
+            rustix::fs::Advice::WillNeed,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (source, run);
+}
+
+/// Copies the blocks of `run` of `source`'s payload into the fold's payload.
 fn copy_run(
     source: &Source,
     out: &PositionalIo,
     out_path: &Path,
     layout: &agentrun_cow::delta::DeltaLayout,
-    start: u64,
-    len: u64,
+    run: &Run,
     buffer: &mut [u8],
 ) -> Result<()> {
-    let bytes = &mut buffer[..(len * BLOCK) as usize];
+    let start = run.start;
+    let bytes = &mut buffer[..(run.blocks * BLOCK) as usize];
     read_exact(
         &source.file,
         bytes,

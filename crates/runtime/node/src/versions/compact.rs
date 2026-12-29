@@ -4,9 +4,17 @@
 //! The store's lock is taken for names, counts and renames alone. Maps are read and folds are
 //! written with no lock; a placement then looks whether the chain is still the one that was
 //! read, and a fold whose run changed is removed.
+//!
+//! A compaction goes in turns ([`compact_turn`]): one writes one fold at the most, or gives some
+//! blocks back that no file of the store ever wrote. Between two turns of one store the others
+//! have theirs, so a large disk costs a small one the wait for one fold.
+
+use std::fmt::Debug;
+use std::path::Path;
 
 use agentrun_chains::versions::{
-    ChainFile, FoldLimits, FoldPick, FoldWhy, StoreFold, choose_fold, read_maps, write_fold,
+    ChainFile, FoldLimits, FoldPick, FoldWhy, GivenBack, StoreFold, choose_fold,
+    give_back_unwritten, read_maps, write_fold,
 };
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -21,6 +29,12 @@ const SHORT_PERCENT: u32 = 150;
 
 /// Where nothing may be dropped any more: any garbage at all.
 const LAST_PERCENT: u32 = 100;
+
+/// How many holes one turn makes in the files of a store.
+const HOLES: usize = 100;
+
+/// How many of them a look at one more file counts as: it reads the file's map.
+const HOLES_A_FILE: usize = 5;
 
 /// How often a step reads a chain again that changed under it before it gives up.
 const READS: usize = 3;
@@ -42,6 +56,13 @@ pub trait Placement {
     /// together where something other than a fold of this compaction parted them, and lets go
     /// of the files that the cut before the newest one replaced.
     fn settled(&self, _guard: &Self::Guard, _store: &VersionStore) {}
+
+    /// The room for a fold of at most `bytes` that is written on the filesystem of `dir`, held
+    /// until the answer is dropped. `None` where there is none now. `frees` says that the fold
+    /// gives back more than it takes: a full node needs it most.
+    fn room(&self, _dir: &Path, _bytes: u64, _frees: bool) -> Option<Box<dyn Debug + '_>> {
+        Some(Box::new(()))
+    }
 }
 
 /// A store with no VM over it: a paused or an ended sandbox, and a test.
@@ -58,7 +79,7 @@ impl Placement for NoVm {
     fn placed(&self, _guard: &(), _store: &VersionStore, _disk: Disk) {}
 }
 
-/// What one compaction did.
+/// What one turn of a compaction did, or a whole one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Compaction {
     /// The versions that no rule held.
@@ -73,8 +94,36 @@ pub struct Compaction {
     pub copied_blocks: u64,
     /// Whether a fold was written and not placed: the compaction ended there.
     pub not_placed: bool,
+    /// Whether the node had no room for a fold: the compaction ended there, and somebody has
+    /// to ask again.
+    pub no_room: bool,
     /// Whether the store is over its space with nothing left to drop.
     pub over: bool,
+    /// What the store's files take less since blocks that they never wrote went back.
+    pub given_back: u64,
+    /// Whether the store needs another turn.
+    pub more: bool,
+}
+
+impl Compaction {
+    /// Adds what a later turn of the same compaction did.
+    fn add(&mut self, turn: Compaction) {
+        self.dropped_by_rules += turn.dropped_by_rules;
+        self.dropped_for_room += turn.dropped_for_room;
+        self.let_uploaded_go |= turn.let_uploaded_go;
+        self.folds.extend(turn.folds);
+        self.copied_blocks += turn.copied_blocks;
+        self.given_back += turn.given_back;
+        self.not_placed = turn.not_placed;
+        self.no_room = turn.no_room;
+        self.over = turn.over;
+        self.more = turn.more;
+    }
+
+    /// Whether it ended before its store was as it should be.
+    fn stopped(&self) -> bool {
+        self.not_placed || self.no_room
+    }
 }
 
 /// What one try for a fold did.
@@ -86,10 +135,37 @@ enum Step {
     Nothing,
     /// A fold was written and its run had changed, or the sandbox runs elsewhere now.
     NotPlaced,
+    /// The node has no room for the fold.
+    NoRoom,
 }
 
-/// Runs one compaction of `store`. One runs at a time for a store.
+impl Step {
+    /// Notes in `done` what the step says of the turn: whether it ends the turn.
+    fn ends(self, done: &mut Compaction) -> bool {
+        match self {
+            Step::Placed => done.more = true,
+            Step::NotPlaced => done.not_placed = true,
+            Step::NoRoom => done.no_room = true,
+            Step::Nothing => return false,
+        }
+        true
+    }
+}
+
+/// Runs one whole compaction of `store`: its turns, one after the other.
 pub fn compact<P: Placement>(store: &Mutex<VersionStore>, placement: &P) -> Result<Compaction> {
+    let mut done = compact_turn(store, placement)?;
+    while done.more {
+        done.add(compact_turn(store, placement)?);
+    }
+    Ok(done)
+}
+
+/// Runs one turn of the compaction of `store`. One runs at a time for a store.
+pub fn compact_turn<P: Placement>(
+    store: &Mutex<VersionStore>,
+    placement: &P,
+) -> Result<Compaction> {
     let mut done = Compaction::default();
     let gone = {
         let mut store = store.lock();
@@ -98,23 +174,53 @@ pub fn compact<P: Placement>(store: &Mutex<VersionStore>, placement: &P) -> Resu
         store.drain_gone()
     };
     unlink(gone);
-    loop {
-        match fold_once(store, placement, FoldLimits::default(), &mut done)? {
-            Step::Placed => {}
-            Step::Nothing => break,
-            Step::NotPlaced => {
-                done.not_placed = true;
-                settle(store, placement);
-                return Ok(done);
-            }
+    let step = fold_once(store, placement, FoldLimits::default(), &mut done)?;
+    if !step.ends(&mut done) {
+        done.over = make_room(store, placement, &mut done)?;
+        if !done.more && !done.stopped() {
+            store.lock().set_over(done.over);
+            done.more = give_back(store, &mut done);
         }
     }
-    done.over = make_room(store, placement, &mut done)?;
-    if !done.not_placed {
-        store.lock().set_over(done.over);
+    if !done.more {
+        settle(store, placement);
     }
-    settle(store, placement);
     Ok(done)
+}
+
+/// Gives back what sealed files of `store` have on the disk and never wrote, with the holes of
+/// one turn. Answers whether there was a file to look at: the store may take less now. No fold
+/// is due here, so no file is looked through that the next fold would replace.
+fn give_back(store: &Mutex<VersionStore>, done: &mut Compaction) -> bool {
+    let mut holes = HOLES;
+    let mut looked = false;
+    while holes > 0 {
+        let Some((path, inode, from)) = store.lock().next_unlooked() else {
+            break;
+        };
+        looked = true;
+        let from = match give_back_unwritten(&path, inode, from, holes) {
+            Ok(GivenBack::Done { bytes }) => {
+                done.given_back += bytes;
+                None
+            }
+            Ok(GivenBack::GoOn { from, bytes }) => {
+                done.given_back += bytes;
+                Some(from)
+            }
+            Err(error) => {
+                // The file reads as before, and takes what it took.
+                tracing::debug!(path = %path.display(), %error, "a sealed file keeps the blocks that it never wrote");
+                None
+            }
+        };
+        store.lock().looked(inode, from);
+        holes = match from {
+            Some(_) => 0,
+            None => holes.saturating_sub(HOLES_A_FILE),
+        };
+    }
+    looked
 }
 
 /// Ends a compaction for the sandbox's VM, where the sandbox still runs on it.
@@ -124,8 +230,9 @@ fn settle<P: Placement>(store: &Mutex<VersionStore>, placement: &P) {
     }
 }
 
-/// Folds and drops until the versions take no more than they may. Answers whether the store
-/// stays over its space.
+/// Folds, gives back and drops until the versions take no more than they may: a fold and the
+/// files' own gaps before a version, and each ends the turn. Answers whether the store stays
+/// over its space.
 fn make_room<P: Placement>(
     store: &Mutex<VersionStore>,
     placement: &P,
@@ -165,14 +272,14 @@ fn make_room<P: Placement>(
             limits.inherited_too = true;
             step = fold_once(store, placement, limits, done)?;
         }
-        match step {
-            Step::Placed => continue,
-            Step::NotPlaced => {
-                // The fold might have made the room: no version goes after it.
-                done.not_placed = true;
-                return Ok(false);
-            }
-            Step::Nothing => {}
+        // A fold that was not placed, or not written, might have made the room: no version goes
+        // after it.
+        if step.ends(done) {
+            return Ok(false);
+        }
+        if give_back(store, done) {
+            done.more = true;
+            return Ok(false);
         }
         // A help for the next upload is no promise: it goes before a version does.
         let (let_go, gone) = {
@@ -267,6 +374,11 @@ fn fold_once<P: Placement>(
         });
         let FoldPick::Run { first, last, why } = pick else {
             continue;
+        };
+        // It copies each block of the run once: never more than the files hold together.
+        let most = (files[first..=last].iter()).fold(0u64, |sum, file| sum + file.held_bytes);
+        let Some(_room) = placement.room(&root.merging(), most, why == FoldWhy::Garbage) else {
+            return Ok(Step::NoRoom);
         };
         let fold = match write_fold(&root, &dir, &view.head, first, last) {
             Ok(fold) => fold,

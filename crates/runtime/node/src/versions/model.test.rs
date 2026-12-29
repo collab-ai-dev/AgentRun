@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use super::compact::{Placement, compact};
 use super::record::Disk;
 use super::store::{Policy, Take, TakeCut, VersionStore, unlink};
-use super::testing::{BLOCK, Engine, Far, Says, deltas, new_id, sandbox};
+use super::testing::{BLOCK, Engine, Far, Says, as_the_node, deltas, new_id, sandbox};
 use super::turn::{Ended, SendRefused, UploadState};
 
 const BLOCKS: u64 = 512;
@@ -91,6 +91,7 @@ struct Stats {
     uploaded: usize,
     joined: usize,
     let_go: usize,
+    given_back: u64,
 }
 
 impl std::ops::AddAssign<&Stats> for Stats {
@@ -108,6 +109,7 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.uploaded += other.uploaded;
         self.joined += other.joined;
         self.let_go += other.let_go;
+        self.given_back += other.given_back;
     }
 }
 
@@ -460,8 +462,6 @@ impl Model {
         self.stats.clones += 1;
     }
 
-    /// The node's process starts again: a new store object over the same directory.
-    fn open_again(&mut self) {
     /// The store as a new process opens it, and `store` with the sizes that this one saw.
     fn opened(&self, store: &mut VersionStore) -> VersionStore {
         let mut looks = 0;
@@ -478,6 +478,8 @@ impl Model {
         }
     }
 
+    /// The node's process starts again: a new store object over the same directory.
+    fn open_again(&mut self) {
         let mut store = self.store.lock();
         let again = self.opened(&mut store);
         assert_eq!(
@@ -546,7 +548,9 @@ impl Model {
             sides: &self.sides,
             merging: self.root.merging(),
         };
+        as_the_node(&self.store.lock());
         let done = compact(&self.store, &vm).unwrap();
+        self.stats.given_back += done.given_back;
         assert!(!done.not_placed, "a fold was not placed");
         self.stats.by_rules += done.dropped_by_rules;
         self.stats.for_room += done.dropped_for_room;
@@ -741,6 +745,9 @@ fn one_disk_reads_right_whatever_is_taken_dropped_folded_and_started() {
     assert!(stats.opened > 0 && stats.paused > 0, "{stats:?}");
     assert!(stats.uploaded > 100 && stats.joined > 0, "{stats:?}");
     assert!(stats.let_go > 0, "{stats:?}");
+    // Linux alone gives blocks of a file back.
+    let gives = cfg!(target_os = "linux");
+    assert_eq!(stats.given_back > 0, gives, "{stats:?}");
 }
 
 #[test]

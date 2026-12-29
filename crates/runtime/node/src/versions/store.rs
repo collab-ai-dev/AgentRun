@@ -13,7 +13,7 @@ use agentrun_chains::versions::{
 };
 use agentrun_chains::{DeltaRoot, DiskChain, Hold};
 use agentrun_identity::{DiskVersionId, SandboxId};
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, ensure};
 
@@ -193,6 +193,11 @@ pub struct VersionStore {
     pub(super) committing: Vec<DiskVersionId>,
     /// What left the store and waits to be unlinked with no lock held.
     gone: Vec<PathBuf>,
+    /// The files that were looked at for blocks that they never wrote, by inode; and the one
+    /// that is not looked through yet, with the first block that was not. It is not written
+    /// down: a new process looks at each file once more and finds nothing.
+    looked_at: AHashSet<u64>,
+    looking_at: Option<(u64, u64)>,
     /// Who is told of each change, where anybody is.
     reports: Option<Arc<Reports>>,
 }
@@ -233,6 +238,8 @@ impl VersionStore {
             uploaded: None,
             committing: Vec::new(),
             gone: Vec::new(),
+            looked_at: AHashSet::new(),
+            looking_at: None,
             reports: None,
         };
         store.rebuild()?;
@@ -892,6 +899,32 @@ impl VersionStore {
     /// file are not final when a take links it.
     pub fn refresh_sizes(&mut self) {
         self.counted.refresh_sizes(&self.dir);
+    }
+
+    /// The next file to look through for blocks that it never wrote: its path, its inode and
+    /// the block to go on from. `None` once every file was looked at.
+    pub(super) fn next_unlooked(&mut self) -> Option<(PathBuf, u64, u64)> {
+        let counted = &self.counted;
+        if self.looked_at.len() > 2 * counted.files.len() {
+            let here: AHashSet<u64> = counted.files.values().map(|file| file.inode).collect();
+            self.looked_at.retain(|inode| here.contains(inode));
+        }
+        let (name, file) = counted
+            .files
+            .iter()
+            .find(|(_, file)| !self.looked_at.contains(&file.inode))?;
+        let from = (self.looking_at)
+            .filter(|(inode, _)| *inode == file.inode)
+            .map_or(0, |(_, from)| from);
+        Some((self.dir.file(name), file.inode, from))
+    }
+
+    /// The file `inode` was looked through up to the block `from`, or whole.
+    pub(super) fn looked(&mut self, inode: u64, from: Option<u64>) {
+        self.looking_at = from.map(|from| (inode, from));
+        if from.is_none() {
+            self.looked_at.insert(inode);
+        }
     }
 
     /// The space of the store, with the present content as it was read last.
