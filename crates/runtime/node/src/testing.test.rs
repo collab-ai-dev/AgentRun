@@ -3633,6 +3633,20 @@ pub fn sandbox() -> SandboxId {
     SandboxId::from_uuid(tenant(), Uuid::now_v7(), NodeTag::from_value(42).unwrap())
 }
 
+/// Runs `work`, which ends where it stands, as the work of a killed process does, at the first
+/// kill point that `at` answers `true` for.
+pub(crate) fn crash_when(
+    mut at: impl FnMut(crate::kp::Point) -> bool + 'static,
+    work: impl FnOnce(),
+) {
+    use crate::kp::{Crash, hook};
+    hook::arm(move |point, _| at(point));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    hook::disarm();
+    let payload = outcome.expect_err("the work reached no such point");
+    assert!(payload.downcast_ref::<Crash>().is_some());
+}
+
 /// A mutation under a new operation.
 pub fn mutation() -> Mutation {
     let operation = OperationId::from_uuid(Uuid::now_v7());

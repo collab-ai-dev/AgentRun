@@ -347,3 +347,50 @@ fn a_store_gives_back_what_its_files_never_wrote_before_it_drops_a_version() {
         assert_eq!(&bench.read_version(&store, *id), bytes);
     }
 }
+
+#[test]
+fn a_crash_beside_the_placement_of_a_fold_loses_no_version_and_leaves_no_file() {
+    for name in ["CF1", "CF2"] {
+        let mut bench = Bench::new(64);
+        let store = Mutex::new(bench.store(Policy::default()));
+        let mut reads = Vec::new();
+        let mut version = |bench: &mut Bench, store: &Mutex<VersionStore>, n: u64| {
+            let id = bench.version(&mut store.lock(), n, n as u8 + 1);
+            reads.push((id, bench.read()));
+        };
+        for n in 0..6 {
+            version(&mut bench, &store, n);
+        }
+        crate::testing::crash_when(
+            move |point| point == crate::kp::Point::Named(name),
+            || {
+                let _ = compact(&store, &Running(&bench));
+            },
+        );
+        drop(store);
+        // The next process empties what was being written, and opens the store as it is.
+        agentrun_chains::recovery::sweep_merging(&bench.root).unwrap();
+        let store = Mutex::new(bench.store(Policy::default()));
+        let files = |store: &Mutex<VersionStore>| {
+            let chain = store.lock().chain(Disk::Data).unwrap().unwrap();
+            (chain.head, chain.inodes)
+        };
+        let folded = files(&store).1.len() == 1;
+        assert_eq!(folded, name == "CF2", "{name}: the store has the fold");
+        compact(&store, &Running(&bench)).unwrap();
+        assert_eq!(files(&store).1.len(), 1, "{name}");
+        // The first cut of this process lets the VM stand on the store's files again.
+        version(&mut bench, &store, 6);
+        compact(&store, &Running(&bench)).unwrap();
+        let (head, inodes) = files(&store);
+        let ours = bench.drive.chain().unwrap();
+        assert_eq!(ours.head().unwrap().name, head, "{name}");
+        assert_eq!(ours.inodes(), inodes, "{name}");
+        let store = store.into_inner();
+        for (id, bytes) in &reads {
+            assert_eq!(&bench.read_version(&store, *id), bytes, "{name}");
+        }
+        assert!(bench.merging_is_empty(), "{name}");
+        assert_eq!(bench.store(Policy::default()).counted(), store.counted());
+    }
+}

@@ -461,6 +461,8 @@ fn place<P: Placement>(
     view: &ChainView,
     fold: &StoreFold,
 ) -> Result<bool> {
+    let sandbox = store.lock().sandbox();
+    crate::kp::kp_cf1(&sandbox);
     let Some(guard) = placement.lock_sandbox() else {
         unlink(vec![fold.staged.clone()]);
         return Ok(false);
@@ -469,6 +471,7 @@ fn place<P: Placement>(
         let mut store = store.lock();
         let placed = store.place(&view.head, fold)?;
         if placed {
+            crate::kp::kp_cf2(&sandbox);
             placement.placed(&guard, &store, view.disk);
         }
         (placed, store.drain_gone())

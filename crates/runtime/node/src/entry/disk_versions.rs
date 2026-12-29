@@ -956,6 +956,7 @@ impl<D: Driver + 'static> Engine<D> {
         let journaled = locked.elapsed();
         took(VersionTakeStep::Journal, journaled);
         at.set(VersionTakeAt::Cut);
+        crate::kp::kp_dv1(&operation);
         let recorded = self.cut_and_record(
             sandbox,
             operation,
@@ -973,6 +974,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        crate::kp::kp_dv3(&operation);
         let view = VersionView::of(&record);
         let answer = serde_json::to_value(&view)
             .map_err(|error| EngineError::ambiguous(format!("a version's answer: {error}")))?;
@@ -1099,6 +1101,7 @@ impl<D: Driver + 'static> Engine<D> {
             })?;
         took(VersionTakeStep::Cut, began.elapsed());
         at.set(VersionTakeAt::Record);
+        crate::kp::kp_dv2(&operation);
         let began = Instant::now();
         if cut.len() != disks.len() {
             return Err(EngineError::ambiguous(

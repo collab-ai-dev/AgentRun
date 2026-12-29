@@ -269,6 +269,33 @@ fn a_commit_that_was_applied_before_a_restart_is_no_ground_for_the_next_one() {
 }
 
 #[test]
+fn a_crash_between_the_last_two_writes_ends_durable_after_the_next_start() {
+    let mut bed = Bed::new();
+    let first = bed.durable(&[(0, 8, 1)]);
+    bed.run(1);
+    let second = bed.durable(&[(1, 1, 2)]);
+    crate::testing::crash_when(
+        |point| point == crate::kp::Point::Named("DU1"),
+        || {
+            bed.run(1);
+        },
+    );
+    bed.restart();
+    // The chain of the upload is written, and the version still waits.
+    assert_eq!(bed.uploaded().chain.layers.len(), 2);
+    assert_eq!(bed.durability(second), Durability::UPLOADING);
+    let sent = bed.far.sent_bytes.load(Ordering::SeqCst);
+    assert_eq!(bed.run(1), [(second, Ended::Durable)]);
+    assert_eq!(bed.far.sent_bytes.load(Ordering::SeqCst), sent);
+    let third = bed.durable(&[(9, 1, 3)]);
+    assert_eq!(bed.run(1), [(third, Ended::Durable)]);
+    for id in [first, second, third] {
+        bed.is_safe(id);
+    }
+    assert!(!bed.store.lock().dir().uploading());
+}
+
+#[test]
 fn a_stop_between_the_last_two_writes_leaves_a_step_that_can_be_done_again() {
     let mut bed = Bed::new();
     bed.durable(&[(0, 8, 1)]);

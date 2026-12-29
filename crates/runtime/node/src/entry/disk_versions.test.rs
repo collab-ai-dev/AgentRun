@@ -67,9 +67,11 @@ pub(crate) fn guest_writes(node: &FakeNode, id: SandboxId, block: u64, byte: u8)
 
 /// The guest writes one block of `byte` at `block` of its disk `disk`.
 fn guest_writes_to(node: &FakeNode, id: SandboxId, disk: Disk, block: u64, byte: u8) {
-    let disk = node.engine().core.running_disk_of(id, disk).unwrap();
+    let core = &node.engine().core;
+    let disk = core.running_disk_of(id, disk).unwrap();
     // A VMM's engine has the files below its writer open; one that is opened here for a write
-    // looks them up by the index of the writer's parent.
+    // looks them up by the index of the writer's parent, while no compaction exchanges them.
+    let _lock = core.lock(id, Access::Mutate).unwrap();
     agentrun_chains::capture::ensure_parent_index(&disk.drive).unwrap();
     let mut engine =
         agentrun_cow::CowEngine::open(disk.drive.link(), agentrun_cow::EngineOptions::default())
@@ -964,6 +966,27 @@ fn both_disks_of_a_running_guest_stand_on_the_folds_of_their_versions() {
 }
 
 #[test]
+fn takes_in_a_row_are_refused_for_nothing_but_folds_that_are_behind() {
+    let (_dir, node, id) = running();
+    let engine = node.engine();
+    // Twice what a chain has room for, and nobody waits for a fold.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for n in 0..64u8 {
+        guest_writes(&node, id, u64::from(n % 8), n);
+        let key = mutation();
+        while let Err(error) = engine.take_disk_version(id, take(key)) {
+            let told = error.to_string();
+            assert!(told.contains("being folded"), "take {n}: {told}");
+            assert_eq!(error.http_status(), HttpStatus::SERVICE_UNAVAILABLE);
+            assert!(std::time::Instant::now() < until, "take {n}: {told}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let page = engine.disk_versions(id, None, 100).unwrap();
+    assert_eq!(page.versions.len(), 64);
+}
+
+#[test]
 fn a_disk_with_as_many_files_as_it_can_have_is_refused_before_the_guest_is_asked() {
     let (_dir, node, id) = running();
     let engine = node.engine();
@@ -990,4 +1013,74 @@ fn a_disk_with_as_many_files_as_it_can_have_is_refused_before_the_guest_is_asked
         "{error}"
     );
     assert_eq!(write_backs(&node), 0, "the guest was not asked");
+}
+
+#[test]
+fn a_crash_at_every_point_of_a_take_leaves_the_version_or_nothing_of_it() {
+    use crate::kp::{Point, hook};
+    let asked = |mutation| {
+        let mut asked = take(mutation);
+        asked.root = true;
+        asked
+    };
+    // A sandbox with one version, and its guest wrote on.
+    let begun = || {
+        let (dir, node, id) = node_with_root(true);
+        guest_writes(&node, id, 0, 1);
+        let first = (node.engine().take_disk_version(id, asked(mutation()))).unwrap();
+        guest_writes(&node, id, 0, 2);
+        (dir, node, id, first)
+    };
+    let points = {
+        let (_dir, node, id, _) = begun();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = std::rc::Rc::clone(&seen);
+        hook::arm(move |point, _| {
+            record.borrow_mut().push(point);
+            false
+        });
+        (node.engine().take_disk_version(id, asked(mutation()))).unwrap();
+        hook::disarm();
+        seen.take()
+    };
+    for name in ["DV1", "DV2", "DV3"] {
+        assert!(points.contains(&Point::Named(name)), "{name}: {points:?}");
+    }
+    for (index, point) in points.iter().enumerate() {
+        let label = format!("crashed at point {index} ({point:?})");
+        let (_dir, mut node, id, first) = begun();
+        let key = mutation();
+        let mut left = index;
+        crate::testing::crash_when(
+            move |_| {
+                let here = left == 0;
+                left = left.saturating_sub(1);
+                here
+            },
+            || {
+                let _ = node.engine().take_disk_version(id, asked(key));
+            },
+        );
+        let recorded = points[..=index].contains(&Point::Named("DV3"));
+        // The next start settles it, and the one after it finds nothing to do.
+        for start in 1..=2 {
+            node.restart();
+            let label = format!("{label}, start {start}");
+            let engine = node.engine();
+            assert_eq!(open_rows(&node, id), 0, "{label}");
+            let row = engine.get(id).unwrap();
+            assert_eq!(row.state(), NodeState::Running, "{label}");
+            let page = engine.disk_versions(id, None, 100).unwrap();
+            assert_eq!(page.versions.len(), 1 + usize::from(recorded), "{label}");
+        }
+        guest_writes(&node, id, 0, 3);
+        let engine = node.engine();
+        // The key answers the version that was recorded, and takes one where none was.
+        let second = engine.take_disk_version(id, asked(key)).unwrap();
+        let third = engine.take_disk_version(id, asked(mutation())).unwrap();
+        assert_eq!((second.sequence, third.sequence), (1, 2), "{label}");
+        engine.compact_store(id).unwrap();
+        let read = [&first, &second, &third].map(|version| version_reads(&node, version, 0));
+        assert_eq!(read, [1, if recorded { 2 } else { 3 }, 3], "{label}");
+    }
 }

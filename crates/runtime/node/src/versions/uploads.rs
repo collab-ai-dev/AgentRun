@@ -343,6 +343,7 @@ impl VersionStore {
             chain: chain.clone(),
         };
         self.put_uploaded(&uploaded)?;
+        crate::kp::kp_du1(&self.sandbox());
         self.counted.add_head(&head, Vec::new());
         let before = self.uploaded.replace(uploaded);
         let mut left = Vec::new();
