@@ -55,11 +55,14 @@ use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::{GuestMemory, VirtioInterrupt};
 
+mod guest_flush;
 mod limits;
 mod read_dirty;
 mod request_limits;
 #[cfg(feature = "local-cow")]
 mod local_cow;
+#[cfg(feature = "local-cow")]
+pub use local_cow::SETTLE_BOUND;
 
 const SECTOR_SHIFT: u8 = 9;
 pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
@@ -1101,6 +1104,9 @@ impl Block {
     /// VIRTIO_BLK_F_CONFIG_WCE is negotiated but VIRTIO_BLK_F_FLUSH is not,
     /// the device MUST initialize writeback to 0."
     fn is_writeback_enabled(&self, desired: bool) -> bool {
+        if !self.offers_flush() {
+            return true;
+        }
         let flush = self.common.feature_acked(VIRTIO_BLK_F_FLUSH.into());
         let wce = self.common.feature_acked(VIRTIO_BLK_F_CONFIG_WCE.into());
         if wce { flush && desired } else { flush }

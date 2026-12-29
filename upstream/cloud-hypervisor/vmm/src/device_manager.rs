@@ -2992,6 +2992,9 @@ impl DeviceManager {
             {
                 virtio_block.set_guest_optimal_io_size(bytes);
             }
+            if disk_cfg.no_guest_flush && snapshot.is_none() {
+                virtio_block.offer_no_flush();
+            }
 
             // We lock the file here only for hotplugging. In normal operation,
             // state save/resume, and live-migration, locking is part of the outer control flow

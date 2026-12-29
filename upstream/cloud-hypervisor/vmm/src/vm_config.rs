@@ -494,6 +494,8 @@ pub struct DiskConfig {
     pub guest_block_size: Option<u32>,
     #[serde(default)]
     pub guest_optimal_io_size: Option<u64>,
+    #[serde(default)]
+    pub no_guest_flush: bool,
 }
 
 impl ApplyLandlock for DiskConfig {

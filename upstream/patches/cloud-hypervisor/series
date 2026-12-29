@@ -37,3 +37,5 @@
 0036-vmm-a-local-COW-disk-s-backing-files-draw-no-warning.patch
 0037-virtio-devices-a-pause-right-after-a-resume-or-an-ac.patch
 0038-virtio-devices-a-failed-device-worker-goes-on-answer.patch
+0039-virtio-devices-a-LocalCow-drive-s-update-waits-as-lo.patch
+0040-virtio-devices-a-drive-may-offer-its-guest-no-flush.patch

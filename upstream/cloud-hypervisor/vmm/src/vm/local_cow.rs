@@ -8,13 +8,17 @@
 //! it is; `{"id": "<drive>", "switch": true, "path": "<child>"}` moves the
 //! drive to the child delta made over its writer, sealing the writer first
 //! if it was written since its seal. Exactly one verb; no descriptor.
+//! `"settle_ms"` says how long the update waits for the requests of a running
+//! guest's drive before it is refused; without it, as long as a pause does.
 
 use std::fs::File;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use block::formats::local_cow::DriveChange;
 use serde::Deserialize;
+use virtio_devices::block::SETTLE_BOUND;
 
 use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
 use crate::{VmOwnership, Vmm};
@@ -30,9 +34,19 @@ struct Body {
     switch: bool,
     #[serde(default)]
     path: Option<PathBuf>,
+    #[serde(default)]
+    settle_ms: Option<u64>,
 }
 
 impl Body {
+    /// How long the update waits for the drive's active requests: never longer
+    /// than a pause of the VM does.
+    fn settle(&self) -> Duration {
+        self.settle_ms.map_or(SETTLE_BOUND, |ms| {
+            Duration::from_millis(ms).min(SETTLE_BOUND)
+        })
+    }
+
     /// The drive and its change; anything but exactly one verb is refused.
     fn change(self) -> Result<(String, DriveChange), Refused> {
         let change = match (self.seal, self.switch, self.path) {
@@ -55,7 +69,9 @@ impl Body {
 /// served on the VMM thread.
 pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
     descriptors(files, 0)?;
-    let (id, change) = json_body::<Body>(body)?.change()?;
+    let body = json_body::<Body>(body)?;
+    let settle = body.settle();
+    let (id, change) = body.change()?;
     Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
         let VmOwnership::Owned(vm) = &vmm.vm else {
             return Err(anyhow!("the VMM has no VM it owns"));
@@ -70,7 +86,7 @@ pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, 
         block
             .lock()
             .map_err(|_| anyhow!("the drive {id} is poisoned"))?
-            .local_cow_update(&change)?;
+            .local_cow_update(&change, settle)?;
         Ok(None)
     })))
 }
@@ -93,6 +109,20 @@ mod tests {
         assert_eq!(
             change,
             DriveChange::Switch(PathBuf::from("/run/vm/drive-1.2.cow"))
+        );
+    }
+
+    #[test]
+    fn the_wait_for_the_drives_requests_is_the_callers() {
+        let settle = |body: &str| json_body::<Body>(Some(body.as_bytes())).unwrap().settle();
+        assert_eq!(settle(r#"{"id": "d1", "seal": true}"#), SETTLE_BOUND);
+        assert_eq!(
+            settle(r#"{"id": "d1", "seal": true, "settle_ms": 150}"#),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            settle(r#"{"id": "d1", "seal": true, "settle_ms": 86400000}"#),
+            SETTLE_BOUND
         );
     }
 

@@ -1879,6 +1879,7 @@ impl DiskConfig {
             lock_granularity,
             guest_block_size,
             guest_optimal_io_size: None,
+            no_guest_flush: false,
         })
     }
 
@@ -5689,6 +5690,7 @@ mod tests {
             lock_granularity: LockGranularityChoice::default(),
             guest_block_size: None,
             guest_optimal_io_size: None,
+            no_guest_flush: false,
         }
     }
 
