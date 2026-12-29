@@ -16,6 +16,7 @@ mod locks;
 mod moves;
 mod origin_reads;
 mod revisions;
+mod shares;
 mod stock;
 mod tasks;
 mod unrecorded;

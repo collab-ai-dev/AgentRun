@@ -3,7 +3,7 @@
 //!
 //! An import is no sandbox's and no store: it holds no version, sends nothing, and nobody lists
 //! it. A disk that begins with it has links of its own, so nothing waits for an import to go: it
-//! goes some minutes after its last start. That one is there, that a start holds it, and that it
+//! goes some minutes after its last start, and sooner where the disk is short. That one is there, that a start holds it, and that it
 //! goes are decided under one lock, or a start would read files that are being removed.
 
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use agentrun_chains::DeltaRoot;
 use agentrun_identity::{DiskVersionId, Uuid};
+use agentrun_launch::PressureLevel;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
@@ -21,6 +22,19 @@ use super::store::{CheckedOut, hold_chain};
 /// How long an import stays after the last start that began with it, and after it was made where
 /// none has yet.
 pub const IMPORT_KEPT: Duration = Duration::from_secs(600);
+
+/// The same where the disk is short: a copy that the origin has too is the first to go. It is long
+/// enough for a start that found the import to take its links of it.
+pub const IMPORT_KEPT_SHORT: Duration = Duration::from_secs(60);
+
+/// How long an import stays unused on a disk of this pressure.
+pub fn import_kept(disk: PressureLevel) -> Duration {
+    if disk >= PressureLevel::High {
+        IMPORT_KEPT_SHORT
+    } else {
+        IMPORT_KEPT
+    }
+}
 
 /// What an import has the content of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

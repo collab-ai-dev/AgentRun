@@ -325,6 +325,30 @@ fn no_import_outlives_its_process_and_none_is_a_sandbox_s() {
 }
 
 #[test]
+fn an_import_that_no_start_uses_goes_sooner_from_a_short_disk() {
+    let bed = Bed::new();
+    guest_writes(&bed.source, bed.id, 3, 7);
+    let version = bed.durable();
+    let record = bed.record(&version);
+    let sweep = |bed: &Bed, used_ppm: u64, after_ms: i64| {
+        bed.here.clock.advance(after_ms);
+        let core = &bed.here.engine().core;
+        core.pressure.lock().observe_disk(used_ppm);
+        core.sweep_imports();
+        core.imports.count()
+    };
+    start(&bed.here, version.id, Some(record.clone())).unwrap();
+    assert_eq!(sweep(&bed, 500_000, 61_000), 1);
+    start(&bed.here, version.id, Some(record.clone())).unwrap();
+    assert_eq!(sweep(&bed, 930_000, 59_000), 1, "a start may still take it");
+    assert_eq!(sweep(&bed, 930_000, 2_000), 0);
+    // With room on the disk again it stays its ten minutes.
+    start(&bed.here, version.id, Some(record)).unwrap();
+    assert_eq!(sweep(&bed, 500_000, 599_000), 1);
+    assert_eq!(sweep(&bed, 500_000, 2_000), 0);
+}
+
+#[test]
 fn an_import_has_ten_minutes_or_more_where_it_is_large() {
     let version = DiskVersionId::new(sandbox(), Uuid::now_v7());
     let durable = |bytes: u64| VersionImport {

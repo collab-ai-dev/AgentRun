@@ -27,7 +27,7 @@ use crate::metrics::{METRICS, VersionImportEnd};
 use crate::subsystems::RemoteFile;
 use crate::subsystems::disk_import::DiskContent;
 use crate::versions::imports::{import_dir_name, origin_head};
-use crate::versions::{Disk, IMPORT_KEPT, Import, ImportKey, ImportedFrom, Shared};
+use crate::versions::{Disk, Import, ImportKey, ImportedFrom, Shared, import_kept};
 
 /// The shortest time an import may take, and what it has for each GiB that it fetches.
 const LEAST_BUDGET: Duration = Duration::from_secs(600);
@@ -438,9 +438,11 @@ impl<D: Driver + 'static> Core<D> {
         written.map(|()| head)
     }
 
-    /// Lets the imports go that no start used for a while.
+    /// Lets the imports go that no start used for a while, sooner where the disk's last reading
+    /// was high.
     pub(crate) fn sweep_imports(&self) {
-        let kept = u64::try_from(IMPORT_KEPT.as_millis()).unwrap_or(u64::MAX);
+        let kept = import_kept(self.pressure.lock().disk_level());
+        let kept = u64::try_from(kept.as_millis()).unwrap_or(u64::MAX);
         for dir in self.imports.let_go(self.unix_ms().saturating_sub(kept)) {
             remove_import(&dir);
         }

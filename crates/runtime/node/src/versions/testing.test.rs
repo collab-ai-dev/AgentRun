@@ -95,7 +95,9 @@ impl Bench {
         Self::allocating(blocks, 0)
     }
 
-    /// A drive whose writers allocate 32 KiB at a first write, as those of a guest do.
+    /// A drive whose writers allocate 32 KiB at a first write, as those of a guest do. Its one test
+    /// needs Linux: only there a hole can be punched in a file that is written.
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_chunks(blocks: u64) -> Self {
         Self::allocating(blocks, WriterOptions::default().allocate_ahead)
     }

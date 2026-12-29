@@ -295,7 +295,7 @@ pub(crate) async fn take<D: Driver + 'static>(
             root: request.root == Some(true),
         };
         let (view, replayed) = shared
-            .run(LaneKind::Versions, move |engine| {
+            .run_take(&sandbox, move |engine| {
                 let replayed =
                     journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
                 Ok((engine.take_disk_version(sandbox, take)?, replayed))
@@ -481,7 +481,7 @@ pub(crate) async fn cell_take<D: Driver + 'static>(
             root: request.take.root == Some(true),
         };
         let (view, replayed) = shared
-            .run(LaneKind::Versions, move |engine| {
+            .run_take(&sandbox, move |engine| {
                 let replayed =
                     journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
                 Ok((engine.take_disk_version(sandbox, take)?, replayed))

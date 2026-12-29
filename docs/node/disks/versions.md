@@ -459,7 +459,10 @@ conflict with nothing cut. The same key after a guest that was late takes the ve
 row.
 
 A take has a lane of its own, `lanes.versions` (64): it waits for a guest, and 64 slow guests must not hold the
-places of a kill.
+places of a kill. One tenant has half of the lane at the most, also where places are free. Its further takes wait for
+their share outside the lane, as tasks that hold neither a place nor a thread: waiting inside, they would fill the
+lane, and the share would protect nobody. The work holds its share as long as its place, also when its caller goes
+away.
 
 **The list** answers the versions oldest first by their sequence number, from the store alone. Its cursor is the
 sequence number that the page before ended at, in one spelling, so a page goes on correctly where versions went or
@@ -589,7 +592,7 @@ guest runs only when all of the disk is on the node, so its reads and writes nev
 | The file stands on holes, and never on an image of the node's own | A block that nobody wrote must read as zero, whatever tables an image of this node has there |
 | An import is one for all the starts that name the version, and they share its page cache | Eight starts at once read the origin once |
 | It is a job of the node and no part of a start: it has 600 s, or 10 s for each GiB that it fetches where that is more. A start waits for it with no thread and as long as the start itself may, and the import goes on when all of them have gone | A version that takes longer than one create may wait could otherwise never be started here |
-| It holds no version, sends nothing and is in no list. It goes 600 s after the last start that asked for it; the disks that began with it have links of their own | It is a cache, and not a copy that somebody owns |
+| It holds no version, sends nothing and is in no list. It goes 600 s after the last start that asked for it, and 60 s after it where the disk's last reading was `high`; the disks that began with it have links of their own | It is a cache, and not a copy that somebody owns |
 | The node's own files come first, also where a record came along | A copy on the disk costs less than a read of the origin |
 
 An import from the origin takes these steps, and the failure of any leaves nothing behind:
@@ -642,12 +645,12 @@ no map for a change of a label, and a process that starts again has the same dig
 
 ## Locks
 
-The order is fixed: the lane of takes, the sandbox, the store of the source, the store of the clone, files.
-Nobody takes an earlier one while holding a later one.
+The order is fixed: the tenant's share of takes, the lane of takes, the sandbox, the store of the source, the store of
+the clone, files. Nobody takes an earlier one while holding a later one.
 
 | Held | For | Never for |
 |---|---|---|
-| A place in the lane of takes | The whole take, also when its caller goes away | — |
+| The tenant's share and a place in the lane of takes | The whole take, also when its caller goes away | — |
 | The lock of the sandbox | The cut and the record; the placement of a fold (names and links) | The guest's write-back, a fold's data, an upload |
 | The lock of the version store | Counts, links, small records | Reading a map of a file |
 | The stop of the vCPUs | Two cuts, where a version has both disks | Anything else |

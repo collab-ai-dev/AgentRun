@@ -174,3 +174,65 @@ async fn a_caller_that_goes_and_a_call_that_panics_leave_no_gauge_up() {
     assert_eq!(METRICS.lane_running.get(label), 0);
     lanes.run(LaneKind::Background, || ()).await.unwrap();
 }
+
+/// A lane of four with two takes of one tenant that hang: its third waits though two places are
+/// free, and another tenant's take runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_tenant_has_half_of_the_takes_and_leaves_the_rest_to_others() {
+    let lanes = Arc::new(Lanes::new(LaneBounds {
+        reads: 1,
+        mutations: 1,
+        starts: 1,
+        background: 1,
+        versions: 4,
+    }));
+    let tenant = |text: &str| TenantId::parse(text).unwrap();
+    let (one, other) = (tenant("t0a1b2c3"), tenant("t9z8y7x6"));
+    let (entered, running) = std::sync::mpsc::channel();
+    let mut releases = Vec::new();
+    let mut takes = Vec::new();
+    for _ in 0..2 {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        releases.push(release);
+        let (lanes, entered) = (Arc::clone(&lanes), entered.clone());
+        takes.push(tokio::spawn(async move {
+            let hang = move || {
+                entered.send(()).unwrap();
+                held.recv().unwrap();
+            };
+            lanes.run_take(one, hang).await
+        }));
+    }
+    tokio::task::spawn_blocking(move || {
+        running.recv().unwrap();
+        running.recv().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let third = lanes.run_take(one, || ());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), third)
+            .await
+            .is_err(),
+        "a third take of the tenant ran beside two"
+    );
+    assert_eq!(
+        lanes.lane(LaneKind::Versions).busy(),
+        2,
+        "it holds no place"
+    );
+    lanes.run_take(other, || ()).await.unwrap();
+
+    // One that ends lets the next of its tenant in.
+    releases.pop().unwrap().send(()).unwrap();
+    lanes.run_take(one, || ()).await.unwrap();
+    releases.pop().unwrap().send(()).unwrap();
+    for take in takes {
+        take.await.unwrap().unwrap();
+    }
+    assert_eq!(lanes.takes.tenants(), 0, "no entry is left of anybody");
+    lanes.close();
+    let closed = lanes.run_take(one, || ()).await;
+    assert!(matches!(closed, Err(LaneError::Closed { .. })));
+}

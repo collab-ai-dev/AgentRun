@@ -30,7 +30,9 @@ pub mod uploads;
 pub use claim::{DiscardedVersions, claim_stores};
 pub use compact::{Compaction, NoVm, Placement, compact, compact_turn, learn_present};
 pub use error::{OverWhy, VersionError};
-pub use imports::{IMPORT_KEPT, Import, ImportKey, ImportedFrom, Imports};
+pub use imports::{
+    IMPORT_KEPT, IMPORT_KEPT_SHORT, Import, ImportKey, ImportedFrom, Imports, import_kept,
+};
 pub use lanes::{LANES, Lanes, Work};
 pub(crate) use record::is_zero;
 pub use record::{

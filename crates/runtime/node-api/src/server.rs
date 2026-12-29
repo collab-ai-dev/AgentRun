@@ -73,6 +73,19 @@ impl<D: Driver + 'static> Shared<D> {
         self.engine.lanes().run(lane, move || call(&engine)).await?
     }
 
+    /// Runs a take of a version of `sandbox` in the lane of takes, within its tenant's share.
+    pub(crate) async fn run_take<R, F>(&self, sandbox: &SandboxId, call: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Engine<D>) -> Result<R> + Send + 'static,
+    {
+        let engine = self.engine.clone();
+        let lanes = self.engine.lanes();
+        lanes
+            .run_take(sandbox.tenant(), move || call(&engine))
+            .await?
+    }
+
     /// Refuses every call while the engine takes inventory.
     pub(crate) fn serving(&self) -> Result<()> {
         match self.engine.phase() {

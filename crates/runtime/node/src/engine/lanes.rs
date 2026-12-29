@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agentrun_error::{ErrorExt, PublicCode, StatusCode, stack_trace_debug};
+use agentrun_identity::TenantId;
 use snafu::{Location, Snafu};
 use tokio::sync::Semaphore;
 
+use super::shares::Shares;
 use crate::metrics::{LaneLabel, METRICS};
 use crate::settings::LaneBounds;
 
@@ -214,6 +216,7 @@ pub struct Lanes {
     starts: Lane,
     background: Lane,
     versions: Lane,
+    takes: Shares,
 }
 
 impl Lanes {
@@ -225,6 +228,7 @@ impl Lanes {
             starts: Lane::new(LaneKind::Starts, bounds.starts),
             background: Lane::new(LaneKind::Background, bounds.background),
             versions: Lane::new(LaneKind::Versions, bounds.versions),
+            takes: Shares::half_of(bounds.versions),
         }
     }
 
@@ -248,8 +252,32 @@ impl Lanes {
         self.lane(kind).run(call).await
     }
 
+    /// Runs the take of a disk version of `tenant`. One tenant has half of the lane at the most,
+    /// also where places are free: a take waits for its guest, and the slow guests of one tenant
+    /// must not hold up the takes of all others.
+    pub async fn run_take<R, F>(&self, tenant: TenantId, call: F) -> Result<R, LaneError>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let waiting = Counted::up(Gauged::Waiting, self.versions.kind.label());
+        let share = self.takes.enter(tenant).await;
+        drop(waiting);
+        let Some(share) = share else {
+            let lane = self.versions.kind.as_str();
+            return ClosedSnafu { lane }.fail();
+        };
+        self.versions
+            .run(move || {
+                let _share = share;
+                call()
+            })
+            .await
+    }
+
     /// Closes every lane.
     pub fn close(&self) {
+        self.takes.close();
         for kind in LANES {
             self.lane(kind).close();
         }
