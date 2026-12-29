@@ -54,7 +54,7 @@ use crate::quota::{Charged, QuotaGate};
 use crate::slots;
 use crate::targets::{self, Allowed, Memory, Needs, Room};
 use crate::tickets::TicketIssue;
-use crate::times::{CreateStep, CreateTimes, WarmTake};
+use crate::times::{CreateStep, CreateTimes, VersionElsewhere, WarmTake};
 use crate::toolkits::Toolkits;
 
 #[path = "version_start.rs"]
@@ -1143,7 +1143,15 @@ impl CreateBoundary {
             .and_then(|disk| Some((disk, disk.may_be_elsewhere()?)))
             .filter(|_| !version_start::has_record(&start));
         let mut named = Vec::new();
+        let mut was_placed = false;
         loop {
+            if std::mem::replace(&mut was_placed, true) {
+                (budget, spent_ms) = time_left()?;
+                workload.budget_ms = budget.as_ms();
+                workload.start = start.start.clone();
+                operation = OperationId::new_create();
+                times.runs_as(operation);
+            }
             let encoded = serde_json::to_value(&workload)
                 .map_err(|error| ApiError::Encode {
                     what: "start",
@@ -1227,7 +1235,26 @@ impl CreateBoundary {
                 self.quota.acquire(caller.tenant, &caller.policy, 1).await?,
             );
             times.enter(CreateStep::Place);
-            let placed = self.placer.place(place, waited.left()).await;
+            let placed = tokio::select! {
+                biased;
+                placed = self.placer.place(place, waited.left()) => placed,
+                record = self.node_fails(
+                    caller.tenant, &start, second, operation, network.native, &waited,
+                ) => {
+                    // The placement was dropped: nothing more is sent for this operation, and
+                    // where nothing was, nothing of it is anywhere.
+                    if !self.placer.is_sent(operation) {
+                        charge.give_back();
+                    }
+                    tracing::info!(%operation, "a create leaves the node of its disk version, which can take nothing, for another one");
+                    if let Some((disk, _)) = second.take() {
+                        let why = VersionElsewhere::NoRoom;
+                        version_start::from_record(&mut start, disk, *record, why)
+                            .map_err(|error| error.with_sandbox_ids(named.clone()))?;
+                    }
+                    continue;
+                }
+            };
             times.enter(CreateStep::Answer);
             let why = match placed {
                 // Stock is not a public sandbox: its build answers the ID it built.
@@ -1279,11 +1306,6 @@ impl CreateBoundary {
             self.once_more(caller.tenant, &mut start, disk, version, &waited)
                 .await
                 .map_err(|error| error.with_sandbox_ids(named.clone()))?;
-            (budget, spent_ms) = time_left()?;
-            workload.budget_ms = budget.as_ms();
-            workload.start = start.start.clone();
-            operation = OperationId::new_create();
-            times.runs_as(operation);
         }
     }
 

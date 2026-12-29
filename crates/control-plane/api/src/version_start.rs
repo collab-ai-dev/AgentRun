@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agentrun_cp_placement::engine::Reason;
 use agentrun_error::PublicCode;
-use agentrun_identity::{DiskVersionId, TenantId};
+use agentrun_identity::{DiskVersionId, OperationId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::RejectionCode;
@@ -28,6 +28,13 @@ use crate::times::{CREATE_METRICS, VersionElsewhere};
 /// The longest a create waits for the record of its version: less than its own wait, so that a
 /// store that does not answer leaves it the time to go to the version's node.
 const RECORD_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a create that waits for its version's node looks whether that node can take it.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// The same after the store could not say whether the version is durable: many creates may wait,
+/// and a store that does not answer is not helped by all of them.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
 /// What the control store says of a version.
 #[derive(Debug)]
@@ -80,7 +87,7 @@ fn lost_at_its_origin() -> ApiError {
 
 /// The start goes on with the record of its data disk's version: to any node that reads the
 /// version's origin or, where the root of `disk` begins as another version, to that one's node.
-fn from_record(
+pub(super) fn from_record(
     start: &mut Start,
     disk: &DataDisk,
     record: internal::NodeDurableVersion,
@@ -233,6 +240,57 @@ impl CreateBoundary {
                 from_record(start, disk, *record, VersionElsewhere::NoRoom)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Waits beside the placement of `operation` until the node of the data disk's version can
+    /// take nothing, while nothing was sent for the create and the version is durable, and
+    /// answers the version's record then: the create leaves the queue for that node and goes
+    /// elsewhere. It never ends for any other create.
+    ///
+    /// A node that dies takes creates for as long as it is not known to be silent. One that was
+    /// pinned to it in that time would wait for it to its own end.
+    pub(super) async fn node_fails(
+        &self,
+        tenant: TenantId,
+        start: &Start,
+        second: Option<(&DataDisk, DiskVersionId)>,
+        operation: OperationId,
+        native: bool,
+        waited: &Waited,
+    ) -> Box<internal::NodeDurableVersion> {
+        let resources = self.resources(start, native);
+        let (Some(node), Some((disk, version)), Ok((resources, _))) =
+            (&start.needs.node, second, resources)
+        else {
+            return std::future::pending().await;
+        };
+        if disk.root_from_version.is_some() {
+            return std::future::pending().await;
+        }
+        // The room that the create itself takes at its node is no reason to leave it.
+        let is_stuck = || {
+            !targets::has_room(&self.placer.node_facts(), node, &resources)
+                && !self.placer.is_sent(operation)
+        };
+        let mut look = LOOK_EVERY;
+        loop {
+            tokio::time::sleep(look).await;
+            if !is_stuck() {
+                continue;
+            }
+            match self.recorded(tenant, disk, version, waited).await {
+                Ok(Recorded::Durable(record))
+                    if record.objects.iter().all(|object| object.copy.is_some()) =>
+                {
+                    if is_stuck() {
+                        return record;
+                    }
+                }
+                Ok(Recorded::Unread) => look = LOOK_AGAIN,
+                // It is on its node alone, or its node says what is wrong with the create.
+                _ => return std::future::pending().await,
+            }
         }
     }
 

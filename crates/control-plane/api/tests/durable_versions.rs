@@ -11,6 +11,8 @@ mod support;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use agentrun_cp_api::registry::TagNode;
 use agentrun_cp_placement::engine::{PlaceRequest, Reason};
@@ -646,6 +648,48 @@ async fn a_durable_version_of_a_full_or_a_silent_node_starts_elsewhere_and_anoth
     bed.records_are_away();
     let started = bed.start(version, None).await;
     assert_eq!(started.pins(), [bed.home()]);
+}
+
+/// The node dies while the create waits for it: nothing tells that it is silent as the create
+/// comes.
+#[tokio::test]
+async fn a_create_that_waits_for_a_node_that_dies_goes_elsewhere_unless_it_was_sent() {
+    let bed = Bed::new().await;
+    let version = bed.durable(1, None).await;
+    let local = bed.version(2);
+    bed.node.hold(local, "local", None);
+    let placer = &bed.cell.placer;
+    let home = Arc::clone(&placer.facts.lock()[0]);
+    let dies = || async {
+        while placer.requests.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        placer.facts.lock().remove(0);
+    };
+    placer.push(Script::Wait);
+    placer.push(Script::Ready { on: 1 });
+    let (started, ()) = tokio::join!(bed.start(version, None), dies());
+    let reply = &started.reply;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(started.pins(), [bed.home(), None]);
+    assert_eq!(started.records()[1]["version_id"], version.to_string());
+    let (first, second) = (&started.asked[0].0, &started.asked[1].0);
+    assert_ne!(first.operation, second.operation);
+    assert_eq!(first.arrival, second.arrival);
+
+    // Its node may be making the sandbox of one that was sent: that one waits for its end. So
+    // does one whose version is on its node alone.
+    let longer = Duration::from_millis(2_500);
+    for (version, sent) in [(version, true), (local, false)] {
+        placer.facts.lock().insert(0, Arc::clone(&home));
+        placer.requests.lock().clear();
+        placer.sent.store(sent, Ordering::SeqCst);
+        placer.push(Script::Wait);
+        let start = async { tokio::join!(bed.start(version, None), dies()) };
+        let waits = tokio::time::timeout(longer, start).await;
+        assert!(waits.is_err(), "sent: {sent}");
+        assert_eq!(placer.requests.lock().len(), 1, "sent: {sent}");
+    }
 }
 
 #[tokio::test]
