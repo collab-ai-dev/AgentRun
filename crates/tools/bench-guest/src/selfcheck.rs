@@ -99,13 +99,17 @@ impl Picker {
         })
     }
 
-    /// A number below `bound`, which is above zero.
-    pub fn below(&mut self, bound: usize) -> usize {
+    /// The next number.
+    pub fn draw(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
-        let next = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        (next % bound.max(1) as u64) as usize
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// A number below `bound`, which is above zero.
+    pub fn below(&mut self, bound: usize) -> usize {
+        (self.draw() % bound.max(1) as u64) as usize
     }
 }
 
@@ -124,7 +128,7 @@ pub struct Plan {
 
 /// Opens the disk file for direct I/O, `units` units long.
 #[cfg(target_os = "linux")]
-fn open_disk(path: &Path, units: usize) -> Result<std::fs::File> {
+pub(crate) fn open_disk(path: &Path, units: usize) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -143,7 +147,7 @@ fn open_disk(path: &Path, units: usize) -> Result<std::fs::File> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_disk(path: &Path, _units: usize) -> Result<std::fs::File> {
+pub(crate) fn open_disk(path: &Path, _units: usize) -> Result<std::fs::File> {
     ArgumentsSnafu {
         reason: format!(
             "{}: the writer's direct I/O runs on Linux only",

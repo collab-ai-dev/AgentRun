@@ -180,6 +180,13 @@ pub fn catalog() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(3600)),
         Scenario::run(
+            "r1.measure.disk-versions",
+            "R1",
+            "What disk versions cost a real guest: how long a take holds it still, a start from a version, an upload",
+            crate::versioncost::measure_disk_versions,
+        )
+        .within(Duration::from_secs(3600)),
+        Scenario::run(
             "r1.churn",
             "R1",
             "A node holds a population that turns over: nothing it counts grows, and it ends as it began",

@@ -59,6 +59,7 @@ mod steps;
 mod stopped;
 mod toolkits;
 mod trims;
+mod versioncost;
 mod virtiofs;
 
 /// With `AGENTRUN_ACCEPTANCE_LOG` set (an env filter such as `info`), every process's log goes
