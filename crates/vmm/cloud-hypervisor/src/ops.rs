@@ -845,6 +845,8 @@ impl Inner {
             for (_, drive) in &drives {
                 ensure_parent_index(drive)
                     .map_err(chain_failed(operation, Disposition::NotApplied))?;
+                // After the index: one that was built just now is a new file as well.
+                self.share_chain(vm, drive);
                 drive
                     .chain()
                     .and_then(|chain| chain.check_room_for_cut())
@@ -974,6 +976,7 @@ impl Inner {
                             &mut updater,
                         )
                         .map_err(chain_failed(operation, Disposition::StillRunning))?;
+                        self.note_taken(vm, drive);
                     }
                     CaptureForm::Ends | CaptureForm::Held => {
                         match drive.seal_in_place(&mut updater) {
@@ -1338,6 +1341,7 @@ impl Inner {
         let drive = chain_drive(vm.run_dir.path(), &slot)
             .map_err(|error| DriverError::io("cut_root", Disposition::NotApplied, error))?;
         ensure_parent_index(&drive).map_err(chain_failed("cut_root", Disposition::NotApplied))?;
+        self.share_chain(vm, &drive);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -1352,6 +1356,7 @@ impl Inner {
         );
         let cut = Cut::run(&drive, &sealed, true, &mut updater)
             .map_err(chain_failed("cut_root", Disposition::Indeterminate))?;
+        self.note_taken(vm, &drive);
         let path = |name: &str| {
             HostPath::from_path(&drive.vm().file(name))
                 .map_err(|error| DriverError::unsupported("cut_root", error.to_string()))

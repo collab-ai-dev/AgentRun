@@ -141,16 +141,7 @@ impl Inner {
                 };
                 chain_failed(OPERATION, disposition)(error)
             })?;
-            if let Ok(Some(missing)) = not_taken(drive, vm.process.pid())
-                && !missing.is_empty()
-            {
-                tracing::warn!(
-                    backend_id = %vm.backend_id,
-                    drive = slot.index,
-                    ?missing,
-                    "the VMM's engine did not take the files that the chain names after a cut; it reads its old list"
-                );
-            }
+            self.note_taken(vm, drive);
             let path = |name: &str| {
                 HostPath::from_path(&drive.vm().file(name))
                     .map_err(|error| DriverError::unsupported(OPERATION, error.to_string()))
@@ -174,9 +165,24 @@ impl Inner {
         Ok(done)
     }
 
+    /// Logs the files of `drive`'s chain that the VMM's engine did not take at a cut.
+    pub(crate) fn note_taken(&self, vm: &ChVm, drive: &Drive) {
+        if let Ok(Some(missing)) = not_taken(drive, vm.process.pid())
+            && !missing.is_empty()
+        {
+            tracing::warn!(
+                backend_id = %vm.backend_id,
+                drive = drive.index(),
+                ?missing,
+                "the VMM's engine did not take the files that the chain names after a cut; it reads its old list"
+            );
+        }
+    }
+
     /// Gives the VMMs' group the files of `drive`'s chain that the node made (a fold, an
-    /// index), before the engine opens them at a cut.
-    fn share_chain(&self, vm: &ChVm, drive: &Drive) {
+    /// index), before the engine opens them at a cut: an engine that cannot open them goes on
+    /// with its old list, and is full after 31 cuts.
+    pub(crate) fn share_chain(&self, vm: &ChVm, drive: &Drive) {
         if !rustix::process::geteuid().is_root() {
             return;
         }
