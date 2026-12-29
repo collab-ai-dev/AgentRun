@@ -281,3 +281,79 @@ async fn a_caller_that_goes_away_while_it_waits_gives_its_place_back() {
     assert_eq!(first.await.unwrap().unwrap(), 1);
     assert_eq!(third.await.unwrap().unwrap(), 3);
 }
+
+/// A call of the index that holds its thread until `released`; `running` counts those that hold one.
+fn index_call(
+    store: &Store,
+    running: &Arc<AtomicUsize>,
+    released: &Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let (store, running, released) = (store.clone(), running.clone(), released.clone());
+    tokio::spawn(async move {
+        let name = CallName::INTERNAL;
+        let job = move |_: &Running<'_>| {
+            running.fetch_add(1, Ordering::SeqCst);
+            while !released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        store.work_in(CallClass::Index, name, job).await
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_of_the_index_hold_two_turns_whatever_comes() {
+    let store = store(CallBounds {
+        call_threads: 8,
+        call_queue: 4,
+    });
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let running = Arc::new(AtomicUsize::new(0));
+    // As many as may run and wait, and more: those past the queue are refused at once.
+    let calls: Vec<_> = (0..INDEX_THREADS + INDEX_QUEUE + 3)
+        .map(|_| index_call(&store, &running, &released))
+        .collect();
+    let refused = |calls: &[tokio::task::JoinHandle<Result<()>>]| {
+        calls.iter().filter(|call| call.is_finished()).count()
+    };
+    while running.load(Ordering::SeqCst) < INDEX_THREADS || refused(&calls) < 3 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // The store's other turns and its whole queue are there for the rest.
+    let others: Vec<_> = (0..8 - INDEX_THREADS + 4)
+        .map(|n| {
+            let store = store.clone();
+            tokio::spawn(async move { store.read(move |_tx| Ok(n)).await })
+        })
+        .collect();
+    for (n, other) in others.into_iter().enumerate() {
+        assert_eq!(other.await.unwrap().unwrap(), n);
+    }
+    assert_eq!(running.load(Ordering::SeqCst), INDEX_THREADS);
+    assert_eq!(refused(&calls), 3);
+    released.store(true, Ordering::SeqCst);
+    let mut ended = (0, 0);
+    for call in calls {
+        match call.await.unwrap() {
+            Ok(()) => ended.0 += 1,
+            Err(StoreError::Overloaded { .. }) => ended.1 += 1,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert_eq!(ended, (INDEX_THREADS + INDEX_QUEUE, 3));
+    // Every place is free again.
+    assert_eq!(store.inner.index_admitted.load(Ordering::SeqCst), 0);
+    assert_eq!(store.inner.index_permits.available_permits(), INDEX_THREADS);
+}
+
+#[test]
+fn a_small_store_leaves_its_index_one_turn() {
+    for (threads, turns) in [(1, 1), (4, 1), (8, 2), (64, 2)] {
+        let store = store(CallBounds {
+            call_threads: threads,
+            call_queue: 1,
+        });
+        assert_eq!(store.inner.index_permits.available_permits(), turns);
+    }
+}

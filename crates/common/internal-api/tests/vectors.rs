@@ -87,11 +87,15 @@ models! {
     DiskVersionCommitAnswer
     DiskVersionExpiryAnswer
     DiskVersionExpiryRequest
+    DiskVersionIndexPage
+    DiskVersionIndexQuery
     DiskVersionPage
     DiskVersionRecord
     DiskVersionRecordAmend
     DiskVersionRecordAnswer
     DiskVersionRecordRelease
+    DiskVersionReportAnswer
+    DiskVersionUsagePage
     EndedRunAnswer
     EndedRunReport
     EnvironmentStatus
@@ -218,6 +222,8 @@ models! {
     StoreArchiveAbandon
     StoreArchiveCommit
     StoreDiskVersionCommit
+    StoreDiskVersionReport
+    StoreDiskVersionRoster
     StoreDistributedTemplates
     StoreHandoffAnswer
     StoreHandoffCommit

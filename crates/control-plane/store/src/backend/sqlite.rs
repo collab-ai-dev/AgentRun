@@ -16,7 +16,9 @@ use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags, params_from_iter};
 use snafu::ResultExt;
 
-use super::sql::{Dialect, Engine, Param, create_statements, drawn_epoch, highest_stamp, inserted};
+use super::sql::{
+    Dialect, Engine, Param, Taken, create_statements, drawn_epoch, highest_stamp, inserted,
+};
 use super::{Access, Clock, Horizon, Purpose, Row, Tx, Value, in_time, start_of};
 use crate::error::{
     BackendSnafu, CommitUnknownSnafu, ContendedSnafu, FileLockedSnafu, InvariantSnafu,
@@ -599,15 +601,16 @@ impl Engine for SqliteTx<'_> {
             .map_err(during(sql))
     }
 
-    fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64> {
+    fn insert_rows(&mut self, table: Table, rows: &[Row], taken: Taken) -> Result<u64> {
         let def = table.def();
         let (at, names): (Vec<usize>, Vec<&str>) = inserted(def).map(|(i, c)| (i, c.name)).unzip();
         let marks: Vec<String> = (1..=names.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT DO NOTHING",
+            "INSERT INTO {} ({}) VALUES ({}) {}",
             def.name,
             names.join(", "),
-            marks.join(", ")
+            marks.join(", "),
+            taken.text(def)
         );
         let mut stmt = self.sends(&sql)?;
         let mut inserted = 0;

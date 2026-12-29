@@ -53,9 +53,9 @@ const CALLS_MAX: usize = 64;
 const COMMIT_HORIZON_MS: i64 = 86_400_000;
 
 const GIB: u64 = 1 << 30;
-const MIB: u64 = 1 << 20;
+pub(super) const MIB: u64 = 1 << 20;
 
-const DURABLE: &str = "durable";
+pub(super) const DURABLE: &str = "durable";
 
 /// A call that changed the record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,16 +67,31 @@ struct Known {
 
 /// The row of one version.
 #[derive(Clone, Debug)]
-struct Entry {
-    version: DiskVersion,
-    durable: bool,
-    expires_at: Option<i64>,
-    ended_at: Option<i64>,
+pub(super) struct Entry {
+    pub(super) version: DiskVersion,
+    pub(super) durable: bool,
+    pub(super) expires_at: Option<i64>,
+    pub(super) ended_at: Option<i64>,
     calls: Vec<Known>,
 }
 
 impl Entry {
-    fn of_row(row: &Row) -> Result<Self> {
+    /// The row that a report makes of a version. It is never durable: only a commit writes that,
+    /// and a version whose record is gone is on its node alone, whatever that node still says.
+    pub(super) fn reported(mut version: DiskVersion) -> Self {
+        if version.durability == DiskVersionDurability::Durable {
+            version.durability = DiskVersionDurability::Local;
+        }
+        Entry {
+            expires_at: version.expires_at_ms.and_then(|at| i64::try_from(at).ok()),
+            version,
+            durable: false,
+            ended_at: None,
+            calls: Vec::new(),
+        }
+    }
+
+    pub(super) fn of_row(row: &Row) -> Result<Self> {
         Ok(Entry {
             version: from_json("disk version", row.text("body")?)?,
             durable: row.text("durability")? == DURABLE,
@@ -86,7 +101,7 @@ impl Entry {
         })
     }
 
-    fn row(&self) -> Result<Row> {
+    pub(super) fn row(&self) -> Result<Row> {
         let version = &self.version;
         let due = self
             .expires_at
@@ -116,7 +131,7 @@ impl Entry {
     }
 
     /// The version as a caller is told it.
-    fn told(&self) -> DiskVersion {
+    pub(super) fn told(&self) -> DiskVersion {
         let mut version = self.version.clone();
         if self.durable {
             version.durability = DiskVersionDurability::Durable;
@@ -127,7 +142,7 @@ impl Entry {
     }
 
     /// Whether it has ended by `now`. Its end time ends it, whoever releases it later.
-    fn over(&self, now: i64) -> bool {
+    pub(super) fn over(&self, now: i64) -> bool {
         self.ended_at.is_some() || self.expires_at.is_some_and(|at| at <= now)
     }
 
@@ -161,7 +176,7 @@ impl Entry {
     }
 }
 
-fn parsed(version: &str) -> Result<DiskVersionId> {
+pub(super) fn parsed(version: &str) -> Result<DiskVersionId> {
     match DiskVersionId::parse(version) {
         Ok(id) => Ok(id),
         Err(e) => refuse(
@@ -245,7 +260,7 @@ fn locked_usage(tx: &mut dyn Tx, tenant: &str) -> Result<Usage> {
 }
 
 /// The bounds of a tenant: versions, and bytes. A tenant without a policy may have none.
-fn bounds(tx: &mut dyn Tx, tenant: &str) -> Result<Usage> {
+pub(super) fn bounds(tx: &mut dyn Tx, tenant: &str) -> Result<Usage> {
     let row = tx.get(Table::TenantPolicies, &[Value::text(tenant)], Lock::None)?;
     let Some(row) = row else {
         return Ok(Usage::default());

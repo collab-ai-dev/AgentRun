@@ -36,10 +36,10 @@ pub use class::{
     SandboxLimits, TokenRate,
 };
 pub use disk_version::{
-    DiskVersionsSpec, VERSION_EXPIRES_MAX_SECS, VERSION_LABEL_MAX_CHARS, VERSION_LABELS_MAX,
-    VERSION_PAGE_DEFAULT, VERSION_PAGE_MAX, VERSIONED_DISK_MAX_GIB, VersionRules,
-    check_version_labels, check_versioned_disk_bytes, parse_version_cursor, version_expiry_ms,
-    version_page_limit,
+    DiskVersionsSpec, ROOT_NEVER_DURABLE, VERSION_EXPIRES_MAX_SECS, VERSION_LABEL_MAX_CHARS,
+    VERSION_LABELS_MAX, VERSION_PAGE_DEFAULT, VERSION_PAGE_MAX, VERSIONED_DISK_MAX_GIB,
+    VersionRules, check_version_labels, check_versioned_disk_bytes, parse_version_cursor,
+    version_expiry_ms, version_page_limit,
 };
 pub use error::{DomainError, Result};
 pub use idempotency::{IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_KEY_MIN_BYTES, IdempotencyKey};

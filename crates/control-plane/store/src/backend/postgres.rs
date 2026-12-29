@@ -23,7 +23,9 @@ use postgres::types::{IsNull, ToSql, Type, WasNull, WrongType, to_sql_checked};
 use postgres::{Client, Config, GenericClient, NoTls, Statement};
 
 use super::postgres_tls::PostgresTls;
-use super::sql::{Dialect, Engine, Param, create_statements, drawn_epoch, highest_stamp, inserted};
+use super::sql::{
+    Dialect, Engine, Param, Taken, create_statements, drawn_epoch, highest_stamp, inserted,
+};
 use super::{Access, Clock, Horizon, Purpose, Row, Tx, Value, in_time, start_of};
 use crate::call::Counted;
 use crate::error::{
@@ -995,12 +997,13 @@ impl Engine for PostgresTx<'_> {
             .collect()
     }
 
-    fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64> {
+    fn insert_rows(&mut self, table: Table, rows: &[Row], taken: Taken) -> Result<u64> {
         let def = table.def();
         let (names, arrays, params) = as_lists(inserted(def), rows);
         let sql = format!(
-            "INSERT INTO {} ({names}) SELECT * FROM unnest({arrays}) ON CONFLICT DO NOTHING",
-            def.name
+            "INSERT INTO {} ({names}) SELECT * FROM unnest({arrays}) {}",
+            def.name,
+            taken.text(def)
         );
         self.execute(&sql, &params)
     }

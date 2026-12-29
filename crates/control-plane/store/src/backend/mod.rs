@@ -235,6 +235,8 @@ pub enum Cond {
     NotNull(&'static str),
     /// The rows after this one in the order of these columns: where the last page of a list ended.
     After(&'static [&'static str], Vec<Value>),
+    /// The rows before this one in the order of these columns: the same for a list that goes down.
+    Before(&'static [&'static str], Vec<Value>),
 }
 
 /// The order of one column.
@@ -376,6 +378,15 @@ pub trait Tx {
         filter: &[Cond],
     ) -> Result<Vec<Value>>;
 
+    /// The same where the column is the first one of an index that the filter may use: one step in
+    /// the index for each value, however many rows hold it.
+    fn distinct_by_steps(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        filter: &[Cond],
+    ) -> Result<Vec<Value>>;
+
     /// Those of `values` that some row holds in `column`, but no row that one of `but` matches as
     /// well. Each value is looked up by itself: one that many rows hold costs what one row costs.
     fn held_without(
@@ -410,6 +421,10 @@ pub trait Tx {
     /// [`Tx::insert_new`] of many rows of one table; how many were inserted. The rows are inserted
     /// in the order given: writers that meet on their keys sort them, and never wait in a circle.
     fn insert_all(&mut self, table: Table, rows: &[Row]) -> Result<u64>;
+
+    /// Writes these rows of one table, each in place of the one with its key where there is one,
+    /// in the order given and in one statement. A caller holds the lock of each row that is there.
+    fn replace_all(&mut self, table: Table, rows: &[Row]) -> Result<()>;
 
     /// Replaces the row with the same key; whether one was there.
     fn update(&mut self, row: &Row) -> Result<bool>;

@@ -7,13 +7,16 @@
 //! `contended` or `unavailable` transaction runs again inside the call, at most 4 times, the first
 //! after 5 ms and each later one four times longer. A transaction body changes nothing outside its
 //! transaction, so a rerun is safe.
+//!
+//! A call of the index of disk versions takes one of a few turns of its own before it asks for one
+//! of the store's: however many of them come at once, the store has two of them at a time.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_metrics::GaugeSeries;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::backend::{Access, Database, Tx};
 use crate::error::{OverloadedSnafu, PanickedSnafu, Result, StoreError, invariant};
@@ -32,6 +35,24 @@ pub const DEADLINE: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 /// How long one answer of the database counts.
 const PROBE_HOLDS: Duration = Duration::from_secs(5);
+
+/// How many calls of the index run at once, where the store has threads for at least four times
+/// as many calls.
+pub const INDEX_THREADS: usize = 2;
+/// How many calls of the index wait for one of its turns, holding none of the store's.
+pub const INDEX_QUEUE: usize = 256;
+
+/// Whose turns a call takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallClass {
+    /// One of the store's.
+    #[default]
+    Ordinary,
+    /// One of the index's own few first, and one of the store's after it. What the nodes tell of
+    /// their disk versions, and what a tenant reads of that: after a restart of a cell all nodes
+    /// tell everything at once, and no create, archive or resume may wait behind them.
+    Index,
+}
 
 /// The bounds of the calls one replica runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +80,8 @@ struct Inner {
     policy_feed: PolicyFeed,
     permits: Arc<Semaphore>,
     admitted: AtomicUsize,
+    index_permits: Arc<Semaphore>,
+    index_admitted: AtomicUsize,
     opened: Instant,
     /// Whether the process stops: it serves on, and is not ready.
     is_leaving: AtomicBool,
@@ -79,6 +102,21 @@ impl Drop for Admitted {
     fn drop(&mut self) {
         self.0.admitted.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// A place among the calls of the index that run or wait.
+struct IndexAdmitted(Arc<Inner>);
+
+impl Drop for IndexAdmitted {
+    fn drop(&mut self) {
+        self.0.index_admitted.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One of the index's turns: held while its call waits for the store's and while it runs.
+struct IndexTurn {
+    _admitted: IndexAdmitted,
+    _permit: OwnedSemaphorePermit,
 }
 
 /// One of the things a gauge counts, while it lasts.
@@ -206,6 +244,8 @@ impl Store {
                 policy_feed: PolicyFeed::default(),
                 permits: Arc::new(Semaphore::new(threads)),
                 admitted: AtomicUsize::new(0),
+                index_permits: Arc::new(Semaphore::new((threads / 4).clamp(1, INDEX_THREADS))),
+                index_admitted: AtomicUsize::new(0),
                 opened: Instant::now(),
                 is_leaving: AtomicBool::new(false),
                 ready_until: AtomicU64::new(0),
@@ -263,22 +303,57 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&Running<'_>) -> Result<T> + Send + 'static,
     {
-        let result = self.admit_and_run(name, job).await;
+        self.work_in(name.class(), name, job).await
+    }
+
+    /// As [`Store::work`], with the turns of `class`.
+    pub(crate) async fn work_in<T, F>(&self, class: CallClass, name: CallName, job: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Running<'_>) -> Result<T> + Send + 'static,
+    {
+        let result = self.admit_and_run(class, name, job).await;
         let outcome = match &result {
             Ok(_) => CallOutcome::Committed,
+            Err(StoreError::Overloaded { .. }) if class == CallClass::Index => {
+                CallOutcome::IndexFull
+            }
             Err(e) => outcome_of(e),
         };
         METRICS.calls_total.with(outcome).inc();
         result
     }
 
-    async fn admit_and_run<T, F>(&self, name: CallName, job: F) -> Result<T>
+    /// One of the index's own turns, by `deadline`.
+    async fn index_turn(&self, deadline: Instant) -> Result<IndexTurn> {
+        let inner = &self.inner;
+        if inner.index_admitted.fetch_add(1, Ordering::AcqRel) >= INDEX_THREADS + INDEX_QUEUE {
+            inner.index_admitted.fetch_sub(1, Ordering::AcqRel);
+            return OverloadedSnafu.fail();
+        }
+        let admitted = IndexAdmitted(Arc::clone(inner));
+        let _waiting = Counted::one(METRICS.index_calls_waiting.with(()));
+        let permit = Arc::clone(&inner.index_permits).acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout_at(deadline.into(), permit).await else {
+            return OverloadedSnafu.fail();
+        };
+        Ok(IndexTurn {
+            _admitted: admitted,
+            _permit: permit,
+        })
+    }
+
+    async fn admit_and_run<T, F>(&self, class: CallClass, name: CallName, job: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Running<'_>) -> Result<T> + Send + 'static,
     {
-        let asked = Instant::now();
-        let deadline = asked + DEADLINE;
+        let deadline = Instant::now() + DEADLINE;
+        let index_turn = match class {
+            CallClass::Ordinary => None,
+            CallClass::Index => Some(self.index_turn(deadline).await?),
+        };
+        let queued = Instant::now();
         let inner = &self.inner;
         let bound = inner.bounds.call_threads + inner.bounds.call_queue;
         if inner.admitted.fetch_add(1, Ordering::AcqRel) >= bound {
@@ -293,11 +368,12 @@ impl Store {
         };
         drop(waiting);
         let waited = METRICS.queue_seconds.with(());
-        waited.observe_duration(asked.elapsed());
+        waited.observe_duration(queued.elapsed());
         let store = self.clone();
         // A caller that goes away while its call runs leaves the call its place and its thread.
         let ran = tokio::task::spawn_blocking(move || {
             let _held = (
+                index_turn,
                 admitted,
                 permit,
                 Counted::one(METRICS.calls_running.with(())),

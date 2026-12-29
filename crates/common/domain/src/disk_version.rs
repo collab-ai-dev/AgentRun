@@ -80,6 +80,10 @@ pub struct DiskVersionsSpec {
     pub rules: VersionRules,
 }
 
+/// Why no version that holds the root goes to the origin.
+pub const ROOT_NEVER_DURABLE: &str = "a disk version that holds the root is never durable: its \
+     layer would stand on the node's own image of the template";
+
 /// Checks the labels of a version: at most 16, each name and each value of 1 to 128
 /// characters.
 pub fn check_version_labels(labels: &BTreeMap<String, String>) -> Result<()> {

@@ -1111,6 +1111,15 @@ impl Tx for Counting<'_> {
         self.tx.distinct(table, column, of)
     }
 
+    fn distinct_by_steps(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        of: &[Cond],
+    ) -> Answer<Vec<Cell>> {
+        self.tx.distinct_by_steps(table, column, of)
+    }
+
     fn held_without(
         &mut self,
         table: Table,
@@ -1148,6 +1157,10 @@ impl Tx for Counting<'_> {
 
     fn insert_all(&mut self, table: Table, rows: &[Row]) -> Answer<u64> {
         self.tx.insert_all(table, rows)
+    }
+
+    fn replace_all(&mut self, table: Table, rows: &[Row]) -> Answer<()> {
+        self.tx.replace_all(table, rows)
     }
 
     fn update(&mut self, row: &Row) -> Answer<bool> {

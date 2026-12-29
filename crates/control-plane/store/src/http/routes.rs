@@ -15,9 +15,9 @@ use crate::backend::{Access, Tx};
 use crate::error::{Refusal, Result, StoreError, refuse};
 use crate::logic::policy_feed::Poll;
 use crate::logic::{
-    PAGE_DEFAULT, PAGE_MAX, anchors, archives, artifacts, condemnations, copies, disk_versions,
-    evacuations, handoffs, network, nodes, notices, operations, retention, templates, tenants,
-    tenures, toolkits,
+    PAGE_DEFAULT, PAGE_MAX, anchors, archives, artifacts, condemnations, copies,
+    disk_version_index, disk_versions, evacuations, handoffs, network, nodes, notices, operations,
+    retention, templates, tenants, tenures, toolkits,
 };
 
 fn uuid(text: &str) -> Result<agentrun_identity::Uuid> {
@@ -115,6 +115,14 @@ struct TemplateQuery {
 #[serde(deny_unknown_fields)]
 struct TenantQuery {
     tenant_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    tenant_id: String,
+    after: Option<String>,
+    limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -600,6 +608,44 @@ pub(super) fn release_disk_version(c: &Call<'_>) -> Result<Reply> {
     let version = c.param("version")?;
     let request: models::DiskVersionRecordRelease = c.body()?;
     c.write(|tx| disk_versions::release(tx, version, &request))
+}
+
+// ---- the disk versions of a tenant, as the nodes tell of them
+
+pub(super) fn post_disk_version_report(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreDiskVersionReport = c.body()?;
+    c.write(|tx| disk_version_index::report(tx, &request))
+}
+
+/// The sandboxes that the page does not name end a few at a time: a node that lost its disk names
+/// none, and had any number of them.
+pub(super) fn post_disk_version_roster(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreDiskVersionRoster = c.body()?;
+    loop {
+        let (answer, more) =
+            c.transaction(Access::Write, |tx| disk_version_index::roster(tx, &request))?;
+        if !more {
+            return Reply::json(StatusCode::OK, &answer);
+        }
+    }
+}
+
+pub(super) fn post_disk_version_query(c: &Call<'_>) -> Result<Reply> {
+    let query: models::DiskVersionIndexQuery = c.body()?;
+    c.read(|tx| disk_version_index::query(tx, &query))
+}
+
+pub(super) fn get_disk_version_entry(c: &Call<'_>) -> Result<Reply> {
+    let q: TenantQuery = c.query()?;
+    let version = c.param("version")?;
+    c.read(|tx| disk_version_index::get(tx, version, &q.tenant_id))
+}
+
+pub(super) fn get_disk_version_usage(c: &Call<'_>) -> Result<Reply> {
+    let q: UsageQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
+    let limit = page(q.limit)?;
+    c.read(|tx| disk_version_index::usage_page(tx, &q.tenant_id, after.as_deref(), limit))
 }
 
 // ---- handoff recoveries
