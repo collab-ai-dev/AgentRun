@@ -62,6 +62,16 @@ pub enum VersionUploadEnd {
     Deleted,
 }
 
+/// How a call that tells the cell of disk versions ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum VersionReportEnd {
+    /// The cell answered it.
+    Answered,
+    /// It had no answer: it is told again.
+    Unanswered,
+}
+
 /// How the import of a disk version ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "end")]
@@ -534,6 +544,13 @@ pub struct EngineMetrics {
     /// How long each of them took, whoever waited.
     #[metric(buckets = VERSION_IMPORT_EDGES)]
     pub disk_version_import_seconds: Histogram<10>,
+    /// The sandboxes whose disk versions changed and that the cell is not told of yet.
+    pub disk_version_lists_waiting: Gauge,
+    /// Calls that told the cell of disk versions, by how they ended.
+    pub disk_version_reports_total: Counter<VersionReportEnd, { VersionReportEnd::CARDINALITY }>,
+    /// Sandboxes whose versions the cell asked for whole: after a restart it has some otherwise,
+    /// and while both run that is rare.
+    pub disk_version_lists_asked_whole_total: Counter,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
     /// Writes of sandbox rows, by whether the roster shows them.

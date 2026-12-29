@@ -3,22 +3,25 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentrun_chains::versions::{
-    BaseIdentity, ChainFile, Counted, CountedFile, DiskBase, GIVEN_FILE, Placed, SourceRules,
-    Space, Stay, StoreFold, UPLOAD_DIR, UPLOADED_FILE, VersionFacts, VersionSource, VersionsDir,
-    count_store, drop_kept_bases, file_of, for_room, keep_base, place_fold, record_name,
-    release_head, take_out, which_stay,
+    BaseIdentity, ChainFile, Counted, CountedFile, DiskBase, GIVEN_FILE, PRESENT_FILE, Placed,
+    SourceRules, Space, Stay, StoreFold, UPLOAD_DIR, UPLOADED_FILE, VersionFacts, VersionSource,
+    VersionsDir, count_store, drop_kept_bases, file_of, for_room, keep_base, place_fold,
+    record_name, release_head, take_out, which_stay,
 };
 use agentrun_chains::{DeltaRoot, DiskChain, Hold};
 use agentrun_identity::{DiskVersionId, SandboxId};
 use ahash::AHashMap;
+use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, ensure};
 
 use super::error::{
     ChainSnafu, HeadKnownSnafu, InvalidSnafu, KnownSnafu, NotFoundSnafu, OverSnafu, OverWhy, Result,
 };
 use super::record::{CutRecord, Disk, Durability, VersionRecord};
+use super::report::Reports;
 use super::uploads::Uploaded;
 
 /// What a sandbox lets its versions take, and which of them its rules hold.
@@ -151,6 +154,15 @@ impl CheckedOut {
     }
 }
 
+/// What the newest chain of each disk holds of distinct blocks, and the files that it was read
+/// of: other files say another number.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Present {
+    pub(super) inodes: Vec<u64>,
+    pub(super) bytes: u64,
+}
+
 /// The store of one sandbox's disk versions.
 #[derive(Debug)]
 pub struct VersionStore {
@@ -170,8 +182,9 @@ pub struct VersionStore {
     /// The name of the newest cut of each disk, which may be younger than the newest version
     /// and which no file says.
     newest_cut: BTreeMap<Disk, String>,
-    /// The distinct blocks of the newest chains, as the last compaction read them.
-    present_bytes: u64,
+    /// The distinct blocks of the newest chains, as they were read last. It is written down, so
+    /// that a new process does not read every map again.
+    present: Present,
     /// What holds the space, where the last compaction ended over it.
     over: Option<OverWhy>,
     /// The chain that the next upload of the data disk goes over.
@@ -180,6 +193,8 @@ pub struct VersionStore {
     pub(super) committing: Vec<DiskVersionId>,
     /// What left the store and waits to be unlinked with no lock held.
     gone: Vec<PathBuf>,
+    /// Who is told of each change, where anybody is.
+    reports: Option<Arc<Reports>>,
 }
 
 impl VersionStore {
@@ -213,11 +228,12 @@ impl VersionStore {
             inherited: BTreeMap::new(),
             maps: AHashMap::new(),
             newest_cut: BTreeMap::new(),
-            present_bytes: 0,
+            present: Present::default(),
             over: None,
             uploaded: None,
             committing: Vec::new(),
             gone: Vec::new(),
+            reports: None,
         };
         store.rebuild()?;
         // A store that an earlier process left over its space refuses the first take too.
@@ -247,6 +263,7 @@ impl VersionStore {
             GIVEN_FILE.to_owned(),
             UPLOADED_FILE.to_owned(),
             UPLOAD_DIR.to_owned(),
+            PRESENT_FILE.to_owned(),
         ];
         for disk in Disk::ALL {
             let id = self.dir.disk_id(disk.name()).context(ChainSnafu {
@@ -276,6 +293,7 @@ impl VersionStore {
                 kept.extend(chain.files());
             }
         }
+        self.present = self.read_present()?;
         self.uploaded = self.read_uploaded()?;
         if let Some(uploaded) = &self.uploaded {
             kept.extend(uploaded.chain.files());
@@ -285,8 +303,32 @@ impl VersionStore {
             what: "count its files",
         })?;
         self.versions = versions;
+        self.changed();
         let unreached = std::mem::take(&mut self.counted.unreached);
         self.out(&unreached)
+    }
+
+    /// Tells `reports` of each change from now on.
+    pub fn tell(&mut self, reports: &Arc<Reports>) {
+        self.reports = Some(Arc::clone(reports));
+    }
+
+    /// The list of the versions, or what they take, is another one now.
+    pub(super) fn changed(&self) {
+        if let Some(reports) = &self.reports {
+            reports.changed(self.sandbox);
+        }
+    }
+
+    /// The present content that was written down; the default where there is none, or none that
+    /// can be read: it is read of the files again then.
+    fn read_present(&self) -> Result<Present> {
+        let bytes = self.dir.read_file(PRESENT_FILE).context(ChainSnafu {
+            what: "read its present content",
+        })?;
+        Ok(bytes
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default())
     }
 
     /// The sandbox.
@@ -515,6 +557,7 @@ impl VersionStore {
             self.newest_cut.insert(disk, head.to_owned());
         }
         self.versions.push(record.clone());
+        self.changed();
         Ok(record)
     }
 
@@ -532,6 +575,16 @@ impl VersionStore {
             .position(|version| version.id == id)
             .ok_or_else(|| NotFoundSnafu { id }.build())?;
         self.drop_at(place)
+    }
+
+    /// Drops the version `id`, which ends at `now_ms`: its tenant deleted it, its time passed or
+    /// its sandbox ended. The lists of the tenant say so for a while.
+    pub fn end_version(&mut self, id: DiskVersionId, now_ms: u64) -> Result<VersionRecord> {
+        let ended = self.delete(id)?;
+        if let Some(reports) = &self.reports {
+            reports.ended(&ended, now_ms);
+        }
+        Ok(ended)
     }
 
     /// New labels, keep or end time of the version `id`, written whole by a rename.
@@ -564,6 +617,7 @@ impl VersionStore {
                 what: "write the record of a version",
             })?;
         self.versions[place] = record.clone();
+        self.changed();
         Ok(record)
     }
 
@@ -587,6 +641,7 @@ impl VersionStore {
             what: "remove the record of a version",
         })?;
         let record = self.versions.remove(place);
+        self.changed();
         let mut freed = Vec::new();
         for cut in record.cuts.values() {
             freed.extend(release_head(&mut self.counted, &cut.head));
@@ -746,6 +801,7 @@ impl VersionStore {
             Ok(Placed::Yes(gone)) => {
                 self.gone.extend(gone);
                 self.forget_gone_inodes()?;
+                self.changed();
                 Ok(true)
             }
             Ok(Placed::No) => Ok(false),
@@ -831,17 +887,46 @@ impl VersionStore {
         self.counted.refresh_sizes(&self.dir);
     }
 
-    /// The space of the store, with the present content as the last compaction read it.
+    /// The space of the store, with the present content as it was read last.
     pub fn space(&self) -> Space {
         Space {
             all_bytes: self.counted.all_bytes(),
-            present_bytes: self.present_bytes,
+            present_bytes: self.present.bytes,
         }
     }
 
-    /// What the newest chains hold of distinct blocks, read with no lock by the caller.
-    pub fn learn_present(&mut self, present_bytes: u64) {
-        self.present_bytes = present_bytes;
+    /// The files of the newest chains, and what they hold of distinct blocks where that was read
+    /// of these very files.
+    pub(super) fn present(&self) -> Result<(Vec<u64>, Option<u64>)> {
+        let mut inodes = Vec::new();
+        for disk in Disk::ALL {
+            if let Some(head) = self.head(disk) {
+                let chain = DiskChain::from_head(self.dir.path(), head).context(ChainSnafu {
+                    what: "walk its newest chain",
+                })?;
+                inodes.extend(chain.inodes());
+            }
+        }
+        let known = (self.present.inodes == inodes).then_some(self.present.bytes);
+        Ok((inodes, known))
+    }
+
+    /// Takes over what the caller read, with no lock held, of the files `inodes`.
+    pub(super) fn learn_present(&mut self, inodes: Vec<u64>, bytes: u64) {
+        let present = Present { inodes, bytes };
+        let written = serde_json::to_vec(&present)
+            .map_err(|error| error.to_string())
+            .and_then(|json| {
+                (self.dir.put_file(PRESENT_FILE, &json)).map_err(|error| error.to_string())
+            });
+        if let Err(error) = written {
+            // The next process reads the maps again.
+            tracing::debug!(sandbox = %self.sandbox, error, "the present content of a store was not written down");
+        }
+        if self.present.bytes != bytes {
+            self.changed();
+        }
+        self.present = present;
     }
 
     /// What a compaction ended with: over its space with nothing left to drop, or not.

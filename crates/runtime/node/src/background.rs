@@ -47,8 +47,8 @@ impl<K: Eq + std::hash::Hash + std::fmt::Debug + Send> Sleeping for Wake<K> {
     }
 }
 
-/// The threads of the uploads of disk versions: they sleep on the lanes, and a turn that runs is
-/// told to stop.
+/// The threads of the uploads of disk versions, which sleep on the lanes, and a turn that runs is
+/// told to stop; and the one that tells the cell of the versions.
 struct UploadLanes<D: Driver>(Engine<D>);
 
 impl<D: Driver> std::fmt::Debug for UploadLanes<D> {
@@ -61,6 +61,7 @@ impl<D: Driver + 'static> Sleeping for UploadLanes<D> {
     fn close(&self) {
         let core = &self.0.core;
         core.uploads.close(core.version_origin.as_ref());
+        core.reports.close();
     }
 }
 
@@ -255,6 +256,13 @@ impl<D: Driver + 'static> Engine<D> {
                     engine.serve_version_uploads();
                 })?);
             }
+        }
+
+        if self.core.version_index.available() {
+            self.core.reports.open();
+            threads.push(self.spawn("version-index", &stopper, |engine, _| {
+                engine.serve_version_index();
+            })?);
         }
 
         // The maintenance loop: the export of due root-disk checkpoints, compaction, the

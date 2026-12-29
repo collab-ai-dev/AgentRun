@@ -11,6 +11,8 @@
 //! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
 //!   checkpoint's record as its seal wrote it, and its publication's status.
 //! - Durable disk versions (`disk-versions:commit`): from the version's record in its store.
+//! - The lists of disk versions (`disk-versions:report`, `disk-versions:roster`): what changed of
+//!   them, and the digest of each.
 //!
 //! The node records no compatibility or boot fingerprint of a checkpoint: each is the canonical
 //! digest of what the node does record (the backend, the CPU template and the agent wire; the
@@ -19,11 +21,11 @@
 use std::collections::HashMap;
 
 use agentrun_artifact_format::ObjectName;
-use agentrun_identity::{CopyId, NodeTag, ObjectDigest, Uuid};
+use agentrun_identity::{CopyId, NodeTag, ObjectDigest, SandboxId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::PolicyCatalog;
 use agentrun_node::subsystems::ArchiveAttempt;
-use agentrun_node::versions::{CommitAnswer, VersionCommit};
+use agentrun_node::versions::{CommitAnswer, ListChange, RosterPage, VersionCommit};
 use agentrun_node::{
     CondemnationMode, CondemnedObject, Engine, FenceReason, LaneKind, PublicationStatus,
     VersionView,
@@ -637,6 +639,59 @@ pub fn version_commit_answer(answer: &internal::DiskVersionCommitAnswer) -> Opti
         Outcome::StaleCopies => CommitAnswer::StaleCopies(answer.stale.clone().unwrap_or_default()),
         Outcome::Foreign => CommitAnswer::Foreign,
     })
+}
+
+/// `disk-versions:report` of `changes`.
+pub fn version_report(changes: &[(SandboxId, ListChange)]) -> Result<internal::DiskVersionReport> {
+    let version = |record| same_shape("a disk version", &VersionView::of(record));
+    let some = |count: usize| count > 0;
+    let mut disks = Vec::with_capacity(changes.len());
+    for (sandbox, change) in changes {
+        let versions = change
+            .versions
+            .iter()
+            .map(version)
+            .collect::<Result<Vec<_>>>()?;
+        let ended = change.ended.iter().map(|ended| {
+            Ok(internal::EndedDiskVersion::new(
+                version(&ended.record)?,
+                ended.ended_at_ms,
+            ))
+        });
+        let ended = ended.collect::<Result<Vec<_>>>()?;
+        let dropped: Vec<String> = change.dropped.iter().map(ToString::to_string).collect();
+        disks.push(internal::DiskVersionListChange {
+            base: change.base.clone(),
+            gone: change.gone.then_some(true),
+            versions: some(versions.len()).then_some(versions),
+            ended: some(ended.len()).then_some(ended),
+            dropped: some(dropped.len()).then_some(dropped),
+            ..internal::DiskVersionListChange::new(
+                sandbox.to_string(),
+                change.digest.clone(),
+                change.size_bytes,
+                change.held_bytes,
+            )
+        });
+    }
+    Ok(internal::DiskVersionReport::new(disks))
+}
+
+/// `disk-versions:roster` of `page`.
+pub fn version_roster(page: &RosterPage) -> internal::DiskVersionRoster {
+    let disks = page.disks.iter().map(|(sandbox, digest)| {
+        internal::DiskVersionRosterEntry::new(sandbox.to_string(), digest.clone())
+    });
+    internal::DiskVersionRoster {
+        after: page.after.map(|sandbox| sandbox.to_string()),
+        upto: page.upto.map(|sandbox| sandbox.to_string()),
+        ..internal::DiskVersionRoster::new(disks.collect())
+    }
+}
+
+/// The sandboxes that the cell wants whole; none where one of them is no sandbox's ID.
+pub fn version_lists_asked(answer: &internal::DiskVersionReportAnswer) -> Option<Vec<SandboxId>> {
+    answer.whole.iter().map(|id| id.parse().ok()).collect()
 }
 
 /// `archives:abandon` of `attempt`, whose attempt the node names `attempt_id`.

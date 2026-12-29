@@ -146,9 +146,10 @@ fn a_node_without_an_origin_refuses_and_a_root_is_never_durable() {
     let mut asked = take(mutation());
     asked.durable = true;
     asked.root = true;
-    // This sandbox keeps no versions of its root: that is said first.
+    // No sandbox could serve that call: it is no matter of this one's disks.
     let error = bed.engine().take_disk_version(bed.id, asked).unwrap_err();
-    assert_eq!(error.http_status(), HttpStatus::CONFLICT, "{error}");
+    assert_eq!(error.http_status(), HttpStatus::BAD_REQUEST, "{error}");
+    assert!(error.to_string().contains("never durable"), "{error}");
     let local = bed
         .engine()
         .take_disk_version(bed.id, take(mutation()))

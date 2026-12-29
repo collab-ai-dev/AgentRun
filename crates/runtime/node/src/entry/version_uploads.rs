@@ -27,7 +27,7 @@ use crate::versions::{Ended, Failure, Turned, UploadState, Uploader, Work, unlin
 const AFTER_A_FAULT_MS: u64 = 60_000;
 
 impl<D: Driver + 'static> Core<D> {
-    fn wall_ms(&self) -> u64 {
+    pub(crate) fn wall_ms(&self) -> u64 {
         u64::try_from(self.now_ms()).unwrap_or(0)
     }
 
@@ -42,7 +42,7 @@ impl<D: Driver + 'static> Core<D> {
 }
 
 /// The entries of `dir`; none where it is not there, or no more.
-fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let listed = match std::fs::read_dir(dir) {
         Ok(listed) => listed,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -339,7 +339,7 @@ impl<D: Driver + 'static> Engine<D> {
         self.drop_expired(sandbox, &store, core.wall_ms());
         let (kept, bytes, gone) = {
             let mut store = store.lock();
-            match store.drop_all_but_waiting() {
+            match store.drop_all_but_waiting(core.wall_ms()) {
                 Ok(dropped) => METRICS
                     .disk_versions_dropped_total
                     .with(VersionDropLabel::Ended)
@@ -376,7 +376,7 @@ impl<D: Driver + 'static> Engine<D> {
 /// The encode of a disk takes no turn from a thread that serves a guest: this thread runs at a
 /// nice value ten above the process's own. Each thread sets its own, from the number and not
 /// from what it inherited.
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     #[cfg(target_os = "linux")]
     {
         // On Linux the nice value is the thread's.

@@ -40,7 +40,7 @@ use crate::error::{DiskVersionsSnafu, EngineError, Result, StoreSnafu};
 use crate::subsystems::{GuestError, ResolvedTemplate};
 use crate::versions::{
     Disk, Durability, Placement, Policy, Shared, Take, TakeCut, UploadRefused, VersionError,
-    VersionRecord, VersionStore, compact, unlink,
+    VersionRecord, VersionStore, compact, learn_present, unlink,
 };
 
 /// The one end of the guest's part of a take, however many disks are written back and whatever
@@ -251,10 +251,7 @@ fn no_origin() -> EngineError {
 }
 
 fn root_is_never_durable() -> EngineError {
-    EngineError::invalid(
-        "a version that holds the root is never durable: its layer would stand on the node's own \
-         image of the template",
-    )
+    conflict(agentrun_domain::ROOT_NEVER_DURABLE)
 }
 
 fn not_found(version: DiskVersionId) -> EngineError {
@@ -319,10 +316,25 @@ impl<D: Driver + 'static> Core<D> {
         let now = u64::try_from(self.now_ms()).unwrap_or(0);
         self.stores
             .get(sandbox, now, || match self.store_root(sandbox).or(make) {
-                Some(root) => VersionStore::open(root, sandbox, policy, make.is_some()),
+                Some(root) => self.open_store(root, sandbox, policy, make.is_some()),
                 None => Ok(None),
             })
             .map_err(|error| store_error("open the store", error))
+    }
+
+    /// Opens a store whose changes the cell is told of.
+    fn open_store(
+        &self,
+        root: &DeltaRoot,
+        sandbox: SandboxId,
+        policy: Policy,
+        create: bool,
+    ) -> crate::versions::error::Result<Option<VersionStore>> {
+        let mut store = VersionStore::open(root, sandbox, policy, create)?;
+        if let Some(store) = &mut store {
+            store.tell(&self.reports);
+        }
+        Ok(store)
     }
 
     /// The data disk that keeps versions of the running VM of `sandbox`.
@@ -483,7 +495,7 @@ impl<D: Driver + 'static> Core<D> {
         let now = u64::try_from(self.now_ms()).unwrap_or(0);
         self.stores
             .get(sandbox, now, || match self.store_root(sandbox) {
-                Some(root) => VersionStore::open(root, sandbox, policy.unwrap_or_default(), false),
+                Some(root) => self.open_store(root, sandbox, policy.unwrap_or_default(), false),
                 None => Ok(None),
             })
             .map_err(|error| store_error("open the store", error))
@@ -823,6 +835,10 @@ impl<D: Driver + 'static> Engine<D> {
                 "sandbox {sandbox} keeps versions of its root alone: ask for the root"
             )));
         }
+        if take.durable && take.root {
+            // No sandbox could serve it.
+            return Err(EngineError::invalid(agentrun_domain::ROOT_NEVER_DURABLE));
+        }
         if take.durable && roots {
             return Err(root_is_never_durable());
         }
@@ -1089,6 +1105,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let now = u64::try_from(core.now_ms()).unwrap_or(0);
         let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        // Without it the disk's own content would count as its versions'.
+        learn_present(&store).map_err(|error| store_error("read its present content", error))?;
         let store = store.lock();
         let mut after = (store.versions().iter())
             .filter(|version| cursor.is_none_or(|cursor| version.sequence > cursor))
@@ -1224,14 +1242,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         agentrun_domain::check_version_labels(&amend.labels)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
-        match amend.durable {
-            Some(false) => {
-                return Err(EngineError::invalid(
-                    "durable: false: a durable version ends by a delete or by a time",
-                ));
-            }
-            Some(true) if !core.version_cell.available() => return Err(no_origin()),
-            Some(true) | None => {}
+        if amend.durable == Some(false) {
+            return Err(EngineError::invalid(
+                "durable: false: a durable version ends by a delete or by a time",
+            ));
         }
         let _lock = core.lock(sandbox, Access::Mutate)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
@@ -1262,6 +1276,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
             if amend.durable == Some(true) && live.cuts.contains_key(&Disk::Root) {
                 return Err(root_is_never_durable());
+            }
+            if amend.durable == Some(true) && !core.version_cell.available() {
+                return Err(no_origin());
             }
             let mut labels = live.labels.clone();
             labels.extend(amend.labels.clone());
@@ -1323,7 +1340,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .ok_or_else(|| not_found(version))?;
             core.check_no_commit_is_out(&store, live)?;
             let record = store
-                .delete(version)
+                .end_version(version, now)
                 .map_err(|error| store_error("delete a version", error))?;
             (record, store.drain_gone())
         };
@@ -1517,7 +1534,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .collect();
             let mut dropped = 0u64;
             for (id, uploading) in due {
-                match store.delete(id) {
+                match store.end_version(id, now) {
                     Ok(_) => {
                         dropped += 1;
                         uploads.extend(uploading.then_some(id));
@@ -1578,6 +1595,7 @@ impl<D: Driver + 'static> Engine<D> {
         let versions = store.versions().len();
         match store.end() {
             Ok(path) => {
+                core.reports.changed(sandbox);
                 crate::metrics::METRICS
                     .disk_versions_dropped_total
                     .with(crate::metrics::VersionDropLabel::Ended)

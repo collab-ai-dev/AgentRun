@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served};
@@ -19,6 +19,7 @@ use agentrun_publication::{Compression, Stop};
 use parking_lot::Mutex;
 
 use super::record::{Disk, VersionRecord};
+use super::report::{ListChange, REPORT_ROWS, RosterPage, VersionIndex};
 use super::store::{CheckedOut, Policy, Take, TakeCut, VersionStore};
 use super::turn::{
     CommitAnswer, Room, SendRefused, Uploader, VersionAuthority, VersionCommit, VersionOrigin,
@@ -497,5 +498,142 @@ impl Room for Far {
     fn hold<'a>(&'a self, dir: &Path, _bytes: u64) -> Option<Box<dyn std::fmt::Debug + 'a>> {
         assert!(dir.is_dir());
         (!*self.full.lock()).then(|| Box::new(()) as _)
+    }
+}
+
+/// A list as the cell has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ListRow {
+    pub(crate) digest: String,
+    pub(crate) versions: BTreeMap<DiskVersionId, VersionRecord>,
+    pub(crate) ended: BTreeMap<DiskVersionId, u64>,
+    pub(crate) dropped: usize,
+    pub(crate) open: bool,
+}
+
+/// What happens to the next call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextCall {
+    /// It never arrives.
+    Lost,
+    /// It is applied, and nobody hears of it.
+    Unheard,
+}
+
+/// A cell that applies a report as the control store does.
+#[derive(Default)]
+pub(crate) struct ListsCell {
+    pub(crate) rows: Mutex<BTreeMap<SandboxId, ListRow>>,
+    pub(crate) fates: Mutex<VecDeque<NextCall>>,
+    pub(crate) calls: Mutex<Vec<String>>,
+    pub(crate) away: AtomicBool,
+}
+
+fn no_answer() -> BoxError {
+    BoxError::new(crate::error::EngineError::invalid("no answer"))
+}
+
+impl VersionIndex for ListsCell {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn ready(&self) -> bool {
+        !self.away.load(Ordering::SeqCst)
+    }
+
+    fn report(&self, changes: &[(SandboxId, ListChange)]) -> Result<Vec<SandboxId>, BoxError> {
+        let named = |c: &ListChange| c.versions.len() + c.ended.len() + c.dropped.len();
+        let rows: usize = changes.iter().map(|(_, change)| 1 + named(change)).sum();
+        assert!((1..=REPORT_ROWS).contains(&rows), "{rows} rows");
+        self.calls.lock().push(format!("report {rows}"));
+        let fate = self.fates.lock().pop_front();
+        if fate == Some(NextCall::Lost) {
+            return Err(no_answer());
+        }
+        let mut whole = Vec::new();
+        for (sandbox, change) in changes {
+            let mut rows = self.rows.lock();
+            let row = rows.entry(*sandbox).or_default();
+            assert!(change.size_bytes > 0);
+            if change.gone {
+                row.open = false;
+                continue;
+            }
+            if row.open && row.digest == change.digest {
+                // What came and went before a report is in no digest.
+                for ended in &change.ended {
+                    row.ended.insert(ended.record.id, ended.ended_at_ms);
+                }
+                continue;
+            }
+            match &change.base {
+                None => {
+                    row.versions.clear();
+                }
+                Some(base) if row.open && row.digest == *base => {}
+                Some(_) => {
+                    whole.push(*sandbox);
+                    continue;
+                }
+            }
+            row.open = true;
+            row.digest.clone_from(&change.digest);
+            for version in &change.versions {
+                row.versions.insert(version.id, version.clone());
+            }
+            for ended in &change.ended {
+                row.versions.remove(&ended.record.id);
+                row.ended.insert(ended.record.id, ended.ended_at_ms);
+            }
+            for dropped in &change.dropped {
+                row.dropped += usize::from(row.versions.remove(dropped).is_some());
+            }
+        }
+        if fate == Some(NextCall::Unheard) {
+            return Err(no_answer());
+        }
+        Ok(whole)
+    }
+
+    fn roster(&self, page: &RosterPage) -> Result<Vec<SandboxId>, BoxError> {
+        self.calls
+            .lock()
+            .push(format!("roster {}", page.disks.len()));
+        if self.fates.lock().pop_front().is_some() {
+            return Err(no_answer());
+        }
+        let mut rows = self.rows.lock();
+        let within = |id: &SandboxId| {
+            let id = id.to_string();
+            page.after.is_none_or(|after| id > after.to_string())
+                && page.upto.is_none_or(|upto| id <= upto.to_string())
+        };
+        let named: BTreeSet<SandboxId> = page.disks.iter().map(|(id, _)| *id).collect();
+        assert!(named.iter().all(within));
+        for (id, row) in rows.iter_mut() {
+            row.open &= !within(id) || named.contains(id);
+        }
+        let differs = |(id, digest): &&(SandboxId, String)| {
+            !rows
+                .get(id)
+                .is_some_and(|row| row.open && row.digest == *digest)
+        };
+        Ok(page
+            .disks
+            .iter()
+            .filter(differs)
+            .map(|(id, _)| *id)
+            .collect())
+    }
+}
+
+impl ListsCell {
+    pub(crate) fn calls(&self) -> Vec<String> {
+        std::mem::take(&mut self.calls.lock())
+    }
+
+    pub(crate) fn row(&self, of: SandboxId) -> ListRow {
+        self.rows.lock().get(&of).cloned().unwrap_or_default()
     }
 }

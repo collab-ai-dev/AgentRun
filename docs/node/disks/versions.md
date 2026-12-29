@@ -551,6 +551,36 @@ what such a file has.
 A disk that began with an import is a disk like any other. It keeps versions, no fold for garbage copies the file it
 began with, and its first durable version is one layer of the whole disk, as the first one of every store is.
 
+## What the cell is told
+
+A node of a cell tells the control store what versions it has, for the lists that a tenant reads without naming a node
+([control-plane/store.md](../../control-plane/store.md#disk-versions)). It is behind every answer, and nothing on the
+node waits for it.
+
+| When | What |
+|---|---|
+| 5 s after the first change of a sandbox's versions | A **report**: the versions that are new or changed, those that ended with their time, the names of those that a rule dropped, what the versions take, and the end of a sandbox. Changes of one sandbox within that time are one, and a version that a rule dropped before the cell knew of it is not mentioned |
+| At the first turn of a process, and each hour | A **roster**: every sandbox with versions, by ID, 1,000 a page, each with the digest of its list |
+| No answer came | The same again 30 s later, made anew from what the lists are then |
+
+**The digest** of a list is the SHA-256 of the size of the disks and of what the versions hold, 64 bits each and little
+endian, and then for each version in the order of their UUIDs its 16 bytes and the first 16 of the SHA-256 of what is
+told of it. A report names the digest that the cell was told before and the one it leads to. The cell applies it only
+over the first of them, and otherwise asks for that sandbox whole. A version that came and ended between two reports is
+in no digest: its end is told all the same, and the cell writes it also where the list is the one that it has. The node keeps no number and no file for it: 32
+bytes for each version in memory, and after a restart the roster finds what differs.
+
+**A report has 80 rows at the most**, a sandbox and each version one. A list that is longer goes in parts, and the
+parts of others go between them. Ten reports go one after the other, and then the cell has 5 s for its other work.
+256 ends of versions wait at the most; one past that is told as dropped.
+
+**A store that does not read** is named in the roster with a digest that no list has, and is in no report: the cell
+keeps what it knows of it. A sandbox that a page does not name has ended.
+
+**What the versions take** is counted from the maps of the files, and is written into the store when the chain
+changed (`present.json`). So the list says how much the versions hold without the disk's own content, a report reads
+no map for a change of a label, and a process that starts again has the same digest as the one before.
+
 ## Locks
 
 The order is fixed: the lane of takes, the sandbox, the store of the source, the store of the clone, files.

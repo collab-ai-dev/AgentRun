@@ -25,8 +25,8 @@ pub use base::{
 pub use choice::{ChainFile, FoldLimits, FoldPick, FoldWhy, IMPORTED_LEVEL, choose_fold};
 pub use counts::{Counted, CountedFile, count_store, file_of, release_head};
 pub use dir::{
-    GIVEN_FILE, RECORD_SUFFIX, UPLOAD_DIR, UPLOADED_FILE, VERSIONS_DIR, VersionsDir, record_name,
-    sequence_of,
+    GIVEN_FILE, PRESENT_FILE, RECORD_SUFFIX, UPLOAD_DIR, UPLOADED_FILE, VERSIONS_DIR, VersionsDir,
+    record_name, sequence_of,
 };
 pub use fold::{Placed, StoreFold, place_fold, take_out, write_fold};
 pub use imports::{IMPORTS_DIR, begin_import, leave_imports, remove_left_imports};

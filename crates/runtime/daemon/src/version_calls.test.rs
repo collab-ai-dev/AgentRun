@@ -45,6 +45,8 @@ fn serve(runtime: &tokio::runtime::Runtime) -> (Arc<Cell>, CellVersions) {
     };
     let router = axum::Router::new()
         .route(COMMIT, route())
+        .route(REPORT, route())
+        .route(ROSTER, route())
         .route("/internal/v1/origins/o1/copies:present", route());
     let address = runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -201,4 +203,81 @@ fn a_node_without_an_origin_or_a_cell_keeps_its_versions() {
     assert!(cell_versions(Some(&client), Some("o1")).is_some_and(|cell| cell.available()));
     assert!(cell_versions(Some(&client), None).is_none());
     assert!(cell_versions(None, Some("o1")).is_none());
+}
+
+#[test]
+fn a_report_and_a_roster_name_what_the_store_reads_and_answer_what_it_asks_for() {
+    let runtime = runtime();
+    let (cell, versions) = serve(&runtime);
+    let index = CellIndex::new(versions.client.clone(), runtime.handle().clone());
+    assert!(index.available() && index.ready());
+    let version = record();
+    let id = version.id.to_string();
+    let sandbox = version.id.sandbox();
+    let dropped = DiskVersionId::new(sandbox, Uuid::now_v7());
+    let digest = |of: &str| ObjectDigest::of_bytes(of.as_bytes()).to_string();
+    let changes = [
+        (
+            sandbox,
+            ListChange {
+                base: Some(digest("before")),
+                digest: digest("now"),
+                size_bytes: 9,
+                held_bytes: 4,
+                gone: false,
+                versions: vec![version.clone()],
+                ended: vec![agentrun_node::versions::EndedVersion {
+                    record: version.clone(),
+                    ended_at_ms: 6,
+                }],
+                dropped: vec![dropped],
+            },
+        ),
+        (
+            sandbox,
+            ListChange {
+                digest: digest(""),
+                size_bytes: 1,
+                gone: true,
+                ..ListChange::default()
+            },
+        ),
+    ];
+    let whole = || json!({"whole": [sandbox.to_string()]});
+    *cell.answers.lock() = vec![
+        (StatusCode::OK, whole()),
+        (StatusCode::OK, json!({"whole": ["none"]})),
+        (StatusCode::SERVICE_UNAVAILABLE, json!({})),
+        (StatusCode::OK, whole()),
+    ];
+    assert_eq!(index.report(&changes).unwrap(), [sandbox]);
+    assert!(index.report(&changes).is_err());
+    assert!(index.report(&changes).is_err());
+    let page = RosterPage {
+        after: Some(sandbox),
+        upto: None,
+        disks: vec![(sandbox, digest("now"))],
+    };
+    assert_eq!(index.roster(&page).unwrap(), [sandbox]);
+
+    let asked = cell.asked.lock().clone();
+    let shown = json!({
+        "id": id, "sequence": 7, "taken_at_ms": 5, "labels": {"step": "one"}, "keep": true,
+        "durability": "uploading", "expires_at_ms": 90_000, "amendments": 2,
+    });
+    let first = json!({
+        "sandbox_id": sandbox.to_string(), "base": digest("before"), "digest": digest("now"),
+        "size_bytes": 9, "held_bytes": 4, "versions": [shown],
+        "ended": [{"version": shown, "ended_at_ms": 6}], "dropped": [dropped.to_string()],
+    });
+    let gone = json!({
+        "sandbox_id": sandbox.to_string(), "digest": digest(""), "size_bytes": 1,
+        "held_bytes": 0, "gone": true,
+    });
+    assert_eq!(asked[0], json!({"disks": [first, gone]}));
+    let named = json!({"sandbox_id": sandbox.to_string(), "digest": digest("now")});
+    assert_eq!(
+        asked[3],
+        json!({"after": sandbox.to_string(), "disks": [named]})
+    );
 }

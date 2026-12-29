@@ -139,10 +139,9 @@ fn make_room<P: Placement>(
                 return Ok(false);
             }
         }
-        let present = present_bytes(store)?;
+        learn_present(store)?;
         let (over, may_drop, clone) = {
-            let mut store = store.lock();
-            store.learn_present(present);
+            let store = store.lock();
             (
                 store.space().over(store.policy().max_bytes),
                 store.may_drop(),
@@ -195,6 +194,19 @@ fn make_room<P: Placement>(
         }
         done.dropped_for_room += 1;
     }
+}
+
+/// Reads what the newest chains of `store` hold of distinct blocks, where that is not known of
+/// these very files yet: every map of them, with no lock held.
+pub fn learn_present(store: &Mutex<VersionStore>) -> Result<()> {
+    let (inodes, known) = store.lock().present()?;
+    if known.is_none() {
+        // A chain that changes meanwhile leaves a number that is not of its files: it is read
+        // again the next time.
+        let bytes = present_bytes(store)?;
+        store.lock().learn_present(inodes, bytes);
+    }
+    Ok(())
 }
 
 /// The distinct data blocks of the newest chain of each disk, read from the maps with no lock.

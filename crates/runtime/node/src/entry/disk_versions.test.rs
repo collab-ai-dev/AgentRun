@@ -658,6 +658,17 @@ fn one_version_holds_both_disks_and_a_clone_begins_with_both() {
     asked.root = true;
     let version = engine.take_disk_version(source, asked).unwrap();
     assert!(version.data_disk_bytes.is_some() && version.root_disk_bytes.is_some());
+    let amend = AmendVersion {
+        mutation: mutation(),
+        labels: BTreeMap::new(),
+        keep: None,
+        durable: Some(true),
+        expires_after_secs: None,
+    };
+    let error = engine
+        .amend_disk_version(source, version.id, amend)
+        .unwrap_err();
+    assert!(error.to_string().contains("never durable"), "{error}");
     // What the source writes after the version is in neither disk of it.
     guest_writes_to(&node, source, Disk::Root, 2, 7);
     guest_writes_to(&node, source, Disk::Data, 2, 8);

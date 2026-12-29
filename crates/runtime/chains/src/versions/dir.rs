@@ -26,6 +26,10 @@ pub const GIVEN_FILE: &str = "given";
 /// The chain that the next upload goes over.
 pub const UPLOADED_FILE: &str = "uploaded.json";
 
+/// What the newest chains of the store hold of distinct blocks, and which files those were: a
+/// number that costs a read of every map of them.
+pub const PRESENT_FILE: &str = "present.json";
+
 /// The directory that exists exactly while a version waits for its upload.
 pub const UPLOAD_DIR: &str = "upload";
 

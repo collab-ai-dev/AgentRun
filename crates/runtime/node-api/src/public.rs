@@ -8,7 +8,8 @@
 //! parent's checkpoint. A create of a boot tries a take of the tenant's warm stock first unless it
 //! refuses warm delivery; the tenant's warm profiles of the node's own templates are served here
 //! and kept by the node. What a standalone node cannot do (a published fork, archive, migration,
-//! registered templates, snapshots' catalog, toolkits, network policies, operations) and what the
+//! registered templates, snapshots' catalog, toolkits, network policies, operations, the disk
+//! versions of all sandboxes) and what the
 //! engine does not run yet answers `unsupported_combination`; an unknown action `501`.
 
 use std::sync::Arc;
@@ -113,6 +114,11 @@ impl PublicRoutes {
                 axum::routing::patch(crate::disk_versions::amend::<D>)
                     .delete(crate::disk_versions::delete::<D>),
             )
+            // The list of all sandboxes, a version by its ID alone and the usage are of the
+            // cell's index.
+            .route("/v1/disk-versions", any(not_offered::<D>))
+            .route("/v1/disk-versions/{*rest}", any(not_offered::<D>))
+            .route("/v1/disk-version-usage", any(not_offered::<D>))
             .route("/v1/operations/{*rest}", any(not_offered::<D>))
             .route("/v1/snapshots", get(list_snapshots::<D>))
             .route(

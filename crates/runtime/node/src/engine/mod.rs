@@ -163,6 +163,8 @@ pub struct EngineParts<D: Driver> {
     pub version_cell: Arc<dyn crate::versions::VersionAuthority>,
     /// Where the objects of those versions go.
     pub version_origin: Arc<dyn crate::versions::VersionOrigin>,
+    /// The control store's calls for the lists that a tenant reads of its disk versions.
+    pub version_index: Arc<dyn crate::versions::VersionIndex>,
     /// The catalog of the tenants' network policies, where the node keeps one: what a run's
     /// network is judged by after it opened.
     pub policies: Option<crate::policies::PolicyCatalog>,
@@ -203,6 +205,7 @@ impl<D: Driver> EngineParts<D> {
             archives: Arc::new(NoArchives),
             version_cell: Arc::new(crate::versions::NoVersionAuthority),
             version_origin: Arc::new(origin),
+            version_index: Arc::new(crate::versions::NoVersionIndex),
             policies: None,
             memory: MemoryReading {
                 total_bytes: u64::MAX / 2,
@@ -249,6 +252,7 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) archives: Arc<dyn ArchiveAuthority>,
     pub(crate) version_cell: Arc<dyn crate::versions::VersionAuthority>,
     pub(crate) version_origin: Arc<dyn crate::versions::VersionOrigin>,
+    pub(crate) version_index: Arc<dyn crate::versions::VersionIndex>,
     pub(crate) policies: Option<crate::policies::PolicyCatalog>,
     pub(crate) fence: AdmissionFence,
     pub(crate) gate: RecoveryGate,
@@ -352,6 +356,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) compactions: crate::versions::CompactQueue,
     /// The stores whose versions wait for the origin.
     pub(crate) uploads: crate::versions::Lanes,
+    /// What the cell was told of the disk versions here, and what it is told next.
+    pub(crate) reports: Arc<crate::versions::Reports>,
     /// When this process began, by the engine's clock: a commit of a version that the process
     /// before it sent is good for a while yet.
     pub(crate) began_ms: i64,
@@ -422,6 +428,7 @@ impl<D: Driver + 'static> Engine<D> {
             archives,
             version_cell,
             version_origin,
+            version_index,
             policies,
             memory,
             disk,
@@ -598,6 +605,7 @@ impl<D: Driver + 'static> Engine<D> {
             archives,
             version_cell,
             version_origin,
+            version_index,
             policies,
             fence,
             gate,
@@ -613,6 +621,7 @@ impl<D: Driver + 'static> Engine<D> {
             imports: crate::versions::Imports::default(),
             compactions: crate::versions::CompactQueue::default(),
             uploads: crate::versions::Lanes::default(),
+            reports: Arc::default(),
             began_ms,
             take_turns: crate::entry::disk_versions::TakeTurns::default(),
             versions_swept: AtomicBool::new(false),

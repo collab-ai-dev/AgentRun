@@ -1587,6 +1587,13 @@ impl<B: Backend> ControlProcess<B> {
         if let Some(cell) = versions_cell {
             parts.version_cell = cell;
         }
+        if let Some(client) = &cell {
+            let index = crate::version_calls::CellIndex::new(
+                client.clone(),
+                tokio::runtime::Handle::current(),
+            );
+            parts.version_index = Arc::new(index);
+        }
         parts.policies.clone_from(&policies);
         let engine = Engine::new(parts).map_err(boxed("build the engine"))?;
         RoundEncoder::report_holes(&rounds_dir);

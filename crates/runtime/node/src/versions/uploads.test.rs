@@ -126,7 +126,7 @@ fn the_directory_of_uploads_is_there_exactly_while_a_version_waits() {
         .unwrap();
     store.delete(versions[2]).unwrap();
     // The sandbox ends: what waits stays.
-    assert_eq!(store.drop_all_but_waiting().unwrap(), 3);
+    assert_eq!(store.drop_all_but_waiting(1).unwrap(), 3);
     assert!(store.version(local).is_none());
     assert!(store.dir().uploading());
     let again = bench.store(Policy::default());

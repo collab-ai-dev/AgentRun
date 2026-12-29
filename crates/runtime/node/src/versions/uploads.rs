@@ -329,6 +329,7 @@ impl VersionStore {
                 what: "write the record of a version",
             })?;
         self.versions[place] = record;
+        self.changed();
         Ok(())
     }
 
@@ -389,7 +390,7 @@ impl VersionStore {
 
     /// Drops every version that does not wait for the origin: what the end of a sandbox leaves.
     /// Answers how many went.
-    pub fn drop_all_but_waiting(&mut self) -> Result<usize> {
+    pub fn drop_all_but_waiting(&mut self, now_ms: u64) -> Result<usize> {
         let goes: Vec<DiskVersionId> = self
             .versions
             .iter()
@@ -397,7 +398,7 @@ impl VersionStore {
             .map(|version| version.id)
             .collect();
         for id in &goes {
-            self.delete(*id)?;
+            self.end_version(*id, now_ms)?;
         }
         Ok(goes.len())
     }

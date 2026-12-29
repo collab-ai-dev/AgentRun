@@ -71,6 +71,7 @@ pub mod toolkits;
 mod touch;
 pub(crate) mod unarchive;
 pub mod version_imports;
+mod version_index;
 mod version_uploads;
 pub(crate) mod versioned;
 pub(crate) mod warm;
