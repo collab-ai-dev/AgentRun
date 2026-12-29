@@ -26,9 +26,11 @@ use crate::steps::Ctx;
 
 const BENCH: &str = env!("CARGO_BIN_EXE_agentrun-bench-disk-versions");
 /// A round of each arm for a few seconds.
-const IO: &str = "--rounds 1 --seconds 5 --file-mib 128 --every-secs 1 --disks none,data,both";
+const IO: &str =
+    "--data-disk-gib 1 --rounds 1 --seconds 5 --file-mib 128 --every-secs 1 --disks none,data,both";
 /// Two creates of each arm, and versions of a few MiB.
-const START: &str = "--creates 2 --root --durable --content-mib 128 --change-mib 16";
+const START: &str =
+    "--data-disk-gib 1 --creates 2 --root --durable --content-mib 128 --change-mib 16";
 
 fn flags(name: &str, default: &str) -> Option<Vec<String>> {
     let text = std::env::var(format!("AGENTRUN_ACCEPTANCE_VERSIONS_{name}"));
@@ -61,7 +63,12 @@ fn bench(
         .arg(&report)
         .status()
         .ctx("run the bench")?;
-    let told = std::fs::read(&report).ctx("the bench left no report")?;
+    // Sound, or unsound with the reason in the report; anything else wrote none.
+    ensure!(
+        matches!(status.code(), Some(0 | 1)),
+        "{part}: the bench ended with {status}: its own words are above"
+    );
+    let told = std::fs::read(&report).ctx("the bench's report")?;
     let told: serde_json::Value = serde_json::from_slice(&told).ctx("the bench's report")?;
     eprintln!("the report of {part}: {}", report.display());
     let unsound: Vec<&str> = (told["unsound"].as_array().into_iter().flatten())
@@ -69,10 +76,6 @@ fn bench(
         .filter(|why| !why.starts_with("the host was busy"))
         .collect();
     ensure!(unsound.is_empty(), "{part}: {}", unsound.join("; "));
-    ensure!(
-        matches!(status.code(), Some(0 | 1)),
-        "{part}: the bench ended with {status}"
-    );
     Ok(())
 }
 
