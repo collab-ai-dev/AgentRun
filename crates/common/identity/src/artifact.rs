@@ -102,7 +102,7 @@ impl ArtifactId {
     }
 
     /// The artifact of a durable disk version `version`:
-    /// `v8(H("agentrun-disk-version-artifact", version))`, in the tenant's private space. The
+    /// `v8(H("agentrun-disk-version-artifact", sandbox, uuid))`, in the tenant's private space. The
     /// node that uploads it and the API server that commits it derive the same ID, from the
     /// parsed ID and never from its text.
     pub fn disk_version(version: crate::disk_version::DiskVersionId) -> Self {

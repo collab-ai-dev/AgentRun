@@ -113,5 +113,39 @@
         }
       }
     }
+  },
+  {
+    "name": "the write-back of the data disk (wire 1.5)",
+    "direction": "host",
+    "bytes_hex": "0000008b0a88017b226964656d706f74656e63795f6b6579223a226f702d323a77726974652d6261636b222c226f70223a2272657175657374222c2272657175657374223a7b226f7065726174696f6e223a2277726974655f6261636b5f626c6f636b222c227061796c6f6164223a7b226e616d65223a2264617461227d7d2c22726571756573745f6964223a337d",
+    "expect": {
+      "frame": {
+        "op": "request",
+        "request_id": 3,
+        "idempotency_key": "op-2:write-back",
+        "request": {
+          "operation": "write_back_block",
+          "payload": {
+            "name": "data"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "the write-back of the root (wire 1.6)",
+    "direction": "host",
+    "bytes_hex": "0000007d0a7b7b226964656d706f74656e63795f6b6579223a226f702d333a77726974652d6261636b222c226f70223a2272657175657374222c2272657175657374223a7b226f7065726174696f6e223a2277726974655f6261636b5f626c6f636b222c227061796c6f6164223a7b7d7d2c22726571756573745f6964223a347d",
+    "expect": {
+      "frame": {
+        "op": "request",
+        "request_id": 4,
+        "idempotency_key": "op-3:write-back",
+        "request": {
+          "operation": "write_back_block",
+          "payload": {}
+        }
+      }
+    }
   }
 ]

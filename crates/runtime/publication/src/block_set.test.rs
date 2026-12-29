@@ -53,3 +53,42 @@ fn a_damaged_file_is_refused() {
     let descending = [run(5, 6), run(1, 2)].concat();
     assert!(BlockSet::decode(&descending).is_err());
 }
+
+fn vectors(name: &str) -> Vec<serde_json::Value> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/vectors/disk-versions")
+        .join(name);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The bytes that a text of hexadecimal digits stands for.
+fn bytes_of(item: &serde_json::Value) -> Vec<u8> {
+    let text = item["bytes_hex"].as_str().unwrap();
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn every_block_set_of_the_vectors_is_read_as_it_says() {
+    for item in vectors("block-set.valid.json") {
+        let bytes = bytes_of(&item);
+        let set = BlockSet::decode(&bytes).unwrap();
+        let runs: Vec<_> = set.runs().iter().map(|run| [run.start, run.end]).collect();
+        assert_eq!(
+            serde_json::to_value(runs).unwrap(),
+            item["expect"]["runs"],
+            "{}",
+            item["name"]
+        );
+        assert_eq!(set.encode(), bytes, "{}", item["name"]);
+    }
+    for item in vectors("block-set.invalid.json") {
+        assert!(
+            BlockSet::decode(&bytes_of(&item)).is_err(),
+            "{}",
+            item["name"]
+        );
+    }
+}

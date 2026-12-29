@@ -1,0 +1,38 @@
+[
+  {
+    "name": "a field that nobody knows",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\"},\"later\":1}"
+  },
+  {
+    "name": "one in a cut",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296,\"later\":1}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\"}}"
+  },
+  {
+    "name": "one in the state",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\",\"later\":1}}"
+  },
+  {
+    "name": "a disk that nobody knows",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"swap\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\"}}"
+  },
+  {
+    "name": "a state that nobody knows",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"lost\"}}"
+  },
+  {
+    "name": "no taken_at_ms",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\"}}"
+  },
+  {
+    "name": "a durable one without its chain",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"durable\"}}"
+  },
+  {
+    "name": "an ID of another format",
+    "encoding": "{\"id\":\"dv2-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\"}}"
+  },
+  {
+    "name": "half of a record",
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.co"
+  }
+]

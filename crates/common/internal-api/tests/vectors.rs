@@ -84,6 +84,14 @@ models! {
     CondemnationRecordRequest
     DataPlaneNodeTable
     DataPlaneOwner
+    DiskVersionCommitAnswer
+    DiskVersionExpiryAnswer
+    DiskVersionExpiryRequest
+    DiskVersionPage
+    DiskVersionRecord
+    DiskVersionRecordAmend
+    DiskVersionRecordAnswer
+    DiskVersionRecordRelease
     EndedRunAnswer
     EndedRunReport
     EnvironmentStatus
@@ -124,6 +132,10 @@ models! {
     NodeCreateResponse
     NodeDiscardRunAnswer
     NodeDiscardRunRequest
+    NodeDiskVersionAmendRequest
+    NodeDiskVersionDeleteRequest
+    NodeDiskVersionRulesRequest
+    NodeDiskVersionTakeRequest
     NodeExportRequest
     NodeInboundHoldRequest
     NodeInboundHoldResult
@@ -205,6 +217,7 @@ models! {
     SandboxUsage
     StoreArchiveAbandon
     StoreArchiveCommit
+    StoreDiskVersionCommit
     StoreDistributedTemplates
     StoreHandoffAnswer
     StoreHandoffCommit
@@ -337,7 +350,7 @@ fn every_vector_type_is_a_schema_of_the_document() {
 }
 
 /// The tests that read the vectors, by directory: each names its files, or their first words.
-const READERS: [(&str, &[&str]); 17] = [
+const READERS: [(&str, &[&str]); 18] = [
     (
         "artifacts",
         &[
@@ -346,6 +359,13 @@ const READERS: [(&str, &[&str]); 17] = [
         ],
     ),
     ("disk", &["runtime/cow/tests/vectors.rs"]),
+    (
+        "disk-versions",
+        &[
+            "runtime/node/src/versions/record.test.rs",
+            "runtime/publication/src/block_set.test.rs",
+        ],
+    ),
     ("errors", &["common/error/tests/vectors.rs"]),
     ("fact-plane", &["common/fact-wire/tests/vectors.rs"]),
     ("forwarded-metadata", &["common/ticket/tests/vectors.rs"]),

@@ -110,3 +110,36 @@ fn a_field_that_nobody_knows_is_refused() {
         );
     }
 }
+
+fn vectors(name: &str) -> Vec<serde_json::Value> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/vectors/disk-versions")
+        .join(name);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn every_record_of_the_vectors_is_read_and_written_back_byte_for_byte() {
+    for item in vectors("record.valid.json") {
+        let (name, text) = (&item["name"], item["encoding"].as_str().unwrap());
+        let record = VersionRecord::decode("f", text.as_bytes()).unwrap();
+        let written = String::from_utf8(record.encode().unwrap()).unwrap();
+        assert_eq!(written, text, "{name}");
+        assert_eq!(
+            serde_json::to_value(&record).unwrap(),
+            item["record"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn every_bad_record_of_the_vectors_is_refused() {
+    for item in vectors("record.invalid.json") {
+        let (name, text) = (&item["name"], item["encoding"].as_str().unwrap());
+        assert!(
+            VersionRecord::decode("f", text.as_bytes()).is_err(),
+            "{name}"
+        );
+    }
+}

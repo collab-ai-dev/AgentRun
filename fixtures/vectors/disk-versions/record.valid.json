@@ -1,0 +1,163 @@
+[
+  {
+    "name": "a local version of the data disk",
+    "record": {
+      "id": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "sequence": 12,
+      "cuts": {
+        "data": {
+          "head": "c12.d1.cow",
+          "size_bytes": 4294967296
+        }
+      },
+      "source": "call",
+      "taken_at_ms": 1766900000000,
+      "labels": {
+        "step": "12"
+      },
+      "keep": false,
+      "durability": {
+        "state": "local"
+      }
+    },
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\"}}"
+  },
+  {
+    "name": "a durable one with every field but a refusal",
+    "record": {
+      "id": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "sequence": 12,
+      "cuts": {
+        "data": {
+          "head": "c12.d1.cow",
+          "size_bytes": 4294967296
+        }
+      },
+      "source": "schedule",
+      "taken_at_ms": 1766900000000,
+      "labels": {
+        "step": "12"
+      },
+      "keep": true,
+      "durability": {
+        "state": "durable",
+        "chain": {
+          "document": "sha256:43cc23fa52b87b4cc1d02b5b114154151d6adddb17c9fddc06b027fa99e24008",
+          "layers": [
+            {
+              "level": 1
+            },
+            {
+              "level": 0,
+              "blocks": "sha256:2a12da17d27cd05ab0f3148816c1b4a702334202e82c5ad0dff734cb45db8017"
+            }
+          ]
+        }
+      },
+      "expires_at_ms": 1767504800000,
+      "amendments": 3
+    },
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"schedule\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":true,\"durability\":{\"state\":\"durable\",\"chain\":{\"document\":\"sha256:43cc23fa52b87b4cc1d02b5b114154151d6adddb17c9fddc06b027fa99e24008\",\"layers\":[{\"level\":1},{\"level\":0,\"blocks\":\"sha256:2a12da17d27cd05ab0f3148816c1b4a702334202e82c5ad0dff734cb45db8017\"}]}},\"expires_at_ms\":1767504800000,\"amendments\":3}"
+  },
+  {
+    "name": "one of both disks",
+    "record": {
+      "id": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "sequence": 12,
+      "cuts": {
+        "root": {
+          "head": "c12.r1.cow",
+          "size_bytes": 8589934592
+        },
+        "data": {
+          "head": "c12.d1.cow",
+          "size_bytes": 4294967296
+        }
+      },
+      "source": "call",
+      "taken_at_ms": 1766900000000,
+      "labels": {
+        "a": "",
+        "b": "é"
+      },
+      "keep": false,
+      "durability": {
+        "state": "local"
+      }
+    },
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"root\":{\"head\":\"c12.r1.cow\",\"size_bytes\":8589934592},\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"a\":\"\",\"b\":\"é\"},\"keep\":false,\"durability\":{\"state\":\"local\"}}"
+  },
+  {
+    "name": "one on its way",
+    "record": {
+      "id": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "sequence": 12,
+      "cuts": {
+        "data": {
+          "head": "c12.d1.cow",
+          "size_bytes": 4294967296
+        }
+      },
+      "source": "call",
+      "taken_at_ms": 1766900000000,
+      "labels": {
+        "step": "12"
+      },
+      "keep": false,
+      "durability": {
+        "state": "uploading"
+      }
+    },
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"uploading\"}}"
+  },
+  {
+    "name": "one that was refused",
+    "record": {
+      "id": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "sequence": 12,
+      "cuts": {
+        "data": {
+          "head": "c12.d1.cow",
+          "size_bytes": 4294967296
+        }
+      },
+      "source": "call",
+      "taken_at_ms": 1766900000000,
+      "labels": {
+        "step": "12"
+      },
+      "keep": false,
+      "durability": {
+        "state": "local"
+      },
+      "upload_refused": "over_quota"
+    },
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"local\"},\"upload_refused\":\"over_quota\"}"
+  },
+  {
+    "name": "a durable one whose layers are not known",
+    "record": {
+      "id": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "sequence": 12,
+      "cuts": {
+        "data": {
+          "head": "c12.d1.cow",
+          "size_bytes": 4294967296
+        }
+      },
+      "source": "call",
+      "taken_at_ms": 1766900000000,
+      "labels": {
+        "step": "12"
+      },
+      "keep": false,
+      "durability": {
+        "state": "durable",
+        "chain": {
+          "document": "sha256:43cc23fa52b87b4cc1d02b5b114154151d6adddb17c9fddc06b027fa99e24008"
+        }
+      }
+    },
+    "encoding": "{\"id\":\"dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3\",\"sequence\":12,\"cuts\":{\"data\":{\"head\":\"c12.d1.cow\",\"size_bytes\":4294967296}},\"source\":\"call\",\"taken_at_ms\":1766900000000,\"labels\":{\"step\":\"12\"},\"keep\":false,\"durability\":{\"state\":\"durable\",\"chain\":{\"document\":\"sha256:43cc23fa52b87b4cc1d02b5b114154151d6adddb17c9fddc06b027fa99e24008\"}}}"
+  }
+]
