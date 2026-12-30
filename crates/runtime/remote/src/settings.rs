@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agentrun_node_config::RemoteSection;
+use agentrun_node_config::{RemoteSection, Switch};
 use agentrun_remote_reads::{EngineSettings, FloorRules, ReadTerms, SchedulerSettings};
 use agentrun_ublk::DeviceShape;
 
@@ -166,6 +166,11 @@ impl ProcessSettings {
                     u64::from(block.lower_device.max_devices),
                     crate::driver::MAX_IMAGE_DEVICES,
                 ),
+                playback_bytes: match (block.playback, block.playback_budget_mib) {
+                    (Switch::Off, _) => 0,
+                    (Switch::On, 0) => crate::driver::images::PLAYED_BYTES,
+                    (Switch::On, mib) => mib.saturating_mul(1 << 20),
+                },
                 memory_read_ahead_kib: remote.memory_read_ahead_kib,
                 image_read_ahead_kib: remote.image_read_ahead_kib,
             },

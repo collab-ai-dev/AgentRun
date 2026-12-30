@@ -377,9 +377,15 @@ impl LsmtLayer {
         self.index_entries
     }
 
-    /// The mappings, in disk order, padding left out.
+    /// The mappings, in disk order, padding left out. A layer of an open chain has none: the
+    /// chain keeps those that show in its merged view.
     pub fn mappings(&self) -> &[SegmentMapping] {
         &self.mappings
+    }
+
+    /// Takes the mappings out: what the layer's reads by place in its file do without.
+    pub(crate) fn take_mappings(&mut self) -> Vec<SegmentMapping> {
+        std::mem::take(&mut self.mappings)
     }
 
     /// Encodes a layer file of `mappings` (in order) over `data`, the layer's own sectors,

@@ -713,6 +713,32 @@ async fn a_silent_origin_is_hedged_at_its_p95() {
     assert_eq!(second.broker.stats().hedges, 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn each_pass_of_a_read_may_hedge_once() {
+    let o = object(20, 16 * K);
+    let data = pattern(16 * K as usize, 20);
+    let mut fake = Fake::new(&[(o, &data)]);
+    let times = FirstByteTimes::new();
+    for _ in 0..100 {
+        times.record(Duration::from_millis(2));
+    }
+    fake.times = Some(times);
+    let fake = Arc::new(fake);
+    // Both requests of the first pass stay silent until they time out, and so does the first of
+    // the second.
+    fake.script(&[Step::StallAfter(0); 3]);
+    let rig = single(BrokerKind::Memory, &fake);
+    for _ in 0..60 {
+        rig.engine.hedges().earn();
+    }
+    let started = Instant::now();
+    let got = read(&rig.broker, &o, 0, 100, ReadKind::Guest).await;
+    assert_eq!(got.unwrap(), &data[..100]);
+    assert_eq!((fake.requests().len(), rig.broker.stats().hedges), (4, 2));
+    let pass = BrokerSettings::default().attempt_timeout;
+    assert!(started.elapsed() < pass + Duration::from_millis(100));
+}
+
 /// Where the node file turns hedges off, a silent origin gets one request.
 #[tokio::test(start_paused = true)]
 async fn an_origin_that_may_not_be_hedged_is_waited_for() {
@@ -1009,6 +1035,74 @@ async fn a_guest_does_not_wait_for_a_place_at_a_peer() {
     for fill in fills {
         fill.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_with_no_read_left_spends_none_of_the_attempts() {
+    let o = object(17, 16 * K);
+    let data = pattern(16 * K as usize, 17);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    let (endpoint, peer) = peer_fake(o, &data, 7);
+    let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+    let rig = peer_first(rig, &origin, &peer, &endpoint);
+    let record = rig.engine.providers().record(&endpoint.provider(), 1);
+    let mut taken = Vec::new();
+    while let Some(read) = record.start(1, Instant::now()) {
+        taken.push(read);
+    }
+    // The origin fails seven of the eight attempts of the read; each pass asks the peer first.
+    origin.script(&[Step::Fail(SourceFault::NotNow); 7]);
+    let got = read(&rig.broker, &o, 0, 100, ReadKind::Fill).await.unwrap();
+    assert_eq!(got, &data[..100]);
+    assert_eq!((origin.requests().len(), peer.requests().len()), (8, 0));
+    assert_eq!(rig.broker.stats().source_attempts, 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_read_s_deadline_counts_from_its_place_on_the_wire() {
+    let o = object(18, 32 * K);
+    let data = pattern(32 * K as usize, 18);
+    let silent = object(19, K);
+    let fake = Arc::new(Fake::new(&[(o, &data), (silent, &data)]));
+    let mut engine = EngineSettings::default();
+    engine.scheduler.background_budget = 1;
+    engine.scheduler.startup_floor = 1;
+    engine.scheduler.memory_fill_floor = 0;
+    engine.scheduler.disk_fill_floor = 0;
+    engine.scheduler.publish_floor = 0;
+    let source = Arc::clone(&fake) as Arc<dyn RemoteSource>;
+    let settings = BrokerSettings::default();
+    let within = settings.background_deadline;
+    let rig = rig_with(settings, engine, vec![source], None, Vec::new());
+    let scheduler = rig.engine.scheduler().clone();
+    let place = scheduler
+        .acquire(crate::RequestClass::DiskFill, 7, false, false)
+        .await;
+    let asked: Vec<_> = [ReadKind::Fill, ReadKind::Startup { urgent: false }]
+        .into_iter()
+        .enumerate()
+        .map(|(n, kind)| {
+            let broker = rig.broker.clone();
+            tokio::spawn(async move {
+                let at = n as u64 * 16 * K;
+                broker.warm_as(&o, at, K, kind).await?;
+                read(&broker, &o, at, K as usize, kind).await
+            })
+        })
+        .collect();
+    tokio::time::sleep(within * 2).await;
+    assert!(fake.requests().is_empty());
+    drop(place);
+    for (n, got) in asked.into_iter().enumerate() {
+        let at = n * 16 * K as usize;
+        assert_eq!(got.await.unwrap().unwrap(), &data[at..at + K as usize]);
+    }
+    // With its place, a read that gets no byte ends inside its deadline.
+    fake.behavior.lock().then = Step::StallAfter(0);
+    let began = Instant::now();
+    let unread = read(&rig.broker, &silent, 0, 1, ReadKind::Fill).await;
+    assert!(unread.is_err());
+    assert!(began.elapsed() <= within + Duration::from_secs(1));
 }
 
 #[tokio::test(start_paused = true)]

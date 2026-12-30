@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 
 use agentrun_artifact_format::Extent;
 
-use super::{ChainReader, OpenLayer, overlay};
+use super::{ChainReader, OpenLayer, merged, overlay};
 use crate::lsmt::{LayerEncoder, SegmentMapping};
 use crate::source::{ByteSource, SliceError};
 use crate::zfile::{ReadScratch, ZFileEncoder};
@@ -32,8 +32,9 @@ fn spans(view: &[SegmentMapping]) -> Vec<(u64, u64, u64, bool, u8)> {
 
 #[test]
 fn a_later_layer_overwrites_what_it_covers() {
-    let base = overlay(&[], &[m(0, 100, 8, false), m(200, 50, 0, true)], 0);
-    let view = overlay(&base, &[m(10, 20, 8, false), m(90, 120, 30, true)], 1);
+    let base = [m(0, 100, 8, false), m(200, 50, 0, true)];
+    let upper = [m(10, 20, 8, false), m(90, 120, 30, true)].map(|m| m.with_tag(1));
+    let view = overlay(&base, &upper);
     assert_eq!(
         spans(&view),
         vec![
@@ -44,6 +45,54 @@ fn a_later_layer_overwrites_what_it_covers() {
             (210, 40, 0, true, 0),
         ]
     );
+}
+
+#[test]
+fn many_layers_merge_as_if_each_were_laid_on_in_turn() {
+    // A small generator with a fixed start: runs of 1 to 9 sectors with gaps of 0 to 40, and
+    // one layer of many short runs among them.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    const SECTORS: u64 = 2_000;
+    for layers in [1usize, 2, 3, 8, 40, 128] {
+        let mut views = Vec::new();
+        // What each sector shows: its layer, its place in the layer, or a zero of the layer.
+        let mut model: Vec<Option<(u8, u64, bool)>> = vec![None; SECTORS as usize];
+        for tag in 0..layers {
+            let gap = if tag == layers / 3 { 2 } else { 41 };
+            let (mut view, mut at, mut media) = (Vec::new(), next(gap), 8);
+            while at < SECTORS {
+                let length = (1 + next(9)).min(SECTORS - at);
+                let zeroed = next(4) == 0;
+                view.push(m(at, length, media, zeroed).with_tag(tag as u8));
+                for sector in at..at + length {
+                    let place = if zeroed { 0 } else { media + sector - at };
+                    model[sector as usize] = Some((tag as u8, place, zeroed));
+                }
+                media += if zeroed { 0 } else { length };
+                at += length + next(gap);
+            }
+            views.push(view);
+        }
+        let view = merged(views);
+        assert!(view.windows(2).all(|two| two[0].end() <= two[1].offset()));
+        let mut shown = vec![None; SECTORS as usize];
+        for piece in &view {
+            for sector in piece.offset()..piece.end() {
+                let place = match piece.zeroed() {
+                    true => 0,
+                    false => piece.media_offset() + sector - piece.offset(),
+                };
+                shown[sector as usize] = Some((piece.tag(), place, piece.zeroed()));
+            }
+        }
+        assert_eq!(shown, model, "{layers} layers");
+    }
 }
 
 fn layer(runs: &[(u64, Option<u8>, u64)]) -> Vec<u8> {

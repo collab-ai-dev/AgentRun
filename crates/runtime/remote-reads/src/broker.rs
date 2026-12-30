@@ -218,6 +218,16 @@ impl BrokerSettings {
         Ok(())
     }
 
+    /// How long a read of `kind` waits: its fetch's deadline, and the time its reason may take.
+    fn waits(&self, kind: ReadKind) -> Duration {
+        let deadline = if kind.is_guest() {
+            self.guest_deadline
+        } else {
+            self.background_deadline
+        };
+        deadline + self.late_grace
+    }
+
     fn rules(&self) -> WindowRules {
         WindowRules {
             first: self.first_window_bytes / CHUNK,
@@ -1519,13 +1529,7 @@ impl BrokerInner {
         looks: &Looks,
     ) -> Result<()> {
         let entry = self.entry(object);
-        let deadline = Instant::now()
-            + if kind.is_guest() {
-                self.settings.guest_deadline
-            } else {
-                self.settings.background_deadline
-            }
-            + self.settings.late_grace;
+        let mut deadline = Instant::now() + self.settings.waits(kind);
         let _blocked = kind
             .is_guest()
             .then(|| self.engine.scheduler.guest_blocked());
@@ -1577,7 +1581,7 @@ impl BrokerInner {
                 let waited = if kind.is_guest() {
                     self.guest_bytes(&entry, &flight, end, deadline).await
                 } else {
-                    run_end(&flight, deadline).await
+                    run_end(&flight, &mut deadline, self.settings.waits(kind)).await
                 };
                 let Some(end_state) = waited else {
                     return DeadlineExceededSnafu {
@@ -1651,13 +1655,7 @@ impl BrokerInner {
         let (span_start, span_len) = object.byte_span(&span);
         let span_end = (span_start + span_len).max(end);
         let entry = self.entry(object);
-        let deadline = Instant::now()
-            + if guest {
-                self.settings.guest_deadline
-            } else {
-                self.settings.background_deadline
-            }
-            + self.settings.late_grace;
+        let mut deadline = Instant::now() + self.settings.waits(kind);
         // A guest's warm is a guest blocked on its read.
         let _blocked = guest.then(|| self.engine.scheduler.guest_blocked());
         // Only a fill's warm waits for its runs' cache writes: its whole copy of the entry reads
@@ -1690,7 +1688,7 @@ impl BrokerInner {
             }
             let mut withdrawn = false;
             let mut unstored = false;
-            let past_deadline = || {
+            let past_deadline = |deadline: Instant| {
                 DeadlineExceededSnafu {
                     object: object.name.to_string(),
                     after: deadline.saturating_duration_since(Instant::now()),
@@ -1717,10 +1715,10 @@ impl BrokerInner {
                     let until = end.min(flight.start() + flight.len());
                     self.guest_bytes(&entry, &flight, until, deadline).await
                 } else {
-                    run_end(&flight, deadline).await
+                    run_end(&flight, &mut deadline, self.settings.waits(kind)).await
                 };
                 match waited {
-                    None => return Err(past_deadline()),
+                    None => return Err(past_deadline(deadline)),
                     Some(None | Some(FlightEnd::Complete)) => {}
                     Some(Some(FlightEnd::Withdrawn)) => {
                         withdrawn = true;
@@ -1751,7 +1749,7 @@ impl BrokerInner {
                     .await
                     .is_err()
                 {
-                    return Err(past_deadline());
+                    return Err(past_deadline(deadline));
                 }
                 if flight.end() == Some(FlightEnd::Withdrawn) {
                     withdrawn = true;
@@ -2269,13 +2267,26 @@ impl Drop for BrokerInner {
 }
 
 /// How `flight` ended, `None` for a run that came whole; the outer `None` where `deadline` came
-/// first.
-async fn run_end(flight: &Flight, deadline: Instant) -> Option<Option<FlightEnd>> {
-    let ended = tokio::time::timeout_at(deadline, flight.wait_end()).await;
-    ended.ok().map(|end| match end {
-        FlightEnd::Complete => None,
-        other => Some(other),
-    })
+/// first. The wait lasts `within` from the flight's place on the wire: `deadline` moves while
+/// the flight has none, and to `within` after it got one.
+async fn run_end(
+    flight: &Flight,
+    deadline: &mut Instant,
+    within: Duration,
+) -> Option<Option<FlightEnd>> {
+    loop {
+        if let Ok(end) = tokio::time::timeout_at(*deadline, flight.wait_end()).await {
+            return Some(match end {
+                FlightEnd::Complete => None,
+                other => Some(other),
+            });
+        }
+        let until = flight.granted().unwrap_or_else(Instant::now) + within;
+        if until <= Instant::now() {
+            return None;
+        }
+        *deadline = until;
+    }
 }
 
 fn copy_into(buf: &mut [u8], offset: u64, chunk_start: u64, bytes: &[u8]) {

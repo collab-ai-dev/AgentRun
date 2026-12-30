@@ -394,9 +394,6 @@ impl ServedRuns {
             artifact: closure.artifact,
             grants: closure.grants.clone(),
             owner_path: PathBuf::new(),
-            playback_budget_bytes: 0,
-            boot_hint: Vec::new(),
-            held_base: None,
             lowers: images.lowers.clone(),
             image_reads: images.image_reads.clone(),
             device_root: None,
@@ -562,9 +559,6 @@ impl ServedRuns {
             artifact: closure.artifact,
             grants: closure.grants.clone(),
             owner_path: PathBuf::new(),
-            playback_budget_bytes: 0,
-            boot_hint: Vec::new(),
-            held_base: None,
             lowers: images
                 .map(|images| images.lowers.clone())
                 .unwrap_or_default(),

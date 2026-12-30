@@ -290,6 +290,10 @@ pub struct DriverSettings {
     /// The shared image devices the node serves at once
     /// (`remote_block.lower_device.max_devices`).
     pub max_image_devices: usize,
+    /// The most bytes played back of a disk or an image whose device is founded
+    /// (`remote_block.playback_budget_mib`); none is played back at 0 (`remote_block.playback`
+    /// off).
+    pub playback_bytes: u64,
     /// A memory device's read-ahead in KiB (`remote.memory_read_ahead_kib`; 0 means 128).
     pub memory_read_ahead_kib: u64,
     /// An image device's read-ahead in KiB (`remote.image_read_ahead_kib`; 0 means 4,096).
@@ -302,6 +306,7 @@ impl Default for DriverSettings {
             disk: DeviceShape::DEFAULT,
             reads: ReadTerms::default(),
             max_image_devices: MAX_IMAGE_DEVICES,
+            playback_bytes: images::PLAYED_BYTES,
             memory_read_ahead_kib: agentrun_ublk::MEMORY_READ_AHEAD_KIB,
             image_read_ahead_kib: agentrun_ublk::IMAGE_READ_AHEAD_KIB,
         }
@@ -312,7 +317,8 @@ impl Default for DriverSettings {
 pub struct DeviceDriver<P> {
     plane: P,
     sources: FillSources,
-    complete: Vec<PathBuf>,
+    /// The complete stores: each backing's broker reads them beside the others.
+    complete: Vec<CompleteDirectory>,
     settings: DriverSettings,
     runtime: Handle,
     /// The node's memory devices, keyed by [`shared::device_key`].
@@ -413,7 +419,9 @@ impl<P: DevicePlane> DeviceDriver<P> {
         DeviceDriver {
             plane,
             sources,
-            complete,
+            complete: (complete.iter())
+                .map(|dir| CompleteDirectory::new(dir, Naming::Name))
+                .collect(),
             settings,
             runtime,
             memory: SharedDevices::new(instances::shared_dir(run_dir, "memory")),
@@ -504,9 +512,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let complete: Vec<Arc<dyn CompleteObjects>> = self
             .complete
             .iter()
-            .map(|dir| {
-                Arc::new(CompleteDirectory::new(dir, Naming::Name)) as Arc<dyn CompleteObjects>
-            })
+            .map(|dir| Arc::new(dir.beside()) as Arc<dyn CompleteObjects>)
             .collect();
         RangeBroker::new(
             Arc::clone(&self.sources.engine),
@@ -612,9 +618,10 @@ impl<P: DevicePlane> DeviceDriver<P> {
         &self,
         spec: &RootfsBackingSpec,
         broker: &RangeBroker,
-    ) -> Result<(Box<dyn BlockBacking>, DeviceReads)> {
+    ) -> Result<(images::FoundedImage, Box<dyn BlockBacking>, DeviceReads)> {
         let kind = crate::metrics::WaitingKind::Disk;
         let (document, backing) = self.open_chain(&spec.manifest, &spec.grants, broker, kind)?;
+        let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
         let block_bytes = read_block_bytes(document.logical_block_size);
         let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
         let recorded = Box::new(RecordedDisk {
@@ -626,7 +633,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
             record,
             block_bytes,
         };
-        Ok((recorded, reads))
+        let map = Some(map);
+        Ok((images::FoundedImage { document, map }, recorded, reads))
     }
 
     /// The key of the base that serves `spec`'s disk.
@@ -640,13 +648,14 @@ impl<P: DevicePlane> DeviceDriver<P> {
     }
 
     /// Joins the node's shared base of the disk chain `spec` names, or founds it: only the
-    /// founder opens the chain, under its grants and tenant.
+    /// founder opens the chain, under its grants and tenant. Answers what plays the disk back
+    /// where the base was founded.
     fn join_disk(
         &self,
         spec: &RootfsBackingSpec,
         broker: &RangeBroker,
         ctx: &OpenContext,
-    ) -> Result<Membership> {
+    ) -> Result<(Membership, Option<images::Played>)> {
         let asked = Asked {
             key: self.base_key(spec),
             shares: true,
@@ -657,13 +666,15 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 }),
             },
         };
+        let mut opened_disk = None;
         let began = std::time::Instant::now();
         let member = Self::member(ctx);
         let joined = self.disks.found_or_join(asked, member, |served| {
-            let (backing, reads) = self.open_base(spec, broker)?;
+            let (disk, backing, reads) = self.open_base(spec, broker)?;
             let opened = began.elapsed();
             let founded = self.start(backing, self.settings.disk, served, ctx.backing)?;
             log_founded("disk", ctx, &founded, opened, began.elapsed());
+            opened_disk = Some(disk);
             Ok(Founded {
                 reads: Some(reads),
                 ..founded
@@ -675,13 +686,18 @@ impl<P: DevicePlane> DeviceDriver<P> {
             device = joined.record().device_id,
             "a disk is served by the node's shared base of its chain"
         );
-        Ok(joined)
+        let played = opened_disk.and_then(|disk| {
+            disk.played(images::Plays::Disk, &spec.manifest, &spec.grants, || {
+                joined.played_back()
+            })
+        });
+        Ok((joined, played))
     }
 
     /// Serves each lower image `spec` names, in attach order, reading through `broker`: a shared
     /// image joins or founds the node's device of its image, any other founds one that nobody
-    /// joins. Starts the playback of the images this open founded a device of that records
-    /// nothing and reads the image's chain. An open
+    /// joins. Answers with them what plays back the images this open founded a device of that
+    /// records nothing and reads the image's chain. An open
     /// that fails leaves those it joined; one that would found more shared devices than the node
     /// serves at once is refused, retryable, before it joins any.
     fn serve_lowers(
@@ -689,41 +705,47 @@ impl<P: DevicePlane> DeviceDriver<P> {
         spec: &RootfsBackingSpec,
         broker: &RangeBroker,
         ctx: &OpenContext,
-    ) -> Result<images::Lowers> {
+    ) -> Result<(images::Lowers, Vec<images::Played>)> {
         let mut lowers = images::Lowers::new(ctx.records.clone());
+        let mut played = Vec::new();
         if spec.lowers.is_empty() {
-            return Ok(lowers);
+            return Ok((lowers, played));
         }
         self.admit_images(spec)?;
-        let mut played = Vec::new();
         for (index, lower) in spec.lowers.iter().enumerate() {
             let (served, founded) = self.join_image(spec, lower, broker, ctx)?;
-            let map = founded.and_then(|founded| Some((founded.document, founded.map?)));
-            if let Some((document, map)) = map.filter(|_| !lower.recording) {
-                played.push(images::Played {
-                    index,
-                    image: agentrun_identity::ChainIdentity::of_bytes(lower.manifest.as_bytes()),
-                    objects: layer_objects(&document, &copies(&lower.grants)),
-                    document,
-                    map,
-                    stop: served.device.played_back(),
-                });
+            if let Some(image) = founded.filter(|_| !lower.recording) {
+                let plays = images::Plays::Image(index);
+                played.extend(image.played(plays, &lower.manifest, &lower.grants, || {
+                    served.device.played_back()
+                }));
             }
             lowers.devices.push(served);
         }
+        Ok((lowers, played))
+    }
+
+    /// Plays back `played`, what an open of `spec` founded the devices of, behind the open.
+    fn play_back(
+        &self,
+        spec: &RootfsBackingSpec,
+        broker: &RangeBroker,
+        backing: u64,
+        played: Vec<images::Played>,
+    ) {
+        if self.settings.playback_bytes == 0 {
+            return;
+        }
+        let grants = spec.lowers.iter().flat_map(|lower| &lower.grants);
+        let grants: Vec<Grant> = grants.chain(&spec.grants).cloned().collect();
         images::start_playback(
-            ctx.backing,
+            backing,
             broker.clone(),
             spec.image_reads.clone(),
-            spec.lowers
-                .iter()
-                .flat_map(|lower| copies(&lower.grants))
-                .chain(copies(&spec.grants))
-                .collect(),
-            played,
+            copies(&grants),
+            (played, self.settings.playback_bytes),
             &self.runtime,
         );
-        Ok(lowers)
     }
 
     /// Refuses, retryable, an open whose shared images would found more devices than the node
@@ -1062,7 +1084,6 @@ impl<P: DevicePlane> DeviceDriver<P> {
 /// A shared device's specification of what `spec` names, without what the founder alone needs.
 fn kept_spec(spec: &RootfsBackingSpec) -> RootfsBackingSpec {
     RootfsBackingSpec {
-        boot_hint: Vec::new(),
         image_reads: None,
         ..spec.clone()
     }
@@ -1217,10 +1238,17 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
         let broker = self.disk_broker(spec)?;
         // A backing of the images alone presents no root device: its first image stands in its
         // place, which its owner names and its answer's descriptor opens.
-        let lowers = self.serve_lowers(spec, &broker, &ctx)?;
-        let base = has_disk
-            .then(|| self.join_disk(spec, &broker, &ctx))
-            .transpose()?;
+        let (lowers, mut played) = self.serve_lowers(spec, &broker, &ctx)?;
+        let mut base = None;
+        if has_disk {
+            let (disk, plays) = self.join_disk(spec, &broker, &ctx)?;
+            // A disk's own blocks are few beside its images': they go first.
+            if let Some(plays) = plays {
+                played.insert(0, plays);
+            }
+            base = Some(disk);
+        }
+        self.play_back(spec, &broker, ctx.backing, played);
         Ok(Box::new(DeviceBacking {
             base,
             liveness: ctx.liveness,
@@ -1354,7 +1382,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 (opened.backing, opened.reads, Some(read_ahead))
             }
             SharedSource::Disk { spec } => {
-                let (backing, reads) = self.open_base(spec, &self.disk_broker(spec)?)?;
+                let (_, backing, reads) = self.open_base(spec, &self.disk_broker(spec)?)?;
                 (backing, Some(reads), None)
             }
             SharedSource::Image { spec } => {

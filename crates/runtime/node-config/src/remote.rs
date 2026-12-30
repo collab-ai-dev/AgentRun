@@ -232,9 +232,9 @@ pub enum Realization {
 pub struct RemoteBlockSettings {
     /// The sparse chunk cache; `<system_dir>/sparse-chunks` where unset.
     pub sparse_cache_dir: Option<PathBuf>,
-    /// Disk playback budget per restore, in MiB; 0 is the built-in.
+    /// The most played back of one disk or image, in MiB; 0 is 1 GiB.
     pub playback_budget_mib: u64,
-    /// Play back the prefetch hint of a chain.
+    /// Play back the first reads recorded of a disk and of its images.
     pub playback: Switch,
     /// The standalone realization set; never empty.
     pub realizations: Vec<Realization>,

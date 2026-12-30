@@ -228,15 +228,6 @@ impl DiskReadRecord {
     }
 }
 
-/// A held flat base a root's lowest layers are realized by.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldBase {
-    pub image: PathBuf,
-    pub digest: String,
-    pub size: u64,
-    pub layers: Vec<String>,
-}
-
 /// One lower image of an overlay root, in attach order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LowerSpec {
@@ -287,13 +278,6 @@ pub struct RootfsBackingSpec {
     pub grants: Vec<Grant>,
     /// Inside the state directory.
     pub owner_path: PathBuf,
-    #[serde(default)]
-    pub playback_budget_bytes: u64,
-    /// Replaces the manifest's prefetch where not empty.
-    #[serde(default)]
-    pub boot_hint: Vec<LogicalExtent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held_base: Option<HeldBase>,
     /// Attach order; empty for a whole disk. With an empty `manifest`, a backing of the images
     /// alone: no root device and no `worker.reads`.
     #[serde(default)]

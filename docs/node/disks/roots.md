@@ -226,8 +226,8 @@ Where the node does not hold a chain whole, the base is a **served** read-only d
 process ([node/ublk-devices.md](../ublk-devices.md)):
 
 1. The control process freezes the chain manifest, grants each layer by name, and sends the remote
-process a root backing specification: the source, a held base file where one realizes the
-chain's lowest layers, the undecoded overlay images, and playback hints.
+process a root backing specification: the source, the undecoded overlay images, and the document of
+the images' recorded first reads where the checkpoint has one.
 
 2. The remote process joins the shared immutable device of that chain and source, which opens and
 checks the chain before it presents the device. The device is keyed by the source, the chain's
@@ -254,8 +254,9 @@ against 19 % at 16 MiB and 1 % with none, at half the CPU (M-97). A
 request's pieces are served at once, at most 4, and a run of contiguous misses is one ranged read of
 their joined extent. A block that fails its CRC32C is read again alone. A guest's read waits at most
 `remote_read.guest_read_deadline_secs` (30). The device records each block it serves in order; the
-next cut stores that order as the chain's prefetch hint, and the next start plays the hint back at
-background priority (`remote_block.playback`, on).
+next cut stores that order as the chain's prefetch hint, and the start that founds the next device of
+the chain plays the hint back behind its guest, in the startup class (`remote_block.playback`, on;
+[artifacts/remote-reads.md](../../artifacts/remote-reads.md#the-record-of-first-reads)).
 
 ## Filesystems
 

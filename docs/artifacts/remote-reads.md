@@ -97,9 +97,9 @@ decoded cache keeps. A frame that fails its checksum is withdrawn and fetched ag
 
 A local read runs on the asking thread with `RWF_NOWAIT`. Where the kernel would wait (a dropped page,
 a write on a filesystem that serializes them), the read moves to a blocking thread, at most
-`remote.waiting_read_threads` (64) at once; the rest queue as tasks and hold no thread. Every broker
-reads a directory of complete objects through one source that keeps one descriptor per object while
-any broker holds it open; an object not found is taken as absent for 500 ms, so a fetch of an object
+`remote.waiting_read_threads` (64) at once; the rest queue as tasks and hold no thread. The brokers of
+all backings share one descriptor per complete object for as long as any of them reads it; an object
+not found is taken as absent for 500 ms, by all of them, so a fetch of an object
 the node does not hold costs no `open`. A background read of a local complete object takes no scheduler
 place: the background classes share places with remote requests, and a start's local metadata would
 otherwise wait behind other guests' playback.
@@ -219,8 +219,8 @@ scheduler.
 
 | Class | Requests | Floor |
 |---|---|---|
-| Demand | A guest is blocked on the read | No budget; the demand ceiling |
-| Startup | A restore's bootstrap and playback, origin fetches a start waits for | 8 at start; follows the origin (rule 11) |
+| Demand | A guest is blocked on the read, or a start on its bootstrap (the headers and indexes of its chains) | No budget; the demand ceiling |
+| Startup | A restore's playback, origin fetches a start waits for | 8 at start; follows the origin (rule 11) |
 | Memory fill | Fills of memory chains | 64, or what the budget has beside the other floors |
 | Disk fill | Every other fill: disks, images, flattens | 1 |
 | Publish | Uploads of publication objects | 1 |
@@ -248,8 +248,10 @@ request, or a backoff between two attempts), no class starts past its floor.
 7. Inside a class, a freed slot goes to the next broker, round robin: every backing and every fill
 job reads through a broker of its own, so a restore whose playback has hundreds of requests waiting
 delays another restore's first one by one request. Guests' requests go in arrival order. A background
-read a start waits on (a memory backing's bitmaps and frame indexes, a block device's bootstrap
-extents) goes first, in arrival order.
+read a start waits on (the image-reads document, a file it cannot do without) goes first, in arrival
+order. **A start's bootstrap is demand**: a memory backing's bitmaps and frame indexes and a block
+device's headers and indexes are a few chunks, and nothing of the guest runs before they are here. In
+the startup class a burst of restores would read them at that class's floor while any guest reads.
 
 8. A background request a guest comes to wait on is **promoted** to demand; a demand read joins a
 request in flight for the same range. A promotion restarts an attempt only where the foreground plan
@@ -279,12 +281,11 @@ A backing's broker retires when its last holder drops it; a fetch it ran on a ta
 it unless another broker's read joined it. The remote process keeps one decoded block cache for every
 backing (`remote.decoded_cache_mib`, 128, S3-FIFO, aged every 60 s: a block no read touched for two
 ages goes). It keeps no fetched chunk in memory: a read finds a chunk in a flight or in the sparse
-cache. **Cold decodes are coalesced**: every cold decode looks its encoded unit up in one table keyed by (object, encoded
-offset, encoded length, decoded limit, representation, dictionary), sharded 64 ways by the key's hash with each shard on
-cache lines of its own, 64 units a shard (4,096 in flight or still read). The first reader decodes; the others wait for that
-one result, so N guests that miss one block of one template decode it once. A cancelled first reader releases the unit to
-the next waiter. Past the bound a reader decodes on its own. The decoded cache keeps the same allocation, and a reader that
-decodes a chain once, whole, keeps at most 1 MiB of it (design goals, not measured). **Measured**: the class floors 8, 1, 1 against 32, 4, 1 while fills were one class (M-70; the memory fills' floor is a design goal, not measured); the decoded cache at 128 MiB served a second sandbox's
+cache. **A decode is shared through the cache and never waited for**: a reader whose frame arrived looks for each block
+once more right before it decodes it, so of N guests that waited for one frame only those that go on at the same moment decode
+the block, each for itself, and the first of them keeps it. Waiting for another reader's decode would cost more than it saves:
+a block of 16 KiB is checked and decoded in 6.2 us, and a thread that waits runs again about 10 us after it is told (M-393).
+A reader that decodes a chain once, whole, keeps at most 1 MiB of it (a design goal, not measured). **Measured**: the class floors 8, 1, 1 against 32, 4, 1 while fills were one class (M-70; the memory fills' floor is a design goal, not measured); the decoded cache at 128 MiB served a second sandbox's
 same reads at 94 % hits against 19 % at 16 MiB, at half the CPU (M-97); the write-behind bound
 against no bound (34.7 GiB held at 100 restores without it, RM-3 of [decisions/remote.md](../decisions/remote.md)). The
 demand ceiling, the write-behind rooms, the window budget's size and the thread counts are design goals, not measured.
@@ -326,7 +327,7 @@ first byte counts with the time it had waited, so the slow tail stays in. Unless
 the request has been **silent** (no byte since its last byte, or since its start) for the origin's
 `remote_read.hedge.quantile` (0.95) of those times, at most half the attempt timeout. The hedge asks
 only for what the first attempt has not delivered, from the chunk where its bytes stop; the flight keeps
-each byte once by offset; the silent request stays in flight. A body that is slow but keeps arriving is
+each byte once by offset; the silent request stays in flight. Each pass may hedge once. A body that is slow but keeps arriving is
 never silent. Each such read earns `1 - quantile` of a hedge, and the engine holds at most eight. An
 origin needs 64 requests before it hedges. A read that races the origin against peers hedges the same
 way when its peer is not in play. A background read hedges only once a guest waits on it. **Hedging at the p95 is measured**:
@@ -351,7 +352,7 @@ nothing up and 2,574.1 ms giving up at half the 5 s attempt timeout; with the p9
 | Promotion to demand | Restarts the backoff and cuts a sleep short |
 | An attempt | Ends at the read's deadline or 5 s, whichever is first; a request is at most 4 MiB |
 | Deadlines | A foreground read 30 s, a background read 120 s; a deadline starts at the grant and covers every retry. A read whose fetch ran on a task of its own waits 250 ms past its deadline for that fetch's reason |
-| Not ready | A source whose credential is still being fetched spends no attempt |
+| Not ready | A source whose credential is still being fetched, or a peer whose granted reads this node has all in flight, was asked nothing and spends no attempt |
 
 ## The origin's HTTP client
 
@@ -505,6 +506,7 @@ served devices, its images' blocks, so that a later start or a hot fill fetches 
 |---|---|---|---|---|
 | A startup checkpoint's memory chain | The build's one recording restore over its memory device, until the guest's reads settle (growth of at most 1/64 over 2 s; at most 30 s) | The pages in first-read order in the manifest's prefetch list, at most 16,384 extents | The memory device's playback warms the plan, cut at `remote_memory.playback_budget_mib` (1 GiB) | Cut at `hydration.hot_memory_cap_bytes` (128 MiB) |
 | A startup checkpoint's disk chain | Nothing: its writable disk carries no recorded order | No prefetch list, except over a build whose boot stood on a served root: the blocks that boot read, as any cut over a served disk ([node/disks/chains.md](../node/disks/chains.md)) | That list, where there is one | That list, where there is one |
+| Any other disk chain cut over a served disk | The device of the disk the guest ran on: the blocks it served, in order, until the cut | The chain's prefetch list; a cut with no record keeps its base's | That list, by the start that founds the disk's device | That list |
 | An overlay root's images | The build's recording restore, where the build node's VMM maps a served device as a pmem device: each image mapped from a recording device of the remote process, read until the memory's reads settle | The image's blocks in first-read order in the build's image-reads document, at most 16,384 runs an image ([artifacts/formats.md](formats.md#image-reads-document)); elsewhere none, and the image's own hint (its filesystem metadata) stands | A start over a served image device plays back that image's record, else the image's own hint | A `hot` node that does not hold the image decoded warms its record, cut at `hydration.hot_image_cap_bytes` (256 MiB) |
 
 Both readers resolve a page to its rank in its generation's packed pages, in frames of 64 KiB, and a block to its
@@ -527,16 +529,18 @@ proof failed) records none, and those images keep their own hint: a first start 
 origin as the guest faults. A record that cannot be read costs only that image's warm or playback: a hot fill makes no job of it, and a
 start plays the image's own hint.
 
-**A start plays all its images back together.** Only the images whose devices this start founds are played: a start that joins a
-device finds them played by its founder. The remote process reads the image-reads document first, ahead of the startup class's
-queue, resolves each image's record through its chain to the bytes of its layers (at most 1 GiB of an image), and warms all
-images' requests into the sparse cache in the startup class, 128 at once at most; the scheduler decides how many are on the wire.
+**A start plays its disk and all its images back together.** Only a disk and images whose devices this start founds are
+played: a start that joins a device finds it played by its founder. The remote process reads the image-reads document first, ahead
+of the startup class's queue, resolves each image's record, and the disk's prefetch list, through its chain to the bytes of its
+layers (at most `remote_block.playback_budget_mib` of each, 1 GiB by default), and warms all requests, the disk's first, into the
+sparse cache in the startup class, 128 at once at most; the scheduler decides how many are on the wire.
 A guest's read of a range on its way joins that request and promotes it. The playback decodes nothing and reads no device: the
 first guest that reads a block decodes it, once for the node. One image after another through its device, eight reads at once,
 carries some 260 requests a second from an origin 30 ms away, and a guest reaches most of an application's reads before that
 playback does. Evidence (sandbox-lab): with image records and hot data, bursts of creates from an origin 30 ms away took agent
 ready at the median from 434-692 to 161-311 ms over one template and from 576-956 to 348-688 ms over 20. An image whose request
-fails, or whose device stops, asks for nothing more, and the others go on.
+fails, or whose device stops, asks for nothing more, and the others go on. `remote_block.playback = "off"` plays back neither disks
+nor images.
 
 **A startup checkpoint's writable disk carries no recorded order.** The recorder restores the checkpoint over its own
 disks and records only its memory. The overlay's writable disk holds the upper and work directories and next to nothing

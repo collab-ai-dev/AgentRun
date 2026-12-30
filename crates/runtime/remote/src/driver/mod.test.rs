@@ -1546,6 +1546,82 @@ async fn the_images_of_a_start_are_played_back_together_and_once() {
     first.close().unwrap();
 }
 
+/// The objects of a chain, by name.
+type Objects = Vec<(agentrun_artifact_format::ObjectName, Vec<u8>)>;
+
+/// The first reads of a disk's guest, a hundred blocks 32 KiB apart, as its chain names them;
+/// the text of the chain of 4 MiB and its objects.
+fn disk_with_first_reads() -> (Vec<(u64, u64)>, String, Objects) {
+    let reads: Vec<(u64, u64)> = (0..100u64).map(|at| (at * (32 << 10), 4096)).collect();
+    let bytes: Vec<u8> = (0..4u32 << 20)
+        .map(|at| (at / 4096) as u8 ^ at as u8)
+        .collect();
+    let mut layer = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 4 << 20).unwrap();
+    layer.data(0, &bytes).unwrap();
+    let layers = vec![layer.finish().unwrap().0];
+    let (text, objects) = crate::testkit::disk_chain_of(4 << 20, layers, &reads);
+    (reads, text, objects)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_whose_base_is_founded_plays_back_its_chain_s_first_reads_once() {
+    let (reads, text, objects) = disk_with_first_reads();
+    let object = agentrun_remote_reads::ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
+    for playback_bytes in [super::images::PLAYED_BYTES, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = crate::testkit::MemorySource::with(objects.clone());
+        let cache: Arc<dyn agentrun_remote_reads::ChunkStore> =
+            Arc::new(agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")).unwrap());
+        let (driver, _) = driver_on(
+            dir.path(),
+            Arc::new(Kernel::default()),
+            DriverSettings {
+                playback_bytes,
+                ..DriverSettings::default()
+            },
+            FillSources {
+                engine: Engine::new(EngineSettings::default()),
+                cache: Some(cache),
+                sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
+                peers: None,
+            },
+            (Handle::current(), Handle::current()),
+        );
+        let driver = Arc::new(driver);
+        let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+        spec.manifest = text.clone();
+        let first = open_images(&driver, dir.path(), &spec, 1).0.unwrap();
+        let broker = driver
+            .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+            .unwrap();
+        // The layer's data begins after its header of 4 KiB.
+        let held = || {
+            (reads.iter())
+                .filter(|(offset, length)| broker.holds(&object, offset + 4096, *length))
+                .count()
+        };
+        if playback_bytes == 0 {
+            // Opening the chain fetched its header and its index, and nothing plays.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(held() < reads.len(), "{} are held", held());
+            first.close().unwrap();
+            continue;
+        }
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while held() < reads.len() {
+            assert!(std::time::Instant::now() < until, "the disk was not played");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // An open that joins the base plays nothing.
+        let fetched = source.fetches.load(Ordering::SeqCst);
+        let second = open_images(&driver, dir.path(), &spec, 2).0.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(source.fetches.load(Ordering::SeqCst), fetched);
+        second.close().unwrap();
+        first.close().unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn opens_of_one_set_of_generations_share_a_device_until_the_last_leaves() {
     let dir = tempfile::tempdir().unwrap();

@@ -827,6 +827,9 @@ impl ZFile {
                 return Ok(false);
             }
             for block in run.first..=run.last {
+                if self.copied_since(offset, buf, block, kept)? {
+                    continue;
+                }
                 let (_, _, frame) = self.frame_of(run, read, block)?;
                 let decoded = match self.decode_block(block, frame) {
                     Ok(decoded) => decoded,
@@ -855,6 +858,9 @@ impl ZFile {
             let read = room_for(&mut scratch.frame, run.to - run.from);
             read_at(source, run.from, read)?;
             for block in run.first..=run.last {
+                if self.copied_since(offset, buf, block, Some(kept))? {
+                    continue;
+                }
                 let (at, length, frame) = self.frame_of(run, read, block)?;
                 let decoded = match self.decode_block(block, frame) {
                     Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
@@ -929,6 +935,30 @@ impl ZFile {
             Some(run) => read(&run, buf),
             None => Ok(true),
         }
+    }
+
+    /// Copies block `block` out of `kept` where another reader has decoded it since this read
+    /// looked there: many readers wait for one frame together, and those that go on a little
+    /// later than the first need no decode of their own. Nobody waits for another's decode: that
+    /// takes longer than a decode.
+    fn copied_since(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        block: u64,
+        kept: Option<&KeptBlocks>,
+    ) -> Result<bool> {
+        let (Some(kept), Some((at, length))) = (kept, self.frame_extent(block)) else {
+            return Ok(false);
+        };
+        let key = self.kept_key(kept, block, at, length);
+        // Asked first: a look that finds nothing would count this read's miss twice.
+        let found = kept.cache().contains(&key);
+        let Some(decoded) = found.then(|| kept.cache().get(&key)).flatten() else {
+            return Ok(false);
+        };
+        self.copy_out(offset, buf, block, &decoded)?;
+        Ok(true)
     }
 
     /// Copies `decoded`, block `block`, into `buf`, the decoded bytes at `offset`, and keeps it.

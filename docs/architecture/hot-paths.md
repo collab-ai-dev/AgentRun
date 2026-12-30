@@ -151,7 +151,7 @@ and lost, so that nobody tries it again without new evidence.
 | A background read of a complete local object takes no scheduler place | [artifacts/remote-reads.md](../artifacts/remote-reads.md#local-reads) | M-75 |
 | Miss widening, doubling windows, read-ahead, hedging at p95, a stalled body given up | [artifacts/remote-reads.md](../artifacts/remote-reads.md) | M-71, M-72, M-73, M-74, M-105 |
 | A guest read takes a joined run's chunks as they arrive | [artifacts/remote-reads.md](../artifacts/remote-reads.md#a-chunk-crosses-once) | M-343 |
-| Response pieces of 2 MiB; the decoded block cache; cold decodes coalesced | [artifacts/remote-reads.md](../artifacts/remote-reads.md) | M-78, M-97 |
+| The decoded block cache, asked once more right before a decode; no reader waits for another's decode | [artifacts/remote-reads.md](../artifacts/remote-reads.md) | M-97, M-393 |
 | One object filled by several streams | [node/remote-process.md](../node/remote-process.md#fills-and-hydration) | M-34 |
 | A warm fetches only the chunks a sparse entry lacks | [node/remote-process.md](../node/remote-process.md#hot-data) | M-302 |
 | Devices kept stocked and started ahead; 64 ring threads; inline polls (100 µs, a design goal) | [node/ublk-devices.md](../node/ublk-devices.md), [node/remote-process.md](../node/remote-process.md#threads) | M-77, M-297, M-298, M-301 |

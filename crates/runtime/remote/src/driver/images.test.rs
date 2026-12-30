@@ -10,7 +10,7 @@ use agentrun_remote_reads::{
 };
 use agentrun_ublk::BlockBacking;
 
-use super::{HeldImage, Played, image_key, plan_of, play, resolved};
+use super::{HeldImage, PLAYED_BYTES, Played, Plays, image_key, plan_of, play, resolved};
 use crate::error::Result;
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
 use crate::hot::DiskMap;
@@ -141,8 +141,8 @@ fn played(index: usize, bytes: &[u8]) -> Played {
         .unwrap()
         .into_parts();
     Played {
-        index,
-        image: ChainIdentity::of_bytes(bytes),
+        plays: Plays::Image(index),
+        chain: ChainIdentity::of_bytes(bytes),
         document,
         objects: vec![ObjectRef::new(content(bytes), size)],
         map: Arc::new(Flat),
@@ -179,7 +179,11 @@ async fn an_image_whose_layer_is_lost_or_whose_device_stops_leaves_the_others_to
     let broker = fills.broker(RequestClass::DiskFill).unwrap();
     let images = [played(0, &lost), played(1, &stopped), played(2, &whole)];
     images[1].stop.stop();
-    let playing = resolved(1, &images, None);
+    // A budget of three blocks leaves the first three chunks that the list names.
+    let short = resolved(1, &images, 3 * 4096, None);
+    assert_eq!(short[2].requests.len(), 3);
+    assert_eq!(short[2].cut_bytes, 61 * 4096);
+    let playing = resolved(1, &images, PLAYED_BYTES, None);
     assert_eq!(playing.len(), 3);
     assert_eq!(playing[2].requests.len(), 64);
     play(1, &broker, playing).await;

@@ -316,12 +316,12 @@ impl<S: ByteSource> ChainReader<S> {
     }
 
     /// Opens a chain of open layers, base first, for a disk of `virtual_size` bytes.
-    pub fn from_layers(virtual_size: u64, layers: Vec<OpenLayer<S>>) -> Result<Self> {
+    pub fn from_layers(virtual_size: u64, mut layers: Vec<OpenLayer<S>>) -> Result<Self> {
         if layers.is_empty() || layers.len() > usize::from(u8::MAX) + 1 {
             return refuse("a disk chain", Refusal::Layout, "no layer, or above 256");
         }
-        let mut view: Vec<SegmentMapping> = Vec::new();
-        for (position, layer) in layers.iter().enumerate() {
+        let mut views = Vec::with_capacity(layers.len());
+        for (position, layer) in layers.iter_mut().enumerate() {
             if layer.lsmt().virtual_size() > virtual_size {
                 return refuse(
                     "a disk chain",
@@ -330,12 +330,16 @@ impl<S: ByteSource> ChainReader<S> {
                 );
             }
             let tag = u8::try_from(position).unwrap_or(u8::MAX);
-            view = overlay(&view, layer.lsmt().mappings(), tag);
+            let mut own = layer.lsmt.take_mappings();
+            for mapping in &mut own {
+                *mapping = mapping.with_tag(tag);
+            }
+            views.push(own);
         }
         Ok(ChainReader {
             virtual_size,
             layers,
-            view,
+            view: merged(views),
         })
     }
 
@@ -593,12 +597,29 @@ impl<S: ByteSource> ChainReader<S> {
     }
 }
 
-/// Lays `new` (ordered, disjoint) over `old` (ordered, disjoint), tagging `new` with `tag`.
-fn overlay(old: &[SegmentMapping], new: &[SegmentMapping], tag: u8) -> Vec<SegmentMapping> {
+/// Lays `views`, each ordered and disjoint, over one another, the first at the bottom. The two
+/// neighbours that are smallest together are merged first, so many small layers over a large one
+/// go over the large one once and not once each.
+fn merged(mut views: Vec<Vec<SegmentMapping>>) -> Vec<SegmentMapping> {
+    while views.len() > 1 {
+        let together = |at: &usize| views.iter().skip(*at).take(2).map(Vec::len).sum::<usize>();
+        let at = (0..views.len() - 1).min_by_key(together).unwrap_or(0);
+        let upper = views.remove(at + 1);
+        if let Some(lower) = views.get_mut(at) {
+            *lower = overlay(lower, &upper);
+        }
+    }
+    let mut view = views.pop().unwrap_or_default();
+    view.shrink_to_fit();
+    view
+}
+
+/// Lays `new` (ordered, disjoint) over `old` (ordered, disjoint).
+fn overlay(old: &[SegmentMapping], new: &[SegmentMapping]) -> Vec<SegmentMapping> {
     let mut out = Vec::with_capacity(old.len() + new.len());
     let mut rest = old.iter().copied();
     let mut current = rest.next();
-    for b in new.iter().map(|m| m.with_tag(tag)) {
+    for b in new.iter().copied() {
         while let Some(a) = current {
             if a.end() <= b.offset() {
                 out.push(a);

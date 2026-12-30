@@ -10,10 +10,13 @@
 //!   new process does not take it back.
 //! - **The record** of a recording device is published by the backing's flush as
 //!   [`lower_reads`] of the image's index, at most [`MAX_IMAGE_READS`] runs.
-//! - **The playback** of the images an open founded a device of starts once every device is up,
+//! - **The playback** of the images an open founded a device of, and of the backing's own disk
+//!   where the open founded its base, starts once every device is up,
 //!   and the open never waits for it. What it plays of an image is the image's record in the
-//!   image-reads document the spec names, else the image's own prefetch list, at most
-//!   [`PLAYED_BYTES`] of it. The document is read ahead of every other playback: a few kilobytes
+//!   image-reads document the spec names, else the image's own prefetch list; of the disk its
+//!   chain's prefetch list, the first reads its last cut recorded. At most the playback budget
+//!   ([`PLAYED_BYTES`]) of each is played, and with a budget of nothing none is. The document is
+//!   read ahead of every other playback: a few kilobytes
 //!   decide what the rest is. The records are resolved to the bytes of the images' layers,
 //!   widened to chunks and joined where they touch, and all images' requests are warmed into the
 //!   sparse cache together, [`PLAYED_AT_ONCE`] at once, in the startup class: a guest's read of a
@@ -41,13 +44,13 @@ use tokio::task::JoinSet;
 use super::shared::Membership;
 use crate::error::{RemoteError, Result};
 use crate::hot::{DiskMap, Piece, pieces_of, requests};
-use crate::records::backing::{DiskReadRecord, ImageReadsRef, lower_reads};
+use crate::records::backing::{DiskReadRecord, Grant, ImageReadsRef, lower_reads};
 use crate::records::{RecordDir, RecordVersion};
 
 /// The requests of one start's playback at once: what is on the wire is the scheduler's bound.
 pub const PLAYED_AT_ONCE: usize = 128;
 
-/// The most bytes played back of one image.
+/// The most bytes played back of one disk or image, where the settings name no budget.
 pub const PLAYED_BYTES: u64 = 1 << 30;
 
 /// The flat file of an image the node holds decoded, read in place of its chain.
@@ -187,11 +190,50 @@ impl Lowers {
     }
 }
 
-/// What an open that founded an image's device opened of the image.
+/// What an open that founded the device of an image, or of a backing's disk, opened of it.
 pub(super) struct FoundedImage {
     pub document: DiskChainDocument,
     /// Where its bytes lie in its layers; none for a decoded file.
     pub map: Option<Arc<dyn DiskMap>>,
+}
+
+impl FoundedImage {
+    /// What plays it back as `plays`: the chain `manifest`, read under `grants`, until the device
+    /// that `stop` asks stops. None for a decoded file, which has nothing to fetch.
+    pub(super) fn played(
+        self,
+        plays: Plays,
+        manifest: &str,
+        grants: &[Grant],
+        stop: impl FnOnce() -> PrefaultStop,
+    ) -> Option<Played> {
+        Some(Played {
+            plays,
+            chain: ChainIdentity::of_bytes(manifest.as_bytes()),
+            objects: super::layer_objects(&self.document, &super::copies(grants)),
+            document: self.document,
+            map: self.map?,
+            stop: stop(),
+        })
+    }
+}
+
+/// What of a backing a playback plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Plays {
+    /// Its own disk.
+    Disk,
+    /// Its lower image of this index.
+    Image(usize),
+}
+
+impl std::fmt::Display for Plays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Plays::Disk => f.write_str("disk"),
+            Plays::Image(index) => write!(f, "image {index}"),
+        }
+    }
 }
 
 /// What a playback of `image` (its chain `document`) plays: its record in `recorded` where that
@@ -236,22 +278,22 @@ pub(super) async fn read_document(
     }
 }
 
-/// One image a playback plays.
+/// One disk or image a playback plays.
 pub(super) struct Played {
-    pub index: usize,
-    pub image: ChainIdentity,
+    pub plays: Plays,
+    pub chain: ChainIdentity,
     pub document: DiskChainDocument,
     /// Its layers' objects, in chain order.
     pub objects: Vec<ObjectRef>,
     pub map: Arc<dyn DiskMap>,
-    /// Told once the image's device stops: nothing more of the image is asked for.
+    /// Told once its device stops: nothing more of it is asked for.
     pub stop: PrefaultStop,
 }
 
-/// An image's playback, resolved to its requests, and what came of them.
+/// The playback of a disk or an image, resolved to its requests, and what came of them.
 struct Playing {
-    index: usize,
-    image: ChainIdentity,
+    plays: Plays,
+    chain: ChainIdentity,
     order: &'static str,
     stop: PrefaultStop,
     requests: Vec<Piece>,
@@ -261,20 +303,25 @@ struct Playing {
     failed: Option<String>,
 }
 
-/// Resolves each of `played`, in order; one whose plan is empty or cannot be resolved is left
-/// out.
-fn resolved(backing: u64, played: &[Played], recorded: Option<&ImageReads>) -> Vec<Playing> {
+/// Resolves at most `budget` bytes of each of `played`, in order; one whose plan is empty or
+/// cannot be resolved is left out.
+fn resolved(
+    backing: u64,
+    played: &[Played],
+    budget: u64,
+    recorded: Option<&ImageReads>,
+) -> Vec<Playing> {
     let mut playing = Vec::with_capacity(played.len());
     for image in played {
-        let (order, reads) = plan_of(recorded, image.image, &image.document);
+        let (order, reads) = plan_of(recorded, image.chain, &image.document);
         let plan = reads.iter().map(|read| (read.offset, read.length));
         let size = image.document.virtual_size;
-        let resolved = pieces_of(plan, size, PLAYED_BYTES, &image.objects, image.map.as_ref());
+        let resolved = pieces_of(plan, size, budget, &image.objects, image.map.as_ref());
         match resolved {
             Ok(resolved) if resolved.pieces.is_empty() => {}
             Ok(resolved) => playing.push(Playing {
-                index: image.index,
-                image: image.image,
+                plays: image.plays,
+                chain: image.chain,
                 order,
                 stop: image.stop.clone(),
                 requests: requests(&resolved.pieces),
@@ -284,21 +331,22 @@ fn resolved(backing: u64, played: &[Played], recorded: Option<&ImageReads>) -> V
                 failed: None,
             }),
             Err(error) => {
-                tracing::warn!(backing, image = image.index, %error, "an image is not played back");
+                tracing::warn!(backing, plays = %image.plays, %error, "a disk or image is not played back");
             }
         }
     }
     playing
 }
 
-/// Plays back `played` on `runtime`: the record that the document `named` holds of each image,
-/// read through `broker`, else the image's own prefetch list. Logs how each ended.
+/// Plays back `played` on `runtime`, at most `budget` bytes of each: the record that the document
+/// `named` holds of each image, read through `broker`, else the chain's own prefetch list. Logs
+/// how each ended.
 pub(super) fn start_playback(
     backing: u64,
     broker: RangeBroker,
     named: Option<ImageReadsRef>,
     copies: Vec<(ObjectName, CopyId)>,
-    played: Vec<Played>,
+    (played, budget): (Vec<Played>, u64),
     runtime: &Handle,
 ) {
     if played.is_empty() {
@@ -313,7 +361,8 @@ pub(super) fn start_playback(
     runtime.spawn(async move {
         let _hold = hold;
         let mut recorded = None;
-        if let Some(named) = &named {
+        let of_images = |image: &Played| matches!(image.plays, Plays::Image(_));
+        if let Some(named) = named.as_ref().filter(|_| played.iter().any(of_images)) {
             match read_document(&broker, named, &copies).await {
                 Ok(reads) => recorded = Some(reads),
                 Err(reason) => tracing::warn!(
@@ -324,11 +373,12 @@ pub(super) fn start_playback(
                 ),
             }
         }
-        let planned =
-            tokio::task::spawn_blocking(move || resolved(backing, &played, recorded.as_ref()));
+        let planned = tokio::task::spawn_blocking(move || {
+            resolved(backing, &played, budget, recorded.as_ref())
+        });
         match planned.await {
             Ok(playing) => play(backing, &broker, playing).await,
-            Err(error) => tracing::warn!(backing, %error, "no image is played back"),
+            Err(error) => tracing::warn!(backing, %error, "nothing is played back"),
         }
     });
 }
@@ -391,40 +441,40 @@ async fn play(backing: u64, broker: &RangeBroker, mut playing: Vec<Playing>) {
 }
 
 impl Playing {
-    /// Logs how the image's playback, which began at `started`, ended.
+    /// Logs how the playback, which began at `started`, ended.
     fn done(&self, backing: u64, started: std::time::Instant) {
         let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let of = self.requests.len();
         match &self.failed {
             None if self.ended < of => tracing::debug!(
                 backing,
-                image = self.index,
+                plays = %self.plays,
                 requests = self.ended,
                 of,
                 took_ms,
-                "an image's playback ended with its device"
+                "a playback ended with its device"
             ),
             None => tracing::info!(
                 backing,
-                image = self.index,
-                chain = %self.image,
+                plays = %self.plays,
+                chain = %self.chain,
                 order = self.order,
                 requests = self.ended,
                 bytes = self.bytes,
                 cut_bytes = self.cut_bytes,
                 took_ms,
-                "an image's playback ended"
+                "a playback ended"
             ),
             Some(reason) => tracing::warn!(
                 backing,
-                image = self.index,
-                chain = %self.image,
+                plays = %self.plays,
+                chain = %self.chain,
                 order = self.order,
                 requests = self.ended,
                 of,
                 %reason,
                 took_ms,
-                "an image's playback stopped: the guest reads the rest"
+                "a playback stopped: the guest reads the rest"
             ),
         }
     }

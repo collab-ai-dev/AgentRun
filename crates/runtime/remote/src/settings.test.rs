@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use agentrun_node_config::NodeConfiguration;
+use agentrun_node_config::{NodeConfiguration, Switch};
 use agentrun_remote_reads::ReadTerms;
 use agentrun_ublk::DeviceShape;
 
@@ -17,6 +17,7 @@ fn the_defaults_of_the_node_file_give_the_design_defaults() {
     assert_eq!(settings.keeper.worker_stall, Duration::from_secs(120));
     assert_eq!(settings.driver.disk, DeviceShape::DEFAULT);
     assert_eq!(settings.driver.reads, ReadTerms::default());
+    assert_eq!(settings.driver.playback_bytes, 1 << 30);
     assert_eq!(
         settings.body_stall_percent,
         agentrun_origin::ClientSettings::default().body_stall_percent
@@ -48,6 +49,16 @@ fn the_threads_the_peer_limits_and_the_identity_come_from_the_node_file() {
         settings.range_identity,
         configuration.node.system_dir.join("range-identity.key")
     );
+
+    let playback = |playback, playback_budget_mib| {
+        let mut configuration = NodeConfiguration::default();
+        configuration.remote_block.playback = playback;
+        configuration.remote_block.playback_budget_mib = playback_budget_mib;
+        let settings = ProcessSettings::from_section(&configuration.remote(), 32);
+        settings.driver.playback_bytes
+    };
+    assert_eq!(playback(Switch::On, 64), 64 << 20);
+    assert_eq!(playback(Switch::Off, 64), 0);
 
     let mut configuration = NodeConfiguration::default();
     configuration.remote.serving_threads = 4;

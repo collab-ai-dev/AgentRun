@@ -77,7 +77,8 @@ pub enum SourceFault {
     /// `404`, `416`, a wrong interval or length, a bad redirect: the source leaves the plan for
     /// the rest of the fetch.
     NotHere,
-    /// A credential still being fetched: no attempt is spent.
+    /// A credential still being fetched, or a peer whose granted reads are all taken: nothing
+    /// was sent, and no attempt is spent.
     NotReady,
     /// `401` or `403`: not retryable; the source leaves the plan.
     Refused,

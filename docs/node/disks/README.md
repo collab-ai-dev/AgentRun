@@ -100,7 +100,8 @@ another shard, and nothing moves between shards.
 | `remote_block.lower_dax` | `auto` | Attach overlay images as DAX pmem |
 | `remote_block.lower_device.max_devices` | 256 | Shared image devices at once |
 | `remote_block.device.worker_stall_secs` | 120 | The hang bound of a backing |
-| `remote_block.playback` | `on` | Play back the prefetch hint of a chain |
+| `remote_block.playback` | `on` | Play back the first reads recorded of a disk, and of its images, where a start founds their devices |
+| `remote_block.playback_budget_mib` | 0 (1 GiB) | The most played back of one disk or image |
 | `capacity.disk.evict_above`, `high_above`, `refuse_above`, `evict_to` | 0.85, 0.90, 0.95, 0.75 | Disk watermarks |
 | `capacity.disk.node_reserve_mib` | operations guide | What the guest volume keeps out of what it sells |
 

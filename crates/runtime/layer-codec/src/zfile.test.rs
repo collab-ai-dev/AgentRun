@@ -645,6 +645,67 @@ mod pooled {
         }
     }
 
+    /// A file whose blocks another reader decodes and keeps while this one waits for a frame.
+    struct Overtaken<'a> {
+        file: &'a [u8],
+        zfile: &'a ZFile,
+        kept: &'a KeptBlocks,
+    }
+
+    impl ByteSource for Overtaken<'_> {
+        type Error = SliceError;
+
+        fn len(&self) -> u64 {
+            self.file.len() as u64
+        }
+
+        fn holds(&self, _: u64, _: u64) -> bool {
+            true
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+            // Its bytes are marked, so a copy of them is no decode of this reader's.
+            for block in [1u64, 2] {
+                let (at, length) = self.zfile.frame_extent(block).unwrap();
+                let key = self.zfile.kept_key(self.kept, block, at, length);
+                let marked = Arc::new(Decoded::from(vec![0xee; 4096]));
+                self.kept.cache().insert(&key, &marked);
+            }
+            self.file.read_exact_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn a_block_that_another_reader_kept_meanwhile_is_not_decoded_again() {
+        let data = data();
+        let file = encode_with(&data, 4096, false);
+        let zfile = ZFile::open(file.as_slice()).unwrap();
+        for held in [false, true] {
+            let kept = KeptBlocks::new(Arc::new(Kept::default()), object(9), 0);
+            let source = Overtaken {
+                file: &file,
+                zfile: &zfile,
+                kept: &kept,
+            };
+            let mut scratch = ReadScratch::new();
+            let mut buf = vec![0u8; 4 * 4096];
+            if held {
+                assert!(
+                    zfile
+                        .read_held_kept(&source, 0, &mut buf, &mut scratch, Some(&kept))
+                        .unwrap()
+                );
+            } else {
+                zfile
+                    .read_at_kept(&source, 0, &mut buf, &mut scratch, &kept)
+                    .unwrap();
+            }
+            assert_eq!(buf[..4096], data[..4096]);
+            assert_eq!(buf[4096..3 * 4096], [0xee; 2 * 4096]);
+            assert_eq!(buf[3 * 4096..], data[3 * 4096..4 * 4096]);
+        }
+    }
+
     #[test]
     fn a_damaged_block_is_never_kept() {
         let data = data();

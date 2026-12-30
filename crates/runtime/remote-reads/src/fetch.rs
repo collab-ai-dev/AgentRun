@@ -246,6 +246,7 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
     let settings = &broker.settings;
     let flight = &job.flight;
     let mut permit = Some(acquire(job).await);
+    flight.grant();
     let mut demand = permit
         .as_ref()
         .is_some_and(|p| p.class() == Some(RequestClass::Demand));
@@ -267,11 +268,12 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
     let mut started: u16 = 0;
     let mut backoff = settings.first_backoff;
     let mut last_reason = String::from("no attempt answered");
-    let mut hedged = false;
     let mut ahead_asked = false;
     let mut passes = 0u32;
     loop {
         passes += 1;
+        // Each pass may hedge once: a pass that failed says nothing of the next one's silence.
+        let mut hedged = false;
         if passes > 1 {
             broker.stats.count(Read::SourceRetries, 1);
         }
@@ -489,7 +491,6 @@ fn start_attempt(
     demand: bool,
     wait: bool,
 ) -> Attempt {
-    job.broker.stats.count(Read::SourceAttempts, 1);
     let slot = slots[index].clone();
     let flight = Arc::clone(&job.flight);
     let object = job.object;
@@ -553,10 +554,12 @@ async fn attempt(
             };
             match place {
                 Some(read) => Some(read),
-                // Past what the provider granted: busy, answered by this node itself.
+                // Past what the provider granted: this node sent it nothing, and spends no
+                // attempt on it.
                 None => {
                     crate::metrics::METRICS.peer_read_failed(true);
-                    return Err(SourceFailure::new(SourceFault::Busy, "no read permit left"));
+                    let reason = "no read of the peer left";
+                    return Err(SourceFailure::new(SourceFault::NotReady, reason));
                 }
             }
         }
@@ -579,6 +582,7 @@ async fn attempt(
             Priority::Background
         },
     };
+    broker.stats.count(Read::SourceAttempts, 1);
     if slot.seeded {
         crate::metrics::METRICS.seeded_read();
     }

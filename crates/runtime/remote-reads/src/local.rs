@@ -1,7 +1,9 @@
 //! Complete local objects: whole object files a node holds, read by extent with no chunk,
 //! flight or cache write.
 //!
-//! One source keeps one descriptor per object while any broker holds it; an object not found is
+//! One source keeps one descriptor per object while any broker holds it: each broker reads
+//! through a [`CompleteDirectory`] of its own, made [`CompleteDirectory::beside`] the others of
+//! the directory, which share what any of them has open. An object not found is
 //! taken as absent for 500 ms, so a fetch of an object the node does not hold costs no `open`. A
 //! file of another size than its object's is not that object. A file whose read failed is let go
 //! and taken as absent for [`FAILED_MEMORY`]: its reads go to the cache and the sources.
@@ -11,13 +13,14 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::CopyId;
 use agentrun_singleflight::FlightGroup;
 use ahash::AHashMap;
+use parking_lot::Mutex;
 
 use crate::cache::ABSENT_MEMORY;
 use crate::object::ObjectRef;
@@ -77,7 +80,7 @@ pub enum Naming {
     OriginCopy,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Slot {
     Open(Arc<File>),
     Absent(Instant),
@@ -99,15 +102,87 @@ impl Slot {
 /// One object's file: its name, size and copy.
 type FileKey = (ObjectName, u64, Option<CopyId>);
 
-/// A directory of complete objects.
+/// The looks a shared table keeps before it first drops those that say nothing any more.
+const LOOKS_KEPT: usize = 256;
+
+/// What the readers of one directory know of its files together: they hold each open file, this
+/// table only finds it.
+#[derive(Debug)]
+struct SharedLooks {
+    looks: Mutex<LookTable>,
+    /// Concurrent first reads of one object, by any of the readers, open its file once.
+    opening: FlightGroup<FileKey, Result<Slot, io::ErrorKind>>,
+}
+
+#[derive(Debug)]
+struct LookTable {
+    looks: AHashMap<FileKey, Look>,
+    /// The number of looks at which those that say nothing any more go.
+    purge_at: usize,
+}
+
+/// What a look for one file found.
+#[derive(Debug)]
+enum Look {
+    Open(Weak<File>),
+    Absent(Instant),
+}
+
+impl Look {
+    fn slot(&self) -> Option<Slot> {
+        let slot = match self {
+            Look::Open(file) => return file.upgrade().map(Slot::Open),
+            Look::Absent(at) => Slot::Absent(*at),
+        };
+        slot.absent().then_some(slot)
+    }
+}
+
+impl SharedLooks {
+    fn new() -> Self {
+        SharedLooks {
+            looks: Mutex::new(LookTable {
+                looks: AHashMap::new(),
+                purge_at: LOOKS_KEPT,
+            }),
+            opening: FlightGroup::new(),
+        }
+    }
+
+    /// What is known of the file `key` now: open for a reader, or not here a moment ago.
+    fn known(&self, key: &FileKey) -> Option<Slot> {
+        self.looks.lock().looks.get(key).and_then(Look::slot)
+    }
+
+    fn found(&self, key: FileKey, slot: &Slot) {
+        let look = match slot {
+            Slot::Open(file) => Look::Open(Arc::downgrade(file)),
+            Slot::Absent(at) => Look::Absent(*at),
+            // Its reader alone passes it over: another may find a good file in its place.
+            Slot::Failed(_) => return,
+        };
+        let mut table = self.looks.lock();
+        table.looks.insert(key, look);
+        if table.looks.len() >= table.purge_at {
+            table.looks.retain(|_, look| look.slot().is_some());
+            table.purge_at = (table.looks.len() * 2).max(LOOKS_KEPT);
+        }
+    }
+
+    /// Nobody finds `key`'s open file here any more; who has it open keeps it.
+    fn forget(&self, key: &FileKey) {
+        self.looks.lock().looks.remove(key);
+    }
+}
+
+/// A directory of complete objects, as one broker reads it.
 #[derive(Debug)]
 pub struct CompleteDirectory {
     root: PathBuf,
     naming: Naming,
     /// Every read takes it shared; only an open or a close writes.
     open: RwLock<AHashMap<FileKey, Slot>>,
-    /// Concurrent first reads of one object open its file once.
-    opening: FlightGroup<FileKey, Result<Option<Arc<File>>, io::ErrorKind>>,
+    shared: Arc<SharedLooks>,
 }
 
 impl CompleteDirectory {
@@ -117,7 +192,18 @@ impl CompleteDirectory {
             root: root.to_path_buf(),
             naming,
             open: RwLock::new(AHashMap::new()),
-            opening: FlightGroup::new(),
+            shared: Arc::new(SharedLooks::new()),
+        }
+    }
+
+    /// The same directory for another reader: it holds the files it reads itself, and a file
+    /// that another reader has open is one descriptor for both.
+    pub fn beside(&self) -> Self {
+        CompleteDirectory {
+            root: self.root.clone(),
+            naming: self.naming,
+            open: RwLock::new(AHashMap::new()),
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -157,32 +243,44 @@ impl CompleteDirectory {
             Some(slot) if slot.absent() => return Ok(None),
             _ => {}
         }
-        self.opening
-            .run_blocking(key, || self.open_file(object, key).map_err(|e| e.kind()))
-            .map_err(io::Error::from)
-    }
-
-    fn open_file(&self, object: &ObjectRef, key: FileKey) -> io::Result<Option<Arc<File>>> {
         let Some(path) = self.path_of(object) else {
             return Ok(None);
         };
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.write_open().insert(key, Slot::Absent(Instant::now()));
-                return Ok(None);
+        let looked = || {
+            // Whoever asked just before may have looked already.
+            if let Some(slot) = self.shared.known(&key) {
+                return Ok(slot);
             }
-            Err(error) => return Err(error),
+            let slot = look_for(&path, object.size).map_err(|error| error.kind())?;
+            self.shared.found(key, &slot);
+            Ok(slot)
         };
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() != object.size {
-            self.write_open().insert(key, Slot::Absent(Instant::now()));
-            return Ok(None);
-        }
-        let file = Arc::new(file);
-        self.write_open().insert(key, Slot::Open(Arc::clone(&file)));
-        Ok(Some(file))
+        let slot = match self.shared.known(&key) {
+            Some(slot) => slot,
+            None => self.shared.opening.run_blocking(key, looked)?,
+        };
+        self.write_open().insert(key, slot.clone());
+        Ok(match slot {
+            Slot::Open(file) => Some(file),
+            Slot::Absent(_) | Slot::Failed(_) => None,
+        })
     }
+}
+
+/// Opens the file at `path`, which is absent where it is no file of `size` bytes.
+fn look_for(path: &Path, size: u64) -> io::Result<Slot> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Slot::Absent(Instant::now()));
+        }
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != size {
+        return Ok(Slot::Absent(Instant::now()));
+    }
+    Ok(Slot::Open(Arc::new(file)))
 }
 
 impl CompleteObjects for CompleteDirectory {
@@ -242,6 +340,7 @@ impl CompleteObjects for CompleteDirectory {
 
     fn retire(&self, object: &ObjectRef) {
         let key = (object.name, object.size, object.copy);
+        self.shared.forget(&key);
         self.write_open().insert(key, Slot::Failed(Instant::now()));
     }
 }

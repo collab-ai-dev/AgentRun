@@ -8,8 +8,8 @@
 //! guests joined wakes each of them once, and not once for each frame.
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -150,6 +150,8 @@ pub struct Flight {
     /// its urgent lane.
     start_waits: AtomicU8,
     guests: AtomicUsize,
+    /// When its fetch got its first place on the wire: its deadline counts from here.
+    granted: OnceLock<tokio::time::Instant>,
     /// A window asked ahead of a stream, by the stream's window size in chunks.
     ahead: Option<u64>,
     /// The broker whose sources fetch it.
@@ -194,6 +196,7 @@ impl Flight {
             demand: AtomicBool::new(demand),
             start_waits: AtomicU8::new(0),
             guests: AtomicUsize::new(0),
+            granted: OnceLock::new(),
             ahead,
             owner: 0,
             budget: Mutex::new(None),
@@ -217,6 +220,16 @@ impl Flight {
     pub(crate) fn counting_into(mut self, metrics: &'static EngineMetrics) -> Self {
         self.state.get_mut().buffers.metrics = metrics;
         self
+    }
+
+    /// Its fetch has a place on the wire; only the first one counts.
+    pub(crate) fn grant(&self) {
+        self.granted.get_or_init(tokio::time::Instant::now);
+    }
+
+    /// When its fetch got its first place on the wire.
+    pub(crate) fn granted(&self) -> Option<tokio::time::Instant> {
+        self.granted.get().copied()
     }
 
     /// The flight's ID, unique in its engine.
