@@ -41,6 +41,7 @@ pub mod stop;
 pub mod timeouts;
 pub mod validate;
 pub mod vmm_log;
+mod write_back;
 
 pub use agentrun_error::Disposition;
 pub use boot_line::{BootLine, GuestFamily, GuestNetwork, KernelFeatures};
@@ -59,3 +60,4 @@ pub use exit::{ExitSignal, ExitStatus, ExitWatch};
 pub use slot_source::{PooledSlot, SlotSource};
 pub use steps::{StartStep, StartSteps, StepLaps};
 pub use stop::{RESUME_TRIES, resume_after_stop};
+pub use write_back::write_back;

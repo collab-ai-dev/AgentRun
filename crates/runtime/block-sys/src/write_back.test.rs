@@ -37,25 +37,3 @@ fn the_write_of_a_file_begins_and_its_bytes_are_those_that_were_written() {
     #[cfg(not(target_os = "linux"))]
     assert!(!begun);
 }
-
-#[test]
-fn a_written_back_file_reads_as_it_was_written() {
-    let root = extent_scratch_root().unwrap_or_else(|_| std::env::temp_dir());
-    let dir = tempfile::tempdir_in(root).unwrap();
-    let path = dir.path().join("capture");
-    let file = std::fs::File::create_new(&path).unwrap();
-    let bytes = vec![0x5a; 3 << 20];
-    file.write_all_at(&bytes, 1 << 20).unwrap();
-    // A descriptor that only reads will do.
-    write_back(&std::fs::File::open(&path).unwrap()).unwrap();
-    let found = std::fs::read(&path).unwrap();
-    assert_eq!(found[1 << 20..], bytes);
-    // Linux only: its extents, asked for as they are, wait for no block.
-    #[cfg(target_os = "linux")]
-    if let Ok(extents) = crate::FileMapping::extents(&file, 0..4 << 20) {
-        assert!(
-            extents.iter().all(|extent| !extent.unwritten),
-            "{extents:?}"
-        );
-    }
-}

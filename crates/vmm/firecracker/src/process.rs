@@ -124,7 +124,7 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
 
     /// Puts what the page cache holds of `file` alone on the disk, and waits for it.
     fn write_back(&self, file: &File) -> io::Result<()> {
-        agentrun_block_sys::write_back(file).map_err(io::Error::other)
+        agentrun_vmm_driver::write_back(file)
     }
 
     /// The leaf's `memory.current`.
