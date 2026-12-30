@@ -22,7 +22,7 @@ use agentrun_artifact_format::{
     GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE, PageRun, Region,
     VmmIdentity,
 };
-use agentrun_block_sys::DataExtents;
+use agentrun_block_sys::{DataExtents, FileMapping};
 use agentrun_chains::{ChainReader, DiskChain};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest};
 use agentrun_layer_codec::{ByteSource as _, ReadScratch, ZFILE_RECORD_BYTES, ZFile, ZFileEncoder};
@@ -219,9 +219,13 @@ impl Pages<'_> {
     /// The runs worth reading of an image of `size` bytes; `path` names the source in an error.
     fn runs<'b>(&'b self, size: u64, path: &'b Path) -> Runs<'b> {
         match self {
-            Pages::Image(image) | Pages::File(image) => Box::new(
-                DataExtents::new(image, 0..size).map(move |run| run.context(ExtentsSnafu { path })),
-            ),
+            // A guest writes its pages at random: tens of thousands of runs of one page.
+            Pages::Image(image) | Pages::File(image) => {
+                match FileMapping::data(image, 0..size).context(ExtentsSnafu { path }) {
+                    Ok(runs) => Box::new(runs.into_iter().map(Ok)),
+                    Err(error) => Box::new(std::iter::once(Err(error))),
+                }
+            }
             Pages::Named { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
             Pages::Chain { runs, .. } | Pages::Over { runs, .. } => {
                 Box::new(runs.iter().cloned().map(Ok))
@@ -428,8 +432,8 @@ pub fn encode_lineage(
     // The pages worth reading: the base's data and every page a layer owns.
     let mut read = vec![0u64; pages.div_ceil(64) as usize];
     let mut mark = |page: u64| set(&mut read, page);
-    for run in DataExtents::new(&base, 0..pages * PAGE_SIZE) {
-        let run = run.context(ExtentsSnafu { path: seed.image })?;
+    let data = FileMapping::data(&base, 0..pages * PAGE_SIZE);
+    for run in data.context(ExtentsSnafu { path: seed.image })? {
         (run.start / PAGE_SIZE..run.end.div_ceil(PAGE_SIZE).min(pages)).for_each(&mut mark);
     }
     let mut position = 0;

@@ -18,7 +18,7 @@ use agentrun_artifact_format::{
     BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, Frozen,
     MAX_DISK_PREFETCH, MAX_INLINE_BOOTSTRAP_BYTES, MAX_LAYERS, ObjectName, RootRole,
 };
-use agentrun_block_sys::DataExtents;
+use agentrun_block_sys::FileMapping;
 use agentrun_chains::DiskChain;
 use agentrun_cow::PositionalIo;
 use agentrun_cow::delta::{BLOCK, DeltaHeader, Ownership, OwnershipMap, ParentKind};
@@ -586,8 +586,7 @@ fn feed_image(
 ) -> Result<()> {
     let mut buf = vec![0u8; PIECE as usize];
     let mut next = 0u64;
-    for run in DataExtents::new(file, 0..size) {
-        let run = run.context(ExtentsSnafu { path })?;
+    for run in FileMapping::data(file, 0..size).context(ExtentsSnafu { path })? {
         let start = (run.start / BLOCK * BLOCK).max(next);
         let end = run.end.next_multiple_of(BLOCK).min(size);
         let mut at = start;
