@@ -289,6 +289,8 @@ pub(crate) struct MemorySource {
     copy: Option<CopyId>,
     /// The copy each request named, in order.
     pub copies: Mutex<Vec<Option<CopyId>>>,
+    /// While set, a fetch never answers, as an origin that hangs.
+    pub stalled: std::sync::atomic::AtomicBool,
 }
 
 impl MemorySource {
@@ -353,6 +355,9 @@ impl RemoteSource for MemorySource {
         Box::pin(async move {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             self.copies.lock().push(request.object.copy);
+            if self.stalled.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if let Some(copy) = self.copy
                 && request.object.copy != Some(copy)
             {

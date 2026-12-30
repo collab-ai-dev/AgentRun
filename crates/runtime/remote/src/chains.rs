@@ -398,8 +398,12 @@ pub struct WaitingReads {
 
 impl WaitingReads {
     /// Warms every range `lacking` names, at once, as a guest's reads; answers the flights whose
-    /// bytes they waited for, or `None` where a warm did not land.
-    async fn warm(&self, lacking: &[(u8, std::ops::Range<u64>)]) -> Option<Delivered> {
+    /// bytes they waited for, `None` where a range is of a layer with no object to warm, or the
+    /// error of the first warm that failed, the others then stopped.
+    async fn warm(
+        &self,
+        lacking: &[(u8, std::ops::Range<u64>)],
+    ) -> std::result::Result<Option<Delivered>, BoxError> {
         if let [(position, range)] = lacking {
             return warm_one(self.broker.clone(), self.object(*position), range.clone()).await;
         }
@@ -413,13 +417,24 @@ impl WaitingReads {
         }
         let mut delivered = Some(Delivered::default());
         while let Some(warm) = warms.join_next().await {
-            match (warm, delivered.as_mut()) {
-                (Ok(Some(warmed)), Some(all)) => all.join(warmed),
-                // A warm that did not land: the others' bytes are let go at once.
-                _ => delivered = None,
+            match warm {
+                Ok(Ok(Some(warmed))) => {
+                    if let Some(all) = delivered.as_mut() {
+                        all.join(warmed);
+                    }
+                }
+                // No object to warm: the others' bytes are let go at once.
+                Ok(Ok(None)) => delivered = None,
+                Ok(Err(error)) => return Err(error),
+                Err(error) => {
+                    return Err(BoxError::new(RemoteError::refused(
+                        format!("a device read's warm ended its task: {error}"),
+                        true,
+                    )));
+                }
             }
         }
-        delivered
+        Ok(delivered)
     }
 
     /// The object of the layer at `position`.
@@ -429,17 +444,20 @@ impl WaitingReads {
 }
 
 /// Warms `range` of `object` through `broker` as a guest's read; answers the flights whose bytes
-/// it waited for, or `None` where it did not land.
+/// it waited for, `None` where there is no object to warm, or the warm's error.
 async fn warm_one(
     broker: RangeBroker,
     object: Option<ObjectRef>,
     range: std::ops::Range<u64>,
-) -> Option<Delivered> {
-    let object = object?;
+) -> std::result::Result<Option<Delivered>, BoxError> {
+    let Some(object) = object else {
+        return Ok(None);
+    };
     broker
         .warm_guest(&object, range.start, range.end.saturating_sub(range.start))
         .await
-        .ok()
+        .map(Some)
+        .map_err(BoxError::new)
 }
 
 /// A disk chain as a read-only block device's backing.
@@ -496,6 +514,13 @@ pub(crate) async fn room_until(
         .ok()
 }
 
+/// What a read answers that its warm or its wait for a waiting-read permit took past its
+/// deadline, counted.
+pub(crate) fn past_deadline(what: &'static str) -> BoxError {
+    METRICS.device_reads_past_deadline_total.inc();
+    BoxError::new(RemoteError::refused(what, true))
+}
+
 /// What a read answers that did not get its room by its deadline, counted.
 pub(crate) fn out_of_room() -> BoxError {
     METRICS.device_reads_out_of_room_total.inc();
@@ -511,8 +536,11 @@ pub(crate) fn out_of_room() -> BoxError {
 /// warms waited for (whether or not their runs are in the sparse cache yet), decoded on this
 /// worker into a buffer made only once they are here. Where warmed bytes went before the read
 /// took them (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`]
-/// times; then the read that may block runs on a blocking thread under a waiting-read permit.
-/// The room goes back once the answer is handed to the ring thread.
+/// times, and then fails. A warm that fails fails the read with its reason; the warms and the
+/// wait for a permit keep to the read's one deadline. Only a read that lacks nothing and still
+/// declines (bytes out of the page cache, a frame that failed its check), or one of a layer
+/// with no object to warm, runs as the read that may block, on a blocking thread under a
+/// waiting-read permit. The room goes back once the answer is handed to the ring thread.
 async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     reader: Arc<ChainReader<S>>,
     waiting: Arc<WaitingReads>,
@@ -528,10 +556,31 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
         return;
     };
     // The buffer is made once the bytes are here: a read that waits for the origin holds none.
+    // The room and the read's mark go back as the task returns, after its answer is handed.
     let mut buf = Vec::new();
-    for _ in 0..=WARM_AGAIN {
-        let Some(mut delivered) = waiting.warm(&lacking).await else {
-            break;
+    let mut tries = 0;
+    loop {
+        if tries > WARM_AGAIN {
+            let error = RemoteError::refused(
+                "the bytes a device read warmed went before it read them, each time",
+                true,
+            );
+            done.finish(buf, Err(BoxError::new(error)));
+            return;
+        }
+        tries += 1;
+        let mut delivered = match tokio::time::timeout_at(deadline, waiting.warm(&lacking)).await {
+            Ok(Ok(Some(delivered))) => delivered,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                done.finish(buf, Err(error));
+                return;
+            }
+            Err(_) => {
+                let error = past_deadline("a device read's fetch did not end by its deadline");
+                done.finish(buf, Err(error));
+                return;
+            }
         };
         if buf.len() != length {
             buf = done.buffer(length);
@@ -548,8 +597,6 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
         match read {
             Ok(true) => {
                 done.finish(buf, Ok(()));
-                drop(held);
-                drop(counted);
                 return;
             }
             // Warmed bytes went before the read took them, or a read of them would wait; a read
@@ -564,33 +611,33 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
             }
             Err(error) => {
                 done.finish(buf, Err(error));
-                drop(held);
-                drop(counted);
                 return;
             }
         }
     }
-    // A chain the broker cannot warm, or bytes that went again: the read that may block, which
-    // also fetches again a frame that failed its check. It is a read the kernel would make wait:
-    // a blocking thread under one of the waiting-read permits, the read waiting for its permit as
-    // this task. Its looks into the sparse cache run on that thread, so it never waits for a
-    // second permit.
+    // A layer with no object to warm, or a read that lacks nothing and declines: the read that
+    // may block, which also fetches again a frame that failed its check. It is a read the kernel
+    // would make wait: a blocking thread under one of the waiting-read permits, the read waiting
+    // for its permit as this task until its deadline (a read still waiting then is dropped,
+    // which answers `EIO`). Its looks into the sparse cache run on that thread, so it never waits
+    // for a second permit.
     if buf.len() != length {
         buf = done.buffer(length);
     }
     let lane = waiting.broker.engine().waiting_reads().clone();
-    let _ = lane
-        .run(&waiting.blocking, move || {
-            let read = SCRATCH.with(|scratch| {
-                reader
-                    .read(offset, &mut buf, &mut scratch.borrow_mut())
-                    .map_err(BoxError::new)
-            });
-            done.finish(buf, read);
-            drop(held);
-            drop(counted);
-        })
-        .await;
+    let read = lane.run(&waiting.blocking, move || {
+        let read = SCRATCH.with(|scratch| {
+            reader
+                .read(offset, &mut buf, &mut scratch.borrow_mut())
+                .map_err(BoxError::new)
+        });
+        done.finish(buf, read);
+        drop(held);
+        drop(counted);
+    });
+    if tokio::time::timeout_at(deadline, read).await.is_err() {
+        let _ = past_deadline("a device read waited for a waiting-read permit until its deadline");
+    }
 }
 
 impl<S: ByteSource + Send + Sync + 'static> agentrun_ublk::BlockBacking for ChainBacking<S> {

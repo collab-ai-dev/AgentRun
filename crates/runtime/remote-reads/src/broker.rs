@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -29,7 +30,6 @@ use agentrun_artifact_format::{ChunkRecord, ObjectName};
 use agentrun_layer_codec::Encoded;
 use ahash::AHashMap;
 use parking_lot::Mutex;
-use snafu::ResultExt;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::time::Instant;
 
@@ -38,7 +38,7 @@ use crate::delivered::{self, Delivered};
 use crate::discovery::Holder;
 use crate::engine::Engine;
 use crate::error::{
-    ConfigSnafu, DeadlineExceededSnafu, LocalSnafu, OnRuntimeThreadSnafu, OutOfRangeSnafu, Result,
+    ConfigSnafu, DeadlineExceededSnafu, OnRuntimeThreadSnafu, OutOfRangeSnafu, Result,
     RuntimeGoneSnafu, UnavailableSnafu,
 };
 use crate::fetch::{self, FetchJob};
@@ -218,6 +218,8 @@ pub struct ReadStats {
     pub faulted_bytes: AtomicU64,
     pub fetched_bytes: AtomicU64,
     pub local_reads: AtomicU64,
+    pub local_read_errors: AtomicU64,
+    pub local_damaged: AtomicU64,
     pub cache_hit_chunks: AtomicU64,
     pub cache_miss_chunks: AtomicU64,
     pub cache_corrupt_chunks: AtomicU64,
@@ -240,6 +242,8 @@ pub struct ReadStatsSnapshot {
     pub faulted_bytes: u64,
     pub fetched_bytes: u64,
     pub local_reads: u64,
+    pub local_read_errors: u64,
+    pub local_damaged: u64,
     pub cache_hit_chunks: u64,
     pub cache_miss_chunks: u64,
     pub cache_corrupt_chunks: u64,
@@ -263,6 +267,8 @@ impl ReadStatsSnapshot {
             faulted_bytes: self.faulted_bytes + other.faulted_bytes,
             fetched_bytes: self.fetched_bytes + other.fetched_bytes,
             local_reads: self.local_reads + other.local_reads,
+            local_read_errors: self.local_read_errors + other.local_read_errors,
+            local_damaged: self.local_damaged + other.local_damaged,
             cache_hit_chunks: self.cache_hit_chunks + other.cache_hit_chunks,
             cache_miss_chunks: self.cache_miss_chunks + other.cache_miss_chunks,
             cache_corrupt_chunks: self.cache_corrupt_chunks + other.cache_corrupt_chunks,
@@ -295,6 +301,8 @@ impl ReadStats {
             Read::FaultedBytes => &self.faulted_bytes,
             Read::FetchedBytes => &self.fetched_bytes,
             Read::LocalReads => &self.local_reads,
+            Read::LocalReadErrors => &self.local_read_errors,
+            Read::LocalDamaged => &self.local_damaged,
             Read::CacheHitChunks => &self.cache_hit_chunks,
             Read::CacheMissChunks => &self.cache_miss_chunks,
             Read::CacheCorruptChunks => &self.cache_corrupt_chunks,
@@ -329,6 +337,8 @@ impl ReadStats {
             faulted_bytes: get(&self.faulted_bytes),
             fetched_bytes: get(&self.fetched_bytes),
             local_reads: get(&self.local_reads),
+            local_read_errors: get(&self.local_read_errors),
+            local_damaged: get(&self.local_damaged),
             cache_hit_chunks: get(&self.cache_hit_chunks),
             cache_miss_chunks: get(&self.cache_miss_chunks),
             cache_corrupt_chunks: get(&self.cache_corrupt_chunks),
@@ -748,6 +758,7 @@ impl RangeBroker {
         }
         let span = object.chunk_span(offset, length);
         self.inner.stats.count(Read::Withdrawals, 1);
+        self.inner.retire_withdrawn(object);
         self.inner.clear_cache(object, span.clone());
         let writing = self.inner.withdraw_flights(object, &span);
         if !writing.is_empty() {
@@ -784,13 +795,15 @@ impl RangeBroker {
         }
     }
 
-    /// Withdraws chunks whose bytes failed their format's check: a flight whose write has not
-    /// begun leaves the table and its run is never written; one whose write runs is waited for;
-    /// the chunks are cleared from the cache before and after that wait, each clear on a
-    /// blocking thread under a waiting-read permit.
+    /// Withdraws chunks whose bytes failed their format's check: a complete store that holds the
+    /// object open lets its file go for a while (the bytes came from it); a flight whose write
+    /// has not begun leaves the table and its run is never written; one whose write runs is
+    /// waited for; the chunks are cleared from the cache before and after that wait, each clear
+    /// on a blocking thread under a waiting-read permit.
     pub async fn withdraw(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
         let span = object.chunk_span(offset, length);
         self.inner.stats.count(Read::Withdrawals, 1);
+        self.inner.retire_withdrawn(object);
         self.inner.clear_waiting(object, span.clone()).await?;
         let writing = self.inner.withdraw_flights(object, &span);
         for flight in writing {
@@ -801,6 +814,45 @@ impl RangeBroker {
 }
 
 impl BrokerInner {
+    /// Counts a failed read of `object`'s copy in `complete`, which lets the copy go, and logs
+    /// the first such read and each one that doubles the process's count.
+    fn local_failed(&self, complete: &dyn CompleteObjects, object: &ObjectRef, error: &io::Error) {
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        self.stats.count(Read::LocalReadErrors, 1);
+        complete.retire(object);
+        let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        if failed.is_power_of_two() {
+            tracing::warn!(
+                object = %object.name,
+                %error,
+                failed,
+                "a read of a complete local object failed; the cache and the sources answer it"
+            );
+        }
+    }
+
+    /// Lets go of the file of each complete store that holds `object` open: a span withdrawn of
+    /// it was answered from that file, which every read asks first, and failed its format's
+    /// check. The read again goes to the cache and the sources.
+    fn retire_withdrawn(&self, object: &ObjectRef) {
+        static DAMAGED: AtomicU64 = AtomicU64::new(0);
+        for complete in &self.complete {
+            if !complete.holds_now(object) {
+                continue;
+            }
+            complete.retire(object);
+            self.stats.count(Read::LocalDamaged, 1);
+            let damaged = DAMAGED.fetch_add(1, Ordering::Relaxed) + 1;
+            if damaged.is_power_of_two() {
+                tracing::warn!(
+                    object = %object.name,
+                    damaged,
+                    "a span of a complete local object failed its check; the cache and the sources answer it"
+                );
+            }
+        }
+    }
+
     /// The object's entry: the first makes the broker a holder of the object's cache entry, which
     /// it lets go when it is dropped.
     pub(crate) fn entry(&self, name: &ObjectName) -> Arc<ObjectEntry> {
@@ -891,14 +943,15 @@ impl BrokerInner {
         }
         self.stats.count(Read::FaultedBytes, length);
         for complete in &self.complete {
-            let found = complete
-                .read(object, offset, buf)
-                .with_context(|_| LocalSnafu {
-                    object: object.name.to_string(),
-                })?;
-            if found {
-                self.stats.count(Read::LocalReads, 1);
-                return Ok(None);
+            // An error of a local copy is no answer: the read goes on to the cache and the
+            // sources, which hold the same bytes.
+            match complete.read(object, offset, buf) {
+                Ok(true) => {
+                    self.stats.count(Read::LocalReads, 1);
+                    return Ok(None);
+                }
+                Ok(false) => {}
+                Err(error) => self.local_failed(complete.as_ref(), object, &error),
             }
         }
         let span = object.chunk_span(offset, length);
@@ -1059,15 +1112,14 @@ impl BrokerInner {
         // Only files and entries open now, read without waiting: nothing here opens a file or
         // waits on the disk.
         for complete in &self.complete {
-            let found = complete
-                .read_now(object, offset, buf)
-                .with_context(|_| LocalSnafu {
-                    object: object.name.to_string(),
-                })?;
-            if found {
-                self.stats.count(Read::FaultedBytes, length);
-                self.stats.count(Read::LocalReads, 1);
-                return Ok(true);
+            match complete.read_now(object, offset, buf) {
+                Ok(true) => {
+                    self.stats.count(Read::FaultedBytes, length);
+                    self.stats.count(Read::LocalReads, 1);
+                    return Ok(true);
+                }
+                Ok(false) => {}
+                Err(error) => self.local_failed(complete.as_ref(), object, &error),
             }
         }
         let delivered = delivered::served(&object.name, |flights| {

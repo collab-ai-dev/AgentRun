@@ -883,6 +883,128 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
     assert_eq!(opened(), 1);
 }
 
+/// A served disk's read whose fetch fails or hangs is answered within its one deadline with
+/// the fetch's failure, and never runs the read that may block (which would fetch again under a
+/// waiting-read permit, with a deadline of its own).
+#[test]
+fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_permit() {
+    use agentrun_remote_reads::{
+        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
+        RangeBroker, ReadKind, RemoteSource, SparseCache,
+    };
+    use agentrun_ublk::{Detached, Handed};
+    use std::sync::atomic::Ordering;
+
+    let serving = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let reads = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = vec![0u8; 4 << 20];
+    for (index, block) in data.chunks_mut(4096).enumerate() {
+        block.fill((index % 251) as u8 + 1);
+    }
+    let mut lower = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    lower.data(0, &data).unwrap();
+    let lower = lower.finish().unwrap().0;
+    let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
+    let object = ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
+    let origin = crate::testkit::MemorySource::with(objects);
+    let cache: Arc<dyn ChunkStore> =
+        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let deadline = std::time::Duration::from_secs(1);
+    let broker = {
+        let _entered = serving.enter();
+        RangeBroker::new(
+            Engine::new(EngineSettings::default()),
+            BrokerConfig {
+                settings: BrokerSettings {
+                    kind: BrokerKind::Disk,
+                    readahead: false,
+                    guest_deadline: deadline,
+                    ..BrokerSettings::default()
+                },
+                complete: Vec::new(),
+                cache: Some(cache),
+                sources: vec![Arc::clone(&origin) as Arc<dyn RemoteSource>],
+                peers: None,
+            },
+            serving.handle().clone(),
+        )
+        .unwrap()
+    };
+    let blocking = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_, reader) = super::open_disk_kept_with(
+        &text,
+        None,
+        |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
+        |object| Blocking {
+            inner: broker.byte_source(object, ReadKind::Guest),
+            reads: Arc::clone(&blocking),
+        },
+    )
+    .unwrap();
+    let backing = super::ChainBacking::waiting(
+        reader,
+        super::WaitingReads {
+            broker: broker.clone(),
+            objects: vec![object],
+            runtime: reads.handle().clone(),
+            room: ByteRoom::new(256 << 20),
+            blocking: serving.handle().clone(),
+            kind: crate::metrics::WaitingKind::Disk,
+        },
+    );
+    let blocked = blocking.load(Ordering::SeqCst);
+    let read_at = |offset: u64| {
+        let (answered, answers) = std::sync::mpsc::channel();
+        let done = Detached::new(move |_, read| {
+            let _ = answered.send(read.is_ok());
+        });
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            agentrun_ublk::BlockBacking::read_detached(&backing, offset, 4096, done),
+            Handed::Started
+        ));
+        let read = answers
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the read is answered");
+        (read, started.elapsed())
+    };
+    // An origin that hangs: the read fails by its deadline.
+    origin.stalled.store(true, Ordering::SeqCst);
+    let (read, took) = read_at((2 << 20) + 5 * 4096);
+    assert!(!read, "a read with no bytes fails");
+    assert!(
+        took < deadline + std::time::Duration::from_millis(700),
+        "one deadline, not two: {took:?}"
+    );
+    // An origin that has lost the object: the read fails at once.
+    origin.stalled.store(false, Ordering::SeqCst);
+    let held = origin.take_away(&object.name).unwrap();
+    let (read, took) = read_at((3 << 20) + 9 * 4096);
+    assert!(!read);
+    assert!(
+        took < deadline + std::time::Duration::from_millis(700),
+        "{took:?}"
+    );
+    assert_eq!(
+        blocking.load(Ordering::SeqCst),
+        blocked,
+        "no read that may block ran"
+    );
+    // The origin back: the read is answered.
+    origin.give_back(object.name, held);
+    let (read, _) = read_at((3 << 20) + 9 * 4096);
+    assert!(read);
+}
+
 #[test]
 fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread() {
     use agentrun_remote_reads::{

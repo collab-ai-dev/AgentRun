@@ -3,7 +3,8 @@
 //!
 //! One source keeps one descriptor per object while any broker holds it; an object not found is
 //! taken as absent for 500 ms, so a fetch of an object the node does not hold costs no `open`. A
-//! file of another size than its object's is not that object.
+//! file of another size than its object's is not that object. A file whose read failed is let go
+//! and taken as absent for [`FAILED_MEMORY`]: its reads go to the cache and the sources.
 
 use std::fmt;
 use std::fs::File;
@@ -11,7 +12,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::CopyId;
@@ -20,6 +21,9 @@ use ahash::AHashMap;
 
 use crate::cache::ABSENT_MEMORY;
 use crate::object::ObjectRef;
+
+/// How long a file whose read failed is taken as absent before it is opened again.
+pub const FAILED_MEMORY: Duration = Duration::from_secs(600);
 
 /// A store of complete objects.
 pub trait CompleteObjects: Send + Sync + fmt::Debug {
@@ -33,6 +37,12 @@ pub trait CompleteObjects: Send + Sync + fmt::Debug {
     fn read_now(&self, object: &ObjectRef, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
         let _ = (object, offset, buf);
         Ok(false)
+    }
+
+    /// Lets go of `object`'s file, whose read failed: the store does not hold it for
+    /// [`FAILED_MEMORY`]. The default lets go of nothing.
+    fn retire(&self, object: &ObjectRef) {
+        let _ = object;
     }
 
     /// Whether the store holds `object` whole: no byte is read.
@@ -71,6 +81,19 @@ pub enum Naming {
 enum Slot {
     Open(Arc<File>),
     Absent(Instant),
+    /// A read of its file failed at this time.
+    Failed(Instant),
+}
+
+impl Slot {
+    /// Whether the slot still answers that the object is not here.
+    fn absent(&self) -> bool {
+        match self {
+            Slot::Open(_) => false,
+            Slot::Absent(at) => at.elapsed() < ABSENT_MEMORY,
+            Slot::Failed(at) => at.elapsed() < FAILED_MEMORY,
+        }
+    }
 }
 
 /// One object's file: its name, size and copy.
@@ -131,7 +154,7 @@ impl CompleteDirectory {
             .get(&key)
         {
             Some(Slot::Open(file)) => return Ok(Some(Arc::clone(file))),
-            Some(Slot::Absent(at)) if at.elapsed() < ABSENT_MEMORY => return Ok(None),
+            Some(slot) if slot.absent() => return Ok(None),
             _ => {}
         }
         self.opening
@@ -212,9 +235,14 @@ impl CompleteObjects for CompleteDirectory {
             .get(&key)
         {
             Some(Slot::Open(_)) => Some(true),
-            Some(Slot::Absent(at)) if at.elapsed() < ABSENT_MEMORY => Some(false),
+            Some(slot) if slot.absent() => Some(false),
             _ => None,
         }
+    }
+
+    fn retire(&self, object: &ObjectRef) {
+        let key = (object.name, object.size, object.copy);
+        self.write_open().insert(key, Slot::Failed(Instant::now()));
     }
 }
 

@@ -1017,6 +1017,87 @@ async fn a_complete_local_object_is_read_with_no_fetch() {
     assert_eq!(rig.broker.stats().local_reads, 1);
 }
 
+/// A complete store whose read fails.
+#[derive(Debug, Default)]
+struct Unreadable {
+    retired: AtomicU64,
+}
+
+impl CompleteObjects for Unreadable {
+    fn read(&self, _: &ObjectRef, _: u64, _: &mut [u8]) -> std::io::Result<bool> {
+        if self.retired.load(Ordering::SeqCst) > 0 {
+            return Ok(false);
+        }
+        Err(std::io::Error::other("a bad sector"))
+    }
+
+    fn retire(&self, _: &ObjectRef) {
+        self.retired.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_complete_local_object_that_cannot_be_read_is_read_from_the_sources() {
+    let o = object(23, 4 * K);
+    let data = pattern(4 * K as usize, 23);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let unreadable = Arc::new(Unreadable::default());
+    let rig = rig_with(
+        BrokerSettings::default(),
+        EngineSettings::default(),
+        vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+        None,
+        vec![Arc::clone(&unreadable) as Arc<dyn CompleteObjects>],
+    );
+    for _ in 0..2 {
+        let got = read(&rig.broker, &o, 100, 5000, ReadKind::Guest)
+            .await
+            .unwrap();
+        assert_eq!(got, &data[100..5100]);
+    }
+    let stats = rig.broker.stats();
+    assert_eq!(
+        stats.local_read_errors, 1,
+        "the file is let go at its first error"
+    );
+    assert_eq!(stats.local_reads, 0);
+    assert_eq!(unreadable.retired.load(Ordering::SeqCst), 1);
+    assert!(!fake.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_span_of_a_complete_local_object_that_fails_its_check_is_read_again_from_the_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(24, 4 * K);
+    let data = pattern(4 * K as usize, 24);
+    let mut damaged = data.to_vec();
+    damaged[200] ^= 0xff;
+    std::fs::write(dir.path().join(o.name.to_string()), &damaged).unwrap();
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = rig_with(
+        BrokerSettings::default(),
+        EngineSettings::default(),
+        vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+        None,
+        vec![Arc::new(CompleteDirectory::new(dir.path(), Naming::Name))],
+    );
+    let got = read(&rig.broker, &o, 100, 5000, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_ne!(got, &data[100..5100], "the damaged file answers first");
+    rig.broker.withdraw(&o, 100, 5000).await.unwrap();
+    let got = read(&rig.broker, &o, 100, 5000, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[100..5100]);
+    let stats = rig.broker.stats();
+    assert_eq!((stats.local_reads, stats.local_damaged), (1, 1));
+    assert!(!fake.requests().is_empty());
+    // A withdrawal of an object no store holds lets nothing go.
+    rig.broker.withdraw(&o, 100, 5000).await.unwrap();
+    assert_eq!(rig.broker.stats().local_damaged, 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn reads_outside_the_object_and_with_no_source_are_refused() {
     let o = object(20, 10);

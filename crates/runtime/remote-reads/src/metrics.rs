@@ -105,6 +105,8 @@ pub(crate) enum Read {
     FaultedBytes,
     FetchedBytes,
     LocalReads,
+    LocalReadErrors,
+    LocalDamaged,
     CacheHitChunks,
     CacheMissChunks,
     CacheCorruptChunks,
@@ -134,6 +136,12 @@ pub struct EngineMetrics {
     fetched_bytes_total: Family,
     /// Reads answered from a complete local object.
     local_reads_total: Family,
+    /// Reads of a complete local object that failed: each went on to the cache and the
+    /// sources, and the object's file is no longer read by the process.
+    local_read_errors_total: Family,
+    /// Complete local objects let go because a span read from their file failed its format's
+    /// check: the read again went to the cache and the sources.
+    local_damaged_total: Family,
     /// Chunks answered from the sparse cache.
     cache_hit_chunks_total: Family,
     /// Chunks the sparse cache did not hold.
@@ -224,6 +232,8 @@ impl EngineMetrics {
             Read::FaultedBytes => &self.read_faulted_bytes_total,
             Read::FetchedBytes => &self.fetched_bytes_total,
             Read::LocalReads => &self.local_reads_total,
+            Read::LocalReadErrors => &self.local_read_errors_total,
+            Read::LocalDamaged => &self.local_damaged_total,
             Read::CacheHitChunks => &self.cache_hit_chunks_total,
             Read::CacheMissChunks => &self.cache_miss_chunks_total,
             Read::CacheCorruptChunks => &self.cache_corrupt_chunks_total,
@@ -410,6 +420,8 @@ impl EngineMetrics {
             faulted_bytes: get(Read::FaultedBytes),
             fetched_bytes: get(Read::FetchedBytes),
             local_reads: get(Read::LocalReads),
+            local_read_errors: get(Read::LocalReadErrors),
+            local_damaged: get(Read::LocalDamaged),
             cache_hit_chunks: get(Read::CacheHitChunks),
             cache_miss_chunks: get(Read::CacheMissChunks),
             cache_corrupt_chunks: get(Read::CacheCorruptChunks),
