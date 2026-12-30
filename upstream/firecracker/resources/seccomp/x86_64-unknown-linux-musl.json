@@ -1058,6 +1058,14 @@
                         "comment": "BLKGETDISKSEQ"
                     }
                 ]
+            },
+            {
+                "syscall": "nanosleep",
+                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
+            },
+            {
+                "syscall": "clock_nanosleep",
+                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
             }
         ]
     },
@@ -2167,6 +2175,18 @@
             {
                 "syscall": "statx",
                 "comment": "Used by the local COW engine to read the direct I/O alignment of the child a cut opens on its queue's worker"
+            },
+            {
+                "syscall": "nanosleep",
+                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
+            },
+            {
+                "syscall": "clock_nanosleep",
+                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
+            },
+            {
+                "syscall": "restart_syscall",
+                "comment": "Automatically issued by the kernel when a sleep of the local COW engine is interrupted by SIGSTOP"
             }
         ]
     }

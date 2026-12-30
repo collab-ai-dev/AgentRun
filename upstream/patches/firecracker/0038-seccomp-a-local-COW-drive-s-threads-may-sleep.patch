@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 30 Dec 2026 10:20:00 +0800
+Subject: [PATCH] seccomp: a local COW drive's threads may sleep
+
+The local COW engine sleeps in two places: a change waits 20 us at a
+time for a block that another queue of the drive holds, and a thread
+whose ring refuses a submission (any error of io_uring_enter but EINTR,
+such as EAGAIN or ENOMEM under memory pressure) waits 1 ms before it
+asks again, since the submission may be in flight. Neither the vmm
+filter nor the block worker's filter allowed nanosleep or
+clock_nanosleep, so the first such sleep ended the VMM on a bad system
+call, and the guest with it.
+
+Both filters, on both architectures, now allow both calls. The block
+worker's filter also allows restart_syscall, which the kernel issues
+when a stop interrupts such a sleep; the vmm filter already did.
+Nothing else changes.
+---
+ .../seccomp/aarch64-unknown-linux-musl.json   | 20 +++++++++++++++++++
+ .../seccomp/x86_64-unknown-linux-musl.json    | 20 +++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/resources/seccomp/aarch64-unknown-linux-musl.json b/resources/seccomp/aarch64-unknown-linux-musl.json
+index 1b444625..7201948a 100644
+--- a/resources/seccomp/aarch64-unknown-linux-musl.json
++++ b/resources/seccomp/aarch64-unknown-linux-musl.json
+@@ -1055,6 +1055,14 @@
+                         "comment": "BLKGETDISKSEQ"
+                     }
+                 ]
++            },
++            {
++                "syscall": "nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
++            },
++            {
++                "syscall": "clock_nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
+             }
+         ]
+     },
+@@ -2053,6 +2061,18 @@
+             {
+                 "syscall": "statx",
+                 "comment": "Used by the local COW engine to read the direct I/O alignment of the child a cut opens on its queue's worker"
++            },
++            {
++                "syscall": "nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
++            },
++            {
++                "syscall": "clock_nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
++            },
++            {
++                "syscall": "restart_syscall",
++                "comment": "Automatically issued by the kernel when a sleep of the local COW engine is interrupted by SIGSTOP"
+             }
+         ]
+     }
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index 14381c75..c48f9397 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -1058,6 +1058,14 @@
+                         "comment": "BLKGETDISKSEQ"
+                     }
+                 ]
++            },
++            {
++                "syscall": "nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
++            },
++            {
++                "syscall": "clock_nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
+             }
+         ]
+     },
+@@ -2167,6 +2175,18 @@
+             {
+                 "syscall": "statx",
+                 "comment": "Used by the local COW engine to read the direct I/O alignment of the child a cut opens on its queue's worker"
++            },
++            {
++                "syscall": "nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
++            },
++            {
++                "syscall": "clock_nanosleep",
++                "comment": "Used by the local COW engine while a change waits for a block that another queue holds, and while its ring refuses a submission"
++            },
++            {
++                "syscall": "restart_syscall",
++                "comment": "Automatically issued by the kernel when a sleep of the local COW engine is interrupted by SIGSTOP"
+             }
+         ]
+     }
+-- 
+2.51.0
+
