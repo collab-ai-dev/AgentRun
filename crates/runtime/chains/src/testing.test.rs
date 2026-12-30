@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
 use agentrun_error::BoxError;
 
-use crate::cut::{BaseSource, Drive, DriveUpdater};
+use crate::capture::{Taking, ensure_parent_index, take_into};
+use crate::chain::DiskChain;
+use crate::cut::{BaseSource, Cut, Drive, DriveUpdater};
+use crate::fold::FoldPolicy;
+use crate::hold::Hold;
 use crate::root::{DataDirectory, DeltaRoot};
 use crate::writer::WriterOptions;
 
@@ -155,5 +159,49 @@ impl Node {
         }
         let bytes = updater.read_all();
         (drive, names, bytes)
+    }
+}
+
+/// What the node calls once a VMM did its part of a capture: nothing is left to do.
+pub(crate) struct Done;
+
+impl DriveUpdater for Done {
+    fn update(&mut self, _update: &DriveUpdate) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn serves(&mut self, _file: &Path) -> crate::cut::Served {
+        crate::cut::Served::Unknown
+    }
+}
+
+/// A capture that stands.
+pub(crate) struct Captured {
+    pub(crate) hold: Hold,
+    pub(crate) head: String,
+    pub(crate) chain: DiskChain,
+}
+
+impl Node {
+    /// A capture of `drive` into the hold `name`: the VMM's part on `updater`, then the node's.
+    pub(crate) fn capture(
+        &self,
+        drive: &Drive,
+        name: &str,
+        taking: Taking,
+        updater: &mut EngineUpdater,
+        policy: FoldPolicy,
+    ) -> Captured {
+        let head = crate::names::sealed_name(name, drive.index(), None);
+        match taking {
+            Taking::Cut => {
+                ensure_parent_index(drive).unwrap();
+                Cut::run(drive, &head, true, updater).unwrap();
+            }
+            Taking::Sealed => drop(drive.seal_in_place(updater).unwrap()),
+        }
+        let hold = Hold::create(&self.root, name, &self.checkpoint(name)).unwrap();
+        let chain = take_into(&self.root, &hold, &head, drive, taking, &mut Done, policy).unwrap();
+        Captured { hold, head, chain }
     }
 }

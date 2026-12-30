@@ -43,17 +43,16 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use agentrun_chains::capture::{fold_and_index, link_base_into};
-use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, served_by_seal};
+use agentrun_chains::capture::link_base_into;
+use agentrun_chains::cut::{BaseSource, Drive, DriveUpdater, Served, served_by_seal};
 use agentrun_chains::index::{build_owners, index_fits, write_index};
 use agentrun_chains::names::{
     image_name, index_name, memory_fold_name, newest_writer_name, sealed_name, temporary_name,
 };
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
-    ChainError, DataDirectory, DeltaRoot, DiskChain, FoldPolicy, FoldWindow, Hold, Rebase, Shards,
-    Tie, Unplaced, VmDir, WriterOptions, ensure_parent_index, fold::fold_window, fold_apart,
-    lay_out,
+    ChainError, DataDirectory, DeltaRoot, DiskChain, FoldPolicy, FoldWindow, Hold, Shards, Taking,
+    Tie, Unplaced, VmDir, WriterOptions, fold::fold_window, fold_apart, lay_out, take_into,
 };
 use agentrun_cow::DriveUpdate;
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
@@ -85,6 +84,10 @@ use crate::subsystems::served::{MemoryOpen, ServedRuns};
 pub const MEMORY_WRITER: &str = "memory.cow";
 /// The name of a layered guest's memory base in its chain directory and in a checkpoint.
 pub const MEMORY_BASE: &str = "memory.base";
+
+/// A guest's disk with more sealed files than this is folded before a move of the guest: a move
+/// that does not commit adds a file, and an engine takes 31 below its writer.
+const DEEP_FOR_A_MOVE: usize = 24;
 
 /// What a seal of a disk writes besides its map: the header, the checksums and the index of the
 /// hold.
@@ -877,6 +880,22 @@ fn name_writer(spec: &mut VmSpec, slot: &DeltaSlot, writer: &Path) -> Result<(),
         disk.path = writer;
     }
     Ok(())
+}
+
+/// The drives of the run whose chain directory is `vm`, by the names its VMM opens them by; none
+/// where there is no such directory.
+fn attached_drives(vm: &VmDir) -> Result<Vec<Drive>, BoxError> {
+    let entries = match fs::read_dir(vm.path()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error("list a run's chain directory", vm.path())(error)),
+    };
+    let index = |entry: fs::DirEntry| -> Option<u32> {
+        let name = entry.file_name();
+        name.to_str()?.strip_prefix('d')?.parse().ok()
+    };
+    let drives = entries.flatten().filter_map(index);
+    Ok(drives.map(|index| drive_of(vm, index)).collect())
 }
 
 /// The drive `index` of `vm`, attached by the symlink `d<i>` in the chain directory.
@@ -2801,17 +2820,7 @@ impl LocalAssembly {
                 }
                 continue;
             }
-            let chain = if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
-                // A seal a crash interrupted after the hold took this drive: its links are
-                // whole (the head is linked last), and its index is written again where the
-                // stop came before it, or after a fold that left it naming other files.
-                let chain = (hold.chain(&head)).map_err(chain_error("read a held chain"))?;
-                agentrun_chains::index::ensure_index(&chain)
-                    .map_err(chain_error("index a held chain"))?;
-                chain
-            } else {
-                self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?
-            };
+            let chain = self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?;
             let base = agentrun_chains::base_link(&vm, slot.index);
             if !served_base
                 && fs::symlink_metadata(&base).is_ok()
@@ -2884,6 +2893,8 @@ impl LocalAssembly {
         Ok(())
     }
 
+    /// Takes the chain of `drive`, which `named` was the writer of at the launch, into `hold` as
+    /// `head`. A seal that a stop interrupted goes on.
     fn seal_drive(
         &self,
         vm: &VmDir,
@@ -2893,63 +2904,35 @@ impl LocalAssembly {
         capture: &Capture,
         named: &Path,
     ) -> Result<DiskChain, BoxError> {
-        let named_writer = named
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let index = drive.index();
-        let mut writer = newest_writer_name(vm.path(), index);
+        let mut writer = newest_writer_name(vm.path(), drive.index());
         if fs::symlink_metadata(vm.file(&writer)).is_err() {
-            writer = named_writer;
+            writer = named
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
         }
-        drive
-            .point_at(&writer)
-            .map_err(chain_error("name a drive's writer"))?;
-        let mut updater = NodeUpdater {
-            writer: vm.file(&writer),
+        // A drive that the hold has may have no directory any more.
+        if fs::symlink_metadata(hold.dir().join(head)).is_err() {
+            drive
+                .point_at(&writer)
+                .map_err(chain_error("name a drive's writer"))?;
+        }
+        let taking = match capture.form.disks() {
+            DiskFate::SealedInPlace => Taking::Sealed,
+            DiskFate::Cut => Taking::Cut,
         };
-        let (owners, cut) = match capture.form.disks() {
-            DiskFate::SealedInPlace => {
-                let sealed = drive
-                    .seal_in_place(&mut updater)
-                    .map_err(chain_error("seal a paused disk"))?;
-                let below = DiskChain::from_head(vm.path(), &sealed)
-                    .map_err(chain_error("read a sealed chain"))?;
-                let owners =
-                    build_owners(&below, vm.path()).map_err(chain_error("index a chain"))?;
-                hold.link_paused(vm.path(), &sealed, head)
-                    .map_err(chain_error("hold a sealed chain"))?;
-                (owners, false)
-            }
-            DiskFate::Cut => {
-                if fs::symlink_metadata(vm.file(head)).is_err() {
-                    ensure_parent_index(drive).map_err(chain_error("index a drive's parent"))?;
-                    Cut::run(drive, head, true, &mut updater)
-                        .map_err(chain_error("cut a drive"))?;
-                }
-                let below = DiskChain::from_head(vm.path(), head)
-                    .map_err(chain_error("read a cut chain"))?;
-                let owners =
-                    build_owners(&below, vm.path()).map_err(chain_error("index a chain"))?;
-                hold.link_chain(vm.path(), head)
-                    .map_err(chain_error("hold a cut chain"))?;
-                (owners, true)
-            }
-        };
-        let root = self.root_of_path(hold.dir());
         // The stop of a move: its guest stands until the target runs it, and its rounds sent the
         // deltas as they are.
         let policy = match capture.form {
             CaptureForm::Held => FoldPolicy::STOP,
             CaptureForm::Resumes | CaptureForm::Ends => self.settings.fold,
         };
-        let (chain, folds) =
-            fold_and_index(root, hold, head, owners, policy).map_err(chain_error("fold a hold"))?;
-        if cut {
-            Rebase::apply(vm, index, hold, head, &folds)
-                .map_err(chain_error("rebase a running chain"))?;
-        }
-        Ok(chain)
+        let mut updater = NodeUpdater {
+            writer: vm.file(&writer),
+        };
+        let root = self.root_of_path(hold.dir());
+        take_into(root, hold, head, drive, taking, &mut updater, policy)
+            .map_err(chain_error("hold a captured disk"))
     }
 
     /// Seals a layered guest's memory writer into the hold as `<hold>.m.cow`, with its run
@@ -3770,6 +3753,34 @@ impl StartAssembly for LocalAssembly {
             .map(|_| ())
     }
 
+    fn make_room_for_a_move(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        let run = run_dir_name(sandbox, generation);
+        let root = self.root_of_vm(&run);
+        let vm = VmDir::at(&root.vms().join(&run));
+        for drive in attached_drives(&vm)? {
+            // A disk that is attached with no chain is a device, or it is read alone.
+            let Ok(chain) = drive.chain() else {
+                continue;
+            };
+            if chain.sealed().len() <= DEEP_FOR_A_MOVE {
+                continue;
+            }
+            let folds = agentrun_chains::capture::fold_running(
+                root,
+                &drive,
+                &format!("room-{run}-d{}", drive.index()),
+                self.settings.fold,
+            )
+            .map_err(chain_error("fold a running guest's disk before its move"))?;
+            tracing::info!(%sandbox, drive = drive.index(), sealed = chain.sealed().len(), folds, "a guest's disk chain is folded before its move");
+        }
+        Ok(())
+    }
+
     fn release(&self, _sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         if let Some(served) = &self.served {
             served.release(backend_id);
@@ -3876,19 +3887,8 @@ impl StartAssembly for LocalAssembly {
             image: Some(self.settings.memory_file.clone()),
             ..ChainWrites::default()
         };
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(writes),
-            Err(error) => return Err(io_error("list a run's chain directory", &dir)(error)),
-        };
         let vm = VmDir::at(&dir);
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let attached = name.to_str().and_then(|name| name.strip_prefix('d'));
-            let Some(index) = attached.and_then(|index| index.parse::<u32>().ok()) else {
-                continue;
-            };
-            let drive = drive_of(&vm, index);
+        for drive in attached_drives(&vm)? {
             // A disk that is attached with no chain is a device, or it is read alone.
             let Ok(writer) = drive.writer_name() else {
                 continue;

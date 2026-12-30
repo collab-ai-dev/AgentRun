@@ -466,6 +466,17 @@ pub trait StartAssembly: Send + Sync {
         Ok(())
     }
 
+    /// Folds the disk chains of the running guest of `sandbox` at `generation` that are nearly as
+    /// deep as an engine takes, before a move of the guest: each move that does not commit adds a
+    /// file to every chain.
+    fn make_room_for_a_move(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+
     /// Gives back what a launch of `sandbox` laid out, once its VMM `backend_id` exited.
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError>;
 

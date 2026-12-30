@@ -578,6 +578,13 @@ pub(crate) fn run_pause<D: Driver + 'static>(
 
     // A running handoff's rounds, with the row still `running`.
     let rounds = if run.handoff.as_ref().is_some_and(|handoff| handoff.running) {
+        // Before the first round, which sends the disks' files as they are then.
+        if let Err(error) = core
+            .assembly
+            .make_room_for_a_move(entry.sandbox_id, live.generation)
+        {
+            tracing::warn!(%sandbox, %error, "a guest's disk chains keep their depth for its move");
+        }
         crate::entry::rounds::run_rounds(core, entry, run, &live)
     } else {
         crate::entry::rounds::RoundsOutcome::None

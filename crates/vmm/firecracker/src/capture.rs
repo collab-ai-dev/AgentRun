@@ -563,6 +563,7 @@ impl FirecrackerDriver {
             self.settle_rounds(inner, &mut state, operation)?;
         }
         let description = state.manifest.spec.clone();
+        self.ready_chains(inner, &description, form, operation)?;
         let image = image_bytes(&description);
         let name = op.to_string();
         // A held capture taken after rounds is the rest of them: a diff in its own file of the
@@ -1454,6 +1455,48 @@ impl FirecrackerDriver {
             self.config.timeouts.snapshot(image),
             operation,
         )
+    }
+
+    /// What a capture of `form` needs of the drives' chains, while the guest still runs: the
+    /// index that a cut stands on, and room for the file that a cut, or a guest that runs on
+    /// after a held capture, adds. A chain without room refuses the capture before the stop.
+    fn ready_chains(
+        &self,
+        inner: &VmInner,
+        description: &VmDescription,
+        form: CaptureForm,
+        operation: &'static str,
+    ) -> Result<()> {
+        if form == CaptureForm::Ends {
+            return Ok(());
+        }
+        for drive in delta_drives(inner, description) {
+            if form == CaptureForm::Resumes {
+                // One that is not built costs the engine a layer, and the stop tries once more.
+                match ensure_parent_index(&drive.drive) {
+                    Ok(_) => share_chain_files(&self.host, inner, &drive),
+                    Err(error) => tracing::debug!(
+                        backend_id = %inner.backend_id,
+                        drive = drive.slot.index,
+                        %error,
+                        "a drive's parent index was not built ahead of its capture"
+                    ),
+                }
+            }
+            drive
+                .drive
+                .chain()
+                .and_then(|chain| chain.check_room_for_cut())
+                .map_err(|error| {
+                    chain_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "check a drive's chain",
+                        error,
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     /// Moves each drive of `description` that the capture into `dir` sealed onto a new writer over

@@ -881,12 +881,15 @@ impl Inner {
         }
         let drives = self.chain_drives(vm, &description, operation)?;
         self.settle_drives(vm, operation)?;
-        if form == CaptureForm::Resumes {
+        // A guest that runs on after its capture gets one file more on each chain.
+        if form != CaptureForm::Ends {
             for (_, drive) in &drives {
-                ensure_parent_index(drive)
-                    .map_err(chain_failed(operation, Disposition::NotApplied))?;
-                // After the index: one that was built just now is a new file as well.
-                self.share_chain(vm, drive);
+                if form == CaptureForm::Resumes {
+                    ensure_parent_index(drive)
+                        .map_err(chain_failed(operation, Disposition::NotApplied))?;
+                    // After the index: one that was built just now is a new file as well.
+                    self.share_chain(vm, drive);
+                }
                 drive
                     .chain()
                     .and_then(|chain| chain.check_room_for_cut())

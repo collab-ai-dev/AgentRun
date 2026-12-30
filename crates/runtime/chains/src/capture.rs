@@ -5,29 +5,23 @@ use std::path::{Path, PathBuf};
 
 use snafu::{ResultExt, ensure};
 
-use crate::chain::DiskChain;
+use crate::chain::{DiskChain, SealedDelta};
 use crate::copy::{LinkOutcome, link_or_copy};
 use crate::cut::{Cut, Drive, DriveUpdater};
-use crate::error::{ChainFullSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::error::{ChainFullSnafu, IoSnafu, Result};
 use crate::fold::{Fold, FoldPolicy, fold_window};
 use crate::hold::{Hold, LAY_OUT_MOST};
-use crate::index::{Owners, build_owners, index_fits, read_index, stage_index, write_index};
-use crate::names::{fold_name, image_name, index_name, sealed_name};
+use crate::index::{Owners, build_owners, ensure_index, index_fits, stage_index, write_index};
+use crate::names::{fold_name, image_name, index_name};
 use crate::root::{DeltaRoot, VmDir, identity, link_once, remove_name, rename};
 
-/// What a capture left.
-#[derive(Debug)]
-pub struct Capture {
-    /// The hold of the capture.
-    pub hold: Hold,
-    /// The name of the newest sealed delta of the drive's chain, in the hold.
-    pub head: String,
-    /// The chain the hold holds, after its folds.
-    pub chain: DiskChain,
-    /// The folds the capture ran, in order.
-    pub folds: Vec<Fold>,
-    /// The cut, for a capture after which the guest runs on.
-    pub cut: Option<Cut>,
+/// What the VMM did with a drive's writer at a capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taking {
+    /// It sealed the writer where it is: the guest stays paused, or its run ends.
+    Sealed,
+    /// It cut the drive: the guest runs on over a new writer.
+    Cut,
 }
 
 /// The rebase of a running guest's chain: a capture after which the guest runs on puts each fold
@@ -38,26 +32,19 @@ pub struct Capture {
 pub struct Rebase;
 
 impl Rebase {
-    /// Puts `folds` (made in `hold`) in `vm`'s directory: each fold is linked as
-    /// `drive-<i>.fold.<name>` and renamed onto `<name>`; then the index of `head` is put in
-    /// place (the hold's: the chains are the same files), then the other folded names and the
-    /// indexes below `head` go, only after the index naming the folds is written.
-    pub fn apply(vm: &VmDir, drive: u32, hold: &Hold, head: &str, folds: &[Fold]) -> Result<()> {
+    /// Puts what `hold` holds under `head` in `vm`'s directory, where the same chain stood
+    /// before the hold's folds: each file that differs is linked as `drive-<i>.fold.<name>` and
+    /// renamed onto `<name>`; then the index of `head` is put in place (the hold's: the chains
+    /// are the same files), then the names that the hold does not have any more and the indexes
+    /// below `head` go, only after the index naming the folds is written.
+    pub fn apply(vm: &VmDir, drive: u32, hold: &Hold, head: &str) -> Result<()> {
         let below = DiskChain::from_head(vm.path(), head)?;
         let held = hold.chain(head)?;
         let kept: Vec<&str> = held.sealed().iter().map(|s| s.name.as_str()).collect();
-        // A fold a later fold of the same capture took is not in the hold any more; a fold that
-        // took an earlier one has its name.
-        let mut placed: Vec<&str> = Vec::new();
-        for fold in folds {
-            let name = fold.name.as_str();
-            if !kept.contains(&name) || placed.contains(&name) {
-                continue;
-            }
-            placed.push(name);
+        for name in &kept {
             let from = hold.dir().join(name);
             let to = vm.file(name);
-            if identity(&from).ok() == identity(&to).ok() {
+            if identity(&from)? == identity(&to)? {
                 continue;
             }
             let apart = vm.file(&fold_name(drive, name));
@@ -65,41 +52,20 @@ impl Rebase {
             rename(&apart, &to)?;
         }
         let index = index_name(head);
-        let staged = vm.file(&crate::names::temporary_name(&index, "index"));
-        link_once(&hold.dir().join(&index), &staged)?;
-        rename(&staged, &vm.file(&index))?;
-        for fold in folds {
-            for name in fold.folded.iter().skip(1) {
-                if !kept.contains(&name.as_str()) {
-                    remove_name(&vm.file(name))?;
-                    remove_name(&vm.file(&index_name(name)))?;
-                }
-            }
+        let (from, to) = (hold.dir().join(&index), vm.file(&index));
+        // A rename of one name of a file onto another name of it does nothing and leaves both.
+        if !is_there(&to) || identity(&from)? != identity(&to)? {
+            let staged = vm.file(&crate::names::temporary_name(&index, "index"));
+            link_once(&from, &staged)?;
+            rename(&staged, &to)?;
         }
         for sealed in below.sealed().iter().skip(1) {
+            if !kept.contains(&sealed.name.as_str()) {
+                remove_name(&vm.file(&sealed.name))?;
+            }
             remove_name(&vm.file(&index_name(&sealed.name)))?;
         }
         Ok(())
-    }
-
-    /// Renames onto its name each fold the VM's directory keeps apart (`drive-<i>.fold.<name>`),
-    /// which a capture that died before its rename left: a fold is valid while every delta it
-    /// folds is unchanged, and sealed deltas never change.
-    pub fn place_kept_folds(vm: &VmDir, drive: u32) -> Result<Vec<String>> {
-        let prefix = fold_name(drive, "");
-        let mut placed = Vec::new();
-        let entries = std::fs::read_dir(vm.path()).context(IoSnafu {
-            op: "list a VM's directory",
-            path: vm.path(),
-        })?;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(target) = name.strip_prefix(&prefix) {
-                rename(&vm.file(&name), &vm.file(target))?;
-                placed.push(target.to_owned());
-            }
-        }
-        Ok(placed)
     }
 }
 
@@ -124,9 +90,7 @@ pub fn ensure_parent_index(drive: &Drive) -> Result<bool> {
         &parent_chain.inodes(),
         &owners,
     )?;
-    if let Some(below) = parent_chain.sealed().get(1) {
-        remove_name(&drive.vm().file(&index_name(&below.name)))?;
-    }
+    remove_indexes(drive.vm(), below_the_head(&parent_chain))?;
     Ok(true)
 }
 
@@ -140,8 +104,8 @@ pub fn ensure_parent_index(drive: &Drive) -> Result<bool> {
 pub struct ParentIndex {
     staged: PathBuf,
     parent: String,
-    /// The file below the parent: nothing reads its index once the parent has one.
-    below: Option<String>,
+    /// The files below the parent: nothing reads an index of theirs once the parent has one.
+    below: Vec<String>,
     inodes: Vec<u64>,
 }
 
@@ -163,7 +127,7 @@ impl ParentIndex {
         Ok(Some(ParentIndex {
             staged,
             parent: parent.name.clone(),
-            below: chain.sealed().get(1).map(|below| below.name.clone()),
+            below: below_the_head(&chain).map(str::to_owned).collect(),
             inodes,
         }))
     }
@@ -179,9 +143,7 @@ impl ParentIndex {
             });
             if same {
                 rename(&self.staged, &drive.vm().file(&index_name(&self.parent)))?;
-                if let Some(below) = &self.below {
-                    remove_name(&drive.vm().file(&index_name(below)))?;
-                }
+                remove_indexes(drive.vm(), self.below.iter().map(String::as_str))?;
             }
             Ok(same)
         });
@@ -248,83 +210,120 @@ pub fn fold_and_index(
     Ok((chain, folds))
 }
 
-/// A capture of drive `drive` after which the guest runs on (a snapshot, a fork source, a
-/// protection round): cuts the drive (its sealed writer named `<hold>.d<i>.cow`), links the chain
-/// into a new hold owned by `owner`, folds it by `policy`, writes its index, and rebases the VM's
-/// chain onto the folds. `rebase` creates the cut's child to rebase: the capture before this one
-/// put folds in the VM's directory.
-///
-/// A failure after the cut releases the hold; the guest stays on its new writer, and a fold
-/// already put in its VM's directory stays.
-pub fn capture_running(
+/// Folds the chain below the writer of a running guest's drive by `policy`, so that its next
+/// cuts have room: in the hold `hold_name`, made for this alone, whose folds take their names in
+/// the VM's directory as those of a capture do. The engine keeps the files it has open; the next
+/// writer is made to rebase, so it stands on the folds. Answers how many folds it made. A failure
+/// leaves the chain, and a process that dies leaves a hold that the start's sweep releases.
+pub fn fold_running(
     root: &DeltaRoot,
     drive: &Drive,
     hold_name: &str,
-    owner: &Path,
-    updater: &mut dyn DriveUpdater,
     policy: FoldPolicy,
-    rebase: bool,
-) -> Result<Capture> {
-    ensure_parent_index(drive)?;
-    let head = sealed_name(hold_name, drive.index(), None);
-    let cut = Cut::run(drive, &head, rebase, updater)?;
-    let hold = Hold::create(root, hold_name, owner)?;
-    let result = (|| {
-        let vm_chain = DiskChain::from_head(drive.vm().path(), &head)?;
-        let owners = build_owners(&vm_chain, drive.vm().path())?;
-        hold.link_chain(drive.vm().path(), &head)?;
-        let (chain, folds) = fold_and_index(root, &hold, &head, owners, policy)?;
-        Rebase::apply(drive.vm(), drive.index(), &hold, &head, &folds)?;
-        Ok((chain, folds))
-    })();
-    match result {
-        Ok((chain, folds)) => Ok(Capture {
-            hold,
-            head,
-            chain,
-            folds,
-            cut: Some(cut),
-        }),
-        Err(error) => {
-            let _ = hold.release();
-            Err(error)
-        }
-    }
+) -> Result<usize> {
+    let vm = drive.vm();
+    let Some(below) = parent_chain(drive)? else {
+        return Ok(0);
+    };
+    let levels: Vec<u8> = below.sealed().iter().map(|s| s.level()).collect();
+    let Some(head) = below.head().filter(|_| !policy.plan(&levels).is_empty()) else {
+        return Ok(0);
+    };
+    let owners = build_owners(&below, vm.path())?;
+    let hold = Hold::create(root, hold_name, vm.path())?;
+    let folded = hold
+        .link_chain(vm.path(), &head.name)
+        .and_then(|_| fold_and_index(root, &hold, &head.name, owners, policy))
+        .and_then(|(_, folds)| {
+            if !folds.is_empty() {
+                Rebase::apply(vm, drive.index(), &hold, &head.name)?;
+            }
+            Ok(folds.len())
+        });
+    let released = hold.release();
+    let folds = folded?;
+    released.map(|()| folds)
 }
 
-/// A capture of a paused or ending drive: the drive update seals its writer in place; the node
-/// links it as `<hold>.d<i>.cow` with each sealed delta below it into a new hold owned by `owner`,
-/// folds the hold by `policy`, and writes its index.
-pub fn capture_paused(
+/// The node's part of a capture of `drive`, once the VMM did its own: the chain of the writer
+/// that it sealed, or cut under the name `head`, goes into `hold` as `head`, folded by `policy`
+/// and indexed. A guest that runs on stands on the folds from its next cut. What a VMM that ended
+/// left undone, `updater` does in its place.
+///
+/// A stop of the node anywhere in it is made up for by the same call again: a head in the hold
+/// says that its whole chain is there, and what follows it is looked at once more.
+pub fn take_into(
     root: &DeltaRoot,
+    hold: &Hold,
+    head: &str,
     drive: &Drive,
-    hold_name: &str,
-    owner: &Path,
+    taking: Taking,
     updater: &mut dyn DriveUpdater,
     policy: FoldPolicy,
-) -> Result<Capture> {
-    let writer = drive.seal_in_place(updater)?;
-    let head = sealed_name(hold_name, drive.index(), None);
-    let hold = Hold::create(root, hold_name, owner)?;
-    let result = (|| {
-        let vm_chain = DiskChain::from_head(drive.vm().path(), &writer)?;
-        let owners = build_owners(&vm_chain, drive.vm().path())?;
-        hold.link_paused(drive.vm().path(), &writer, &head)?;
-        fold_and_index(root, &hold, &head, owners, policy)
-    })();
-    match result {
-        Ok((chain, folds)) => Ok(Capture {
-            hold,
-            head,
-            chain,
-            folds,
-            cut: None,
-        }),
-        Err(error) => {
-            let _ = hold.release();
-            Err(error)
+) -> Result<DiskChain> {
+    let vm = drive.vm();
+    if is_there(&hold.dir().join(head)) {
+        // Its folds, if it had any, are in the hold; the index may be missing, or name the files
+        // before the last fold.
+        let chain = hold.chain(head)?;
+        ensure_index(&chain)?;
+        // A guest that ran on since has another parent, whose capture did this one's rest; one
+        // whose chain was folded in its directory since has no use for the hold's files.
+        let is_parent = |parent: &SealedDelta| parent.name == head;
+        let stands_on_it = drive
+            .chain()
+            .is_ok_and(|now| now.head().is_some_and(is_parent));
+        let has_its_names = || {
+            let mut held = chain.sealed().iter();
+            held.all(|sealed| is_there(&vm.file(&sealed.name)))
+        };
+        if taking == Taking::Cut && stands_on_it && has_its_names() {
+            Rebase::apply(vm, drive.index(), hold, head)?;
         }
+        return Ok(chain);
     }
+    let owners = match taking {
+        Taking::Sealed => {
+            let sealed = drive.seal_in_place(updater)?;
+            let below = DiskChain::from_head(vm.path(), &sealed)?;
+            let owners = build_owners(&below, vm.path())?;
+            hold.link_paused(vm.path(), &sealed, head)?;
+            owners
+        }
+        Taking::Cut => {
+            if !is_there(&vm.file(head)) {
+                ensure_parent_index(drive)?;
+                Cut::run(drive, head, true, updater)?;
+            }
+            let below = DiskChain::from_head(vm.path(), head)?;
+            let owners = build_owners(&below, vm.path())?;
+            hold.link_chain(vm.path(), head)?;
+            owners
+        }
+    };
+    let (chain, _) = fold_and_index(root, hold, head, owners, policy)?;
+    if taking == Taking::Cut {
+        Rebase::apply(vm, drive.index(), hold, head)?;
+    }
+    Ok(chain)
+}
+
+/// The names of the sealed files of `chain` below its newest.
+fn below_the_head(chain: &DiskChain) -> impl Iterator<Item = &str> {
+    chain.sealed().iter().skip(1).map(|s| s.name.as_str())
+}
+
+/// Removes the index of each of `names` in `vm`'s directory, where it has one. A guest that ran on
+/// after a stop stands on a file that got none, so the last index may be any number of files down.
+fn remove_indexes<'a>(vm: &VmDir, names: impl Iterator<Item = &'a str>) -> Result<()> {
+    for name in names {
+        remove_name(&vm.file(&index_name(name)))?;
+    }
+    Ok(())
+}
+
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 /// Links drive `drive`'s raw base into the checkpoint directory `checkpoint` as
@@ -339,18 +338,6 @@ pub fn link_base_into(vm: &VmDir, drive: u32, checkpoint: &Path) -> Result<(Path
     let target = checkpoint.join(image_name(drive));
     let outcome = link_or_copy(&source, &target)?;
     Ok((target, outcome))
-}
-
-/// The owner bytes and inodes of the index `<name>.index` in `dir`, checked against `chain`.
-pub fn read_chain_index(dir: &Path, name: &str, chain: &DiskChain) -> Result<Owners> {
-    let (inodes, owners) = read_index(dir, name)?;
-    ensure!(
-        inodes == chain.inodes(),
-        RefusedSnafu {
-            reason: "the index does not name the chain's files",
-        }
-    );
-    Ok(owners)
 }
 
 #[cfg(test)]

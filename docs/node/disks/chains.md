@@ -265,7 +265,8 @@ reads one copy of the index from the page cache: an engine keeps no page of it, 
 first lookup in a page reads the page by a read call and checks its CRC, so a page that cannot be read or does not match
 fails the requests that reach it, and never the VMM by a fault of the mapping. A capture builds its chain's index once the guest
 runs again: from the index of the chain below, which the VM's directory keeps, and the map of the
-delta it sealed. The index is written under a temporary name and renamed in place, and never written or cut
+delta it sealed. Both the build and the write touch only the owner pages of blocks that a file of the chain owns, so
+they cost what the chain owns and not what the disk holds. The index is written under a temporary name and renamed in place, and never written or cut
 short afterwards: a mapping of it stays whole.
 
 ## Fold
@@ -275,8 +276,8 @@ Each chain has a bound that its creator checks; nothing merges in the background
 | Chain | Bound | Who checks it, and when |
 |---|---|---|
 | A hold | Tiers of `fold_fanin` (4), and `hold_most` (16) sealed deltas | The capture, before it publishes the checkpoint: it folds the deltas of the lowest level that has `fold_fanin` of them into one of the next level, and a hold deeper than `hold_most` its oldest deltas; failing that, past `hold_most` it folds the oldest deltas into one so that 16 remain (a hold 17 deep folds 2) |
-| A handoff stop's hold | What a restore lays out: `MAX_LAYERS - 2` (30) sealed deltas | The stop folds nothing: a fold would lengthen the stop, and the chain it publishes would no longer be the one its rounds sent. Only a deeper hold folds, its oldest deltas into one. A guest whose move did not commit runs on over the same deltas, and its next capture folds them |
-| A running VM's own chain | `MAX_LAYERS` layers over the base, its writer counted (31 sealed deltas) | The driver, before it pauses the guest for a capture after which the guest runs on, or before a cut |
+| A handoff stop's hold | What a restore lays out: `MAX_LAYERS - 2` (30) sealed deltas | The stop folds nothing: a fold would lengthen the stop, and the chain it publishes would no longer be the one its rounds sent. Only a deeper hold folds, its oldest deltas into one. A guest whose move did not commit runs on over the same deltas and one more; its next capture folds them, and so does the start of its next move ([Depth limit](#depth-limit)) |
+| A running VM's own chain | `MAX_LAYERS` layers over the base, its writer counted (31 sealed deltas) | The driver, before it pauses the guest for a capture after which the guest runs on or may (the stop of a move), or before a cut |
 
 **A fold that fails does not fail its capture.** It saves reads and depth, and holds no data that the chain does not hold: the
 capture keeps the chain as it is, counts it (`agentrun_node_chain_folds_failed_total`) and logs it, and the next capture folds
@@ -345,6 +346,11 @@ hold's folds in place, a chain stays about as deep as its hold, and only cuts be
 add to it; the guest is refused only after `MAX_LAYERS - hold_most - 1` (15) cuts between two
 captures. The refusal is deterministic at that count. A running handoff's rounds end once the disk's
 chain has room only for the stop's seal.
+
+A move that does not commit adds a sealed delta to each chain and folds none, so moves that fail one after
+another would fill a chain. Before its first round a move folds each chain of more than 24 sealed deltas, as a
+capture would, in a hold made for this alone, while the guest runs; the engine stands on the folds from its next
+writer. A fold that fails here is a warning, and a chain that is full refuses the move before the stop.
 
 **A publication never refuses at the portable depth ceiling** (64 layers, or the manifest's
 `max_layer_depth` when lower). A publication whose chain would pass it **folds its tail**: the layers
