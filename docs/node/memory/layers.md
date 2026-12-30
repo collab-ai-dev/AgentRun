@@ -375,8 +375,8 @@ buffer it discards; it never uses `O_DIRECT`, which would bypass the cache it fi
 2. It follows the fetch read by read: the playback reports the image pages of each read as it lands,
 and the prefault reads exactly those, neither racing the fetch nor waiting for the whole fetch.
 
-3. Reads of one device in flight are `min(remote.prefault_threads, max(1, queues × depth / 2 / ceil(1 MiB / largest transfer)))`, so the guests' faults always find half the tags free: 8 at the
-defaults (4 queues of 64 tags, 256 KiB). The node shares `remote.prefault_threads_node` (32) reads.
+3. Reads of one device in flight are `min(8, max(1, queues × depth / 2 / ceil(1 MiB / largest transfer)))`, so the guests' faults always find half the tags free: 8 at the
+defaults (4 queues of 64 tags, 256 KiB). The node shares 32 reads.
 Both bounds are queues of waiters in arrival order.
 
 4. The reads run on the threads that hold the process's block devices, never on a thread that shares

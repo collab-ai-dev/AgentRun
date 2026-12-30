@@ -36,10 +36,7 @@ fn the_defaults_are_the_documented_ones() {
         ),
         (4, 1_024, 10, false)
     );
-    assert_eq!(
-        (c.api_ready_timeout_ms, c.guest_boot_timeout_secs),
-        (15_000, 30)
-    );
+    assert_eq!(c.api_ready_timeout_ms, 15_000);
 }
 
 #[test]
@@ -84,16 +81,11 @@ fn disk_queues_and_timeouts_are_bounded() {
         backend: Some(Backend::Simulated),
         ..VmmSettings::default()
     };
-    for (queues, ok) in [(0, false), (1, true), (31, true), (32, false)] {
+    for (queues, refused) in [(0, 2), (1, 0), (30, 0), (31, 1), (32, 2)] {
         let mut v = base.clone();
         v.firecracker.disk_queues = queues;
         v.cloud_hv.disk_queues = queues;
-        assert_eq!(keys(&v).len(), if ok { 0 } else { 2 }, "{queues}");
-    }
-    for (secs, ok) in [(0, false), (1, true), (3_600, true), (3_601, false)] {
-        let mut v = base.clone();
-        v.cloud_hv.guest_boot_timeout_secs = secs;
-        assert_eq!(keys(&v).is_empty(), ok, "{secs}");
+        assert_eq!(keys(&v).len(), refused, "{queues}");
     }
     let mut v = base;
     v.virtiofsd = Some("virtiofsd".into());

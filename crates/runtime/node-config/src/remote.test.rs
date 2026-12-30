@@ -56,6 +56,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         ),
         (4, 64, 256 * 1_024, 120)
     );
+    assert_eq!(b.device.worker_recovery, Choice::Auto);
     let p = b.range_provider.clone();
     assert!(p.enabled);
     assert_eq!(p.bind_addr.to_string(), "0.0.0.0:0");
@@ -255,6 +256,61 @@ fn the_remote_process_s_threads_peer_limits_and_identity_have_their_defaults_and
             keys(|c| v.check(c)),
             vec!["remote_block.range_provider.allowed_endpoints"]
         );
+    }
+}
+
+#[test]
+fn a_device_s_shape_is_one_the_driver_takes() {
+    type Shape = (u32, u32, u64);
+    let refused = |(queues, queue_depth, max_io_bytes): Shape| {
+        let block = RemoteBlockSettings {
+            device: crate::BlockDeviceSettings {
+                queues,
+                queue_depth,
+                max_io_bytes,
+                ..Default::default()
+            },
+            ..RemoteBlockSettings::default()
+        };
+        keys(|c| block.check(c))
+    };
+    assert!(refused((1, 1, 4_096)).is_empty());
+    assert!(refused((4_096, 4_096, 1 << 30)).is_empty());
+    for (shape, key) in [
+        ((0, 64, 4_096), "queues"),
+        ((4_097, 64, 4_096), "queues"),
+        ((4, 0, 4_096), "queue_depth"),
+        ((4, 4_097, 4_096), "queue_depth"),
+        ((4, 64, 2_048), "max_io_bytes"),
+        ((4, 64, 12_288), "max_io_bytes"),
+        ((4, 64, 1 << 31), "max_io_bytes"),
+    ] {
+        assert_eq!(refused(shape), [format!("remote_block.device.{key}")]);
+    }
+    for queues in [0, 4_097] {
+        let memory = RemoteMemorySettings {
+            device_queues: queues,
+            ..RemoteMemorySettings::default()
+        };
+        assert_eq!(
+            keys(|c| memory.check(c)),
+            ["remote_memory.device_queues"],
+            "{queues}"
+        );
+    }
+}
+
+#[test]
+fn a_boot_over_a_served_disk_is_refused_while_it_is_not_built() {
+    for (text, key) in [
+        ("serve_held_images = true", "serve_held_images"),
+        (
+            "serve_overlay_startup_builds = true",
+            "serve_overlay_startup_builds",
+        ),
+    ] {
+        let block: RemoteBlockSettings = toml::from_str(text).unwrap();
+        assert_eq!(keys(|c| block.check(c)), [format!("remote_block.{key}")]);
     }
 }
 

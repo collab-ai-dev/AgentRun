@@ -78,7 +78,7 @@ use crate::subsystems::assembly::{
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
 use crate::subsystems::runs;
-use crate::subsystems::served::ServedRuns;
+use crate::subsystems::served::{MemoryOpen, ServedRuns};
 
 /// The name of a layered guest's memory writer in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
@@ -106,6 +106,8 @@ pub struct LocalSettings {
     pub writer: WriterOptions,
     /// The tiers a capture keeps its hold within.
     pub fold: FoldPolicy,
+    /// How a restore opens memory that the remote process serves.
+    pub served_memory: MemoryOpen,
     /// The backend captures memory as layers: a restore stands a memory writer on the image it
     /// maps, and a guest that runs on after a capture stands one on what the capture held, so
     /// each later capture is a layer over that memory.
@@ -131,6 +133,7 @@ impl LocalSettings {
             memory_file: memory_file.into(),
             writer: WriterOptions::default(),
             fold: FoldPolicy::default(),
+            served_memory: MemoryOpen::default(),
             layered_memory: false,
             served_pmem_images: false,
         }
@@ -1068,7 +1071,7 @@ impl LocalAssembly {
 
     /// The same assembly serving published closures it does not hold whole from `backings`.
     pub fn with_backings(mut self, backings: Arc<dyn ServedBackings>) -> Self {
-        self.served = Some(ServedRuns::new(backings));
+        self.served = Some(ServedRuns::new(backings, self.settings.served_memory));
         self
     }
 
@@ -1664,7 +1667,7 @@ impl LocalAssembly {
         let recording = self.recording.lock().get(&sandbox).cloned();
         let playback = match recording {
             Some(_) => agentrun_node_channel::records::backing::Playback::Off,
-            None => agentrun_node_channel::records::backing::Playback::default(),
+            None => self.settings.served_memory.playback,
         };
         let records = recording.is_some();
         let served = match recording {

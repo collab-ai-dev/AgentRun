@@ -58,28 +58,28 @@ unimplemented when a template names it.
 | `network_tools`, `nf_tables_destroy`, `conntrack`, `ip_forwarding`, `neighbour_limits`, `tun`, `native_network` | control | required with native networking | [node/network/topology.md](../node/network/topology.md#host-requirements) | Refused |
 | `local_bind_detection` | network | required | [node/network/egress-workers.md](../node/network/egress-workers.md) | Refused |
 | `ublk` | remote | required where the node serves a device | The ublk control device and its feature word | Refused |
-| `firecracker_io_uring` | control | optional (`io_engine`, `auto`) | A kernel newer than 5.10.51 | Drives run synchronously |
-| `firecracker_direct_io` | control | optional (`direct_io_block_devices`, `on`) | A loop drive opens `O_DIRECT` | Host block devices use the page cache |
-| `firecracker_discard` | control | optional (`discard_writable_drives`, `on`) | A writable `Async` drive with discard | No drive offers discard |
+| `firecracker_io_uring` | control | optional (no setting) | A kernel newer than 5.10.51 | Drives run synchronously |
+| `firecracker_direct_io` | control | optional (no setting) | A loop drive opens `O_DIRECT` | Host block devices use the page cache |
+| `firecracker_discard` | control | optional (`vmm.firecracker.discard_writable_drives`, `on`) | A writable `Async` drive with discard | No drive offers discard |
 | `firecracker_memory_device` | control | optional (`vmm.firecracker.memory_device`, `auto`) | A snapshot loads with its memory file on a block device: the VMM sizes a memory file that is a block device with `BLKGETSIZE64` and seeks no hole of it ([vmm/firecracker.md](firecracker.md#block-device-size)). The proof boots a small VM, pauses and snapshots it, and loads the snapshot with its memory on a loop device; the answer is kept per binary and kernel | No restore takes remote memory on this node |
-| `firecracker_pmem_device` | control | optional (`pmem_device`, `auto`) | Four guests at once each run from a read-only pmem device over a loop device, mounted with DAX | No served image is a pmem device |
-| `firecracker_vcpu_resize` | control | optional (`vcpu_resize`, `auto`) | The vCPU cgroup proof | No resizable sandbox starts |
+| `firecracker_pmem_device` | control | optional (no setting) | Four guests at once each run from a read-only pmem device over a loop device, mounted with DAX | No served image is a pmem device |
+| `firecracker_vcpu_resize` | control | optional (no setting) | The vCPU cgroup proof | No resizable sandbox starts |
 | `firecracker_memory_hotplug`, `firecracker_memory_unplug` | control | optional (`auto`) | One VM plugs and unplugs one 128 MiB step within 5 s | No sandbox whose memory grows, or shrinks, starts |
 | `cloud_hypervisor_vcpu_resize` | control | optional (`auto`) | No VM: the qualified binary lists `vcpu_cgroup`, the host kernel is Linux 6.0 or later (the self-move of [Other kernel interfaces](#other-kernel-interfaces)), and a scratch leaf under the node's `vms/` group takes a threaded `vcpus` child with the `cpu` controller, as a resizable VM's leaf does, and is removed. A vCPU thread whose move fails stops before its first guest instruction and fails its boot, restore or resize ([vmm/cloud-hypervisor.md](cloud-hypervisor.md#vcpu-cgroup)), so no VM proves more | No resizable sandbox starts |
 | `cloud_hypervisor_memory_hotplug`, `cloud_hypervisor_memory_unplug` | control | optional (`auto`) | One VM of one vCPU and 128 MiB with a 128 MiB virtio-mem region, no disk, booted on `vmm.cloud_hv.kernel` with movable memory, in a VMM spawned as a fixed VM's is: `vm.resize` up one step at once, `vm.info` polled until it is plugged (within the guest's boot, 10 s, and 5 s), then down again within 5 s. A plug that fails offers neither; an unplug that fails offers the grow alone; the node logs that the guest kernel needs `CONFIG_VIRTIO_MEM`, or `CONFIG_MEMORY_HOTREMOVE`. The answer of a guest that booted, in a VMM that lasted the proof, is kept per binary and kernel in the system directory's `proofs/` (any other failure is proved again at the next start); the proof runs at start so a VM whose memory would resize is refused at its create, not at its first resize's deadline | No sandbox whose memory grows, or shrinks, starts |
-| `firecracker_rounds` | control | optional (`rounds`, `auto`) | One harvest on a probe VM | A running migration stops its guest once, with no rounds |
-| `firecracker_pagemap` | control | optional (`written_pages`, `auto`) | The rounds proof with pagemap, and a paused VM's start of the dirty log; Linux 6.7 | VMs restored from a file run on the dirty log |
-| `firecracker_read_advice` | control | optional (`burst_restores_at` 0 is off) | A VMM keeps advice for a load | Every restore reads around its faults |
+| `firecracker_rounds` | control | optional (no setting) | One harvest on a probe VM | A running migration stops its guest once, with no rounds |
+| `firecracker_pagemap` | control | optional (`vmm.firecracker.written_pages`, `auto`) | The rounds proof with pagemap, and a paused VM's start of the dirty log; Linux 6.7 | VMs restored from a file run on the dirty log |
+| `firecracker_read_advice` | control | optional (`vmm.firecracker.burst_restores_at`, 0 is off) | A VMM keeps advice for a load | Every restore reads around its faults |
 | `landlock` | control | **required** | The kernel's Landlock ABI is 4 or later; each VMM is restricted at `min(kernel ABI, 6)` | The host fails qualification `host.landlock` and the node does not start ([D-18](../decisions/register.md#deviations-from-sandbox-lab)) |
 | `process_landlock` | network, remote, egress workers | optional (`node.landlock`, `off`) | As `landlock` | Those processes hold no ruleset ([security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)) |
-| `cgroup_io`, `cgroup_pids` | control | optional (`auto`) | The root delegates the controller | The controller is not enabled. Without `io` the bytes a VMM reads and writes are not counted: they are missing from the sandbox's usage and its [metrics](../operations/metrics.md#control-process) |
+| `cgroup_io`, `cgroup_pids` | control | optional (`vmm.cgroup_io`, `vmm.cgroup_pids`, `auto`) | The root delegates the controller | The controller is not enabled. Without `io` the bytes a VMM reads and writes are not counted: they are missing from the sandbox's usage and its [metrics](../operations/metrics.md#control-process) |
 | `userfaultfd` | control | optional (`remote_memory.userfaultfd`, `off`) | `/dev/userfaultfd` and missing-fault support | No pager (no plan takes one) |
 | `lower_dax` | control | optional (`remote_block.lower_dax`, `auto`) | The pmem device proof: four guests at once each run from a read-only pmem device mounted with DAX | Overlay images are block devices |
-| `ublk_worker_recovery` | remote | optional (`auto`) | `UBLK_F_USER_RECOVERY` with re-issue | A device whose worker dies fails its I/O |
-| `ublk_user_copy` | remote | optional (`auto`) | `UBLK_F_USER_COPY` | Each queue holds a buffer per tag |
-| `ublk_update_size` | remote | optional (`auto`) | `UBLK_F_UPDATE_SIZE` | A kept disk device serves only a disk of its own size |
-| `ublk_batch_io` | remote | optional (`off`) | The batch commands (Linux 7.0); needs user copy | One command per tag |
-| `cachestat` | remote | optional (`auto`) | The `cachestat` system call | No disk device is kept started |
+| `ublk_worker_recovery` | remote | optional (`remote_block.device.worker_recovery`, `auto`) | `UBLK_F_USER_RECOVERY` with re-issue | A device whose worker dies fails its I/O |
+| `ublk_user_copy` | remote | optional (no setting) | `UBLK_F_USER_COPY` | The remote process serves no device |
+| `ublk_update_size` | remote | optional (`pool.ublk.update_size`, `auto`) | `UBLK_F_UPDATE_SIZE` | A kept disk device serves only a disk of its own size |
+| `ublk_batch_io` | remote | optional (no setting: never used) | The batch commands (Linux 7.0); needs user copy | One command per tag |
+| `cachestat` | remote | optional (`pool.ublk.cachestat`, `auto`) | The `cachestat` system call | No disk device is kept started |
 
 The host probe also reads `/sys/devices/system/cpu/vulnerabilities/meltdown` and reports it in the
 node's CPU label; no check judges it. `--setup-host` turns off KVM's per-VM NX huge page recovery

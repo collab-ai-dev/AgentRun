@@ -568,6 +568,10 @@ impl ReclaimSettings {
     }
 }
 
+/// The most sealed deltas a hold may keep: a chain is 32 layers, and a restore needs room for its
+/// writer and for one more cut.
+const HOLD_MOST_MAX: u32 = 30;
+
 /// The `[local_cow]` section: the local delta engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -575,11 +579,11 @@ pub struct LocalCowSettings {
     /// The chunk allocated at a writer's first write into it: a power of two from 8 to 1024
     /// KiB, or 0.
     pub allocate_ahead_kib: u32,
-    /// The bound of a Firecracker cut's drain, in milliseconds.
+    /// The bound of the drain at a cut of a running Cloud Hypervisor drive, in milliseconds.
     pub settle_wait_ms: u64,
-    /// Fold tiers.
+    /// The run of deltas of one level that a capture's fold takes.
     pub fold_fanin: u32,
-    /// The deepest hold.
+    /// The sealed deltas that a capture leaves in a hold: past it, the oldest fold into one.
     pub hold_most: u32,
 }
 
@@ -604,8 +608,8 @@ impl LocalCowSettings {
             );
         }
         check.at_least("local_cow.settle_wait_ms", self.settle_wait_ms, 1);
-        check.at_least("local_cow.fold_fanin", self.fold_fanin, 2);
-        check.at_least("local_cow.hold_most", self.hold_most, 1);
+        check.range("local_cow.fold_fanin", self.fold_fanin, 2, HOLD_MOST_MAX);
+        check.range("local_cow.hold_most", self.hold_most, 1, HOLD_MOST_MAX);
     }
 }
 

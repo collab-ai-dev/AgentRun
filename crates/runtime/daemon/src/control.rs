@@ -22,9 +22,9 @@ use agentrun_launch::{
 use agentrun_metrics::{ExportSettings, Exporter, PeriodicExport, Registry};
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
-    ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
-    PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication, RoundEncoder,
-    StartAssembly,
+    ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, MemoryOpen, NetPlane,
+    NoLink, PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication,
+    RoundEncoder, StartAssembly,
 };
 use agentrun_node::{Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity};
 use agentrun_node_api::{
@@ -629,6 +629,47 @@ fn tenant_token(source: &TokenSource) -> Result<String> {
     }
 }
 
+/// The writers and the folds that `local_cow` asks for.
+fn apply_disk_settings(
+    local: &mut LocalSettings,
+    configuration: &NodeConfiguration,
+) -> agentrun_chains::Result<()> {
+    let cow = &configuration.local_cow;
+    local.writer.allocate_ahead =
+        agentrun_chains::writer::allocate_ahead_shift(cow.allocate_ahead_kib)?;
+    local.fold = agentrun_chains::FoldPolicy::new(cow.fold_fanin as usize, cow.hold_most as usize)?;
+    Ok(())
+}
+
+/// How a restore opens the memory that the remote process serves: a device of the shape that
+/// process keeps started ahead, which it reads from the same settings.
+fn memory_open(configuration: &NodeConfiguration) -> MemoryOpen {
+    use agentrun_node_channel::records::backing::Playback as Played;
+    use agentrun_node_config::Playback;
+    let memory = &configuration.remote_memory;
+    let device = &configuration.remote_block.device;
+    let playback_mib = match memory.playback_budget_mib {
+        0 => 1_024,
+        mib => mib,
+    };
+    MemoryOpen {
+        queues: u16::try_from(memory.device_queues).unwrap_or(u16::MAX),
+        queue_depth: u16::try_from(device.queue_depth).unwrap_or(u16::MAX),
+        max_io_bytes: u32::try_from(device.max_io_bytes).unwrap_or(u32::MAX),
+        fault_deadline_ms: configuration
+            .remote_read
+            .guest_read_deadline_secs
+            .saturating_mul(1_000),
+        playback: match memory.playback {
+            Playback::Off => Played::Off,
+            Playback::NewestGeneration => Played::NewestGeneration,
+            Playback::Recorded => Played::Recorded,
+            Playback::RecordedOrNewest => Played::RecordedOrNewest,
+        },
+        playback_budget_pages: playback_mib.saturating_mul((1 << 20) / 4_096),
+    }
+}
+
 /// The standalone node's ticket signer: the seed `auth.ticket_seed_file` holds, under
 /// `auth.ticket_kid`; none on a managed node. A node whose `auth.ticket_keys` does not list
 /// the public half of its seed under that kid refuses to start: no verifier would accept its
@@ -645,6 +686,10 @@ pub fn ticket_issuer(configuration: &NodeConfiguration) -> Result<Option<TicketI
     let kid = KeyId::parse(kid).map_err(boxed("read auth.ticket_kid"))?;
     let issuer =
         TicketIssuer::from_seed_text(kid, &text).map_err(boxed("read auth.ticket_seed_file"))?;
+    let lives = u32::try_from(auth.ticket_ttl_secs).unwrap_or(u32::MAX);
+    let issuer = issuer
+        .with_connect_ttl_secs(lives)
+        .map_err(boxed("read auth.ticket_ttl_secs"))?;
     let own = issuer.issuer_key();
     let listed = auth
         .ticket_keys
@@ -1406,6 +1451,9 @@ impl<B: Backend> ControlProcess<B> {
         local.layered_memory = B::LAYERED_MEMORY;
         local.served_pmem_images = settings.served_pmem_images;
         local.data_dirs = settings.data_dirs.clone();
+        apply_disk_settings(&mut local, &configuration)
+            .map_err(|error| DaemonError::component("read [local_cow]", BoxError::new(error)))?;
+        local.served_memory = memory_open(&configuration);
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)
                 .map_err(|error| DaemonError::component("open the local assembly", error))?

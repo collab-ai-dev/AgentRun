@@ -297,6 +297,11 @@ impl Default for LowerDeviceSettings {
     }
 }
 
+/// The most queues the ublk driver gives a device.
+const DEVICE_QUEUES_MAX: u32 = 4_096;
+/// The most requests it takes on one.
+const DEVICE_DEPTH_MAX: u32 = 4_096;
+
 /// `[remote_block.device]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -309,6 +314,8 @@ pub struct BlockDeviceSettings {
     pub max_io_bytes: u64,
     /// How long a queue may hold a request before the device is judged stuck, in seconds.
     pub worker_stall_secs: u64,
+    /// A device outlives the process that serves it, and the next process takes it back.
+    pub worker_recovery: Choice,
 }
 
 impl Default for BlockDeviceSettings {
@@ -318,6 +325,7 @@ impl Default for BlockDeviceSettings {
             queue_depth: 64,
             max_io_bytes: 256 * KIB,
             worker_stall_secs: 120,
+            worker_recovery: Choice::Auto,
         }
     }
 }
@@ -399,17 +407,35 @@ impl RemoteBlockSettings {
             60,
             3_600,
         );
-        check.at_least("remote_block.device.queues", self.device.queues, 1);
-        check.at_least(
+        check.range(
+            "remote_block.device.queues",
+            self.device.queues,
+            1,
+            DEVICE_QUEUES_MAX,
+        );
+        check.range(
             "remote_block.device.queue_depth",
             self.device.queue_depth,
             1,
+            DEVICE_DEPTH_MAX,
         );
-        check.at_least(
+        check.rule(
+            self.device.max_io_bytes.is_power_of_two()
+                && (4 * KIB..=1 << 30).contains(&self.device.max_io_bytes),
             "remote_block.device.max_io_bytes",
-            self.device.max_io_bytes,
-            4 * KIB,
+            "a power of two from 4 KiB to 1 GiB",
         );
+        // No boot stands on a served disk yet: a node that asks for one would boot from a file
+        // it holds, and say nothing.
+        for (key, asked) in [
+            ("remote_block.serve_held_images", self.serve_held_images),
+            (
+                "remote_block.serve_overlay_startup_builds",
+                self.serve_overlay_startup_builds,
+            ),
+        ] {
+            check.rule(!asked, key, "false: a boot over a served disk is not built");
+        }
         check.at_least("remote_block.max_pending_cuts", self.max_pending_cuts, 1);
         check.at_least(
             "remote_block.maintenance_interval_secs",
@@ -529,7 +555,12 @@ impl Default for RemoteMemorySettings {
 
 impl RemoteMemorySettings {
     pub(crate) fn check(&self, check: &mut Check) {
-        check.at_least("remote_memory.device_queues", self.device_queues, 1);
+        check.range(
+            "remote_memory.device_queues",
+            self.device_queues,
+            1,
+            DEVICE_QUEUES_MAX,
+        );
         if let Some(dir) = &self.sparse_cache_dir {
             check.absolute("remote_memory.sparse_cache_dir", dir);
         }

@@ -218,24 +218,26 @@ fn setting(choice: Choice) -> Setting {
     }
 }
 
-/// The node file's setting of an optional capability, where the node file has one.
-fn configured_setting(
-    configuration: &NodeConfiguration,
-    capability: HostCapability,
-    key: Option<&str>,
-) -> Option<Setting> {
+/// What the node file sets an optional capability's `key` to; none for a key it does not have.
+fn configured_setting(configuration: &NodeConfiguration, key: &str) -> Option<Setting> {
     let vmm = &configuration.vmm;
-    let choice = match (capability, key) {
-        (HostCapability::CgroupIo, _) => vmm.cgroup_io,
-        (HostCapability::CgroupPids, _) => vmm.cgroup_pids,
-        (_, Some("vmm.firecracker.memory_device")) => vmm.firecracker.memory_device,
-        (_, Some("written_pages")) => vmm.firecracker.written_pages,
-        (_, Some("discard_writable_drives")) => vmm.firecracker.discard_writable_drives,
-        (_, Some("burst_restores_at")) if vmm.firecracker.burst_restores_at == 0 => Choice::Off,
-        (_, Some("remote_memory.userfaultfd")) => configuration.remote_memory.userfaultfd,
-        (_, Some("remote_block.lower_dax")) => configuration.remote_block.lower_dax,
-        (_, Some("node.landlock")) => configuration.node.landlock,
-        (_, Some("pool.ublk.update_size")) => configuration.pool.ublk.update_size,
+    let block = &configuration.remote_block;
+    let choice = match key {
+        "vmm.cgroup_io" => vmm.cgroup_io,
+        "vmm.cgroup_pids" => vmm.cgroup_pids,
+        "vmm.firecracker.memory_device" => vmm.firecracker.memory_device,
+        "vmm.firecracker.written_pages" => vmm.firecracker.written_pages,
+        "vmm.firecracker.discard_writable_drives" => vmm.firecracker.discard_writable_drives,
+        "vmm.firecracker.burst_restores_at" if vmm.firecracker.burst_restores_at == 0 => {
+            Choice::Off
+        }
+        "vmm.firecracker.burst_restores_at" => Choice::Auto,
+        "remote_memory.userfaultfd" => configuration.remote_memory.userfaultfd,
+        "remote_block.lower_dax" => block.lower_dax,
+        "remote_block.device.worker_recovery" => block.device.worker_recovery,
+        "node.landlock" => configuration.node.landlock,
+        "pool.ublk.update_size" => configuration.pool.ublk.update_size,
+        "pool.ublk.cachestat" => configuration.pool.ublk.cachestat,
         _ => return None,
     };
     Some(setting(choice))
@@ -285,7 +287,7 @@ pub fn decided_capabilities(
         .map(|capability| {
             let setting = match capability.spec().kind {
                 CapabilityKind::Optional { setting, .. } => {
-                    configured_setting(configuration, capability, setting)
+                    setting.and_then(|key| configured_setting(configuration, key))
                 }
                 CapabilityKind::Required | CapabilityKind::Automatic => None,
             };
@@ -850,10 +852,22 @@ pub fn firecracker_config(
         burst_restores_at: settings.burst_restores_at,
         netns_path,
         timeouts: Timeouts::FIRECRACKER,
-        overhead: MemoryOverhead::default(),
+        overhead: memory_overhead(configuration),
         runtime: inputs.runtime.clone(),
     };
     Ok((config, host_config))
+}
+
+/// What the kernel's limit of a VMM allows beside its guest's memory: what the ledger charges
+/// for it (`capacity.overhead`), and the page cache that nobody charges.
+fn memory_overhead(configuration: &NodeConfiguration) -> MemoryOverhead {
+    let overhead = configuration.capacity.overhead;
+    MemoryOverhead {
+        base_mib: overhead.memory_base_mib,
+        per_guest_gib_mib: overhead.memory_per_guest_gib_mib,
+        per_vcpu_mib: overhead.memory_per_vcpu_mib,
+        page_cache_mib: configuration.capacity.memory.vmm_page_cache_mib,
+    }
 }
 
 impl Backend for FirecrackerDriver {
@@ -1091,6 +1105,7 @@ pub fn cloud_hypervisor_config(
     config.disk_queues = settings.disk_queues;
     config.guest_disk_read_ahead_kib = settings.guest_disk_read_ahead_kib;
     config.guest_flush = settings.guest_flush;
+    config.overhead = memory_overhead(configuration);
     config.settle_wait = std::time::Duration::from_millis(configuration.local_cow.settle_wait_ms);
     config.burst_restores_at = settings.burst_restores_at;
     config.timeouts = Timeouts::cloud_hypervisor(std::time::Duration::from_millis(

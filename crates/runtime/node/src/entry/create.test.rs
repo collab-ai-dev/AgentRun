@@ -812,6 +812,47 @@ fn a_create_s_limits_of_flows_are_kept_as_asked_or_refused() {
 }
 
 #[test]
+fn a_create_and_a_resize_outside_the_node_s_sizes_are_refused() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.sizes = crate::SizeBounds {
+            vcpus: (1, 4),
+            mem_mib: (128, 4_096),
+        };
+    });
+    let refused = |size: (u32, u64), most: Option<u32>| {
+        let mut request = node.boot_request(sandbox());
+        request.size = Some(agentrun_domain::Size::new(size.0, size.1).unwrap());
+        request.vcpus_resize = most.map(|most| agentrun_domain::VcpusResize::new(most).unwrap());
+        node.engine().create(request).unwrap_err().to_string()
+    };
+    for (size, most, why) in [
+        ((5, 512), None, "the guest has 5 vCPUs"),
+        ((1, 64), None, "the guest has 64 MiB of memory"),
+        ((2, 512), Some(8), "the most the guest grows to has 8 vCPUs"),
+    ] {
+        let error = refused(size, most);
+        assert!(error.contains(why), "{error}");
+    }
+    assert_eq!(node.engine().core.store.live_rows().len(), 0);
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.size = Some(agentrun_domain::Size::new(2, 512).unwrap());
+    node.engine().create(request).unwrap();
+    let resize = crate::ResizeRequest {
+        mutation: mutation(),
+        vcpus: None,
+        mem_mib: Some(8_192),
+        limits: None,
+        budget: None,
+    };
+    let error = node.engine().resize(id, resize).unwrap_err().to_string();
+    assert!(
+        error.contains("the resize's target has 8192 MiB"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_run_is_admitted_under_its_sandbox_s_limits_of_flows_and_no_resize_changes_them() {
     let node = FakeNode::new();
     let id = sandbox();

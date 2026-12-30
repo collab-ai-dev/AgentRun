@@ -20,7 +20,7 @@ use crate::names::temporary_name;
 use crate::root::{make_read_only, remove_name, rename};
 use crate::versions::IMPORTED_LEVEL;
 
-/// The default fan-in of a fold tier (`local_cow.fold_fanin`).
+/// The fan-in of a fold tier unless the node file names another (`local_cow.fold_fanin`).
 pub const FOLD_FANIN: usize = 4;
 
 /// The largest copy a fold makes at once: 1 MiB.
@@ -59,6 +59,18 @@ pub struct FoldWindow {
 }
 
 impl FoldPolicy {
+    /// The policy of `local_cow.fold_fanin` and `local_cow.hold_most`. A hold deeper than a
+    /// restore lays out is refused, as is a fold of less than two deltas.
+    pub fn new(fanin: usize, hold_most: usize) -> Result<Self> {
+        ensure!(
+            fanin >= 2 && (1..=crate::hold::LAY_OUT_MOST).contains(&hold_most),
+            RefusedSnafu {
+                reason: "a fold takes 2 deltas or more, and a hold keeps 1 to 30",
+            }
+        );
+        Ok(FoldPolicy { fanin, hold_most })
+    }
+
     /// The policy of a capture that a stopped guest waits for, whose deltas others may have
     /// already: every delta stays the file it is, and only a hold that no restore could lay out
     /// folds its oldest ones. The next capture folds what this one left.

@@ -17,9 +17,9 @@ use tracing_subscriber::fmt::MakeWriter;
 
 use super::{
     BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config,
-    cloud_hypervisor_proof_answers, cpu_identity, decided_capabilities, firecracker_config,
-    group_id, kvm_abi, landlock_abi, probe_account, probe_context, prove_at_start,
-    start_proof_answers, vmm_store_dirs,
+    cloud_hypervisor_proof_answers, configured_setting, cpu_identity, decided_capabilities,
+    firecracker_config, group_id, kvm_abi, landlock_abi, probe_account, probe_context,
+    prove_at_start, start_proof_answers, vmm_store_dirs,
 };
 
 fn configured(backend: Configured) -> NodeConfiguration {
@@ -164,6 +164,38 @@ fn the_probes_judge_the_paths_for_a_vmm_account_of_the_named_backend() {
     assert!(probe_account(&configuration, groups, None).gids.is_empty());
     // The probes' context names the account wherever a node file is read.
     assert!(probe_context(Some(&configuration)).vmm_account.is_some());
+}
+
+#[test]
+fn every_setting_a_capability_names_is_one_of_the_node_file_and_turns_it_off() {
+    let mut named = 0;
+    for capability in HostCapability::ALL {
+        let agentrun_capability::CapabilityKind::Optional {
+            setting: Some(key), ..
+        } = capability.spec().kind
+        else {
+            continue;
+        };
+        named += 1;
+        let (section, name) = key.rsplit_once('.').unwrap();
+        // Restores at once above which advice is used: none is off.
+        let off = if name == "burst_restores_at" {
+            "0"
+        } else {
+            "\"off\""
+        };
+        let text = format!("[{section}]\n{name} = {off}\n");
+        let configuration: NodeConfiguration =
+            toml::from_str(&text).unwrap_or_else(|error| panic!("{key}: {error}"));
+        assert_eq!(
+            configured_setting(&configuration, key),
+            Some(Setting::Off),
+            "{key}"
+        );
+    }
+    assert!(named > 8, "{named}");
+    let plain = NodeConfiguration::default();
+    assert_eq!(configured_setting(&plain, "remote_block.device.none"), None);
 }
 
 #[test]
@@ -392,6 +424,9 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     configuration.vmm.firecracker.disk_queues = 2;
     configuration.pool.process.high_watermark = 64;
     configuration.pool.process.ready_leaves = 96;
+    configuration.capacity.overhead.memory_base_mib = 60;
+    configuration.capacity.overhead.memory_per_vcpu_mib = 5;
+    configuration.capacity.memory.vmm_page_cache_mib = 200;
     let capabilities = decided(&[HostCapability::Landlock]);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -410,6 +445,11 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     assert_eq!(config.facts.state_format, (14, 0));
     assert_eq!(config.guest_disk_read_ahead_kib, 2_048);
     assert_eq!(config.disk_queues, 2);
+    // What the kernel allows a VMM is what the ledger charges for it and the page cache.
+    assert_eq!(
+        config.overhead.memory_max_bytes(2_048, 2) >> 20,
+        2_048 + 60 + 2 * 16 + 2 * 5 + 200
+    );
     assert_eq!(config.host_cpu_identity, b"cpu");
     assert_eq!(config.kvm_abi, host.kvm_abi);
     assert!(config.track_dirty_pages, "snapshot.mode is soft-dirty");

@@ -39,7 +39,7 @@ use agentrun_ublk::BlockFile;
 
 use crate::records::backing::{MemoryBackingSpec, Playback as SpecPlayback};
 
-/// `remote.prefault_threads`: the reads one device's prefault keeps in flight at most.
+/// The reads one device's prefault keeps in flight at most.
 pub const PREFAULT_THREADS: u32 = 8;
 
 /// The pages of one MiB.

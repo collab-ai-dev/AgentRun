@@ -328,7 +328,7 @@ pub struct DeviceDriver<P> {
     /// The node's disk bases, keyed by [`disks::disk_key`].
     disks: Arc<SharedDevices>,
     peers: Option<Arc<crate::peer::PeerClient>>,
-    /// The node's prefault reads: a pool of `remote.prefault_threads_node` threads.
+    /// The node's prefault reads: a pool of `NODE_PREFAULT_READS` threads.
     prefault: Arc<agentrun_pager::PrefaultPool>,
     /// Where a device's guest reads that must fetch run, and nothing else: no playback fetch,
     /// warm, read-ahead setting or other background work is spawned on it, so a guest's read

@@ -152,10 +152,10 @@ requires `ublk` and refuses a host without it; one that serves none does not pro
 | Capability | Setting (default) | Without it |
 |---|---|---|
 | Worker recovery | `remote_block.device.worker_recovery` (`auto`) | A device whose server dies fails its I/O; the remote process cannot restart under its guests |
-| User copy | `remote_block.device.user_copy` (`auto`) | Each queue holds a buffer for every tag |
-| Batch I/O (Linux 7.0) | `remote_block.device.batch_io` (`off`) | One command per tag on the queue's ring thread; needs user copy |
+| User copy | No setting: every device needs it | The process serves no device |
+| Batch I/O (Linux 7.0) | No setting: not built, and never used | One command per tag on the queue's ring thread |
 | Update size | `pool.ublk.update_size` (`auto`) | A kept disk device serves only a disk of its own size, and no device is started ahead of demand: the kinds' counts are kept added |
-| `cachestat` | `pool.ublk.cachestat` (`auto`) | No disk device is kept started, after a disk or ahead of demand; every disk start starts its own, and the disks' count is kept added |
+| `cachestat` | `pool.ublk.cachestat` (`auto`) | No disk device is started ahead of demand; every disk start starts its own, and the disks' count is kept added |
 
 `auto` uses the capability where present; `on` refuses a host without it; `off` never uses it.
 
@@ -216,11 +216,12 @@ start puts another thread in its place; no queue moves to it, because the driver
 
 ## Batch queues
 
-With the driver's batch commands (Linux 7.0), the ring thread holds the queue's one multishot fetch;
+**Not built**: every queue takes one command per tag. The design, for a driver with batch commands (Linux 7.0): the ring
+thread holds the queue's one multishot fetch;
 each completion carries up to 128 tags in a provided buffer; a pass serves its tags and commits every
 answer in one commit; a read that ends on the pool commits on the thread it ends on, through that
 thread's own ring; a stopping device answers its last requests, then ends the fetch with
-`IO_RES_ABORT`. Off by default, and measured: at 1,000 restores with 64 ring threads, the batch commands were faster in
+`IO_RES_ABORT`. It would be off by default. Evidence (sandbox-lab): at 1,000 restores with 64 ring threads, the batch commands were faster in
 one burst of four and slower in two at the mean (M-300). They save a pooled read's wait for its ring thread, 245 to 264 µs,
 and move the copy and the commit onto the pool, whose reads then wait 199 to 232 µs for a thread against 148 to 167 µs.
 
@@ -273,6 +274,10 @@ one or starts one. A device binding is never copied: a device kept started for t
 number, so a copy past its lease would open another tenant's disk.
 
 ## Disk devices kept started
+
+**Not built**: a disk's device stops after its last guest, because nothing yet proves that no VMM still has it open
+(step 1). What is built is the devices [started ahead of demand](#devices-started-ahead); the node file takes
+`started_high_watermark` and `started_idle_secs`, and nothing reads them. The design:
 
 An immutable disk device can stay started for another source after all memberships and descriptor
 leases end. A start handed one skips `START_DEV` and the elevator switch; the release before it skips
@@ -421,7 +426,7 @@ transfer over 512; no chunk boundary; discard and write-zeroes of at most the la
 block's granularity, one segment a request; a read-only device carries `UBLK_ATTR_READ_ONLY`, any other
 `UBLK_ATTR_VOLATILE_CACHE` (a flush then costs one round trip to the queue). A device sets
 `UBLK_F_USER_COPY` where offered (data moves by `pread`/`pwrite` on the character device, so a queue
-holds no buffer per tag), `UBLK_F_BATCH_IO` for batch queues ([Batch queues](#batch-queues)), and
+holds no buffer per tag) and
 `UBLK_F_NO_AUTO_PART_SCAN` where offered.
 
 ## Recovery by a new remote process

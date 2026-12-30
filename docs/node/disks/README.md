@@ -95,8 +95,8 @@ another shard, and nothing moves between shards.
 | `capacity.disk.usage_refresh_secs` | 5 | How often the control and remote processes measure each data directory's filesystem |
 | `local_cow.allocate_ahead_kib` | 32 | Chunk allocated at a writer's first write into it: a power of two from 8 to 1024, or 0 |
 | `local_cow.settle_wait_ms` | 150 | The bound of the drain at a cut of a running Cloud Hypervisor drive; Firecracker's is a constant of the VMM, 150 ms |
-| `local_cow.fold_fanin`, `hold_most` | 4, 16 | Fold tiers and the deepest hold |
-| `remote_block.serve_held_images` | `false` | Keep every start on a served root |
+| `local_cow.fold_fanin`, `hold_most` | 4, 16 | Fold tiers (2 to 30) and the deepest hold (1 to 30) |
+| `remote_block.serve_held_images` | `false` | Keep every start on a served root: not built, and `true` is refused |
 | `remote_block.lower_dax` | `auto` | Attach overlay images as DAX pmem |
 | `remote_block.lower_device.max_devices` | 256 | Shared image devices at once |
 | `remote_block.device.worker_stall_secs` | 120 | The hang bound of a backing |

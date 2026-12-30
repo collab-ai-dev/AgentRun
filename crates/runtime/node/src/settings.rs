@@ -6,13 +6,70 @@ use std::time::Duration;
 use agentrun_domain::SandboxClass;
 use agentrun_launch::{
     BackendProfile, Charge, ChargePolicy, HostMemorySettings, MAX_SANDBOXES_LIMIT, Overcommit,
-    Overhead,
+    Overhead, PressureThresholds,
 };
 use agentrun_node_config::ControlSection;
 use agentrun_vmm_driver::{BootLine, KernelFeatures};
 use snafu::ResultExt;
 
-use crate::error::{LaunchSnafu, Result};
+use crate::error::{EngineError, LaunchSnafu, Result};
+
+/// The sizes a guest of this node may have (`[machine]`): what a create boots, the most its boot
+/// may grow to, and what a resize asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeBounds {
+    /// The fewest and the most vCPUs.
+    pub vcpus: (u32, u32),
+    /// The least and the most memory, in MiB.
+    pub mem_mib: (u64, u64),
+}
+
+impl SizeBounds {
+    /// Every size: a managed node runs what its cell admitted.
+    pub const ANY: SizeBounds = SizeBounds {
+        vcpus: (1, u32::MAX),
+        mem_mib: (1, u64::MAX),
+    };
+
+    /// Refuses `vcpus` and `mem_mib` of `what` outside the bounds.
+    pub fn check(&self, what: &str, vcpus: u32, mem_mib: u64) -> Result<()> {
+        let (fewest, most) = self.vcpus;
+        if !(fewest..=most).contains(&vcpus) {
+            return Err(EngineError::invalid(format!(
+                "{what} has {vcpus} vCPUs: this node runs {fewest} to {most}"
+            )));
+        }
+        let (least, most) = self.mem_mib;
+        if !(least..=most).contains(&mem_mib) {
+            return Err(EngineError::invalid(format!(
+                "{what} has {mem_mib} MiB of memory: this node runs {least} to {most}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Where the host's memory is under pressure (`capacity.memory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryPressureSettings {
+    /// The used share above which pressure is elevated, in millionths.
+    pub elevated_used_ppm: u64,
+    /// The stall above which it is, in hundredths of a percent.
+    pub elevated_stall_centipercent: u32,
+    /// The used share above which it is high, in millionths.
+    pub high_used_ppm: u64,
+}
+
+impl Default for MemoryPressureSettings {
+    fn default() -> Self {
+        let thresholds = PressureThresholds::default();
+        MemoryPressureSettings {
+            elevated_used_ppm: thresholds.memory_elevated_used_ppm,
+            elevated_stall_centipercent: thresholds.memory_elevated_stall_centipercent,
+            high_used_ppm: thresholds.memory_high_used_ppm,
+        }
+    }
+}
 
 /// The places of each lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +349,10 @@ pub struct EngineSettings {
     /// The persistent root-disk checkpoints: their backlog's bounds, the maintenance loop's
     /// period and how their layers are stored.
     pub rootfs: crate::entry::RootfsSettings,
+    /// The sizes a guest may have.
+    pub sizes: SizeBounds,
+    /// Where the host's memory is under pressure.
+    pub memory_pressure: MemoryPressureSettings,
     /// `capacity.disk.evict_above` and `evict_to`: the disk guard's watermarks.
     pub disk_watermarks: crate::flat::DiskWatermarks,
     /// `capacity.disk.high_above` and `refuse_above`, in millionths: above the first the disk's
@@ -431,6 +492,8 @@ impl EngineSettings {
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
             startup_build: crate::entry::StartupBuildSettings::default(),
             rootfs: crate::entry::RootfsSettings::default(),
+            sizes: SizeBounds::ANY,
+            memory_pressure: MemoryPressureSettings::default(),
             disk_watermarks: crate::flat::DiskWatermarks::default(),
             disk_pressure_ppm: (900_000, 950_000),
             data_dirs: Vec::new(),
@@ -481,6 +544,21 @@ impl EngineSettings {
         settings.open_flows_max = match node.managed {
             true => reach,
             false => reach.min(agentrun_domain::OPEN_FLOWS_CEILING),
+        };
+        if !node.managed {
+            let machine = control.machine;
+            settings.sizes = SizeBounds {
+                vcpus: (machine.min_vcpus, machine.max_vcpus),
+                mem_mib: (machine.min_mem_mib, machine.max_mem_mib),
+            };
+        }
+        settings.memory_pressure = MemoryPressureSettings {
+            elevated_used_ppm: ppm(capacity.memory.elevated_used_ratio),
+            // A percentage of at most 100 with two decimals: the cast loses nothing else.
+            elevated_stall_centipercent: (capacity.memory.elevated_stall_percent.clamp(0.0, 100.0)
+                * 100.0)
+                .round() as u32,
+            high_used_ppm: ppm(capacity.memory.high_used_ratio),
         };
         settings.disk_watermarks = crate::flat::DiskWatermarks {
             evict_above_ppm: ppm(capacity.disk.evict_above),

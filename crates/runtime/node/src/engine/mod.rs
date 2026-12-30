@@ -476,11 +476,15 @@ impl<D: Driver + 'static> Engine<D> {
         let host_memory = HostMemoryAdmission::new(settings.host_memory, &memory)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         let thresholds = PressureThresholds {
+            memory_elevated_used_ppm: settings.memory_pressure.elevated_used_ppm,
+            memory_elevated_stall_centipercent: settings
+                .memory_pressure
+                .elevated_stall_centipercent,
+            memory_high_used_ppm: settings.memory_pressure.high_used_ppm,
             memory_min_available_mib: settings.host_memory.min_available_mib,
             disk_evict_above_ppm: settings.disk_watermarks.evict_above_ppm,
             disk_high_above_ppm: settings.disk_pressure_ppm.0,
             disk_refuse_above_ppm: settings.disk_pressure_ppm.1,
-            ..PressureThresholds::default()
         };
         let mut pressure = HostPressure::new(thresholds)
             .map_err(|error| EngineError::invalid(error.to_string()))?;

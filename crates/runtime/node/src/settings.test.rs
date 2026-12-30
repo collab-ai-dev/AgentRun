@@ -28,6 +28,56 @@ fn the_node_file_gives_the_engine_its_settings() {
 }
 
 #[test]
+fn a_standalone_node_holds_its_guests_to_the_machine_s_sizes_and_a_managed_one_does_not() {
+    let mut configuration = NodeConfiguration::default();
+    configuration.machine.max_vcpus = 8;
+    configuration.machine.max_mem_mib = 16_384;
+    let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
+    let sizes = settings.sizes;
+    for (vcpus, mem_mib, ok) in [
+        (1, 128, true),
+        (8, 16_384, true),
+        (9, 16_384, false),
+        (8, 16_385, false),
+        (1, 127, false),
+    ] {
+        let checked = sizes.check("the guest", vcpus, mem_mib);
+        assert_eq!(checked.is_ok(), ok, "{vcpus} {mem_mib}");
+    }
+    let refused = sizes.check("the guest", 9, 512).unwrap_err().to_string();
+    assert!(
+        refused.contains("the guest has 9 vCPUs: this node runs 1 to 8"),
+        "{refused}"
+    );
+    configuration.node.managed = true;
+    let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
+    assert_eq!(settings.sizes, SizeBounds::ANY);
+}
+
+#[test]
+fn the_node_file_says_when_the_host_s_memory_is_under_pressure() {
+    let mut configuration = NodeConfiguration::default();
+    let of = |configuration: &NodeConfiguration| {
+        EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO)
+            .unwrap()
+            .memory_pressure
+    };
+    assert_eq!(of(&configuration), MemoryPressureSettings::default());
+    let memory = &mut configuration.capacity.memory;
+    memory.elevated_used_ratio = 0.7;
+    memory.elevated_stall_percent = 2.5;
+    memory.high_used_ratio = 0.8;
+    assert_eq!(
+        of(&configuration),
+        MemoryPressureSettings {
+            elevated_used_ppm: 700_000,
+            elevated_stall_centipercent: 250,
+            high_used_ppm: 800_000,
+        }
+    );
+}
+
+#[test]
 fn a_small_host_takes_the_starts_lane_floor() {
     let configuration = NodeConfiguration::default();
     let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();

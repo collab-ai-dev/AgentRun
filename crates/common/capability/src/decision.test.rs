@@ -72,11 +72,11 @@ fn on_refuses_a_host_without_the_feature() {
             .starts_with("remote_memory.userfaultfd is on")
     );
     // A capability with no setting key is named by its own name.
-    let refusal = decide(C::CgroupIo, Process::Control, Some(Setting::On), absent).unwrap_err();
+    let refusal = decide(C::UblkUserCopy, Process::Remote, Some(Setting::On), absent).unwrap_err();
     assert!(matches!(
         refusal,
         Error::RefusedOn {
-            setting: "cgroup_io",
+            setting: "ublk_user_copy",
             ..
         }
     ));

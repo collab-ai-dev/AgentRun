@@ -133,7 +133,7 @@ ls_oom=500  be_oom=900  rate_mib=40
 be_disk_mib_per_sec=8  be_burst_secs=1
 no_disk_ceiling="agentrund --check refuses classes.best_effort.limits.disk_mib_per_sec on the cloud-hv backend"
 # Why a root stands on no device under --served-root.
-no_served_root="the node starts a template of its own file only over images it holds decoded, as a delta over a file, and reads remote_block.serve_held_images nowhere: no root backing was opened"
+no_served_root="the node starts a template of its own file only over images it holds decoded, as a delta over a file: no root backing was opened"
 boot_args="console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
 
 host_tools=(curl openssl python3 fuser ss mount df)
@@ -321,10 +321,6 @@ printf '\n[[auth.tenants]]\nname = "accept01"\ntoken_file = "%s"\n' "${secrets}/
 # A Linux guest starts only on an overlay root: the input image becomes one.
 ACC_TEMPLATE_BACKEND=cloud-hv acc_overlay_template "${node_toml}" acceptance "${mount_dir}/rootfs.ext4" \
   "${mount_dir}" "${bin}" || acc_die "cannot make the acceptance overlay template"
-if (( served_root )); then
-  # Every start of the template is served: a local writer over a read-only device.
-  acc_toml_set "${node_toml}" remote_block serve_held_images true
-fi
 acc_toml_valid "${node_toml}" || acc_die "the node file does not parse"
 if ! "${bin}/agentrund" --config "${node_toml}" --check > "${report_dir}/check.log" 2>&1; then
   acc_die "agentrund refuses the configuration: $(tail -n 2 "${report_dir}/check.log" | tr '\n' ' ')"

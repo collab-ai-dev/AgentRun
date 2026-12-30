@@ -287,13 +287,17 @@ fn allocate_ahead_is_a_power_of_two_from_8_to_1024_or_0() {
         };
         assert_eq!(keys(|c| cow.check(c)).is_empty(), ok, "{kib}");
     }
-    let cow = LocalCowSettings {
-        fold_fanin: 1,
-        hold_most: 0,
-        settle_wait_ms: 0,
-        ..LocalCowSettings::default()
-    };
-    assert_eq!(keys(|c| cow.check(c)).len(), 3);
+    for (fold_fanin, hold_most, settle_wait_ms, refused) in
+        [(1, 0, 0, 3), (31, 31, 1, 2), (30, 30, 1, 0), (2, 1, 1, 0)]
+    {
+        let cow = LocalCowSettings {
+            fold_fanin,
+            hold_most,
+            settle_wait_ms,
+            ..LocalCowSettings::default()
+        };
+        assert_eq!(keys(|c| cow.check(c)).len(), refused, "{cow:?}");
+    }
 }
 
 #[test]

@@ -9,6 +9,9 @@ use crate::values::{Check, Choice};
 /// The most virtio disk queues a VMM is given: a Firecracker VM has at most 31 virtio devices.
 pub const DISK_QUEUES_MAX: u32 = 31;
 
+/// The most queues of a Cloud Hypervisor disk: the drive itself shares its image beside them.
+pub const CLOUD_HV_DISK_QUEUES_MAX: u32 = DISK_QUEUES_MAX - 1;
+
 /// The default first account of the VMM accounts: above every range systemd gives people,
 /// dynamic users and containers.
 pub const DEFAULT_ACCOUNT_BASE: u32 = 1_879_048_192;
@@ -497,8 +500,6 @@ pub struct CloudHvSettings {
     pub burst_restores_at: u32,
     /// How long the VMM's API may take to answer, in milliseconds.
     pub api_ready_timeout_ms: u64,
-    /// How long a guest may take to boot, in seconds.
-    pub guest_boot_timeout_secs: u64,
     /// The first account: each VMM runs as this plus its process ID.
     pub account_base: u32,
     /// The group every VMM account joins.
@@ -521,7 +522,6 @@ impl Default for CloudHvSettings {
             guest_flush: false,
             burst_restores_at: 10,
             api_ready_timeout_ms: 15_000,
-            guest_boot_timeout_secs: 30,
             account_base: DEFAULT_ACCOUNT_BASE,
             account_group: DEFAULT_ACCOUNT_GROUP.to_owned(),
             core_dumps: true,
@@ -570,13 +570,7 @@ impl VmmSettings {
             "vmm.cloud_hv.disk_queues",
             self.cloud_hv.disk_queues,
             1,
-            DISK_QUEUES_MAX,
-        );
-        check.range(
-            "vmm.cloud_hv.guest_boot_timeout_secs",
-            self.cloud_hv.guest_boot_timeout_secs,
-            1,
-            3_600,
+            CLOUD_HV_DISK_QUEUES_MAX,
         );
         check.at_least(
             "vmm.cloud_hv.api_ready_timeout_ms",

@@ -18,7 +18,7 @@ use crate::source::PackedRanges;
 
 /// One prefault read: 1 MiB, buffered, into a buffer it discards.
 pub const PREFAULT_READ: u64 = 1 << 20;
-/// Reads in flight for the whole node (`remote.prefault_threads_node`).
+/// Reads in flight for the whole node.
 pub const NODE_PREFAULT_READS: u32 = 32;
 
 /// The reads one device's prefault keeps in flight:

@@ -28,16 +28,36 @@ use parking_lot::Mutex;
 use crate::subsystems::assembly::{RunningClosure, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingHold, BackingKind, ServedBackings};
 
-/// The queues of a memory device a restore asks for.
-pub const MEMORY_DEVICE_QUEUES: u16 = 4;
-/// The depth of each queue of a memory device.
-pub const MEMORY_DEVICE_DEPTH: u16 = 64;
-/// The largest request of a memory device.
-pub const MEMORY_DEVICE_IO_BYTES: u32 = 256 << 10;
-/// How long a guest's fault waits for its page.
-pub const FAULT_DEADLINE_MS: u64 = 30_000;
-/// The pages a memory device's playback warms at most (1 GiB).
-pub const PLAYBACK_BUDGET_PAGES: u64 = (1 << 30) / 4096;
+/// How a restore opens its memory. Its device's shape is the one that the remote process keeps
+/// started ahead, from the same settings: a restore that asked for another would start its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryOpen {
+    /// The device's queues (`remote_memory.device_queues`).
+    pub queues: u16,
+    /// The depth of each (`remote_block.device.queue_depth`).
+    pub queue_depth: u16,
+    /// The largest request (`remote_block.device.max_io_bytes`).
+    pub max_io_bytes: u32,
+    /// How long a guest's fault waits for its page (`remote_read.guest_read_deadline_secs`).
+    pub fault_deadline_ms: u64,
+    /// What is read ahead of the guest (`remote_memory.playback`).
+    pub playback: Playback,
+    /// The pages of it at most (`remote_memory.playback_budget_mib`).
+    pub playback_budget_pages: u64,
+}
+
+impl Default for MemoryOpen {
+    fn default() -> Self {
+        MemoryOpen {
+            queues: 4,
+            queue_depth: 64,
+            max_io_bytes: 256 << 10,
+            fault_deadline_ms: 30_000,
+            playback: Playback::RecordedOrNewest,
+            playback_budget_pages: (1 << 30) / 4096,
+        }
+    }
+}
 
 /// A part a run's memory device presents: generations `first` to `last` of the closure's memory
 /// chain, over `base` where the run maps a base of its own, else over the device of the
@@ -239,14 +259,16 @@ struct ServedRun {
 #[derive(Debug)]
 pub(crate) struct ServedRuns {
     backings: Arc<dyn ServedBackings>,
+    memory: MemoryOpen,
     runs: Mutex<AHashMap<(SandboxId, u64), ServedRun>>,
     by_backend: Mutex<AHashMap<BackendId, (SandboxId, u64)>>,
 }
 
 impl ServedRuns {
-    pub(crate) fn new(backings: Arc<dyn ServedBackings>) -> Self {
+    pub(crate) fn new(backings: Arc<dyn ServedBackings>, memory: MemoryOpen) -> Self {
         ServedRuns {
             backings,
+            memory,
             runs: Mutex::new(AHashMap::new()),
             by_backend: Mutex::new(AHashMap::new()),
         }
@@ -486,12 +508,12 @@ impl ServedRuns {
             listener_path: PathBuf::new(),
             state_dir: PathBuf::new(),
             prefetch_pages: 0,
-            fault_deadline_ms: FAULT_DEADLINE_MS,
+            fault_deadline_ms: self.memory.fault_deadline_ms,
             take_over: None,
             device: Some(MemoryDeviceSpec {
-                queues: MEMORY_DEVICE_QUEUES,
-                queue_depth: MEMORY_DEVICE_DEPTH,
-                max_io_bytes: MEMORY_DEVICE_IO_BYTES,
+                queues: self.memory.queues,
+                queue_depth: self.memory.queue_depth,
+                max_io_bytes: self.memory.max_io_bytes,
                 part: part.map(|part| DevicePart {
                     chain: chain.document.to_string(),
                     first: part.first,
@@ -501,7 +523,7 @@ impl ServedRuns {
             }),
             playback,
             playback_install: None,
-            playback_budget_pages: PLAYBACK_BUDGET_PAGES,
+            playback_budget_pages: self.memory.playback_budget_pages,
         })?;
         Ok(Some(SentMemoryOpen {
             runs: self,

@@ -732,6 +732,9 @@ pub struct UblkPoolSettings {
     /// Devices started ahead of demand and resized at a start (`UPDATE_SIZE`); off starts none
     /// ahead.
     pub update_size: Choice,
+    /// Disk devices are kept started: only where `cachestat` proves that one holds no page of
+    /// the disk before.
+    pub cachestat: Choice,
     /// Disk devices.
     pub disk: UblkDiskPool,
     /// Memory devices.
@@ -744,6 +747,7 @@ impl Default for UblkPoolSettings {
             high_watermark: 4_096,
             mark_directory: PathBuf::from(UBLK_MARK_DIRECTORY),
             update_size: Choice::Auto,
+            cachestat: Choice::Auto,
             disk: UblkDiskPool::default(),
             memory: UblkMemoryPool::default(),
         }

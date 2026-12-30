@@ -795,6 +795,82 @@ def gate_documented_settings():
         )
 
 
+# A node file's settings that no program reads for what they say, and why each may stay. One that
+# is read after all, or that is gone, leaves this list.
+SETTINGS_NOT_READ = {
+    "started_high_watermark": "no disk device is kept after its last guest yet",
+    "started_idle_secs": "no disk device is kept after its last guest yet",
+    "build_fill_stall_secs": "no startup build waits for a fill yet",
+    "playback_install": "no node starts a pager yet",
+    "prefetch_pages": "no node starts a pager yet",
+    "pager_recovery": "no node starts a pager yet",
+    "serve_held_images": "the check of the file refuses true",
+    "serve_overlay_startup_builds": "the check of the file refuses true",
+    "trusted_direct": "the check of the file refuses any",
+    "firmware_state": "the check of the file takes one value",
+    "allow_shared_mount_server": "the check of the file is what asks for it",
+}
+NODE_CONFIG = "crates/runtime/node-config/src/"
+
+
+def without_checks(text):
+    """`text` without its comments and the bodies of the functions that only check a setting."""
+    text = re.sub(r"//[^\n]*", "", text)
+    kept, at = [], 0
+    for m in re.finditer(r"fn \w*check\w*\s*(?:<[^>]*>)?\(", text):
+        start = text.find("{", m.end())
+        if m.start() < at or start < 0:
+            continue
+        depth, end = 0, start
+        while end < len(text):
+            depth += (text[end] == "{") - (text[end] == "}")
+            end += 1
+            if depth == 0:
+                break
+        kept.append(text[at:start])
+        at = end
+    return "".join(kept) + text[at:]
+
+
+def unread_settings(config, code):
+    """The fields of the settings' structs in `config` that nothing in `code` or `config` reads."""
+    fields = set()
+    for text in config:
+        plain = re.sub(r"//[^\n]*", "", text)
+        for m in re.finditer(r"deny_unknown_fields[^\]]*\)\]\s*(?:#\[[^\]]*\]\s*)*pub struct \w+ \{(.*?)\n\}", plain, re.S):
+            fields.update(re.findall(r"^\s*pub (\w+):", m.group(1), re.M))
+    read_names = set()
+    for text in [*config, *code]:
+        read_names.update(re.findall(r"\.\s*([a-z_][a-z0-9_]*)\b(?!\s*\()", without_checks(text)))
+    return fields - read_names, fields
+
+
+def gate_settings_read():
+    planted = (
+        "#[serde(default, deny_unknown_fields)]\npub struct A {\n    pub used: u32,\n    pub idle: u32,\n}\n"
+        "impl A {\n    fn check(&self, c: &mut Check) {\n        c.at_least(self.idle, 1);\n    }\n}\n"
+    )
+    if unread_settings([planted], ["fn go(a: &A) { run(a.used) } // a.idle"])[0] != {"idle"}:
+        raise GateFailure("the check of read settings does not find the planted one")
+    listed = subprocess.run(
+        ["git", "ls-files", "crates"], cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True
+    ).stdout.splitlines()
+    config, code = [], []
+    for path in listed:
+        aside = path.endswith(".test.rs") or "/tests/" in path or "/benches/" in path or "/examples/" in path
+        if not path.endswith(".rs") or aside or not os.path.isfile(os.path.join(ROOT, path)):
+            continue
+        if path.startswith(NODE_CONFIG):
+            config.append(read(os.path.join(ROOT, path)))
+        elif not path.startswith(("crates/control-plane/", "crates/tools/")):
+            code.append(read(os.path.join(ROOT, path)))
+    unread, fields = unread_settings(config, code)
+    bad = [f"nothing reads {name}" for name in sorted(unread - set(SETTINGS_NOT_READ))]
+    bad += [f"{name} is read, or gone: take it off the list" for name in sorted(set(SETTINGS_NOT_READ) - unread)]
+    if bad:
+        raise GateFailure(f"of the node file's {len(fields)} settings: " + "; ".join(bad))
+
+
 # The programs whose files the judge reads, and the sections a page may name a setting under.
 DEFAULT_PROGRAMS = ("node", "api-server", "collector", "admin-worker")
 SETTING_ALIASES = {"api": ("api_server", "placement")}
@@ -2532,6 +2608,7 @@ GATES = [
     ("drill-metrics", gate_drill_metrics),
     ("drill-logs", gate_drill_logs),
     ("documented-settings", gate_documented_settings),
+    ("settings-read", gate_settings_read),
     ("documented-defaults", gate_documented_defaults),
     ("contract-routes", gate_contract_routes),
     ("peer-paths", gate_peer_paths),

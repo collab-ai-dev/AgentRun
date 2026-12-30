@@ -25,7 +25,7 @@ pub const BLOCKING_SPARE: u64 = 8;
 /// traded its place.
 pub const BLOCK_FILE_THREADS: u64 =
     (crate::backing::BLOCK_FILE_PLACES + crate::backing::FOUNDING_PLACES) as u64;
-/// Prefault threads beyond `remote.prefault_threads_node`.
+/// Prefault threads beyond the reads the node keeps in flight.
 pub const PREFAULT_SPARE: u64 = 8;
 
 /// The settings the bounds are computed from.
@@ -55,7 +55,7 @@ pub struct BoundSettings {
     pub max_vcpus: u64,
     /// `snapshot.encode_threads`.
     pub encode_threads: u64,
-    /// `remote.prefault_threads_node`.
+    /// The prefault reads the node keeps in flight.
     pub prefault_threads_node: u64,
     /// A thread's stack size, in bytes.
     pub stack_bytes: u64,

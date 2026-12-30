@@ -75,7 +75,8 @@ whose every object is complete on the node, opens the chain through a broker tha
 complete local objects, decodes the mapped runs into a staging file (at most 120 s per chunk),
 publishes it read-only under its assembly digest (no read-back, no sync), and records it. A finished
 fill or a pull of a held template wakes the pass. A later boot of that image lays a delta over the
-file and starts no backing. `remote_block.serve_held_images = true` turns this off.
+file and starts no backing. No setting turns this off: `remote_block.serve_held_images = true`, which
+would keep every start on a served root, is refused until a boot can be served.
 
 **No copy shares extents.** Every file copy of the node (an import, a publication, an export, a
 handoff's image) copies data extents through `splice` or a buffer; it never clones and never calls

@@ -245,9 +245,7 @@ printf '\n[[auth.tenants]]\nname = "accept01"\ntoken_file = "%s"\n' "${secrets}/
 acc_overlay_origin "${node_toml}" "${template_root}" "${mount_dir}" "${bin}" \
   || acc_die "cannot encode the overlay root"
 if (( served )); then
-  # Every start of the template is served, and each cut is exported within seconds of its pause,
-  # so the drill reads the layer it wrote.
-  acc_toml_set "${node_toml}" remote_block serve_held_images true
+  # Each cut is exported within seconds of its pause, so the drill reads the layer it wrote.
   acc_toml_set "${node_toml}" remote_block maintenance_interval_secs 2
 fi
 acc_toml_valid "${node_toml}" || acc_die "the node file does not parse"
@@ -595,7 +593,7 @@ if (( served )); then
   if (( devices == 0 )); then
     # A count taken over a local root would be read as a served disk's.
     acc_unported "a boot of the template on a served root" \
-      "the node boots a template only over images it holds decoded, as a delta over a file, and reads remote_block.serve_held_images nowhere: no root backing was opened for the boot"
+      "the node boots a template only over images it holds decoded, as a delta over a file: no root backing was opened for the boot"
     succeeds "delete ${sandbox}" tenant delete "${sandbox}"
     host_state end
     exit 0

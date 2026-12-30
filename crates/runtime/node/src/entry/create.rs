@@ -1000,6 +1000,13 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let boot = BootShape::at_create(size, request.vcpus_resize, request.mem_resize)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
+        let sizes = core.settings.sizes;
+        sizes.check("the guest", size.vcpus(), size.mem_mib())?;
+        sizes.check(
+            "the most the guest grows to",
+            boot.vcpus_max(),
+            boot.mem_max_mib().unwrap_or(size.mem_mib()),
+        )?;
         let disk_mib = SandboxDemand::root_disk_mib(template.disk_mib, request.disk_mib)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         let mut spec = template.spec.clone();

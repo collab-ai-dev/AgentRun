@@ -61,6 +61,9 @@ impl<D: Driver + 'static> Engine<D> {
             request.mem_mib.unwrap_or(current.mem_mib()),
         )
         .map_err(|error| EngineError::invalid(error.to_string()))?;
+        core.settings
+            .sizes
+            .check("the resize's target", target.vcpus(), target.mem_mib())?;
         let boot = entry.record.boot_shape;
         // A boot that only grows gives memory back by a pause of its filesystem alone and a
         // resume that names the size: a conflict with what it runs as, whatever the size asked,

@@ -121,7 +121,9 @@ pub use metrics::{
 pub use placement::TicketRequest;
 pub use recovery::finish::FinishReport;
 pub use recovery::{InventoryReport, SettleReport};
-pub use settings::{DiagnosticsSettings, EngineSettings, LaneBounds};
+pub use settings::{
+    DiagnosticsSettings, EngineSettings, LaneBounds, MemoryPressureSettings, SizeBounds,
+};
 
 #[cfg(test)]
 #[path = "testing.test.rs"]

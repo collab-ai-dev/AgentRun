@@ -269,6 +269,7 @@ queues = 4
 queue_depth = 64
 max_io_bytes = 262144
 worker_stall_secs = 120
+worker_recovery = "on"
 
 [remote_block.range_provider]
 enabled = true
@@ -307,6 +308,7 @@ refill_concurrency = 16
 
 [pool.ublk]
 high_watermark = 4096
+cachestat = "off"
 
 [pool.ublk.disk]
 low_watermark = 128
@@ -653,7 +655,7 @@ tools_drive = "/opt/agentrun/tools/tools-2.6.0.erofs"
 [vmm.cloud_hv]
 binary = "/opt/agentrun/bin/cloud-hypervisor-7a8b9c"
 kernel = "/opt/agentrun/kernels/vmlinux-6.6"
-guest_boot_timeout_secs = 60
+api_ready_timeout_ms = 9000
 
 [snapshot]
 mode = "anon"
@@ -678,7 +680,7 @@ fn a_standalone_cloud_hypervisor_file_parses_and_lists_its_tenants() {
         c.api.listen,
         Some(Listen::Unix("/run/agentrun/control.sock".into()))
     );
-    assert_eq!(c.vmm.cloud_hv.guest_boot_timeout_secs, 60);
+    assert_eq!(c.vmm.cloud_hv.api_ready_timeout_ms, 9_000);
     let tenants = c.tenants();
     assert_eq!(tenants.len(), 2);
     assert_eq!(tenants[0].id.as_str(), "acme0001");

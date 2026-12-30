@@ -362,6 +362,50 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
 }
 
 #[test]
+fn the_node_file_gives_the_disks_their_writers_folds_and_memory_opens() {
+    use agentrun_node_channel::records::backing::Playback;
+    let mut configuration = NodeConfiguration::default();
+    let local = |configuration: &NodeConfiguration| {
+        let mut local = agentrun_node::subsystems::LocalSettings::new("/d", "/t", "m");
+        super::apply_disk_settings(&mut local, configuration).map(|()| local)
+    };
+    // The defaults of the file are those of the crates that use them.
+    let plain = agentrun_node::subsystems::LocalSettings::new("/d", "/t", "m");
+    let told = local(&configuration).unwrap();
+    assert_eq!((told.writer, told.fold), (plain.writer, plain.fold));
+    let open = super::memory_open(&configuration);
+    assert_eq!(open, agentrun_node::subsystems::MemoryOpen::default());
+
+    configuration.local_cow.allocate_ahead_kib = 0;
+    configuration.local_cow.fold_fanin = 6;
+    configuration.local_cow.hold_most = 20;
+    let told = local(&configuration).unwrap();
+    assert_eq!(told.writer.allocate_ahead, 0);
+    assert_eq!((told.fold.fanin, told.fold.hold_most), (6, 20));
+    configuration.local_cow.allocate_ahead_kib = 64;
+    assert_eq!(local(&configuration).unwrap().writer.allocate_ahead, 4);
+    configuration.local_cow.hold_most = 31;
+    assert!(local(&configuration).is_err());
+
+    configuration.remote_memory.device_queues = 2;
+    configuration.remote_memory.playback = agentrun_node_config::Playback::Off;
+    configuration.remote_memory.playback_budget_mib = 64;
+    configuration.remote_block.device.queue_depth = 32;
+    configuration.remote_block.device.max_io_bytes = 128 << 10;
+    configuration.remote_read.guest_read_deadline_secs = 12;
+    let open = super::memory_open(&configuration);
+    assert_eq!(
+        (open.queues, open.queue_depth, open.max_io_bytes),
+        (2, 32, 128 << 10)
+    );
+    assert_eq!(open.fault_deadline_ms, 12_000);
+    assert_eq!(
+        (open.playback, open.playback_budget_pages),
+        (Playback::Off, 64 * 256)
+    );
+}
+
+#[test]
 fn a_standalone_node_signs_with_the_seed_its_keys_list() {
     let dir = short_dir("ticket");
     let profile = DevProfile {
@@ -378,6 +422,11 @@ fn a_standalone_node_signs_with_the_seed_its_keys_list() {
     assert_eq!(mode & 0o777, 0o600);
     let issuer = super::ticket_issuer(&configuration).unwrap().unwrap();
     assert_eq!(issuer.kid().as_str(), "dev");
+    assert_eq!(issuer.connect_ttl_secs(), 300);
+    let mut longer = configuration.clone();
+    longer.auth.ticket_ttl_secs = 900;
+    let issuer = super::ticket_issuer(&longer).unwrap().unwrap();
+    assert_eq!(issuer.connect_ttl_secs(), 900);
     // Minting again keeps the seed.
     let before = std::fs::read(&seed).unwrap();
     super::mint_dev_ticket_key(&configuration).unwrap();

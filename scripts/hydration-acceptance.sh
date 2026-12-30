@@ -691,8 +691,7 @@ stop_store() {
 # The node file: the shipped example, edited key by key.
 
 write_node_file() {
-  local f="${node_toml}" serve_held=false
-  [[ ${rootfs_source} == remote ]] && serve_held=true
+  local f="${node_toml}"
   cp deploy/agentrund.example.toml "${f}"
   acc_node_dirs "${f}" "${data}"
   acc_toml_set "${f}" node run_dir "\"${run_dir}\""
@@ -732,7 +731,6 @@ write_node_file() {
   # The origin is the store, and fills land in the hydration store.
   acc_toml_drop "${f}" artifact_storage.origin
   acc_toml_set "${f}" hydration dirs "[\"${hydrated}\"]"
-  acc_toml_set "${f}" remote_block serve_held_images "${serve_held}"
   cat >> "${f}" <<EOF
 
 [[auth.tenants]]

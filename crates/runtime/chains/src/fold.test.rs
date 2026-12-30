@@ -37,6 +37,22 @@ fn a_stop_folds_nothing_but_the_oldest_deltas_of_a_hold_too_deep_to_lay_out() {
 }
 
 #[test]
+fn a_policy_keeps_no_hold_that_a_restore_cannot_lay_out() {
+    let most = crate::hold::LAY_OUT_MOST;
+    assert_eq!(most, 30);
+    assert_eq!(
+        FoldPolicy::new(3, most).unwrap(),
+        FoldPolicy {
+            fanin: 3,
+            hold_most: most
+        }
+    );
+    for (fanin, hold_most) in [(1, 16), (4, 0), (4, most + 1)] {
+        assert!(FoldPolicy::new(fanin, hold_most).is_err());
+    }
+}
+
+#[test]
 fn past_hold_most_the_oldest_deltas_fold_so_that_hold_most_remain() {
     let levels = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5];
     assert_eq!(levels.len(), 17);

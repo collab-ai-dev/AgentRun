@@ -23,7 +23,8 @@ use crate::root::{
 };
 use crate::writer::{Writer, WriterOptions};
 
-/// The sealed deltas that a capture's folds leave in a hold (`local_cow.hold_most`).
+/// The sealed deltas that a capture's folds leave in a hold, unless the node file names another
+/// count (`local_cow.hold_most`).
 pub const HOLD_MOST: usize = 16;
 
 /// The deepest hold a restore lays out: over it and its writer there is room for one more cut, or

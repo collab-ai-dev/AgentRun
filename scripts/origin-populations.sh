@@ -758,8 +758,8 @@ op_volume_of() { # <node>: the mount the node's own state lies on
   if [[ -n ${node_dir_of[$1]:-} ]]; then echo "${mount_dir}/$1"; else echo "${mount_dir}"; fi
 }
 
-node_config() { # <node> <rootfs source>: the node's file, from the example by editing keys
-  local node=$1 source=$2 index file dir secrets entry table key value
+node_config() { # <node>: the node's file, from the example by editing keys
+  local node=$1 index file dir secrets entry table key value
   local -a data=() hydrated=() disks=()
   index=$(acc_index_of "${node}" "${nodes[@]}")
   file="${config_dir}/${node}.toml"
@@ -846,7 +846,6 @@ node_config() { # <node> <rootfs source>: the node's file, from the example by e
 
   # The read path.
   acc_toml_set "${file}" remote_block sparse_cache_dir "$(op_q "${dir}/sparse-chunks")"
-  acc_toml_set "${file}" remote_block serve_held_images "$([[ ${source} == remote ]] && echo true || echo false)"
   if (( peers )) && [[ -n $(op_range_port "${node}") ]]; then
     acc_toml_set "${file}" remote_block.range_provider enabled true
     acc_toml_set "${file}" remote_block.range_provider bind_addr "$(op_q "127.0.0.1:$(op_range_port "${node}")")"
@@ -1028,11 +1027,11 @@ op_nodes_stop() { # the first half of the teardown, also used to restart the nod
   done
 }
 
-op_nodes_restart() { # <rootfs source>: what serve_held_images says, a node reads once, at start
+op_nodes_restart() { # <rootfs source>: the nodes begin each source with nothing in memory
   local node
   acc_note "restarting the nodes for --rootfs-source $1"
   op_nodes_stop
-  for node in "${nodes[@]}"; do node_config "${node}" "$1"; done
+  for node in "${nodes[@]}"; do node_config "${node}"; done
   op_nodes_start "$1"
 }
 
@@ -2243,7 +2242,7 @@ if [[ -n ${aio_layout} ]]; then
 fi
 
 # ---- the node files and the host ---------------------------------------------------------------
-for node in "${nodes[@]}"; do node_config "${node}" "${rootfs_sources[0]}"; done
+for node in "${nodes[@]}"; do node_config "${node}"; done
 (( ! remote_kill && ! control_kill && ! verify_control_outage )) || op_outage_scripts
 op_remote_pid_script
 

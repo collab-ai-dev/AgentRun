@@ -130,7 +130,8 @@ token_file = "/etc/agentrun/tenants/accept01.token"
 # The guests' machines, diagnostics and capacity.
 
 # A sandbox's size when its request names none, and the bounds of every size a request names.
-# `max_mem_mib` is also the paged-memory ceiling of one sandbox.
+# `max_mem_mib` is also the paged-memory ceiling of one sandbox. A standalone node refuses a size
+# outside the bounds; a managed node runs what its cell admitted.
 [machine]
 default_vcpus = 2
 default_mem_mib = 2048
@@ -405,6 +406,7 @@ sparse_cache_dir = "/var/lib/agentrun/sparse-chunks"
 playback_budget_mib = 0
 playback = "on"
 realizations = ["served", "assembled"]
+# A node serves no boot over a device yet: `true` is refused for both.
 serve_overlay_startup_builds = false
 serve_held_images = false
 lower_dax = "auto"
@@ -420,6 +422,9 @@ queues = 4
 queue_depth = 64
 max_io_bytes = 262144
 worker_stall_secs = 120
+# Whether a device outlives the remote process that serves it, so a new one takes it back: `auto`
+# where the driver recovers, `on` refuses a start without it.
+worker_recovery = "auto"
 
 [remote_block.range_provider]
 enabled = true
@@ -473,9 +478,12 @@ mark_directory = "/run/agentrun-ublk-marks"
 # UPDATE_SIZE: `auto` where the driver advertises it, `on` refuses a start without it, `off`
 # starts none ahead.
 update_size = "auto"
+# Whether disk devices are started ahead too: it takes the `cachestat` system call.
+cachestat = "auto"
 
 [pool.ublk.disk]
 low_watermark = 128
+# No device is kept after its disk yet: nothing reads these two.
 started_high_watermark = 1024
 started_idle_secs = 600
 

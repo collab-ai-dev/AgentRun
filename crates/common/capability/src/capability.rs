@@ -393,7 +393,7 @@ impl HostCapability {
             ),
             C::FirecrackerIoUring => spec(
                 CONTROL,
-                auto("io_engine"),
+                optional(None, Setting::Auto),
                 None,
                 "an io_uring ring sets up",
                 "drives run synchronously",
@@ -401,7 +401,7 @@ impl HostCapability {
             ),
             C::FirecrackerDirectIo => spec(
                 CONTROL,
-                optional(Some("direct_io_block_devices"), Setting::On),
+                optional(None, Setting::On),
                 None,
                 "a loop drive opens O_DIRECT",
                 "host block devices use the page cache",
@@ -409,7 +409,7 @@ impl HostCapability {
             ),
             C::FirecrackerDiscard => spec(
                 CONTROL,
-                optional(Some("discard_writable_drives"), Setting::On),
+                optional(Some("vmm.firecracker.discard_writable_drives"), Setting::On),
                 None,
                 "a writable Async drive with discard",
                 "no drive offers discard",
@@ -425,7 +425,7 @@ impl HostCapability {
             ),
             C::FirecrackerPmemDevice => spec(
                 CONTROL,
-                auto("pmem_device"),
+                optional(None, Setting::Auto),
                 None,
                 "pmem over a loop device",
                 "no served image is a pmem device",
@@ -433,7 +433,7 @@ impl HostCapability {
             ),
             C::FirecrackerVcpuResize => spec(
                 CONTROL,
-                auto("vcpu_resize"),
+                optional(None, Setting::Auto),
                 None,
                 "the vCPU cgroup proof",
                 "no resizable sandbox starts",
@@ -457,7 +457,7 @@ impl HostCapability {
             ),
             C::FirecrackerRounds => spec(
                 CONTROL,
-                auto("rounds"),
+                optional(None, Setting::Auto),
                 None,
                 "one harvest on a probe VM",
                 "a running migration stops its guest once, with no rounds",
@@ -465,7 +465,7 @@ impl HostCapability {
             ),
             C::FirecrackerPagemap => spec(
                 CONTROL,
-                auto("written_pages"),
+                auto("vmm.firecracker.written_pages"),
                 None,
                 "PAGEMAP_SCAN, the rounds proof with pagemap, and a paused VM's start of the dirty log",
                 "VMs restored from a file run on the dirty log",
@@ -473,7 +473,7 @@ impl HostCapability {
             ),
             C::FirecrackerReadAdvice => spec(
                 CONTROL,
-                optional(Some("burst_restores_at"), Setting::Auto),
+                auto("vmm.firecracker.burst_restores_at"),
                 None,
                 "a VMM keeps advice for a load",
                 "every restore reads around its faults",
@@ -497,7 +497,7 @@ impl HostCapability {
             ),
             C::CgroupIo => spec(
                 CONTROL,
-                optional(None, Setting::Auto),
+                auto("vmm.cgroup_io"),
                 None,
                 "the root delegates the io controller",
                 "the controller is not enabled",
@@ -505,7 +505,7 @@ impl HostCapability {
             ),
             C::CgroupPids => spec(
                 CONTROL,
-                optional(None, Setting::Auto),
+                auto("vmm.cgroup_pids"),
                 None,
                 "the root delegates the pids controller",
                 "the controller is not enabled",
@@ -537,10 +537,10 @@ impl HostCapability {
             ),
             C::UblkUserCopy => spec(
                 REMOTE,
-                auto("remote_block.device.user_copy"),
+                optional(None, Setting::Auto),
                 None,
                 "UBLK_F_USER_COPY",
-                "each queue holds a buffer per tag",
+                "the process serves no device",
                 Kernel,
             ),
             C::UblkUpdateSize => spec(
@@ -553,7 +553,7 @@ impl HostCapability {
             ),
             C::UblkBatchIo => spec(
                 REMOTE,
-                optional(Some("remote_block.device.batch_io"), Setting::Off),
+                optional(None, Setting::Off),
                 None,
                 "UBLK_F_BATCH_IO with UBLK_F_USER_COPY",
                 "one command per tag",
@@ -673,7 +673,7 @@ pub enum CapabilityKind {
     Required,
     /// A second code path, chosen by a setting.
     Optional {
-        /// The setting's key, where the configuration names one.
+        /// The setting's key in the node file, in full; none where the node file has none.
         setting: Option<&'static str>,
         /// The choice where the configuration names none.
         default: Setting,

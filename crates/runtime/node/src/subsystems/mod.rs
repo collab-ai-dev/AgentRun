@@ -81,3 +81,4 @@ pub use remote::{
 };
 pub use rounds::{ROUND_MEMORY, RoundEncoder};
 pub use runs::derive as derive_run_table;
+pub use served::MemoryOpen;

@@ -98,7 +98,7 @@ under a churn of restores (inferred, not reproduced: a later churn showed no sta
 | Cache writes after a fetch | The serving runtime's blocking threads | 32 permits for guests' runs, 16 for background runs: a guest's read never queues behind a write |
 | Whole-file fetches for the control process | The serving runtime, 4 objects at once per fetch | 32 permits |
 | Record jobs (backings' and devices' records) | The serving runtime's blocking threads | 32 permits |
-| A memory device's page-cache prefault reads | Threads of their own that share the descriptor table and end when idle | `remote.prefault_threads_node` (32) plus 8 |
+| A memory device's page-cache prefault reads | Threads of their own that share the descriptor table and end when idle | 32 for the node, plus 8 |
 | A peer's range, root or document serve | The serving runtime's blocking threads | `remote_block.range_provider.limits.max_requests` (32) |
 | Publication steps other than a handoff's | The background runtime, each compressing on its own thread | 16 blocking threads; a step past them queues |
 | A handoff's steps | The serving runtime's blocking threads, with the handoff frame pool (`snapshot.encode_threads`) | 4 permits of their own, at most 2 of them for rounds, whose guests run: a stop does not wait for the rounds of others |
@@ -678,7 +678,7 @@ of which a setting bounds:
 | Device queues | Per device: queues × depth × (request size where user copy is off); 195 to 275 KiB of kernel memory measured for a stocked 4-queue device (M-77) |
 | Devices kept started | Host kernel memory, not the process's: about 1.5 MiB each (M-297), at most `pool.ublk.disk.started_high_watermark` (1,024) disk devices and `pool.ublk.memory.low_watermark` (128) memory devices |
 | Block device slots | 16,384 reserved descriptors; two for each presented memory device (its read-ahead open and its prefault open) and one for each image device (its read-ahead open) |
-| Prefault buffers | 1 MiB per prefault thread, at most `prefault_threads_node` + 8 |
+| Prefault buffers | 1 MiB per prefault thread, at most 32 + 8 |
 | Decoded memory frames | 8 frames of 64 KiB per open compressed generation |
 | Frame pool for a handoff | 4 steps × `snapshot.encode_threads` × 64 KiB × 2 |
 | Thread stacks | The thread bound × the stack size |

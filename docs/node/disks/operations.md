@@ -152,7 +152,7 @@ writer changed and not the size of its disk. Before a change starts it
 memory only: bit 7 holds the block alone, bits 2 to 6 count shared holds, the low two bits are the
 ownership value. An engine orders its own overlapping changes, so a block has at most one shared hold
 for each engine: **at most 31 engines share one image**, and a node refuses to start with a disk queue count above
-31 ([D-26](../../decisions/register.md#deviations-from-sandbox-lab)).
+31, or above 30 on Cloud Hypervisor, whose drive shares the image beside its queues ([D-26](../../decisions/register.md#deviations-from-sandbox-lab)).
 
 | Change | Hold |
 |---|---|
