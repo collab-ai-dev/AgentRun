@@ -77,6 +77,7 @@ use crate::subsystems::assembly::{
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
+use crate::subsystems::lookups::{RunNames, StoreImages};
 use crate::subsystems::runs;
 use crate::subsystems::served::{MemoryOpen, ServedRuns};
 
@@ -336,6 +337,10 @@ pub struct LocalAssembly {
     recording_images: Mutex<AHashMap<SandboxId, Vec<RecordingImage>>>,
     /// The templates held at their head, by reference: read from their directory at first use.
     heads: Mutex<Option<std::collections::BTreeMap<String, TemplateHeadRecord>>>,
+    /// The files of the image stores, by device and inode.
+    store_images: StoreImages,
+    /// The names of the runs in a VMM process's own chain directory.
+    run_names: RunNames,
 }
 
 /// A base file's identity and the memory's size: device, inode, length, change time (seconds
@@ -1077,6 +1082,8 @@ impl LocalAssembly {
             recording: Mutex::new(AHashMap::new()),
             recording_images: Mutex::new(AHashMap::new()),
             heads: Mutex::new(None),
+            store_images: StoreImages::default(),
+            run_names: RunNames::default(),
         })
     }
 
@@ -1313,31 +1320,22 @@ impl LocalAssembly {
     }
 
     /// The base a run's drive `index` stands on for a checkpoint's image `image`: the store's
-    /// file the image is a link of (matched by device and inode among the regular files at the
-    /// top of the tools and decoded stores), which every VMM may read; else the image hard-linked
-    /// once into the run's chain directory.
+    /// file the image is a link of (a regular file at the top of the tools and decoded stores,
+    /// matched by device and inode), which every VMM may read; else the image hard-linked once
+    /// into the run's chain directory. An image with one name is no store's, and no store is
+    /// looked through for it.
     fn base_of(&self, vm: &VmDir, image: &Path, index: u32) -> Result<PathBuf, BoxError> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = fs::metadata(image).map_err(io_error("read a checkpoint's image", image))?;
-        let stores = std::iter::once(self.data.path().join("tools"))
-            .chain(self.shards.dirs().map(|(dir, _)| dir.join("decoded")));
-        for store in stores {
-            let Ok(entries) = fs::read_dir(store) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with('.') {
-                    continue;
-                }
-                let path = entry.path();
-                if let Ok(found) = fs::symlink_metadata(&path)
-                    && found.is_file()
-                    && (found.dev(), found.ino()) == (meta.dev(), meta.ino())
-                {
-                    uses(&path);
-                    return Ok(path);
-                }
-            }
+        let stores = || {
+            std::iter::once(self.data.path().join("tools"))
+                .chain(self.shards.dirs().map(|(dir, _)| dir.join("decoded")))
+                .collect()
+        };
+        if meta.nlink() > 1
+            && let Some(path) = self.store_images.find((meta.dev(), meta.ino()), stores)
+        {
+            return Ok(path);
         }
         let linked = vm.file(&format!("drive-{index}.image"));
         link_file(image, &linked)?;
@@ -1392,6 +1390,7 @@ impl LocalAssembly {
             }
             linked => linked.map_err(io_error("name a run's chain directory", &path))?,
         }
+        self.run_names.named(&own, path);
         Ok(vm)
     }
 
@@ -1401,6 +1400,9 @@ impl LocalAssembly {
         let name = self.run_dir(sandbox, generation);
         if fs::symlink_metadata(&name).is_ok_and(|meta| meta.file_type().is_symlink()) {
             let _ = fs::remove_file(&name);
+            if let Some(own) = vm.path().file_name() {
+                self.run_names.forget(&own.to_string_lossy());
+            }
         }
         if let Err(error) = VmDir::at(vm.path()).remove() {
             tracing::warn!(dir = %vm.path().display(), %error, "a chain directory was not removed");
@@ -2012,12 +2014,10 @@ impl LocalAssembly {
                 fs::symlink_metadata(hold.dir().join(sealed_name(&name, slot.index, None))).is_ok()
             });
             if held.is_none() && fs::metadata(&image).is_ok_and(|meta| meta.is_file()) {
-                // A flat closure: the disk is one image, which the run links once and lays a
-                // writer over.
-                let linked = vm.file(&format!("drive-{}.image", slot.index));
-                link_file(&image, &linked)?;
+                // A flat closure: the disk is one image, which the run lays a writer over.
+                let base = self.base_of(vm, &image, slot.index)?;
                 let writer = drive_of(vm, slot.index)
-                    .create(BaseSource::File(&linked), size, self.settings.writer)
+                    .create(BaseSource::File(&base), size, self.settings.writer)
                     .map_err(chain_error("create a writer over a flat closure"))?;
                 name_writer(&mut spec, slot, &writer.path)?;
                 continue;
@@ -3379,12 +3379,21 @@ impl LocalAssembly {
     }
 
     /// Removes the chain directory `vms/<backend id>` names, and the name; a process's own
-    /// directory goes with each run name of `sandbox` that links it.
-    fn release_backend(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
+    /// directory goes with each run name that links it.
+    fn release_backend(&self, backend_id: BackendId) -> Result<(), BoxError> {
         let own = backend_id.to_string();
-        for root in self.shards.roots() {
-            release_in(root, sandbox, &own)?;
+        let vms = self.shards.first().vms();
+        let names = self.run_names.of(&own, self.shards.roots());
+        for path in names.map_err(io_error("list the names of the runs", &vms))? {
+            // A name an attempt of the same run made again leads to another process's directory.
+            if fs::read_link(&path).is_ok_and(|target| target == Path::new(&own)) {
+                fs::remove_file(&path).map_err(io_error("remove a run's name", &path))?;
+            }
         }
+        for root in self.shards.roots() {
+            release_in(root, &own)?;
+        }
+        self.run_names.forget(&own);
         Ok(())
     }
 }
@@ -3437,22 +3446,8 @@ fn seal_import(staged: &StagedDelta) -> Result<(), BoxError> {
     fs::set_permissions(&path, permissions).map_err(io_error("set an import's mode", &path))
 }
 
-/// Removes, in `root`, the chain directory `vms/<own>` names and the name; a process's own
-/// directory goes with each run name of `sandbox` that links it.
-fn release_in(root: &DeltaRoot, sandbox: SandboxId, own: &str) -> Result<(), BoxError> {
-    let prefix = format!("{sandbox}.g");
-    if let Ok(entries) = fs::read_dir(root.vms()) {
-        for entry in entries.flatten() {
-            let linked = entry.file_name().to_str().is_some_and(|name| {
-                name.starts_with(&prefix)
-                    && fs::read_link(entry.path()).is_ok_and(|target| target == Path::new(own))
-            });
-            if linked {
-                let path = entry.path();
-                fs::remove_file(&path).map_err(io_error("remove a run's name", &path))?;
-            }
-        }
-    }
+/// Removes, in `root`, the chain directory `vms/<own>` names and the name.
+fn release_in(root: &DeltaRoot, own: &str) -> Result<(), BoxError> {
     let named = root.vms().join(own);
     let meta = match fs::symlink_metadata(&named) {
         Ok(meta) => meta,
@@ -3775,11 +3770,11 @@ impl StartAssembly for LocalAssembly {
             .map(|_| ())
     }
 
-    fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
+    fn release(&self, _sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         if let Some(served) = &self.served {
             served.release(backend_id);
         }
-        self.release_backend(sandbox, backend_id)
+        self.release_backend(backend_id)
     }
 
     fn mapped_image(&self, backend_id: BackendId) -> Option<crate::flat::ImageId> {
@@ -3820,6 +3815,7 @@ impl StartAssembly for LocalAssembly {
         // A run laid out in its process's directory: the link goes, and what it names.
         if let Ok(target) = fs::read_link(&path) {
             fs::remove_file(&path).map_err(io_error("remove an unwound run's name", &path))?;
+            self.run_names.forget(&target.to_string_lossy());
             return VmDir::at(&root.vms().join(target))
                 .remove()
                 .map_err(chain_error("remove an unwound start's chain directory"));

@@ -17,6 +17,7 @@ mod guest;
 mod health;
 mod link;
 mod local;
+mod lookups;
 mod mounts;
 mod net;
 mod planes;

@@ -573,6 +573,37 @@ fn a_flat_closure_is_linked_into_the_run_and_a_writer_laid_over_it() {
 }
 
 #[test]
+fn a_flat_closure_of_a_store_s_image_stands_on_the_store_s_file_and_links_nothing() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let store = fixture.dir.path().join("data/decoded");
+    fs::create_dir_all(&store).unwrap();
+    let kept = store.join("shared.img");
+    fs::File::create(&kept).unwrap().set_len(1 << 30).unwrap();
+    let dir = fixture.checkpoint("remote-shared");
+    fs::hard_link(&kept, dir.join(image_name(drive))).unwrap();
+    let saved = VmDescription::new(spec).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    assert_eq!(root_writer(&laid.spec), run.join(writer_name(drive)));
+    assert_eq!(fs::read_link(run.join(base_name(drive))).unwrap(), kept);
+    let links = std::os::unix::fs::MetadataExt::nlink(&fs::metadata(&kept).unwrap());
+    assert_eq!(links, 2, "the store's and the closure's");
+}
+
+#[test]
 fn an_unwound_start_gives_its_directory_back() {
     let fixture = fixture();
     let sandbox = sandbox();
