@@ -429,6 +429,7 @@ fn prefetch_of(
         memory_chain,
         rootfs_chain,
         rootfs_base,
+        rootfs_drive: request.rootfs_drive,
         holders,
         deadline_unix_millis: request.deadline_at.min(now_ms + PREFETCH_MOST_MS),
     })

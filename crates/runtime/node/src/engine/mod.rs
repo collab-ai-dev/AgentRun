@@ -339,6 +339,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) parts: Arc<crate::flat::PartStore>,
     /// The layers the rounds of inbound running handoffs fill.
     pub(crate) round_parts: crate::entry::round_part::RoundParts,
+    /// The disks that the rounds of inbound handoffs fill.
+    pub(crate) round_disks: crate::entry::round_disk::RoundDisks,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
     /// The delta roots of the data directories.
@@ -547,6 +549,7 @@ impl<D: Driver + 'static> Engine<D> {
             held: crate::entry::held::HeldLedger::new(u64::try_from(started_ms).unwrap_or(1)),
             parts,
             round_parts: crate::entry::round_part::RoundParts::default(),
+            round_disks: crate::entry::round_disk::RoundDisks::default(),
             ledger: crate::ledger::MaintenanceLedger::new(
                 Arc::clone(&disk),
                 settings.disk_watermarks,

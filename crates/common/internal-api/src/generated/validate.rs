@@ -11578,6 +11578,10 @@ fn check_handoff_round_request(v: &Value, at: &At<'_>) -> R {
             "rootfs_base" => {
                 check_rootfs_chain_base(x420, at421)?;
             }
+            "rootfs_drive" => {
+                refuse(!(is_integer(x420)), at421, "not integer")?;
+                refuse(below(x420, 0), at421, "below 0")?;
+            }
             _ => {
                 return at421.fail("unknown field");
             }
@@ -14034,6 +14038,10 @@ fn check_node_artifact_prefetch_request(v: &Value, at: &At<'_>) -> R {
             }
             "rootfs_base" => {
                 check_rootfs_chain_base(x604, at605)?;
+            }
+            "rootfs_drive" => {
+                refuse(!(is_integer(x604)), at605, "not integer")?;
+                refuse(below(x604, 0), at605, "below 0")?;
             }
             _ => {
                 return at605.fail("unknown field");

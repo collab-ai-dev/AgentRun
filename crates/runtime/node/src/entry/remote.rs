@@ -28,6 +28,7 @@ use crate::engine::ObjectRead;
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
 use crate::entry::create::load_checkpoint;
+use crate::entry::round_disk;
 use crate::entry::{CreateOutcome, CreateRequest, RootSet, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
 use crate::kp;
@@ -674,11 +675,23 @@ impl<D: Driver + 'static> Engine<D> {
         // What the remote process serves: the record each restore opens backings by, and a
         // hole for each file a served chain stands for. A served disk is laid out by no fetch.
         let mut served_disks = Vec::new();
+        // The disk that a handoff's rounds brought here is laid out from their delta, whatever
+        // else the start allows: it waits for nothing but the stop's layers.
+        let (mut brought, mut chained) = (Vec::new(), Vec::new());
+        for (disk, document) in disks.iter().zip(documents) {
+            let ready = (roots.assembled)
+                .then(|| round_disk::finish(core, *artifact_id, disk.drive, &document))
+                .flatten();
+            match ready {
+                Some(ready) => brought.push(ready),
+                None => chained.push((disk, document)),
+            }
+        }
         let (laid_disks, served) = match (&remote.served, serves) {
             (Some(served), true) => {
                 let mut served = served.clone();
                 let mut laid = Vec::new();
-                for (disk, document) in disks.iter().zip(documents) {
+                for (disk, document) in chained {
                     if !serve_disks {
                         // The start allows no served root: the remote process serves the
                         // memory alone, and the disk is laid out.
@@ -698,7 +711,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .then_some(served);
                 (laid, served)
             }
-            _ => (disks.iter().zip(documents).collect::<Vec<_>>(), None),
+            _ => (chained, None),
         };
         // A closure's served record is this node's, written from the root: one the closure
         // carries as a file names the devices its source stood on, not what the root serves.
@@ -731,6 +744,17 @@ impl<D: Driver + 'static> Engine<D> {
             remove_checkpoint(core, operation, &directory)?;
         }
         place(&staging, &directory)?;
+        for (disk, delta) in brought {
+            let laid = (core.assembly).lay_out_published(&directory, &disk, Some(delta));
+            if let Err(error) = laid {
+                let _ = remove_checkpoint(core, operation, &directory);
+                return Err(Core::<D>::subsystem(
+                    "start assembly",
+                    "lay out the disk that a handoff's rounds brought",
+                    error,
+                ));
+            }
+        }
         let grants = remote
             .served
             .as_ref()
@@ -1081,6 +1105,7 @@ impl<D: Driver + 'static> Engine<D> {
                         layers,
                         base,
                     },
+                    None,
                 )
                 .map_err(|error| {
                     Core::<D>::subsystem("start assembly", "lay out a published disk", error)

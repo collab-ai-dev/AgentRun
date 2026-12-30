@@ -6,7 +6,8 @@
 //! not named for the handoff's checkpoint, and has the remote process fill the hydration store
 //! with the chain's objects it lacks: the memory's objects in one request, the disk's layers in a
 //! request of their own. The source does not hold a registered template's layers: the round names
-//! how many of the disk chain's lowest layers they are, and they are not asked of it. Objects the store holds already (an earlier round's generations, the
+//! how many of the disk chain's lowest layers they are, and they are not asked of it. The disk's
+//! layers are then imported into the delta that the restore will take. Objects the store holds already (an earlier round's generations, the
 //! template's) are not fetched again.
 
 use agentrun_artifact_format::{
@@ -35,6 +36,8 @@ pub struct RoundPrefetch {
     pub rootfs_chain: Option<ContentDigest>,
     /// The layers of that chain that the holders do not hold.
     pub rootfs_base: Option<RoundBase>,
+    /// The disk's index in the device layout.
+    pub rootfs_drive: Option<u32>,
     /// The peers that hold the round, tried in turn: the source.
     pub holders: Vec<NamedPeer>,
     /// When the fetch gives up, Unix milliseconds.
@@ -150,6 +153,11 @@ fn round_from<D: Driver + 'static>(
             );
         }
         objects(core, holder, source, prefetch, chain, layers, &mut fetched)?;
+        // Inside the round's call: the stop then never meets a round that still fills the delta.
+        if let Some(drive) = prefetch.rootfs_drive {
+            let document = disk.into_parts().0;
+            crate::entry::round_disk::import_round(core, prefetch.artifact, drive, document);
+        }
     }
     Ok((fetched, memory))
 }

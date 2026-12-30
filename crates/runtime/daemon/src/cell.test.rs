@@ -764,6 +764,7 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
             image: agentrun_identity::ObjectDigest::of_bytes(b"image"),
             size: 1 << 30,
         }),
+        rootfs_drive: Some(1),
         deadline_ms: 5_000,
     };
     let fetched = archives.handoff_round(&round).unwrap();
@@ -785,6 +786,7 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
         "image_size": 1 << 30,
     });
     assert_eq!(seen[0]["rootfs_base"], base);
+    assert_eq!(seen[0]["rootfs_drive"], 1);
 }
 
 #[test]

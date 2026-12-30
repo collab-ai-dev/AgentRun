@@ -5700,6 +5700,7 @@ components:
         deadline_at: {type: integer, format: int64, minimum: 0}
         rootfs_chain: {$ref: "#/components/schemas/BlobDigest"}
         rootfs_base: {$ref: "#/components/schemas/RootfsChainBase"}
+        rootfs_drive: {type: integer, format: int32, minimum: 0}
     HandoffRounds:
       type: object
       additionalProperties: false
@@ -6321,6 +6322,7 @@ components:
         deadline_at: {type: integer, format: int64, minimum: 0}
         rootfs_chain: {$ref: "#/components/schemas/BlobDigest"}
         rootfs_base: {$ref: "#/components/schemas/RootfsChainBase"}
+        rootfs_drive: {type: integer, format: int32, minimum: 0}
     NodeArtifactPrefetchResult:
       type: object
       additionalProperties: false

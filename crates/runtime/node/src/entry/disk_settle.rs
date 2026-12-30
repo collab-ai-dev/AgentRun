@@ -211,6 +211,7 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn settle_disks(&self, stopped: &dyn Fn() -> bool) -> DiskSettleReport {
         let core = &self.core;
         let mut report = DiskSettleReport::default();
+        crate::entry::round_disk::sweep(core);
         if !core.assembly.serves_remote() || core.gate.in_inventory() {
             return report;
         }
@@ -429,6 +430,7 @@ impl<D: Driver + 'static> Engine<D> {
                         layers: disk.layers,
                         base: disk.base,
                     },
+                    None,
                 )
                 .map_err(|error| {
                     Core::<D>::subsystem("start assembly", "lay out a served disk", error)
@@ -690,7 +692,7 @@ enum Settled {
 }
 
 /// The file of the object `name` whole at `size` in one of `dirs`.
-fn whole_in(dirs: &[PathBuf], name: &str, size: u64) -> Option<PathBuf> {
+pub(crate) fn whole_in(dirs: &[PathBuf], name: &str, size: u64) -> Option<PathBuf> {
     dirs.iter().map(|dir| dir.join(name)).find(|path| {
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == size)
     })

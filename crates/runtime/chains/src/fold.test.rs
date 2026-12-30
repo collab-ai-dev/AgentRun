@@ -25,6 +25,18 @@ fn a_tier_folds_the_whole_first_run_of_its_lowest_full_level() {
 }
 
 #[test]
+fn a_stop_folds_nothing_but_the_oldest_deltas_of_a_hold_too_deep_to_lay_out() {
+    let most = crate::LAY_OUT_MOST;
+    assert_eq!(FoldPolicy::STOP.plan(&[0; 16]), []);
+    assert_eq!(FoldPolicy::STOP.plan(&vec![0; most]), []);
+    let oldest = FoldWindow {
+        newest: most - 1,
+        oldest: most,
+    };
+    assert_eq!(FoldPolicy::STOP.plan(&vec![0; most + 1]), [oldest]);
+}
+
+#[test]
 fn past_hold_most_the_oldest_deltas_fold_so_that_hold_most_remain() {
     let levels = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5];
     assert_eq!(levels.len(), 17);

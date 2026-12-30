@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agentrun_artifact_format::DiskChainDocument;
+use agentrun_artifact_format::{DiskChainDocument, ObjectName};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, ObjectDigest, SandboxId};
 use agentrun_vmm_driver::{Capture, MemoryForm};
@@ -131,6 +131,62 @@ pub struct PublishedDisk {
     /// The flat image the chain's lowest layers assemble to, and how many layers it stands for;
     /// none where the chain has no base of the disk's size (the image is then holes).
     pub base: Option<(PathBuf, usize)>,
+}
+
+/// The refusal of a node whose assembly lays out no chain.
+fn lays_out_no_chain() -> BoxError {
+    BoxError::new(crate::error::EngineError::Unsupported {
+        what: "a published disk chain on a node that lays out no chain".to_owned(),
+        location: snafu::location!(),
+    })
+}
+
+/// A delta that is being made of a published disk's layers: over the image that the lowest layers
+/// of the chain are, it has those above up to one of them. It is staged in the delta root that the
+/// disk's closure will have its hold in, and is removed where no closure takes it.
+#[derive(Debug)]
+pub struct StagedDelta {
+    /// Its directory, which goes with it.
+    pub(crate) dir: PathBuf,
+    /// The delta's file, under the name that it has in the closure's hold.
+    pub(crate) head: String,
+    pub(crate) drive: u32,
+    /// The disk's size.
+    pub(crate) size: u64,
+    /// The image it stands on, and how many of the chain's layers the image is.
+    pub(crate) base: (PathBuf, usize),
+    /// The layers of the chain that the image and the delta are, the lowest first.
+    pub(crate) names: Vec<ObjectName>,
+}
+
+impl StagedDelta {
+    /// The image it stands on, and how many of the chain's layers the image is.
+    pub fn base(&self) -> (PathBuf, usize) {
+        self.base.clone()
+    }
+
+    /// How many of the chain's layers the image and the delta are.
+    pub fn through(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether the disk of `drive` whose chain is `document` begins with what this one is.
+    pub fn is_of(&self, drive: u32, document: &DiskChainDocument) -> bool {
+        self.drive == drive
+            && self.size == document.virtual_size
+            && self.names.len() <= document.lowers.len()
+            && (self.names.iter())
+                .zip(&document.lowers)
+                .all(|(name, layer)| *name == layer.name)
+    }
+}
+
+impl Drop for StagedDelta {
+    fn drop(&mut self) {
+        if let Err(error) = agentrun_chains::VmDir::at(&self.dir).remove() {
+            tracing::warn!(dir = %self.dir.display(), %error, "an import's staging was not removed");
+        }
+    }
 }
 
 /// The record a published closure keeps of what the remote process serves it from, beside its
@@ -657,12 +713,27 @@ pub trait StartAssembly: Send + Sync {
 
     /// Lays out `disk` of the published closure in `checkpoint`, where it is not laid out yet:
     /// the closure's `drive-<i>.img` names the image, and the layers above it become one sealed
-    /// delta under the closure's hold, which a restore lays out as a capture's chain.
-    fn lay_out_published(&self, _checkpoint: &Path, _disk: &PublishedDisk) -> Result<(), BoxError> {
-        Err(BoxError::new(crate::error::EngineError::Unsupported {
-            what: "a published disk chain on a node that lays out no chain".to_owned(),
-            location: snafu::location!(),
-        }))
+    /// delta under the closure's hold, which a restore lays out as a capture's chain. The delta is
+    /// `staged` where that has a part of the layers already, and is `disk`'s.
+    fn lay_out_published(
+        &self,
+        _checkpoint: &Path,
+        _disk: &PublishedDisk,
+        _staged: Option<StagedDelta>,
+    ) -> Result<(), BoxError> {
+        Err(lays_out_no_chain())
+    }
+
+    /// Adds the layers of `disk` that `staged` does not have to it, or makes a delta of them where
+    /// it is none or of another disk: for the published closure that `checkpoint` will be the
+    /// directory of. An error removes it.
+    fn stage_published(
+        &self,
+        _checkpoint: &Path,
+        _disk: &PublishedDisk,
+        _staged: Option<StagedDelta>,
+    ) -> Result<StagedDelta, BoxError> {
+        Err(lays_out_no_chain())
     }
 
     /// Takes back what [`StartAssembly::lay_out_published`] laid out of drive `drive` of the

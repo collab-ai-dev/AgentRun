@@ -963,6 +963,8 @@ pub struct HandoffRound {
     pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
     /// The layers of that chain that the source does not hold.
     pub rootfs_base: Option<agentrun_publication::RoundBase>,
+    /// The root's index in the device layout, where it was cut.
+    pub rootfs_drive: Option<u32>,
     /// When the target gives the fetch up, Unix milliseconds.
     pub deadline_ms: i64,
 }

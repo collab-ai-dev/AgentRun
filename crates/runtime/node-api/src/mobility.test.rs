@@ -190,6 +190,7 @@ fn a_round_is_fetched_from_its_holders_that_state_a_peer_endpoint_within_20_s() 
             image: chain.clone(),
             image_size: 1 << 30,
         }),
+        rootfs_drive: Some(1),
     };
     let prefetch = super::prefetch_of(&request, artifact, 1_000).unwrap();
     assert_eq!(prefetch.holders.len(), 1);
@@ -200,6 +201,7 @@ fn a_round_is_fetched_from_its_holders_that_state_a_peer_endpoint_within_20_s() 
     let base = prefetch.rootfs_base.unwrap();
     assert_eq!((base.layers, base.size), (2, 1 << 30));
     assert_eq!(base.image.to_string(), chain);
+    assert_eq!(prefetch.rootfs_drive, Some(1));
     // A round past its deadline, with no holder to dial, or naming no chain is refused.
     assert!(super::prefetch_of(&request, artifact, 1_000_000).is_err());
     request.holders.truncate(2);

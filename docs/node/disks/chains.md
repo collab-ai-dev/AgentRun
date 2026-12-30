@@ -271,7 +271,7 @@ Each chain has a bound that its creator checks; nothing merges in the background
 | Chain | Bound | Who checks it, and when |
 |---|---|---|
 | A hold | Tiers of `fold_fanin` (4), and `hold_most` (16) sealed deltas | The capture, before it publishes the checkpoint: it folds the deltas of the lowest level that has `fold_fanin` of them into one of the next level, and a hold deeper than `hold_most` its oldest deltas; failing that, past `hold_most` it folds the oldest deltas into one so that 16 remain (a hold 17 deep folds 2) |
-| A handoff stop's hold | What a writer over it can stand on: `MAX_LAYERS - 1` sealed deltas | The stop folds nothing: a fold would lengthen the stop, and the chain it publishes would no longer be the one its rounds sent. Only a hold a writer could not stand on folds its oldest two deltas. |
+| A handoff stop's hold | What a restore lays out: `MAX_LAYERS - 2` (30) sealed deltas | The stop folds nothing: a fold would lengthen the stop, and the chain it publishes would no longer be the one its rounds sent. Only a deeper hold folds, its oldest deltas into one. A guest whose move did not commit runs on over the same deltas, and its next capture folds them |
 | A running VM's own chain | `MAX_LAYERS` layers over the base, its writer counted (31 sealed deltas) | The driver, before it pauses the guest for a capture after which the guest runs on, or before a cut |
 
 **A fold that fails does not fail its capture.** It saves reads and depth, and holds no data that the chain does not hold: the

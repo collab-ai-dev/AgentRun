@@ -1056,6 +1056,7 @@ fn round_prefetch(
         deadline_at,
         rootfs_chain: request.rootfs_chain.clone(),
         rootfs_base: request.rootfs_base.clone(),
+        rootfs_drive: request.rootfs_drive,
     })
 }
 

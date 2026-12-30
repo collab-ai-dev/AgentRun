@@ -5885,6 +5885,11 @@
     },
     "rootfs_base": {
      "$ref": "#/$defs/RootfsChainBase"
+    },
+    "rootfs_drive": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 0
     }
    }
   },
@@ -7746,6 +7751,11 @@
     },
     "rootfs_base": {
      "$ref": "#/$defs/RootfsChainBase"
+    },
+    "rootfs_drive": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 0
     }
    }
   },

@@ -173,16 +173,21 @@ A running handoff's target assembles the guest's disk from the rounds' layers wh
 1. At the first round that names an image the target holds whole, at the disk's size, it begins one delta over that image,
 as in step 2 above, staged in the `merging/` of a delta root. It copies no byte of the image.
 
-2. Inside each round's fetch, it imports into the delta the layers above the image that the delta does not hold yet.
+2. Inside each round's fetch, it imports into the delta the layers above the image that the delta does not hold yet. The
+round's call says which drive the disk is (`rootfs_drive`), since the delta names its base by it.
 
-3. The restore after the stop takes the delta only where the stop's chain extends it, imports only the layers above the
-rounds', and holds it as the closure's delta over the image. The closure's file links the image.
+3. The restore after the stop takes the delta only where the stop's chain extends it and the node holds every layer above the
+rounds', imports only those, and holds it as the closure's delta over the image. The closure's file links the image. It
+does so also where the node could serve the disk, wherever the start allows `assembled`: the guest then reads no device, and
+no settle lays its disk out again.
 
-The staged delta is a hint. A round whose chain does not extend it, a failed import, and a stop's chain that is not the
-rounds' each drop it, which removes what it staged. A delta a round is still writing counts as none: the restore then serves
+The staged delta is a hint. A round whose chain does not extend it begins another in its place; an import that fails, lacks
+a layer or finds no room in the maintenance ledger, and a stop's chain that is not the rounds', each drop it, which removes
+what it staged. A delta a round is still writing counts as none: the restore then serves
 the disk where it can, rather than lay the chain out inside the stop. A closure takes the staged delta only while its hold
-can live in the staged delta's root and that root has room. A delta no restore takes goes once the handoff's deadline
-passes; one a previous control process left goes with its root's `merging/` at the next start.
+can live in the staged delta's root and that root has room. A delta that no restore takes goes 10 minutes after the last
+round, as the rounds' memory does; one a previous control process left goes with its root's `merging/` at the next start.
+`agentrun_handoff_disks_total` counts the deltas a restore took and those that were dropped.
 
 ### Lower images
 

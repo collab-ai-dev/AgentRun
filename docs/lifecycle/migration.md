@@ -116,6 +116,9 @@ round (`artifacts/{id}:prefetch`) with the source's range endpoint as the holder
 fills the objects it lacks into its hydration store. Of the disk it asks for the layers above the registered template's: the
 source does not hold those, and the round says how many they are and which image they make (`rootfs_base`). A round whose
 lowest layers are not that image is refused, and a layer that has no content name is left for the restore, with a warning.
+Where the target holds that image, the round's call also imports the layers into one delta over it, which the restore
+completes with the stop's layer and takes as the guest's disk
+([node/disks/roots.md](../node/disks/roots.md#handoff-assembly)).
 At most 2 rounds are fetched at once on the target, on blocking threads of their own; a round's
 call waits at most 20 s within the budget, and the source first waits up to 500 ms for its remote process. The target
 refuses a chain not named for the checkpoint, takes only memory generations above a pushed template, and asks for disk

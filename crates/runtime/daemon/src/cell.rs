@@ -474,6 +474,7 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
                 image: base.image.to_string(),
                 image_size: base.size,
             }),
+            rootfs_drive: round.rootfs_drive,
         };
         let answer: internal::NodeArtifactPrefetchResult =
             self.call("/internal/v1/archives:handoff-round", &request)?;

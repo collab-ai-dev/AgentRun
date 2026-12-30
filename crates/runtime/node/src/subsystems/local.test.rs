@@ -458,6 +458,39 @@ fn a_hold_stays_within_its_depth_over_many_pauses() {
     }
 }
 
+/// A move's rounds sent each delta that they cut: its stop holds those very files, where a pause
+/// folds four of one level.
+#[test]
+fn the_stop_of_a_move_holds_the_deltas_that_its_rounds_cut() {
+    let stopped = |form| {
+        let fixture = fixture();
+        let sandbox = sandbox();
+        let spec = fixture.boot(sandbox, 1);
+        let drive = root_drive(&spec);
+        let inodes = |chain: &DiskChain| -> Vec<_> {
+            chain.sealed().iter().map(|delta| delta.inode).collect()
+        };
+        for round in 1..=3 {
+            let name = format!("round-{round}");
+            let capture = fixture.capture(&name, &spec, CaptureForm::Resumes);
+            fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+        }
+        let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+        let writer = agentrun_chains::names::newest_writer_name(&run, drive);
+        let cut = inodes(&DiskChain::from_writer(&run, &writer).unwrap());
+        let capture = fixture.capture("stop", &spec, form);
+        fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+        let hold = Hold::open(fixture.assembly.delta_root(), "stop").unwrap();
+        let chain = hold.chain(&sealed_name("stop", drive, None)).unwrap();
+        (cut, inodes(&chain))
+    };
+    let (cut, held) = stopped(CaptureForm::Held);
+    assert_eq!((cut.len(), held.len()), (3, 4));
+    assert_eq!(held[1..], cut[..]);
+    let (_, paused) = stopped(CaptureForm::Ends);
+    assert_eq!(paused.len(), 1);
+}
+
 #[test]
 fn a_restore_of_a_checkpoint_with_no_hold_is_refused_and_leaves_nothing() {
     let fixture = fixture();

@@ -87,6 +87,7 @@ fn round(artifact: ArtifactId, memory_chain: ContentDigest) -> RoundPrefetch {
         memory_chain,
         rootfs_chain: None,
         rootfs_base: None,
+        rootfs_drive: None,
         holders: vec![source()],
         deadline_unix_millis: u64::MAX,
     }

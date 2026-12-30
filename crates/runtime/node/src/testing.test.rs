@@ -3737,6 +3737,7 @@ impl StartAssembly for FakeAssembly {
         &self,
         checkpoint: &Path,
         disk: &crate::subsystems::PublishedDisk,
+        _staged: Option<crate::subsystems::StagedDelta>,
     ) -> Result<(), BoxError> {
         for layer in &disk.layers {
             assert!(layer.is_file(), "a layer is a local file");

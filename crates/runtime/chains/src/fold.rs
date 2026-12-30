@@ -59,6 +59,14 @@ pub struct FoldWindow {
 }
 
 impl FoldPolicy {
+    /// The policy of a capture that a stopped guest waits for, whose deltas others may have
+    /// already: every delta stays the file it is, and only a hold that no restore could lay out
+    /// folds its oldest ones. The next capture folds what this one left.
+    pub const STOP: FoldPolicy = FoldPolicy {
+        fanin: usize::MAX,
+        hold_most: crate::hold::LAY_OUT_MOST,
+    };
+
     /// The folds a capture runs on a chain whose deltas have `levels` (newest first), in order,
     /// each window a position in the chain as the folds before it left it. A window is the whole
     /// first run of at least `fanin` deltas of the lowest level that has one, so one fold may

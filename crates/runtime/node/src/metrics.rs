@@ -459,6 +459,16 @@ pub enum ArchiveWake {
     Missed,
 }
 
+/// How a delta ended that the rounds of a handoff filled at its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum RoundDiskEnd {
+    /// The restore took it as the closure's disk.
+    Used,
+    /// It was removed: an import failed, the stop's chain did not extend it, or no restore came.
+    Dropped,
+}
+
 /// How a publication sends the registered image that a disk stands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "how")]
@@ -774,6 +784,8 @@ pub struct EngineMetrics {
     pub publication_disks_refused_total: Counter,
     /// Registered images under the disks of publications, by how each is sent.
     pub publication_bases_total: Counter<PublishedBase, { PublishedBase::CARDINALITY }>,
+    /// The deltas that the rounds of inbound handoffs filled, by how each ended.
+    pub handoff_disks_total: Counter<RoundDiskEnd, { RoundDiskEnd::CARDINALITY }>,
     /// The phases of a handoff at its source, each while the guest is stopped.
     #[metric(buckets = HANDOFF_PHASE_EDGES)]
     pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,

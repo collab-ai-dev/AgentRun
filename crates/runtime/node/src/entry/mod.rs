@@ -66,6 +66,7 @@ pub(crate) mod resume;
 pub(crate) mod resume_mounts;
 mod rollback;
 pub(crate) mod rootfs_cut;
+pub(crate) mod round_disk;
 pub(crate) mod round_part;
 pub(crate) mod rounds;
 pub(crate) mod served_hold;

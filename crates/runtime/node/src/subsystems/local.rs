@@ -62,7 +62,7 @@ use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_layer_codec::ChainReader;
 use agentrun_publication::store::FileSource;
-use agentrun_vmm_driver::{Capture, DiskFate, MemoryForm};
+use agentrun_vmm_driver::{Capture, CaptureForm, DiskFate, MemoryForm};
 use agentrun_vmm_ir::{DriveRole, HostPath, RestoreMode, Root, RootBacking, VmDescription, VmSpec};
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -73,7 +73,7 @@ use crate::error::EngineError;
 use crate::subsystems::assembly::{
     BootVersions, ChainWrites, HeldTemplate, LaidOutRestore, LayeredMemory, PublishedDisk,
     RecordingImage, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure,
-    StartAssembly, TemplateHooks,
+    StagedDelta, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
@@ -2923,8 +2923,14 @@ impl LocalAssembly {
             }
         };
         let root = self.root_of_path(hold.dir());
-        let (chain, folds) = fold_and_index(root, hold, head, owners, self.settings.fold)
-            .map_err(chain_error("fold a hold"))?;
+        // The stop of a move: its guest stands until the target runs it, and its rounds sent the
+        // deltas as they are.
+        let policy = match capture.form {
+            CaptureForm::Held => FoldPolicy::STOP,
+            CaptureForm::Resumes | CaptureForm::Ends => self.settings.fold,
+        };
+        let (chain, folds) =
+            fold_and_index(root, hold, head, owners, policy).map_err(chain_error("fold a hold"))?;
         if cut {
             Rebase::apply(vm, index, hold, head, &folds)
                 .map_err(chain_error("rebase a running chain"))?;
@@ -2946,7 +2952,7 @@ impl LocalAssembly {
             .parent()
             .ok_or_else(|| invalid("a memory writer has no directory"))?;
         let base_data = self.memory_base_data(dir, writer)?;
-        let held = capture.form == agentrun_vmm_driver::CaptureForm::Held;
+        let held = capture.form == CaptureForm::Held;
         let sealed_now = fs::symlink_metadata(hold.dir().join(&head)).is_err();
         let mut planned = None;
         if sealed_now {
@@ -3189,7 +3195,8 @@ impl LocalAssembly {
     }
 
     /// Lays out a published disk under its closure's directory: the image, one sealed delta of
-    /// the layers above it, the hold and the name. A disk laid out already is left as it is: its
+    /// the layers above it, which is `staged` where that is a part of it already, the hold and the
+    /// name. A disk laid out already is left as it is: its
     /// hold has the delta and an index that names it, and the name is the image, not the file of
     /// holes that stands in its place while the disk is served. What an attempt that stopped
     /// short left is no proof of anything, and the next one lays the disk out anew over it.
@@ -3197,20 +3204,13 @@ impl LocalAssembly {
         &self,
         checkpoint: &Path,
         disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
     ) -> Result<(), BoxError> {
         let name = hold_name(checkpoint)?;
         let drive = disk.drive;
         let head = sealed_name(&name, drive, None);
         let named = checkpoint.join(image_name(drive));
-        // The import is held in the shard of the closure's directory, staged beside its hold.
-        let root = self
-            .shards
-            .of_hold(&name)
-            .unwrap_or_else(|| self.root_of_path(checkpoint));
-        let shard = self
-            .shards
-            .data_dir_of(root)
-            .unwrap_or_else(|| self.data.path());
+        let (root, shard) = self.import_root(checkpoint, &name);
         if let Ok(hold) = self.open_hold(&name)
             && let Ok(chain) = hold.chain(&head)
             && index_fits(&chain)
@@ -3218,6 +3218,68 @@ impl LocalAssembly {
         {
             return Ok(());
         }
+        let size = disk.document.virtual_size;
+        // 1. and 2. The image, and the delta of the layers above it.
+        let staged = self.stage_published_in(checkpoint, disk, staged)?;
+        seal_import(&staged)?;
+        let (staging, image) = (&staged.dir, &staged.base.0);
+        // 3. The index, built from the delta's own map.
+        let chain = DiskChain::from_head(staging, &head).map_err(chain_error("read an import"))?;
+        let owners = build_owners(&chain, staging).map_err(chain_error("index an import"))?;
+        // 4. The hold, owned by the closure's directory.
+        let hold = match Hold::open(root, &name) {
+            Ok(hold) => hold,
+            Err(_) => Hold::create(root, &name, checkpoint)
+                .map_err(chain_error("create a closure's hold"))?,
+        };
+        // A name that a finished lay-out left, whose delta has gone, would vouch for the delta
+        // that comes now before its own image is named.
+        if laid_image(&named, disk, shard) {
+            stand_hole(&named, size)?;
+        }
+        // The delta and index an earlier attempt left would stand in the way of this one's.
+        for left in [head.clone(), index_name(&head)] {
+            let path = hold.dir().join(left);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io_error("take back an import's delta", &path)(error));
+                }
+            }
+        }
+        let chain = hold
+            .link_chain(staging, &head)
+            .map_err(chain_error("hold an import"))?;
+        write_index(hold.dir(), &head, chain.size(), &chain.inodes(), &owners)
+            .map_err(chain_error("write an import's index"))?;
+        // 5. The name, last, by one rename over what stands for it: never no name at all.
+        let link = checkpoint.join(temporary_name(&image_name(drive), "image"));
+        agentrun_chains::link_or_copy(image, &link)
+            .map_err(chain_error("name a published disk's image"))?;
+        fs::rename(&link, &named).map_err(|error| {
+            let _ = fs::remove_file(&link);
+            io_error("name a published disk's image", &named)(error)
+        })
+    }
+
+    /// The delta root that the hold `name` of the closure in `checkpoint` is in or comes in, and
+    /// that root's data directory: an import is staged beside its hold.
+    fn import_root(&self, checkpoint: &Path, name: &str) -> (&DeltaRoot, &Path) {
+        let root = (self.shards.of_hold(name)).unwrap_or_else(|| self.root_of_path(checkpoint));
+        let shard = self.shards.data_dir_of(root);
+        (root, shard.unwrap_or_else(|| self.data.path()))
+    }
+
+    /// The delta of the layers of `disk` above its image, not sealed yet: `staged` with those that
+    /// it lacks, where it is this disk's and stands beside the hold of the closure in
+    /// `checkpoint`; else a new one, in the delta root's `merging/`.
+    fn stage_published_in(
+        &self,
+        checkpoint: &Path,
+        disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
+    ) -> Result<StagedDelta, BoxError> {
         let document = &disk.document;
         if disk.layers.len() != document.lowers.len() {
             return Err(invalid(format!(
@@ -3227,9 +3289,12 @@ impl LocalAssembly {
             )));
         }
         let size = document.virtual_size;
-        // 1. The image: the flat image of the lowest layers where it is of the disk's size,
-        //    otherwise holes of the disk's size under every layer, in the import's shard.
-        let (image, below) = match &disk.base {
+        let name = hold_name(checkpoint)?;
+        let head = sealed_name(&name, disk.drive, None);
+        let (root, shard) = self.import_root(checkpoint, &name);
+        // The flat image of the lowest layers where it is of the disk's size, otherwise holes of
+        // the disk's size under every layer, in the import's shard.
+        let base = match &disk.base {
             Some((image, layers)) if *layers <= document.lowers.len() => {
                 let image_len = fs::metadata(image)
                     .map_err(io_error("read a published disk's image", image))?
@@ -3249,115 +3314,54 @@ impl LocalAssembly {
             Some(_) => return Err(invalid("a base of more layers than the chain holds")),
             None => (holes(shard, size)?, 0),
         };
-        // 2. The delta of the layers above the image, staged in the delta root's `merging/`.
-        let staging = root.merging().join(temporary_name("import", "delta"));
-        fs::create_dir_all(&staging).map_err(io_error("stage an import", &staging))?;
-        let imported = self.import_delta(&staging, &head, drive, &image, disk, below);
-        let held = imported.and_then(|()| {
-            // 3. The index, built from the delta's own map.
-            let chain =
-                DiskChain::from_head(&staging, &head).map_err(chain_error("read an import"))?;
-            let owners = build_owners(&chain, &staging).map_err(chain_error("index an import"))?;
-            // 4. The hold, owned by the closure's directory.
-            let hold = match Hold::open(root, &name) {
-                Ok(hold) => hold,
-                Err(_) => Hold::create(root, &name, checkpoint)
-                    .map_err(chain_error("create a closure's hold"))?,
-            };
-            // A name that a finished lay-out left, whose delta has gone, would vouch for the delta
-            // that comes now before its own image is named.
-            if laid_image(&named, disk, shard) {
-                stand_hole(&named, size)?;
-            }
-            // The delta and index an earlier attempt left would stand in the way of this one's.
-            for left in [head.clone(), index_name(&head)] {
-                let path = hold.dir().join(left);
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(io_error("take back an import's delta", &path)(error));
-                    }
-                }
-            }
-            let chain = hold
-                .link_chain(&staging, &head)
-                .map_err(chain_error("hold an import"))?;
-            write_index(hold.dir(), &head, chain.size(), &chain.inodes(), &owners)
-                .map_err(chain_error("write an import's index"))?;
-            // 5. The name, last, by one rename over what stands for it: never no name at all.
-            let staged = checkpoint.join(temporary_name(&image_name(drive), "image"));
-            agentrun_chains::link_or_copy(&image, &staged)
-                .map_err(chain_error("name a published disk's image"))?;
-            fs::rename(&staged, &named).map_err(|error| {
-                let _ = fs::remove_file(&staged);
-                io_error("name a published disk's image", &named)(error)
-            })?;
-            Ok(())
-        });
-        if let Err(error) = VmDir::at(&staging).remove() {
-            tracing::warn!(dir = %staging.display(), %error, "an import's staging was not removed");
-        }
-        held
+        let merging = root.merging();
+        let fits = |staged: &StagedDelta| {
+            staged.is_of(disk.drive, document)
+                && staged.base == base
+                && staged.head == head
+                && staged.dir.parent() == Some(merging.as_path())
+        };
+        let mut staged = match staged.filter(fits) {
+            Some(staged) => staged,
+            None => self.begin_import(&merging, head, disk, base)?,
+        };
+        add_layers(&mut staged, disk)?;
+        Ok(staged)
     }
 
-    /// Writes the layers of `disk` above the lowest `below` into a new delta `head` over
-    /// `image`, in `staging`, read through the chain reader, and seals it: a data run is written,
-    /// a zeroed run is an owned zero, and a run past the disk's end is no byte of it.
-    fn import_delta(
+    /// An empty delta `head` for `disk` over the image of `base`, in a directory of its own in
+    /// `merging`.
+    fn begin_import(
         &self,
-        staging: &Path,
-        head: &str,
-        drive: u32,
-        image: &Path,
+        merging: &Path,
+        head: String,
         disk: &PublishedDisk,
-        below: usize,
-    ) -> Result<(), BoxError> {
-        let base = staging.join(agentrun_chains::names::base_name(drive));
-        symlink(image, &base).map_err(io_error("name an import's base", &base))?;
-        let document = &disk.document;
-        let size = document.virtual_size;
-        let writer = agentrun_chains::Writer::create(
-            staging,
+        base: (PathBuf, usize),
+    ) -> Result<StagedDelta, BoxError> {
+        let dir = merging.join(temporary_name("import", "delta"));
+        fs::create_dir_all(&dir).map_err(io_error("stage an import", &dir))?;
+        let lowest = disk.document.lowers.get(..base.1).unwrap_or_default();
+        let staged = StagedDelta {
             head,
+            drive: disk.drive,
+            size: disk.document.virtual_size,
+            names: lowest.iter().map(|layer| layer.name).collect(),
+            base,
+            dir,
+        };
+        let below = agentrun_chains::names::base_name(staged.drive);
+        let link = staged.dir.join(&below);
+        symlink(&staged.base.0, &link).map_err(io_error("name an import's base", &link))?;
+        agentrun_chains::Writer::create(
+            &staged.dir,
+            &staged.head,
             ParentKind::RawFile,
-            &agentrun_chains::names::base_name(drive),
-            size,
+            &below,
+            staged.size,
             self.settings.writer,
         )
         .map_err(chain_error("create an import's delta"))?;
-        let mut above = document.clone();
-        above.lowers = document.lowers.get(below..).unwrap_or_default().to_vec();
-        if above.lowers.is_empty() {
-            agentrun_chains::writer::seal(&writer.path)
-                .map_err(chain_error("seal an empty import"))?;
-            return Ok(());
-        }
-        let sources = disk
-            .layers
-            .get(below..)
-            .unwrap_or_default()
-            .iter()
-            .map(|path| FileSource::open(path).map_err(BoxError::new))
-            .collect::<Result<Vec<_>, BoxError>>()
-            .map_err(import_error("open a layer"))?;
-        let reader = ChainReader::open(&above, sources)
-            .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
-        let mut engine = CowEngine::open(&writer.path, EngineOptions::default())
-            .map_err(|error| import_error("open an import's delta")(BoxError::new(error)))?;
-        crate::subsystems::disk_import::copy_layers(&reader, &mut engine, size)?;
-        engine
-            .flush()
-            .and_then(|()| engine.seal())
-            .map_err(|error| import_error("seal an import")(BoxError::new(error)))?;
-        drop(engine);
-        let mut permissions = fs::metadata(&writer.path)
-            .map_err(io_error("read an import's mode", &writer.path))?
-            .permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o440);
-        fs::set_permissions(&writer.path, permissions)
-            .map_err(io_error("set an import's mode", &writer.path))?;
-        Ok(())
+        Ok(staged)
     }
 
     /// Removes the chain directory `vms/<backend id>` names, and the name; a process's own
@@ -3369,6 +3373,54 @@ impl LocalAssembly {
         }
         Ok(())
     }
+}
+
+/// Writes the layers of `disk` that `staged` does not have into it, read through the chain
+/// reader: a data run is written, a zeroed run is an owned zero, and a run past the disk's end is
+/// no byte of it.
+fn add_layers(staged: &mut StagedDelta, disk: &PublishedDisk) -> Result<(), BoxError> {
+    let from = staged.through();
+    let mut above = disk.document.clone();
+    above.lowers = above.lowers.split_off(from.min(above.lowers.len()));
+    if above.lowers.is_empty() {
+        return Ok(());
+    }
+    let sources = (disk.layers.get(from..).unwrap_or_default().iter())
+        .map(|path| FileSource::open(path).map_err(BoxError::new))
+        .collect::<Result<Vec<_>, BoxError>>()
+        .map_err(import_error("open a layer"))?;
+    let reader = ChainReader::open(&above, sources)
+        .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
+    let mut engine = open_import(staged)?;
+    crate::subsystems::disk_import::copy_layers(&reader, &mut engine, staged.size)?;
+    (engine.flush()).map_err(|error| import_error("flush an import")(BoxError::new(error)))?;
+    staged
+        .names
+        .extend(above.lowers.iter().map(|layer| layer.name));
+    Ok(())
+}
+
+/// The engine of the delta `staged`.
+fn open_import(staged: &StagedDelta) -> Result<CowEngine, BoxError> {
+    CowEngine::open(&staged.dir.join(&staged.head), EngineOptions::default())
+        .map_err(|error| import_error("open an import's delta")(BoxError::new(error)))
+}
+
+/// Seals the delta `staged`: no layer is added to it any more.
+fn seal_import(staged: &StagedDelta) -> Result<(), BoxError> {
+    let path = staged.dir.join(&staged.head);
+    if staged.through() == staged.base.1 {
+        return seal(&path)
+            .map(|_| ())
+            .map_err(chain_error("seal an empty import"));
+    }
+    (open_import(staged)?.seal())
+        .map_err(|error| import_error("seal an import")(BoxError::new(error)))?;
+    let mut permissions = fs::metadata(&path)
+        .map_err(io_error("read an import's mode", &path))?
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o440);
+    fs::set_permissions(&path, permissions).map_err(io_error("set an import's mode", &path))
 }
 
 /// Removes, in `root`, the chain directory `vms/<own>` names and the name; a process's own
@@ -4059,8 +4111,22 @@ impl StartAssembly for LocalAssembly {
         }
     }
 
-    fn lay_out_published(&self, checkpoint: &Path, disk: &PublishedDisk) -> Result<(), BoxError> {
-        self.lay_out_published_in(checkpoint, disk)
+    fn lay_out_published(
+        &self,
+        checkpoint: &Path,
+        disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
+    ) -> Result<(), BoxError> {
+        self.lay_out_published_in(checkpoint, disk, staged)
+    }
+
+    fn stage_published(
+        &self,
+        checkpoint: &Path,
+        disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
+    ) -> Result<StagedDelta, BoxError> {
+        self.stage_published_in(checkpoint, disk, staged)
     }
 
     fn unlay_published(&self, checkpoint: &Path, drive: u32) -> Result<u64, BoxError> {

@@ -532,6 +532,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             memory_chain: encoded.memory_chain,
             rootfs_chain: encoded.rootfs_chain,
             rootfs_base: encoded.rootfs_base,
+            rootfs_drive: encoded.rootfs_chain.and(cut.as_ref()).map(|cut| cut.drive),
             deadline_ms: core.now_ms().saturating_add(
                 i64::try_from(
                     deadline
