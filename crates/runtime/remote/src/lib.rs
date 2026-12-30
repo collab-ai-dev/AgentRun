@@ -43,6 +43,7 @@ pub mod held;
 pub mod hot;
 pub mod inventory;
 pub mod keeper;
+pub mod lag;
 pub mod metrics;
 pub mod missing;
 pub mod open_uploads;

@@ -456,6 +456,7 @@ pub fn run(
     };
     let device_reads = runtimes.device_reads.handle().clone();
     let background = runtimes.background.handle().clone();
+    let watched = background.clone();
     let shared = &manager;
     let served: Result<()> = runtimes.serving.block_on(async move {
         let manager = shared;
@@ -497,6 +498,7 @@ pub fn run(
         tokio::spawn(agentrun_tls::keep_identities(
             watchdog.clone().cancelled_owned(),
         ));
+        tokio::spawn(agentrun_remote::lag::watch(watched, watchdog.clone()));
         let fed = {
             let manager = Arc::clone(manager);
             let service = Arc::clone(process.service());

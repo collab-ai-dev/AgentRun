@@ -142,8 +142,8 @@ retryable, until the cause is gone. A kill ends the row.
 
 | Metric | Meaning |
 |---|---|
-| `agentrun_memory_encode_pending` | Pending and selected rows |
-| `agentrun_memory_encode_given_up` | Rows the worker stopped retrying |
-| `agentrun_memory_encode_oldest_pending_seconds` | How long the oldest has waited |
 | `agentrun_memory_encode_total`, `agentrun_memory_encode_failed_total` | Encodes that selected a chain, and that failed |
 | `agentrun_memory_encode_repairs_total` | Projections repaired from a selected result |
+
+The pending rows, those the worker gave up and the wait of the oldest have no gauge yet, as the worker itself is not built: today the
+publication alone encodes a held capture. The gap is open in `issues/`.

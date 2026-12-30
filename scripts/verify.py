@@ -526,21 +526,29 @@ def gate_metrics_text():
 METRIC_NAME = re.compile(r"\bagentrun_[a-z0-9_]+")
 
 
+def collection_names(text):
+    """The families of the collections that `text` declares: each field under the collection's
+    prefix, or under the whole name that its attribute gives."""
+    names = set()
+    for m in re.finditer(r'#\[metrics\(prefix\s*=\s*"([^"]+)"\)\]', text):
+        struct = re.compile(r"\bstruct\s+\w+[^{;]*\{(.*?)^\s*\}", re.S | re.M).search(text, m.end())
+        if not struct:
+            continue
+        body = re.sub(r"//[^\n]*", "", struct.group(1))
+        field = r"((?:#\[(?:[^\[\]]|\[[^\]]*\])*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:(?!:)"
+        for attrs, name in re.findall(field, body):
+            given = re.search(r'\bname\s*=\s*"([^"]+)"', attrs)
+            names.add(given.group(1) if given else m.group(1) + name)
+    return names
+
+
 def served_metric_names(files):
-    """The families that the code declares: a field of a collection under its prefix, and a name
-    that production code writes out."""
+    """The families that the code declares: those of its collections, and a name that production
+    code writes out."""
     served = set()
     for text in files:
+        served |= collection_names(text)
         served.update(re.findall(r'"(agentrun_[a-z0-9_]*[a-z0-9])"', text))
-        for m in re.finditer(r'#\[metrics\(prefix\s*=\s*"([^"]+)"\)\]', text):
-            struct = re.compile(r"\bstruct\s+\w+[^{;]*\{(.*?)^\s*\}", re.S | re.M).search(text, m.end())
-            if not struct:
-                continue
-            body = re.sub(r"//[^\n]*", "", struct.group(1))
-            field = r"((?:#\[(?:[^\[\]]|\[[^\]]*\])*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:(?!:)"
-            for attrs, name in re.findall(field, body):
-                given = re.search(r'\bname\s*=\s*"([^"]+)"', attrs)
-                served.add(m.group(1) + (given.group(1) if given else name))
     return served
 
 
@@ -560,9 +568,9 @@ def drill_metric_violations(scripts, served, crates):
 
 
 def gate_drill_metrics():
-    code = '#[metrics(prefix = "agentrun_x_")]\npub struct M {\n    /// Doc: text.\n    #[metric(name = "b_total")]\n    pub c: Counter,\n    pub d: Gauge<(), 1>,\n}\n'
+    code = '#[metrics(prefix = "agentrun_x_")]\npub struct M {\n    /// Doc: text.\n    #[metric(name = "agentrun_b_total")]\n    pub c: Counter,\n    pub d: Gauge<(), 1>,\n}\n'
     served = served_metric_names([code])
-    if served != {"agentrun_x_b_total", "agentrun_x_d"}:
+    if served != {"agentrun_b_total", "agentrun_x_d"}:
         raise GateFailure(f"the drill metrics check reads the planted collection as {sorted(served)}")
     prove(drill_metric_violations, ([("x.sh", "grep agentrun_x_c x.prom")], served, set()), "drill metrics")
     files = []
@@ -577,6 +585,58 @@ def gate_drill_metrics():
     bad = drill_metric_violations(scripts, served_metric_names(files), crates)
     if bad:
         raise GateFailure("a script reads a metric that no code declares: " + ", ".join(bad))
+
+
+METRICS_PAGE = "docs/operations/metrics.md"
+# The library's own examples and a benchmark's stand-ins: no process serves them.
+METRICS_UNSERVED_CRATES = ("agentrun-metrics", "agentrun-metrics-macro", "agentrun-bench")
+
+
+def declared_metric_names(files):
+    """The families that a process serves for certain: those of its collections, and a name that a
+    descriptor or a family's constructor takes. A quoted name alone may be a boot argument."""
+    declared = set()
+    for text in files:
+        declared |= collection_names(text)
+        declared.update(re.findall(r'\b(?:Descriptor::new|counter|gauge|histogram)\(\s*"(agentrun_[a-z0-9_]+)"', text))
+    return declared
+
+
+def documented_metric_violations(page, served, declared):
+    """The metrics page names every family a process serves, in full, and none that no code has: an
+    alert on such a one stays silent for good. `agentrun_x_*` stands for a whole group in prose; it
+    documents none of them."""
+    bad = []
+    named = set()
+    for i, line in enumerate(page.split("\n")):
+        for token in re.findall(r"`([a-z][a-z0-9_]*\*?)(?:\{[^`]*\})?`", line):
+            if token.endswith("*"):
+                if token.startswith("agentrun_") and not any(s.startswith(token[:-1]) for s in served):
+                    bad.append(f"line {i + 1} names the group {token}, of which no code has a family")
+            elif token.startswith("agentrun_"):
+                named.add(token)
+                if token not in served:
+                    bad.append(f"line {i + 1} names {token}, which no code has")
+            elif "agentrun_" + token in declared:
+                bad.append(f"line {i + 1} names {token} without its prefix")
+    bad += [f"{name} is served and not named" for name in sorted(declared - named)]
+    return bad
+
+
+def gate_documented_metrics():
+    known = {"agentrun_x_a", "agentrun_x_b"}
+    prove(documented_metric_violations, ("`agentrun_x_a`, `agentrun_x_b`, `agentrun_x_c`", known, known), "a family of the page")
+    prove(documented_metric_violations, ("`agentrun_x_a`", known, known), "a served family")
+    prove(documented_metric_violations, ("`agentrun_x_a`, `agentrun_x_b`, `x_b`", known, known), "a shortened family")
+    files = []
+    for name, crate in workspace().items():
+        if name not in METRICS_UNSERVED_CRATES:
+            files += [read(p) for p in rust_files(crate.dir, include_tests=False)]
+    bad = documented_metric_violations(
+        read(os.path.join(ROOT, METRICS_PAGE)), served_metric_names(files), declared_metric_names(files)
+    )
+    if bad:
+        raise GateFailure(f"{METRICS_PAGE}: " + "; ".join(bad))
 
 
 # What reads a process's log in a drill: a helper that takes the text after the log it reads, or a
@@ -2606,6 +2666,7 @@ GATES = [
     ("code-rules", gate_code_rules),
     ("metrics-text", gate_metrics_text),
     ("drill-metrics", gate_drill_metrics),
+    ("documented-metrics", gate_documented_metrics),
     ("drill-logs", gate_drill_logs),
     ("documented-settings", gate_documented_settings),
     ("settings-read", gate_settings_read),

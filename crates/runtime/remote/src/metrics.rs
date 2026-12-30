@@ -29,6 +29,9 @@ pub struct RemoteMetrics {
     pub proportional_set_bytes: Gauge,
     /// How long the process's shared state last left its probe unanswered, in seconds.
     pub unanswered_seconds: Gauge,
+    /// How long a task waited for a worker of the background runtime, or waits now, in
+    /// milliseconds: the longer of the two.
+    pub background_lag_milliseconds: Gauge,
     /// Held-manifest entries the process could not read and did not hold.
     pub held_manifests_refused_total: Counter,
     /// Channel connections refused before their request was read.
@@ -202,7 +205,8 @@ pub fn refresh_proportional_set(now_ms: u64) {
 }
 
 /// The collections the remote process serves: its own, its devices', its read engine's, its
-/// pagers', the origin client's, its publications' and its encodes'.
+/// pagers', the origin client's and its publications'. The control process encodes, and serves the
+/// families of that.
 pub fn collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
     const COLLECTIONS: &[&'static dyn agentrun_metrics::Collection] = &[
         &METRICS,
@@ -211,7 +215,6 @@ pub fn collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
         &agentrun_pager::METRICS,
         &agentrun_origin::METRICS,
         &agentrun_publication::METRICS,
-        &agentrun_publication::ENCODE_METRICS,
     ];
     COLLECTIONS
 }
