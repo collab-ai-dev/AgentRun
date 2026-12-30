@@ -75,7 +75,7 @@ pub(crate) fn read_all(roots: &[PathBuf]) -> Vec<Found> {
                 found.push(Found::Stray(path));
                 continue;
             };
-            if text == STAGING_DIR {
+            if text == STAGING_DIR || text == agentrun_chains::BOOT_FILE {
                 continue;
             }
             let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());

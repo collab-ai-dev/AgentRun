@@ -68,6 +68,7 @@ pub use entry::disk_versions::{
     WRITE_BACK_BOUND,
 };
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
+pub use entry::prove_pool;
 pub use entry::pushed_tools;
 pub use entry::version_imports::{DurableObject, DurableVersion, VersionImport};
 pub use entry::{

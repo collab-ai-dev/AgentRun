@@ -572,6 +572,44 @@ fn a_restart_resumes_an_owed_job_and_the_schedule_turns_it() {
 }
 
 #[test]
+fn a_reset_of_the_host_ends_what_was_not_stored_and_sends_no_file_of_before() {
+    let mut node = FakeNode::new();
+    let (cut, landed, export) = (snapshot(&node), snapshot(&node), snapshot(&node));
+    node.engine()
+        .ensure_publication(order(cut, OperationId::new_create()))
+        .unwrap();
+    laid_job(&node, landed, digest(3), &[digest(1)], true);
+    laid_job(&node, export, digest(7), &[digest(2)], false);
+    assert_eq!(node.engine().held_manifests().len(), 2);
+    node.crash();
+    node.identity.boot_id = "boot-2".to_owned();
+    node.boot();
+    let engine = node.engine();
+    for ended in [cut, export] {
+        let status = engine.publication_status(ended).unwrap().unwrap();
+        assert_eq!(status.phase, JobPhase::Failed);
+        assert!(status.reason.unwrap().starts_with("host_reset"));
+        assert!(status.held_root.is_none() && status.copies.is_empty());
+    }
+    // One whose root is stored waits for its readiness, with the copies the origin has.
+    let stored = engine.publication_status(landed).unwrap().unwrap();
+    assert_eq!(stored.phase, JobPhase::Published);
+    assert_eq!(stored.copies.len(), 1);
+    assert!(stored.location.is_some());
+    assert_eq!(engine.publish_due(), 0);
+    assert!(engine.owed_publications().unwrap().is_empty());
+    assert!(engine.held_manifests().is_empty());
+    for artifact in [cut, landed, export] {
+        let row = engine
+            .store()
+            .node()
+            .read(|view| view.artifact(&artifact))
+            .unwrap();
+        assert!(row.is_none(), "no row says that a checkpoint is held");
+    }
+}
+
+#[test]
 fn no_more_jobs_than_turns_run_at_once() {
     const BACKGROUND: StepClass = StepClass::Background;
     let turns = super::JobTurns::new();

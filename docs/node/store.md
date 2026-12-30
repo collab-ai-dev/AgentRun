@@ -24,7 +24,7 @@ directory needs nothing but the directory.
 | Database | File | Holds | Process restart | Host reboot |
 |---|---|---|---|---|
 | Sandbox shards | `<system_dir>/live/live-N.sqlite`, N in `0..live_shards` (8). A sandbox's shard is FNV-1a 64 (offset `0xcbf29ce484222325`, prime `0x100000001b3`) over the sandbox ID's text, modulo `live_shards`: the same in every process of the host, because the shards outlive the process that chose them. | Each sandbox's row and operations from its create until history retention collects them; the native network records; restore refusals; create cancellations; the mark epoch (shard 0) | Kept | Removed unread at the next open |
-| Node database | `<system_dir>/node.sqlite` | What the node owns: artifacts, templates, its identity, the operator drain; and the records a paused row stands on: archives, pending memory encodes, kept copies, publication intents, rootfs cuts and heads, mount ledgers, condemnations, peer custody | Kept | Kept; every sandbox record is forgotten in one transaction at the first open |
+| Node database | `<system_dir>/node.sqlite` | What the node owns: artifacts, templates, its identity, the operator drain; and the records a paused row stands on: archives, pending memory encodes, kept copies, publication intents, rootfs cuts and heads, mount ledgers, condemnations, peer custody | Kept | Kept; every sandbox record, and every row that says a file is held, is forgotten in one transaction at the first open |
 | Diagnostics store | `<system_dir>/diagnostics.sqlite` | What guests recorded for diagnosis, one table, one writer thread. No hot path reads or writes it. | Kept, less what a crash lost | Kept |
 
 Every database of the node store is in the system directory (`node.system_dir`); no data directory holds a
@@ -34,7 +34,8 @@ The shards live for one boot of one incarnation. Their **incarnation file** `<sy
 names the instance, the host's boot ID and the shard count. The store writes it last, after every
 shard is declared and the mark ledger is begun, and reads it before any shard. At open, the store
 removes unread the shards of another instance or boot, and shards made only in part; it makes them
-again and makes the node database forget every sandbox in one transaction. Shards that cannot be
+again and makes the node database forget every sandbox in one transaction, and, where the boot ID is
+another or is not known, every file the node held. Shards that cannot be
 read, or of another layout version, refuse the open.
 
 ## Pragmas and durability
@@ -334,7 +335,7 @@ pass with nothing due holds no writer.
 | Failure | Shards | Node database |
 |---|---|---|
 | Control process crash | Every committed transaction | Every committed transaction |
-| Host reboot | Removed at the next open | Kept; every sandbox record forgotten in one transaction: `archives`, `failure_reports`, the pause-owned `memory_encodes`, `mount_pins`, `mount_attachments`, `mount_sessions`, `rootfs_cuts`, `rootfs_heads`, `rootfs_objects`, `replicas` |
+| Host reboot | Removed at the next open | Kept; every sandbox record forgotten in one transaction: `archives`, `failure_reports`, the pause-owned `memory_encodes`, `mount_pins`, `mount_attachments`, `mount_sessions`, `rootfs_cuts`, `rootfs_heads`, `rootfs_objects`, `replicas`. In the same transaction: `artifacts`, `kept_copies`, every `memory_encodes`, the `custody` rows not released yet. A `publication_intents` row not stored at the origin becomes `failed` (`host_reset`); every row of that table says that its files are not held |
 | Host power loss or kernel crash | Removed (another boot) | The file may not open as a database: the control process then refuses to start. The operator removes the node's store; the node starts with an empty store and joins as a node that holds nothing: its local artifacts, templates, kept copies, node tag and operator drain are gone. A file that opens but fails a later read as corrupt closes the `store_degraded` fence and stops the process; the operator removes the store the same way |
 | Filesystem read-only or full at start | The control process waits in place, 1 s doubling to 30 s | Same |
 | Filesystem refuses writes while serving | The `store_degraded` fence closes admission; reads and adopted sandboxes keep serving; a kill stops its VM and is remembered in `<run_dir>/unrecorded-kills/` | Same |

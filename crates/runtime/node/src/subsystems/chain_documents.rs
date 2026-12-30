@@ -131,7 +131,8 @@ pub fn told(data_dir: &Path, assembly: &[u8; 32]) -> Option<Frozen<DiskChainDocu
             None
         }
         Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "a recorded chain document does not decode");
+            tracing::warn!(path = %path.display(), %error, "a recorded chain document does not decode: it is removed");
+            let _ = fs::remove_file(&path);
             None
         }
     }

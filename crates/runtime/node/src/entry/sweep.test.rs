@@ -187,6 +187,7 @@ fn node_with_an_orphan() -> (FakeNode, std::path::PathBuf) {
     });
     let orphan = node.settings.snapshots_dir().join("nobodys");
     std::fs::create_dir_all(&orphan).unwrap();
+    agentrun_chains::name_boot(&node.settings.snapshots_dir(), "boot-1").unwrap();
     (node, orphan)
 }
 
@@ -209,6 +210,9 @@ fn a_sweep_that_cannot_read_a_table_of_claims_removes_nothing() {
         assert_eq!(report.orphans_removed, 1, "{table}");
         assert!(!report.orphans_incomplete, "{table}");
         assert!(!orphan.exists(), "{table}");
+        // The boot the directory names is no orphan: without it a restart would discard it whole.
+        let boot = agentrun_chains::boot_of(&node.settings.snapshots_dir());
+        assert_eq!(boot.as_deref(), Some("boot-1"), "{table}");
     }
 }
 

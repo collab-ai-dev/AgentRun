@@ -446,7 +446,7 @@ fn digest_hex(digest: &str) -> Result<&str> {
 }
 
 /// The SHA-256 of a file, `sha256:<hex>`.
-fn file_digest(path: &Path) -> Result<String> {
+pub(crate) fn file_digest(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).map_err(io("open a toolkit image", path))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];

@@ -82,7 +82,7 @@ another shard, and nothing moves between shards.
 | A writer cannot store a write or a zero | The guest gets an I/O error; the block keeps its owner |
 | A served base fails for good | The VM is ended; acknowledged writes are in the local writer |
 | A realization decode fails | The image stays unrealized; starts use a served root |
-| A host reset | Every realization is discarded and decoded again once the node holds the objects |
+| A host reset | No file the node wrote is trusted: every store is emptied at the first start ([roots.md](roots.md#data-directories)). A realization is decoded again once the node holds the objects; a checkpoint with no stored publication is lost |
 | A filesystem above `refuse_above` | Admissions that add bytes there are refused; running guests continue |
 | A data directory's filesystem is above `refuse_above` | No new VM, template, closure or part goes there while another shard has room; a start tied to it is refused (`root_full`, retryable) |
 | A data disk is lost | The templates and checkpoints homed on it are lost; the other shards serve on. The system directory's disk fails as the whole node |

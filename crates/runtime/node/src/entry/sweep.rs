@@ -744,6 +744,7 @@ impl<D: Driver + 'static> Engine<D> {
         let guard = core.settings.orphan_age_guard;
         let candidates: Vec<_> = listing
             .into_iter()
+            .filter(|item| item.file_name() != agentrun_chains::BOOT_FILE)
             .map(|item| (item.path(), item))
             .filter(|(path, _)| {
                 let text = path.display().to_string();

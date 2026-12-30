@@ -138,6 +138,50 @@ fn a_template_is_held_by_its_record_and_read_again_after_a_restart() {
 }
 
 #[test]
+fn a_template_whose_record_is_torn_or_whose_image_is_gone_is_not_held() {
+    let fixture = fixture();
+    let open = || {
+        LocalAssembly::open(LocalSettings::new(
+            fixture.dir.path().join("data"),
+            fixture.dir.path().join("templates"),
+            "memory.img",
+        ))
+        .unwrap()
+    };
+    let decoded = fixture.dir.path().join("data").join("decoded");
+    fs::create_dir_all(&decoded).unwrap();
+    let base = decoded.join("base.img");
+    fs::write(&base, b"decoded").unwrap();
+    let mut record = TemplateRecord::clone(&fixture.assembly.template(TEMPLATE).unwrap());
+    record.disk_base = Some(base.clone());
+    fixture.assembly.install_template(record.clone()).unwrap();
+    assert!(open().resolve_template(TEMPLATE).is_ok());
+
+    // The decoded store was filled in another boot of the host, and is a fresh one now.
+    fs::remove_file(&base).unwrap();
+    let assembly = open();
+    let gone = assembly.resolve_template(TEMPLATE).unwrap_err();
+    assert!(gone.to_string().contains("not held here"), "{gone}");
+    // The next registration decodes the image again and finds the record good.
+    fs::write(&base, b"decoded").unwrap();
+    assert!(assembly.resolve_template(TEMPLATE).is_ok());
+
+    let path = fixture
+        .dir
+        .path()
+        .join("templates")
+        .join(crate::subsystems::local::record_name(TEMPLATE));
+    let length = fs::metadata(&path).unwrap().len();
+    fs::write(&path, vec![0u8; usize::try_from(length).unwrap()]).unwrap();
+    let assembly = open();
+    let torn = assembly.resolve_template(TEMPLATE).unwrap_err();
+    assert!(torn.to_string().contains("not held here"), "{torn}");
+    assert!(!path.exists(), "a torn record goes");
+    assembly.install_template(record).unwrap();
+    assert!(open().resolve_template(TEMPLATE).is_ok());
+}
+
+#[test]
 fn a_boot_lays_out_a_writer_over_the_template_disk() {
     let fixture = fixture();
     let sandbox = sandbox();

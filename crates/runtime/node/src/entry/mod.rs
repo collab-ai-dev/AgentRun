@@ -50,7 +50,7 @@ pub(crate) mod pull;
 pub mod pushed_tools;
 mod reads;
 pub(crate) mod recorder;
-mod register;
+pub(crate) mod register;
 pub(crate) mod registered;
 pub(crate) mod relief;
 pub(crate) mod remote;
@@ -126,6 +126,7 @@ pub use publish_template::{
     CutDisk, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PublishTools, TemplateOrder,
 };
 pub use pull::{TemplateDisk, TemplatePull, hold_registered_files};
+pub use pushed_tools::prove_pool;
 pub use reads::{
     BindingPhase, BindingView, DaemonFigures, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
     GuestSentryLauncher, SnapshotView, UsageView,

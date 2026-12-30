@@ -291,20 +291,39 @@ start on the first failure:
 
 8. `capacity.disk.usage_refresh_secs` is 1 to 3,600.
 
-At start the node creates every node directory, claims each `decoded/` and the first shard's
-`scratch-bases/` for this host incarnation before the drivers start, and grants each VMM's ruleset read of
+At start the node creates every node directory, claims every store for this boot of the host before the
+drivers start, and grants each VMM's ruleset read of
 the tools store, the scratch bases, and each shard's `decoded/` and `materialized/bases/`.
 
-**The claim of a directory for one boot of the host.** Nothing in a file tells the bytes that reached the disk
-before a reset of the host from those that did not: a decoded image can have its whole length and pages of
-zeros, and it would then be the base of every guest of its template. A claimed directory holds a file `.boot`
-with the kernel's boot ID. A start that finds the present boot's ID there leaves the directory as it is, however
-often it runs. A start that finds another ID, an empty file or none moves the whole directory aside with one
-rename to `<name>-discarded-<n>`, puts a fresh directory of the same mode with the present ID in its place, and
-removes every `<name>-discarded-*` on a thread of its own, also those that an earlier start was stopped in the
-middle of. What was discarded is made again at its first use: an image is decoded from its layers, a scratch base
-is formatted. In a directory that stays, the start removes what a stop left half made, each under a temporary name, before
-anything is made there.
+**The claim of a store for one boot of the host.** The node syncs no file, and nothing in a file tells the bytes
+that reached the disk before a reset of the host from those that did not: a decoded image can have its whole
+length and pages of zeros, and it would then be the base of every guest of its template. A claimed directory
+holds a file `.boot` with the kernel's boot ID. A start that finds the present boot's ID there leaves the
+directory as it is, however often it runs. A start that finds another ID, an empty file or none moves the whole
+directory aside with one rename to `<name>-discarded-<n>`, and puts a fresh directory of the same mode with the
+present ID in its place. A store that a symbolic link leads to is claimed where it is, and the link stays. One
+that is the root of a mounted filesystem cannot be renamed: its entries are moved into `.discarded-<n>/` within
+it, and it names the boot last. The control process removes what was moved aside on a thread of its own, also
+what an earlier start was stopped in the middle of.
+
+| Store | At the first start of another boot | Comes back from |
+|---|---|---|
+| `decoded/`, `materialized/`, `scratch-bases/` | Emptied | The layers of each image; a new base |
+| `hydrated/`, `published/`, `peer-imports/` | Emptied, by whichever of the control and the remote process comes first: a claim waits for its turn on the directory the store stands in | The origin or a peer |
+| `flat-memory/`, `memory-parts/` | Emptied | The memory chain's objects |
+| `snapshots/`, `retained-bases/`, `scratch-deltas/`, `exports/`, `archive-attempts/` | Emptied. One that names no boot is kept and named, unless the node store saw a reset: sandboxes that run stand on it, and a lost name must not cost them their files | A stored publication, else nothing |
+| `memory-backings/`, `root-backings/`, `device-stock/` | Emptied, under the same rule | Nothing: every block device went with the old boot |
+| `deltas/` | Its version stores are emptied ([versions.md](versions.md)); the start removes the directories of VMs and the holds that nothing names | Nothing |
+| `tools/` | Each file named by its digest is read once, before any VMM starts, and goes where it is another | The push that named it |
+| `toolkits/` | Each image is read in the background, or before its first use | Its pin or its push |
+| `templates/`, `template-heads/`, chain documents | A record that does not decode is removed and not held; a template whose image is gone is not held | The next registration or pull |
+| `sparse-chunks/` | Kept: each chunk is checked against its checksum when it is read | The origin |
+
+The kernel's boot ID is what counts, not the node's instance: a node pod that is replaced has another instance
+on the same boot, and its files are whole. An orderly reboot of the host discards the stores too, though no file
+of it is torn.
+In a decoded store or the scratch bases that stay, the start removes what a stop left half made, each under a temporary name,
+before anything is made there.
 
 **How an image is decoded.** A pull, a registration and a set held ahead of the starts can want one image at the same time:
 two versions of a template share their lower layers. One of them makes it, and the others wait for it, each until its own
@@ -488,5 +507,4 @@ The sample is reported per sandbox and never charged or refused.
 The sparse cache and the hydration store are swept to their budgets every 60 s, least recently used
 first: unset, the sparse cache's budget is a tenth of its filesystem up to 32 GiB, the hydration
 store's a quarter up to 1 TiB. A sweep skips what a reader holds; the hydration store never gives up
-an object a running guest or a decode reads. A host reset discards the hydration store, the
-published directory, the decoded store of each data directory, the assembled images and the scratch bases.
+an object a running guest or a decode reads.

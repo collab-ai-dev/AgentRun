@@ -195,3 +195,12 @@ node database forgets every sandbox in one transaction; no VMM survives. Recover
 adopt. The control plane learns that the sandboxes are gone from the new instance's registration,
 or, under a pinned instance, from a roster that lacks them. A request for the old instance is
 refused at the first step of every create, take, restore and cancel.
+
+The node syncs no file, so a file of before the reboot can have its name and its length and hold pages of
+zeros. The first start in another boot of the host trusts none of them: it empties every store
+([node/disks/roots.md](disks/roots.md#data-directories)), and the node database forgets every artifact, kept
+copy, memory encode and import in the transaction that forgets the sandboxes. A publication that was not
+stored ends `failed` with a reason that starts with `host_reset`, and so does one whose root only this node
+held; one whose root is at the origin keeps its row and its copies. The node's next full report lists the
+checkpoints it holds, so the control plane learns which are gone. Another instance on the same boot of the host
+(a replaced node pod) forgets the sandboxes alone: its files are whole.

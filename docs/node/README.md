@@ -102,7 +102,7 @@ A configuration that mixes the two modes is refused.
 | `/run/agentrun` (`node.run_dir`) | all three | Channel sockets, the remote process lock, `unrecorded-kills/`, `metrics/`: small files only. A tmpfs: a process restart keeps it and a host reset clears it. Node state never lives here. |
 | `/run/agentrun/net` | network | The network channel socket; mode 0700, owned by `agentrun-net` |
 | `/run/agentrun-host` | control | The host-wide lock a node holds while it claims its marks |
-| `artifact_storage.root` | control | Tools drives, the realization index, toolkits, `published/`, custody, chain documents; on the first data directory's filesystem, and on a managed node under no node directory; a host reset discards `published/` |
+| `artifact_storage.root` | control | Tools drives, the realization index, toolkits, `published/`, custody, chain documents; on the first data directory's filesystem, and on a managed node under no node directory; the first start after a host reset discards `published/` and reads the toolkit images again |
 
 ## Host capabilities
 

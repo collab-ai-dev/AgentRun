@@ -241,3 +241,12 @@ fn an_id_that_names_two_directories_names_the_first() {
         vec![PathBuf::from(format!("/other/{}", image_id(1)))]
     );
 }
+
+#[test]
+fn the_boot_a_root_names_is_no_stray() {
+    let root = tempfile::tempdir().unwrap();
+    agentrun_chains::name_boot(root.path(), "boot-1").unwrap();
+    fs::write(root.path().join("left"), b"").unwrap();
+    let found = read_all(&[root.path().to_path_buf()]);
+    assert_eq!(found, vec![Found::Stray(root.path().join("left"))]);
+}

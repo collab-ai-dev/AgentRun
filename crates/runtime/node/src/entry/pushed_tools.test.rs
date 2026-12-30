@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use super::{
     Evicted, KEEP_UNNAMED, copy_of, evict_unkept, fetch_once, hex_of, hold_pool_file,
-    hold_recorded_tools_from, named_digest, record_copy,
+    hold_recorded_tools_from, named_digest, prove_pool, record_copy,
 };
 use crate::entry::registered::PoolPin;
 use crate::subsystems::{RemoteFile, RemoteStore};
@@ -394,4 +394,30 @@ fn where_the_first_fetch_fails_the_next_waiter_fetches_itself() {
     );
     assert!(path.exists());
     assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_pool_of_another_boot_keeps_the_files_that_still_have_their_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = dir.path().join("tools");
+    // No pool yet: it is made, and names the boot.
+    assert_eq!(prove_pool(&pool, "boot-1").unwrap(), 0);
+    let whole = pool.join(format!(
+        "{}.img",
+        hex_of(&ObjectDigest::of_bytes(b"whole").to_string())
+    ));
+    std::fs::write(&whole, b"whole").unwrap();
+    // The right name and the right length, and zeros.
+    let torn = pool.join(format!(
+        "{}.img",
+        hex_of(&ObjectDigest::of_bytes(b"other").to_string())
+    ));
+    std::fs::write(&torn, [0u8; 5]).unwrap();
+    std::fs::write(pool.join("configured.img"), b"an operator's").unwrap();
+    // This boot wrote them: none is read.
+    assert_eq!(prove_pool(&pool, "boot-1").unwrap(), 0);
+    assert!(torn.exists());
+    assert_eq!(prove_pool(&pool, "boot-2").unwrap(), 1);
+    assert!(whole.exists() && !torn.exists() && pool.join("configured.img").exists());
+    assert_eq!(agentrun_chains::boot_of(&pool).as_deref(), Some("boot-2"));
 }

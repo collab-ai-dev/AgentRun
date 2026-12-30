@@ -48,7 +48,9 @@ pub use capture::{
     Capture, ParentIndex, Rebase, capture_paused, capture_running, ensure_parent_index,
 };
 pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
-pub use claim::{BOOT_FILE, Claimed, claim_for_boot, remove_discarded};
+pub use claim::{
+    BOOT_FILE, Claimed, boot_of, claim_for_boot, claim_in_use, name_boot, remove_discarded,
+};
 pub use content::{ChainContent, Owner, owned_blocks};
 pub use copy::{LinkOutcome, link_or_copy};
 pub use cut::{

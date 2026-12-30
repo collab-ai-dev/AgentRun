@@ -222,6 +222,43 @@ fn pool_file_gone(tools: &ToolsDrive) -> bool {
             .is_ok_and(|meta| meta.is_file() && meta.len() == tools.image.size_bytes)
 }
 
+/// Reads each file of the tools pool `pool` whose name is a digest, where the boot they were last
+/// whole in is not `boot`, and removes each that does not have its digest: a file is not synced,
+/// and one that a reset of the host cut short has its length. The files are few, and nothing may
+/// boot from one before. Answers how many went.
+pub fn prove_pool(pool: &Path, boot: &str) -> Result<usize> {
+    if agentrun_chains::boot_of(pool).is_some_and(|named| named == boot) {
+        return Ok(0);
+    }
+    let failed = |path: &Path, error: std::io::Error| EngineError::Io {
+        what: "check the tools pool",
+        path: path.to_path_buf(),
+        error,
+        location: snafu::location!(),
+    };
+    std::fs::create_dir_all(pool).map_err(|error| failed(pool, error))?;
+    let mut removed = 0;
+    for entry in std::fs::read_dir(pool).map_err(|error| failed(pool, error))? {
+        let entry = entry.map_err(|error| failed(pool, error))?;
+        let (name, path) = (entry.file_name(), entry.path());
+        let Some(hex) = name
+            .to_str()
+            .and_then(|name| named_digest(name, POOL_SUFFIX))
+        else {
+            continue;
+        };
+        if crate::entry::toolkits::file_digest(&path)? == format!("sha256:{hex}") {
+            continue;
+        }
+        tracing::warn!(path = %path.display(), "a tools image did not outlive the host's last boot: it is fetched again");
+        std::fs::remove_file(&path).map_err(|error| failed(&path, error))?;
+        removed += 1;
+    }
+    agentrun_chains::name_boot(pool, boot)
+        .map_err(|error| EngineError::invalid(error.to_string()))?;
+    Ok(removed)
+}
+
 /// The Unix milliseconds of `deadline`.
 fn unix_ms(deadline: Instant) -> u64 {
     let at = SystemTime::now() + deadline.saturating_duration_since(Instant::now());

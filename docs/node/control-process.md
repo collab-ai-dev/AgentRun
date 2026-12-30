@@ -106,10 +106,10 @@ or later, outside the development backend.
 
 11. Claim the node's marks and write the native policy table ([node/network/enforcement.md](network/enforcement.md)).
 
-12. Establish the cgroup tree. Claim each data directory's decoded store and the first data directory's
-scratch bases for this host incarnation, and remove, on a thread of its own, decoded disks an artifact root
-holds from an earlier layout; refuse to start where the artifact root is not on the first data directory's
-filesystem. Prepare the VMM drivers and CPU templates.
+12. Establish the cgroup tree. Claim every store of the node for this boot of the host
+([node/disks/roots.md](disks/roots.md#data-directories)), and remove, on a thread of its own, what a claim moved
+aside; a claim that fails refuses the start. Refuse to start where the artifact root is not on the first data
+directory's filesystem. Prepare the VMM drivers and CPU templates.
 
 13. Attach the network feed to the store; open the native admissions.
 

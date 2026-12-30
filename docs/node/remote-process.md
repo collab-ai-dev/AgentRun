@@ -35,36 +35,40 @@ its backings' records. The control process judges its backings.
 2. Compute the most threads the configuration lets it run; refuse to start where `kernel.pid_max`,
 `kernel.threads-max` or `pids.max` of its cgroup or an ancestor is lower.
 
-3. Lock `<run_dir>/remote.lock` with a POSIX record lock; another holder refuses the start (two
+3. Claim the hydration directories, `published/`, the peer imports and the records of backings and stocked
+devices for this boot of the host ([node/disks/roots.md](disks/roots.md#data-directories)), before the ruleset
+confines the process to them. The control process claims the first three too: the second finds them claimed.
+
+4. Lock `<run_dir>/remote.lock` with a POSIX record lock; another holder refuses the start (two
 processes would serve one address space twice). The kernel drops a record lock as it closes a dead
 process's descriptor table, before any file's release runs.
 
-4. Raise the descriptor limits to what it needs: the lowest 16,384 for block devices, 128 per sandbox
+5. Raise the descriptor limits to what it needs: the lowest 16,384 for block devices, 128 per sandbox
 `max_sandboxes` admits, and 4,096 besides; refuse where the kernel refuses. Size its descriptor table for them while it
 still has one thread: a table that grows later stands every thread still for a grace period of the kernel's read-copy-update,
 and a ring thread that waits for its table to grow holds every queue it serves. Mark itself an I/O flusher
 (`PR_SET_IO_FLUSHER`).
 
-5. Build three Tokio runtimes: serving (`remote.serving_threads`, 16), background
+6. Build three Tokio runtimes: serving (`remote.serving_threads`, 16), background
 (`remote.background_threads`, 2, 10 nice values lower) and the device reads' (`remote.device_read_threads`, 64, threads
 named `remote-reads`), whose workers run the memory devices' reads that must fetch and which no fill, fetch or publication
 shares.
 
-6. Reserve the lowest free descriptors for block devices (16,384), each naming `/dev/null` until a
+7. Reserve the lowest free descriptors for block devices (16,384), each naming `/dev/null` until a
 device is put on it with `dup3`, so every descriptor it opens later is above them.
 
-7. Refuse to start where a live backing record of another channel major exists. Mint its device mark
+8. Refuse to start where a live backing record of another channel major exists. Mint its device mark
 ([node/ublk-devices.md](ublk-devices.md#device-marks)).
 
-8. Bind `<run_dir>/remote.sock` (mode 0600) or take the kept socket; send `READY=1`.
+9. Bind `<run_dir>/remote.sock` (mode 0600) or take the kept socket; send `READY=1`.
 
-9. Open the peer endpoint ([contracts/peer-transport.md](../contracts/peer-transport.md)) and the
+10. Open the peer endpoint ([contracts/peer-transport.md](../contracts/peer-transport.md)) and the
 durable origin client.
 
-10. Open the device stock, take every shared device an earlier process left in hand, then reopen its
+11. Open the device stock, take every shared device an earlier process left in hand, then reopen its
 backings ([Health and restart](#health-and-restart)).
 
-11. Serve.
+12. Serve.
 
 On a stop: end its fetches (at most 2 s); stop the device stock's refills (at most 1 s); close every
 block device it holds while it still serves its devices; exit without tearing down any device. It

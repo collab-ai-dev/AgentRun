@@ -25,6 +25,7 @@
 
 pub mod audit_files;
 pub mod backend;
+pub mod boot_stores;
 pub mod cell;
 pub mod children;
 pub mod claims;

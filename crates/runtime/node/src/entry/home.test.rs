@@ -187,5 +187,8 @@ fn a_shards_snapshot_bytes_are_what_its_snapshots_take() {
         vec![7u8; 1 << 16],
     )
     .unwrap();
-    assert!(measure(dir.path()).bytes >= empty + (1 << 16));
+    agentrun_chains::name_boot(&dir.path().join("snapshots"), "boot-1").unwrap();
+    let measured = measure(dir.path());
+    assert!(measured.bytes >= empty + (1 << 16));
+    assert_eq!(measured.count, 1, "the boot's name is no snapshot");
 }

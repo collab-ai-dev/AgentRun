@@ -196,7 +196,12 @@ pub(crate) fn measure(dir: &Path) -> Snapshots {
     if let Ok(root) = agentrun_chains::DataDirectory::open(dir).and_then(|data| data.delta_root()) {
         bytes = bytes.saturating_add(walk(&root.holds()));
     }
-    let count = std::fs::read_dir(&snapshots).map_or(0, |entries| entries.flatten().count());
+    let count = std::fs::read_dir(&snapshots).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name() != agentrun_chains::BOOT_FILE)
+            .count()
+    });
     Snapshots {
         bytes,
         count: u64::try_from(count).unwrap_or(u64::MAX),

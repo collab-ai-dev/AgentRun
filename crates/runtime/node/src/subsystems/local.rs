@@ -768,7 +768,8 @@ fn read_heads(dir: &Path) -> std::collections::BTreeMap<String, TemplateHeadReco
                 tracing::warn!(record = %name, "a template's head record names another reference");
             }
             Err(error) => {
-                tracing::warn!(record = %name, %error, "a template's head record does not read");
+                tracing::warn!(record = %name, %error, "a template's head record does not read: it is removed");
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -1178,21 +1179,49 @@ impl LocalAssembly {
             }
             Err(error) => return Err(io_error("read a template record", &path)(error)),
         };
-        let record: TemplateRecord = serde_json::from_slice(&bytes).map_err(|error| {
-            boxed(EngineError::Record {
-                what: "a template record",
-                error,
+        let not_held = || {
+            boxed(EngineError::ArtifactUnavailable {
+                what: format!("template {reference} is not held here"),
                 location: snafu::location!(),
             })
-        })?;
+        };
+        // A record is not synced: one that a reset of the host cut short is not held, and the
+        // next registration or pull writes it again.
+        let record: TemplateRecord = match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(template = %reference, %error, "a template's record does not read: it is removed");
+                fs::remove_file(&path).map_err(io_error("remove a template record", &path))?;
+                return Err(not_held());
+            }
+        };
         if record.reference != reference {
             return Err(invalid("a template record names another reference"));
+        }
+        // The record outlives the decoded stores, which each boot of the host fills anew.
+        if let Some(gone) = self.gone_image(&record) {
+            tracing::info!(template = %reference, image = %gone.display(), "a template's image is not held any more: the template is made again");
+            return Err(not_held());
         }
         let record = Arc::new(record);
         if let Ok(mut templates) = self.templates.write() {
             templates.insert(reference.to_owned(), Arc::clone(&record));
         }
         Ok(record)
+    }
+
+    /// The first image of `record` that is named in a decoded store of the node and is not there.
+    fn gone_image<'a>(&self, record: &'a TemplateRecord) -> Option<&'a Path> {
+        crate::entry::register::images_of(&record.spec)
+            .map(HostPath::as_path)
+            .chain(record.disk_base.as_deref())
+            .find(|path| {
+                self.shards
+                    .dirs()
+                    .any(|(dir, _)| path.starts_with(dir.join("decoded")))
+                    && fs::metadata(path)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            })
     }
 
     /// The base a run's drive `index` stands on for a checkpoint's image `image`: the store's

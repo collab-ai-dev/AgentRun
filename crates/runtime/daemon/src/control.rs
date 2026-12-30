@@ -145,88 +145,6 @@ pub fn doctor(configuration: Option<&NodeConfiguration>, json: bool) -> (String,
     (text, report.passed())
 }
 
-/// The directories whose files the node trusts without reading them again: the decoded images of
-/// each data directory and the scratch bases of the first.
-fn boot_caches(configuration: &NodeConfiguration) -> Vec<PathBuf> {
-    let data_dirs = configuration.node.data_dirs();
-    let mut dirs: Vec<PathBuf> = data_dirs.iter().map(|dir| dir.join("decoded")).collect();
-    if let Some(first) = data_dirs.first() {
-        dirs.push(first.join(agentrun_mounts::scratch::SCRATCH_BASES_DIR));
-    }
-    dirs
-}
-
-/// Claims each cache of the node for the boot `boot` of the host, before a driver is made and
-/// before anything lists or fills one. A cache of another boot is moved aside whole, since a
-/// file that a reset cut short can have its length and pages of zeros, and is removed on a
-/// thread of its own, with what an earlier start left of such a removal.
-pub fn claim_caches(configuration: &NodeConfiguration, boot: &str) -> Result<()> {
-    let dirs = boot_caches(configuration);
-    for dir in &dirs {
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| DaemonError::io("create", parent, error))?;
-        }
-        let claimed = agentrun_chains::claim_for_boot(dir, boot)
-            .map_err(boxed("claim a cache for this boot of the host"))?;
-        if let agentrun_chains::Claimed::Discarded { discarded } = claimed {
-            tracing::warn!(
-                dir = %dir.display(),
-                discarded = %discarded.display(),
-                "a cache of another boot of the host is discarded: its files are made again"
-            );
-        }
-        // What a stop of this process left half made. Nothing makes a file here yet.
-        let left = agentrun_chains::recovery::sweep_temporaries(dir)
-            .map_err(boxed("remove what was left half made in a cache"))?;
-        if !left.is_empty() {
-            tracing::info!(dir = %dir.display(), files = left.len(), "files left half made in a cache are removed");
-        }
-    }
-    // The version stores of each delta root: one that another boot filled is not listed, sent
-    // or started from.
-    let mut dirs = dirs;
-    for data_dir in configuration.node.data_dirs() {
-        let versions = agentrun_chains::DataDirectory::open(&data_dir)
-            .and_then(|data| data.delta_root())
-            .and_then(|root| root.versions())
-            .map_err(boxed("open the version stores"))?;
-        let claimed = agentrun_node::versions::claim_stores(&versions, boot)
-            .map_err(boxed("claim the version stores for this boot of the host"))?;
-        if let Some((counted, discarded)) = claimed.filter(|(counted, _)| counted.stores > 0) {
-            // A durable one is at the origin still, and a new node reads it there.
-            agentrun_node::METRICS
-                .disk_versions_dropped_total
-                .with(agentrun_node::VersionDropLabel::HostReset)
-                .add(counted.local + counted.uploading + counted.unreadable);
-            tracing::warn!(
-                dir = %versions.display(),
-                discarded = %discarded.display(),
-                stores = counted.stores,
-                local = counted.local,
-                uploading = counted.uploading,
-                durable = counted.durable,
-                unreadable = counted.unreadable,
-                "the disk versions of another boot of the host are discarded: only a durable version outlives its node"
-            );
-        }
-        dirs.push(versions);
-    }
-    let spawned = std::thread::Builder::new()
-        .name("discard-caches".to_owned())
-        .spawn(move || {
-            for dir in &dirs {
-                if let Err(error) = agentrun_chains::remove_discarded(dir) {
-                    tracing::warn!(dir = %dir.display(), %error, "a discarded cache was not removed; the next start removes it");
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "the discarded caches are not removed now; the next start removes them");
-    }
-    Ok(())
-}
-
 /// The node's incarnation and the host's boot: kept in the run directory, which a host reset
 /// clears, so every control process of one host boot serves one incarnation. Linux names the
 /// boot by its kernel's boot ID.
@@ -1413,7 +1331,17 @@ impl<B: Backend> ControlProcess<B> {
         }
 
         progress.enter("prepare the VMM driver");
-        claim_caches(&configuration, &identity.boot_id)?;
+        {
+            let configuration = configuration.clone();
+            let boot = identity.boot_id.clone();
+            let was_reset = store.open_report().was_reset;
+            // The first start after a reset reads the tools pool, which takes as long as its bytes.
+            tokio::task::spawn_blocking(move || {
+                crate::boot_stores::claim(&configuration, &boot, was_reset)
+            })
+            .await
+            .map_err(|error| DaemonError::refused(format!("the stores' claim ended: {error}")))??;
+        }
         if real {
             // A VMM's ruleset grants a store only where it exists at the VMM's spawn, and a
             // stocked VMM is spawned before the node first fills one.

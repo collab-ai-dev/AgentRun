@@ -39,6 +39,7 @@ use crate::systemd::Manager;
 pub const START_ORDER: &[Step] = &[
     step("take the descriptors systemd kept"),
     step("check the thread bound against the host's limits"),
+    step("claim the stores for this boot of the host"),
     step(LANDLOCK),
     step("lock the remote lock"),
     step("raise the descriptor limit and mark an I/O flusher"),
@@ -391,6 +392,13 @@ pub fn run(
         Err(error) if !mode.qualify_host => tracing::warn!(%error, "the thread bound is not held"),
         Err(error) => return Err(boxed("check the thread bound")(error)),
     }
+
+    // Before the ruleset: a store is moved aside in the directory it stands in, which may be out
+    // of the process's reach later. A second process that runs meanwhile finds them claimed.
+    progress.enter("claim the stores for this boot of the host");
+    let node = &configuration.node;
+    let host = crate::control::host_boot(&node.run_dir, node.instance_uid.as_deref())?;
+    crate::boot_stores::claim_for_remote(configuration, &host.boot_id)?;
 
     // What the probes know of the host's accounts, which the ruleset leaves out.
     let probes = mode

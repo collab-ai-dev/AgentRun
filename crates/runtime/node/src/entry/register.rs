@@ -1102,19 +1102,22 @@ fn decode_image(data_dir: &Path, dir: &Path, document: &DiskChainDocument) -> Re
     })
 }
 
-/// Whether every read-only image and the root's file a template's VM names is on disk.
-fn images_present(spec: &VmSpec) -> bool {
+/// The root's file and every read-only image a template's VM names.
+pub(crate) fn images_of(spec: &VmSpec) -> impl Iterator<Item = &HostPath> {
     let root = match &spec.root {
         Root::Block { backing, .. } => backing.attach_path(),
         Root::Pmem { image } => &image.path,
     };
-    std::iter::once(root)
-        .chain(
-            spec.overlay
-                .iter()
-                .flat_map(|o| o.images.iter().map(|i| &i.path)),
-        )
-        .all(|path| fs::metadata(path.as_path()).is_ok())
+    std::iter::once(root).chain(
+        spec.overlay
+            .iter()
+            .flat_map(|o| o.images.iter().map(|i| &i.path)),
+    )
+}
+
+/// Whether every read-only image and the root's file a template's VM names is on disk.
+fn images_present(spec: &VmSpec) -> bool {
+    images_of(spec).all(|path| fs::metadata(path.as_path()).is_ok())
 }
 
 fn host_path(path: &Path) -> Result<HostPath> {
