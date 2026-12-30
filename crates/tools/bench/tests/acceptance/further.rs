@@ -666,8 +666,9 @@ pub fn scratch_disks() -> Outcome {
 // ----------------------------------------------------------------------------------------------
 // further.02-service-classes
 
-/// The disk ceiling a create asks for: 4 MiB/s.
-const ASKED_CEILING: u64 = 4 << 20;
+/// The disk ceiling a create asks for: 2 MiB/s, whose full bucket and 5 s more are 70 MiB. The
+/// guest's disk has about 125 MiB free.
+const ASKED_CEILING: u64 = 2 << 20;
 /// The class bucket the asked ceiling fills for.
 const ASKED_BURST_SECS: u64 = 30;
 /// A probe write with no ceiling, in MiB.
@@ -787,13 +788,14 @@ async fn expect_class(
     Ok(faults)
 }
 
-/// Writes `mib` MiB with direct I/O; answers how long it took.
+/// Writes `mib` MiB with direct I/O; answers how long it took. A write that stops early (a full
+/// disk) is an error: it would pass for a fast one.
 async fn timed_write(client: &Client, id: &SandboxId, mib: u64) -> Result<Duration, String> {
     let start = Instant::now();
     let (code, out) = sh(
         client,
         id,
-        &format!("dd if=/dev/zero of=/var/tmp/limit-probe bs=1M count={mib} oflag=direct 2>&1; rm -f /var/tmp/limit-probe"),
+        &format!("dd if=/dev/zero of=/var/tmp/limit-probe bs=1M count={mib} oflag=direct 2>&1 && rm -f /var/tmp/limit-probe"),
     )
     .await?;
     ensure!(code == 0, "the probe write answered {code}: {out}");
