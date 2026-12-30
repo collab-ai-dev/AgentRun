@@ -3460,6 +3460,7 @@ fn v12() -> Outcome {
         memory: Some(MemoryPlan::Sealed {
             file: agentrun_vmm_simulated::MEMORY_FILE.to_owned(),
             chain: agentrun_identity::ChainIdentity::of_bytes(b"another chain"),
+            referenced: Vec::new(),
         }),
         disk: None,
         written_drives: Vec::new(),
