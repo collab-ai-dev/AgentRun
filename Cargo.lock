@@ -1336,6 +1336,7 @@ dependencies = [
  "agentrun-identity",
  "agentrun-metrics",
  "ahash",
+ "crossbeam-utils",
  "hex",
  "parking_lot",
  "rusqlite",
@@ -1846,6 +1847,7 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "agentrun-metrics",
+ "agentrun-telemetry",
  "agentrun-vmm-driver",
  "agentrun-vmm-ir",
  "libc",
@@ -1855,7 +1857,6 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
- "tokio",
  "tracing",
 ]
 

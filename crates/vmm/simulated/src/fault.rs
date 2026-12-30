@@ -52,6 +52,11 @@ pub enum Fault {
     CutResumeFails,
     /// A shed of the guest's free pages fails with this disposition.
     ShedFails(Disposition),
+    /// The look at the run directories fails: `not_applied`.
+    DiscoverFails,
+    /// A discovered VMM does not answer its API: its adoption fails with an error that proves
+    /// nothing. One that is adopted to be ended is not asked.
+    AdoptUnanswered,
 }
 
 impl Fault {
@@ -75,6 +80,8 @@ impl Fault {
             Fault::CutStopFails => call == Call::CutStop,
             Fault::CutResumeFails => call == Call::CutResume,
             Fault::ShedFails(_) => call == Call::Shed,
+            Fault::DiscoverFails => call == Call::Discover,
+            Fault::AdoptUnanswered => call == Call::Adopt,
         }
     }
 }
@@ -96,6 +103,8 @@ pub(crate) enum Call {
     CutStop,
     CutResume,
     Shed,
+    Discover,
+    Adopt,
 }
 
 /// A fault and the VM it waits for (none: the next VM to make the call).

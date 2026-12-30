@@ -17,6 +17,7 @@ agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-identity.workspace = true
 agentrun-metrics.workspace = true
+agentrun-telemetry.workspace = true
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-ir.workspace = true
 parking_lot.workspace = true
@@ -30,8 +31,6 @@ tracing.workspace = true
 # The system calls rustix does not wrap: landlock_restrict_self, close_range, process_vm_readv,
 # and the KVM ioctls that read the host's supported CPUID and MSRs for a CPU profile.
 libc.workspace = true
-# A VMM's exit is waited on, and its callbacks run, on the node's runtime.
-tokio.workspace = true
 
 [dev-dependencies]
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }

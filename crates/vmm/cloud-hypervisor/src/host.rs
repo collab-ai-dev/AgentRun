@@ -54,7 +54,7 @@ pub trait LeafControl: Send + Sync + fmt::Debug {
     /// The `vcpus` child's `cgroup.threads`, open for writing, of a resizable VM's leaf.
     fn vcpu_threads(&self) -> Option<BorrowedFd<'_>>;
 
-    /// Writes the leaf's CPU share.
+    /// Writes the leaf's CPU share now, for a VM of a new size.
     fn write_share(&self, share: CpuShare) -> io::Result<()>;
 
     /// The leaf's `memory.current`.
@@ -112,6 +112,9 @@ pub trait ChHost: Send + Sync + fmt::Debug {
 
     /// Removes an empty leaf and its `vcpus` child; a leaf already gone is removed.
     fn remove_leaf(&self, leaf: &CgroupLeaf) -> io::Result<()>;
+
+    /// Writes the CPU share a leaf's VM is owed.
+    fn write_share(&self, leaf: &CgroupLeaf, share: CpuShare) -> io::Result<()>;
 
     /// Binds a VMM a previous control process started: a pidfd of the process, checked against
     /// its start ticks, and its leaf.

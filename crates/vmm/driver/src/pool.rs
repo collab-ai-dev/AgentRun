@@ -12,7 +12,8 @@
 //! - A partition's ceiling is `high_watermark` less the sum, over every other partition, of the
 //!   larger of its target and its floor, never below its own floor: a partition under claim
 //!   pressure grows into what its siblings' floors leave, and never takes a sibling's floor.
-//! - A take never waits; one that finds no live slot raises its partition's target by one, up to
+//! - A take never waits, and it passes over the units that ended while they waited: it takes the
+//!   oldest live one. One that finds no live slot raises its partition's target by one, up to
 //!   its ceiling. A partition that no take reaches for `idle_fallback` falls back to its floor,
 //!   and the oldest ready units past it are ended.
 //! - Refill is bounded background work: `refill_concurrency` builds at once, split across the
@@ -24,7 +25,8 @@
 //!   `backoff_min` doubling to `backoff_max`.
 //! - A unit is reserved before it is built and settled once: a reservation dropped unsettled
 //!   holds its place for good. A worker that builds one unit at a time plans one
-//!   ([`ProcessPool::plan_build`]); shutdown drains the pool.
+//!   ([`ProcessPool::plan_build`]); shutdown drains the pool. [`crate::stock::Stock`] runs the
+//!   workers, which sleep until [`ProcessPool::next_change`].
 //! - The pool publishes its partitions and counts its takes in [`crate::pool_metrics::METRICS`].
 
 use std::collections::{HashMap, VecDeque};
@@ -161,16 +163,22 @@ pub enum BuildOutcome<S> {
     /// The build failed; the backend already ended what it spawned.
     Failed,
     /// Nothing to build with yet (a jailed partition found no ready network slot): the
-    /// partition backs off [`DEFERRED_BACKOFF`] and looks again; no failure is counted.
+    /// partition backs off [`DEFERRED_BACKOFF`], doubling to [`DEFERRED_BACKOFF_MAX`] while it
+    /// finds nothing, and looks again; no failure is counted.
     Deferred,
 }
 
 /// How long a partition whose build found nothing to build with waits before it looks again.
 pub const DEFERRED_BACKOFF: Duration = Duration::from_millis(50);
+/// The longest such a wait.
+pub const DEFERRED_BACKOFF_MAX: Duration = Duration::from_millis(400);
 
+/// A stocked unit. Tickets grow in the order units join, so a partition's ready units are in the
+/// order of theirs.
 #[derive(Debug)]
 struct Ready<S> {
     slot: S,
+    ticket: u64,
 }
 
 #[derive(Debug)]
@@ -182,6 +190,8 @@ struct Partition<S> {
     building: usize,
     last_claim: Instant,
     failures: u32,
+    /// The looks in a row that found nothing to build with.
+    deferrals: u32,
     retry_at: Option<Instant>,
 }
 
@@ -192,6 +202,10 @@ impl<S> Partition<S> {
 
     fn deficit(&self) -> usize {
         self.target.saturating_sub(self.ready.len() + self.building)
+    }
+
+    fn backs_off(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now < at)
     }
 }
 
@@ -213,6 +227,8 @@ pub struct ProcessPool<S> {
     /// Each build in flight: its shape, and the most builds that ran at once while it did.
     in_flight: HashMap<u64, (JailShape, usize)>,
     next_id: u64,
+    /// The ticket of the unit stocked last; none has ticket 0.
+    last_ticket: u64,
     parallel: usize,
     /// The fast build time: the fastest seen, drifting toward slower builds.
     fast_build: Option<Duration>,
@@ -249,6 +265,7 @@ impl<S> ProcessPool<S> {
                 building: 0,
                 last_claim: now,
                 failures: 0,
+                deferrals: 0,
                 retry_at: None,
             });
         }
@@ -257,6 +274,7 @@ impl<S> ProcessPool<S> {
             partitions,
             in_flight: HashMap::new(),
             next_id: 1,
+            last_ticket: 0,
             parallel: config.refill_concurrency,
             fast_build: None,
             turn: 0,
@@ -358,23 +376,59 @@ impl<S> ProcessPool<S> {
     /// not stock is always a miss.
     /// Every take is counted, a shape the pool does not stock as a miss of that shape.
     pub fn take(&mut self, shape: JailShape, now: Instant) -> Take<S> {
+        self.take_live(shape, now, |_| true).0
+    }
+
+    /// [`ProcessPool::take`] of the oldest slot that is `alive`. The ones before it that are not
+    /// come back too, for the caller to end: they are no hits, and only a take that finds no live
+    /// one is a miss.
+    pub fn take_live(
+        &mut self,
+        shape: JailShape,
+        now: Instant,
+        alive: impl Fn(&S) -> bool,
+    ) -> (Take<S>, Vec<S>) {
+        let mut dead = Vec::new();
         let Some(index) = self.index(shape) else {
             METRICS.claim(shape, false);
-            return Take::Miss;
+            return (Take::Miss, dead);
         };
         let ceiling = self.ceiling_of(index);
         let partition = &mut self.partitions[index];
         partition.last_claim = now;
-        let taken = match partition.ready.pop_front() {
-            Some(ready) => Take::Slot(ready.slot),
-            None => {
-                partition.target = (partition.target + 1).min(ceiling);
-                Take::Miss
+        let taken = loop {
+            match partition.ready.pop_front() {
+                Some(ready) if alive(&ready.slot) => break Take::Slot(ready.slot),
+                Some(ready) => dead.push(ready.slot),
+                None => {
+                    partition.target = (partition.target + 1).min(ceiling);
+                    break Take::Miss;
+                }
             }
         };
         METRICS.claim(shape, matches!(taken, Take::Slot(_)));
+        METRICS.died(shape, dead.len());
         self.publish();
-        taken
+        (taken, dead)
+    }
+
+    /// The ticket of the unit that joined the stock last.
+    pub fn last_ticket(&self) -> u64 {
+        self.last_ticket
+    }
+
+    /// Takes the unit of `ticket`, which ended, out of the stock; none where it left it before.
+    pub fn remove_dead(&mut self, ticket: u64) -> Option<S> {
+        let (partition, at) = self.partitions.iter_mut().find_map(|partition| {
+            let at = partition
+                .ready
+                .binary_search_by_key(&ticket, |ready| ready.ticket);
+            at.ok().map(|at| (partition, at))
+        })?;
+        let removed = partition.ready.remove(at)?;
+        METRICS.died(partition.shape, 1);
+        self.publish();
+        Some(removed.slot)
     }
 
     /// Counts a start of `shape` the pool cannot serve at all as a miss: its process must be
@@ -412,6 +466,46 @@ impl<S> ProcessPool<S> {
         }
     }
 
+    /// There is something to build with again: a partition that found nothing looks now.
+    pub fn end_deferral(&mut self) {
+        for partition in &mut self.partitions {
+            if std::mem::take(&mut partition.deferrals) > 0 {
+                partition.retry_at = None;
+            }
+        }
+    }
+
+    /// Whether a plan would reserve a build now.
+    pub fn wants_build(&self, now: Instant) -> bool {
+        !self.draining
+            && self.parallel_builds(now) > self.in_flight.len()
+            && (self.partitions.iter()).any(|p| p.deficit() > 0 && !p.backs_off(now))
+    }
+
+    /// When time alone next changes what there is to do, where nothing is to do now: a backoff
+    /// ends, the pace of hot work does, or a partition no take reached falls back to its floor.
+    /// A take, a settled build and the end of hot work change it too, at once.
+    pub fn next_change(&self, now: Instant) -> Option<Instant> {
+        if self.draining {
+            return None;
+        }
+        let paced = (self.hot_work == 0)
+            .then_some(self.hot_until)
+            .flatten()
+            .filter(|until| *until > now);
+        let of = |partition: &Partition<S>| {
+            let build = match partition.retry_at.filter(|at| *at > now) {
+                _ if partition.deficit() == 0 => None,
+                Some(at) => Some(at),
+                None => paced,
+            };
+            let falls = (partition.target > partition.floor)
+                .then(|| partition.last_claim + self.config.idle_fallback);
+            build.into_iter().chain(falls).min()
+        };
+        self.partitions.iter().filter_map(of).min()
+    }
+
     /// Reserves the builds to start now: up to the parallel bound less the builds in flight,
     /// one partition at a time in turn from the one after the last reserved, each up to its
     /// deficit, none while it backs off. Every reservation must be settled.
@@ -445,7 +539,7 @@ impl<S> ProcessPool<S> {
                 }
                 let index = (self.turn + step) % count;
                 let partition = &mut self.partitions[index];
-                if partition.retry_at.is_some_and(|at| now < at) || partition.deficit() == 0 {
+                if partition.backs_off(now) || partition.deficit() == 0 {
                     continue;
                 }
                 partition.building += 1;
@@ -508,18 +602,28 @@ impl<S> ProcessPool<S> {
                 let partition = &mut self.partitions[index];
                 partition.building = partition.building.saturating_sub(1);
                 partition.failures = 0;
+                partition.deferrals = 0;
                 partition.retry_at = None;
                 if self.draining {
                     return Some(slot);
                 }
-                partition.ready.push_back(Ready { slot });
+                self.last_ticket += 1;
+                partition.ready.push_back(Ready {
+                    slot,
+                    ticket: self.last_ticket,
+                });
                 None
             }
             BuildOutcome::Deferred => {
                 if let Some(index) = index {
                     let partition = &mut self.partitions[index];
                     partition.building = partition.building.saturating_sub(1);
-                    partition.retry_at = Some(now + DEFERRED_BACKOFF);
+                    // The builds that looked together found nothing once.
+                    if !partition.backs_off(now) {
+                        let doubled = DEFERRED_BACKOFF * (1 << partition.deferrals.min(8));
+                        partition.retry_at = Some(now + doubled.min(DEFERRED_BACKOFF_MAX));
+                        partition.deferrals = partition.deferrals.saturating_add(1);
+                    }
                 }
                 None
             }

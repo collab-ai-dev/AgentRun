@@ -32,6 +32,7 @@ use agentrun_vmm_firecracker::config::{
 use agentrun_vmm_firecracker::manifest::{
     CheckpointManifest, MEMORY_FILE, MemoryForm as ManifestForm, STATE_FILE,
 };
+use agentrun_vmm_firecracker::process::VmmHost as _;
 use agentrun_vmm_firecracker::{FirecrackerDriver, FirecrackerVm, Phase};
 use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
@@ -1514,6 +1515,86 @@ fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
 }
 
 #[test]
+fn a_claim_s_share_waits_for_the_guest_s_answer_and_a_best_effort_one_for_nothing() {
+    let node = node();
+    let shares = || -> Vec<HostCall> {
+        let calls = node.host.calls();
+        (calls.into_iter())
+            .filter(|call| matches!(call, HostCall::Share(_)))
+            .collect()
+    };
+    let vm = node.create(&node.description()).unwrap();
+    assert!(!node.host.leaves().run_pass(), "its guest starts yet");
+    node.driver.guest_answered(&vm);
+    assert!(node.host.leaves().run_pass());
+    assert_eq!(shares(), [HostCall::Share(CpuShare::Weight(200))]);
+    // The next guest takes the first one's disk.
+    node.driver.kill(op(), vm).unwrap();
+
+    let mut spec = node.description().into_spec();
+    spec.priority = agentrun_domain::SandboxClass::BestEffort;
+    let vm = node.create(&VmDescription::new(spec).unwrap()).unwrap();
+    assert!(node.host.leaves().run_pass());
+    assert_eq!(shares().last(), Some(&HostCall::Share(CpuShare::Idle)));
+    node.driver.guest_answered(&vm);
+    while node.host.leaves().run_pass() {}
+    assert_eq!(shares().len(), 2, "it is written once");
+}
+
+#[test]
+fn a_restore_of_a_burst_is_told_to_read_normally_once_it_is_over_and_only_while_it_lives() {
+    let node = node_configured(
+        NodeFeatures {
+            read_advice: true,
+            ..features()
+        },
+        |settings, _| settings.burst_restores_at = 1,
+    );
+    let dir = checkpointed(&node, "advised");
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let restored = || {
+        let request = RestoreRequest {
+            start: start(&description, &claim),
+            checkpoint: &dir,
+            memory: MemorySource::LocalImage {
+                path: &memory,
+                lineage: &[],
+            },
+            mode: RestoreMode::Mmap,
+        };
+        let vm = node.driver.restore(op(), request).unwrap();
+        node.driver.reconnect_io(op(), &vm).unwrap();
+        node.driver.resume_restored(op(), &vm).unwrap();
+        vm
+    };
+    let advice = |vm: &FirecrackerVm| -> Vec<serde_json::Value> {
+        let requests = node.vmm(vm).requests();
+        (requests.into_iter())
+            .filter(|request| request.line() == "PUT /memory-read-advice")
+            .map(|request| request.body["advice"].clone())
+            .collect()
+    };
+    let (first, second) = (restored(), restored());
+    assert_eq!(advice(&first), ["random"]);
+    node.driver.guest_answered(&first);
+    let normal = node.driver.read_advice();
+    assert_eq!(normal.waiting(), 1);
+    let due = Instant::now() + agentrun_vmm_driver::advice::NORMAL_AFTER;
+    // The other's guest has not answered: the burst runs on, and nobody is told.
+    normal.pass(due);
+    assert_eq!(advice(&first), ["random"]);
+    node.driver.guest_answered(&second);
+    normal.pass(due);
+    assert_eq!(advice(&first), ["random", "normal"]);
+    // One that ends waits no longer.
+    assert_eq!(normal.waiting(), 1);
+    node.driver.kill(op(), second).unwrap();
+    assert_eq!(normal.waiting(), 0);
+}
+
+#[test]
 fn a_node_whose_vms_load_untracked_takes_no_written_pages_from_pagemap() {
     let node = node();
     let dir = checkpointed(&node, "untracked");
@@ -2099,6 +2180,7 @@ fn an_adopted_resizable_vm_is_capped_at_the_size_its_manifest_records() {
         io_engine: Some(IoEngine::Sync),
         track_dirty_pages: Some(true),
         vmm_uid: None,
+        to_end: false,
     };
     driver.adopt(&found.owned[0], &expect).unwrap();
     assert!(
@@ -2329,21 +2411,62 @@ fn a_restarted_node_discovers_and_adopts_its_vmms() {
         io_engine: Some(IoEngine::Sync),
         track_dirty_pages: Some(true),
         vmm_uid: None,
+        to_end: false,
     };
     let adopted = driver.adopt(&found.owned[0], &expect).unwrap();
     assert_eq!(adopted.phase(), Phase::Running);
     driver.suspend(op(), &adopted).unwrap();
+    // The share it is owed is written at the keeper's next pass.
+    assert!(host.leaves().run_pass());
     assert!(
         host.calls()
             .contains(&HostCall::Share(CpuShare::Weight(200)))
-            || host.calls().is_empty()
     );
     // Another generation is not adopted.
     let wrong = AdoptionExpectation {
         generation: GENERATION + 1,
         ..expect
     };
-    assert!(driver.adopt(&found.owned[0], &wrong).is_err());
+    let error = driver.adopt(&found.owned[0], &wrong).unwrap_err();
+    assert!(
+        matches!(error, DriverError::AdoptionRefused { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_vmm_that_does_not_answer_is_asked_again_and_ends_when_it_is_to_end() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let host = FakeHost::restarted(&node.host);
+    let driver = FirecrackerDriver::new(
+        config(node.dir.path(), &host, &node.key, &node.rt, features()),
+        host.clone(),
+    )
+    .unwrap();
+    let found = driver.discover().unwrap();
+    let expect = AdoptionExpectation {
+        sandbox_id: sandbox(),
+        tenant: Some(sandbox().tenant()),
+        generation: GENERATION,
+        io_engine: None,
+        track_dirty_pages: None,
+        vmm_uid: None,
+        to_end: false,
+    };
+    node.vmm(&vm).stop();
+    let error = driver.adopt(&found.owned[0], &expect).unwrap_err();
+    assert!(
+        matches!(&error, DriverError::Failed { reason, .. } if reason.contains("does not answer")),
+        "nothing is proved of its guest: {error}"
+    );
+    let to_end = AdoptionExpectation {
+        to_end: true,
+        ..expect
+    };
+    let bound = driver.adopt(&found.owned[0], &to_end).unwrap();
+    driver.kill(op(), bound).unwrap();
+    assert!(driver.discover().unwrap().owned.is_empty());
 }
 
 #[test]
@@ -2370,6 +2493,7 @@ fn a_guest_that_a_dead_node_left_in_a_capture_runs_again_with_its_pages() {
         io_engine: Some(IoEngine::Sync),
         track_dirty_pages: Some(true),
         vmm_uid: None,
+        to_end: false,
     };
     let adopted = driver.adopt(&found.owned[0], &expect).unwrap();
     assert_eq!(adopted.phase(), Phase::Suspended);

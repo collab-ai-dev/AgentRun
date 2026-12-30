@@ -49,41 +49,34 @@ fn a_jailed_build_waits_for_a_slot_and_a_failed_one_gives_its_slot_back() {
     std::fs::create_dir_all(cgroups.vms()).unwrap();
     let system_dir = dir.path().join("sys");
     std::fs::create_dir_all(&system_dir).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let host = NodeHost::new(
-        NodeHostConfig {
-            system_dir,
-            // No binary: every spawn fails.
-            binary: dir.path().join("firecracker"),
-            cgroups,
-            account: AccountConfig {
-                base: DEFAULT_ACCOUNT_BASE,
-                group_gid: 0,
-                kvm_gid: 0,
-                core_dumps: false,
-            },
-            landlock_abi: 6,
-            ruleset: RulesetInputs::default(),
-            delta_roots: Vec::new(),
-            netns: dir.path().join("netns"),
-            max_sandbox_connections: 16,
-            direct_io: false,
-            pool: PoolConfig {
-                low_watermark: 1,
-                high_watermark: 2,
-                ..PoolConfig::default()
-            },
-            stock: vec![JailShape::new(JailNetwork::Jailed, false)],
-            spawn_threads: 1,
-            ready_leaves: 0,
-            api_ready: Duration::from_millis(200),
-            change_owners: false,
+    let host = NodeHost::new(NodeHostConfig {
+        system_dir,
+        // No binary: every spawn fails.
+        binary: dir.path().join("firecracker"),
+        cgroups,
+        account: AccountConfig {
+            base: DEFAULT_ACCOUNT_BASE,
+            group_gid: 0,
+            kvm_gid: 0,
+            core_dumps: false,
         },
-        runtime.handle().clone(),
-    )
+        landlock_abi: 6,
+        ruleset: RulesetInputs::default(),
+        delta_roots: Vec::new(),
+        netns: dir.path().join("netns"),
+        max_sandbox_connections: 16,
+        direct_io: false,
+        pool: PoolConfig {
+            low_watermark: 1,
+            high_watermark: 2,
+            ..PoolConfig::default()
+        },
+        stock: vec![JailShape::new(JailNetwork::Jailed, false)],
+        spawn_threads: 1,
+        ready_leaves: 0,
+        api_ready: Duration::from_millis(200),
+        change_owners: false,
+    })
     .unwrap();
 
     // No source is named: the build waits, and its partition backs off.

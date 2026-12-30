@@ -944,6 +944,7 @@ fn a_restarted_node_discovers_and_adopts_its_running_vms() {
         io_engine: None,
         track_dirty_pages: None,
         vmm_uid: None,
+        to_end: false,
     };
     let lost_tail = AdoptionExpectation {
         generation: GENERATION + 1,
@@ -1400,6 +1401,7 @@ fn a_backend_without_rounds_refuses_them_and_an_adoption_keeps_the_journal() {
         io_engine: None,
         track_dirty_pages: None,
         vmm_uid: None,
+        to_end: false,
     };
     let adopted = restarted.adopt(found, &expect).unwrap();
     assert_eq!(journal(&adopted), 1);

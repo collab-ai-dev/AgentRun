@@ -444,9 +444,10 @@ impl Inner {
                 )
             }
             MemorySource::Layers { base, layers, .. } => {
-                // A base with no layer over it (an image a writer stands on) is mapped as an
-                // image is, its holes as anonymous memory.
-                let runs = if private && layers.is_empty() {
+                // The base is mapped as an image is, its holes as anonymous memory, whatever lies
+                // over it: a VMM that is not told its runs seeks them, each seek under the lock
+                // of the one inode that every guest of the template maps.
+                let runs = if private {
                     MemoryRuns::cached(&self.data_runs, base)?
                 } else {
                     None
@@ -667,7 +668,6 @@ impl Inner {
             let advised = outcome?;
             Ok(PreparedRestore { owner, advised })
         })();
-        drop(burst);
         let prepared = match result {
             Ok(prepared) => prepared,
             Err(error) => return Err(self.abandon(taken, "restore", error)),
@@ -682,6 +682,7 @@ impl Inner {
             owner.written_pages = Some(WrittenPages::Pagemap);
         }
         let vm = Inner::handle(taken, owner, VmPhase::Restored, prepared.advised);
+        vm.record.lock().unanswered = Some(burst);
         // The filesystems are added after the load; the staged configuration names none.
         let filesystems = description.spec().filesystems.clone();
         if let Err(error) = self.write_manifest(&vm, |manifest| manifest.attached_fs.clear()) {

@@ -6,6 +6,11 @@
 //! and each run directory whose VMM is gone (the node removes it and retires its leaf). `adopt`
 //! checks the claim, the block engine and the tracking mode again.
 //!
+//! One directory never fails the rest, and none is called gone on a failed read: where a file of
+//! it cannot be read, its VMM is gone only where the kernel says that its cgroup leaf holds no
+//! process, and is in doubt otherwise. The look waits for no VMM: the leaf and `/proc` answer
+//! without it, and the socket is asked whether something listens, not whether it accepts.
+//!
 //! The classification is pure over a [`HostView`]: the Linux view reads `/proc`; a test or the
 //! simulated backend gives its own.
 
@@ -13,8 +18,8 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, SandboxId, TenantId};
@@ -24,6 +29,8 @@ use crate::endpoint::FileIdentity;
 use snafu::ResultExt;
 
 use crate::error::{AdoptionRefusedSnafu, DescriptionSnafu, DriverError, Result};
+use crate::jail::cgroup::CgroupLeaf;
+use crate::jail::run_dir::VMM_SUBDIR;
 use crate::pool::{POOL_MARKER_FILE, PoolMarker};
 
 /// What discovery reads of the host's processes and files.
@@ -43,6 +50,15 @@ pub trait HostView {
     }
 }
 
+/// Whether something is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    There,
+    NotThere,
+    /// The look failed: it tells neither.
+    Unknown,
+}
+
 /// One run directory as discovery found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunDirEntry {
@@ -52,8 +68,23 @@ pub struct RunDirEntry {
     pub owner: Option<Vec<u8>>,
     /// The pool marker's bytes, where the file exists.
     pub pool_marker: Option<Vec<u8>>,
-    /// Whether the VMM's API socket accepts a connection.
-    pub api_socket_live: bool,
+    /// Why one of the two files could not be read, where it could not.
+    pub unread: Option<String>,
+    /// Whether something listens on the VMM's API socket.
+    pub api_socket: Presence,
+    /// Whether a process is in the VMM's cgroup leaf.
+    pub process: Presence,
+}
+
+impl RunDirEntry {
+    /// Whether the kernel says that no VMM of this directory is left.
+    fn is_empty(&self) -> bool {
+        match self.process {
+            Presence::NotThere => self.api_socket != Presence::There,
+            Presence::There => false,
+            Presence::Unknown => self.unread.is_none() && self.api_socket == Presence::NotThere,
+        }
+    }
 }
 
 /// A VM whose owner claim matches its process.
@@ -67,8 +98,11 @@ pub struct DiscoveredVm {
 /// Why a live VMM has no owner the node can trust.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnownedReason {
-    /// No owner manifest and no pool marker.
+    /// No owner manifest and no pool marker: a start that was cut off before it named its VMM.
     NoManifest,
+    /// A file of its run directory could not be read, or the look at its process failed: nothing
+    /// is proved of it, and it is looked at again.
+    InDoubt(String),
     /// The manifest does not decode.
     ManifestUnreadable(String),
     /// The manifest names another backend ID than its directory.
@@ -143,12 +177,15 @@ pub fn classify(
 }
 
 fn classify_one(entry: RunDirEntry, key: &OwnerKey, host: &dyn HostView, found: &mut Discovery) {
+    let empty = entry.is_empty();
     let RunDirEntry {
         backend_id,
         dir,
         owner,
         pool_marker,
-        api_socket_live,
+        unread,
+        api_socket,
+        process,
     } = entry;
     let unowned = |reason| UnownedVmm {
         backend_id,
@@ -159,6 +196,14 @@ fn classify_one(entry: RunDirEntry, key: &OwnerKey, host: &dyn HostView, found: 
         backend_id,
         run_dir: dir.clone(),
     };
+    if let Some(reason) = unread {
+        if empty {
+            found.gone.push(gone());
+        } else {
+            found.unowned.push(unowned(UnownedReason::InDoubt(reason)));
+        }
+        return;
+    }
     let Some(owner) = owner else {
         if let Some(marker) = pool_marker {
             found.pool_leftovers.push(PoolLeftover {
@@ -166,30 +211,33 @@ fn classify_one(entry: RunDirEntry, key: &OwnerKey, host: &dyn HostView, found: 
                 run_dir: dir.clone(),
                 marker: serde_json::from_slice(&marker).ok(),
             });
-        } else if api_socket_live {
+        } else if empty {
+            found.gone.push(gone());
+        } else if process == Presence::There || api_socket == Presence::There {
             found.unowned.push(unowned(UnownedReason::NoManifest));
         } else {
-            found.gone.push(gone());
+            let reason = "whether its VMM runs is not known".to_owned();
+            found.unowned.push(unowned(UnownedReason::InDoubt(reason)));
         }
         return;
     };
     let manifest = match OwnerManifest::decode(&owner) {
         Ok(manifest) => manifest,
         Err(error) => {
-            if api_socket_live {
+            if empty {
+                found.gone.push(gone());
+            } else {
                 found
                     .unowned
                     .push(unowned(UnownedReason::ManifestUnreadable(
                         error.to_string(),
                     )));
-            } else {
-                found.gone.push(gone());
             }
             return;
         }
     };
     let process_live = host.start_ticks(manifest.pid) == Some(manifest.process_start_ticks);
-    let live = process_live || api_socket_live;
+    let live = process_live || !empty;
     let reason = if manifest.backend_id != backend_id {
         Some(UnownedReason::ManifestElsewhere)
     } else if manifest.owner_lease.verify(key).is_err() {
@@ -235,6 +283,8 @@ pub struct AdoptionExpectation {
     pub track_dirty_pages: Option<bool>,
     /// Cloud Hypervisor: the VMM account the process must run as.
     pub vmm_uid: Option<u32>,
+    /// The VMM is bound to be ended: one that does not answer its API is bound all the same.
+    pub to_end: bool,
 }
 
 /// Checks a discovered VM again before a handle is bound to it: the claim verifies and names the
@@ -290,8 +340,13 @@ pub fn check_adoption(
 }
 
 /// Lists the run directories under `vms_dir` whose names are backend IDs. `api_socket` is the
-/// name of the VMM's API socket in its run directory.
-pub fn scan_run_dirs(vms_dir: &Path, api_socket: &str) -> io::Result<Vec<RunDirEntry>> {
+/// name of the VMM's API socket in its run directory, `process` whether the VMM's cgroup leaf
+/// holds a process. Only the listing itself can fail.
+pub fn scan_run_dirs(
+    vms_dir: &Path,
+    api_socket: &str,
+    process: &dyn Fn(BackendId) -> Presence,
+) -> io::Result<Vec<RunDirEntry>> {
     let mut entries = Vec::new();
     let listing = match fs::read_dir(vms_dir) {
         Ok(listing) => listing,
@@ -300,9 +355,6 @@ pub fn scan_run_dirs(vms_dir: &Path, api_socket: &str) -> io::Result<Vec<RunDirE
     };
     for item in listing {
         let item = item?;
-        if !item.file_type()?.is_dir() {
-            continue;
-        }
         let Some(backend_id) = item
             .file_name()
             .to_str()
@@ -310,17 +362,58 @@ pub fn scan_run_dirs(vms_dir: &Path, api_socket: &str) -> io::Result<Vec<RunDirE
         else {
             continue;
         };
+        // A listing that tells no type leaves it to the files in it.
+        if item.file_type().is_ok_and(|kind| !kind.is_dir()) {
+            continue;
+        }
         let dir = item.path();
+        // The marker first: a start writes the manifest before it removes the marker, so a VMM
+        // that passes from one to the other meanwhile is seen with one of them at least.
+        let mut unread = None;
+        let mut read = |file: &str| {
+            read_if_present(&dir.join(file)).unwrap_or_else(|error| {
+                unread.get_or_insert_with(|| format!("{file}: {error}"));
+                None
+            })
+        };
+        let pool_marker = read(POOL_MARKER_FILE);
+        let owner = read(OWNER_MANIFEST_FILE);
+        // Until its load is done a VMM's socket stands in the directory that it alone writes.
+        let api_socket = match listens(&dir.join(api_socket)) {
+            Presence::NotThere => listens(&dir.join(VMM_SUBDIR).join(api_socket)),
+            seen => seen,
+        };
         entries.push(RunDirEntry {
             backend_id,
-            owner: read_if_present(&dir.join(OWNER_MANIFEST_FILE))?,
-            pool_marker: read_if_present(&dir.join(POOL_MARKER_FILE))?,
-            api_socket_live: UnixStream::connect(dir.join(api_socket)).is_ok(),
+            owner,
+            pool_marker,
+            unread,
+            api_socket,
+            process: process(backend_id),
             dir,
         });
     }
     entries.sort_by_key(|entry| entry.backend_id);
     Ok(entries)
+}
+
+/// Whether something listens on the Unix socket at `path`. A connection that would have to wait
+/// is one to a listener whose queue is full.
+fn listens(path: &Path) -> Presence {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
+    let connected = SocketAddrUnix::new(path).and_then(|address| {
+        let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+        rustix::io::ioctl_fionbio(&socket, true)?;
+        connect(&socket, &address)
+    });
+    match connected {
+        Ok(()) | Err(Errno::AGAIN | Errno::INPROGRESS) => Presence::There,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::CONNREFUSED | Errno::NOTSOCK) => {
+            Presence::NotThere
+        }
+        Err(_) => Presence::Unknown,
+    }
 }
 
 fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -329,6 +422,46 @@ fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Ends the VMM of a start that was cut off before it named it: every process of `leaf`, then
+/// the run directory. No later start can adopt a process that no file names. The files are looked
+/// at again first: a manifest or a marker that stands, or that cannot be looked at, keeps the VMM.
+/// `leaf` stays for its keeper to retire.
+pub fn end_nameless(leaf: &CgroupLeaf, run_dir: &Path, within: Duration) -> Result<()> {
+    const OPERATION: &str = "end a VMM that no file names";
+    let failed = |error| DriverError::io(OPERATION, Disposition::NotApplied, error);
+    for file in [POOL_MARKER_FILE, OWNER_MANIFEST_FILE] {
+        match fs::symlink_metadata(run_dir.join(file)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
+            Ok(_) => {
+                return Err(DriverError::failed(
+                    OPERATION,
+                    Disposition::NotApplied,
+                    format!("{} has its {file}", run_dir.display()),
+                ));
+            }
+        }
+    }
+    if leaf.process() != Presence::NotThere {
+        leaf.kill().map_err(failed)?;
+        let until = Instant::now() + within;
+        while leaf.process() != Presence::NotThere {
+            if Instant::now() >= until {
+                return Err(DriverError::failed(
+                    OPERATION,
+                    Disposition::Indeterminate,
+                    format!(
+                        "a process of {} outlives its SIGKILL",
+                        leaf.path().display()
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    remove_run_dir(run_dir).map_err(failed)
 }
 
 /// Writes an owner manifest into a run directory: a temporary file of mode 0600, renamed into

@@ -498,3 +498,100 @@ fn a_deferred_build_backs_its_partition_off_without_a_failure() {
     );
     assert_eq!(pool.ready(JAILED), 1);
 }
+
+#[test]
+fn a_partition_that_keeps_finding_nothing_looks_less_often_until_something_comes_back() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[JAILED], now).unwrap();
+    let mut at = now;
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        let (one, two) = (pool.plan_build(at).unwrap(), pool.plan_build(at).unwrap());
+        // Builds that looked together double it once.
+        pool.settle(one, BuildOutcome::Deferred, at);
+        pool.settle(two, BuildOutcome::Deferred, at);
+        let next = pool.next_change(at).unwrap();
+        waits.push((next - at).as_millis());
+        at = next;
+    }
+    assert_eq!(waits, [50, 100, 200, 400, 400]);
+    let one = pool.plan_build(at).unwrap();
+    pool.settle(one, BuildOutcome::Deferred, at);
+    assert!(!pool.wants_build(at));
+    pool.end_deferral();
+    assert!(pool.wants_build(at));
+}
+
+#[test]
+fn a_take_passes_over_dead_units_and_only_a_live_one_is_a_hit() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], now).unwrap();
+    let mut n = 0;
+    fill(&mut pool, now, || {
+        n += 1;
+        n
+    });
+    let target = pool.target(ISOLATED);
+    let (taken, dead) = pool.take_live(ISOLATED, now, |slot| *slot > 2);
+    assert_eq!((taken, dead), (Take::Slot(3), vec![1, 2]));
+    assert_eq!(pool.target(ISOLATED), target, "it was no miss");
+    // The dead ones are in no partition: their places are built again.
+    assert_eq!(pool.ready(ISOLATED), 1);
+    assert!(pool.wants_build(now));
+    let (taken, dead) = pool.take_live(ISOLATED, now, |_| false);
+    assert_eq!((taken, dead), (Take::Miss, vec![4]));
+}
+
+#[test]
+fn a_dead_unit_leaves_its_partition_by_its_ticket_once() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> =
+        ProcessPool::new(small(), &[ISOLATED, ISOLATED_RESIZABLE], now).unwrap();
+    let mut n = 0;
+    fill(&mut pool, now, || {
+        n += 1;
+        n
+    });
+    assert_eq!(pool.last_ticket(), 5);
+    let gone = pool.remove_dead(3).unwrap();
+    assert_eq!(pool.ready(ISOLATED) + pool.ready(ISOLATED_RESIZABLE), 4);
+    assert_eq!(pool.remove_dead(3), None);
+    assert!(pool.wants_build(now));
+    // The others are still taken in their order.
+    let mut left = Vec::new();
+    for shape in [ISOLATED, ISOLATED_RESIZABLE] {
+        while let Take::Slot(slot) = pool.take(shape, now) {
+            left.push(slot);
+        }
+    }
+    assert!(!left.contains(&gone), "{left:?} {gone}");
+    assert_eq!(left.len(), 4);
+}
+
+#[test]
+fn a_pool_tells_when_time_alone_changes_its_plan() {
+    let start = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], start).unwrap();
+    // There is work now, and nothing waits for a time.
+    assert!(pool.wants_build(start));
+    assert_eq!(pool.next_change(start), None);
+    fill(&mut pool, start, || 1);
+    assert!(!pool.wants_build(start));
+    assert_eq!(pool.next_change(start), None, "full, and at its floor");
+    // A raised target falls back once no take came for its time.
+    for _ in 0..5 {
+        let _ = pool.take(ISOLATED, start);
+    }
+    fill(&mut pool, start, || 1);
+    let falls = start + small().idle_fallback;
+    assert_eq!(pool.next_change(start), Some(falls));
+    assert!(!pool.tick(falls).is_empty());
+    assert_eq!(pool.next_change(falls), None);
+    // A failure is waited out.
+    let _ = pool.take(ISOLATED, falls);
+    let failed = pool.plan_build(falls).unwrap();
+    pool.settle(failed, BuildOutcome::Failed, falls);
+    assert_eq!(pool.next_change(falls), Some(falls + small().backoff_min));
+    let _ = pool.drain();
+    assert_eq!(pool.next_change(falls), None);
+}

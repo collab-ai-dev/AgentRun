@@ -17,7 +17,7 @@ agentrun-vmm-ir.workspace = true
 ahash.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
-rustix = { workspace = true, features = ["fs", "event"] }
+rustix = { workspace = true, features = ["fs", "event", "net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

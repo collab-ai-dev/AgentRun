@@ -10,6 +10,7 @@
 //! used it.
 
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 /// A ready slot lent to a pooled process: the token the network knows it by, and a copy of its
 /// TAP queue for the process to inherit.
@@ -17,6 +18,45 @@ use std::os::fd::OwnedFd;
 pub struct PooledSlot {
     pub token: u64,
     pub queue: OwnedFd,
+}
+
+/// A slot taken for a build: dropped before [`TakenSlot::keep`], it goes back to its source, also
+/// where the build panics.
+#[derive(Debug)]
+pub struct TakenSlot {
+    source: Arc<dyn SlotSource>,
+    slot: PooledSlot,
+    kept: bool,
+}
+
+impl TakenSlot {
+    /// Takes a ready slot of `source`; none where none is ready.
+    pub fn take(source: Arc<dyn SlotSource>) -> Option<Self> {
+        let slot = source.take_ready()?;
+        Some(TakenSlot {
+            source,
+            slot,
+            kept: false,
+        })
+    }
+
+    /// The slot.
+    pub fn slot(&self) -> &PooledSlot {
+        &self.slot
+    }
+
+    /// A process holds the slot's queue: the slot is that process's.
+    pub fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for TakenSlot {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.source.returned(self.slot.token);
+        }
+    }
 }
 
 /// Where a jailed partition's refill takes the slots its processes are born holding.

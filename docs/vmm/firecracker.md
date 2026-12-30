@@ -394,7 +394,7 @@ against a page at a time, 2 at once 73 against 138 ms, **10 at once 156 against 
 | Before a load | The advice is armed and taken by the next `File` load, which calls `madvise(MADV_RANDOM |
 | At runtime | Running or paused: advise all guest memory and every pmem device's file at once |
 | Failure | A failed advice fails the load; at runtime 400 |
-| Use | The node's rule is [node/memory/layers.md](../node/memory/layers.md#the-memory-device-as-a-source): `random` while at least `burst_restores_at` restores of the driver are unanswered (and, for a memory that devices serve, at least 64 unanswered restores map each of its devices), `normal` 30 s after the guest answered, one VMM told every 10 ms (capability `firecracker_read_advice`; `burst_restores_at` 0 turns it off) |
+| Use | The node's rule is [node/memory/layers.md](../node/memory/layers.md#the-memory-device-as-a-source): `random` while at least `burst_restores_at` restores of the driver are unanswered (and, for a memory that devices serve, at least 64 unanswered restores map each of its devices), `normal` 30 s after the guest answered and once the driver has left the burst, one VMM told every 10 ms (capability `firecracker_read_advice`; `burst_restores_at` 0 turns it off) |
 
 ## VM created ahead
 

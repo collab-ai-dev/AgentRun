@@ -124,12 +124,7 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
         core_dumps: false,
     };
     let command = VmmCommand::new(&binary, &run_dir);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let host = LinuxHost::new(&netns, runtime.handle().clone()).unwrap();
+    let host = LinuxHost::new(&netns).unwrap();
     // The binary in the VMM's place is a multi-call busybox: it runs the applet its program
     // name (the first word of the argument list) names. Its spawn is the node's plan with the
     // applet's words for the VMM's arguments, run as the host runs its own plan.

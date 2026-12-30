@@ -111,7 +111,7 @@ impl FirecrackerDriver {
         let _ = launched.process.exit().wait(self.config.timeouts.kill_exit);
         let _ = launched.run_dir.remove();
         for dir in &launched.own_dirs {
-            crate::host::remove_chain_dir(dir);
+            agentrun_vmm_driver::unfinished::remove_own_dir(dir);
         }
         self.host.retire(launched.leaf.clone(), true);
         verdict

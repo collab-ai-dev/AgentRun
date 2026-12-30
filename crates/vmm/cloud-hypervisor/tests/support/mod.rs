@@ -726,6 +726,14 @@ impl ChHost for FakeHost {
         Ok(())
     }
 
+    fn write_share(&self, leaf: &CgroupLeaf, share: CpuShare) -> std::io::Result<()> {
+        let of = (self.processes.lock().iter())
+            .find(|known| known.leaf_path == leaf.path())
+            .map(|known| Arc::clone(&known.leaf));
+        of.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?
+            .write_share(share)
+    }
+
     fn adopt(&self, _leaf: &CgroupLeaf, pid: u32, start_ticks: u64) -> std::io::Result<Spawned> {
         let known = self
             .processes

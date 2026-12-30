@@ -6,8 +6,8 @@
 //! | `best_effort` | `cpu.idle` | 900 | 5 s |
 //!
 //! The share is applied by the pool thread once the guest answered or 2 s after the claim; the
-//! OOM score on the claimed process, on the create's path, only where it differs from the
-//! pool's; the reclaim age on a cold boot's command line or in a restored best-effort guest's
+//! OOM score on the claimed process, on the create's path, only where it differs from the one a
+//! stock's build gave it; the reclaim age on a cold boot's command line or in a restored best-effort guest's
 //! hello. Priority and limits are outside a checkpoint's compatibility: a restore takes those of
 //! the sandbox it starts.
 
@@ -17,8 +17,12 @@ use agentrun_domain::SandboxClass;
 
 use super::cgroup::{CpuShare, owed_share};
 
-/// The OOM score a stocked VMM keeps until a VM takes it: the kernel's default.
-pub const POOL_OOM_SCORE_ADJ: i32 = 0;
+/// The OOM score of a VMM as it is spawned: the kernel's default.
+pub const SPAWNED_OOM_SCORE_ADJ: i32 = 0;
+
+/// The OOM score that a stock's build gives its VMM: the one of the default class, so that a claim
+/// of that class writes nothing. Each write takes one lock of the whole kernel.
+pub const STOCK_OOM_SCORE_ADJ: i32 = 500;
 
 /// A VM's priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +46,7 @@ impl Priority {
         }
     }
 
-    /// The OOM score to write on the claimed process, where it differs from `current` (the
-    /// pool's).
+    /// The OOM score to write on the claimed process, where it differs from `current`.
     pub fn oom_score_write(&self, current: i32) -> Option<i32> {
         (self.oom_score_adj != current).then_some(self.oom_score_adj)
     }

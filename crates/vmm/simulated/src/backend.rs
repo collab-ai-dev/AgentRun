@@ -1592,9 +1592,18 @@ impl Driver for SimBackend {
     }
 
     fn discover(&self) -> Result<Discovery> {
-        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET)
-            .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
-        let found = classify(entries, &self.config.owner_key, &self.host.view());
+        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET, &|id| {
+            self.host.in_leaf(id)
+        })
+        .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
+        let found = match self.host.take_fault(Call::Discover, None) {
+            Some(_) => Err(DriverError::failed(
+                "discover",
+                Disposition::NotApplied,
+                "the run directories do not list",
+            )),
+            None => classify(entries, &self.config.owner_key, &self.host.view()),
+        };
         self.record(
             "discover",
             None,
@@ -1609,6 +1618,18 @@ impl Driver for SimBackend {
             .reach("adopt", Edge::Entry, Some(found.backend_id));
         let result = check_adoption(found, &self.config.owner_key, expect, &self.host.view())
             .and_then(|()| {
+                if !expect.to_end
+                    && self
+                        .host
+                        .take_fault(Call::Adopt, Some(found.backend_id))
+                        .is_some()
+                {
+                    return Err(DriverError::failed(
+                        "adopt",
+                        Disposition::NotApplied,
+                        "the VMM does not answer its API",
+                    ));
+                }
                 let process = self
                     .host
                     .process(found.manifest.pid)
@@ -1619,8 +1640,12 @@ impl Driver for SimBackend {
                         location: snafu::location!(),
                     })?;
                 // The journal is the one on disk: a set a dead control process journaled stays.
-                let journal = rounds::read_journal(process.run_dir.path())
-                    .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
+                let journal = match rounds::read_journal(process.run_dir.path()) {
+                    Err(error) if !expect.to_end => {
+                        return Err(DriverError::io("adopt", Disposition::NotApplied, error));
+                    }
+                    journal => journal.unwrap_or_default(),
+                };
                 process.state.lock().rounds.journal = journal;
                 Ok(SimVm {
                     backend_id: found.backend_id,
@@ -1631,6 +1656,20 @@ impl Driver for SimBackend {
             "adopt",
             None,
             Some(found.backend_id),
+            result.as_ref().err().map(DriverError::disposition),
+        );
+        result
+    }
+
+    fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
+        self.host.end_leaf(backend_id);
+        let run_dir = self.config.system_dir.join(VMS_DIR);
+        let result = remove_run_dir(&run_dir.join(backend_id.to_string()))
+            .map_err(|error| DriverError::io("end_nameless", Disposition::NotApplied, error));
+        self.record(
+            "end_nameless",
+            None,
+            Some(backend_id),
             result.as_ref().err().map(DriverError::disposition),
         );
         result

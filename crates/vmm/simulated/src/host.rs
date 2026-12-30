@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, OperationId};
-use agentrun_vmm_driver::discovery::HostView;
+use agentrun_vmm_driver::discovery::{HostView, Presence};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{ExitSignal, ExitStatus, ExitWatch, FileIdentity};
 use agentrun_vmm_ir::{OwnerManifest, VmDescription};
@@ -468,6 +468,30 @@ impl SimHost {
 
     pub(crate) fn process(&self, pid: u32) -> Option<Arc<SimProcess>> {
         self.inner.processes.lock().get(&pid).cloned()
+    }
+
+    fn process_of(&self, backend_id: BackendId) -> Option<Arc<SimProcess>> {
+        let processes = self.inner.processes.lock();
+        processes
+            .values()
+            .find(|process| process.backend_id == backend_id && !process.exited())
+            .cloned()
+    }
+
+    /// Whether a process of `backend_id` lives, as the leaf of a real one tells it.
+    pub(crate) fn in_leaf(&self, backend_id: BackendId) -> Presence {
+        match self.process_of(backend_id) {
+            Some(_) => Presence::There,
+            None => Presence::NotThere,
+        }
+    }
+
+    /// Ends the process of `backend_id`, whatever names it.
+    pub(crate) fn end_leaf(&self, backend_id: BackendId) {
+        if let Some(process) = self.process_of(backend_id) {
+            process.exit(ExitStatus::KILLED);
+            self.reap(process.pid);
+        }
     }
 
     /// Starts a process: a pid, start ticks, and its sockets' servers.

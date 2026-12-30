@@ -443,14 +443,6 @@ pub struct ProbeReport {
     pub lines: Vec<ProbeLine>,
 }
 
-/// One sample a driver reports.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MetricSample {
-    pub name: &'static str,
-    pub labels: Vec<(&'static str, String)>,
-    pub value: f64,
-}
-
 fn unsupported<T>(operation: &'static str) -> Result<T> {
     Err(DriverError::unsupported(
         operation,
@@ -507,15 +499,16 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// The reading of what every VMM of the node uses together, from their common group; none
+    /// where the backend has none.
+    fn usage_of_all(&self) -> Option<UsageRead> {
+        None
+    }
+
     /// How many times the kernel's OOM killer acted in the VM's leaf.
     fn vm_oom_kills(&self, vm: &Self::Vm) -> Option<u64> {
         let _ = vm;
         None
-    }
-
-    /// The driver's samples.
-    fn collect_metrics(&self, out: &mut Vec<MetricSample>) {
-        let _ = out;
     }
 
     // ---- lifecycle
@@ -807,7 +800,16 @@ pub trait Driver: Send + Sync {
     fn discover(&self) -> Result<Discovery>;
 
     /// Checks a discovered VM's claim, block engine and tracking mode again and binds a handle.
+    /// Only [`DriverError::AdoptionRefused`] proves that the VMM is not the one expected. Any other
+    /// error proves nothing (a busy VMM, a file that did not read), and the call is made again.
     fn adopt(&self, found: &DiscoveredVm, expect: &AdoptionExpectation) -> Result<Self::Vm>;
+
+    /// Ends a VMM of an earlier start that no file names ([`crate::discovery::UnownedReason::NoManifest`]) with
+    /// all that its start made for it. A VMM that a file names, or may name, is kept: an error.
+    fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
+        let _ = backend_id;
+        unsupported("end_nameless")
+    }
 
     /// Takes a copy of each TAP queue back from a running VMM.
     fn tap_queues(&self, vm: &Self::Vm) -> Result<Vec<OwnedFd>> {

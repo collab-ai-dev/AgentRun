@@ -19,7 +19,7 @@ use agentrun_cow::{CowEngine, DirtySet, DirtySlot, EngineOptions};
 use agentrun_identity::{BackendId, BackendKind};
 use agentrun_vmm_driver::discovery::{HostView, PoolLeftover};
 use agentrun_vmm_driver::jail::account::VmmAccount;
-use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CgroupTree, CpuShare};
+use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CgroupTree, CpuShare, LeafKeeper, LeafWork};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{DriverError, ExitSignal, ExitStatus, ExitWatch, FileIdentity, VmUsage};
 use agentrun_vmm_firecracker::process::{Adopted, LaunchRequest, Launched, VmmHost, VmmProcess};
@@ -668,7 +668,9 @@ pub struct FakeHost {
     pub netns: PathBuf,
     cgroups: CgroupTree,
     sequence: AtomicU64,
-    pub calls: Mutex<Vec<HostCall>>,
+    pub calls: Arc<Mutex<Vec<HostCall>>>,
+    /// Writes the shares claims are owed, in the test's own passes.
+    leaves: Arc<LeafKeeper<CgroupLeaf>>,
     pub processes: Mutex<HashMap<u32, Arc<FakeProcess>>>,
     pub survive_kill: Arc<AtomicBool>,
     pub fail_launch: AtomicBool,
@@ -714,18 +716,34 @@ impl HostView for FakeView {
     }
 }
 
+/// A keeper that makes no leaf and records each share it writes among `calls`.
+fn keeper(calls: &Arc<Mutex<Vec<HostCall>>>) -> Arc<LeafKeeper<CgroupLeaf>> {
+    let calls = Arc::clone(calls);
+    let work = LeafWork {
+        make: Box::new(|| Err(std::io::Error::other("no make is planned"))),
+        remove: Box::new(|_| Ok(())),
+        share: Box::new(move |_, share| {
+            calls.lock().push(HostCall::Share(share));
+            Ok(())
+        }),
+    };
+    LeafKeeper::new(0, work)
+}
+
 impl FakeHost {
     pub fn new(system_dir: &Path) -> Arc<Self> {
         let netns = system_dir.join("netns-ariso");
         fs::write(&netns, b"").unwrap();
         let view = FakeView::default();
         *view.netns.lock() = Some(FileIdentity::of_path(&netns).unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
         Arc::new(FakeHost {
             system_dir: system_dir.to_path_buf(),
             netns,
             cgroups: CgroupTree::new(&system_dir.join("cgroup"), "n1", system_dir),
             sequence: AtomicU64::new(1),
-            calls: Mutex::new(Vec::new()),
+            leaves: keeper(&calls),
+            calls,
             processes: Mutex::new(HashMap::new()),
             survive_kill: Arc::new(AtomicBool::new(false)),
             fail_launch: AtomicBool::new(false),
@@ -763,12 +781,14 @@ impl FakeHost {
 
     /// A host that shares the processes of `other`, as a restarted node's would.
     pub fn restarted(other: &FakeHost) -> Arc<Self> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let host = Arc::new(FakeHost {
             system_dir: other.system_dir.clone(),
             netns: other.netns.clone(),
             cgroups: other.cgroups.clone(),
             sequence: AtomicU64::new(1000),
-            calls: Mutex::new(Vec::new()),
+            leaves: keeper(&calls),
+            calls,
             processes: Mutex::new(other.processes.lock().clone()),
             survive_kill: Arc::clone(&other.survive_kill),
             fail_launch: AtomicBool::new(false),
@@ -902,6 +922,10 @@ impl VmmHost for FakeHost {
     fn write_share(&self, _leaf: &CgroupLeaf, share: CpuShare) -> std::io::Result<()> {
         self.calls.lock().push(HostCall::Share(share));
         Ok(())
+    }
+
+    fn leaves(&self) -> &LeafKeeper<CgroupLeaf> {
+        &self.leaves
     }
 
     fn usage(&self, _leaf: &CgroupLeaf) -> Option<VmUsage> {

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::driver::ByteRun;
+use crate::pool_metrics::{METRICS, ReadAheadResult};
 
 /// The bytes of one advice.
 pub const READ_AHEAD_STEP: u64 = 128 << 10;
@@ -60,21 +61,38 @@ impl ReadAhead {
     /// where the read-ahead is off, the burst or the readings reached the threshold, or the image
     /// was read within the last 2 s.
     pub fn admit(&self, image: &Path, unanswered: u32, now: Instant) -> Option<ReadTicket> {
-        if self.threshold == 0 || unanswered >= self.threshold {
+        if self.threshold == 0 {
             return None;
+        }
+        let answer = self.admitted(image, unanswered, now);
+        METRICS.read_ahead(match &answer {
+            Ok(_) => ReadAheadResult::Started,
+            Err(why) => *why,
+        });
+        answer.ok()
+    }
+
+    fn admitted(
+        &self,
+        image: &Path,
+        unanswered: u32,
+        now: Instant,
+    ) -> Result<ReadTicket, ReadAheadResult> {
+        if unanswered >= self.threshold {
+            return Err(ReadAheadResult::Burst);
         }
         let mut recent = self.recent.lock();
         recent.retain(|(_, at)| now.saturating_duration_since(*at) < READ_AHEAD_STANDS);
         if recent.iter().any(|(path, _)| path == image) {
-            return None;
+            return Err(ReadAheadResult::SameImage);
         }
         self.running
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
                 (running < self.threshold).then_some(running + 1)
             })
-            .ok()?;
+            .map_err(|_| ReadAheadResult::Burst)?;
         recent.push((image.to_path_buf(), now));
-        Some(ReadTicket {
+        Ok(ReadTicket {
             running: Arc::clone(&self.running),
         })
     }

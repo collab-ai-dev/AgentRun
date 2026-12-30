@@ -63,7 +63,8 @@ node directory such an account cannot use, or whose `fs.protected_hardlinks` or
 
 Every VMM is held to a Landlock ruleset of its own, applied in the spawn child before `exec`. **Landlock is required**: a kernel below ABI 4 fails
 host qualification, and there is no setting that runs a VMM without a ruleset ([D-18](../decisions/register.md#deviations-from-sandbox-lab)). The
-ruleset uses the kernel's ABI up to 6 (from ABI 6, abstract Unix sockets and signals are scoped too):
+ruleset uses the kernel's ABI up to 6 (from ABI 6, abstract Unix sockets and signals are scoped too). It grants no TCP port, so every
+TCP `bind` and `connect` of a VMM is refused: a second wall behind its [empty network namespace](#network-namespace), which alone holds UDP:
 
 | Grant | Access |
 |---|---|
@@ -122,8 +123,10 @@ limit is never inherited from the control process (whose limit of 1,048,576 woul
 
 The node owns `/sys/fs/cgroup/agentrun-<node id>-<8 hex of the system directory>/` under the root
 cgroup, with `cpu` and `memory` required and `io` and `pids` as `vmm.cgroup_io` and `vmm.cgroup_pids`
-decide (`auto` where delegated): they are enabled down to the leaves at every start, before any VMM starts,
-and set no limit there. `io` makes the kernel count what each VMM reads and writes.
+decide (`auto` where delegated): they are enabled down to the leaves at every start, before any VMM starts.
+`io` makes the kernel count what each VMM reads and writes, and sets no limit: a disk limit belongs in the VMM's own
+token buckets, where the guest sees a slow disk and the VMM's other threads run on. `pids` bounds each leaf to 1,024
+tasks (`pids.max`), several times the threads of the largest VMM, so that a VMM that runs away fails inside its own leaf.
 
 | Group | Holds | Weight and limit |
 |---|---|---|
@@ -131,7 +134,9 @@ and set no limit there. `io` makes the kernel count what each VMM reads and writ
 | `vms/<backend id>/` | One VMM process | `cpu.weight` 1000 from when the leaf is made until its VM's guest answers, or 2 s after the claim at the latest; then 100 per vCPU of the size (1 to 10000). A best-effort VM gets `cpu.idle = 1` at its claim. `memory.max` (below) |
 | `vms/<backend id>/vcpus/` | A resizable VM's vCPU threads, threaded, with `+cpu` in the leaf's `subtree_control` | `cpu.max` `vcpus × 100000` per `100000` µs |
 
-1. At start the node creates the tree, sets `vms/` `memory.max`, and proves `clone3` into a leaf.
+1. At start the node creates the tree, proves `clone3` into a leaf of it (a child that ends at once, whose group the kernel
+tells before it is reaped; a host that refuses it fails the start with the kernel's error and the leaf's path), and sets `vms/`
+`memory.max`.
 
 2. A leaf pool keeps `pool.process.ready_leaves` (1024) empty leaves for inline spawns; a pooled spawn
 makes its own. The depth is measured: in bursts of 4,096 restores 32 at a time, 4 ready leaves gave 756
@@ -139,17 +144,20 @@ restores a second and 1,464 restores that waited more than 20 ms; 1,024 gave 840
 and 191 (M-45). A leaf holds 0.2 to 0.9 MiB of per-CPU kernel memory, so the stock costs up to about 0.9 GiB
 on a 240-CPU host; the kernel makes about 1,000 leaves a second.
 
-3. The pool thread works in a fixed order each pass: it writes every pending CPU share, removes at most one
-retired leaf, then makes at most one leaf, so a burst of teardowns never holds back the leaves a create
-waits for. A removal retries every 200 ms, up to 50 times; a killed leaf has 5 s to empty. Writing
+3. The pool thread works in a fixed order each pass: it writes every CPU share that is due, removes at most one
+retired leaf, then makes at most one leaf, so the starts behind an answered guest get its CPU first and a burst of
+teardowns never holds back the leaves a create
+waits for. It sleeps until its next work falls due; an answered guest, a best-effort claim, a take and a
+retirement wake it at once. Each write runs outside the lock a create takes, and one that panics is a failed one. A removal retries every 200 ms, up to 50 times; a killed leaf has 5 s to empty. Writing
 `cpu.weight` costs 43 to 45 us at the median and up to 171 us at p99 on 240 CPUs, which is why it is
 written off the create's path; making a leaf 428 to 446 us at the median (M-51). The pool thread gives every
 leaf it makes `cpu.weight` 1000; a leaf a create makes for itself gets it from the pool thread a moment
 later, and a leaf the process pool's refill makes gets it in the refill. A claim records the share the VM is
-owed and its deadline, 2 s from the claim. When the driver reports the guest's answer (a restore's or a cold
+owed and its deadline, 2 s from the claim; a best-effort VM's is due at the claim itself, so that it never competes with the
+starts beside it. When the driver reports the guest's answer (a restore's or a cold
 boot's agent answer), the pool thread writes the owed share; at the deadline it writes it anyway. Adoption
 writes an adopted VM's owed share at once ([D-50](../decisions/register.md#deviations-from-sandbox-lab)). A
-leaf whose VM ended is skipped; a failed write is counted and the leaf keeps its weight. Measured (M-311): with
+leaf whose VM ended is skipped; a failed write is counted (`vmm_cpu_shares_unwritten_total`) and the leaf keeps its weight. Measured (M-311): with
 the leaf at 1000 until the answer, 99.5 to 100 % of 1,000 creates answered within 1,000 ms against 77.5 to
 90.7 %; a weight of 10000 was no faster.
 
@@ -194,12 +202,14 @@ A sandbox's class maps to the VM's priority:
 | `best_effort` | `cpu.idle` | 900 | 5 s |
 
 The CPU share is applied by the pool thread, off the create's path, once the guest has answered or 2 s after
-the claim; until then the leaf holds `cpu.weight` 1000, so the VMM a create waits on runs before guests that
-already answered; the OOM score on the claimed
-process, on the create's path, only where it differs from the pool's; the reclaim age on a cold boot's
+the claim, and a best-effort VM's at its claim; until then the leaf holds `cpu.weight` 1000, so the VMM a create waits on
+runs before guests that already answered; the OOM score on the claimed
+process, on the create's path, only where it differs from the one its stock's build gave it (500), since each write takes one lock
+of the whole kernel; the reclaim age on a cold boot's
 command line, or in a restored best-effort guest's hello. A best-effort VMM raises the run-queue wait
 of processes outside the node's tree on a kernel that preempts lazily, so the control process warns at
-start of such a kernel. The priority and the limits are outside a checkpoint's compatibility: a restore
+start of such a kernel, names `preempt=full` as the repair, and exports the mode (`host_preemption{mode}`); `scripts/doctor.sh`
+says the same. It refuses nothing: the cost is latency. The priority and the limits are outside a checkpoint's compatibility: a restore
 takes those of the sandbox it starts.
 
 ## Limits

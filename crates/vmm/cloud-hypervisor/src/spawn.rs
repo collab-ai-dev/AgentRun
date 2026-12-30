@@ -127,6 +127,7 @@ pub fn plan_ruleset(
     cpu_profile_dir: Option<&Path>,
 ) -> Result<PlannedRuleset> {
     let abi = negotiate(settings.landlock_abi)?;
+    agentrun_vmm_driver::pool_metrics::METRICS.landlock_abi(abi);
     let mut read_only_dirs = settings.read_only_dirs.clone();
     read_only_dirs.extend(cpu_profile_dir.map(Path::to_path_buf));
     let inputs = RulesetInputs {

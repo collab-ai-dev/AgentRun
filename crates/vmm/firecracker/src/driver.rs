@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, ObjectDigest, OperationId};
+use agentrun_vmm_driver::advice::NormalAdvice;
 use agentrun_vmm_driver::cpu_template::{
     CpuTemplate, CpuTemplateCatalog, CpuTemplateSet, derived_set, qualify,
 };
@@ -34,16 +35,17 @@ use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, check_adoption, classify, scan_run_dirs,
     write_owner_manifest,
 };
-use agentrun_vmm_driver::jail::cgroup::{ShareSchedule, owed_share};
+use agentrun_vmm_driver::jail::cgroup::owed_share;
 use agentrun_vmm_driver::jail::device_nodes::{alias_as_node, served_aliases};
 use agentrun_vmm_driver::jail::priority::Priority;
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, VMS_DIR, VSOCK_SOCKET};
+use agentrun_vmm_driver::unfinished::remove_own_dir;
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, CreateRequest, Driver, DriverError,
-    Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine, ProbeReport,
-    ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
+    Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, ProbeLine, ProbeReport, ResizeRequest,
+    Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
     SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
 };
 use agentrun_vmm_ir::{
@@ -69,9 +71,6 @@ use crate::vm::{FirecrackerVm, Phase, VmInner, VmState};
 
 /// The owner manifest schema the Firecracker driver writes.
 pub const OWNER_MANIFEST_VERSION: u32 = 1;
-/// How long after a guest answered a restore advised to read a page at a time is told to read
-/// around its faults again.
-pub const ADVICE_NORMAL_AFTER: Duration = Duration::from_secs(30);
 /// The files the VMM makes in `vmm/` that the node moves into the run directory before the guest
 /// runs.
 pub const MOVED_FILES: [&str; 3] = [API_SOCKET, VMM_LOG_FILE, VSOCK_SOCKET];
@@ -86,12 +85,13 @@ pub struct FirecrackerDriver {
     templates: RwLock<CpuTemplateSet>,
     template_bodies: RwLock<HashMap<ObjectDigest, serde_json::Value>>,
     data_runs: DataRunCache,
-    unanswered: AtomicU32,
+    unanswered: Arc<AtomicU32>,
     /// The unanswered restores mapping each memory device.
     bursts: crate::burst::DeviceBursts,
     /// The read-ahead of the flat memory images restores map.
     read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
-    background: Arc<Background>,
+    /// The VMMs of restore bursts still to be told to read normally.
+    normal: Arc<NormalAdvice<ApiClient>>,
     slow: SlowSteps,
     /// The proofs the node gave: the start's capabilities, then what its start-up proofs found.
     proofs: RwLock<HostProofs>,
@@ -100,53 +100,9 @@ pub struct FirecrackerDriver {
     taken: Mutex<HashMap<BackendId, Launched>>,
 }
 
-/// The driver's background work: the CPU shares claims are owed and the read advice of restore
-/// bursts, done by one thread every 10 ms.
-#[derive(Debug)]
-struct Background {
-    host: Arc<dyn VmmHost>,
-    control: Duration,
-    shares: Mutex<ShareSchedule<agentrun_vmm_driver::jail::cgroup::CgroupLeaf>>,
-    advice: Mutex<Vec<(Instant, ApiClient)>>,
-    started: std::sync::atomic::AtomicBool,
-    stopping: std::sync::atomic::AtomicBool,
-}
-
-/// How often the background pass runs.
-pub const BACKGROUND_EVERY: Duration = Duration::from_millis(10);
-
-impl Background {
-    /// Writes every CPU share now due, and tells one VMM whose time came to read normally.
-    fn pass(&self) {
-        let due = self.shares.lock().take_due(Instant::now());
-        for (leaf, share) in due {
-            if let Err(error) = self.host.write_share(&leaf, share) {
-                tracing::warn!(leaf = %leaf.path().display(), %error, "a CPU share was not written");
-            }
-        }
-        let next = {
-            let mut advice = self.advice.lock();
-            let now = Instant::now();
-            advice
-                .iter()
-                .position(|(due, _)| *due <= now)
-                .map(|index| advice.swap_remove(index))
-        };
-        if let Some((_, api)) = next {
-            let call = ApiCall::MemoryReadAdvice(crate::api::model::MemoryReadAdvice {
-                advice: ReadAdvice::Normal,
-            });
-            if let Err(error) = api.call(&call, &[], self.control) {
-                crate::burst::METRICS.advice_failed();
-                tracing::debug!(%error, "a VMM was not told to read normally");
-            }
-        }
-    }
-}
-
 impl Drop for FirecrackerDriver {
     fn drop(&mut self) {
-        self.background.stopping.store(true, Ordering::Relaxed);
+        self.normal.stop();
     }
 }
 
@@ -207,26 +163,39 @@ impl FirecrackerDriver {
                 .map_err(|error| {
                     DriverError::unsupported("the Firecracker driver", error.to_string())
                 })?;
+        let unanswered = Arc::new(AtomicU32::new(0));
+        let normal = {
+            let (unanswered, threshold) = (Arc::clone(&unanswered), config.burst_restores_at);
+            let bound = config.timeouts.control;
+            NormalAdvice::new(
+                "fc-read-advice",
+                Box::new(move || threshold > 0 && unanswered.load(Ordering::Relaxed) >= threshold),
+                Box::new(move |backend_id, api: &ApiClient| {
+                    let call = ApiCall::MemoryReadAdvice(crate::api::model::MemoryReadAdvice {
+                        advice: ReadAdvice::Normal,
+                    });
+                    let told = api.call(&call, &[], bound);
+                    if let Err(error) = &told {
+                        tracing::debug!(%backend_id, %error, "a VMM was not told to read normally");
+                    }
+                    told.is_ok()
+                }),
+                Box::new(|| crate::burst::METRICS.advice_failed()),
+            )
+        };
         Ok(FirecrackerDriver {
             matrix: CapabilityMatrix::firecracker(config.features.io_engine),
             templates: RwLock::new(derived_set(&config.host_cpu_identity)),
             template_bodies: RwLock::new(HashMap::new()),
             format_key,
             data_runs: DataRunCache::new(find_extents),
-            unanswered: AtomicU32::new(0),
+            unanswered,
             bursts: crate::burst::DeviceBursts::new(),
             read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(config.burst_restores_at),
             slow: SlowSteps::new(),
             proofs: RwLock::new(config.features.proofs),
             taken: Mutex::new(HashMap::new()),
-            background: Arc::new(Background {
-                host: Arc::clone(&host),
-                control: config.timeouts.control,
-                shares: Mutex::new(ShareSchedule::default()),
-                advice: Mutex::new(Vec::new()),
-                started: std::sync::atomic::AtomicBool::new(false),
-                stopping: std::sync::atomic::AtomicBool::new(false),
-            }),
+            normal,
             config,
             host,
         })
@@ -310,7 +279,7 @@ impl FirecrackerDriver {
         };
         let kept = launched.own_dirs.swap_remove(kept);
         for other in std::mem::replace(&mut launched.own_dirs, vec![kept]) {
-            crate::host::remove_chain_dir(&other);
+            remove_own_dir(&other);
         }
         Ok(launched)
     }
@@ -322,7 +291,7 @@ impl FirecrackerDriver {
         let _ = unit.run_dir.remove();
         self.host.retire(unit.leaf, true);
         for dir in &unit.own_dirs {
-            crate::host::remove_chain_dir(dir);
+            remove_own_dir(dir);
         }
         // A pooled process whose slot no run took gives it back to the stock as it was.
         if let Some(token) = unit.slot {
@@ -335,11 +304,9 @@ impl FirecrackerDriver {
         self.unanswered.load(Ordering::Relaxed)
     }
 
-    /// One pass of the driver's background work: every CPU share now due is written, and one VMM
-    /// a restore advised to read a page at a time whose time came is told to read normally. The
-    /// thread `start_pool_refill` starts runs it every 10 ms.
-    pub fn maintain(&self) {
-        self.background.pass();
+    /// The VMMs of restore bursts that still read a page at a time, and when each is told not to.
+    pub fn read_advice(&self) -> &NormalAdvice<ApiClient> {
+        &self.normal
     }
 
     /// Keeps the raw bodies of a template catalog's files, so `PUT /cpu-config` sends each
@@ -580,13 +547,15 @@ impl FirecrackerDriver {
                 FirecrackerError::refused(error.to_string()),
             )));
         }
-        self.background.shares.lock().claim(
+        // Only now: a taken process has one of the two files at each moment, so a start after a
+        // crash finds it. Where both stand, the manifest is the one that counts.
+        let _ = std::fs::remove_file(launched.run_dir.pool_marker());
+        self.host.leaves().owe_share(
             launched.leaf.clone(),
             owed_share(
                 manifest.spec.spec().priority,
                 manifest.spec.spec().size.vcpus(),
             ),
-            Instant::now(),
         );
         let api = ApiClient::new(launched.run_dir.vmm_dir().join(API_SOCKET));
         let delta_dir = chain.or_else(|| launched.own_dirs.first().cloned());
@@ -654,9 +623,11 @@ impl FirecrackerDriver {
         self.host.retire(inner.leaf.clone(), killed);
     }
 
-    /// Forgets an ending VM in the driver's counts: its owed share and its unanswered restore.
+    /// Forgets an ending VM in the driver's counts: its owed share, its read advice and its
+    /// unanswered restore.
     pub(crate) fn release_counters(&self, inner: &VmInner) {
-        self.background.shares.lock().ended(&inner.leaf);
+        self.host.leaves().forget_share(&inner.leaf);
+        self.normal.forget(inner.backend_id);
         let mut state = inner.state.lock();
         if std::mem::take(&mut state.unanswered) {
             self.unanswered.fetch_sub(1, Ordering::Relaxed);
@@ -1530,16 +1501,13 @@ impl Driver for FirecrackerDriver {
         Some(UsageRead::new(move || host.usage(&leaf)))
     }
 
-    fn vm_oom_kills(&self, vm: &FirecrackerVm) -> Option<u64> {
-        self.host.oom_kills(&vm.inner.leaf)
+    fn usage_of_all(&self) -> Option<UsageRead> {
+        let host = Arc::clone(&self.host);
+        Some(UsageRead::new(move || host.usage_of_all()))
     }
 
-    fn collect_metrics(&self, out: &mut Vec<MetricSample>) {
-        out.push(MetricSample {
-            name: "agentrun_vmm_unanswered_restores",
-            labels: vec![("backend", "firecracker".into())],
-            value: f64::from(self.unanswered.load(Ordering::Relaxed)),
-        });
+    fn vm_oom_kills(&self, vm: &FirecrackerVm) -> Option<u64> {
+        self.host.oom_kills(&vm.inner.leaf)
     }
 
     fn create(&self, op: OperationId, request: CreateRequest<'_>) -> Result<FirecrackerVm> {
@@ -1603,7 +1571,7 @@ impl Driver for FirecrackerDriver {
 
     fn guest_answered(&self, vm: &FirecrackerVm) {
         let inner = &vm.inner;
-        self.background.shares.lock().answered(&inner.leaf);
+        self.host.leaves().guest_answered(&inner.leaf);
         let advised = {
             let mut state = inner.state.lock();
             if std::mem::take(&mut state.unanswered) {
@@ -1613,10 +1581,9 @@ impl Driver for FirecrackerDriver {
             std::mem::take(&mut state.advised_random)
         };
         if advised {
-            self.background
-                .advice
-                .lock()
-                .push((Instant::now() + ADVICE_NORMAL_AFTER, inner.api()));
+            let exit = inner.process.exit();
+            self.normal
+                .answered(inner.backend_id, inner.api(), exit, Instant::now());
         }
     }
 
@@ -2028,8 +1995,10 @@ impl Driver for FirecrackerDriver {
     }
 
     fn discover(&self) -> Result<Discovery> {
-        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET)
-            .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
+        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET, &|id| {
+            self.host.in_leaf(id)
+        })
+        .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
         classify(entries, &self.config.owner_key, self.host.view())
     }
 
@@ -2049,8 +2018,12 @@ impl Driver for FirecrackerDriver {
         let share = owed_share(spec.priority, spec.size.vcpus());
         let cap = spec.boot.resizable().then(|| spec.size.vcpus());
         let api = ApiClient::new(run_dir.api_socket());
-        let journal = read_journal(run_dir.path())
-            .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
+        let journal = match read_journal(run_dir.path()) {
+            Err(error) if !expect.to_end => {
+                return Err(DriverError::io("adopt", Disposition::NotApplied, error));
+            }
+            journal => journal.unwrap_or_default(),
+        };
         // A VM with no writer reached its VMM's own directory, which an adoption does not find.
         let delta_dir = chain_dir(&manifest.spec);
         let inner = Arc::new(VmInner {
@@ -2087,14 +2060,28 @@ impl Driver for FirecrackerDriver {
         let phase = match self.instance_state(&inner).as_deref() {
             Some(InstanceInfo::RUNNING) => Phase::Running,
             Some(InstanceInfo::PAUSED) => Phase::Suspended,
-            other => {
+            // Its guest is of no account any more, and its API may be what hangs.
+            _ if expect.to_end => Phase::Running,
+            Some(other) => {
                 return Err(DriverError::AdoptionRefused {
                     backend_id: found.backend_id.to_string(),
                     reason: format!("the VMM reports {other:?}"),
                     location: snafu::location!(),
                 });
             }
+            // A busy or a stopped API thread proves nothing of the guest.
+            None => {
+                return Err(DriverError::failed(
+                    "adopt",
+                    Disposition::NotApplied,
+                    "the VMM does not answer its API",
+                ));
+            }
         };
+        if expect.to_end {
+            inner.state.lock().phase = phase;
+            return Ok(FirecrackerVm { inner });
+        }
         {
             let mut state = inner.state.lock();
             state.phase = phase;
@@ -2109,10 +2096,7 @@ impl Driver for FirecrackerDriver {
         {
             tracing::warn!(backend_id = %inner.backend_id, %error, vcpus, "an adopted VM's vCPU cap was not written");
         }
-        self.background
-            .shares
-            .lock()
-            .adopted(inner.leaf.clone(), share);
+        self.host.leaves().adopt_share(inner.leaf.clone(), share);
         // A cut that the dead control process left half made is finished or taken back now; one
         // that nobody can tell of is asked again before the VM's next cut, which it refuses.
         let description = inner.state.lock().manifest.spec.clone();
@@ -2131,6 +2115,10 @@ impl Driver for FirecrackerDriver {
                     .map_err(|error| DriverError::io("tap_queues", Disposition::NotApplied, error))
             })
             .collect()
+    }
+
+    fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
+        self.host.end_nameless(backend_id)
     }
 
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
@@ -2212,21 +2200,7 @@ impl Driver for FirecrackerDriver {
     }
 
     fn start_pool_refill(&self) -> Result<()> {
-        self.host.start_refill()?;
-        if self.background.started.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        let background = Arc::clone(&self.background);
-        std::thread::Builder::new()
-            .name("fc-background".into())
-            .spawn(move || {
-                while !background.stopping.load(Ordering::Relaxed) {
-                    background.pass();
-                    std::thread::sleep(BACKGROUND_EVERY);
-                }
-            })
-            .map(drop)
-            .map_err(|error| DriverError::io("start_pool_refill", Disposition::NotApplied, error))
+        self.host.start_refill()
     }
 }
 

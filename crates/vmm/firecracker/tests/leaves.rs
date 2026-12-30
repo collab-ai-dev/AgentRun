@@ -46,40 +46,33 @@ fn ready_leaves_are_kept_taken_oldest_first_and_leftovers_retired() {
     }
     RunDir::new(&system_dir, adopted).create(None).unwrap();
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let host = NodeHost::new(
-        NodeHostConfig {
-            system_dir: system_dir.clone(),
-            binary: dir.path().join("firecracker"),
-            cgroups: cgroups.clone(),
-            account: AccountConfig {
-                base: DEFAULT_ACCOUNT_BASE,
-                group_gid: 0,
-                kvm_gid: 0,
-                core_dumps: false,
-            },
-            landlock_abi: 6,
-            ruleset: RulesetInputs::default(),
-            delta_roots: Vec::new(),
-            netns: dir.path().join("netns"),
-            max_sandbox_connections: 16,
-            direct_io: false,
-            pool: PoolConfig {
-                low_watermark: 0,
-                high_watermark: 0,
-                ..PoolConfig::default()
-            },
-            stock: Vec::new(),
-            spawn_threads: 1,
-            ready_leaves: 3,
-            api_ready: Duration::from_secs(1),
-            change_owners: false,
+    let host = NodeHost::new(NodeHostConfig {
+        system_dir: system_dir.clone(),
+        binary: dir.path().join("firecracker"),
+        cgroups: cgroups.clone(),
+        account: AccountConfig {
+            base: DEFAULT_ACCOUNT_BASE,
+            group_gid: 0,
+            kvm_gid: 0,
+            core_dumps: false,
         },
-        runtime.handle().clone(),
-    )
+        landlock_abi: 6,
+        ruleset: RulesetInputs::default(),
+        delta_roots: Vec::new(),
+        netns: dir.path().join("netns"),
+        max_sandbox_connections: 16,
+        direct_io: false,
+        pool: PoolConfig {
+            low_watermark: 0,
+            high_watermark: 0,
+            ..PoolConfig::default()
+        },
+        stock: Vec::new(),
+        spawn_threads: 1,
+        ready_leaves: 3,
+        api_ready: Duration::from_secs(1),
+        change_owners: false,
+    })
     .unwrap();
 
     // Passes on the calling thread fill the stock, one leaf a pass.

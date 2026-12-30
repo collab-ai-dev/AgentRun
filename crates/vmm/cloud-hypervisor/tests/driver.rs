@@ -578,6 +578,7 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
         json!({"vcpus": 1, "block": 2, "net": 1, "net_ctl": 1, "vsock": 1, "rng": 1, "balloon": 1})
     );
     assert_eq!(node.driver.stock_ready(), 1);
+    assert_eq!(*unit.process.oom_score.lock(), Some(500));
     // A create that knows only its chain directory gets a VMM spawned for it: a stocked VMM's
     // ruleset reaches no directory but its own.
     let spawned = node.host.processes.lock().len();
@@ -1861,6 +1862,8 @@ fn a_restore_of_layers_lends_the_run_table_and_the_layers() {
     let api = api(&node, &vm);
     let restore = api.calls("vm.restore").remove(0);
     assert_eq!(restore.body["memory_layers"], 1);
+    // The base below the layer is told as an image's is.
+    assert!(restore.body["memory_runs"].is_array());
     assert_eq!(
         restore.fds.len(),
         3,
@@ -1919,14 +1922,14 @@ fn a_restore_in_a_burst_is_advised_random_and_later_normal() {
     assert!(restore.get("pagemap").is_none());
     assert!(restore.get("memory_runs").is_none());
     node.driver.guest_answered(&vm);
-    node.driver.housekeep(Instant::now());
+    let normal = node.driver.read_advice().normal();
+    normal.pass(Instant::now());
     assert_eq!(
         api.calls("vm.memory-read-advice").len(),
         1,
         "not before 30 s"
     );
-    node.driver
-        .housekeep(Instant::now() + Duration::from_secs(31));
+    normal.pass(Instant::now() + Duration::from_secs(31));
     assert_eq!(
         body(&api, "vm.memory-read-advice"),
         json!({"advice": "normal"})
@@ -2813,6 +2816,7 @@ fn adoption_expectation() -> AdoptionExpectation {
         io_engine: None,
         track_dirty_pages: None,
         vmm_uid: None,
+        to_end: false,
     }
 }
 
@@ -2955,7 +2959,7 @@ fn an_adopted_vm_finds_the_sets_its_journal_holds() {
 }
 
 #[test]
-fn a_vmm_that_does_not_answer_or_whose_vm_is_not_live_is_not_adopted() {
+fn a_vm_that_is_not_live_is_refused_and_a_vmm_that_does_not_answer_is_asked_again() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
     let restarted = CloudHypervisorDriver::new(
@@ -2973,15 +2977,24 @@ fn a_vmm_that_does_not_answer_or_whose_vm_is_not_live_is_not_adopted() {
         matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("Shutdown")),
         "{error}"
     );
-    // A VMM whose process lives and whose API does not answer.
+    // One that is to end is bound whatever its guest is.
+    let to_end = AdoptionExpectation {
+        to_end: true,
+        ..adoption_expectation()
+    };
+    restarted.adopt(&found.owned[0], &to_end).unwrap();
+    // A VMM whose process lives and whose API does not answer: nothing is proved of its guest.
     api(&node, &vm).stop();
     let error = restarted
         .adopt(&found.owned[0], &adoption_expectation())
         .unwrap_err();
     assert!(
-        matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("vm.info")),
+        matches!(&error, DriverError::Failed { reason, .. } if reason.contains("vm.info")),
         "{error}"
     );
+    let bound = restarted.adopt(&found.owned[0], &to_end).unwrap();
+    restarted.kill(op(), bound).unwrap();
+    assert!(restarted.discover().unwrap().owned.is_empty());
 }
 
 // ---- the node class

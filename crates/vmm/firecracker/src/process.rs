@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agentrun_identity::BackendId;
-use agentrun_vmm_driver::discovery::{HostView, PoolLeftover};
+use agentrun_vmm_driver::discovery::{HostView, PoolLeftover, Presence};
 use agentrun_vmm_driver::jail::account::VmmAccount;
-use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare};
+use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare, LeafKeeper};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{DriverError, ExitWatch, VmUsage};
 use agentrun_vmm_ir::{JailShape, OwnerManifest};
@@ -119,6 +119,21 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// What discovery reads of the host's processes.
     fn view(&self) -> &dyn HostView;
 
+    /// Whether a process is in the leaf of `backend_id`.
+    fn in_leaf(&self, backend_id: BackendId) -> Presence {
+        let _ = backend_id;
+        Presence::Unknown
+    }
+
+    /// Ends a VMM of an earlier start that no file names, with its leaf and its directories.
+    fn end_nameless(&self, backend_id: BackendId) -> Result<(), DriverError> {
+        let _ = backend_id;
+        Err(DriverError::unsupported(
+            "end_nameless",
+            "this host keeps no leaves",
+        ))
+    }
+
     /// Writes the leaf's `memory.max`, through `file` where the host opened one.
     fn set_memory_max(&self, leaf: &CgroupLeaf, file: Option<&File>, bytes: u64) -> io::Result<()>;
 
@@ -133,11 +148,19 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// Writes the vCPU child's `cpu.max`.
     fn set_vcpu_cap(&self, leaf: &CgroupLeaf, vcpus: u32) -> io::Result<()>;
 
-    /// Writes the leaf's CPU share.
+    /// Writes the leaf's CPU share now, for a VM of a new size.
     fn write_share(&self, leaf: &CgroupLeaf, share: CpuShare) -> io::Result<()>;
+
+    /// The keeper of the leaves, which writes the share a claim is owed off the start's path.
+    fn leaves(&self) -> &LeafKeeper<CgroupLeaf>;
 
     /// What the leaf uses now.
     fn usage(&self, leaf: &CgroupLeaf) -> Option<VmUsage>;
+
+    /// What every leaf uses together now, read from their common group.
+    fn usage_of_all(&self) -> Option<VmUsage> {
+        None
+    }
 
     /// How many times the OOM killer acted in the leaf.
     fn oom_kills(&self, leaf: &CgroupLeaf) -> Option<u64>;
