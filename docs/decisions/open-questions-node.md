@@ -1214,9 +1214,9 @@ the node holds. **Readings taken**:
   most 64. A tenant is required for any interest that is not a blob document's, so an interest read for no tenant is kept
   but not posted. An interest the hints answer with a holder is no longer posted. **Reading taken** (issue 0049) on
   roots, documents and artifacts. A read of a publication root (`ReadRoot`) and of a chain document a content name names
-  (`FetchDocument`) asks a hinted holder first: at most two holders, each for at most 5 s within the read's deadline. It
-  checks a root against its name and the artifact and manifest it must bind, and a document against its digest. Then it
-  asks the origin. A read that finds no holder hinted notes an interest of its kind. A root's names the artifact and the
+  (`FetchDocument`) asks the origin, in one request, and a hinted holder at once; the first answer that hashes to the
+  name is the read's. A second holder is asked once the first failed, each for at most 5 s. A root is then checked
+  against the artifact and manifest it must bind. A read that finds no holder hinted notes an interest of its kind. A root's names the artifact and the
   tenant of the read, and its blob is `roots/<digest>`. A document's names neither, and its blob is the document's object
   name. One read of a key in flight is shared by every reader, so a holder is asked once for it. A backing and a fill name
   the artifact they read for, so their interests and their range reads name it. A backing's is the checkpoint its served

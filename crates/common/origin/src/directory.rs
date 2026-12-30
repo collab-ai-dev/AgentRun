@@ -9,7 +9,7 @@
 //! thread.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use agentrun_identity::Uuid;
 use bytes::Bytes;
 use snafu::ResultExt;
 
-use crate::error::{IoSnafu, Result, StatusSnafu, TaskSnafu, config};
+use crate::error::{IoSnafu, Result, StatusSnafu, TaskSnafu, config, refused};
 use crate::key::check_origin_id;
 use crate::origin::{
     CompleteOutcome, DeleteOutcome, ListFrom, ListPage, ListedObject, Metadata, ObjectMeta,
@@ -134,6 +134,34 @@ impl DirectoryOrigin {
                 what: "stat",
                 path: path.display().to_string(),
             }),
+        })
+        .await
+    }
+
+    /// Reads the object at `key` whole; one of more than `most` bytes is refused.
+    pub async fn read_whole(&self, key: &str, most: u64, _bounds: ReadBounds) -> Result<Bytes> {
+        let path = self.path_of(key)?;
+        self.blocking(move |_| {
+            let io = |what| IoSnafu {
+                what,
+                path: path.display().to_string(),
+            };
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return no_such("a whole read", "NoSuchKey");
+                }
+                Err(error) => return Err(error).context(io("open")),
+            };
+            // One byte past the bound tells an object that is too long, however it grows.
+            let mut bytes = Vec::new();
+            file.take(most.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .context(io("read"))?;
+            if bytes.len() as u64 > most {
+                return refused("a whole read", format!("more than {most} bytes"));
+            }
+            Ok(Bytes::from(bytes))
         })
         .await
     }

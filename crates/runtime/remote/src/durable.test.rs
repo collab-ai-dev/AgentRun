@@ -352,3 +352,39 @@ async fn a_copy_the_origin_does_not_hold_is_told_and_one_that_cannot_be_asked_fo
     assert!(source.fetch(ask(name.with_copy(gone.copy))).await.is_err());
     assert_eq!(*missed.0.lock(), [gone.key(), gone.key()]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_first_whole_answer_is_the_read_and_a_failure_waits_for_the_other() {
+    use crate::error::{RemoteError, Result};
+
+    async fn held(after_ms: u64, bytes: Option<&'static [u8]>) -> Option<Bytes> {
+        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+        bytes.map(Bytes::from_static)
+    }
+    async fn origin(after_ms: u64, bytes: Option<&'static [u8]>) -> Result<Bytes> {
+        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+        (bytes.map(Bytes::from_static))
+            .ok_or_else(|| RemoteError::refused("the origin holds none", false))
+    }
+    let (peer, store): (Option<&[u8]>, Option<&[u8]>) = (Some(b"held"), Some(b"stored"));
+    for (holder, stored, answer, took_ms) in [
+        // Whoever is first, however long the other would take.
+        ((1, peer), (30, store), Some("held"), 1),
+        ((5000, peer), (30, store), Some("stored"), 30),
+        // One that has nothing leaves it to the other.
+        ((1, None), (30, store), Some("stored"), 30),
+        ((40, peer), (30, None), Some("held"), 40),
+        // Neither: the read fails as the origin did.
+        ((40, None), (30, None), None, 40),
+        ((1, None), (30, None), None, 30),
+    ] {
+        let began = Instant::now();
+        let read = super::first_whole(held(holder.0, holder.1), origin(stored.0, stored.1)).await;
+        assert_eq!(began.elapsed(), Duration::from_millis(took_ms));
+        match (read, answer) {
+            (Ok(bytes), Some(answer)) => assert_eq!(bytes, answer),
+            (Err(error), None) => assert!(error.refusal().0.ends_with("the origin holds none")),
+            (read, answer) => panic!("{read:?} where {answer:?} was due"),
+        }
+    }
+}

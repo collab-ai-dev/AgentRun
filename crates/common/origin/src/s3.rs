@@ -16,6 +16,7 @@ use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, ETAG, HeaderName, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use crate::client::{Authorize, OriginClient, OriginRequest};
 use crate::credentials::{Credentials, CredentialsProvider};
@@ -415,12 +416,28 @@ impl S3Origin {
         what: &'static str,
         make: impl Fn() -> Result<OriginRequest>,
     ) -> Result<Answer> {
+        self.execute_upto(what, u64::MAX, None, make).await
+    }
+
+    /// [`S3Origin::execute`] of a request whose answer is refused once it is longer than `most`
+    /// bytes, and that is not sent again after `deadline`.
+    async fn execute_upto(
+        &self,
+        what: &'static str,
+        most: u64,
+        deadline: Option<Instant>,
+        make: impl Fn() -> Result<OriginRequest>,
+    ) -> Result<Answer> {
         let mut attempt = 0u32;
         let mut refreshed = false;
         loop {
             let auth = self.authorizer()?;
             let result = async {
                 let mut response = self.inner.client.send(make()?, Some(&auth)).await?;
+                if let Some(declared) = response.content_length().filter(|&length| length > most) {
+                    return refused(what, format!("{declared} bytes, over the {most} asked for"));
+                }
+                response.body.limit_to(most);
                 let body = response.body.collect().await?;
                 Ok::<_, OriginError>(Answer {
                     status: response.status,
@@ -447,7 +464,8 @@ impl S3Origin {
                 METRICS.requests_total.with(RequestOutcome::Answered).inc();
                 return result;
             }
-            if attempt >= ATTEMPTS {
+            let over = deadline.is_some_and(|deadline| deadline <= Instant::now());
+            if attempt >= ATTEMPTS || over {
                 METRICS.requests_total.with(RequestOutcome::Failed).inc();
                 return match result {
                     Ok(answer) => answer.fail(what),
@@ -528,6 +546,25 @@ impl S3Origin {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Reads the object at `key` whole in one request, without asking its size first; one of
+    /// more than `most` bytes is refused.
+    pub async fn read_whole(&self, key: &str, most: u64, bounds: ReadBounds) -> Result<Bytes> {
+        let uri = self.object_uri(key, "")?;
+        let what = "a whole read";
+        let answer = self
+            .execute_upto(what, most, bounds.deadline, || {
+                let mut request = self.request(Method::GET, uri.clone(), what);
+                request.timeout = bounds.timeout;
+                request.deadline = bounds.deadline;
+                Ok(request)
+            })
+            .await?;
+        match answer.status.as_u16() {
+            200 => Ok(answer.body),
+            _ => answer.fail(what),
         }
     }
 

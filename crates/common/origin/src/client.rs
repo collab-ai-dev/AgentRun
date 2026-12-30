@@ -675,6 +675,11 @@ impl fmt::Debug for ResponseBody {
 }
 
 impl ResponseBody {
+    /// Refuses the body once it is longer than `most` bytes.
+    pub(crate) fn limit_to(&mut self, most: u64) {
+        self.limit = self.limit.min(most);
+    }
+
     /// The bytes received so far.
     pub fn received(&self) -> u64 {
         self.received

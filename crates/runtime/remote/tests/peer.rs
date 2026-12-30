@@ -516,7 +516,7 @@ async fn a_round_waits_for_its_source_to_know_the_node_and_no_longer_than_its_de
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_chain_document_is_read_from_a_hinted_holder_before_the_origin() {
+async fn a_chain_document_is_asked_of_the_origin_and_of_a_hinted_holder_at_once() {
     use agentrun_origin::{DirectoryOrigin, Origin, PhysicalCopy};
     use agentrun_remote::documents::DocumentFetches;
     use agentrun_remote::durable::{DocumentPeers, DurableOrigin};
@@ -582,4 +582,30 @@ async fn a_chain_document_is_read_from_a_hinted_holder_before_the_origin() {
     );
     let document = durable.fetch_document(&key, soon()).await.unwrap();
     assert_eq!(document.bytes().as_ref(), bytes);
+
+    // Holders that take the connection and never answer cost a read nothing: the origin does.
+    let bytes = b"{\"chain\":\"held by the origin\"}";
+    let digest = digest_of(bytes);
+    let key = PhysicalCopy::new(ObjectName::Content(digest), copy).key();
+    let stored = agentrun_remote::durable::StoreSource::Bytes {
+        data: bytes::Bytes::from_static(bytes),
+        digest: digest.to_string(),
+    };
+    durable.store(vec![(key.clone(), stored)]).await.unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = silent.local_addr().unwrap();
+    engine.discovery().lock().apply_hints(
+        digest,
+        vec![Holder {
+            endpoint: PeerEndpoint::parse(provider.server.endpoint(), "node-a/1", vec![address])
+                .unwrap(),
+            weight: 1,
+            expires: Instant::now() + Duration::from_secs(60),
+        }],
+        Instant::now(),
+    );
+    let started = Instant::now();
+    let document = durable.fetch_document(&key, soon()).await.unwrap();
+    assert_eq!(document.bytes().as_ref(), bytes);
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

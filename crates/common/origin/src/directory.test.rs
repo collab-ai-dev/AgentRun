@@ -35,6 +35,9 @@ async fn a_put_stores_once_and_never_overwrites() {
     let meta = origin.head(KEY).await.unwrap().unwrap();
     assert_eq!(meta.size, first.len() as u64);
     assert!(meta.etag.is_some() && meta.last_modified.is_some());
+    let whole = origin.read_whole(KEY, 11, BOUNDS).await.unwrap();
+    assert_eq!(whole.len(), 11);
+    assert!(origin.read_whole(KEY, 10, BOUNDS).await.is_err());
     let mut range = origin.read_range(KEY, 6, 5, BOUNDS).await.unwrap();
     assert_eq!(range.collect().await.unwrap(), Bytes::from_static(b"bytes"));
     // No staging file is left behind.

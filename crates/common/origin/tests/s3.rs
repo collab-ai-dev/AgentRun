@@ -386,10 +386,10 @@ fn handle(store: &Mutex<Store>, request: &Request) -> Response {
             {
                 return error(412, "PreconditionFailed");
             }
-            let range = request
-                .header("range")
-                .unwrap()
-                .trim_start_matches("bytes=");
+            let Some(range) = request.header("range") else {
+                return with_metadata(Response::new(200).body(body.clone()), &store, &key);
+            };
+            let range = range.trim_start_matches("bytes=");
             let (a, b) = range.split_once('-').unwrap();
             let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
             if b >= body.len() {
@@ -728,6 +728,37 @@ async fn transient_failures_are_retried_up_to_four_attempts() {
     assert_eq!(fake.server.count(), 3 + 4);
     // 100 + 200 + 400 ms between the four attempts.
     assert!(started.elapsed() >= Duration::from_millis(700));
+}
+
+#[tokio::test]
+async fn an_object_is_read_whole_in_one_request() {
+    let fake = fake().await;
+    let origin = open(&config(&fake, ""));
+    let body = pattern(5000, 3);
+    let copy = copy_of(&body);
+    origin.put(&copy.key(), body.clone()).await.unwrap();
+    let before = fake.server.count();
+    let read = origin.read_whole(&copy.key(), 5000, BOUNDS).await.unwrap();
+    assert_eq!(read, body);
+    assert_eq!(fake.server.count(), before + 1);
+    // A longer one is refused, and not asked for again.
+    let long = origin.read_whole(&copy.key(), 4999, BOUNDS).await;
+    assert_eq!(long.unwrap_err().fault(), Fault::NotHere);
+    assert_eq!(fake.server.count(), before + 2);
+    // One that is not there says so in the same answer.
+    let missing = copy_of(b"missing").key();
+    let gone = origin.read_whole(&missing, 5000, BOUNDS).await.unwrap_err();
+    assert!(gone.is_no_such_key());
+    assert_eq!(fake.server.count(), before + 3);
+    // A store that is busy for a moment is asked again.
+    let mut failures = 1;
+    fake.store.lock().intercept = Some(Box::new(move |_| {
+        failures -= 1;
+        (failures == 0).then(|| error(503, "SlowDown"))
+    }));
+    let read = origin.read_whole(&copy.key(), 5000, BOUNDS).await.unwrap();
+    assert_eq!(read, body);
+    assert_eq!(fake.server.count(), before + 5);
 }
 
 #[tokio::test]

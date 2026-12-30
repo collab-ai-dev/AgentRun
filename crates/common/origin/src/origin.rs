@@ -494,6 +494,12 @@ impl Origin {
         dispatch!(self, o => o.read_range(key, offset, length, bounds).await)
     }
 
+    /// Reads the object at `key` whole in one request, without asking its size first; one of
+    /// more than `most` bytes is refused.
+    pub async fn read_whole(&self, key: &str, most: u64, bounds: ReadBounds) -> Result<Bytes> {
+        dispatch!(self, o => o.read_whole(key, most, bounds).await)
+    }
+
     /// Stores `body` under `key` in one request.
     pub async fn put(&self, key: &str, body: Bytes) -> Result<PutOutcome> {
         dispatch!(self, o => o.put(key, body).await)
