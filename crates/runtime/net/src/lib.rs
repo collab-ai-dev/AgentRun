@@ -64,7 +64,8 @@ pub use ipam::{
 };
 pub use joined::{BatchError, BatchSender, JoinedSocket, MAX_BATCH_MESSAGES};
 pub use links::{
-    DeleteLink, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, exists, no_device,
+    DeleteLink, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, NoQueue, VethPeer, exists,
+    no_device,
 };
 pub use marks::{
     ADMISSION_BIT, AdmissionMark, Claim, ClaimDecision, GENERATION_BASE, GenerationMark,

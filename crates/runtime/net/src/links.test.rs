@@ -66,6 +66,12 @@ fn a_dummy_has_no_arp_and_a_setup_brings_a_link_up() {
     assert_eq!(&setup[20..24], &9u32.to_ne_bytes());
     assert_eq!(&setup[24..28], &1u32.to_ne_bytes());
     assert_eq!(attributes(&setup, 16).len(), 2);
+    let bare = NoQueue { index: 9 }.encode(4).unwrap();
+    assert_eq!(&bare[4..6], &36u16.to_ne_bytes());
+    assert_eq!(&bare[20..24], &9u32.to_ne_bytes());
+    assert_eq!(&bare[24..28], &[0; 4], "the kernel names the handle");
+    assert_eq!(&bare[28..32], &u32::MAX.to_ne_bytes(), "at the root");
+    assert_eq!(attributes(&bare, 20).len(), 1);
     let delete = DeleteLink { index: 9 }.encode(3).unwrap();
     assert_eq!(&delete[4..6], &17u16.to_ne_bytes());
 }

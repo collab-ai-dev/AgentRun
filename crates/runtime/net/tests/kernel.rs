@@ -299,6 +299,18 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
             .unwrap()
             .unwrap();
         assert_eq!(queue.name(), &tap);
+        // Its packets go to the VMM's queue with no queue of the kernel's before it.
+        let shown = tap.clone();
+        let link = threads
+            .run(move || {
+                std::process::Command::new("ip")
+                    .args(["-o", "link", "show", "dev", shown.as_str()])
+                    .output()
+            })
+            .unwrap()
+            .unwrap();
+        let link = String::from_utf8(link.stdout).unwrap();
+        assert!(link.contains(" qdisc noqueue "), "{link}");
         let slot = SlotElements {
             tap: tap.clone(),
             index: queue.index(),

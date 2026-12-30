@@ -726,7 +726,11 @@ guest ([node/mounts.md](../mounts.md#live-mounts)).
 4. Add the mark to the root `open` set.
 
 5. A close records `closing`, removes the hub's elements, then the root's, records `retired`, and queues a
-`Retire`.
+`Retire`. A kill and a pause write neither: their row already says `killing` or `pausing`, under which no
+run goes on, so a restart closes an admission still recorded `open` there as one recorded `closing`. The
+commit that ends the run removes the record, and the commit that seals the pause records it `retired`.
+Only a cut the kernel refuses is written at once, as `closing`. So a network costs a kill and a pause no
+commit of its own.
 
 6. A `retired` record is kept only while another admission may replace it. The write that commits its
 sandbox's row `ended` removes it in the same transaction; the close of a start that left no run removes

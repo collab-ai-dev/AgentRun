@@ -23,7 +23,7 @@ or a route there, and the host's udev hears no uevent of a TAP in the hub.
 | Guest link | Fixed per node and snapshot ABI: an IPv4 /30 and an IPv6 /126; the guest has the first usable address, the gateway the second. **Every guest of the node has the same addresses** |
 | Gateway MAC | `02:53:42:00:00:01`; every TAP presents it, so a restored guest's neighbour cache stays valid; the guest holds its gateway under it as a permanent neighbour |
 | Guest MAC | `02:53:42:00:00:02`, given to the NIC on a cold boot and recorded in a snapshot's specification; a restore whose snapshot recorded another is refused as a different shape |
-| TAP | `at<tag><10 hex>` in the hub, made with the virtio header, its MTU, the gateway MAC and its up state in one request, and **no address** (an address is an `rtnl` change that costs more with each link of the hub) |
+| TAP | `at<tag><10 hex>` in the hub, made with the virtio header, its MTU, the gateway MAC and its up state in one request, no queueing discipline of the kernel's, and **no address** (an address is an `rtnl` change that costs more with each link of the hub) |
 | Listener addresses | The hub's loopback holds `192.0.0.8` and `100::1` (a discard-only prefix). Every generation's listeners are on them, on the port of its zone; no packet with either address leaves the hub, so every node uses the same two; a transit pool or guest link that holds either is refused |
 | Guest protocols | After defragmentation, TCP, UDP and ICMP for IPv4 and TCP, UDP and ICMPv6 for IPv6; every other transport is dropped |
 | Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); for what its own stack takes of the guest, so two guests with the same address and port stay apart. Nothing is translated on the host, where no packet of a guest arrives |
@@ -74,7 +74,8 @@ settings, and one nf_tables transaction of its TAP's mark and zone and its gener
 keeps the descriptor that made the TAP as the slot's queue. Before it makes the TAP, the build asks the
 hub over rtnetlink (`RTM_GETLINK` by name, answered `ENODEV` for a free name) that no link has the TAP's
 name: resolving a missing name through the socket interface makes the kernel start a module load, one
-`modprobe` for each build. The check that an adopted slot's TAP is there resolves the name, which takes no
+`modprobe` for each build. The TAP gets the discipline `noqueue`: a packet goes straight to the queue the VMM reads, where the kernel's
+default keeps a second one before it, with a lock and a timer of its own for each guest. The check that an adopted slot's TAP is there resolves the name, which takes no
 `rtnl`. **Refills yield to starts**: they build
 one slot at a time while a start runs and for 100 ms after the last, unless the stock is
 below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`. A start counts from its begin

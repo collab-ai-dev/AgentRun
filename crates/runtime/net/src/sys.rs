@@ -208,7 +208,9 @@ mod linux {
         ignore_exists, link_named, purge_hub_conntrack, sweep_hub_conntrack, sweep_hub_sockets,
     };
     use crate::hub::{GATEWAY_MAC, HubTables, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
-    use crate::links::{DeleteLink, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, no_device};
+    use crate::links::{
+        DeleteLink, FwmarkRule, LinkSetup, NewDummy, NewVeth, NoQueue, VethPeer, no_device,
+    };
     use crate::names::{IfName, LOOPBACK, STEER, UPLINK_HUB};
     use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY};
     use crate::sweep::{Purge, Purged, Refusal, SweepPass};
@@ -625,8 +627,8 @@ mod linux {
     impl TapQueue {
         /// Builds a slot's TAP, on a hub thread: asks over rtnetlink that no link has the name
         /// (a missing name resolved through the socket interface would start a module load),
-        /// makes the TAP with the virtio header and keeps the descriptor that made it, then sets
-        /// its MTU, the gateway MAC and its up state in one request. It holds no address.
+        /// makes the TAP with the virtio header and keeps the descriptor that made it, gives it no
+        /// queue discipline, then sets its MTU, the gateway MAC and its up state in one request. It holds no address.
         pub fn create(name: &IfName, mtu: u32) -> Result<Self> {
             let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
             match rtnl.link_index(name.as_str()) {
@@ -643,6 +645,7 @@ mod linux {
             tun_attach(&fd, name)?;
             tun_configure(&fd, true)?;
             let index = rtnl.link_index(name.as_str()).context(RtnlSnafu)?;
+            rtnl.execute(&NoQueue { index }).context(RtnlSnafu)?;
             rtnl.execute(&LinkSetup {
                 index,
                 mac: Some(GATEWAY_MAC),

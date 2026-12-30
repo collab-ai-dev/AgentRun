@@ -1,7 +1,7 @@
 //! The rtnetlink requests the hub needs beyond those `agentrun-rtnl` defines: a veth pair whose
 //! peer is made in another namespace, a dummy device, a link's MAC, MTU and state in one
-//! request, a link's deletion, a route to a device or a local route in a table, and a fwmark
-//! rule. Each is an `agentrun_rtnl::Request`, so the same socket sends it.
+//! request, a link with no queue discipline, a link's deletion, a route to a device or a local
+//! route in a table, and a fwmark rule. Each is an `agentrun_rtnl::Request`, so the same socket sends it.
 
 use std::net::IpAddr;
 
@@ -20,6 +20,7 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_NEWRULE: u16 = 32;
+const RTM_NEWQDISC: u16 = 36;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
@@ -48,6 +49,9 @@ const FRA_FWMARK: u16 = 10;
 const FRA_TABLE: u16 = 15;
 const FRA_FWMASK: u16 = 16;
 const FR_ACT_TO_TBL: u8 = 1;
+
+const TCA_KIND: u16 = 1;
+const TC_H_ROOT: u32 = 0xffff_ffff;
 
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
@@ -241,6 +245,30 @@ impl Request for LinkSetup {
         if let Some(mtu) = self.mtu {
             m.u32(IFLA_MTU, mtu);
         }
+        Ok(m.finish())
+    }
+}
+
+/// Gives a link that is down no queue discipline (`RTM_NEWQDISC` of kind `noqueue` at the root).
+/// Asked before the link comes up, so the kernel's default one is never made: a TAP drops a frame
+/// its ring has no room for and never pushes back, so that one would hold its tables and no frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoQueue {
+    /// The link's index.
+    pub index: u32,
+}
+
+impl Request for NoQueue {
+    const NAME: &'static str = "a link with no queue discipline";
+
+    fn encode(&self, sequence: u32) -> Result<Vec<u8>, agentrun_rtnl::Error> {
+        // struct tcmsg: the family and its padding, the link, the handle, the parent, the info.
+        let mut header = [0u8; 20];
+        header[4..8].copy_from_slice(&self.index.to_ne_bytes());
+        header[12..16].copy_from_slice(&TC_H_ROOT.to_ne_bytes());
+        let flags = NLM_F_CREATE | NLM_F_REPLACE;
+        let mut m = Builder::new(RTM_NEWQDISC, flags, sequence, &header);
+        m.attr(TCA_KIND, b"noqueue\0");
         Ok(m.finish())
     }
 }
