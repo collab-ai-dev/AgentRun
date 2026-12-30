@@ -402,10 +402,13 @@ impl EndlessStarts {
         let threads = (0..2)
             .map(|half| {
                 let (turns, stop) = (Arc::clone(turns), Arc::clone(&stop));
+                // One stands before any sweep looks, however late the threads run.
+                let mut before = Some(turns.begin_start());
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(10 * half));
                     while !stop.load(Ordering::Relaxed) {
                         let start = turns.begin_start();
+                        drop(before.take());
                         std::thread::sleep(Duration::from_millis(20));
                         drop(start);
                     }

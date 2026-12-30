@@ -58,15 +58,18 @@ pub use identity::{
 pub use lifecycle::{
     Clock, ControlCommands, RECOVERY_BUSY_STEP, RECOVERY_BUSY_WAIT, RECOVERY_QUIESCE_STEP,
     Recovery, RecoveryReport, START_ENOMEM_RETRIES, START_ENOMEM_STEP, StartReport, StartSteps,
-    SystemClock, TeardownReport, add_device, delete_device, recover_device, start_device, teardown,
-    wait_quiesced,
+    SystemClock, TeardownReport, add_device, delete_device, recover_device, set_parameters,
+    start_device, teardown, wait_quiesced,
 };
 pub use mark::{
     DeviceMark, HeldMarks, MARK_LOCK_ATTEMPTS, MARK_LOCK_GAP, MarkFile, MarkState, MarkView,
     MayDelete, ObservedDevice, SWEEP_RETRIES, SWEEP_RETRY_GAP, SweepVerdict, list_devices,
     probe_mark, sweep_verdict, take_mark,
 };
-pub use metrics::{METRICS, ReadPath, ReadStep, StockShape, ThreadKind, UblkMetrics};
+pub use metrics::{
+    DeviceFailure, ElevatorOutcome, METRICS, ReadPath, ReadStep, StockShape, ThreadKind,
+    UblkMetrics,
+};
 pub use queue::{QueueState, TagEvent, TagState, command_token, split_token};
 pub use request::{
     Answer, BackendSlot, BlockBacking, Bound, Detached, Handed, IoOp, IoRequest, SourceBacking,
@@ -87,7 +90,7 @@ pub use spares::{SPARE_BYTES, SPARES, SpareShard, Spares};
 pub use stock::{DeviceStock, RefillContext, RefillDecision, StockPolicy};
 pub use turns::{DeviceTurns, MAX_STOPS, StartGuard, StopTurn, TURN_WAIT};
 #[cfg(target_os = "linux")]
-pub use uring::{ElevatorOutcome, HeldReadAhead, set_read_ahead, switch_elevator};
+pub use uring::{HeldReadAhead, set_read_ahead, switch_elevator};
 pub use worker::{
     Arming, DeviceHealth, Failures, INLINE_BUDGET, QueueEnd, QueueHandle, QueueRing, QueueSpec,
     QueueThread, ReadPool,

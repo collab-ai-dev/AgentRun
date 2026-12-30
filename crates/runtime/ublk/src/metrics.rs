@@ -72,6 +72,32 @@ pub enum EnterRetry {
     NoMemory,
 }
 
+/// Why a device serves no more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "reason")]
+pub enum DeviceFailure {
+    /// Its ring thread ended, or its ring broke.
+    Ring,
+    /// The driver refused a command of one of its queues.
+    Driver,
+    /// The driver ended one of its queues, and no stop asked it to.
+    Unasked,
+    /// Serving one of its requests panicked.
+    Panic,
+}
+
+/// What a switch to no elevator did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum ElevatorOutcome {
+    /// The device had none.
+    Already,
+    /// Its elevator was removed.
+    Removed,
+    /// The write was refused; the device keeps its elevator.
+    Unchanged,
+}
+
 /// The kind of device a stocked shape serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 #[label(name = "shape")]
@@ -106,6 +132,8 @@ pub struct UblkMetrics {
     ublk_host_device_limit: Gauge,
     /// The devices this process holds.
     ublk_devices_held: Gauge,
+    /// Stops that had no turn in time and went ahead without one.
+    ublk_late_stops_total: Counter,
     /// Device reads, by where each was answered.
     ublk_reads_total: ShardedCounter<SHARDS, ReadPath, { ReadPath::CARDINALITY }>,
     /// Each pooled read's wait for a place in the device I/O pool.
@@ -121,6 +149,10 @@ pub struct UblkMetrics {
     ublk_commit_wait_seconds: ShardedHistogram<SHARDS, 5>,
     /// Queues that the driver ended though no stop asked it to: each of their devices failed.
     ublk_queues_ended_unasked_total: Counter,
+    /// Devices that failed, each once, by what failed first.
+    ublk_device_failures_total: Counter<DeviceFailure, { DeviceFailure::CARDINALITY }>,
+    /// Devices of one queue asked for no elevator, by what became of it.
+    ublk_elevator_switches_total: Counter<ElevatorOutcome, { ElevatorOutcome::CARDINALITY }>,
     /// The threads of each kind this process runs.
     ublk_threads: Gauge<ThreadKind, { ThreadKind::CARDINALITY }>,
     /// The time those threads spent serving.
@@ -188,9 +220,24 @@ impl UblkMetrics {
         self.ublk_host_device_limit.set(i64::from(limit));
     }
 
-    /// Records the devices this process holds.
-    pub fn held(&self, devices: u32) {
-        self.ublk_devices_held.set(i64::from(devices));
+    /// This process holds one device more.
+    pub fn device_taken(&self) {
+        self.ublk_devices_held.inc();
+    }
+
+    /// This process holds one device less.
+    pub fn device_left(&self) {
+        self.ublk_devices_held.dec();
+    }
+
+    /// Counts a stop that went ahead without its turn.
+    pub fn late_stop(&self) {
+        self.ublk_late_stops_total.inc();
+    }
+
+    /// The stops that went ahead without their turn.
+    pub fn late_stops(&self) -> u64 {
+        self.ublk_late_stops_total.value()
     }
 
     /// Takes that found a stocked device, since the process started.
@@ -284,6 +331,21 @@ impl UblkMetrics {
     /// The queues that ended with no stop.
     pub fn queues_ended_unasked(&self) -> u64 {
         self.ublk_queues_ended_unasked_total.value()
+    }
+
+    /// Counts a device that failed for `reason`.
+    pub fn device_failed(&self, reason: DeviceFailure) {
+        self.ublk_device_failures_total.with(reason).inc();
+    }
+
+    /// The devices that failed for `reason`.
+    pub fn devices_failed(&self, reason: DeviceFailure) -> u64 {
+        self.ublk_device_failures_total.get(reason)
+    }
+
+    /// Counts a device that was asked for no elevator.
+    pub fn elevator_switched(&self, outcome: ElevatorOutcome) {
+        self.ublk_elevator_switches_total.with(outcome).inc();
     }
 
     /// Counts a ring thread that ended with its ring.

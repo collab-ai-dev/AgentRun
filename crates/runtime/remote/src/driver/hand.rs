@@ -99,12 +99,16 @@ impl DevicesInHand {
                 ));
             }
         }
+        agentrun_ublk::METRICS.device_taken();
         Ok(self.hold(dev_id))
     }
 
     /// Takes device `dev_id` in hand; none where something here has it.
     pub fn try_enter(self: &Arc<Self>, dev_id: u32) -> Option<InHand> {
-        self.ids.lock().insert(dev_id).then(|| self.hold(dev_id))
+        self.ids.lock().insert(dev_id).then(|| {
+            agentrun_ublk::METRICS.device_taken();
+            self.hold(dev_id)
+        })
     }
 
     /// Whether something here has device `dev_id`.
@@ -190,6 +194,7 @@ impl InHand {
     /// Leaves the device as it is, with its record.
     pub fn let_go(self) {
         self.devices.ids.lock().remove(&self.dev_id);
+        agentrun_ublk::METRICS.device_left();
         self.devices.freed.notify_all();
     }
 }

@@ -88,7 +88,9 @@ finds it unlocked. It holds the lock for life. A process whose host qualifies ub
 where it cannot mint one.
 
 2. Every device it adds carries the mark: a random non-zero u64 written into the device's `ublksrv_flags` at `UBLK_CMD_ADD_DEV`, which the kernel
-keeps and reports in `GET_DEV_INFO`.
+keeps and reports in `GET_DEV_INFO`. The driver drops a flag that it does not know and reports no error, so the add
+compares the flags it asked for with those the driver answers: a device that lacks one (a recovery flag above all) is
+deleted and refused. A start reads the parameters back in the same way: size, block size and the read-only attribute.
 
 3. One thread, `device-sweep`, sweeps what gone processes left. It begins after the process took every device that its
 records name in hand or gave it up ([Recovery by a new remote process](#recovery-by-a-new-remote-process)), and does two
@@ -197,13 +199,12 @@ later each time, before the error is the start's. Without the retry, two of thre
 124 restores to it (the bound is a design goal).
 
 5. Answer the started device first; then, on a device of one hardware queue (the only kind the block
-layer gives an elevator), ask for no elevator, which freezes its queue while the node hands the
-device to the VMM. Measured: the switch costs 65 ms at the median of a cold burst of 64 restores (about a tenth of a
+layer gives an elevator; only a node set to one queue has any), ask for no elevator on a thread of
+its own, as the write waits for the queue's requests in flight (`agentrun_remote_ublk_elevator_switches_total`). Measured: the switch costs 65 ms at the median of a cold burst of 64 restores (about a tenth of a
 restore) and pays for itself, since under `mq-deadline` a one-queue disk served about a third fewer 4 KiB reads at QD8;
 a partition scan, which the add skips, cost 17.8 ms on average.
 
-The start logs each step's time (add, parameters, arm, start, node), its queue count, and the requests
-the kernel sent inside `START_DEV` (0 where the scan is skipped).
+The start logs each step's time (parameters, open, arm, start, node), its queue count and how often it asked again.
 
 ## A queue's end
 
@@ -245,7 +246,8 @@ device, an expired kept device, a teardown). A stop takes a disk out of sysfs un
 2. While a device starts, one device stops at a time.
 
 3. A stop waits at most 5 s for its turn, then goes ahead: a device whose requests nothing answers
-would hold its turn without end.
+would hold its turn without end. Each such stop is logged and counted
+(`agentrun_remote_ublk_late_stops_total`).
 
 A close of a memory backing is the one case a caller waits for: it answers once its device is gone,
 within its grace.

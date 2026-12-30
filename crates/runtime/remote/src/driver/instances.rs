@@ -310,6 +310,8 @@ impl Table {
 #[derive(Debug)]
 pub struct SharedDevices {
     dir: PathBuf,
+    /// The most of them that opens join, those that are started now among them.
+    most: usize,
     table: Mutex<Table>,
     /// Woken when a thread that starts a device is through.
     started: Condvar,
@@ -354,8 +356,14 @@ fn age_of(name: &str) -> &str {
 impl SharedDevices {
     /// The devices whose records are in `dir`; none yet.
     pub fn new(dir: PathBuf) -> Arc<Self> {
+        Self::at_most(dir, usize::MAX)
+    }
+
+    /// [`SharedDevices::new`], where no open founds one past `most`.
+    pub fn at_most(dir: PathBuf, most: usize) -> Arc<Self> {
         Arc::new(SharedDevices {
             dir,
+            most,
             table: Mutex::new(Table::default()),
             started: Condvar::new(),
         })
@@ -442,6 +450,16 @@ impl SharedDevices {
                 };
                 instance.enter(&member);
                 return Ok(Membership::new(self, name.clone(), member, presented));
+            }
+            let standing = table.joinable.len();
+            if asked.shares && standing >= self.most {
+                return Err(RemoteError::refused(
+                    format!(
+                        "this node serves {standing} shared devices of the {} it may",
+                        self.most
+                    ),
+                    true,
+                ));
             }
             let name = new_name(&asked.key);
             let mut instance = Instance::starting(&asked.key, member.backing);

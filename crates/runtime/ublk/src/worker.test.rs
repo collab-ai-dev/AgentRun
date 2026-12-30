@@ -546,8 +546,10 @@ fn a_device_tells_its_failure_once_and_keeps_the_first_reason() {
     failures.tell(Box::new(move || {
         telling.fetch_add(1, Ordering::SeqCst);
     }));
-    health.fail("the first");
-    health.fail("the second");
+    let failed = crate::METRICS.devices_failed(DeviceFailure::Driver);
+    health.fail(DeviceFailure::Driver, "the first");
+    health.fail(DeviceFailure::Panic, "the second");
+    assert!(crate::METRICS.devices_failed(DeviceFailure::Driver) > failed);
     assert_eq!(health.reason(), Some("the first"));
     assert_eq!(told.load(Ordering::SeqCst), 1);
 }

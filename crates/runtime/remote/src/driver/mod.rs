@@ -280,6 +280,9 @@ pub fn read_block_bytes(logical_block_size: u32) -> u64 {
 /// (`remote_block.lower_device.max_devices`).
 pub const MAX_IMAGE_DEVICES: usize = 256;
 
+/// An image's device, with what was opened of the image where this open founded the device.
+type JoinedImage = (images::LowerDevice, Option<images::FoundedImage>);
+
 /// How the driver shapes its devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverSettings {
@@ -431,7 +434,10 @@ impl<P: DevicePlane> DeviceDriver<P> {
             settings,
             runtime,
             memory: SharedDevices::new(instances::shared_dir(run_dir, "memory")),
-            images: SharedDevices::new(instances::shared_dir(run_dir, "images")),
+            images: SharedDevices::at_most(
+                instances::shared_dir(run_dir, "images"),
+                settings.max_image_devices,
+            ),
             disks: SharedDevices::new(instances::shared_dir(run_dir, "disks")),
             peers: None,
             prefault: agentrun_pager::PrefaultPool::new(
@@ -718,8 +724,9 @@ impl<P: DevicePlane> DeviceDriver<P> {
             return Ok((lowers, played));
         }
         self.admit_images(spec)?;
-        for (index, lower) in spec.lowers.iter().enumerate() {
-            let (served, founded) = self.join_image(spec, lower, broker, ctx)?;
+        for (index, joined) in self.join_images(spec, broker, ctx).into_iter().enumerate() {
+            let (served, founded) = joined?;
+            let lower = &spec.lowers[index];
             if let Some(image) = founded.filter(|_| !lower.recording) {
                 let plays = images::Plays::Image(index);
                 played.extend(image.played(plays, &lower.manifest, &lower.grants, || {
@@ -806,6 +813,52 @@ impl<P: DevicePlane> DeviceDriver<P> {
         Ok((images::FoundedImage { document, map }, Box::new(held)))
     }
 
+    /// [`DeviceDriver::join_image`] of each image of `spec`, in their order. The devices that this
+    /// open founds are started beside each other: each waits for its chain's first bytes and for
+    /// the driver, and one after another an open would wait for the sum.
+    fn join_images(
+        &self,
+        spec: &RootfsBackingSpec,
+        broker: &RangeBroker,
+        ctx: &OpenContext,
+    ) -> Vec<Result<JoinedImage>> {
+        let mut keys = ahash::AHashSet::new();
+        // An image named twice is founded once: the second name joins the first's device.
+        let founds: Vec<bool> = (spec.lowers.iter())
+            .map(|lower| {
+                let key = images::image_key(&lower.manifest, spec.read_admission.as_ref());
+                !shares(lower) || (self.images.of_key(&key).is_none() && keys.insert(key))
+            })
+            .collect();
+        let join = |lower: &LowerSpec| self.join_image(spec, lower, broker, ctx);
+        let mut joined: Vec<Option<Result<JoinedImage>>> = Vec::new();
+        joined.resize_with(spec.lowers.len(), || None);
+        if founds.iter().filter(|founds| **founds).count() > 1 {
+            std::thread::scope(|scope| {
+                let started: Vec<_> = (spec.lowers.iter().enumerate())
+                    .filter(|(index, _)| founds[*index])
+                    .map(|(index, lower)| {
+                        let thread = std::thread::Builder::new()
+                            .name(format!("image-{index}"))
+                            .spawn_scoped(scope, || join(lower));
+                        (index, thread)
+                    })
+                    .collect();
+                for (index, thread) in started {
+                    // With no thread to spare the image is joined below, on this one.
+                    joined[index] = thread.ok().map(|thread| {
+                        thread.join().unwrap_or_else(|_| {
+                            Err(RemoteError::refused("the open of an image panicked", false))
+                        })
+                    });
+                }
+            });
+        }
+        (joined.into_iter().zip(&spec.lowers))
+            .map(|(joined, lower)| joined.unwrap_or_else(|| join(lower)))
+            .collect()
+    }
+
     /// Joins the node's shared device of the image `lower` names, or founds it under this open's
     /// grants and tenant; one that records its reads or reads a decoded file is always founded,
     /// and nobody else joins it. Answers what was opened of the image where the device was
@@ -816,7 +869,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         lower: &LowerSpec,
         broker: &RangeBroker,
         ctx: &OpenContext,
-    ) -> Result<(images::LowerDevice, Option<images::FoundedImage>)> {
+    ) -> Result<JoinedImage> {
         let asked = Asked {
             key: images::image_key(&lower.manifest, spec.read_admission.as_ref()),
             shares: shares(lower),

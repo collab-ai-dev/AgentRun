@@ -11,7 +11,9 @@ fn sixteen_stops_run_at_once() {
         .collect();
     assert_eq!(turns.stops(), 16);
     let started = Instant::now();
+    let counted = crate::metrics::METRICS.late_stops();
     let late = turns.stop_turn(Duration::from_millis(50));
+    assert!(crate::metrics::METRICS.late_stops() > counted);
     // The seventeenth went ahead after its wait.
     assert!(started.elapsed() >= Duration::from_millis(50));
     assert_eq!(turns.stops(), 17);

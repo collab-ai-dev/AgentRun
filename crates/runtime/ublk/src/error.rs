@@ -35,6 +35,15 @@ pub enum UblkError {
         location: Location,
     },
 
+    #[snafu(display("{op} of device {dev_id} was answered, and the driver did not take {what}"))]
+    NotTaken {
+        op: &'static str,
+        dev_id: u32,
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{op} failed"))]
     Io {
         op: String,
@@ -146,6 +155,7 @@ impl ErrorExt for UblkError {
             UblkError::NoRoom { .. } => StatusCode::Internal(InternalCode::CapacityUnavailable),
             UblkError::NodeMissing { .. } => StatusCode::Internal(InternalCode::StartFailed),
             UblkError::Command { .. }
+            | UblkError::NotTaken { .. }
             | UblkError::Io { .. }
             | UblkError::ShapeMismatch { .. }
             | UblkError::NotQuiesced { .. }

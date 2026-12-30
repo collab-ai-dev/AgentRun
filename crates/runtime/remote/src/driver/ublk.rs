@@ -350,6 +350,7 @@ impl FencedDevice for UblkFenced {
 #[derive(Debug)]
 struct UblkDevice {
     dev_id: u32,
+    queues: u16,
     block: PathBuf,
     /// None once its stop began, or it was left.
     device: Mutex<Option<ServedDevice>>,
@@ -363,6 +364,7 @@ impl UblkDevice {
     fn new(device: ServedDevice, turns: &Arc<DeviceTurns>, control: &Arc<ControlThread>) -> Self {
         UblkDevice {
             dev_id: device.dev_id(),
+            queues: device.disk().device.queues,
             block: PathBuf::from(device.block_path()),
             device: Mutex::new(Some(device)),
             turns: Arc::clone(turns),
@@ -411,6 +413,15 @@ impl PlaneDevice for UblkDevice {
         again: &'static [std::time::Duration],
         runtime: &tokio::runtime::Handle,
     ) -> bool {
+        // The kernel gives an elevator to a disk of one hardware queue alone, and small reads
+        // lose by it. The switch waits for the device's requests in flight, so no start waits
+        // for the switch.
+        if self.queues == 1 {
+            let dev_id = self.dev_id;
+            runtime.spawn_blocking(move || {
+                agentrun_ublk::METRICS.elevator_switched(agentrun_ublk::switch_elevator(dev_id));
+            });
+        }
         let given = super::read_ahead::give(self.dev_id, sectors, again, runtime);
         let set = given.is_some();
         *self.read_ahead.lock() = given;

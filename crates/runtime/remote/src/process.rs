@@ -208,6 +208,26 @@ pub fn reserve_block_descriptors() -> Result<()> {
     })
 }
 
+/// Makes the process one that no other may attach to and that leaves no core: a limit of no core
+/// does not bind a handler that the kernel pipes one to, and while the kernel writes the memory
+/// of a dead server out, its devices stay with it and its guests wait. Nothing off Linux.
+pub fn forbid_dumps() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+        set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(|error| {
+            StartSnafu {
+                reason: format!("PR_SET_DUMPABLE is refused: {error}"),
+            }
+            .build()
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
 /// Marks the process an I/O flusher, so its writes are not throttled behind the page cache it
 /// would clean. Nothing off Linux.
 pub fn mark_io_flusher() -> Result<()> {

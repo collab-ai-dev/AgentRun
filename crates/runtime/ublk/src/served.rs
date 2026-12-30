@@ -20,7 +20,7 @@ use crate::features::DeviceCapabilities;
 use crate::identity::quiesce_wait;
 use crate::lifecycle::{
     Clock, ControlCommands, Recovery, RecoveryReport, StartReport, StartSteps, TeardownReport,
-    recover_device, start_device, teardown,
+    recover_device, set_parameters, start_device, teardown,
 };
 use crate::request::BackendSlot;
 use crate::rings::RingThreads;
@@ -208,9 +208,7 @@ impl ServedDevice {
         caps.check_serves()?;
         let _start = turns.map(DeviceTurns::begin_start);
         let began = clock.now();
-        control
-            .set_params(info.dev_id, &disk.parameters())
-            .map_err(|errno| command_error("SET_PARAMS", info.dev_id, errno))?;
+        set_parameters(control, info.dev_id, &disk.parameters())?;
         let params = clock.now();
         let mut device = ServedDevice::open(nodes, rings, info, disk, backend)?;
         let opened = clock.now();

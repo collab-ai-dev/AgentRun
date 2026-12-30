@@ -11,6 +11,7 @@ use agentrun_ublk_sys::abi::block_device_path;
 use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
+use crate::metrics::ElevatorOutcome;
 use crate::slots::BlockFile;
 
 /// Opens block device `dev_id` and sets its read-ahead to `sectors` 512-byte sectors with
@@ -60,17 +61,6 @@ impl HeldReadAhead {
     pub fn sectors(&self) -> u64 {
         self.sectors
     }
-}
-
-/// What a switch to no elevator did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ElevatorOutcome {
-    /// The device had none.
-    Already,
-    /// Its elevator was removed.
-    Removed,
-    /// The write was refused; the device keeps its elevator.
-    Unchanged,
 }
 
 /// Asks for no elevator on block device `dev_id` (a device of one hardware queue, the only kind

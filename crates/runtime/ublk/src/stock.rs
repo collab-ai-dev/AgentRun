@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 use crate::room::{HostRoom, RECOUNT_EVERY};
 use crate::shape::DeviceShape;
 
+/// The part of what an add took over the fast time by which that time follows it: one slow add
+/// does not become usual, and a host that got slower for good is followed.
+const FAST_ADD_DRIFT: u32 = 64;
+
 /// The rules of the stock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StockPolicy {
@@ -109,6 +113,7 @@ impl<T> ShapeStock<T> {
 pub struct DeviceStock<T> {
     policy: StockPolicy,
     shapes: BTreeMap<DeviceShape, ShapeStock<T>>,
+    /// What a fast add takes.
     fast_add: Option<Duration>,
     held_until: Option<Instant>,
     adds_since_count: u32,
@@ -273,13 +278,17 @@ impl<T> DeviceStock<T> {
         });
         if slow {
             self.held_until = Some(now + took);
-        } else {
-            // The fast adds' time: a moving average of the adds that were not slow.
-            self.fast_add = Some(
-                self.fast_add
-                    .map_or(took, |fast| (fast.saturating_mul(7) + took) / 8),
-            );
         }
+        // A fast add's time: the least one seen, which drifts to what the adds take now. The
+        // first adds of a stock are those of a burst, and a mean of them would call every add
+        // of a burst usual.
+        self.fast_add = Some(self.fast_add.map_or(took, |fast| {
+            if took <= fast {
+                took
+            } else {
+                fast + (took - fast) / FAST_ADD_DRIFT
+            }
+        }));
         let released = self.released;
         let stock = self.shapes.entry(shape).or_insert_with(ShapeStock::new);
         stock.adding = stock.adding.saturating_sub(1);

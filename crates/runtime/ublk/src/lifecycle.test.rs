@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use agentrun_ublk_sys::abi::{
-    UBLK_F_USER_COPY, UBLK_S_DEV_DEAD, UBLK_S_DEV_FAIL_IO, UBLK_S_DEV_LIVE, UBLK_S_DEV_QUIESCED,
+    UBLK_F_USER_COPY, UBLK_F_USER_RECOVERY, UBLK_S_DEV_DEAD, UBLK_S_DEV_FAIL_IO, UBLK_S_DEV_LIVE,
+    UBLK_S_DEV_QUIESCED,
 };
 use parking_lot::Mutex;
 
@@ -19,6 +20,11 @@ struct Script {
     stop: Option<i32>,
     delete: Option<i32>,
     shape: Option<DeviceShape>,
+    /// Flags the driver does not know: it drops them without an error.
+    unknown: u64,
+    /// Whether the driver answers parameters and keeps none.
+    keeps_no_params: bool,
+    params: Mutex<UblkParams>,
 }
 
 impl Script {
@@ -45,7 +51,11 @@ impl ControlCommands for Script {
 
     fn add(&self, info: &UblkDeviceInfo) -> Result<UblkDeviceInfo, i32> {
         self.call(format!("add {:x}", info.ublksrv_flags));
-        Ok(UblkDeviceInfo { dev_id: 5, ..*info })
+        Ok(UblkDeviceInfo {
+            dev_id: 5,
+            flags: info.flags & !self.unknown,
+            ..*info
+        })
     }
 
     fn info(&self, dev_id: u32) -> Result<UblkDeviceInfo, i32> {
@@ -67,13 +77,16 @@ impl ControlCommands for Script {
         })
     }
 
-    fn set_params(&self, dev_id: u32, _: &UblkParams) -> Result<(), i32> {
+    fn set_params(&self, dev_id: u32, params: &UblkParams) -> Result<(), i32> {
         self.call(format!("params {dev_id}"));
+        if !self.keeps_no_params {
+            *self.params.lock() = *params;
+        }
         Ok(())
     }
 
     fn params(&self, _: u32) -> Result<UblkParams, i32> {
-        Ok(UblkParams::default())
+        Ok(*self.params.lock())
     }
 
     fn start(&self, dev_id: u32, pid: i32) -> Result<(), i32> {
@@ -152,6 +165,44 @@ fn an_add_carries_the_mark_and_the_shape() {
     assert_eq!(info.nr_hw_queues, 4);
     assert_eq!(info.flags, UBLK_F_USER_COPY);
     assert_eq!(script.calls(), vec!["add feed"]);
+}
+
+#[test]
+fn a_device_that_misses_a_flag_asked_of_it_is_deleted() {
+    let script = Script {
+        unknown: UBLK_F_USER_RECOVERY,
+        ..Script::default()
+    };
+    let mark = DeviceMark::new(0xfeed).unwrap();
+    let flags = UBLK_F_USER_COPY | UBLK_F_USER_RECOVERY;
+    let error = add_device(&script, DeviceShape::DEFAULT, flags, mark).unwrap_err();
+    assert!(
+        matches!(error, UblkError::NotTaken { dev_id: 5, .. }),
+        "{error}"
+    );
+    assert_eq!(script.calls(), ["add feed", "delete 5"]);
+}
+
+#[test]
+fn parameters_that_the_driver_did_not_take_are_refused() {
+    let disk = crate::control::tests::disk();
+    let taking = Script::default();
+    set_parameters(&taking, 5, &disk.parameters()).unwrap();
+    let ignoring = Script {
+        keeps_no_params: true,
+        ..Script::default()
+    };
+    let error = set_parameters(&ignoring, 5, &disk.parameters()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UblkError::NotTaken {
+                op: "SET_PARAMS",
+                ..
+            }
+        ),
+        "{error}"
+    );
 }
 
 #[test]

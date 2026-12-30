@@ -48,7 +48,7 @@ impl DeviceCapabilities {
     pub fn check_serves(&self) -> Result<()> {
         if !self.user_copy {
             return UnsupportedSnafu {
-                what: "a ublk device without user copy",
+                what: "a ublk driver without user copy (Linux has it from 6.5 on)",
             }
             .fail();
         }

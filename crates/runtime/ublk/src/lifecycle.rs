@@ -3,10 +3,12 @@
 
 use std::time::{Duration, Instant};
 
-use agentrun_ublk_sys::abi::{UBLK_S_DEV_DEAD, UBLK_S_DEV_FAIL_IO, UBLK_S_DEV_QUIESCED};
+use agentrun_ublk_sys::abi::{
+    UBLK_ATTR_READ_ONLY, UBLK_S_DEV_DEAD, UBLK_S_DEV_FAIL_IO, UBLK_S_DEV_QUIESCED, UblkParamBasic,
+};
 use agentrun_ublk_sys::{UblkDeviceInfo, UblkParams};
 
-use crate::error::{CommandSnafu, NotQuiescedSnafu, Result, ShapeMismatchSnafu};
+use crate::error::{CommandSnafu, NotQuiescedSnafu, NotTakenSnafu, Result, ShapeMismatchSnafu};
 use crate::mark::DeviceMark;
 use crate::shape::DeviceShape;
 
@@ -78,7 +80,9 @@ fn command<T>(op: &'static str, dev_id: u32, r: std::result::Result<T, i32>) -> 
     r.map_err(|errno| CommandSnafu { op, dev_id, errno }.build())
 }
 
-/// Adds a device of `shape` with `flags`, carrying `mark` in its `ublksrv_flags`.
+/// Adds a device of `shape` with `flags`, carrying `mark` in its `ublksrv_flags`. The driver
+/// drops a flag that it does not know without an error, and a device without its recovery flags
+/// serves until its server dies: one that misses a flag asked of it is deleted, and refused.
 pub fn add_device(
     control: &dyn ControlCommands,
     shape: DeviceShape,
@@ -94,7 +98,56 @@ pub fn add_device(
         ublksrv_flags: mark.value(),
         ..UblkDeviceInfo::default()
     };
-    command("ADD_DEV", u32::MAX, control.add(&info))
+    let added = command("ADD_DEV", u32::MAX, control.add(&info))?;
+    let dropped = flags & !added.flags;
+    if dropped == 0 {
+        return Ok(added);
+    }
+    if let Err(error) = delete_device(control, added.dev_id) {
+        tracing::warn!(dev_id = added.dev_id, %error, "a device without its flags cannot be deleted");
+    }
+    NotTakenSnafu {
+        op: "ADD_DEV",
+        dev_id: added.dev_id,
+        what: format!("the flags {dropped:#x} of {flags:#x}"),
+    }
+    .fail()
+}
+
+/// Sets the parameters of the added device `dev_id` and reads them back: a device whose size or
+/// blocks the driver did not take would fail at a read, far from here.
+pub fn set_parameters(
+    control: &dyn ControlCommands,
+    dev_id: u32,
+    params: &UblkParams,
+) -> Result<()> {
+    command("SET_PARAMS", dev_id, control.set_params(dev_id, params))?;
+    let taken = command("GET_PARAMS", dev_id, control.params(dev_id))?.basic;
+    let asked = params.basic;
+    let told = |basic: &UblkParamBasic| {
+        (
+            basic.dev_sectors,
+            basic.logical_bs_shift,
+            basic.attrs & UBLK_ATTR_READ_ONLY,
+        )
+    };
+    if told(&taken) == told(&asked) {
+        return Ok(());
+    }
+    NotTakenSnafu {
+        op: "SET_PARAMS",
+        dev_id,
+        what: format!(
+            "{} sectors of 2^{} bytes with attributes {:#x}: it has {} of 2^{} with {:#x}",
+            asked.dev_sectors,
+            asked.logical_bs_shift,
+            asked.attrs,
+            taken.dev_sectors,
+            taken.logical_bs_shift,
+            taken.attrs
+        ),
+    }
+    .fail()
 }
 
 /// What a start took.

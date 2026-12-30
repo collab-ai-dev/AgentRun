@@ -103,6 +103,36 @@ fn records_in(dir: &Path) -> Vec<String> {
     names
 }
 
+#[tokio::test]
+async fn no_open_founds_a_device_past_the_most_of_them() {
+    let mut bed = Bed::new();
+    bed.devices = SharedDevices::at_most(shared_dir(bed.dir.path(), "memory"), 1);
+    let place = OpenPlace::default();
+    let (first, _opening) = bed.member(1, place.clone());
+    let joined = (bed.devices)
+        .found_or_join(bed.asked("a", true), first, |_| bed.found("a", 1))
+        .unwrap();
+    let (second, _opening) = bed.member(2, place.clone());
+    let refused = bed
+        .devices
+        .found_or_join(bed.asked("b", true), second, |_| {
+            panic!("it is refused before it starts anything")
+        })
+        .unwrap_err();
+    assert!(refused.refusal().1, "{refused}");
+    // A device of an open's own is none of them, and one that stands is joined.
+    let (third, _opening) = bed.member(3, place.clone());
+    let own = (bed.devices)
+        .found_or_join(bed.asked("c", false), third, |_| bed.found("c", 2))
+        .unwrap();
+    let (fourth, _opening) = bed.member(4, place);
+    let again = (bed.devices)
+        .found_or_join(bed.asked("a", true), fourth, |_| panic!("it stands"))
+        .unwrap();
+    assert_eq!(again.name(), joined.name());
+    drop((own, again, joined));
+}
+
 /// The devices of one test and their log.
 struct Bed {
     dir: tempfile::TempDir,

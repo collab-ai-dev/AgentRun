@@ -22,7 +22,8 @@ use agentrun_remote::compose::{Composed, Composition, compose, origin_config};
 use agentrun_remote::copies::CellCalls;
 use agentrun_remote::process::{
     ProcessLock, RemoteProcess, Runtimes, bind_socket, check_threads, descriptor_need,
-    mark_io_flusher, raise_descriptor_limit, reserve_block_descriptors, size_descriptor_table,
+    forbid_dumps, mark_io_flusher, raise_descriptor_limit, reserve_block_descriptors,
+    size_descriptor_table,
 };
 use agentrun_remote::settings::ProcessSettings;
 use agentrun_tls::{HopIdentity, IdentityFiles};
@@ -381,6 +382,10 @@ pub fn run(
     mode: RunMode,
 ) -> Result<()> {
     let mut progress = Progress::new("remote", START_ORDER, &manager);
+    // Embedded, the process is a test runner's.
+    if mode.qualify_host {
+        forbid_dumps().map_err(boxed("forbid dumps of the process"))?;
+    }
     progress.enter("take the descriptors systemd kept");
     let kept = manager.take_inherited(CHANNEL_SOCKET);
     let settings = settings(configuration);

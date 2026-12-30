@@ -32,7 +32,7 @@ use parking_lot::{Condvar, Mutex};
 use snafu::ResultExt;
 
 use crate::error::{ControlGoneSnafu, IoSnafu, Result};
-use crate::metrics::{METRICS, ReadPath, ReadStep, ThreadKind, UblkMetrics};
+use crate::metrics::{DeviceFailure, METRICS, ReadPath, ReadStep, ThreadKind, UblkMetrics};
 use crate::queue::{QueueState, TagEvent, TagState, command_token, split_token};
 use crate::request::{
     Answer, BackendSlot, Bound, Detached, Handed, IoOp, errno, is_large_read, map_request, serve,
@@ -318,11 +318,14 @@ impl DeviceHealth {
         }
     }
 
-    /// Raises the failure, and tells it. The first reason stays: a later one follows from it.
-    pub fn fail(&self, reason: impl Into<String>) {
-        if self.reason.set(reason.into()).is_ok()
-            && let Some(tell) = self.failures.told.get()
-        {
+    /// Raises the failure, counts it and tells it. The first reason stays: a later one follows
+    /// from it.
+    pub fn fail(&self, what: DeviceFailure, reason: impl Into<String>) {
+        if self.reason.set(reason.into()).is_err() {
+            return;
+        }
+        crate::METRICS.device_failed(what);
+        if let Some(tell) = self.failures.told.get() {
             tell();
         }
     }
@@ -611,7 +614,7 @@ impl<R: QueueRing> Worker<R> {
     fn give_up(self, reason: &str) {
         self.metrics.ring_thread_ended();
         for slot in self.slots.iter().flatten() {
-            slot.spec.health.fail(reason);
+            slot.spec.health.fail(DeviceFailure::Ring, reason);
         }
         let Worker { ring, slots, .. } = self;
         drop(ring);
@@ -885,9 +888,10 @@ impl<R: QueueRing> Worker<R> {
             TagEvent::Failed { errno, .. } => {
                 slot.failure.get_or_insert(errno);
                 let q_id = slot.spec.q_id;
-                slot.spec.health.fail(format!(
-                    "the driver refused a tag of queue {q_id}: errno {errno}"
-                ));
+                slot.spec.health.fail(
+                    DeviceFailure::Driver,
+                    format!("the driver refused a tag of queue {q_id}: errno {errno}"),
+                );
             }
         }
         self.end_if_done(index);
@@ -959,7 +963,7 @@ impl<R: QueueRing> Worker<R> {
                 Ok(Ok(false)) => tried_here = true,
                 Ok(Err(_)) => return Started::Answered(-errno::EIO),
                 Err(_) => {
-                    slot.spec.health.fail(PANICKED);
+                    slot.spec.health.fail(DeviceFailure::Panic, PANICKED);
                     return Started::Answered(-errno::EIO);
                 }
             }
@@ -991,7 +995,7 @@ impl<R: QueueRing> Worker<R> {
                 });
             }
             // The channel was dropped in the panic: it answered the read EIO.
-            Err(_) => slot.spec.health.fail(PANICKED),
+            Err(_) => slot.spec.health.fail(DeviceFailure::Panic, PANICKED),
         }
         Started::Pending
     }
@@ -1053,7 +1057,7 @@ impl<R: QueueRing> Worker<R> {
                 }
             }
             Answer::Panicked => {
-                slot.spec.health.fail(PANICKED);
+                slot.spec.health.fail(DeviceFailure::Panic, PANICKED);
                 answer.result()
             }
             Answer::Failed { .. } => answer.result(),
@@ -1095,9 +1099,10 @@ impl<R: QueueRing> Worker<R> {
             let errno = e.raw_os_error().unwrap_or(errno::EIO);
             slot.state.complete(tag, -errno, now);
             slot.failure = Some(errno);
-            slot.spec
-                .health
-                .fail(format!("an answer cannot be handed to the driver: {e}"));
+            slot.spec.health.fail(
+                DeviceFailure::Driver,
+                format!("an answer cannot be handed to the driver: {e}"),
+            );
         }
     }
 
@@ -1120,9 +1125,10 @@ impl<R: QueueRing> Worker<R> {
         if how == QueueEnd::Stopped && !slot.spec.health.is_stopping() {
             self.metrics.queue_ended_unasked();
             let q_id = slot.spec.q_id;
-            (slot.spec.health).fail(format!(
-                "the driver ended queue {q_id}, and no stop asked it to"
-            ));
+            slot.spec.health.fail(
+                DeviceFailure::Unasked,
+                format!("the driver ended queue {q_id}, and no stop asked it to"),
+            );
         }
         end(slot, how);
     }
@@ -1183,7 +1189,7 @@ fn serve_inline(
     }
     let answer = serve(&spec.backend, request, buffer);
     if answer == Answer::Panicked {
-        spec.health.fail(PANICKED);
+        spec.health.fail(DeviceFailure::Panic, PANICKED);
     }
     answer.result()
 }
@@ -1232,7 +1238,10 @@ fn drop_admin() -> Option<rustix::thread::CapabilitySets> {
 
 #[cfg(target_os = "linux")]
 fn restore_admin(sets: rustix::thread::CapabilitySets) {
-    let _ = rustix::thread::set_capabilities(None, sets);
+    if let Err(error) = rustix::thread::set_capabilities(None, sets) {
+        // The thread serves on: what it lacks is refused later, far from here.
+        tracing::error!(%error, "a ring thread cannot take CAP_SYS_ADMIN back");
+    }
 }
 
 /// No capability sets here: nothing to clear.

@@ -30,6 +30,9 @@ its backings' records. The control process judges its backings.
 
 ## Start order
 
+A process whose host qualifies ublk makes itself non-dumpable before all else: `LimitCORE=0` does not bind a core handler
+that the kernel pipes to, and for as long as a core is written the process holds its rings, so every guest it serves waits.
+
 1. Take the descriptors systemd kept.
 
 2. Compute the most threads the configuration lets it run; refuse to start where `kernel.pid_max`,
@@ -118,7 +121,7 @@ the defaults.
 **The ring loop.** A queue goes to the ring thread that holds the fewest queues, and counts there from that choice on: queues
 that start together spread, and those of one device are armed at once, each on its thread. The first queue of a device builds every ring
 runtime it needs, and a set of rings that cannot be built whole is not kept. A ring thread polls a read's answer inline for
-at most 100 µs of polls, a budget reset each time the thread parks, and serves at most 32 completions of one queue before those of the queues beside it,
+at most 100 µs of polls in each turn of its loop (whether a budget that lasts until the thread parks is better is not measured), and serves at most 32 completions of one queue before those of the queues beside it,
 so one queue's burst never holds them. It hands its answers to the driver whenever 32 are queued, so the guest of the first
 answer of a long batch waits for no more than those, and takes at most 64 answers of handed-off reads before it serves
 completions again. Many answers that come while the thread is busy write its wake descriptor once. Under the driver's user copy a request borrows a buffer only while
@@ -168,7 +171,8 @@ Each record names the channel version that wrote it.
 backing's records directory at once on its own thread, clearing and making it again only where an earlier open left one. A
 first open whose shared device another open is founding right now lets its place and its records go, waits for that
 founding's end holding no thread (at most 20 s; a founding still running then refuses the open, retryable), and opens
-again, joining the device by then standing; a reopen waits in place. One founding runs for each device key at a time. A
+again, joining the device by then standing; a reopen waits in place. One founding runs for each device key at a time, and an open
+founds the images it lacks beside each other, each on a thread of its own. A
 memory device's founding reads every generation's owned bitmap, zero bitmap and frame index in one ask, and a disk chain
 opens over its bootstrap held in memory while it opens: the extents its document carries inline, and every other declared
 extent read in one ask. Each first open logs its steps at debug, `a backing's first open ended`: its room (the table's
@@ -679,7 +683,7 @@ of which a setting bounds:
 | Write-behind rooms | 256 MiB guests' runs, 128 MiB background runs |
 | Window budget | `remote.window_budget_mib` (512) |
 | Background requests in flight | `remote.background_budget` (128) × 4 MiB |
-| Device queues | Per device: queues × depth × (request size where user copy is off); 195 to 275 KiB of kernel memory measured for a stocked 4-queue device (M-77) |
+| Device queues | Per device, by queues × depth: no buffer of requests, since a driver without user copy is refused; 195 to 275 KiB of kernel memory measured for a stocked 4-queue device (M-77) |
 | Devices kept started | Host kernel memory, not the process's: about 1.5 MiB each (M-297), at most `pool.ublk.disk.started_high_watermark` (1,024) disk devices and `pool.ublk.memory.low_watermark` (128) memory devices |
 | Block device slots | 16,384 reserved descriptors; two for each presented memory device (its read-ahead open and its prefault open) and one for each image device (its read-ahead open) |
 | Prefault buffers | 1 MiB per prefault thread, at most 32 + 8 |

@@ -354,8 +354,8 @@ fn a_refused_start_answers_its_armed_device_and_a_missing_character_device_none(
     let after = host.driver.ops();
     assert_eq!(
         after.len(),
-        before + 1,
-        "only the parameters were set: {after:?}"
+        before + 2,
+        "only the parameters were set and read back: {after:?}"
     );
 }
 

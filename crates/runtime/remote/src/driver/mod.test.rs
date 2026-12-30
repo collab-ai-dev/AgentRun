@@ -34,6 +34,9 @@ struct Kernel {
     next: AtomicU32,
     /// Devices whose queue failed.
     failed: Mutex<std::collections::HashSet<u32>>,
+    /// An add is answered once so many were asked: the opens that make them do not wait for
+    /// each other.
+    adds_together: AtomicU32,
 }
 
 impl Kernel {
@@ -62,6 +65,13 @@ impl ControlCommands for Kernel {
     fn add(&self, info: &UblkDeviceInfo) -> std::result::Result<UblkDeviceInfo, i32> {
         let mut added = *info;
         added.dev_id = self.next.fetch_add(1, Ordering::Relaxed);
+        let asked = std::time::Instant::now();
+        while self.next.load(Ordering::Relaxed) < self.adds_together.load(Ordering::Relaxed) {
+            if asked.elapsed() > std::time::Duration::from_secs(10) {
+                return Err(110);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         added.state = UBLK_S_DEV_DEAD;
         self.devices.lock().insert(added.dev_id, added);
         Ok(added)
@@ -1301,6 +1311,40 @@ async fn an_open_past_the_shared_image_device_bound_is_refused_before_it_joins_a
     for backing in [first, joined, own] {
         backing.close().unwrap();
     }
+    assert!(kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_images_of_a_root_are_founded_beside_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = |mib: u64| {
+        let (image, objects) = crate::testkit::disk_chain(mib << 20, &[]);
+        store_layers(dir.path(), &objects);
+        lower(&image, false, None)
+    };
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let images = [2, 4, 8].map(image);
+    // No add is answered before three were asked; the image named twice is founded once.
+    kernel.adds_together.store(3, Ordering::Relaxed);
+    let named = [&images[0], &images[1], &images[0], &images[2]];
+    let spec = images_spec(dir.path(), named.into_iter().cloned().collect());
+    let (opened, _) = open_images(&driver, dir.path(), &spec, 1);
+    let opened = opened.unwrap();
+    let ids: Vec<u32> = opened.lowers().iter().map(|lower| lower.0).collect();
+    assert_eq!(ids[0], ids[2]);
+    let sizes: Vec<u64> = (opened.devices().images.iter())
+        .map(|name| {
+            let path = driver.image_devices().dir_of(name);
+            let path = path.join(crate::records::shared::SHARED_DEVICE);
+            let record = crate::records::load::<DeviceRecord>(&path).record();
+            record.unwrap().size >> 20
+        })
+        .collect();
+    assert_eq!(sizes, [2, 4, 2, 8], "each at its own place");
+    assert_eq!(kernel.devices.lock().len(), 3);
+    opened.close().unwrap();
     assert!(kernel.devices.lock().is_empty());
 }
 
