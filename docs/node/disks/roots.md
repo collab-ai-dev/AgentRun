@@ -303,7 +303,15 @@ often it runs. A start that finds another ID, an empty file or none moves the wh
 rename to `<name>-discarded-<n>`, puts a fresh directory of the same mode with the present ID in its place, and
 removes every `<name>-discarded-*` on a thread of its own, also those that an earlier start was stopped in the
 middle of. What was discarded is made again at its first use: an image is decoded from its layers, a scratch base
-is formatted.
+is formatted. In a directory that stays, the start removes what a stop left half made, each under a temporary name, before
+anything is made there.
+
+**How an image is decoded.** A pull, a registration and a set held ahead of the starts can want one image at the same time:
+two versions of a template share their lower layers. One of them makes it, and the others wait for it, each until its own
+deadline, and then find it; where the first fails, the next one tries. The image is written under a temporary name that no
+other attempt has, of this process or of one before it, and gets its name by a hard link once it is whole. A link never
+replaces a file that stands, since a VM may have it open. Zeros that a layer stores as data are not written: the image keeps
+a hole there. Each decode is counted (`agentrun_node_images_decoded_total`).
 
 ### Where each thing goes
 
@@ -453,7 +461,7 @@ writes it to**, which the driver states before the guest stops:
 | Nothing: a pause of the disks alone | No filesystem |
 
 Besides the memory, the VM's data directory reserves 64 MiB for the VMM's state and the checkpoint's small files, and the delta root reserves the maps
-the seals write (one byte per 4096-byte block of the root and scratch disks, plus 1 MiB) and **the folds of the pause's hold**, bounded from the
+the seals write (one byte per 4096-byte block of the root and scratch disks, plus 1 MiB for each of them) and **the folds of the pause's hold**, bounded from the
 bytes the deltas they fold occupy before the stop. No capture writes two copies of the memory: the VMM writes the guest's pages into the layer,
 and the seal copies what its runs need into the same file. What the guest writes to its disks between the reservation and its stop, and a memory
 chain's fold past the engine's bound, are left to the room above the watermark; a full disk fails the pause with no loss (both VMMs give back

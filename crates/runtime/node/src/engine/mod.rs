@@ -339,7 +339,7 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
     /// The delta roots of the data directories.
     pub(crate) shards: agentrun_chains::Shards,
-    /// The bytes the maintenance jobs hold, and the room they are admitted by.
+    /// The bytes that the maintenance jobs and the pauses hold, and the room they are admitted by.
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
     /// The shards the templates being decoded are homed in.
     pub(crate) homes: crate::entry::home::TemplateHomes,
@@ -546,6 +546,7 @@ impl<D: Driver + 'static> Engine<D> {
             ledger: crate::ledger::MaintenanceLedger::new(
                 Arc::clone(&disk),
                 settings.disk_watermarks,
+                settings.disk_pressure_ppm.1,
             ),
             disk,
             shards,

@@ -1,0 +1,201 @@
+//! The decoded store: the flat images that a template's chains are decoded into, each named by
+//! what it reads as.
+//!
+//! An image is trusted by its name and its length, by every start after it. So whoever makes one
+//! (a pull, a registration, a set held ahead of the starts) makes it whole under a name of its
+//! own and links it into place, never over a file that stands there, and one image is made by
+//! one caller at a time: the others wait for it, each until its own deadline, and then find it.
+
+use std::fs;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+use agentrun_artifact_format::DiskChainDocument;
+use agentrun_chains::names::temporary_name;
+use agentrun_error::BoxError;
+use agentrun_launch::{Refusal, RefusalCode};
+use agentrun_layer_codec::{ChainReader, ReadScratch, SECTOR};
+use agentrun_publication::store::FileSource;
+use ahash::AHashMap;
+use parking_lot::Mutex;
+
+use crate::error::{EngineError, Result};
+use crate::metrics::METRICS;
+
+/// The bytes a decode reads at once.
+const CHUNK: u64 = 1 << 20;
+
+/// The unit in which a decode leaves out what holds only zeros.
+const HOLE: usize = 64 << 10;
+
+static ZEROS: [u8; HOLE] = [0; HOLE];
+
+/// The wait that a caller is advised whose deadline came before another's image did.
+const RETRY_MS: u64 = 1_000;
+
+/// The images that are being made in this process, each with who makes it.
+static MAKING: LazyLock<Mutex<AHashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+
+fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> EngineError {
+    let path = path.to_path_buf();
+    move |error| EngineError::Io {
+        what,
+        path,
+        error,
+        location: snafu::location!(),
+    }
+}
+
+fn unread(what: &'static str) -> impl FnOnce(BoxError) -> EngineError {
+    move |error| EngineError::Subsystem {
+        subsystem: "template decode",
+        what,
+        error,
+        location: snafu::location!(),
+    }
+}
+
+/// Whether the store holds the image `path` of `size` bytes.
+fn stands(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.len() == size)
+}
+
+/// Holds the image `path` of `size` bytes: one that stands is held, and so is one that another
+/// caller makes meanwhile, waited for until `until`; else `make` makes it. A caller whose `make`
+/// fails leaves the next one to try.
+pub(super) fn hold(
+    path: &Path,
+    size: u64,
+    until: Option<Instant>,
+    make: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if stands(path, size) {
+        return Ok(());
+    }
+    let making = Arc::clone(MAKING.lock().entry(path.to_path_buf()).or_default());
+    let held = {
+        let turn = match until {
+            Some(until) => making.try_lock_until(until),
+            None => Some(making.lock()),
+        };
+        match turn {
+            None => Err(EngineError::refused(Refusal::busy(
+                format!("another start still makes the image {}", path.display()),
+                RETRY_MS,
+            ))),
+            Some(_) if stands(path, size) => Ok(()),
+            Some(_) => make(),
+        }
+    };
+    let mut all = MAKING.lock();
+    drop(making);
+    if all
+        .get(path)
+        .is_some_and(|making| Arc::strong_count(making) == 1)
+    {
+        all.remove(path);
+    }
+    held
+}
+
+/// Gives the finished image `staged` its name `path`, and removes the name it was made under. An
+/// image that stands there is kept, since a VM may read it already; a file of another size than
+/// `size` was never held, and makes way.
+pub(super) fn place(staged: &Path, path: &Path, size: u64) -> Result<()> {
+    let link = || match fs::hard_link(staged, path) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(stands(path, size)),
+        linked => linked.map(|()| true),
+    };
+    let placed = link().and_then(|placed| match placed {
+        true => Ok(true),
+        false => fs::remove_file(path).and_then(|()| link()),
+    });
+    let _ = fs::remove_file(staged);
+    match placed.map_err(io("place a decoded image", path))? {
+        true => Ok(()),
+        false => Err(EngineError::refused(Refusal::new(
+            RefusalCode::NodeFault,
+            format!("a file of another size stands at {}", path.display()),
+        ))),
+    }
+}
+
+/// Decodes the chain `document`, each layer a local file in `layers`, into the sparse flat image
+/// `into`. Blocks of zeros that a layer stores are left out, as those are that no layer holds.
+pub(super) fn decode_chain(
+    document: &DiskChainDocument,
+    layers: &[PathBuf],
+    into: &Path,
+) -> Result<()> {
+    let name = into.file_name().unwrap_or_default().to_string_lossy();
+    let staged = into.with_file_name(temporary_name(&name, "decode"));
+    let decoded = decode_into(document, layers, &staged);
+    if let Err(error) = decoded {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    METRICS.images_decoded_total.inc();
+    place(&staged, into, document.virtual_size)
+}
+
+/// Writes what `document` reads as to the new file `staged`.
+fn decode_into(document: &DiskChainDocument, layers: &[PathBuf], staged: &Path) -> Result<()> {
+    let sources = layers
+        .iter()
+        .map(|path| FileSource::open(path).map_err(BoxError::new))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(unread("open a layer"))?;
+    let reader = ChainReader::open(document, sources)
+        .map_err(|error| unread("open a chain")(BoxError::new(error)))?;
+    let file = fs::File::create_new(staged).map_err(io("stage a decoded image", staged))?;
+    file.set_len(document.virtual_size)
+        .map_err(io("size a decoded image", staged))?;
+    let mut scratch = ReadScratch::new();
+    let mut buffer = vec![0u8; usize::try_from(CHUNK).unwrap_or(1 << 20)];
+    for mapping in reader.view() {
+        if mapping.zeroed() {
+            continue;
+        }
+        let end = mapping
+            .end()
+            .saturating_mul(SECTOR)
+            .min(document.virtual_size);
+        let mut at = mapping.offset().saturating_mul(SECTOR);
+        while at < end {
+            let step = (end - at).min(CHUNK);
+            let piece = buffer
+                .get_mut(..usize::try_from(step).unwrap_or(0))
+                .unwrap_or_default();
+            reader
+                .read(at, piece, &mut scratch)
+                .map_err(|error| unread("read a layer")(BoxError::new(error)))?;
+            write_data(&file, piece, at).map_err(io("write a decoded image", staged))?;
+            at += step;
+        }
+    }
+    Ok(())
+}
+
+/// Writes `piece` at `at` in the new file `file`, but for its parts that hold only zeros.
+fn write_data(file: &fs::File, piece: &[u8], at: u64) -> std::io::Result<()> {
+    let zero = |part: &[u8]| ZEROS.get(..part.len()) == Some(part);
+    let mut from = 0;
+    while from < piece.len() {
+        let rest = piece.get(from..).unwrap_or_default();
+        let parts = rest.chunks(HOLE);
+        let hole: usize = parts.take_while(|part| zero(part)).map(<[u8]>::len).sum();
+        let rest = rest.get(hole..).unwrap_or_default();
+        let parts = rest.chunks(HOLE);
+        let data: usize = parts.take_while(|part| !zero(part)).map(<[u8]>::len).sum();
+        let offset = at + u64::try_from(from + hole).unwrap_or(0);
+        file.write_all_at(rest.get(..data).unwrap_or_default(), offset)?;
+        from += hole + data;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "decoded.test.rs"]
+mod tests;

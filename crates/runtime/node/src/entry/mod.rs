@@ -13,6 +13,7 @@ pub(crate) mod condemn;
 pub(crate) mod create;
 pub(crate) mod custody;
 mod death;
+mod decoded;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;

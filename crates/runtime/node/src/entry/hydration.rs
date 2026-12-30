@@ -673,8 +673,6 @@ impl<D: Driver + 'static> Engine<D> {
         object: &agentrun_artifact_format::SizedObject,
         key: &str,
     ) -> std::result::Result<agentrun_artifact_format::ImageReads, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static FETCHES: AtomicU64 = AtomicU64::new(0);
         let core = &self.core;
         let ObjectName::Content(digest) = object.name else {
             return Err("the document is not named by its content".to_owned());
@@ -686,11 +684,9 @@ impl<D: Driver + 'static> Engine<D> {
         let bytes = match std::fs::read(store.object_path(&object.name)) {
             Ok(bytes) => bytes,
             Err(_) => {
-                let staging = core.settings.data_dir.join("decoded").join(format!(
-                    ".image-reads.{}.{}.tmp",
-                    std::process::id(),
-                    FETCHES.fetch_add(1, Ordering::Relaxed)
-                ));
+                let staging = core.settings.data_dir.join("decoded").join(
+                    agentrun_chains::names::temporary_name("image-reads", "document"),
+                );
                 let deadline = u64::try_from(core.now_ms()).unwrap_or(0) + 60_000;
                 let fetched = std::fs::create_dir_all(&staging)
                     .map_err(|error| error.to_string())

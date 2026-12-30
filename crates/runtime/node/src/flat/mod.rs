@@ -106,4 +106,4 @@ impl MappedImage {
 
 #[cfg(test)]
 #[path = "fixture.test.rs"]
-mod fixture;
+pub(crate) mod fixture;

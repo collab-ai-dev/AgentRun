@@ -3825,11 +3825,11 @@ impl FakeDisk {
         *self.0.lock() = Some(crate::flat::DiskReading { size, available });
     }
 
-    /// The filesystem of `dir` reads `used` of 1,000,000 bytes.
+    /// The filesystem of `dir` reads `used` of 1,000,000 MiB.
     pub fn set_at(&self, dir: &std::path::Path, used: u64) {
         let reading = crate::flat::DiskReading {
-            size: 1_000_000,
-            available: 1_000_000 - used.min(1_000_000),
+            size: 1_000_000 << 20,
+            available: (1_000_000 - used.min(1_000_000)) << 20,
         };
         let mut at = self.1.lock();
         at.retain(|(of, _)| of != dir);

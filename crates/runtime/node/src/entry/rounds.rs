@@ -587,6 +587,17 @@ fn unsupported(error: &agentrun_vmm_driver::DriverError) -> bool {
     matches!(error, agentrun_vmm_driver::DriverError::Unsupported { .. })
 }
 
+/// Gives the rounds of a move back whose stop does not come: the guest runs on with every page
+/// that they took in its written set again.
+pub(crate) fn stop_does_not_come<D: Driver + 'static>(
+    core: &Core<D>,
+    run: &PauseRun,
+    live: &LiveVm<D::Vm>,
+) {
+    let dir = rounds_dir(&run.directory);
+    let _ = give_back(core, live, run.id(), &dir, RoundsOutcome::None);
+}
+
 /// Gives every round back, so the stop captures every page, and removes the rounds; answers
 /// `then`, or a refusal where the VMM did not take them back.
 fn give_back<D: Driver + 'static>(

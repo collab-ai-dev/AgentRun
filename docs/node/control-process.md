@@ -262,8 +262,10 @@ whose guest had written a few GiB on a node with room to spare): the ceiling is 
 `held` being what every running job holds, counted whole since it may not be written yet, plus the job's new bytes.
 
 A **foreground** job (a seal, a publication's cut) waits for room until its deadline, and while one waits no background job
-is admitted, so the room a running job gives back goes to the caller; with no job running it is answered at once, since
-nothing could give room back. A **background** job is admitted only where there is room now and no foreground job waits;
+is admitted, so the room a running job gives back goes to the caller; with no job and no capture running it is answered at once, since
+nothing could give room back. A **capture** (a pause) holds its bytes in the same ledger before it stops its guest, on every
+filesystem it writes to or on none, and against `capacity.disk.refuse_above`: a capture frees a guest's memory and cannot
+wait for a job to end ([node/disks/roots.md](disks/roots.md#the-pause-reservation)). A **background** job is admitted only where there is room now and no foreground job waits;
 otherwise it is refused as capacity and its owner tries again, woken by a release. The ledger bounds bytes outstanding only: it
 isolates no CPU, disk queue or network bandwidth, which is a qualification measurement, not a property of a counter.
 

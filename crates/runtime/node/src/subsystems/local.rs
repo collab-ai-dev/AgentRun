@@ -41,13 +41,14 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agentrun_chains::capture::{fold_and_index, link_base_into};
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, served_by_seal};
 use agentrun_chains::index::{build_owners, write_index};
-use agentrun_chains::names::{image_name, memory_fold_name, newest_writer_name, sealed_name};
+use agentrun_chains::names::{
+    image_name, memory_fold_name, newest_writer_name, sealed_name, temporary_name,
+};
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
     ChainError, DataDirectory, DeltaRoot, DiskChain, FoldPolicy, FoldWindow, Hold, Rebase, Shards,
@@ -69,8 +70,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    BootVersions, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate,
-    RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
+    BootVersions, ChainWrites, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage,
+    ResolvedTemplate, RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly,
+    TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
@@ -81,6 +83,10 @@ use crate::subsystems::served::ServedRuns;
 pub const MEMORY_WRITER: &str = "memory.cow";
 /// The name of a layered guest's memory base in its chain directory and in a checkpoint.
 pub const MEMORY_BASE: &str = "memory.base";
+
+/// What a seal of a disk writes besides its map: the header, the checksums and the index of the
+/// hold.
+const SEAL_BYTES: u64 = 1 << 20;
 
 /// What the local assembly is built with.
 #[derive(Clone, Debug)]
@@ -707,9 +713,6 @@ fn invalid(what: impl Into<String>) -> BoxError {
     boxed(EngineError::invalid(what))
 }
 
-/// Distinguishes the import directories of one process.
-static IMPORTS: AtomicU64 = AtomicU64::new(0);
-
 fn import_error(what: &'static str) -> impl FnOnce(BoxError) -> BoxError {
     move |error| {
         boxed(EngineError::Subsystem {
@@ -927,19 +930,14 @@ fn remove_stale_run(path: &Path) -> Result<(), BoxError> {
 /// it never write one file, and the first one placed is kept: a base a VM already uses is never
 /// replaced. A file of another size at the name is refused, not used.
 fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
-    static STAGED: AtomicU64 = AtomicU64::new(0);
     let dir = data_dir.join("decoded");
     fs::create_dir_all(&dir).map_err(io_error("create the decoded store", &dir))?;
     let path = dir.join(format!("holes-{size}.img"));
     if fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
         return Ok(path);
     }
-    let staged = dir.join(format!(
-        ".holes-{size}.{}.{}.tmp",
-        std::process::id(),
-        STAGED.fetch_add(1, Ordering::Relaxed)
-    ));
-    let made = fs::File::create(&staged)
+    let staged = dir.join(temporary_name(&format!("holes-{size}"), "base"));
+    let made = fs::File::create_new(&staged)
         .and_then(|file| file.set_len(size))
         .and_then(|()| fs::hard_link(&staged, &path));
     let _ = fs::remove_file(&staged);
@@ -1113,11 +1111,10 @@ impl LocalAssembly {
             .settings
             .templates_dir
             .join(record_name(&record.reference));
-        let staged = self.settings.templates_dir.join(format!(
-            ".{}.{}.tmp",
-            record_name(&record.reference),
-            std::process::id()
-        ));
+        let staged = self
+            .settings
+            .templates_dir
+            .join(temporary_name(&record_name(&record.reference), "record"));
         let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a template record",
@@ -3132,11 +3129,7 @@ impl LocalAssembly {
             None => (holes(shard, size)?, 0),
         };
         // 2. The delta of the layers above the image, staged in the delta root's `merging/`.
-        let staging = root.merging().join(format!(
-            ".import.{}.{}.tmp",
-            std::process::id(),
-            IMPORTS.fetch_add(1, Ordering::Relaxed)
-        ));
+        let staging = root.merging().join(temporary_name("import", "delta"));
         fs::create_dir_all(&staging).map_err(io_error("stage an import", &staging))?;
         let imported = self.import_delta(&staging, &head, drive, &image, disk, below);
         let held = imported.and_then(|()| {
@@ -3670,6 +3663,62 @@ impl StartAssembly for LocalAssembly {
         }
     }
 
+    fn chain_writes(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<ChainWrites, BoxError> {
+        let dir = self.run_dir(sandbox, generation);
+        let memory = dir.join(MEMORY_WRITER);
+        let mut writes = ChainWrites {
+            memory: fs::symlink_metadata(&memory).is_ok().then_some(memory),
+            image: Some(self.settings.memory_file.clone()),
+            ..ChainWrites::default()
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(writes),
+            Err(error) => return Err(io_error("list a run's chain directory", &dir)(error)),
+        };
+        let vm = VmDir::at(&dir);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let attached = name.to_str().and_then(|name| name.strip_prefix('d'));
+            let Some(index) = attached.and_then(|index| index.parse::<u32>().ok()) else {
+                continue;
+            };
+            let drive = drive_of(&vm, index);
+            // A disk that is attached with no chain is a device, or it is read alone.
+            let Ok(writer) = drive.writer_name() else {
+                continue;
+            };
+            let chain = match DiskChain::from_writer(&dir, &writer) {
+                Ok(chain) => chain,
+                // Sealed by a capture that a restart left: the disk keeps no writer to seal.
+                Err(_) if is_sealed(&dir.join(&writer)).unwrap_or(false) => continue,
+                Err(error) => return Err(chain_error("read a run's chain")(error)),
+            };
+            let bytes = |name: &str| {
+                fs::metadata(dir.join(name)).map_or(0, |meta| {
+                    std::os::unix::fs::MetadataExt::blocks(&meta) * 512
+                })
+            };
+            let sealed = chain.sealed().iter();
+            let deltas: Vec<(u8, u64)> = std::iter::once((0, bytes(&writer)))
+                .chain(sealed.map(|delta| (delta.level(), bytes(&delta.name))))
+                .collect();
+            let map = chain.size().div_ceil(agentrun_cow::delta::BLOCK);
+            writes.seals = writes.seals.saturating_add(map + SEAL_BYTES);
+            writes.folds = writes
+                .folds
+                .saturating_add(self.settings.fold.bound(&deltas));
+        }
+        if writes.seals > 0 || writes.memory.is_some() {
+            writes.dir = Some(dir);
+        }
+        Ok(writes)
+    }
+
     fn serves_remote(&self) -> bool {
         self.served.as_ref().is_some_and(ServedRuns::serves)
     }
@@ -3934,7 +3983,7 @@ impl StartAssembly for LocalAssembly {
         fs::create_dir_all(&dir).map_err(io_error("create the template heads directory", &dir))?;
         let name = record_name(&template.reference);
         let path = dir.join(&name);
-        let staged = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let staged = dir.join(temporary_name(&name, "head"));
         let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a template's head record",

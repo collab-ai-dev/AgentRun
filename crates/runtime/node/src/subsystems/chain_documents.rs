@@ -15,9 +15,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_artifact_format::{DiskChainDocument, Frozen};
+use agentrun_chains::names::temporary_name;
 use agentrun_identity::ObjectDigest;
 
 use crate::error::{EngineError, Result};
@@ -27,9 +27,6 @@ pub const CHAIN_DOCUMENTS: &str = "chain-documents";
 
 /// The extension of a decoded image, named by its assembly.
 const DECODED_EXTENSION: &str = ".img";
-
-/// Distinguishes the staged entries of one process.
-static STAGED: AtomicU64 = AtomicU64::new(0);
 
 /// The text of an assembly digest's 32 bytes: `sha256:` and 64 hexadecimal digits.
 pub fn assembly_text(assembly: &[u8; 32]) -> String {
@@ -98,11 +95,7 @@ pub fn record(data_dir: &Path, bytes: &[u8]) -> Result<[u8; 32]> {
     };
     let dir = data_dir.join(CHAIN_DOCUMENTS);
     fs::create_dir_all(&dir).map_err(io("create the map of chain documents", &dir))?;
-    let staged = dir.join(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        STAGED.fetch_add(1, Ordering::Relaxed)
-    ));
+    let staged = dir.join(temporary_name("document", "told"));
     let written = fs::write(&staged, document.bytes()).and_then(|()| fs::rename(&staged, &path));
     if let Err(error) = written {
         let _ = fs::remove_file(&staged);

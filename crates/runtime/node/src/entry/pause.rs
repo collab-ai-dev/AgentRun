@@ -10,7 +10,7 @@
 //! step that fails gives it its pages and disks back and it runs on ([`take_back`]). Once it is
 //! recorded the checkpoint is the sandbox, and no failure ends the row.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use agentrun_mounts::CaptureKind;
 use agentrun_node_store::{
     NodeState, OperationDraft, OperationPhase, SandboxEntry, SnapshotRecord, WriterUse,
 };
-use agentrun_vmm_driver::{Capture, CaptureRequest, Driver};
+use agentrun_vmm_driver::{Capture, CaptureRequest, Driver, MemoryForm};
 use snafu::ResultExt;
 
 use crate::engine::{
@@ -36,8 +36,12 @@ use crate::entry::{
 };
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
+use crate::ledger::{Reserved, Writes};
 use crate::metrics::METRICS;
 use crate::subsystems::{Cut, GuestTarget, HookOutcome, HookPoint};
+
+/// The room for the VMM's state, the manifest and the other small files of a checkpoint.
+const SMALL_FILES: u64 = 64 << 20;
 
 /// A pause to run: what its journal entry keeps.
 #[derive(Clone, Debug)]
@@ -88,7 +92,7 @@ impl PauseRun {
         }
     }
 
-    fn id(&self) -> OperationId {
+    pub(crate) fn id(&self) -> OperationId {
         self.operation.operation_id
     }
 }
@@ -380,6 +384,156 @@ pub(crate) fn source_resumed<D: Driver + 'static>(
     }
 }
 
+/// A pause that ends before anything of its guest is closed: the guest runs on and its application
+/// is told, and the operation ends with `record`, not applied.
+fn never_stopped<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &Arc<SandboxEntry>,
+    run: &PauseRun,
+    live: LiveVm<D::Vm>,
+    target: &GuestTarget,
+    record: &ErrorRecord,
+) -> Result<()> {
+    let sandbox = entry.sandbox_id;
+    core.live.file(sandbox, live);
+    let mut running = entry.to_draft();
+    running.state = NodeState::Running;
+    let record = failed(
+        &run.operation,
+        Disposition::NotApplied,
+        record,
+        core.now_ms(),
+    )?;
+    core.commit(
+        &run.id(),
+        WriterUse::Step,
+        sandbox,
+        Some(running),
+        &[record],
+        None,
+    )?;
+    source_resumed(core, entry, target, run.id());
+    Ok(())
+}
+
+/// What a pause holds of the node's disks from before its guest stops until its row is written.
+pub(crate) struct Room<'a> {
+    reserved: Reserved<'a>,
+    /// The guest's memory in bytes, and the file that takes it; none for a pause of the disks
+    /// alone.
+    memory: Option<(u64, MemoryFile)>,
+}
+
+/// The file that a capture writes the guest's memory to.
+enum MemoryFile {
+    /// The writer of its chain, open since before the capture, which gives it another name.
+    Layer(std::fs::File),
+    /// An image of this name in the checkpoint.
+    Image(String),
+}
+
+impl MemoryFile {
+    /// The bytes that it takes on its filesystem, of a capture whose checkpoint is `checkpoint`.
+    fn bytes(&self, checkpoint: &Path) -> Option<u64> {
+        let meta = match self {
+            MemoryFile::Layer(layer) => layer.metadata(),
+            MemoryFile::Image(name) => std::fs::metadata(checkpoint.join(name)),
+        };
+        Some(std::os::unix::fs::MetadataExt::blocks(&meta.ok()?) * 512)
+    }
+}
+
+impl Room<'_> {
+    /// The pause placed and recorded its checkpoint: its memory and its folds are in what each
+    /// filesystem counts as used, and only small files come after them.
+    fn written(&mut self, checkpoint: &Path) {
+        self.reserved.written();
+        let Some((held, file)) = &self.memory else {
+            return;
+        };
+        let Some(written) = file.bytes(checkpoint) else {
+            return;
+        };
+        METRICS.pause_memory_reserved_bytes_total.add(*held);
+        METRICS.pause_memory_written_bytes_total.add(written);
+        if let Some(permille) = written.saturating_mul(1_000).checked_div(*held) {
+            METRICS.pause_memory_written_permille.observe(permille);
+        }
+    }
+}
+
+/// Holds what the pause `run` of the running guest of `entry` may write, on every filesystem at
+/// once or on none: the guest's memory once, where its driver writes it, the maps of its disks
+/// and the folds of the hold, and room for the small files. Where one has no room, the idle
+/// memory images on it make way; the pause is refused where that is not enough.
+fn reserve_room<'a, D: Driver + 'static>(
+    core: &'a Core<D>,
+    entry: &SandboxEntry,
+    run: &PauseRun,
+    generation: agentrun_identity::ExecutionGeneration,
+) -> Result<Room<'a>> {
+    let sandbox = entry.sandbox_id;
+    let chains = core
+        .assembly
+        .chain_writes(sandbox, generation)
+        .map_err(|error| Core::<D>::subsystem("assembly", "measure a run's chains", error))?;
+    let memory = if run.filesystem_only() {
+        0
+    } else {
+        entry.record.size.mem_mib() << 20
+    };
+    let layered = core.assembly.memory_form(sandbox, generation) == MemoryForm::Layered;
+    let mut writes = vec![Writes {
+        dir: run.directory.clone(),
+        bytes: SMALL_FILES + if layered { 0 } else { memory },
+        rest: SMALL_FILES,
+    }];
+    if let Some(dir) = chains.dir {
+        writes.push(Writes {
+            dir,
+            bytes: chains.seals + chains.folds + if layered { memory } else { 0 },
+            rest: 0,
+        });
+    }
+    let reserved = core.ledger.reserve(&writes).or_else(|short| {
+        for short in &short {
+            let evicted = core.flat.evict(short.device, short.missing);
+            tracing::info!(%sandbox, dir = %short.dir.display(), missing = short.missing, evicted = evicted.bytes,
+                "a pause has no room on a disk; idle memory images make way");
+        }
+        core.ledger.reserve(&writes)
+    });
+    match reserved {
+        Ok(reserved) => {
+            let file = if layered {
+                let writer = chains.memory.as_deref();
+                let writer = writer.and_then(|writer| std::fs::File::open(writer).ok());
+                writer.map(MemoryFile::Layer)
+            } else {
+                chains.image.map(MemoryFile::Image)
+            };
+            Ok(Room {
+                reserved,
+                memory: file.filter(|_| memory > 0).map(|file| (memory, file)),
+            })
+        }
+        Err(short) => {
+            METRICS.pauses_without_room_total.inc();
+            let first = short.into_iter().next();
+            let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+            Err(EngineError::NoRoom {
+                what: "a pause",
+                dir: first
+                    .as_ref()
+                    .map_or_else(String::new, |short| short.dir.display().to_string()),
+                asked_mib: first.as_ref().map_or(0, |short| mib(short.asked)),
+                missing_mib: first.as_ref().map_or(0, |short| mib(short.missing)),
+                location: snafu::location!(),
+            })
+        }
+    }
+}
+
 /// Steps 8 to 14 of a pause of a row that is `running` (or `pausing`, where recovery runs the
 /// pause again), under the caller's lock. Answers the paused row.
 pub(crate) fn run_pause<D: Driver + 'static>(
@@ -404,29 +558,12 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         disks_alone_at_expiry,
     }) = before_checkpoint(core, entry, &target, operation, bound)
     {
-        core.live.file(sandbox, live);
-        let error = ErrorRecord::new(
+        let record = ErrorRecord::new(
             InternalCode::Conflict,
             format!("the guest's before_checkpoint hook aborted: {reason}"),
             false,
         );
-        let mut running = entry.to_draft();
-        running.state = NodeState::Running;
-        let record = failed(
-            &run.operation,
-            Disposition::NotApplied,
-            &error,
-            core.now_ms(),
-        )?;
-        core.commit(
-            &operation,
-            WriterUse::Step,
-            sandbox,
-            Some(running),
-            &[record],
-            None,
-        )?;
-        source_resumed(core, entry, &target, operation);
+        never_stopped(core, entry, run, live, &target, &record)?;
         return Err(EngineError::HookAborted {
             sandbox,
             reason,
@@ -455,29 +592,35 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         }
         _ => None,
     } {
-        core.live.file(sandbox, live);
-        let error = ErrorRecord::new(InternalCode::Conflict, reason.clone(), false);
-        let mut running = entry.to_draft();
-        running.state = NodeState::Running;
-        let record = failed(
-            &run.operation,
-            Disposition::NotApplied,
-            &error,
-            core.now_ms(),
-        )?;
-        core.commit(
-            &operation,
-            WriterUse::Step,
-            sandbox,
-            Some(running),
-            &[record],
-            None,
-        )?;
-        source_resumed(core, entry, &target, operation);
+        let record = ErrorRecord::new(InternalCode::Conflict, reason.clone(), false);
+        never_stopped(core, entry, run, live, &target, &record)?;
         crate::entry::handoff::tell_rounds_failure(core, entry, run, failure);
         return NotCapturableSnafu { sandbox, reason }.fail();
     }
     let after_rounds = matches!(rounds, crate::entry::rounds::RoundsOutcome::Taken { .. });
+
+    // The room for all that the pause writes, held while its guest still runs: a disk that fills
+    // under a stopped guest costs it a stop for nothing.
+    let mut room = match reserve_room(core, entry, run, live.generation) {
+        Ok(room) => room,
+        Err(error) => {
+            if after_rounds {
+                crate::entry::rounds::stop_does_not_come(core, run, &live);
+            }
+            let error = if entry.state == NodeState::Pausing {
+                // A restart runs a pause again whose network and mounts were closed before it.
+                let error = runs_on(core, entry, &run.operation, live, error)?;
+                source_resumed(core, entry, &target, operation);
+                error
+            } else {
+                let record = ErrorRecord::of(&error);
+                never_stopped(core, entry, run, live, &target, &record)?;
+                error
+            };
+            crate::entry::handoff::tell_rounds_failure(core, entry, run, "source_failed");
+            return Err(error);
+        }
+    };
 
     // Step 9: `pausing`, the operation checkpointing. A pause of the disks alone records the
     // guest's environment in the boot record its cold boot applies.
@@ -576,6 +719,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
             run,
             live,
             &target,
+            &mut room,
         );
     }
     if let Err(error) = prepare_staging(&run.staging) {
@@ -585,7 +729,14 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     let backend = live.backend_id;
     let generation = live.generation;
     if run.handoff.as_ref().is_some_and(|handoff| handoff.running) {
-        return crate::entry::handoff::hold_at_stop(core, &pausing, &checkpointing, run, live);
+        return crate::entry::handoff::hold_at_stop(
+            core,
+            &pausing,
+            &checkpointing,
+            run,
+            live,
+            &mut room,
+        );
     }
     // A VMM that dies meanwhile keeps its layout until the seal took the disks.
     let _release = core.hold_release(backend);
@@ -619,7 +770,15 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         }
     };
     kp::kp_p3(&operation);
-    seal_and_end(core, &pausing, &checkpointing, run, live, capture)
+    seal_and_end(
+        core,
+        &pausing,
+        &checkpointing,
+        run,
+        live,
+        capture,
+        &mut room,
+    )
 }
 
 /// Steps 12 to 14 of a pause whose VM is stopped with its capture staged: the checkpoint placed,
@@ -632,6 +791,7 @@ pub(crate) fn seal_and_end<D: Driver + 'static>(
     run: &PauseRun,
     live: LiveVm<D::Vm>,
     mut capture: Capture,
+    room: &mut Room<'_>,
 ) -> Result<Arc<SandboxEntry>> {
     capture.dir = run.directory.clone();
     capture.drops_scratch = run.drops_scratch();
@@ -639,7 +799,7 @@ pub(crate) fn seal_and_end<D: Driver + 'static>(
         capture,
         directory: run.directory.clone(),
     };
-    let recorded = match place_and_record(core, pausing, run, &captured) {
+    let recorded = match place_and_record(core, pausing, run, &captured, room) {
         Ok(recorded) => recorded,
         Err(error) => {
             return Err(take_back(
@@ -664,9 +824,12 @@ pub(crate) fn place_and_record<D: Driver + 'static>(
     pausing: &Arc<SandboxEntry>,
     run: &PauseRun,
     captured: &Captured,
+    room: &mut Room<'_>,
 ) -> Result<Recorded> {
     place(&run.staging, &run.directory)?;
-    record_pause(core, pausing, run, captured)
+    let recorded = record_pause(core, pausing, run, captured)?;
+    room.written(&run.directory);
+    Ok(recorded)
 }
 
 /// Ends the VM of a pause whose checkpoint is recorded. Nothing undoes the pause from here: a VMM

@@ -1087,15 +1087,14 @@ fn decode_image(data_dir: &Path, dir: &Path, document: &DiskChainDocument) -> Re
     let store = data_dir.join("decoded");
     fs::create_dir_all(&store).map_err(io("create the decoded store", &store))?;
     let path = store.join(decoded_name(document));
-    let held = fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size);
-    if !held {
+    super::decoded::hold(&path, document.virtual_size, None, || {
         let layers: Vec<PathBuf> = document
             .lowers
             .iter()
             .map(|layer| dir.join(layer.name.to_string()))
             .collect();
-        super::pull::decode_chain(document, &layers, &path)?;
-    }
+        super::decoded::decode_chain(document, &layers, &path)
+    })?;
     Ok(Decoded {
         path,
         digest: document.subject,

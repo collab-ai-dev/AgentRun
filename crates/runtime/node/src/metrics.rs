@@ -462,6 +462,9 @@ pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
 ];
 
+/// 7 edges from a hundredth of what was held to all of it, in thousandths.
+pub const WRITTEN_PERMILLE_EDGES: [f64; 7] = [10.0, 50.0, 100.0, 250.0, 500.0, 750.0, 1_000.0];
+
 /// 9 edges from 256 bytes to the frame bound of 4 MiB.
 pub const REPORT_BYTES_EDGES: [f64; 9] = [
     256.0,
@@ -669,12 +672,24 @@ pub struct EngineMetrics {
     pub envd_routes_closed: Gauge,
     /// How long the longest of them has been closed, as this process saw it.
     pub envd_route_closed_oldest_seconds: Gauge,
+    /// Flat images made of a template's layers: one for each image, however many starts wait.
+    pub images_decoded_total: Counter,
     /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
     /// in time, or had no answer.
     pub capture_steps_unfinished_total: Counter,
     /// Pauses whose checkpoint was not recorded: their guests were given their pages and disks
     /// back.
     pub pauses_taken_back_total: Counter,
+    /// The bytes of guest memory that pauses held on the node's disks before they stopped their
+    /// guests: each guest's whole memory.
+    pub pause_memory_reserved_bytes_total: Counter,
+    /// The bytes of guest memory that those pauses wrote.
+    pub pause_memory_written_bytes_total: Counter,
+    /// What each of them wrote of the memory it held, in thousandths.
+    #[metric(buckets = WRITTEN_PERMILLE_EDGES)]
+    pub pause_memory_written_permille: Histogram<7>,
+    /// Pauses refused with their guests running, since a disk had no room for what they may write.
+    pub pauses_without_room_total: Counter,
     /// Own pauses that failed and wait for a retry.
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.

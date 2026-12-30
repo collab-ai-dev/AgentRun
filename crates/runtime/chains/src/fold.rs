@@ -101,6 +101,21 @@ impl FoldPolicy {
         }
         windows
     }
+
+    /// The most bytes that the folds of [`FoldPolicy::plan`] write for a chain whose deltas have
+    /// these levels and hold these bytes on the disk, newest first: a fold holds at most what the
+    /// deltas that it takes hold together, and a later fold may take it in again.
+    pub fn bound(&self, deltas: &[(u8, u64)]) -> u64 {
+        let (levels, mut bytes): (Vec<u8>, Vec<u64>) = deltas.iter().copied().unzip();
+        let mut written = 0u64;
+        for FoldWindow { newest, oldest } in self.plan(&levels) {
+            let taken = bytes.iter().skip(newest).take(oldest - newest + 1);
+            let fold = taken.fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
+            written = written.saturating_add(fold);
+            bytes.splice(newest..=oldest, [fold]);
+        }
+        written
+    }
 }
 
 /// The level of a fold whose highest delta has `highest`: one more, and never an import's unless

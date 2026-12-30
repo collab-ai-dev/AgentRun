@@ -176,6 +176,12 @@ pub fn claim_caches(configuration: &NodeConfiguration, boot: &str) -> Result<()>
                 "a cache of another boot of the host is discarded: its files are made again"
             );
         }
+        // What a stop of this process left half made. Nothing makes a file here yet.
+        let left = agentrun_chains::recovery::sweep_temporaries(dir)
+            .map_err(boxed("remove what was left half made in a cache"))?;
+        if !left.is_empty() {
+            tracing::info!(dir = %dir.display(), files = left.len(), "files left half made in a cache are removed");
+        }
     }
     // The version stores of each delta root: one that another boot filled is not listed, sent
     // or started from.

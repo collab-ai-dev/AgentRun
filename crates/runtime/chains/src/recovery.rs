@@ -132,13 +132,13 @@ pub fn sweep_pins(root: &DeltaRoot) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// Removes the temporary names in `dir` (an index write, a symlink, a device record that a crash
-/// cut short); the names they would have replaced stand.
+/// Removes the temporary names in `dir` (an index write, a symlink, a device record, a directory
+/// of fetched objects that a crash cut short); the names they would have replaced stand.
 pub fn sweep_temporaries(dir: &Path) -> Result<Vec<String>> {
     let mut removed = Vec::new();
     for name in names(dir)? {
         if is_temporary(&name) {
-            remove_name(&dir.join(&name))?;
+            remove_any(&dir.join(&name))?;
             removed.push(name);
         }
     }

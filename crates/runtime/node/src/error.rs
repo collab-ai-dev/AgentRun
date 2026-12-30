@@ -320,6 +320,19 @@ pub enum EngineError {
     },
 
     #[snafu(display(
+        "{what} is refused: it may write {asked_mib} MiB on the filesystem of {dir}, which is \
+         {missing_mib} MiB short of that under its refusal watermark capacity.disk.refuse_above"
+    ))]
+    NoRoom {
+        what: &'static str,
+        dir: String,
+        asked_mib: u64,
+        missing_mib: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "{what} is refused: its data directory {shard} is on a filesystem {used_percent} % used, \
          above its refusal watermark capacity.disk.refuse_above ({refuse_percent} %)"
     ))]
@@ -604,7 +617,7 @@ impl ErrorExt for EngineError {
                 }
             }
             EngineError::WarmNotReady { .. } => I::WarmNotReady,
-            EngineError::DiskFull { .. } => I::DiskFull,
+            EngineError::DiskFull { .. } | EngineError::NoRoom { .. } => I::DiskFull,
             EngineError::RootFull { .. } => I::RootFull,
             // No wire code names a launch over two data directories: a conflict of its files.
             EngineError::SplitRoots { .. } => I::Conflict,

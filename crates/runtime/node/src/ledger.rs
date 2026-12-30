@@ -16,14 +16,19 @@
 //! plus the job's new bytes. A filesystem that cannot be measured admits every job.
 //!
 //! A **foreground** job waits for room until its deadline, and while one waits no background job
-//! is admitted, so the room a running job gives back goes to it; with no job running it is
+//! is admitted, so the room a running job gives back goes to it; with nothing running it is
 //! answered at once, since nothing could give room back. A **background** job is admitted only
 //! where there is room now and no foreground job waits; otherwise it is refused and its owner
 //! tries again.
+//!
+//! A **capture** holds what it is about to write before it stops its guest
+//! ([`MaintenanceLedger::reserve`]), on every filesystem it writes to or on none. Captures and
+//! jobs hold their bytes in one table, so that no two of them count on the same free bytes, but a
+//! capture has room up to `capacity.disk.refuse_above`, as whatever else the node was asked for.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -65,6 +70,30 @@ impl std::fmt::Display for Refused {
     }
 }
 
+/// What a capture is about to write in one directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Writes {
+    /// The directory.
+    pub dir: PathBuf,
+    /// The most bytes that it writes there.
+    pub bytes: u64,
+    /// Of those, what it may still write once it has written its large files.
+    pub rest: u64,
+}
+
+/// A filesystem that has no room for a capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Short {
+    /// The filesystem's device.
+    pub device: u64,
+    /// The directory of the capture on it.
+    pub dir: PathBuf,
+    /// What the capture asked for there.
+    pub asked: u64,
+    /// The bytes that are missing.
+    pub missing: u64,
+}
+
 #[derive(Debug)]
 struct Pin {
     device: u64,
@@ -80,6 +109,8 @@ struct State {
     pins: AHashMap<String, Pin>,
     running: usize,
     waiting: usize,
+    /// The captures that hold bytes in `held`.
+    captures: usize,
 }
 
 impl State {
@@ -199,10 +230,53 @@ impl Drop for Charge<'_> {
     }
 }
 
+/// The bytes of a capture under way, by filesystem: given back when it drops.
+#[derive(Debug)]
+pub struct Reserved<'a> {
+    ledger: &'a MaintenanceLedger,
+    /// The device, what is held on it, and what of that stays once the large files are written.
+    held: Vec<(u64, u64, u64)>,
+}
+
+impl Reserved<'_> {
+    /// All the bytes held.
+    #[cfg(test)]
+    pub fn bytes(&self) -> u64 {
+        self.held.iter().map(|(_, bytes, _)| bytes).sum()
+    }
+
+    /// The capture has written its large files, which each filesystem counts as used from now
+    /// on: only the room for the small ones after them stays held.
+    pub fn written(&mut self) {
+        {
+            let mut state = self.ledger.state.lock();
+            for (device, bytes, rest) in &mut self.held {
+                state.give_back(*device, bytes.saturating_sub(*rest));
+                *bytes = (*bytes).min(*rest);
+            }
+        }
+        self.ledger.released.notify_all();
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.ledger.state.lock();
+            for (device, bytes, _) in &self.held {
+                state.give_back(*device, *bytes);
+            }
+            state.captures = state.captures.saturating_sub(1);
+        }
+        self.ledger.released.notify_all();
+    }
+}
+
 /// The node's maintenance ledger.
 pub struct MaintenanceLedger {
     meter: Arc<dyn DiskMeter>,
     marks: DiskWatermarks,
+    refuse_above_ppm: u64,
     state: Mutex<State>,
     released: Condvar,
 }
@@ -217,14 +291,65 @@ impl std::fmt::Debug for MaintenanceLedger {
 }
 
 impl MaintenanceLedger {
-    /// A ledger that reads each job's room with `meter` against `marks`.
-    pub fn new(meter: Arc<dyn DiskMeter>, marks: DiskWatermarks) -> Self {
+    /// A ledger that reads each job's room with `meter` against `marks`, and each capture's
+    /// against `refuse_above_ppm`.
+    pub fn new(meter: Arc<dyn DiskMeter>, marks: DiskWatermarks, refuse_above_ppm: u64) -> Self {
         MaintenanceLedger {
             meter,
             marks,
+            refuse_above_ppm,
             state: Mutex::new(State::default()),
             released: Condvar::new(),
         }
+    }
+
+    /// Holds what a capture is about to write, on all its filesystems or, where one has no room,
+    /// on none: answers each that is short then. Each filesystem is measured here, under the
+    /// table's lock, so that of two captures that fit alone and not together one is refused. A
+    /// filesystem that cannot be measured has room.
+    pub fn reserve(&self, writes: &[Writes]) -> Result<Reserved<'_>, Vec<Short>> {
+        let mut needs: Vec<(Short, u64)> = Vec::with_capacity(writes.len());
+        for one in writes {
+            let device = device_of(&one.dir);
+            match needs.iter_mut().find(|(need, _)| need.device == device) {
+                Some((need, rest)) => {
+                    need.asked = need.asked.saturating_add(one.bytes);
+                    *rest = rest.saturating_add(one.rest);
+                }
+                None => needs.push((
+                    Short {
+                        device,
+                        dir: standing(&one.dir).to_path_buf(),
+                        asked: one.bytes,
+                        missing: 0,
+                    },
+                    one.rest,
+                )),
+            }
+        }
+        let mut state = self.state.lock();
+        for (need, _) in &mut needs {
+            let held = state.held_on(need.device).saturating_add(need.asked);
+            need.missing = self.meter.measure(&need.dir).map_or(0, |reading| {
+                let ceiling = share(reading.size, self.refuse_above_ppm);
+                let over = reading.used().saturating_add(held).saturating_sub(ceiling);
+                over.max(held.saturating_sub(reading.available))
+            });
+        }
+        if needs.iter().any(|(need, _)| need.missing > 0) {
+            drop(state);
+            let short = needs.into_iter().map(|(need, _)| need);
+            return Err(short.filter(|need| need.missing > 0).collect());
+        }
+        let mut held = Vec::with_capacity(needs.len());
+        for (need, rest) in needs {
+            let bytes = state.held.entry(need.device).or_insert(0);
+            *bytes = bytes.saturating_add(need.asked);
+            held.push((need.device, need.asked, rest));
+        }
+        state.captures += 1;
+        drop(state);
+        Ok(Reserved { ledger: self, held })
     }
 
     /// Admits a background job writing under `dir` where its filesystem has room now and no
@@ -272,8 +397,8 @@ impl MaintenanceLedger {
         }
     }
 
-    /// Admits a foreground job writing under `dir`, waiting for room until `deadline`; with no
-    /// job running, it is answered at once.
+    /// Admits a foreground job writing under `dir`, waiting for room until `deadline`; with
+    /// nothing running, it is answered at once.
     pub fn foreground(
         &self,
         dir: &Path,
@@ -292,7 +417,9 @@ impl MaintenanceLedger {
             ) {
                 break Ok(state.take(device, need));
             }
-            if state.running == 0 || self.released.wait_until(&mut state, deadline).timed_out() {
+            if state.running + state.captures == 0
+                || self.released.wait_until(&mut state, deadline).timed_out()
+            {
                 let reading = self.meter.measure(dir);
                 if fits(
                     reading,
@@ -344,15 +471,24 @@ pub(crate) fn fits(reading: Option<DiskReading>, held: u64, marks: DiskWatermark
     let Some(reading) = reading else {
         return true;
     };
-    let ceiling = u128::from(reading.size) * u128::from(marks.evict_above_ppm) / PPM;
-    u128::from(reading.used()) + u128::from(held) <= ceiling && reading.available >= held
+    let ceiling = share(reading.size, marks.evict_above_ppm);
+    reading.used().saturating_add(held) <= ceiling && reading.available >= held
+}
+
+/// `ppm` millionths of `size`.
+fn share(size: u64, ppm: u64) -> u64 {
+    u64::try_from(u128::from(size) * u128::from(ppm) / PPM).unwrap_or(u64::MAX)
 }
 
 /// The filesystem that holds `dir`, or would: its nearest ancestor that exists.
 fn device_of(dir: &Path) -> u64 {
-    dir.ancestors()
-        .find_map(|dir| fs::metadata(dir).ok())
-        .map_or(0, |meta| meta.dev())
+    fs::metadata(standing(dir)).map_or(0, |meta| meta.dev())
+}
+
+/// `dir`, or its nearest ancestor that exists.
+fn standing(dir: &Path) -> &Path {
+    let stands = |dir: &&Path| fs::metadata(dir).is_ok();
+    dir.ancestors().find(stands).unwrap_or(dir)
 }
 
 #[cfg(test)]

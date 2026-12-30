@@ -392,3 +392,20 @@ fn a_kept_fold_placed_part_way_or_of_another_chain_leaves_the_chain_reading_the_
     assert!(!other.exists());
     assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
 }
+
+#[test]
+fn the_folds_of_a_chain_write_at_most_what_the_deltas_they_take_hold() {
+    let policy = FoldPolicy {
+        fanin: 2,
+        hold_most: 8,
+    };
+    assert_eq!(policy.bound(&[]), 0);
+    assert_eq!(policy.bound(&[(0, 5)]), 0, "one delta folds with nothing");
+    assert_eq!(policy.bound(&[(0, 5), (1, 7)]), 0, "nor do two levels");
+    assert_eq!(policy.bound(&[(0, 5), (0, 7)]), 12);
+    // The fold of the two newest is of the third's level, and the next fold takes both.
+    assert_eq!(policy.bound(&[(0, 5), (0, 7), (1, 100)]), 12 + 112);
+    // The import at the bottom, a whole disk, is in no fold.
+    let imported = [(0, 5), (0, 7), (IMPORTED_LEVEL, 1 << 40)];
+    assert_eq!(policy.bound(&imported), 12);
+}

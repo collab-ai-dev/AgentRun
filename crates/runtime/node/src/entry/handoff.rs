@@ -43,7 +43,9 @@ use crate::engine::{Core, Engine, HandoffRecord, LiveVm};
 use crate::entry::capture::Captured;
 use crate::entry::create::mount_refusal;
 use crate::entry::going_back::WentBack;
-use crate::entry::pause::{PauseRun, capture_failed, commit_pause, place_and_record, take_back};
+use crate::entry::pause::{
+    PauseRun, Room, capture_failed, commit_pause, place_and_record, take_back,
+};
 use crate::entry::{Mutation, SandboxView, ToolkitImageRef, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
@@ -196,6 +198,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     checkpointing: &OperationDraft,
     run: &PauseRun,
     live: LiveVm<D::Vm>,
+    room: &mut Room<'_>,
 ) -> Result<Arc<SandboxEntry>> {
     let sandbox = pausing.sandbox_id;
     let operation = run.operation.operation_id;
@@ -247,7 +250,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
         capture: capture.clone(),
         directory: run.directory.clone(),
     };
-    let recorded = match owed.and_then(|()| place_and_record(core, pausing, run, &captured)) {
+    let recorded = match owed.and_then(|()| place_and_record(core, pausing, run, &captured, room)) {
         Ok(recorded) => recorded,
         Err(error) => {
             // Nothing names the capture: the guest runs on, and what the step owed goes.

@@ -448,3 +448,138 @@ fn points_of_pause(node: &FakeNode) -> Vec<Point> {
     node.engine().kill(other, mutation()).unwrap();
     points
 }
+
+// ---------------------------------------------------------------- the room of a pause
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// The memory of the test template's guest.
+const MEMORY: u64 = 2_048 * MIB;
+
+/// What the node's pauses and jobs hold on the disk of `node`, whose directories are all on one.
+fn held(node: &FakeNode) -> u64 {
+    node.engine().core.ledger.held(&node.settings.data_dir)
+}
+
+/// The bytes held at each named point of a pause of `sandbox`.
+fn held_at_points(node: &FakeNode, sandbox: SandboxId, filesystem_only: bool) -> Vec<(Point, u64)> {
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = std::rc::Rc::clone(&seen);
+    let (engine, dir) = (node.engine().clone(), node.settings.data_dir.clone());
+    hook::arm(move |point, _| {
+        if matches!(point, Point::Named(_)) {
+            sink.borrow_mut()
+                .push((point, engine.core.ledger.held(&dir)));
+        }
+        false
+    });
+    node.engine()
+        .pause(sandbox, pause_of(filesystem_only))
+        .unwrap();
+    hook::disarm();
+    seen.take()
+}
+
+#[test]
+fn a_pause_holds_its_room_before_its_guest_stops_and_the_memory_once() {
+    for (layered, filesystem_only) in [(false, false), (true, false), (false, true)] {
+        let label = format!("layered {layered}, disks alone {filesystem_only}");
+        let node = match layered {
+            false => FakeNode::local(),
+            true => FakeNode::layered(),
+        };
+        let id = node.create();
+        if layered {
+            // Its first capture is an image: the layers begin after it.
+            node.engine().pause(id, pause_of(false)).unwrap();
+            node.engine().run_chores();
+            node.engine().resume(id, mutation()).unwrap();
+        }
+        let points = held_at_points(&node, id, filesystem_only);
+        let at = |name: &'static str| {
+            let found = points
+                .iter()
+                .find(|(point, _)| *point == Point::Named(name));
+            found.unwrap_or_else(|| panic!("{label}: {points:?}")).1
+        };
+        assert_eq!(at("P1"), 0, "{label}: nothing is held yet");
+        let memory = if filesystem_only { 0 } else { MEMORY };
+        let besides = at("P2") - memory;
+        assert!(
+            (super::SMALL_FILES..super::SMALL_FILES + 64 * MIB).contains(&besides),
+            "{label}: {besides} beside the memory"
+        );
+        assert_eq!(at("P3"), at("P2"), "{label}");
+        assert_eq!(at("P4"), at("P2"), "{label}: placed, and not recorded");
+        assert_eq!(at("P5"), super::SMALL_FILES, "{label}: the rest is written");
+        assert_eq!(held(&node), 0, "{label}");
+    }
+}
+
+#[test]
+fn a_pause_that_has_no_room_beside_another_leaves_its_guest_running() {
+    for filesystem_only in [false, true] {
+        let label = format!("disks alone {filesystem_only}");
+        let node = FakeNode::local();
+        let id = node.create();
+        guest_writes(&node, id, BEFORE, 0x5a);
+        // The room up to the refusal watermark is 4.5 GiB, and another pause holds all but 32 MiB
+        // of it.
+        node.disk.set(10 * GIB, 5 * GIB);
+        let another = crate::ledger::Writes {
+            dir: node.settings.data_dir.clone(),
+            bytes: 4 * GIB + 480 * MIB,
+            rest: 0,
+        };
+        let ledger = &node.engine().core.ledger;
+        let another = ledger.reserve(&[another]).unwrap();
+        let before = held(&node);
+        let request = pause_of(filesystem_only);
+        let operation = request.mutation.operation_id;
+        let error = node.engine().pause(id, request).unwrap_err();
+        assert!(
+            matches!(error, crate::EngineError::NoRoom { .. }),
+            "{error}"
+        );
+        assert!(error.is_retryable(), "{label}: {error}");
+        assert_eq!(held(&node), before, "{label}: nothing of it stays held");
+        assert_runs_on(&node, id, &label);
+        let calls = node.host.calls();
+        assert!(
+            !calls.iter().any(|call| call.starts_with("checkpoint")),
+            "{label}: {calls:?}"
+        );
+        let shard = node.engine().store().shard_for(&id);
+        let entry = shard.journal().get(&operation).unwrap().unwrap();
+        assert_eq!(
+            entry.record.disposition,
+            Some(agentrun_error::Disposition::NotApplied),
+            "{label}"
+        );
+        drop(another);
+        pauses_and_resumes(&node, id, filesystem_only, &label);
+        assert_eq!(held(&node), 0, "{label}");
+    }
+}
+
+#[test]
+fn idle_memory_images_make_way_for_a_pause() {
+    use crate::flat::fixture::{chain, image_id, write_image};
+    let mut node = FakeNode::local();
+    let id = node.create();
+    let images = node.settings.data_dir.join("flat-memory");
+    let image = write_image(&images, image_id(7), chain("x", 1), 4);
+    node.restart();
+    node.engine().run_chores();
+    assert!(image.exists());
+    node.disk.set(10 * GIB, GIB);
+    // The disk reads as before without the image, and the pause is refused in the end.
+    let error = node.engine().pause(id, pause_of(false)).unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::NoRoom { .. }),
+        "{error}"
+    );
+    assert!(!image.exists(), "the image made way first");
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}

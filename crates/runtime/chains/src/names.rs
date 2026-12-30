@@ -10,7 +10,9 @@
 //! | `<name>.index` | The chain index of the sealed delta `<name>` |
 //! | `drive-<i>.fold.<name>` | A fold of `<name>` and the deltas below it |
 
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use snafu::ensure;
@@ -138,11 +140,16 @@ pub fn memory_fold_name(name: &str) -> String {
 /// Distinguishes the temporary names of one process.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
-/// A temporary name for `name` while it is written: `.<name>.<purpose>.<pid>.<n>.tmp`. A sweep
-/// removes the names that end in `.tmp` and start with `.`.
+/// Distinguishes the processes: drawn at random, since a process ID comes back, in a container at
+/// each start.
+static PROCESS: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(std::process::id()));
+
+/// A temporary name for `name` while it is written: `.<name>.<purpose>.<process>.<n>.tmp`. No two
+/// attempts have one name, of this process or of any before it. A sweep removes the names that
+/// end in `.tmp` and start with `.`.
 pub fn temporary_name(name: &str, purpose: &str) -> String {
     let n = TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    format!(".{name}.{purpose}.{}.{n}.tmp", std::process::id())
+    format!(".{name}.{purpose}.{:016x}.{n}.tmp", *PROCESS)
 }
 
 /// Whether `name` is a temporary name.

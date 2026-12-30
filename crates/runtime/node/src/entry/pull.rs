@@ -23,23 +23,22 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::DiskChainDocument;
+use agentrun_chains::names::temporary_name;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
-use agentrun_layer_codec::{ChainReader, ReadScratch};
-use agentrun_publication::store::FileSource;
 use agentrun_vmm_driver::Driver;
 use ahash::{AHashMap, AHashSet};
 use parking_lot::{Condvar, Mutex};
 
 use crate::engine::Engine;
 use crate::entry::capture::prepare_staging;
+use crate::entry::decoded;
 use crate::entry::registered::{PoolPin, decoded_path};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
@@ -48,12 +47,6 @@ use crate::subsystems::{RemoteFile, ResolvedTemplate, chain_documents};
 
 /// The wait a busy pull advises.
 const BUSY_RETRY_MS: u64 = 1_000;
-
-/// The bytes a decode reads and writes at once.
-const DECODE_CHUNK: u64 = 1 << 20;
-
-/// Distinguishes the staging directories of one process's pulls.
-static PULLS: AtomicU64 = AtomicU64::new(0);
 
 /// A template's disk as its registration publishes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,71 +143,6 @@ fn fault(origin: &str, detail: impl Into<String>) -> EngineError {
         Refusal::new(RefusalCode::NodeFault, detail)
             .with_subject(RefusalSubject::Origin(origin.to_owned())),
     )
-}
-
-/// Decodes the chain `document` (each layer a local file in `layers`) into a sparse flat file at
-/// `into`, written whole under a staged name and renamed.
-pub(super) fn decode_chain(
-    document: &DiskChainDocument,
-    layers: &[PathBuf],
-    into: &Path,
-) -> Result<()> {
-    let open = |what: &'static str| {
-        move |error: agentrun_error::BoxError| EngineError::Subsystem {
-            subsystem: "template decode",
-            what,
-            error,
-            location: snafu::location!(),
-        }
-    };
-    let sources = layers
-        .iter()
-        .map(|path| FileSource::open(path).map_err(agentrun_error::BoxError::new))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(open("open a layer"))?;
-    let reader = ChainReader::open(document, sources)
-        .map_err(|error| open("open a chain")(agentrun_error::BoxError::new(error)))?;
-    let staged = into.with_extension(format!("{}.tmp", std::process::id()));
-    let io = |what: &'static str, path: &Path| {
-        let path = path.to_path_buf();
-        move |error: std::io::Error| EngineError::Io {
-            what,
-            path,
-            error,
-            location: snafu::location!(),
-        }
-    };
-    let file = fs::File::create(&staged).map_err(io("stage a decoded image", &staged))?;
-    file.set_len(document.virtual_size)
-        .map_err(io("size a decoded image", &staged))?;
-    let sector = agentrun_layer_codec::SECTOR;
-    let mut scratch = ReadScratch::new();
-    let mut buffer = vec![0u8; usize::try_from(DECODE_CHUNK).unwrap_or(1 << 20)];
-    for mapping in reader.view() {
-        if mapping.zeroed() {
-            continue;
-        }
-        let start = mapping.offset().saturating_mul(sector);
-        let end = mapping
-            .end()
-            .saturating_mul(sector)
-            .min(document.virtual_size);
-        let mut at = start;
-        while at < end {
-            let step = (end - at).min(DECODE_CHUNK);
-            let piece = buffer
-                .get_mut(..usize::try_from(step).unwrap_or(0))
-                .unwrap_or_default();
-            reader
-                .read(at, piece, &mut scratch)
-                .map_err(|error| open("read a layer")(agentrun_error::BoxError::new(error)))?;
-            file.write_all_at(piece, at)
-                .map_err(io("write a decoded image", &staged))?;
-            at += step;
-        }
-    }
-    drop(file);
-    fs::rename(&staged, into).map_err(io("place a decoded image", into))
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -651,6 +579,7 @@ impl<D: Driver + 'static> Engine<D> {
                 copies: &pull.copies,
             },
             deadline_ms,
+            deadline,
         )?;
         if Instant::now() >= deadline {
             return Err(EngineError::BudgetExhausted {
@@ -680,19 +609,17 @@ struct PulledFiles<'a> {
 
 /// Holds `files` under `data`, fetched through `remote` before `deadline_ms`: the disk and each
 /// image decoded into the decoded store, each pinned file in the tools pool. A file held already
-/// is not fetched again. Answers the disk's decoded image, where it has one.
+/// is not fetched again, and one that another caller makes is waited for until `until`. Answers
+/// the disk's decoded image, where it has one.
 fn hold_files(
     remote: &dyn crate::subsystems::RemoteStore,
     data: &Path,
     files: &PulledFiles<'_>,
     deadline_ms: u64,
+    until: Instant,
 ) -> Result<Option<PathBuf>> {
     let origin = files.origin;
-    let staging = data.join("decoded").join(format!(
-        ".pull.{}.{}.tmp",
-        std::process::id(),
-        PULLS.fetch_add(1, Ordering::Relaxed)
-    ));
+    let staging = data.join("decoded").join(temporary_name("pull", "objects"));
     prepare_staging(&staging)?;
     let fetch = |fetched: &[RemoteFile]| {
         remote
@@ -704,18 +631,24 @@ fn hold_files(
             TemplateDisk::Holes => Ok(None),
             TemplateDisk::Image(image) => {
                 let path = super::remote::decoded_image(data, &image.digest);
-                if fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size) {
-                    return Ok(Some(path));
-                }
-                let mut file = image.clone();
-                file.name = "image".to_owned();
-                fetch(std::slice::from_ref(&file))?;
-                place_decoded(&staging.join("image"), &path)?;
+                decoded::hold(&path, image.size, Some(until), || {
+                    let mut file = image.clone();
+                    file.name = "image".to_owned();
+                    fetch(std::slice::from_ref(&file))?;
+                    decoded::place(&staging.join("image"), &path, image.size)
+                })?;
                 Ok(Some(path))
             }
-            TemplateDisk::Chain { document } => {
-                decode_fetched(document, files.copies, data, &staging, "root", &fetch).map(Some)
-            }
+            TemplateDisk::Chain { document } => decode_fetched(
+                document,
+                files.copies,
+                data,
+                &staging,
+                "root",
+                &fetch,
+                until,
+            )
+            .map(Some),
         }
     })();
     // Each image the VM names, then each pinned file of the tools pool.
@@ -728,6 +661,7 @@ fn hold_files(
                 &staging,
                 &format!("image-{index}"),
                 &fetch,
+                until,
             )?;
         }
         for (index, pin) in files.pool.iter().enumerate() {
@@ -752,6 +686,8 @@ pub fn hold_registered_files(
     deadline_unix_ms: u64,
 ) -> Result<()> {
     let template = &root.template;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let left = Duration::from_millis(deadline_unix_ms).saturating_sub(now.unwrap_or_default());
     let pool: Vec<PoolPin> = template
         .tools
         .iter()
@@ -771,6 +707,7 @@ pub fn hold_registered_files(
             copies: &template.copies,
         },
         deadline_unix_ms,
+        Instant::now() + left,
     )
     .map(drop)
 }
@@ -810,11 +747,7 @@ pub(crate) fn hold_pool(
     {
         return Ok(());
     }
-    let staging = data.join("decoded").join(format!(
-        ".pool.{}.{}.tmp",
-        std::process::id(),
-        PULLS.fetch_add(1, Ordering::Relaxed)
-    ));
+    let staging = data.join("decoded").join(temporary_name("pool", "objects"));
     prepare_staging(&staging)?;
     let fetch = |fetched: &[RemoteFile]| {
         remote
@@ -839,7 +772,8 @@ fn key_of(name: &str, copies: &BTreeMap<String, String>) -> String {
 }
 
 /// Decodes the chain `document` into the decoded store where it does not hold it, fetching its
-/// layers into `staging` (named after `label`) through `fetch`; answers the decoded image. The
+/// layers into `staging` (named after `label`) through `fetch`; an image that another caller makes
+/// is waited for until `until`. Answers the decoded image. The
 /// node records the chain it was told, whose layers the origin holds: a capture over the image
 /// references them.
 fn decode_fetched(
@@ -849,6 +783,7 @@ fn decode_fetched(
     staging: &Path,
     label: &str,
     fetch: &dyn Fn(&[RemoteFile]) -> Result<u64>,
+    until: Instant,
 ) -> Result<PathBuf> {
     let bytes = document;
     let document = DiskChainDocument::decode(document)
@@ -859,30 +794,21 @@ fn decode_fetched(
         })?;
     chain_documents::record_or_warn(data, bytes);
     let path = decoded_path(data, &document);
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size) {
-        return Ok(path);
-    }
-    let files: Vec<RemoteFile> = document
-        .lowers
-        .iter()
-        .enumerate()
-        .map(|(index, layer)| RemoteFile {
-            digest: key_of(&layer.name.to_string(), copies),
-            size: layer.encoded_size,
-            name: format!("{label}-layer-{index}"),
-        })
-        .collect();
-    fetch(&files)?;
-    let layers: Vec<PathBuf> = files.iter().map(|file| staging.join(&file.name)).collect();
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|error| EngineError::Io {
-            what: "create the decoded store",
-            path: dir.to_path_buf(),
-            error,
-            location: snafu::location!(),
-        })?;
-    }
-    decode_chain(&document, &layers, &path)?;
+    decoded::hold(&path, document.virtual_size, Some(until), || {
+        let files: Vec<RemoteFile> = document
+            .lowers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| RemoteFile {
+                digest: key_of(&layer.name.to_string(), copies),
+                size: layer.encoded_size,
+                name: format!("{label}-layer-{index}"),
+            })
+            .collect();
+        fetch(&files)?;
+        let layers: Vec<PathBuf> = files.iter().map(|file| staging.join(&file.name)).collect();
+        decoded::decode_chain(&document, &layers, &path)
+    })?;
     Ok(path)
 }
 
@@ -945,24 +871,6 @@ fn pool_file(
     fs::rename(&fetched, &path).map_err(io("place a pool file", &path))?;
     crate::entry::pushed_tools::record_copy(data, pin);
     Ok(path)
-}
-
-/// Places a fetched image in the decoded store.
-fn place_decoded(from: &Path, to: &Path) -> Result<()> {
-    if let Some(dir) = to.parent() {
-        fs::create_dir_all(dir).map_err(|error| EngineError::Io {
-            what: "create the decoded store",
-            path: dir.to_path_buf(),
-            error,
-            location: snafu::location!(),
-        })?;
-    }
-    fs::rename(from, to).map_err(|error| EngineError::Io {
-        what: "place a fetched image",
-        path: to.to_path_buf(),
-        error,
-        location: snafu::location!(),
-    })
 }
 
 #[cfg(test)]

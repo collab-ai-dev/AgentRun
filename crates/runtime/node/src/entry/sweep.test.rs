@@ -8,7 +8,8 @@ use agentrun_node_store::{NodeState, WriterUse};
 use crate::testing::{FakeNode, mutation, sandbox};
 use crate::{EngineError, PauseRequest, SnapshotRequest};
 
-const SIZE: u64 = 1_000_000;
+/// A disk of a million MiB: the pauses of these tests have room on it.
+const SIZE: u64 = 1_000_000 << 20;
 
 fn pause() -> PauseRequest {
     PauseRequest {
@@ -20,9 +21,9 @@ fn pause() -> PauseRequest {
     }
 }
 
-/// The disk reads `used` of a million bytes; a sweep takes the reading.
+/// The disk reads `used` of a million MiB; a sweep takes the reading.
 fn read(node: &FakeNode, used: u64) -> PressureLevel {
-    node.disk.set(SIZE, SIZE - used);
+    node.disk.set(SIZE, SIZE - (used << 20));
     node.engine().sweep();
     node.engine().core.pressure.lock().disk_level()
 }
@@ -136,7 +137,7 @@ fn a_node_of_several_data_directories_refuses_root_full_what_its_full_shard_must
 #[test]
 fn a_node_of_one_data_directory_is_never_refused_root_full() {
     let node = FakeNode::new();
-    node.disk.set(SIZE, SIZE - 970_000);
+    node.disk.set(SIZE, SIZE - (970_000 << 20));
     // Not swept: the pressure is not read, and the one directory is never judged alone.
     node.engine().create(node.boot_request(sandbox())).unwrap();
 }

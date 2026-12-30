@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 use crate::engine::{Core, LiveVm, OperationRequest, StartGuard, decode, section};
 use crate::entry::capture::{CaptureFate, fate, prepare_staging};
 use crate::entry::environment::EnvironmentView;
-use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_and_end, take_back};
+use crate::entry::pause::{PauseRun, Room, capture_failed, runs_on, seal_and_end, take_back};
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
@@ -358,6 +358,7 @@ pub(crate) fn seal_disks_alone<D: Driver + 'static>(
     run: &PauseRun,
     live: LiveVm<D::Vm>,
     target: &GuestTarget,
+    room: &mut Room<'_>,
 ) -> Result<Arc<SandboxEntry>> {
     let operation = run.operation.operation_id;
     let prepared =
@@ -408,7 +409,7 @@ pub(crate) fn seal_disks_alone<D: Driver + 'static>(
         )?);
     }
     kp::kp_p3(&operation);
-    seal_and_end(core, pausing, checkpointing, run, live, capture)
+    seal_and_end(core, pausing, checkpointing, run, live, capture, room)
 }
 
 /// The size and boot shape a cold boot of `entry` runs at, where the resume names a size other

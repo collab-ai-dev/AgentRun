@@ -248,6 +248,23 @@ impl ServedClosure {
     }
 }
 
+/// What the capture of a run that ends with it writes beside the run's chains, but for the
+/// guest's memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainWrites {
+    /// The run's chain directory; none for a run that has no chain.
+    pub dir: Option<PathBuf>,
+    /// What the seals of its writable disks write: a byte for each block of a disk, which is its
+    /// whole map, and the small files of each.
+    pub seals: u64,
+    /// The most that the folds of the checkpoint's hold write.
+    pub folds: u64,
+    /// The writer that takes the guest's memory as a layer, where the run has one.
+    pub memory: Option<PathBuf>,
+    /// The name in a checkpoint of the image that takes it otherwise.
+    pub image: Option<String>,
+}
+
 /// The realization of starts.
 pub trait StartAssembly: Send + Sync {
     /// Resolves a template reference, from local state, before anything is admitted.
@@ -422,6 +439,16 @@ pub trait StartAssembly: Send + Sync {
     /// image an earlier capture wrote), else an image of every page the guest wrote.
     fn memory_form(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> MemoryForm {
         MemoryForm::Image
+    }
+
+    /// What a capture that stops the run of `sandbox` at `generation` for good writes beside its
+    /// chains, but for the guest's memory. A run with no chain writes nothing there.
+    fn chain_writes(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<ChainWrites, BoxError> {
+        Ok(ChainWrites::default())
     }
 
     /// Whether a restore laid out here can lay a filled part of a chain's newer generations
