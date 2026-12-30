@@ -1,0 +1,1823 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 31 Dec 2026 02:30:00 +0800
+Subject: [PATCH] block: a local COW drive runs its queue's requests at once
+
+A request of a local COW drive ran whole inside the drain of its queue,
+each kernel operation waited for: a guest's queue depth reached the file
+as a depth of 1, and the first request of a drain was the guest's only
+when the last one was done. A drive of one queue is served by the VMM
+thread, so while its disk was slow no packet of the guest moved, nothing
+went through vsock and no API call was answered.
+
+The engine now runs up to 128 requests at once on a ring of its own. The
+drain hands requests over, which starts nothing, and dispatches the
+engine once at its end: one entry into the kernel starts everything that
+waits for no other. What ended at once goes to the guest with that
+drain. The engine's eventfd, in the event loop of the thread that serves
+the queue, wakes it for the rest, in whatever order they end; requests
+that change the same blocks keep the guest's order. With 128 requests
+held the next one stays in the available ring, and the next completion
+takes it with no kick of the guest's.
+
+A drive update now has something to wait for. A cut of a running guest
+waits at most 150 ms for the requests the drive holds, all queues at
+once, publishes what ended, and is refused while one is still held; the
+drive then keeps its writer and goes on. A seal, which is asked of a
+paused guest's drive by the drive's own path, waits up to 10 s. A drive
+whose writer is sealed takes nothing from the available ring until it
+serves another writer: a write would fail, and the guest would see it.
+
+A reset fails what did not start, so that queues drained one after
+another on one thread never wait for each other, and waits for what the
+kernel runs. A failed flush before a snapshot is logged as it is for the
+other engines; it ended the VMM before.
+
+The engine sleeps nowhere: a change that waits for another queue's
+blocks has a timeout on the ring. The filters stay as they are.
+---
+ .../virtio/block/virtio/event_handler.rs      |   9 +-
+ .../virtio/block/virtio/io/local_cow.rs       | 595 ++++++++++++++----
+ .../src/devices/virtio/block/virtio/io/mod.rs |  58 +-
+ .../virtio/block/virtio/local_cow_drive.rs    |  63 +-
+ .../virtio/block/virtio/request/segments.rs   |  15 +-
+ .../devices/virtio/block/virtio/test_utils.rs |   8 +-
+ .../src/devices/virtio/block/virtio/worker.rs |  42 +-
+ .../virtio/block/virtio/worker/local_cow.rs   | 585 +++++++++++++++++
+ .../src/devices/virtio/block/virtio/zeroes.rs |   4 +-
+ 9 files changed, 1177 insertions(+), 202 deletions(-)
+ create mode 100644 src/vmm/src/devices/virtio/block/virtio/worker/local_cow.rs
+
+diff --git a/src/vmm/src/devices/virtio/block/virtio/event_handler.rs b/src/vmm/src/devices/virtio/block/virtio/event_handler.rs
+index 5285ea5..91c5389 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/event_handler.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/event_handler.rs
+@@ -3,7 +3,6 @@
+ use event_manager::{EventOps, Events, MutEventSubscriber};
+ use vmm_sys_util::epoll::EventSet;
+ 
+-use super::io::FileEngine;
+ use crate::devices::virtio::block::virtio::device::VirtioBlock;
+ use crate::devices::virtio::device::VirtioDevice;
+ use crate::logger::{error, warn};
+@@ -24,9 +23,9 @@ impl VirtioBlock {
+         )) {
+             error!("Failed to register queue event: {}", err);
+         }
+-        if let FileEngine::Async(engine) = &resources[0].disk.file_engine
++        if let Some(completion_evt) = resources[0].disk.file_engine.completion_evt()
+             && let Err(err) = ops.add(Events::with_data(
+-                engine.completion_evt(),
++                completion_evt,
+                 Self::PROCESS_ASYNC_COMPLETION,
+                 EventSet::IN,
+             ))
+@@ -116,8 +115,8 @@ impl MutEventSubscriber for VirtioBlock {
+                 Self::PROCESS_ASYNC_COMPLETION => {
+                     let resources = self.resources();
+                     assert_eq!(resources.len(), 1, "inline block must have one queue");
+-                    if let FileEngine::Async(engine) = &resources[0].disk.file_engine {
+-                        let _ = engine.completion_evt().read();
++                    if let Some(completion_evt) = resources[0].disk.file_engine.completion_evt() {
++                        let _ = completion_evt.read();
+                     }
+                 }
+                 _ => (),
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+index b09c0dd..44be2a0 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+@@ -7,24 +7,44 @@
+ //! (`agentrun-cow`) opens the writer read-write and locks it (`flock(LOCK_EX | LOCK_NB)`), opens
+ //! its direct descriptor where its header says so, and reads each parent of its chain by name. The
+ //! drive's size is the delta header's. A read, a write, a flush, a discard and a write of zeros
+-//! each map to one engine operation, run on the thread that serves the queue, each kernel call
+-//! through that thread's ring. A read marks the guest pages it names dirty when the engine admits
+-//! it and again when it completes, whether it succeeded or not.
++//! each map to one engine request.
++//!
++//! The engine runs up to 128 requests at once on a ring of its own. The drain of the guest's queue
++//! hands it each request, which starts nothing, and dispatches it once at its end: one entry into
++//! the kernel starts everything that waits for no other. No request holds the thread that serves
++//! the queue, which on a drive of one queue also serves the rest of the VMM. The engine's eventfd
++//! wakes that thread as requests end, in whatever order they do; requests that change the same
++//! blocks keep the guest's order. A queue holds at most 128 requests: the next stays in the guest's
++//! available ring until one was taken.
++//!
++//! A read marks the guest pages it names dirty when the engine admits it and again when it ended,
++//! whether it succeeded or not.
+ //!
+ //! The drive's descriptor is its current writer's, the one that holds the writer's lock: after a
+ //! switch the drive's queries name the new writer, and the drive keeps no descriptor of the writer
+ //! it left, which only the chain reading it holds.
+ 
+ use std::fs::File;
+-use std::io::{IoSlice, IoSliceMut};
++use std::os::fd::{FromRawFd, IntoRawFd};
+ use std::path::Path;
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+-use agentrun_cow::{CowEngine, EngineOptions, EngineRequest};
++use agentrun_cow::engine::{Admission, Drain, Segment};
++use agentrun_cow::{CowEngine, EngineError, EngineOptions};
+ use vm_memory::GuestMemoryBackend;
++use vmm_sys_util::eventfd::EventFd;
+ 
++use super::{BlockIoError, FileEngineOk, RequestError};
++use crate::devices::virtio::block::virtio::PendingRequest;
++use crate::utils::{u64_to_usize, usize_to_u64};
+ use crate::vstate::memory::{GuestAddress, GuestMemoryExtension, GuestMemoryMmap};
+ 
++/// The most bytes of one read or write.
++const MAX_REQUEST: u64 = 64 << 20;
++/// The segments a slot keeps room for between requests.
++const KEPT_SEGMENTS: usize = 16;
++
+ /// Errors of the local COW engine.
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ pub enum LocalCowError {
+@@ -36,21 +56,41 @@ pub enum LocalCowError {
+     GuestMemory(vm_memory::GuestMemoryError),
+     /// The local COW engine takes no {0}
+     Unsupported(&'static str),
++    /// The local COW engine holds as many requests as it can
++    Full,
++}
++
++/// A request's place while the engine holds it.
++#[derive(Debug, Default)]
++struct Slot {
++    /// There while the engine holds the request.
++    req: Option<PendingRequest>,
++    /// The guest memory that a read writes.
++    target: Vec<(GuestAddress, u32)>,
+ }
+ 
+-/// A drive's local COW engine.
++/// A drive's local COW engine, or that of one of its queues.
+ #[derive(Debug)]
+ pub struct LocalCowEngine {
++    /// Dropped before the guest memory: its drop waits for what the kernel still runs.
+     engine: CowEngine,
++    /// The guest memory that the requests move, from the first of them to the queue's reset.
++    memory: Option<GuestMemoryMmap>,
++    /// The engine knows a request by its place here.
++    slots: Vec<Slot>,
++    free: Vec<usize>,
++    /// The segments of the request being handed over.
++    segments: Vec<Segment>,
++    /// The engine's eventfd.
++    completion_evt: EventFd,
+ }
+ 
+-fn engine_err(err: agentrun_cow::EngineError) -> LocalCowError {
++fn engine_err(err: EngineError) -> LocalCowError {
+     LocalCowError::Engine(err.to_string())
+ }
+ 
+-/// The options of every engine a VMM runs: each kernel call through the calling thread's ring
+-/// (the seccomp filters of the VMM and of the block workers allow io_uring and no positional
+-/// call).
++/// The options of every engine a VMM runs: each kernel call through a ring (the seccomp filters of
++/// the VMM and of the block workers allow io_uring and no positional call).
+ pub fn engine_options() -> Result<EngineOptions, LocalCowError> {
+     let factory =
+         agentrun_cow::engine::uring::UringFactory::probe().map_err(LocalCowError::NoRing)?;
+@@ -60,66 +100,46 @@ pub fn engine_options() -> Result<EngineOptions, LocalCowError> {
+     })
+ }
+ 
+-/// The guest memory of `segments`, as slices the engine reads into.
+-fn guest_slices_mut<'m>(
+-    mem: &'m GuestMemoryMmap,
+-    segments: &[(GuestAddress, u32)],
+-) -> Result<Vec<IoSliceMut<'m>>, LocalCowError> {
+-    segments
+-        .iter()
+-        .map(|&(addr, len)| {
+-            let slice = mem
+-                .get_slice(addr, len as usize)
+-                .map_err(LocalCowError::GuestMemory)?;
+-            // SAFETY: `get_slice` checked that the range is guest memory of one region, which
+-            // the VMM keeps mapped while a request runs; the guest gave the buffer to the device
+-            // for the request, and the engine writes it before the request completes.
+-            let bytes = unsafe {
+-                std::slice::from_raw_parts_mut(slice.ptr_guard_mut().as_ptr(), len as usize)
+-            };
+-            Ok(IoSliceMut::new(bytes))
+-        })
+-        .collect()
+-}
+-
+-/// The guest memory of `segments`, as slices the engine writes from.
+-fn guest_slices<'m>(
+-    mem: &'m GuestMemoryMmap,
+-    segments: &[(GuestAddress, u32)],
+-) -> Result<Vec<IoSlice<'m>>, LocalCowError> {
+-    segments
+-        .iter()
+-        .map(|&(addr, len)| {
+-            let slice = mem
+-                .get_slice(addr, len as usize)
+-                .map_err(LocalCowError::GuestMemory)?;
+-            // SAFETY: as above; the engine only reads the buffer.
+-            let bytes =
+-                unsafe { std::slice::from_raw_parts(slice.ptr_guard().as_ptr(), len as usize) };
+-            Ok(IoSlice::new(bytes))
+-        })
+-        .collect()
+-}
+-
+-fn total(segments: &[(GuestAddress, u32)]) -> u32 {
+-    segments
+-        .iter()
+-        .fold(0u32, |sum, &(_, len)| sum.saturating_add(len))
++fn mark_dirty(mem: &GuestMemoryMmap, segments: &[(GuestAddress, u32)]) {
++    for &(addr, len) in segments {
++        mem.mark_dirty(addr, len as usize);
++    }
+ }
+ 
+ impl LocalCowEngine {
+     /// Opens the writer the drive at `path` names. `file` is the drive as the device opened it:
+     /// it is closed here, so the drive pins no writer but the one its engine serves.
+     pub fn open(path: &Path, file: File) -> Result<Self, LocalCowError> {
+-        let engine = CowEngine::open(path, engine_options()?).map_err(engine_err)?;
++        let engine = Self::open_with(path, engine_options()?)?;
+         drop(file);
+-        Ok(LocalCowEngine { engine })
++        Ok(engine)
++    }
++
++    pub(crate) fn open_with(path: &Path, options: EngineOptions) -> Result<Self, LocalCowError> {
++        Self::over(CowEngine::open(path, options).map_err(engine_err)?)
+     }
+ 
+     /// The engine of another queue of the drive, over the same image.
+     pub fn attach(&self) -> Result<Self, LocalCowError> {
+-        let engine = self.engine.attach().map_err(engine_err)?;
+-        Ok(LocalCowEngine { engine })
++        Self::over(self.engine.attach().map_err(engine_err)?)
++    }
++
++    fn over(engine: CowEngine) -> Result<Self, LocalCowError> {
++        let notifier = engine
++            .notifier()
++            .ok_or(LocalCowError::Unsupported("factory without a ring"))?
++            .try_clone_to_owned()
++            .map_err(LocalCowError::NoRing)?;
++        // SAFETY: a new descriptor of the engine's eventfd, which the EventFd owns from here on.
++        let completion_evt = unsafe { EventFd::from_raw_fd(notifier.into_raw_fd()) };
++        Ok(LocalCowEngine {
++            engine,
++            memory: None,
++            slots: Vec::new(),
++            free: Vec::new(),
++            segments: Vec::new(),
++            completion_evt,
++        })
+     }
+ 
+     /// The drive's size in bytes: the delta header's.
+@@ -143,69 +163,214 @@ impl LocalCowEngine {
+         &mut self.engine
+     }
+ 
+-    /// Reads into the guest's `segments` at `offset`; marks them dirty before and after.
+-    pub fn read(
++    /// Readable once a request may have ended. It is read before the first [`Self::pop`] of a
++    /// wake and never after the last, so that no end goes unseen.
++    pub fn completion_evt(&self) -> &EventFd {
++        &self.completion_evt
++    }
++
++    /// Whether the queue may hand over another request. It may not while every slot is held, nor
++    /// while the drive's writer is sealed: a write into it fails, and the drive is given another
++    /// writer before its guest runs on, so what the guest asked waits in its ring.
++    pub fn has_room(&mut self) -> bool {
++        self.engine.leave();
++        self.engine.has_capacity() && !self.engine.is_sealed()
++    }
++
++    /// Hands over a read into the guest's `segments` from `offset`.
++    pub fn push_read(
+         &mut self,
+         offset: u64,
+         mem: &GuestMemoryMmap,
+         segments: &[(GuestAddress, u32)],
+-    ) -> Result<u32, LocalCowError> {
+-        let mark = || {
+-            for &(addr, len) in segments {
+-                mem.mark_dirty(addr, len as usize);
+-            }
+-        };
+-        mark();
+-        let result = guest_slices_mut(mem, segments).and_then(|mut bufs| {
+-            self.engine
+-                .execute(EngineRequest::Read {
+-                    offset,
+-                    bufs: &mut bufs,
+-                })
+-                .map_err(engine_err)
+-        });
+-        mark();
+-        result.map(|_| total(segments))
+-    }
+-
+-    /// Writes the guest's `segments` at `offset`.
+-    pub fn write(
++        req: PendingRequest,
++    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
++        self.push_transfer(true, offset, mem, segments, req)
++    }
++
++    /// Hands over a write of the guest's `segments` to `offset`.
++    pub fn push_write(
+         &mut self,
+         offset: u64,
+         mem: &GuestMemoryMmap,
+         segments: &[(GuestAddress, u32)],
+-    ) -> Result<u32, LocalCowError> {
+-        let bufs = guest_slices(mem, segments)?;
+-        self.engine
+-            .execute(EngineRequest::Write {
+-                offset,
+-                bufs: &bufs,
+-            })
+-            .map_err(engine_err)?;
+-        Ok(total(segments))
+-    }
+-
+-    /// Flushes the drive.
+-    pub fn flush(&mut self) -> Result<(), LocalCowError> {
+-        self.engine.flush().map_err(engine_err)
++        req: PendingRequest,
++    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
++        self.push_transfer(false, offset, mem, segments, req)
+     }
+ 
+-    /// An owned zero of `len` bytes at `offset`: a discard or a write of zeros.
+-    pub fn zero(&mut self, offset: u64, len: u32, discard: bool) -> Result<u32, LocalCowError> {
+-        let len_u64 = u64::from(len);
+-        let request = if discard {
+-            EngineRequest::Discard {
+-                offset,
+-                len: len_u64,
++    /// Hands over a read (`to_memory`) or a write of the guest's `segments` at `offset`.
++    pub fn push_transfer(
++        &mut self,
++        to_memory: bool,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        segments: &[(GuestAddress, u32)],
++        req: PendingRequest,
++    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
++        if let Err(error) = self.gather(mem, segments) {
++            return Err(RequestError {
++                req,
++                error: BlockIoError::LocalCow(error),
++            });
++        }
++        if self.memory.is_none() {
++            self.memory = Some(mem.clone());
++        }
++        let slot = self.slot();
++        if to_memory {
++            mark_dirty(mem, segments);
++            self.slots[slot].target.extend_from_slice(segments);
++        }
++        let id = usize_to_u64(slot);
++        let memory = self.segments.iter().copied();
++        // SAFETY: `gather` took each segment from the guest's memory, which `self.memory` keeps
++        // mapped until the queue's reset, after every request ended, and the engine is dropped
++        // before it. This process borrows none of it; the guest owns the bytes meanwhile, as with
++        // every device.
++        let admitted = unsafe {
++            if to_memory {
++                self.engine.enqueue_read(id, offset, memory)
++            } else {
++                self.engine.enqueue_write(id, offset, memory)
+             }
+-        } else {
+-            EngineRequest::WriteZeroes {
+-                offset,
+-                len: len_u64,
++        };
++        self.keep(slot, admitted, req)
++    }
++
++    /// Hands over a flush.
++    pub fn push_flush(
++        &mut self,
++        req: PendingRequest,
++    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
++        let slot = self.slot();
++        let admitted = self.engine.enqueue_flush(usize_to_u64(slot));
++        self.keep(slot, admitted, req)
++    }
++
++    /// Hands over an owned zero of `range` (byte offset, byte length): a discard or a write of
++    /// zeros.
++    pub fn push_zero(
++        &mut self,
++        range: (u64, u32),
++        req: PendingRequest,
++    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
++        let slot = self.slot();
++        let (offset, len) = range;
++        let admitted = self
++            .engine
++            .enqueue_zero(usize_to_u64(slot), offset, u64::from(len));
++        self.keep(slot, admitted, req)
++    }
++
++    /// Starts everything handed over that waits for no other request, with one entry into the
++    /// kernel.
++    pub fn dispatch(&mut self) {
++        self.engine.dispatch();
++    }
++
++    /// The next request that ended, and the bytes it moved.
++    pub fn pop(&mut self) -> Option<(PendingRequest, Result<u32, LocalCowError>)> {
++        loop {
++            let ended = self.engine.next_completion()?;
++            let slot = u64_to_usize(ended.id);
++            let Some(req) = self.slots.get_mut(slot).and_then(|slot| slot.req.take()) else {
++                // Every id is a slot's.
++                continue;
++            };
++            if let Some(mem) = &self.memory {
++                mark_dirty(mem, &self.slots[slot].target);
+             }
++            self.release(slot);
++            let result = ended
++                .result
++                .map(|bytes| u32::try_from(bytes).unwrap_or(u32::MAX))
++                .map_err(engine_err);
++            return Some((req, result));
++        }
++    }
++
++    /// Waits until every request ended; they are still to be taken. With `discard` nobody takes
++    /// them: those that did not start never do, and the queue may serve another guest memory.
++    pub fn drain(&mut self, discard: bool) {
++        if !discard {
++            self.engine.drain(Drain::Finish);
++            return;
++        }
++        self.engine.drain(Drain::Discard);
++        while self.pop().is_some() {}
++        self.memory = None;
++    }
++
++    /// Waits at most `wait` until every request ended, and answers whether they did.
++    pub fn drain_within(&mut self, wait: Duration) -> bool {
++        self.engine.drain_within(wait)
++    }
++
++    /// Flushes what completed, where the drive's policy asks for it.
++    pub fn flush(&mut self) -> Result<(), LocalCowError> {
++        self.engine.flush_completed().map_err(engine_err)
++    }
++
++    /// Finds the memory of `segments` in the guest's.
++    fn gather(
++        &mut self,
++        mem: &GuestMemoryMmap,
++        segments: &[(GuestAddress, u32)],
++    ) -> Result<(), LocalCowError> {
++        let total: u64 = segments.iter().map(|&(_, len)| u64::from(len)).sum();
++        if total > MAX_REQUEST {
++            return Err(LocalCowError::Unsupported("request of more than 64 MiB"));
++        }
++        self.segments.clear();
++        for &(addr, len) in segments {
++            let len = len as usize;
++            let slice = mem
++                .get_slice(addr, len)
++                .map_err(LocalCowError::GuestMemory)?;
++            self.segments
++                .push(Segment::new(slice.ptr_guard_mut().as_ptr(), len));
++        }
++        Ok(())
++    }
++
++    /// A free slot for the next request.
++    fn slot(&mut self) -> usize {
++        self.free.pop().unwrap_or_else(|| {
++            self.slots.push(Slot::default());
++            self.slots.len() - 1
++        })
++    }
++
++    /// Keeps `req` in `slot` where the engine admitted it, and gives it back where it did not.
++    fn keep(
++        &mut self,
++        slot: usize,
++        admitted: Result<Admission, EngineError>,
++        req: PendingRequest,
++    ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
++        let error = match admitted {
++            Ok(Admission::Queued) => {
++                self.slots[slot].req = Some(req);
++                return Ok(FileEngineOk::Submitted);
++            }
++            Ok(Admission::Full) => LocalCowError::Full,
++            Err(err) => engine_err(err),
+         };
+-        self.engine.execute(request).map_err(engine_err)?;
+-        Ok(len)
++        self.release(slot);
++        Err(RequestError {
++            req,
++            error: BlockIoError::LocalCow(error),
++        })
++    }
++
++    fn release(&mut self, slot: usize) {
++        let target = &mut self.slots[slot].target;
++        if target.capacity() > KEPT_SEGMENTS {
++            *target = Vec::new();
++        }
++        target.clear();
++        self.free.push(slot);
+     }
+ }
+ 
+@@ -248,7 +413,7 @@ pub(crate) mod tests {
+         (dir, drive)
+     }
+ 
+-    fn mem(len: usize) -> GuestMemoryMmap {
++    pub(crate) fn mem(len: usize) -> GuestMemoryMmap {
+         GuestMemoryMmap::from_regions(
+             memory::anonymous(&[(GuestAddress(0), len)], true, HugePageConfig::None)
+                 .unwrap()
+@@ -259,6 +424,47 @@ pub(crate) mod tests {
+         .unwrap()
+     }
+ 
++    /// Dispatches `engine` and waits for the request that it holds, on its event as the device does.
++    fn run(
++        engine: &mut LocalCowEngine,
++        pushed: Result<FileEngineOk, RequestError<BlockIoError>>,
++    ) -> Result<u32, String> {
++        match pushed {
++            Ok(FileEngineOk::Submitted) => {}
++            Ok(done) => panic!("{done:?} did not wait for its dispatch"),
++            Err(err) => return Err(err.error.to_string()),
++        }
++        assert!(engine.pop().is_none(), "nothing runs before the dispatch");
++        engine.dispatch();
++        next(engine)
++    }
++
++    /// The next end of a request of `engine`, waited for on its event.
++    fn next(engine: &mut LocalCowEngine) -> Result<u32, String> {
++        loop {
++            wait_for(engine.completion_evt());
++            engine.completion_evt().read().unwrap();
++            if let Some((_, result)) = engine.pop() {
++                // What is left is still to be woken for.
++                engine.completion_evt().write(1).unwrap();
++                return result.map_err(|err| err.to_string());
++            }
++        }
++    }
++
++    /// Waits until `event` is readable, 10 s at most.
++    pub(crate) fn wait_for(event: &EventFd) {
++        use std::os::fd::AsRawFd;
++
++        let mut poll = libc::pollfd {
++            fd: event.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // SAFETY: one pollfd of this frame.
++        assert_eq!(unsafe { libc::poll(&raw mut poll, 1, 10_000) }, 1);
++    }
++
+     #[test]
+     fn test_write_read_zero_flush() {
+         let (_dir, drive) = delta_drive(8 << 20);
+@@ -270,23 +476,24 @@ pub(crate) mod tests {
+             .unwrap();
+         // Two segments, one request.
+         let segments = [(GuestAddress(0x1000), 4096), (GuestAddress(0x2000), 4096)];
+-        assert_eq!(engine.write(65536, &mem, &segments).unwrap(), 8192);
+-        assert_eq!(
+-            engine
+-                .read(65536, &mem, &[(GuestAddress(0x10000), 8192)])
+-                .unwrap(),
+-            8192
+-        );
+-        let mut back = vec![0u8; 8192];
+-        mem.read_slice(&mut back, GuestAddress(0x10000)).unwrap();
+-        assert!(back.iter().all(|&b| b == 0xab));
+-        engine.zero(65536, 4096, true).unwrap();
+-        engine.zero(69632, 4096, false).unwrap();
+-        engine
+-            .read(65536, &mem, &[(GuestAddress(0x10000), 8192)])
+-            .unwrap();
+-        mem.read_slice(&mut back, GuestAddress(0x10000)).unwrap();
+-        assert!(back.iter().all(|&b| b == 0));
++        let pushed = engine.push_write(65536, &mem, &segments, PendingRequest::default());
++        assert_eq!(run(&mut engine, pushed), Ok(8192));
++        let back = [(GuestAddress(0x10000), 8192)];
++        let pushed = engine.push_read(65536, &mem, &back, PendingRequest::default());
++        assert_eq!(run(&mut engine, pushed), Ok(8192));
++        let mut bytes = vec![0u8; 8192];
++        mem.read_slice(&mut bytes, GuestAddress(0x10000)).unwrap();
++        assert!(bytes.iter().all(|&b| b == 0xab));
++        for range in [(65536, 4096), (69632, 4096)] {
++            let pushed = engine.push_zero(range, PendingRequest::default());
++            assert_eq!(run(&mut engine, pushed), Ok(4096));
++        }
++        let pushed = engine.push_read(65536, &mem, &back, PendingRequest::default());
++        assert_eq!(run(&mut engine, pushed), Ok(8192));
++        mem.read_slice(&mut bytes, GuestAddress(0x10000)).unwrap();
++        assert!(bytes.iter().all(|&b| b == 0));
++        let pushed = engine.push_flush(PendingRequest::default());
++        assert_eq!(run(&mut engine, pushed), Ok(0));
+         engine.flush().unwrap();
+     }
+ 
+@@ -298,12 +505,140 @@ pub(crate) mod tests {
+     }
+ 
+     #[test]
+-    fn test_read_outside_guest_memory_is_refused() {
++    fn test_a_refused_request_takes_no_slot() {
++        let (_dir, drive) = delta_drive(1 << 20);
++        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        let mem = mem(1 << 20);
++        for _ in 0..200 {
++            // Past the guest's memory, past the disk, and more than a request may move.
++            engine
++                .push_read(
++                    0,
++                    &mem,
++                    &[(GuestAddress(1 << 20), 4096)],
++                    PendingRequest::default(),
++                )
++                .unwrap_err();
++            engine
++                .push_read(
++                    1 << 20,
++                    &mem,
++                    &[(GuestAddress(0), 4096)],
++                    PendingRequest::default(),
++                )
++                .unwrap_err();
++            engine
++                .push_write(
++                    0,
++                    &mem,
++                    &[(GuestAddress(0), 1 << 20); 65],
++                    PendingRequest::default(),
++                )
++                .unwrap_err();
++        }
++        assert!(engine.has_room());
++        assert!(engine.slots.len() <= 1);
++        let good = engine.push_read(
++            0,
++            &mem,
++            &[(GuestAddress(0), 4096)],
++            PendingRequest::default(),
++        );
++        assert_eq!(run(&mut engine, good), Ok(4096));
++    }
++
++    #[test]
++    fn test_a_drain_enters_the_kernel_once_and_a_full_engine_takes_no_more() {
++        let (_dir, drive) = delta_drive(8 << 20);
++        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        let mem = mem(1 << 20);
++        for block in 0..128u32 {
++            assert!(engine.has_room());
++            let at = u64::from(block) * 4096;
++            mem.write_slice(&[u8::try_from(block).unwrap(); 4096], GuestAddress(at))
++                .unwrap();
++            let segments = [(GuestAddress(at), 4096)];
++            engine
++                .push_write(at, &mem, &segments, PendingRequest::default())
++                .unwrap();
++        }
++        assert!(!engine.has_room());
++        let full = engine
++            .push_flush(PendingRequest::default())
++            .unwrap_err()
++            .error;
++        assert!(full.is_throttling_err(), "{full}");
++        let before = engine.engine().submit_counts();
++        engine.dispatch();
++        let after = engine.engine().submit_counts();
++        assert_eq!(after.enters - before.enters, 1);
++        assert_eq!(after.operations - before.operations, 128);
++        for _ in 0..128 {
++            assert_eq!(next(&mut engine), Ok(4096));
++        }
++        assert!(engine.has_room());
++    }
++
++    #[test]
++    fn test_a_read_marks_its_memory_at_its_start_and_at_its_end() {
++        use vm_memory::GuestMemoryRegion;
++
++        use crate::vstate::memory::Bitmap;
++
+         let (_dir, drive) = delta_drive(1 << 20);
+         let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
+         let mem = mem(1 << 20);
++        let dirty = |page: usize| {
++            let region = mem.iter().next().unwrap();
++            region.bitmap().dirty_at(page * 4096)
++        };
++        mem.reset_dirty();
++        let segments = [(GuestAddress(0x3000), 4096)];
+         engine
+-            .read(0, &mem, &[(GuestAddress(1 << 20), 4096)])
+-            .unwrap_err();
++            .push_read(0, &mem, &segments, PendingRequest::default())
++            .unwrap();
++        assert!(dirty(3) && !dirty(4));
++        // A capture took the marks while the read ran.
++        mem.reset_dirty();
++        engine.dispatch();
++        assert_eq!(next(&mut engine), Ok(4096));
++        assert!(dirty(3) && !dirty(4));
++    }
++
++    #[test]
++    fn test_a_reset_ends_what_runs_and_lets_the_guest_memory_go() {
++        let (_dir, drive) = delta_drive(8 << 20);
++        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        let first = mem(1 << 20);
++        for block in 0..64u64 {
++            let segments = [(GuestAddress(block * 4096), 4096)];
++            engine
++                .push_write(block * 4096, &first, &segments, PendingRequest::default())
++                .unwrap();
++        }
++        engine.dispatch();
++        // One more that was never dispatched.
++        engine.push_flush(PendingRequest::default()).unwrap();
++        engine.drain(true);
++        assert!(engine.pop().is_none());
++        assert!(engine.engine().is_idle() && engine.memory.is_none());
++        // The next guest memory of the drive.
++        let other = mem(1 << 20);
++        let read = engine.push_read(
++            0,
++            &other,
++            &[(GuestAddress(0), 4096)],
++            PendingRequest::default(),
++        );
++        assert_eq!(run(&mut engine, read), Ok(4096));
++    }
++
++    #[test]
++    fn test_a_sealed_drive_takes_nothing_until_it_has_a_writer() {
++        let (_dir, drive) = delta_drive(1 << 20);
++        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        assert!(engine.has_room());
++        engine.engine().seal().unwrap();
++        assert!(!engine.has_room());
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+index 8fea2c9..0f825fd 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+@@ -11,6 +11,8 @@ pub mod sync_io;
+ use std::fmt::Debug;
+ use std::fs::File;
+ 
++use vmm_sys_util::eventfd::EventFd;
++
+ pub use self::async_io::{AsyncFileEngine, AsyncIoError};
+ pub use self::format::{DiskImageFormat, VmdkFileEngine, VmdkIoError};
+ pub use self::sync_io::{SyncFileEngine, SyncIoError};
+@@ -47,6 +49,8 @@ impl BlockIoError {
+     pub fn is_throttling_err(&self) -> bool {
+         match self {
+             BlockIoError::Async(AsyncIoError::IoUring(err)) => err.is_throttling_err(),
++            #[cfg(feature = "local-cow")]
++            BlockIoError::LocalCow(local_cow::LocalCowError::Full) => true,
+             _ => false,
+         }
+     }
+@@ -113,6 +117,17 @@ impl FileEngine {
+         Ok(())
+     }
+ 
++    /// The event that wakes the queue's thread as requests end, of an engine whose requests run
++    /// beside that thread.
++    pub fn completion_evt(&self) -> Option<&EventFd> {
++        match self {
++            FileEngine::Async(engine) => Some(engine.completion_evt()),
++            #[cfg(feature = "local-cow")]
++            FileEngine::LocalCow(engine) => Some(engine.completion_evt()),
++            FileEngine::Sync(_) | FileEngine::Vmdk(_) => None,
++        }
++    }
++
+     pub fn file(&self) -> &File {
+         match self {
+             FileEngine::Async(engine) => engine.file(),
+@@ -156,13 +171,7 @@ impl FileEngine {
+                 }),
+             },
+             #[cfg(feature = "local-cow")]
+-            FileEngine::LocalCow(engine) => match engine.read(offset, mem, &[(addr, count)]) {
+-                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+-                Err(err) => Err(RequestError {
+-                    req,
+-                    error: BlockIoError::LocalCow(err),
+-                }),
+-            },
++            FileEngine::LocalCow(engine) => engine.push_read(offset, mem, &[(addr, count)], req),
+         }
+     }
+ 
+@@ -197,13 +206,7 @@ impl FileEngine {
+                 }),
+             },
+             #[cfg(feature = "local-cow")]
+-            FileEngine::LocalCow(engine) => match engine.write(offset, mem, &[(addr, count)]) {
+-                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+-                Err(err) => Err(RequestError {
+-                    req,
+-                    error: BlockIoError::LocalCow(err),
+-                }),
+-            },
++            FileEngine::LocalCow(engine) => engine.push_write(offset, mem, &[(addr, count)], req),
+         }
+     }
+ 
+@@ -234,13 +237,7 @@ impl FileEngine {
+                 }),
+             },
+             #[cfg(feature = "local-cow")]
+-            FileEngine::LocalCow(engine) => match engine.flush() {
+-                Ok(()) => Ok(FileEngineOk::Executed(RequestOk { req, count: 0 })),
+-                Err(err) => Err(RequestError {
+-                    req,
+-                    error: BlockIoError::LocalCow(err),
+-                }),
+-            },
++            FileEngine::LocalCow(engine) => engine.push_flush(req),
+         }
+     }
+ 
+@@ -269,13 +266,7 @@ impl FileEngine {
+                 error: BlockIoError::Vmdk(VmdkIoError::WriteNotSupported),
+             }),
+             #[cfg(feature = "local-cow")]
+-            FileEngine::LocalCow(engine) => match engine.zero(range.0, range.1, true) {
+-                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+-                Err(err) => Err(RequestError {
+-                    req,
+-                    error: BlockIoError::LocalCow(err),
+-                }),
+-            },
++            FileEngine::LocalCow(engine) => engine.push_zero(range, req),
+         }
+     }
+ 
+@@ -284,9 +275,11 @@ impl FileEngine {
+             FileEngine::Async(engine) => engine.drain(discard).map_err(BlockIoError::Async),
+             FileEngine::Sync(_engine) => Ok(()),
+             FileEngine::Vmdk(_engine) => Ok(()),
+-            // Requests run whole on the queue's thread: nothing is in flight.
+             #[cfg(feature = "local-cow")]
+-            FileEngine::LocalCow(_engine) => Ok(()),
++            FileEngine::LocalCow(engine) => {
++                engine.drain(discard);
++                Ok(())
++            }
+         }
+     }
+ 
+@@ -298,7 +291,10 @@ impl FileEngine {
+             FileEngine::Sync(engine) => engine.flush().map_err(BlockIoError::Sync),
+             FileEngine::Vmdk(engine) => engine.flush().map_err(BlockIoError::Vmdk),
+             #[cfg(feature = "local-cow")]
+-            FileEngine::LocalCow(engine) => engine.flush().map_err(BlockIoError::LocalCow),
++            FileEngine::LocalCow(engine) => {
++                engine.drain(discard);
++                engine.flush().map_err(BlockIoError::LocalCow)
++            }
+         }
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+index 1a83977..a1eace0 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+@@ -29,9 +29,14 @@ pub(crate) fn check_config(config: &VirtioBlockConfig) -> Result<(), VirtioBlock
+     Ok(())
+ }
+ 
+-/// The bound of a running cut's wait for the requests a drive holds.
++/// The bound of a running cut's wait for the requests a drive holds: the guest runs meanwhile, and
++/// a drive of one queue holds the VMM's own thread.
+ pub const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+ 
++/// The bound of a seal's wait for them. A guest is paused before its drives are sealed where they
++/// are, so only the capture waits, and a slow disk does not fail it.
++pub const SEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
++
+ /// What a drive update asks of a local COW drive's engine.
+ #[cfg(feature = "local-cow")]
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -77,10 +82,18 @@ pub(crate) fn cow_update(
+     ))
+ }
+ 
+-/// Applies `update` to the engine of a drive's only queue. The queue's requests run whole on the
+-/// thread that serves it, so a drive that answers an update holds no request: its completions are
+-/// on the used ring already, and the settle is immediate. New requests wait in the available ring
+-/// meanwhile, and the guest runs on.
++/// The refusal of an update while a queue of the drive still holds a request: the drive keeps its
++/// writer, and its requests go on.
++#[cfg(feature = "local-cow")]
++pub(crate) fn still_held(wait: std::time::Duration) -> VirtioBlockError {
++    VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Engine(format!(
++        "the drive still holds a request after {} ms",
++        wait.as_millis()
++    ))))
++}
++
++/// Applies `update` to the engine of a drive's only queue, which holds no request: its queue
++/// settled, and what ended is on the used ring.
+ #[cfg(feature = "local-cow")]
+ pub(crate) fn apply(
+     engine: &mut super::io::local_cow::LocalCowEngine,
+@@ -115,11 +128,20 @@ pub(crate) fn update_drive(
+         return Ok(false);
+     }
+     let read_only = block.config.is_read_only;
++    // The drive's own path asks for the seal of its writer.
++    let wait = if path == block.config.path_on_host {
++        SEAL_WAIT
++    } else {
++        SETTLE_WAIT
++    };
+     let resources = match &mut block.state {
+         BlockRuntimeState::Configuring(resources, _) => resources.as_mut_slice(),
+-        BlockRuntimeState::Inline(worker) => std::slice::from_mut(&mut worker.resources),
++        BlockRuntimeState::Inline(worker) => {
++            worker.update_local_cow(path, wait)?;
++            return Ok(true);
++        }
+         BlockRuntimeState::Threaded(active) => {
+-            update_workers(&active.worker_handles, path, read_only)?;
++            update_workers(&active.worker_handles, path, read_only, wait)?;
+             return Ok(true);
+         }
+         BlockRuntimeState::Placeholder => return Ok(false),
+@@ -150,25 +172,33 @@ pub(crate) fn follow_update(disk: &mut super::device::DiskProperties) {
+     let _ = disk;
+ }
+ 
+-/// The update of a drive whose queues run on workers: every worker pauses (each settles its
+-/// queue), each joins the update in turn and the last engine to join applies it, then every worker
+-/// resumes. A refusal on any engine refuses the update, and the drive keeps its writer.
++/// The update of a drive whose queues run on workers: every worker settles its queue and pauses,
++/// all of them at once; each joins the update in turn and the last engine to join applies it; then
++/// every worker resumes. A queue that still holds a request, or a refusal of any engine, refuses
++/// the update, and the drive keeps its writer.
+ #[cfg(feature = "local-cow")]
+ fn update_workers(
+     handles: &[super::worker::WorkerHandle],
+     path: &str,
+     read_only: bool,
++    wait: std::time::Duration,
+ ) -> Result<(), VirtioBlockError> {
+-    use super::worker::FlushMode;
+-
+     for handle in handles {
+-        handle.pause(FlushMode::Drain);
++        handle.begin_settle(wait);
+     }
+     let mut result = Ok(());
++    // Every worker answers, also after one that holds a request.
+     for handle in handles {
++        if !handle.settled() {
++            result = Err(still_held(wait));
++        }
++    }
++    for handle in handles {
++        if result.is_err() {
++            break;
++        }
+         if let Err(err) = handle.update_disk_image(path.to_string(), read_only) {
+             result = Err(err);
+-            break;
+         }
+     }
+     for handle in handles {
+@@ -413,7 +443,10 @@ mod tests {
+         engine.engine().leave();
+         second.engine().leave();
+         let after = open_descriptors(&dir.join("disk.cow"));
+-        assert!(after < idle, "{after} descriptors after the leave, {idle} before");
++        assert!(
++            after < idle,
++            "{after} descriptors after the leave, {idle} before"
++        );
+         assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
+         assert_eq!(second.writer_path(), child.canonicalize().unwrap());
+     }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/request/segments.rs b/src/vmm/src/devices/virtio/block/virtio/request/segments.rs
+index 6f1e394..5e49189 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/request/segments.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/request/segments.rs
+@@ -8,7 +8,7 @@
+ //! offers the feature with `seg_max` the queue size less two (254): every data descriptor between
+ //! the header and the status of a read or a write becomes a segment of one request.
+ 
+-use super::super::io::{BlockIoError, FileEngine, FileEngineOk, RequestError, RequestOk};
++use super::super::io::{BlockIoError, FileEngine, FileEngineOk, RequestError};
+ use super::super::{SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError};
+ use super::{PendingRequest, Request, RequestType};
+ use crate::devices::virtio::block::virtio::BLOCK_QUEUE_SIZE;
+@@ -121,18 +121,7 @@ impl FileEngine {
+         match self {
+             #[cfg(feature = "local-cow")]
+             FileEngine::LocalCow(engine) => {
+-                let result = if to_memory {
+-                    engine.read(offset, mem, segments)
+-                } else {
+-                    engine.write(offset, mem, segments)
+-                };
+-                match result {
+-                    Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+-                    Err(error) => Err(RequestError {
+-                        req,
+-                        error: BlockIoError::LocalCow(error),
+-                    }),
+-                }
++                engine.push_transfer(to_memory, offset, mem, segments, req)
+             }
+             FileEngine::Async(engine) => {
+                 match engine.push_segments(to_memory, offset, mem, segments, req) {
+diff --git a/src/vmm/src/devices/virtio/block/virtio/test_utils.rs b/src/vmm/src/devices/virtio/block/virtio/test_utils.rs
+index b821f58..33f0b38 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/test_utils.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/test_utils.rs
+@@ -120,6 +120,11 @@ pub fn simulate_queue_event(b: &mut VirtioBlock, maybe_expected_irq: Option<bool
+ 
+ #[cfg(test)]
+ pub fn simulate_async_completion_event(b: &mut VirtioBlock, expected_irq: bool) {
++    #[cfg(feature = "local-cow")]
++    if let FileEngine::LocalCow(engine) = &mut b.resources_mut()[0].disk.file_engine {
++        engine.drain(false);
++        b.process_async_completion_event();
++    }
+     if let FileEngine::Async(engine) = &mut b.resources_mut()[0].disk.file_engine {
+         // Wait for all the async operations to complete.
+         engine.drain(false).unwrap();
+@@ -149,7 +154,8 @@ pub fn simulate_queue_and_async_completion_events(b: &mut VirtioBlock, expected_
+         }
+         #[cfg(feature = "local-cow")]
+         FileEngine::LocalCow(_) => {
+-            simulate_queue_event(b, Some(expected_irq));
++            simulate_queue_event(b, None);
++            simulate_async_completion_event(b, expected_irq);
+         }
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/worker.rs b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+index 19504c7..645f180 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/worker.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+@@ -25,6 +25,8 @@ use crate::seccomp::{BpfProgram, apply_filter};
+ use crate::snapshot::Persist;
+ 
+ pub(crate) mod ahead;
++#[cfg(feature = "local-cow")]
++mod local_cow;
+ 
+ /// Runtime state and processing logic for an active block device.
+ #[derive(Debug)]
+@@ -62,6 +64,8 @@ enum ControlMsg {
+     UpdateDiskImage { path: String, read_only: bool },
+     Reset,
+     Pause(FlushMode),
++    #[cfg(feature = "local-cow")]
++    Settle(std::time::Duration),
+     GetQueueState,
+     CommitDirty,
+     Kick { resume: bool },
+@@ -74,6 +78,8 @@ enum ControlResponse {
+     DiskUpdated(Result<u64, VirtioBlockError>), // returns nsectors on success
+     Reset(BlockResources),
+     Paused,
++    #[cfg(feature = "local-cow")]
++    Settled(bool),
+     QueueState(QueueState),
+     DirtyCommitted,
+ }
+@@ -142,6 +148,14 @@ impl BlockWorker {
+         let mut used_any = false;
+ 
+         while let Some(head) = queue.pop_or_enable_notification()? {
++            #[cfg(feature = "local-cow")]
++            if let FileEngine::LocalCow(ref mut engine) = self.resources.disk.file_engine
++                && !engine.has_room()
++            {
++                queue.undo_pop();
++                self.resources.is_io_engine_throttled = true;
++                break;
++            }
+             self.metrics.remaining_reqs_count.add(queue.len().into());
+             let processing_result =
+                 match Request::parse(&head, &self.active_state.mem, self.resources.disk.nsectors) {
+@@ -198,6 +212,13 @@ impl BlockWorker {
+                 }
+             }
+         }
++        #[cfg(feature = "local-cow")]
++        if let FileEngine::LocalCow(ref mut engine) = self.resources.disk.file_engine {
++            engine.dispatch();
++            // What ended at once (a read of zeros or of cached blocks, a flush) goes with this
++            // drain.
++            used_any |= local_cow::take_ended(engine, queue, &self.active_state.mem, &self.metrics);
++        }
+         queue.advance_used_ring_idx();
+ 
+         if used_any && queue.prepare_kick() {
+@@ -275,6 +296,10 @@ impl BlockWorker {
+     }
+ 
+     pub(crate) fn process_async_completion_event(&mut self) {
++        #[cfg(feature = "local-cow")]
++        if matches!(self.resources.disk.file_engine, FileEngine::LocalCow(_)) {
++            return self.process_local_cow_event();
++        }
+         let engine = unwrap_async_file_engine_or_return!(&mut self.resources.disk.file_engine);
+ 
+         if let Err(err) = engine.completion_evt().read() {
+@@ -319,11 +344,18 @@ impl BlockWorker {
+             Err(BlockIoError::Vmdk(super::io::VmdkIoError::Flush(err))) => {
+                 error!("Failed to flush block data for snapshot: {:?}", err);
+             }
++            // The engine refuses the seal of its writer from here on, and the capture with it.
++            #[cfg(feature = "local-cow")]
++            Err(BlockIoError::LocalCow(err)) => {
++                error!("Failed to flush block data for snapshot: {:?}", err);
++            }
+             Err(err) => panic!("Failed to drain block IO engine for snapshot: {err:?}"),
+         }
+         if matches!(&self.resources.disk.file_engine, FileEngine::Async(_)) {
+             self.process_async_completion_queue();
+         }
++        #[cfg(feature = "local-cow")]
++        self.complete_local_cow();
+     }
+ 
+     /// Update the backing file and return the new sector count.
+@@ -505,9 +537,9 @@ impl ThreadedWorker {
+             EventSet::IN,
+         ))
+         .expect("Failed to register queue event");
+-        if let FileEngine::Async(ref engine) = resources.disk.file_engine {
++        if let Some(completion_evt) = resources.disk.file_engine.completion_evt() {
+             ops.add(Events::with_data(
+-                engine.completion_evt(),
++                completion_evt,
+                 Self::PROCESS_ASYNC_COMPLETION,
+                 EventSet::IN,
+             ))
+@@ -522,9 +554,9 @@ impl ThreadedWorker {
+             EventSet::IN,
+         ))
+         .expect("Failed to unregister queue event");
+-        if let FileEngine::Async(ref engine) = resources.disk.file_engine {
++        if let Some(completion_evt) = resources.disk.file_engine.completion_evt() {
+             ops.remove(Events::with_data(
+-                engine.completion_evt(),
++                completion_evt,
+                 Self::PROCESS_ASYNC_COMPLETION,
+                 EventSet::IN,
+             ))
+@@ -547,6 +579,8 @@ impl ThreadedWorker {
+                     self.update_disk_image(path, read_only)
+                 }
+                 ControlMsg::Pause(flush_mode) => self.pause_worker(flush_mode, ops),
++                #[cfg(feature = "local-cow")]
++                ControlMsg::Settle(wait) => self.settle_worker(wait, ops),
+                 ControlMsg::GetQueueState => self.send_queue_state(),
+                 ControlMsg::CommitDirty => self.commit_dirty(),
+                 ControlMsg::Kick { resume } => self.kick_worker(resume, ops),
+diff --git a/src/vmm/src/devices/virtio/block/virtio/worker/local_cow.rs b/src/vmm/src/devices/virtio/block/virtio/worker/local_cow.rs
+new file mode 100644
+index 0000000..6739881
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/block/virtio/worker/local_cow.rs
+@@ -0,0 +1,585 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! What the thread that serves a queue does for a local COW drive, whose engine runs the queue's
++//! requests beside that thread.
++//!
++//! The drain of the queue hands requests over and dispatches the engine once at its end. The
++//! engine's event then wakes the thread, which puts what ended on the used ring, publishes the used
++//! index once and signals the guest once. A drain that stopped because the engine took no more
++//! goes on at that event.
++//!
++//! An update of the drive first settles its queues: each waits a bounded time for the requests its
++//! engine holds. A queue that still holds one refuses the update.
++
++use std::time::Duration;
++
++use event_manager::EventOps;
++
++use super::super::io::local_cow::LocalCowEngine;
++use super::super::io::{BlockIoError, FileEngine};
++use super::super::local_cow_drive;
++use super::super::metrics::BlockDeviceMetrics;
++use super::super::{IoErr, VirtioBlockError};
++use super::{BlockWorker, ControlMsg, ControlResponse, ThreadedWorker, WorkerHandle, WorkerState};
++use crate::devices::virtio::queue::Queue;
++use crate::devices::virtio::transport::VirtioInterruptType;
++use crate::logger::{IncMetric, error};
++use crate::vstate::memory::GuestMemoryMmap;
++
++/// Puts every request of `engine` that ended on the used ring, whose index the caller publishes;
++/// answers whether there was one.
++pub(super) fn take_ended(
++    engine: &mut LocalCowEngine,
++    queue: &mut Queue,
++    mem: &GuestMemoryMmap,
++    metrics: &BlockDeviceMetrics,
++) -> bool {
++    let mut any = false;
++    while let Some((req, result)) = engine.pop() {
++        let result = result.map_err(|err| IoErr::FileEngine(BlockIoError::LocalCow(err)));
++        let finished = req.finish(mem, result, metrics);
++        queue
++            .add_used(finished.desc_idx, finished.num_bytes_to_mem)
++            .unwrap_or_else(|err| {
++                error!(
++                    "Failed to add available descriptor head {}: {}",
++                    finished.desc_idx, err
++                )
++            });
++        any = true;
++    }
++    any
++}
++
++impl BlockWorker {
++    fn local_cow(&mut self) -> Option<&mut LocalCowEngine> {
++        match &mut self.resources.disk.file_engine {
++            FileEngine::LocalCow(engine) => Some(engine),
++            _ => None,
++        }
++    }
++
++    /// Gives the guest every request that ended.
++    pub(super) fn complete_local_cow(&mut self) {
++        let FileEngine::LocalCow(engine) = &mut self.resources.disk.file_engine else {
++            return;
++        };
++        let queue = &mut self.resources.queue;
++        if !queue.config.ready || !take_ended(engine, queue, &self.active_state.mem, &self.metrics)
++        {
++            return;
++        }
++        queue.advance_used_ring_idx();
++        if queue.prepare_kick() {
++            self.active_state
++                .interrupt
++                .trigger(VirtioInterruptType::Queue(self.resources.queue_idx))
++                .unwrap_or_else(|_| {
++                    self.metrics.event_fails.inc();
++                });
++        }
++    }
++
++    /// Serves the engine's event. It is read before the ends are taken: one that comes after the
++    /// last was taken makes it readable again.
++    pub(super) fn process_local_cow_event(&mut self) {
++        let Some(engine) = self.local_cow() else {
++            return;
++        };
++        if let Err(err) = engine.completion_evt().read() {
++            error!("Failed to get async completion event: {:?}", err);
++            return;
++        }
++        self.complete_local_cow();
++        self.go_on();
++    }
++
++    /// Serves the queue again where a drain stopped because the engine took no more.
++    fn go_on(&mut self) {
++        if self.resources.is_io_engine_throttled {
++            self.resources.is_io_engine_throttled = false;
++            self.process_queue().unwrap()
++        }
++    }
++
++    /// Waits at most `wait` for the requests the engine holds, and gives the guest those that
++    /// ended; answers whether all did.
++    fn settle(&mut self, wait: Duration) -> bool {
++        let settled = self
++            .local_cow()
++            .is_none_or(|engine| engine.drain_within(wait));
++        self.complete_local_cow();
++        settled
++    }
++
++    /// Applies the update that `path` asks of a drive of one queue, which this thread serves, once
++    /// its requests ended, for which it waits at most `wait`. New requests wait in the available
++    /// ring meanwhile.
++    pub(crate) fn update_local_cow(
++        &mut self,
++        path: &str,
++        wait: Duration,
++    ) -> Result<(), VirtioBlockError> {
++        let settled = self.settle(wait);
++        let Some(engine) = self.local_cow() else {
++            return Ok(());
++        };
++        let update = local_cow_drive::cow_update(engine.file(), path)?;
++        if !settled {
++            return Err(local_cow_drive::still_held(wait));
++        }
++        local_cow_drive::apply(engine, &update)?;
++        self.go_on();
++        Ok(())
++    }
++}
++
++impl WorkerHandle {
++    /// Has the worker pause once its requests ended, or after `wait`. Every queue of a drive settles
++    /// at once, so the drive waits as long as its slowest queue.
++    pub(crate) fn begin_settle(&self, wait: Duration) {
++        self.request(ControlMsg::Settle(wait));
++    }
++
++    /// Whether the worker, which paused, holds no request.
++    pub(crate) fn settled(&self) -> bool {
++        match self
++            .from_worker
++            .recv()
++            .expect("Failed to receive block worker response")
++        {
++            ControlResponse::Settled(settled) => settled,
++            response => panic!("Unexpected block worker settle response: {response:?}"),
++        }
++    }
++}
++
++impl ThreadedWorker {
++    pub(super) fn settle_worker(&mut self, wait: Duration, ops: &mut EventOps) {
++        let mut worker = match std::mem::replace(&mut self.state, WorkerState::Parked) {
++            WorkerState::Running(worker) => {
++                Self::unregister_runtime_events(&worker.resources, ops);
++                worker
++            }
++            WorkerState::Paused(worker) => worker,
++            state => {
++                self.state = state;
++                panic!("Settle requested while block worker is not active")
++            }
++        };
++        let settled = worker.settle(wait);
++        self.state = WorkerState::Paused(worker);
++        self.reply(ControlResponse::Settled(settled));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::fs::File;
++    use std::os::fd::BorrowedFd;
++    use std::path::{Path, PathBuf};
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    use std::thread;
++    use std::time::{Duration, Instant};
++
++    use agentrun_cow::DeltaHeader;
++    use agentrun_cow::engine::submit::{Completion, Op, Wait};
++    use agentrun_cow::engine::uring::{Ring, UringFactory};
++    use agentrun_cow::engine::{
++        EngineOptions, FileIo, FileRole, IoFactory, SubmitCounts, Submitter,
++    };
++    use vmm_sys_util::eventfd::EventFd;
++
++    use super::super::super::local_cow_drive::SETTLE_WAIT;
++    use super::*;
++    use crate::devices::virtio::block::virtio::VirtioBlock;
++    use crate::devices::virtio::block::virtio::device::FileEngineType;
++    use crate::devices::virtio::block::virtio::io::SyncFileEngine;
++    use crate::devices::virtio::block::virtio::io::local_cow::tests::{delta_drive, wait_for};
++    use crate::devices::virtio::block::virtio::request::{
++        RequestHeader, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_OUT,
++    };
++    use crate::devices::virtio::block::virtio::test_utils::{default_config, set_queue};
++    use crate::devices::virtio::device::VirtioDevice;
++    use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
++    use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt};
++    use crate::test_utils::single_region_mem;
++    use crate::vstate::memory::{Bytes, GuestAddress};
++
++    /// The rings of a drive whose requests end unseen while the flag is set: a slow disk.
++    #[derive(Clone, Debug, Default)]
++    struct Slow(Arc<AtomicBool>);
++
++    impl IoFactory for Slow {
++        fn wrap(&self, file: File, role: FileRole) -> Arc<dyn FileIo> {
++            UringFactory.wrap(file, role)
++        }
++
++        fn submitter(&self) -> std::io::Result<Box<dyn Submitter>> {
++            Ok(Box::new(SlowRing {
++                ring: Ring::new()?,
++                slow: self.clone(),
++            }))
++        }
++    }
++
++    #[derive(Debug)]
++    struct SlowRing {
++        ring: Ring,
++        slow: Slow,
++    }
++
++    impl Submitter for SlowRing {
++        unsafe fn push(&mut self, op: Op<'_>) {
++            // SAFETY: the caller's promise is this one's.
++            unsafe { self.ring.push(op) }
++        }
++
++        fn push_timer(&mut self, user: u64, after: Duration) {
++            self.ring.push_timer(user, after);
++        }
++
++        fn untaken(&self) -> usize {
++            self.ring.untaken()
++        }
++
++        fn enter(&mut self, wait: Wait) -> std::io::Result<()> {
++            if !self.slow.0.load(Ordering::Acquire) {
++                return self.ring.enter(wait);
++            }
++            self.ring.enter(Wait::No)?;
++            match wait {
++                Wait::No => {}
++                Wait::One => thread::sleep(Duration::from_millis(1)),
++                Wait::OneWithin(wait) => thread::sleep(wait.min(Duration::from_millis(1))),
++            }
++            Ok(())
++        }
++
++        fn abandon(&mut self) -> Vec<u64> {
++            self.ring.abandon()
++        }
++
++        fn reap(&mut self, into: &mut Vec<Completion>) {
++            if !self.slow.0.load(Ordering::Acquire) {
++                self.ring.reap(into);
++            }
++        }
++
++        fn notifier(&self) -> Option<BorrowedFd<'_>> {
++            self.ring.notifier()
++        }
++
++        fn signal(&self) {
++            self.ring.signal();
++        }
++
++        fn counts(&self) -> SubmitCounts {
++            self.ring.counts()
++        }
++    }
++
++    /// The writes a queue's descriptor table holds, each of one block.
++    const CHAINS: u16 = 64;
++
++    /// A drive of `queues` queues over `drive`, whose rings are `slow`'s.
++    fn block(drive: &Path, queues: Option<u16>, slow: &Slow) -> VirtioBlock {
++        let mut config = default_config(
++            drive.to_str().unwrap().to_string(),
++            FileEngineType::LocalCow,
++        );
++        config.num_queues = queues.and_then(std::num::NonZeroU16::new);
++        config.rate_limiter = None;
++        let mut block = VirtioBlock::new(config).unwrap();
++        // The writer's lock goes with the engines of the drive.
++        for resource in block.resources_mut() {
++            let nothing = File::open("/dev/null").unwrap();
++            resource.disk.file_engine = FileEngine::Sync(SyncFileEngine::from_file(nothing));
++        }
++        let options = EngineOptions {
++            factory: Arc::new(slow.clone()),
++            ..EngineOptions::default()
++        };
++        let mut next = Some(LocalCowEngine::open_with(drive, options).unwrap());
++        for resource in block.resources_mut() {
++            let engine = next.take().unwrap();
++            next = Some(engine.attach().unwrap());
++            resource.disk.file_engine = FileEngine::LocalCow(engine);
++        }
++        drop(next);
++        block
++    }
++
++    /// Fills the table of `vq` with writes of the first blocks of the disk.
++    fn write_chains(vq: &VirtQueue, mem: &GuestMemoryMmap) {
++        for chain in 0..CHAINS {
++            let place = u64::from(chain);
++            let (header, status) = (0x8000 + 16 * place, 0x9000 + place);
++            mem.write_obj(
++                RequestHeader::new(VIRTIO_BLK_T_OUT, 8 * place),
++                GuestAddress(header),
++            )
++            .unwrap();
++            mem.write_obj(0xffu8, GuestAddress(status)).unwrap();
++            let desc = 3 * chain;
++            let at = |n: u16| &vq.dtable[usize::from(desc + n)];
++            at(0).set(header, 16, VIRTQ_DESC_F_NEXT, desc + 1);
++            at(1).set(0x10000 + 4096 * place, 4096, VIRTQ_DESC_F_NEXT, desc + 2);
++            at(2).set(status, 1, VIRTQ_DESC_F_WRITE, 0);
++        }
++    }
++
++    /// Puts `count` more writes in the available ring.
++    fn offer(vq: &VirtQueue, count: u16) {
++        let from = vq.avail.idx.get();
++        for n in from..from + count {
++            vq.avail.ring[usize::from(n % 256)].set(3 * (n % CHAINS));
++        }
++        vq.avail.idx.set(from + count);
++    }
++
++    fn event(block: &VirtioBlock) -> EventFd {
++        let evt = block.resources()[0].disk.file_engine.completion_evt();
++        evt.unwrap().try_clone().unwrap()
++    }
++
++    /// Serves the events of the drive's engine until the used index is `used`.
++    fn serve(block: &mut VirtioBlock, vq: &VirtQueue, used: u16) {
++        let evt = event(block);
++        while vq.used.idx.get() != used {
++            wait_for(&evt);
++            block.process_async_completion_event();
++        }
++    }
++
++    fn until(what: &str, mut done: impl FnMut() -> bool) {
++        let end = Instant::now() + Duration::from_secs(10);
++        while !done() {
++            assert!(Instant::now() < end, "{what}");
++            thread::sleep(Duration::from_millis(1));
++        }
++    }
++
++    /// A child over the writer `parent` of `dir`.
++    fn child(dir: &Path, name: &str, parent: &str) -> PathBuf {
++        use agentrun_cow::delta::{FlushPolicy, ParentKind, PartKind, PayloadCache};
++
++        let path = dir.join(name);
++        let header = DeltaHeader {
++            size: 4 << 20,
++            sealed: false,
++            parent_kind: ParentKind::SealedDelta,
++            parent_name: parent.into(),
++            flush_policy: FlushPolicy::Order,
++            payload_cache: PayloadCache::PageCache,
++            level: 0,
++            part_kind: PartKind::Payload,
++            allocate_ahead: 0,
++            rebase: false,
++            remote: None,
++        };
++        agentrun_cow::file::create_delta(&path, &header).unwrap();
++        path
++    }
++
++    #[test]
++    fn test_a_queue_longer_than_the_engine_is_served_by_one_kick() {
++        let (_dir, drive) = delta_drive(4 << 20);
++        let mut block = block(&drive, None, &Slow::default());
++        let mem = single_region_mem(1 << 20);
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
++        set_queue(&mut block, 0, vq.create_queue());
++        write_chains(&vq, &mem);
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        offer(&vq, 250);
++        block.queue_event(0).unwrap().write(1).unwrap();
++        block.process_queue_event();
++        serve(&mut block, &vq, 250);
++        for chain in 0..u64::from(CHAINS) {
++            let status: u8 = mem.read_obj(GuestAddress(0x9000 + chain)).unwrap();
++            assert_eq!(u32::from(status), VIRTIO_BLK_S_OK);
++        }
++        // The next kick is served as well.
++        offer(&vq, 1);
++        block.queue_event(0).unwrap().write(1).unwrap();
++        block.process_queue_event();
++        serve(&mut block, &vq, 251);
++    }
++
++    #[test]
++    fn test_a_drive_that_holds_a_request_refuses_a_cut_at_its_bound_and_goes_on() {
++        let (dir, drive) = delta_drive(4 << 20);
++        let slow = Slow::default();
++        let mut block = block(&drive, None, &slow);
++        let mem = single_region_mem(1 << 20);
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
++        set_queue(&mut block, 0, vq.create_queue());
++        write_chains(&vq, &mem);
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        let first = child(dir.as_path(), "disk.1.cow", "disk.cow");
++
++        slow.0.store(true, Ordering::Release);
++        offer(&vq, 3);
++        block.queue_event(0).unwrap().write(1).unwrap();
++        block.process_queue_event();
++        let asked = Instant::now();
++        let refused = block.update_disk_image(first.to_str().unwrap().to_string());
++        assert!(refused.unwrap_err().to_string().contains("still holds"));
++        assert!(asked.elapsed() >= SETTLE_WAIT, "{:?}", asked.elapsed());
++        assert!(asked.elapsed() < 10 * SETTLE_WAIT, "{:?}", asked.elapsed());
++        assert_eq!(vq.used.idx.get(), 0);
++
++        slow.0.store(false, Ordering::Release);
++        serve(&mut block, &vq, 3);
++        block
++            .update_disk_image(first.to_str().unwrap().to_string())
++            .unwrap();
++
++        // Sealed, the drive leaves what the guest asks in its ring until it has a writer.
++        block
++            .update_disk_image(first.to_str().unwrap().to_string())
++            .unwrap();
++        offer(&vq, 2);
++        block.queue_event(0).unwrap().write(1).unwrap();
++        block.process_queue_event();
++        assert_eq!(vq.used.idx.get(), 3);
++        let second = child(dir.as_path(), "disk.2.cow", "disk.1.cow");
++        block
++            .update_disk_image(second.to_str().unwrap().to_string())
++            .unwrap();
++        serve(&mut block, &vq, 5);
++        for chain in 0..5u64 {
++            let status: u8 = mem.read_obj(GuestAddress(0x9000 + chain)).unwrap();
++            assert_eq!(u32::from(status), VIRTIO_BLK_S_OK);
++        }
++    }
++
++    #[test]
++    fn test_a_seal_waits_for_a_slow_disk() {
++        let (_dir, drive) = delta_drive(4 << 20);
++        let slow = Slow::default();
++        let mut block = block(&drive, None, &slow);
++        let mem = single_region_mem(1 << 20);
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
++        set_queue(&mut block, 0, vq.create_queue());
++        write_chains(&vq, &mem);
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        slow.0.store(true, Ordering::Release);
++        offer(&vq, 3);
++        block.queue_event(0).unwrap().write(1).unwrap();
++        block.process_queue_event();
++        let ends = thread::spawn({
++            let slow = slow.clone();
++            move || {
++                thread::sleep(2 * SETTLE_WAIT);
++                slow.0.store(false, Ordering::Release);
++            }
++        });
++        // The path the drive was configured with.
++        block
++            .update_disk_image(drive.to_str().unwrap().to_string())
++            .unwrap();
++        ends.join().unwrap();
++        // What ended is the guest's before the writer is sealed.
++        assert_eq!(vq.used.idx.get(), 3);
++        let FileEngine::LocalCow(engine) = &mut block.resources_mut()[0].disk.file_engine else {
++            unreachable!()
++        };
++        assert!(engine.engine().is_sealed());
++    }
++
++    #[test]
++    fn test_workers_settle_at_once_and_one_that_holds_a_request_refuses_the_cut() {
++        let (dir, drive) = delta_drive(4 << 20);
++        let slow = Slow::default();
++        let mut block = block(&drive, Some(2), &slow);
++        block.spawn_worker(Arc::new(vec![])).unwrap();
++        let mem = single_region_mem(1 << 20);
++        let queues = [0u64, 0x4000].map(|at| VirtQueue::new(GuestAddress(at), &mem, 256));
++        for (idx, vq) in queues.iter().enumerate() {
++            set_queue(&mut block, idx, vq.create_queue());
++            write_chains(vq, &mem);
++        }
++        let events: Vec<EventFd> = block
++            .resources()
++            .iter()
++            .map(|resource| resource.disk.file_engine.completion_evt().unwrap())
++            .map(|evt| evt.try_clone().unwrap())
++            .collect();
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        let first = child(dir.as_path(), "disk.1.cow", "disk.cow");
++
++        slow.0.store(true, Ordering::Release);
++        for (idx, vq) in queues.iter().enumerate() {
++            offer(vq, 1);
++            block.queue_event(idx).unwrap().write(1).unwrap();
++        }
++        // Time for both workers to take their write; the cut waits for a held one either way.
++        thread::sleep(Duration::from_millis(50));
++        let asked = Instant::now();
++        let refused = block.update_disk_image(first.to_str().unwrap().to_string());
++        assert!(refused.unwrap_err().to_string().contains("still holds"));
++        // Both queues held one, and the drive waited for one bound.
++        assert!(asked.elapsed() >= SETTLE_WAIT, "{:?}", asked.elapsed());
++        assert!(asked.elapsed() < 2 * SETTLE_WAIT, "{:?}", asked.elapsed());
++
++        slow.0.store(false, Ordering::Release);
++        for evt in &events {
++            evt.write(1).unwrap();
++        }
++        until("the held writes end", || {
++            queues.iter().all(|vq| vq.used.idx.get() == 1)
++        });
++        block
++            .update_disk_image(first.to_str().unwrap().to_string())
++            .unwrap();
++        for (idx, vq) in queues.iter().enumerate() {
++            offer(vq, 200);
++            block.queue_event(idx).unwrap().write(1).unwrap();
++        }
++        until("the child takes the writes", || {
++            queues.iter().all(|vq| vq.used.idx.get() == 201)
++        });
++    }
++
++    #[test]
++    fn test_a_reset_waits_for_what_the_kernel_runs() {
++        let (_dir, drive) = delta_drive(4 << 20);
++        let slow = Slow::default();
++        let mut block = block(&drive, None, &slow);
++        let mem = single_region_mem(1 << 20);
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
++        set_queue(&mut block, 0, vq.create_queue());
++        write_chains(&vq, &mem);
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        slow.0.store(true, Ordering::Release);
++        // Writes of the same blocks among them, which wait for one another.
++        offer(&vq, 150);
++        block.queue_event(0).unwrap().write(1).unwrap();
++        block.process_queue_event();
++        let ends = thread::spawn({
++            let slow = slow.clone();
++            move || {
++                thread::sleep(Duration::from_millis(50));
++                slow.0.store(false, Ordering::Release);
++            }
++        });
++        let asked = Instant::now();
++        assert!(block.reset());
++        assert!(asked.elapsed() >= Duration::from_millis(40));
++        ends.join().unwrap();
++        assert_eq!(vq.used.idx.get(), 0);
++
++        // The driver starts the drive again.
++        let vq = VirtQueue::new(GuestAddress(0), &mem, 256);
++        set_queue(&mut block, 0, vq.create_queue());
++        write_chains(&vq, &mem);
++        block.activate(mem.clone(), default_interrupt()).unwrap();
++        offer(&vq, 1);
++        block.queue_event(0).unwrap().write(1).unwrap();
++        block.process_queue_event();
++        serve(&mut block, &vq, 1);
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/block/virtio/zeroes.rs b/src/vmm/src/devices/virtio/block/virtio/zeroes.rs
+index 17d779d..bc5be8a 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/zeroes.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/zeroes.rs
+@@ -108,9 +108,7 @@ impl FileEngine {
+                 .map_err(|e| BlockIoError::Sync(SyncIoError::Discard(e))),
+             FileEngine::Vmdk(_) => Err(BlockIoError::Vmdk(VmdkIoError::WriteNotSupported)),
+             #[cfg(feature = "local-cow")]
+-            FileEngine::LocalCow(engine) => engine
+-                .zero(range.0, range.1, false)
+-                .map_err(BlockIoError::LocalCow),
++            FileEngine::LocalCow(engine) => return engine.push_zero(range, req),
+         };
+         match result {
+             Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),

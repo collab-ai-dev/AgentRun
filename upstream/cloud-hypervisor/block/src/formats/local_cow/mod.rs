@@ -10,9 +10,9 @@
 //! VMM thread: the engine takes the writer's lock, rebuilds its map and walks
 //! the chain below it. That engine is the drive's own: it serves no queue.
 //! Each queue's engine attaches to it, shares its files and its map, and runs
-//! on the queue's worker thread through the thread's own `io_uring`. The
-//! engines hold the blocks of their changes in the shared map, so two queues
-//! never change one block at once.
+//! the queue's requests, up to 128 at once, on the queue's worker thread
+//! through an `io_uring` of its own. The engines hold the blocks of their
+//! changes in the shared map, so two queues never change one block at once.
 //!
 //! The delta's header chooses direct I/O and the flush policy, so a drive
 //! that asks for direct I/O, a read-only drive and a drive with `io_uring`
@@ -46,7 +46,7 @@ use crate::error::{BlockError, BlockErrorKind, BlockResult, ErrorOp};
 use crate::factory::DiskOpenOptions;
 use crate::{DiskTopology, SECTOR_SIZE};
 
-/// The deepest ring a queue's engine runs: its ring has this many entries.
+/// The deepest ring a queue asks for: its engine's has this many entries.
 pub const MAX_RING_DEPTH: u32 = 128;
 /// The requests one queue holds at once, admitted or completed and not yet
 /// taken; with every slot held the next request stays in the guest's ring.
@@ -116,6 +116,8 @@ impl LocalCowDisk {
                 factory: Arc::new(factory),
                 // The drive shares its image with its queues from the start.
                 always_hold: true,
+                // Each queue's engine has a ring; the drive's own needs none.
+                opener_serves: false,
                 hold_retry: HOLD_RETRY,
                 lock_wait: Duration::ZERO,
             },

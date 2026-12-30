@@ -36,13 +36,17 @@ A drive offers `VIRTIO_BLK_F_SEG_MAX` with `seg_max` 254 (the queue size less tw
 `VIRTIO_RING_F_INDIRECT_DESC`, so a guest sends a large non-contiguous request in one chain
 ([vmm/firecracker.md](../../vmm/firecracker.md#local-cow-engine)). A drive tells the guest a
 logical block size of 4096 bytes. A drive offers discard and write-zeroes of at most 128 MiB per
-request: one request runs whole on its queue's thread. Every request's offset and length are
+request, so no one request holds those behind it for long. Every request's offset and length are
 multiples of 512 bytes and end within the disk, or the request is refused.
 
-**Each request has at most one kernel operation in flight.** The engine resolves the next run of a
-request (contiguous blocks of one owner, contiguous in that owner's file) only when the run before
-it completes. This keeps a request free of allocation; a request whose blocks no layer touched reads
-the rest of a 16 MiB map page in one run.
+**An engine runs up to 128 requests at once, and each has at most one kernel operation in flight.** The
+VMM admits the requests of one drain of the guest's queue, which starts nothing, and dispatches the
+engine once at the drain's end: one kernel entry starts them all. A request is a small state machine.
+Its next step (the next run of contiguous blocks of one owner; the write after an edge was read; the
+record after a write) is asked for as the operation before it completes, and who owns a block is
+looked up then and never at admission, so a request that waited behind a zero sees the zero. This
+keeps a request free of allocation; a request whose blocks no layer touched reads the rest of a
+16 MiB map page in one run. What the completions of one wake start enters the kernel once, too.
 
 **Direct or buffered, per request.** The writer's payload is opened twice, with and without
 `O_DIRECT`. A request uses the direct descriptor only where its file offset and every buffer of its
@@ -84,18 +88,20 @@ No metadata is written: the allocation records the ownership ([format.md](format
 
 ### Partial-block write
 
-A write whose start or end is not on a block boundary does a read-modify-write of the request's whole
-block range (at most 2 MiB, in an engine-owned buffer):
+A write whose start or end is not on a block boundary does a read-modify-write of the one or two
+blocks it covers in part, its edges. The blocks between them are written from the guest's memory and
+copied nowhere:
 
 1. Hold every block of the request alone.
 
-2. Read the **two edge blocks** (the first and the last, where each is partial) from their current
-owner, **the writer's own payload included**: a block the writer already owns still holds bytes
-the write keeps. The middle blocks need no read.
+2. Read the **two edge blocks** (the first and the last, where each is partial), one after the other,
+from their current owner into engine-owned memory, **the writer's own payload included**: a block the
+writer already owns still holds bytes the write keeps. The middle blocks need no read.
 
-3. Copy the guest's bytes into the buffer over the edges.
+3. Copy the guest's bytes over the edges.
 
-4. Write the whole range to the payload.
+4. Write the whole range to the payload in one vectored write: the first edge, the guest's memory, the
+last edge. It is a direct write where the guest's memory meets the alignment.
 
 5. On completion, record the blocks `data`.
 
@@ -123,8 +129,9 @@ zero that failed. It marks the engine, and every later zero writes its map bytes
 because the payload of blocks that read as zero may still be allocated, which a rebuilt map would
 read as data.
 
-A zero whose start or end is not on a block boundary is a read-modify-write that writes zero bytes:
-its blocks become `data`, not owned zero.
+A zero whose start or end is not on a block boundary holds its blocks alone and does a
+read-modify-write of its edge blocks, which become `data`; the whole blocks between them become owned
+zero.
 
 The worked example is in [format.md](format.md#a-zero-over-older-data).
 
@@ -132,8 +139,8 @@ The worked example is in [format.md](format.md#a-zero-over-older-data).
 
 | `flush_policy` | A flush |
 |---|---|
-| `order` (every guest disk of AgentRun) | **Completes at once and waits for nothing.** It covers the writes that completed before it, which the file already holds; a barrier would stall its queue for nothing |
-| `sync` | An `fdatasync` of the writer (`IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC`), started behind every request already started. **A failed sync makes the engine fatal**: every waiting and later request fails, and a seal or a switch is refused, because the sync may have lost what the guest saw complete |
+| `order` (every guest disk of AgentRun) | **Completes as its turn comes and waits for no request that runs.** It covers the writes that completed before it, which the file already holds; a barrier would stall its queue for nothing |
+| `sync` | An `fdatasync` of the writer (`IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC`), started once every request before it ended. **A failed sync makes the engine fatal**: every waiting and later request fails, and a seal or a switch is refused, because the sync may have lost what the guest saw complete |
 
 ## Range concurrency
 
@@ -165,8 +172,9 @@ last, as on real hardware.
 
 | Parameter | Value |
 |---|---|
-| Ring depth | 128 entries per engine; no polling thread, no registered files, no restriction |
-| Largest request with an engine-owned buffer (a copy, a partial block) | 2 MiB |
+| Ring depth | 128 entries per engine, one for each request; no polling thread, no registered files, no restriction |
+| Engine-owned memory of a request | None, or the two edge blocks of a partial one (8 KiB); an engine keeps four such pairs for its next partial requests |
+| Ring of the calling thread, for what is no request (a header, a page of the chain index at its first touch, a seal, the child of a cut) | 2 entries, one call at a time; it takes no completion of a request |
 | Largest request that uses retained guest memory and allocates nothing | 64 MiB |
 | Retained request slots of the VMM adapter | 128 |
 | Recently allocated-ahead chunks remembered | 32 |
@@ -176,15 +184,23 @@ guest memory. The VMM retains guest memory (a reference to its mapping) for each
 kernel completes it, so a request's buffer stays valid after the guest's queue moves on, and a
 restore or a shutdown cannot unmap it under the kernel.
 
-- An engine-owned buffer (a merge block, a copy) is owned by the request until its completion is
-reaped; it is never reused while a submission names it.
+- An edge block is owned by the request until its completion is reaped; it is never reused while a
+submission names it.
 
 - The engine's ring registers no restriction: it submits a timeout for its retry, and no other process shares it. (Firecracker's own block engine,
 which serves a drive with no copy-on-write file, restricts its ring to read, write, readv, writev and fsync on fixed files.)
 
-- The engine enters the kernel only with submissions queued, a completion queue overflow or task work.
+- The engine enters the kernel only with submissions queued, or to wait in a drain. The completion
+queue has twice the ring's entries, more than an engine has in flight, so it never overflows.
 
-- The engine's completion eventfd is the device's notifier: the VMM's event loop wakes on it.
+- The engine's completion eventfd is the device's notifier: the VMM's event loop wakes on it. The VMM
+reads it before it takes the first completion of a wake and never after the last, so no completion
+goes unseen. The engine writes it itself for a request that ended with no operation (an order flush,
+a read of zeros).
+
+- **No engine sleeps on a queue's thread.** A change that waits for another queue's blocks has a
+timeout on the ring, and a kernel that takes no submission is asked again at the next wake. The
+VMM's thread filters allow the engine no sleep.
 
 - With no slot free, a request stays in the guest's available ring and counts as throttled; it is
 taken again when a slot frees.
@@ -199,7 +215,8 @@ taken again when a slot frees.
 | `EIO` from a parent or a device base | Fail the request | `VIRTIO_BLK_S_IOERR` |
 | A failed sync flush | The engine is fatal: every waiting and later request fails | `VIRTIO_BLK_S_IOERR` |
 | A write of the seal (its map pages or its sealed byte) that completes with an error or short, such as `ENOSPC` on a map page in a hole | The seal fails and the update is refused; the engine runs on, the writer stays marked changed, and the next seal writes again. The cut or pause is refused with nothing lost | Nothing to the guest |
-| A seal write whose ring wait fails, or a completion that is not the seal's | The write may still be in flight: its buffer is kept, and the engine is fatal | `VIRTIO_BLK_S_IOERR` |
+| A kernel that refuses the engine's submissions for now (`EAGAIN`, `EBUSY`, `ENOMEM`) | They stay queued and are given again at the next wake. After 100 ms, or at once for any other error, the engine is fatal: the requests the kernel never took fail, those it holds end by themselves, and nothing starts any more | Nothing, or `VIRTIO_BLK_S_IOERR` |
+| The same for a call on the thread's own ring (a seal, a page of the index) | Asked again for 100 ms, then the call fails and nothing is in flight. A call the kernel took is waited for until it completed, so its buffer is never freed under it | A read whose index page failed: `VIRTIO_BLK_S_IOERR`; a seal: the update is refused |
 | A failed zero (its map write or its punch) | That request alone fails; the engine runs on. A zero records its blocks before its map write and its punch, so a failed zero reads as zero | `VIRTIO_BLK_S_IOERR` for that request |
 | A request that names memory outside the guest | Refused before submission | `VIRTIO_BLK_S_IOERR` |
 | A malformed descriptor chain (indirect table not 16-aligned, wrong length, nested indirect) | The request is refused | `VIRTIO_BLK_S_IOERR` |
@@ -216,9 +233,11 @@ ring. A request still held after the bound refuses the seal or the switch, and t
 its writer ([chains.md](chains.md#bounded-drain)). A seal or a switch is refused while the engine is
 fatal or holds any request that is pending, started, or completed and not yet taken.
 
-- **Shutdown.** At a VMM exit the kernel completes or cancels every submission before the ring's
-memory is freed; the retained guest memory is released after the ring. An engine whose drain fails
-leaks the buffers of its requests on purpose: the kernel may still write them.
+- **Reset.** The guest may use its memory again once a device reset is answered, so the VMM drains the
+engine first: requests that did not start fail and never run, those that run end by themselves.
+
+- **Shutdown.** An engine that drops discards what did not start and waits for every operation the
+kernel holds before the ring's memory is freed; the retained guest memory is released after the engine.
 
 - **Process death.** A VMM that dies leaves the writer with its allocations and recorded zeros.
 The next open rebuilds the map from them ([format.md](format.md#ownership-map)).
@@ -227,7 +246,9 @@ The next open rebuilds the map from them ([format.md](format.md#ownership-map)).
 
 A drive with `num_queues` > 1 (at most 4, and not above the guest's vCPUs) runs one engine per queue,
 each on its own worker thread, over one shared image. A drive with one queue runs its engine on the
-VMM's own thread. Queue 0 opens the image; the others attach to it and share its files and its map.
+VMM's own thread. Queue 0 opens the image; the others attach to it and share its files and its map. On
+Cloud Hypervisor the drive itself opens the image and every queue attaches; the drive's engine only
+takes part in updates and has no ring for requests.
 Shared changes hold their blocks ([Range concurrency](#range-concurrency)).
 
 A seal or a switch of a multi-queue drive:
@@ -239,7 +260,7 @@ them, so the cost is the slowest worker's.
 whether the path is the file that the engine serves: by the engine's descriptor, never by the path it was opened by. The
 engine of a queue that is a switch behind holds the writer the drive left, whose name a cut removed
 ([chains.md](chains.md)); it answers a switch to the drive's own writer, which the image takes as its seal.
-Each engine joins a shared gate: one atomic word holds the
+An engine that still runs a request is refused the join. Each engine joins a shared gate: one atomic word holds the
 count of engines attached (bits 0 to 19), the count of engines joined (bits 20 to 39), and the flags applying,
 mutated and superseded above them. Creating an engine attaches it and dropping it detaches it. An update begins only
 when every attached engine has joined; a lone engine that is not the drive's only engine refuses the update. A

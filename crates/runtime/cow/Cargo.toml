@@ -11,7 +11,7 @@ publish.workspace = true
 agentrun-block-sys.workspace = true
 agentrun-error.workspace = true
 crc32c.workspace = true
-rustix = { workspace = true, features = ["mm"] }
+rustix = { workspace = true, features = ["event", "mm"] }
 snafu.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

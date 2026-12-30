@@ -1,0 +1,642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 31 Dec 2026 01:40:00 +0800
+Subject: [PATCH] block: a LocalCow queue runs its requests at once
+
+A queue admitted a drain's requests and then ran them one after another
+on its thread, each kernel operation waited for: a guest's queue depth
+of 128 reached the file as a depth of 1, every request of a drain waited
+for all those before it, and the thread served no pause, no kill and no
+new kick meanwhile.
+
+The engine now runs up to 128 requests at once on a ring of its own. The
+queue hands it each request with the guest's memory, which it keeps
+until the request ended, and dispatches once at the end of the drain:
+one entry into the kernel starts everything that waits for no other. The
+engine's eventfd is the queue's notifier, so the worker's event loop
+wakes as requests end, in whatever order they do. Requests that change
+the same blocks keep their order.
+
+A request that the engine refuses fails as it is submitted and no longer
+through a completion; the guest sees the same error status. The drive's
+own engine, which serves no queue, has no ring.
+
+The engine sleeps nowhere any more: a change that waits for the blocks
+of another queue has a timeout on the ring, and submissions the kernel
+does not take for now are given again at the next wake. The block
+thread's filter allows no nanosleep and no clock_nanosleep any more.
+---
+ block/src/formats/local_cow/mod.rs    |  10 +-
+ block/src/formats/local_cow/queue.rs  | 343 +++++++++++---------------
+ block/src/formats/local_cow/tests.rs  |  78 +++++-
+ virtio-devices/src/seccomp_filters.rs |   8 +-
+ 4 files changed, 225 insertions(+), 214 deletions(-)
+
+diff --git a/block/src/formats/local_cow/mod.rs b/block/src/formats/local_cow/mod.rs
+index 4f986f1..7bcffbf 100644
+--- a/block/src/formats/local_cow/mod.rs
++++ b/block/src/formats/local_cow/mod.rs
+@@ -10,9 +10,9 @@
+ //! VMM thread: the engine takes the writer's lock, rebuilds its map and walks
+ //! the chain below it. That engine is the drive's own: it serves no queue.
+ //! Each queue's engine attaches to it, shares its files and its map, and runs
+-//! on the queue's worker thread through the thread's own `io_uring`. The
+-//! engines hold the blocks of their changes in the shared map, so two queues
+-//! never change one block at once.
++//! the queue's requests, up to 128 at once, on the queue's worker thread
++//! through an `io_uring` of its own. The engines hold the blocks of their
++//! changes in the shared map, so two queues never change one block at once.
+ //!
+ //! The delta's header chooses direct I/O and the flush policy, so a drive
+ //! that asks for direct I/O, a read-only drive and a drive with `io_uring`
+@@ -46,7 +46,7 @@
+ use crate::factory::DiskOpenOptions;
+ use crate::{DiskTopology, SECTOR_SIZE};
+ 
+-/// The deepest ring a queue's engine runs: its ring has this many entries.
++/// The deepest ring a queue asks for: its engine's has this many entries.
+ pub const MAX_RING_DEPTH: u32 = 128;
+ /// The requests one queue holds at once, admitted or completed and not yet
+ /// taken; with every slot held the next request stays in the guest's ring.
+@@ -116,6 +116,8 @@ pub fn open(options: &DiskOpenOptions<'_>) -> BlockResult<Self> {
+                 factory: Arc::new(factory),
+                 // The drive shares its image with its queues from the start.
+                 always_hold: true,
++                // Each queue's engine has a ring; the drive's own needs none.
++                opener_serves: false,
+                 hold_retry: HOLD_RETRY,
+                 lock_wait: Duration::ZERO,
+             },
+diff --git a/block/src/formats/local_cow/queue.rs b/block/src/formats/local_cow/queue.rs
+index 255f8a1..fb1672b 100644
+--- a/block/src/formats/local_cow/queue.rs
++++ b/block/src/formats/local_cow/queue.rs
+@@ -9,201 +9,150 @@
+ //! A drain of the virtqueue admits its requests in guest order (data, flush
+ //! and zero alike): admission retains the request's guest memory and issues
+ //! no I/O. At the end of the drain the device dispatches the queue, and the
+-//! engine runs every admitted request in order, one kernel operation in
+-//! flight at a time, on the queue's own ring; each request's completion waits
+-//! for the device to take it. A queue holds at most [`QUEUE_SLOTS`] requests
+-//! admitted or completed and not taken: with every slot held, the next
+-//! request stays in the guest's available ring until a completion is taken.
+-
+-use std::collections::VecDeque;
+-use std::io::{self, IoSlice, IoSliceMut};
+-use std::slice;
++//! engine starts every admitted request that waits for no other, with one
++//! entry into the kernel. The engine's eventfd is the queue's notifier: it
++//! wakes the worker as requests end, in whatever order they do. A queue holds
++//! at most [`QUEUE_SLOTS`] requests, one that ended and was not taken among
++//! them: with every slot held, the next request stays in the guest's
++//! available ring until a completion is taken.
++
++use std::io;
++use std::os::fd::{FromRawFd, IntoRawFd};
+ use std::sync::Arc;
+ 
+-use agentrun_cow::engine::uring::UringFactory;
+-use agentrun_cow::{CowEngine, EngineError, EngineRequest};
+-use log::{error, warn};
+-use smallvec::SmallVec;
+-use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
++use agentrun_cow::engine::{Admission, Segment};
++use agentrun_cow::{CowEngine, EngineError};
++use log::warn;
++use vmm_sys_util::eventfd::EventFd;
+ 
+ use super::update::Membership;
+ use super::{MAX_REQUEST, QUEUE_SLOTS, Shared};
+ use crate::async_io::{AsyncIo, AsyncIoCompletion, AsyncIoError, AsyncIoOperation, AsyncIoResult};
+ 
+-/// A request admitted and not yet run.
+-enum Work {
++/// A request the engine holds.
++enum Held {
++    /// A read or a write, with the memory it moves.
+     Data(AsyncIoOperation),
+-    Flush {
+-        user_data: u64,
+-    },
+-    Zero {
+-        offset: u64,
+-        len: u64,
+-        discard: bool,
+-        user_data: u64,
+-    },
++    /// A flush or a zero: it answers no bytes.
++    Other { user_data: u64 },
+ }
+ 
+ /// The engine of one queue, on the queue's worker thread.
+ pub(super) struct LocalCowQueue {
++    /// Dropped before the memory of its requests: its drop waits for those
++    /// the kernel still runs.
+     engine: CowEngine,
++    /// The requests the engine holds, each at the place it knows it by.
++    slots: Vec<Option<Held>>,
++    free: Vec<usize>,
+     shared: Arc<Shared>,
+-    admitted: VecDeque<Work>,
+-    completed: VecDeque<AsyncIoCompletion>,
++    /// The engine's eventfd.
+     notifier: EventFd,
+-    /// The thread's ring is set up.
+-    ring: bool,
+     /// The drive update this queue joined.
+     member: Membership,
+ }
+ 
+-/// The completion result of an engine call: the bytes it moved, or a
+-/// negative errno.
+-fn result_of(result: Result<u64, EngineError>) -> i32 {
+-    match result {
+-        Ok(bytes) => i32::try_from(bytes).unwrap_or(i32::MAX),
+-        Err(e) => {
+-            warn!("Local COW request failed: {e}");
+-            -e.raw_os_error().unwrap_or(libc::EIO)
+-        }
+-    }
++/// The errno a request that failed answers.
++fn errno_of(error: &EngineError) -> i32 {
++    warn!("Local COW request failed: {error}");
++    error.raw_os_error().unwrap_or(libc::EIO)
+ }
+ 
+ impl LocalCowQueue {
+     pub(super) fn new(engine: CowEngine, shared: Arc<Shared>) -> io::Result<Self> {
++        let notifier = engine
++            .notifier()
++            .ok_or_else(|| io::Error::other("the engine has no ring"))?
++            .try_clone_to_owned()?;
++        // SAFETY: a new descriptor of the engine's eventfd, which the EventFd
++        // owns from here on.
++        let notifier = unsafe { EventFd::from_raw_fd(notifier.into_raw_fd()) };
+         Ok(LocalCowQueue {
+             engine,
++            slots: Vec::new(),
++            free: Vec::new(),
+             shared,
+-            admitted: VecDeque::with_capacity(QUEUE_SLOTS),
+-            completed: VecDeque::with_capacity(QUEUE_SLOTS),
+-            notifier: EventFd::new(EFD_NONBLOCK)?,
+-            ring: false,
++            notifier,
+             member: Membership::default(),
+         })
+     }
+ 
+-    /// The requests the queue holds: admitted, or completed and not taken.
++    /// The requests the queue holds, those that ended and were not taken
++    /// among them.
+     pub(super) fn held(&self) -> usize {
+-        self.admitted.len() + self.completed.len()
++        self.slots.len() - self.free.len()
+     }
+ 
+-    fn admit(&mut self, work: Work, refused: fn(io::Error) -> AsyncIoError) -> AsyncIoResult<()> {
++    /// A free slot for the next request, once the queue left the drive update
++    /// it joined.
++    fn slot(&mut self, refused: fn(io::Error) -> AsyncIoError) -> AsyncIoResult<usize> {
+         if self.held() >= QUEUE_SLOTS {
+             return Err(refused(io::Error::from(io::ErrorKind::WouldBlock)));
+         }
+-        self.admitted.push_back(work);
+-        Ok(())
+-    }
+-
+-    /// Sets up the thread's ring once. A thread that cannot have one fails
+-    /// the drive: every request it holds fails, and so does the next pause.
+-    fn ring_ready(&mut self) -> bool {
+-        if !self.ring {
+-            match UringFactory::probe() {
+-                Ok(_) => self.ring = true,
+-                Err(e) => {
+-                    if !self.shared.failed() {
+-                        error!("Local COW: the queue's thread has no io_uring: {e}");
+-                    }
+-                    self.shared.fail();
+-                }
++        self.shared.slot.leave(&mut self.engine, &mut self.member);
++        Ok(self.free.pop().unwrap_or_else(|| {
++            self.slots.push(None);
++            self.slots.len() - 1
++        }))
++    }
++
++    /// Keeps `held` in `slot` where the engine admitted it. A request that it
++    /// refused it kept nothing of.
++    fn keep(
++        &mut self,
++        slot: usize,
++        admitted: Result<Admission, EngineError>,
++        held: Held,
++        refused: fn(io::Error) -> AsyncIoError,
++    ) -> AsyncIoResult<()> {
++        let error = match admitted {
++            Ok(Admission::Queued) => {
++                self.slots[slot] = Some(held);
++                return Ok(());
+             }
+-        }
+-        self.ring
++            Ok(Admission::Full) => io::Error::from(io::ErrorKind::WouldBlock),
++            Err(e) => io::Error::from_raw_os_error(errno_of(&e)),
++        };
++        self.free.push(slot);
++        self.watch();
++        Err(refused(error))
+     }
+ 
+-    /// Runs a read or a write straight through the memory the operation
+-    /// retains.
+-    fn run_data(&mut self, op: &AsyncIoOperation) -> Result<u64, EngineError> {
+-        // A negative offset reads as one past every disk: the engine refuses it.
+-        let offset = u64::try_from(op.offset()).unwrap_or(u64::MAX);
+-        let iovecs = op.iovecs();
+-        if op.is_read() {
+-            let mut bufs: SmallVec<[IoSliceMut<'_>; 8]> = iovecs
+-                .iter()
+-                .map(|iov| {
+-                    // SAFETY: the operation retains the guest memory (or owns
+-                    // the buffer) each iovec names, valid for `iov_len` bytes,
+-                    // for as long as it lives, and it outlives this call. The
+-                    // engine hands the bytes to the kernel or fills them; the
+-                    // guest owns their contents while the request is in
+-                    // flight, as with every device.
+-                    IoSliceMut::new(unsafe {
+-                        slice::from_raw_parts_mut(iov.iov_base.cast::<u8>(), iov.iov_len)
+-                    })
+-                })
+-                .collect();
+-            self.engine.execute(EngineRequest::Read {
+-                offset,
+-                bufs: &mut bufs,
+-            })
+-        } else {
+-            let bufs: SmallVec<[IoSlice<'_>; 8]> = iovecs
+-                .iter()
+-                .map(|iov| {
+-                    // SAFETY: as for a read; the engine only reads the bytes.
+-                    IoSlice::new(unsafe {
+-                        slice::from_raw_parts(iov.iov_base.cast::<u8>().cast_const(), iov.iov_len)
+-                    })
+-                })
+-                .collect();
+-            self.engine.execute(EngineRequest::Write {
+-                offset,
+-                bufs: &bufs,
+-            })
+-        }
++    fn zero(
++        &mut self,
++        offset: u64,
++        length: u64,
++        user_data: u64,
++        refused: fn(io::Error) -> AsyncIoError,
++    ) -> AsyncIoResult<()> {
++        let slot = self.slot(refused)?;
++        let admitted = self.engine.enqueue_zero(slot as u64, offset, length);
++        self.keep(slot, admitted, Held::Other { user_data }, refused)
+     }
+ 
+-    /// Runs one admitted request; a thread without a ring fails it.
+-    fn run(&mut self, work: Work, ready: bool) -> AsyncIoCompletion {
+-        let failed = -libc::EIO;
+-        match work {
+-            Work::Data(op) => {
+-                let result = if ready {
+-                    result_of(self.run_data(&op))
+-                } else {
+-                    failed
+-                };
+-                AsyncIoCompletion::from_operation(op, result)
+-            }
+-            Work::Flush { user_data } => {
+-                let result = if ready {
+-                    result_of(self.engine.flush().map(|()| 0))
+-                } else {
+-                    failed
+-                };
+-                AsyncIoCompletion::new(user_data, result, None)
+-            }
+-            Work::Zero {
+-                offset,
+-                len,
+-                discard,
+-                user_data,
+-            } => {
+-                let result = if ready {
+-                    let request = if discard {
+-                        EngineRequest::Discard { offset, len }
+-                    } else {
+-                        EngineRequest::WriteZeroes { offset, len }
+-                    };
+-                    // A zero answers no bytes.
+-                    result_of(self.engine.execute(request).map(|_| 0))
+-                } else {
+-                    failed
+-                };
+-                AsyncIoCompletion::new(user_data, result, None)
+-            }
++    /// Fails the drive once its engine did in a way no request answers for.
++    fn watch(&self) {
++        if self.engine.is_fatal() {
++            self.shared.fail();
+         }
+     }
+ }
+ 
++/// The memory `op` moves, as the engine takes it.
++fn segments(op: &AsyncIoOperation) -> impl Iterator<Item = Segment> + '_ {
++    op.iovecs()
++        .iter()
++        .map(|iov| Segment::new(iov.iov_base.cast::<u8>(), iov.iov_len))
++}
++
+ impl AsyncIo for LocalCowQueue {
+     fn notifier(&self) -> &EventFd {
+         &self.notifier
+     }
+ 
+     fn submit_data_operation(&mut self, op: AsyncIoOperation) -> AsyncIoResult<()> {
+-        let refused = if op.is_read() {
++        let read = op.is_read();
++        let refused = if read {
+             AsyncIoError::ReadVectored
+         } else {
+             AsyncIoError::WriteVectored
+@@ -214,56 +163,71 @@ fn submit_data_operation(&mut self, op: AsyncIoOperation) -> AsyncIoResult<()> {
+                 "Local COW: a request is at most 64 MiB",
+             )));
+         }
+-        self.admit(Work::Data(op), refused)
++        // A negative offset reads as one past every disk: the engine refuses it.
++        let offset = u64::try_from(op.offset()).unwrap_or(u64::MAX);
++        let slot = self.slot(refused)?;
++        // SAFETY: the operation retains the guest memory (or owns the buffer)
++        // each iovec names, valid for its length, for as long as it lives. It
++        // is kept in its slot until its completion is taken, and the engine is
++        // dropped before the slots. The guest owns the bytes meanwhile, as with
++        // every device.
++        let admitted = unsafe {
++            if read {
++                self.engine.enqueue_read(slot as u64, offset, segments(&op))
++            } else {
++                self.engine
++                    .enqueue_write(slot as u64, offset, segments(&op))
++            }
++        };
++        self.keep(slot, admitted, Held::Data(op), refused)
+     }
+ 
+     fn fsync(&mut self, user_data: Option<u64>) -> AsyncIoResult<()> {
+-        match user_data {
+-            Some(user_data) => self.admit(Work::Flush { user_data }, AsyncIoError::Fsync),
++        let Some(user_data) = user_data else {
+             // A write-through flush after a write completed runs at once.
+-            None => {
+-                let ready = self.ring_ready();
+-                let result = if ready {
+-                    self.engine.flush().map_err(|e| {
+-                        io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(libc::EIO))
+-                    })
+-                } else {
+-                    Err(io::Error::from_raw_os_error(libc::EIO))
+-                };
+-                if self.engine.is_fatal() {
+-                    self.shared.fail();
+-                }
+-                result.map_err(AsyncIoError::Fsync)
+-            }
+-        }
++            let flushed = self.engine.flush_completed();
++            self.watch();
++            return flushed
++                .map_err(|e| AsyncIoError::Fsync(io::Error::from_raw_os_error(errno_of(&e))));
++        };
++        let slot = self.slot(AsyncIoError::Fsync)?;
++        let admitted = self.engine.enqueue_flush(slot as u64);
++        self.keep(
++            slot,
++            admitted,
++            Held::Other { user_data },
++            AsyncIoError::Fsync,
++        )
+     }
+ 
+     fn punch_hole(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
+-        self.admit(
+-            Work::Zero {
+-                offset,
+-                len: length,
+-                discard: true,
+-                user_data,
+-            },
+-            AsyncIoError::PunchHole,
+-        )
++        self.zero(offset, length, user_data, AsyncIoError::PunchHole)
+     }
+ 
+     fn write_zeroes(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
+-        self.admit(
+-            Work::Zero {
+-                offset,
+-                len: length,
+-                discard: false,
+-                user_data,
+-            },
+-            AsyncIoError::WriteZeroes,
+-        )
++        self.zero(offset, length, user_data, AsyncIoError::WriteZeroes)
+     }
+ 
+     fn next_completed_request(&mut self) -> Option<AsyncIoCompletion> {
+-        self.completed.pop_front()
++        loop {
++            let ended = self.engine.next_completion();
++            self.watch();
++            let ended = ended?;
++            let slot = ended.id as usize;
++            // Every id is a slot's.
++            let Some(held) = self.slots.get_mut(slot).and_then(Option::take) else {
++                continue;
++            };
++            self.free.push(slot);
++            let result = match &ended.result {
++                Ok(bytes) => i32::try_from(*bytes).unwrap_or(i32::MAX),
++                Err(e) => -errno_of(e),
++            };
++            return Some(match held {
++                Held::Data(op) => AsyncIoCompletion::from_operation(op, result),
++                Held::Other { user_data } => AsyncIoCompletion::new(user_data, result.min(0), None),
++            });
++        }
+     }
+ 
+     /// The engine finds the direct I/O alignment of each request itself.
+@@ -272,21 +236,8 @@ fn alignment(&self) -> Option<u64> {
+     }
+ 
+     fn dispatch(&mut self) {
+-        if self.admitted.is_empty() {
+-            return;
+-        }
+-        self.shared.slot.leave(&mut self.engine, &mut self.member);
+-        let ready = self.ring_ready();
+-        while let Some(work) = self.admitted.pop_front() {
+-            let completion = self.run(work, ready);
+-            self.completed.push_back(completion);
+-        }
+-        if self.engine.is_fatal() {
+-            self.shared.fail();
+-        }
+-        if let Err(e) = self.notifier.write(1) {
+-            error!("Local COW: cannot signal completions: {e}");
+-        }
++        self.engine.dispatch();
++        self.watch();
+     }
+ 
+     fn has_room(&self) -> bool {
+diff --git a/block/src/formats/local_cow/tests.rs b/block/src/formats/local_cow/tests.rs
+index 9e8746d..7fe5c09 100644
+--- a/block/src/formats/local_cow/tests.rs
++++ b/block/src/formats/local_cow/tests.rs
+@@ -5,7 +5,7 @@
+ 
+ use std::os::unix::fs::symlink;
+ use std::path::{Path, PathBuf};
+-use std::{fs, iter, thread};
++use std::{fs, thread};
+ 
+ use agentrun_cow::PositionalIo;
+ use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
+@@ -77,14 +77,37 @@ fn queue(disk: &LocalCowDisk) -> Box<dyn AsyncIo> {
+ /// Dispatches what `io` admitted and takes the one completion.
+ fn complete(io: &mut dyn AsyncIo) -> AsyncIoCompletion {
+     io.dispatch();
+-    let completion = io.next_completed_request().unwrap();
++    let completion = next(io);
+     assert!(io.next_completed_request().is_none());
+     completion
+ }
+ 
++/// The next completion, waited for on the queue's notifier as the device does.
++fn next(io: &mut dyn AsyncIo) -> AsyncIoCompletion {
++    loop {
++        let mut wait = libc::pollfd {
++            fd: io.notifier().as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // SAFETY: one pollfd of this frame.
++        assert_eq!(unsafe { libc::poll(&raw mut wait, 1, 10_000) }, 1);
++        io.notifier().read().unwrap();
++        if let Some(completion) = io.next_completed_request() {
++            // What is left is still to be woken for.
++            io.notifier().write(1).unwrap();
++            return completion;
++        }
++    }
++}
++
++/// The result of a write: a refused one answers -1.
+ fn write(io: &mut dyn AsyncIo, offset: u64, data: Vec<u8>) -> i32 {
+     let op = AsyncIoOperation::write_from_vec(offset as i64, OwnedIoBuffer::from_vec(data), 1);
+-    io.submit_data_operation(op).unwrap();
++    if io.submit_data_operation(op).is_err() {
++        assert!(io.next_completed_request().is_none());
++        return -1;
++    }
+     complete(io).result
+ }
+ 
+@@ -199,7 +222,7 @@ fn zeros_and_discards_read_as_zero_and_flushes_complete() {
+ }
+ 
+ #[test]
+-fn requests_run_in_the_order_they_were_admitted() {
++fn requests_that_overlap_run_in_the_order_they_were_admitted() {
+     let drive = drive();
+     let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
+     let mut io = queue(&disk);
+@@ -213,14 +236,53 @@ fn requests_run_in_the_order_they_were_admitted() {
+     // Nothing runs before the dispatch.
+     assert!(io.next_completed_request().is_none());
+     io.dispatch();
+-    let order: Vec<u64> = iter::from_fn(|| io.next_completed_request())
+-        .map(|c| c.user_data)
+-        .collect();
+-    assert_eq!(order, [10, 11, 12, 13]);
++    let order: Vec<u64> = (0..4).map(|_| next(io.as_mut()).user_data).collect();
++    let place = |id| order.iter().position(|seen| *seen == id).unwrap();
++    assert!(place(10) < place(11), "{order:?}");
++    assert!(order.contains(&12) && order.contains(&13), "{order:?}");
+     assert_eq!(read(io.as_mut(), 0, 4096), vec![0; 4096]);
+     assert_eq!(read(io.as_mut(), 4096, 4096), vec![2; 4096]);
+ }
+ 
++/// Writes of every block of the disk in flight at once, their memory kept
++/// until each ended; the queue is dropped with some of them unfinished.
++#[test]
++fn a_queue_runs_its_requests_at_once_and_ends_them_before_it_goes() {
++    let drive = drive();
++    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
++    let mut io = queue(&disk);
++    let blocks = QUEUE_SLOTS as u64;
++    for round in 0..4u8 {
++        for block in 0..blocks {
++            let data = OwnedIoBuffer::from_vec(vec![round ^ block as u8; 4096]);
++            let op = AsyncIoOperation::write_from_vec((block * BLOCK) as i64, data, block);
++            io.submit_data_operation(op).unwrap();
++        }
++        assert!(!io.has_room());
++        io.dispatch();
++        let mut ended: Vec<u64> = (0..blocks)
++            .map(|_| {
++                let completion = next(io.as_mut());
++                assert_eq!(completion.result, 4096);
++                completion.user_data
++            })
++            .collect();
++        ended.sort_unstable();
++        assert_eq!(ended, (0..blocks).collect::<Vec<u64>>());
++    }
++    for block in 0..blocks {
++        let data = OwnedIoBuffer::from_vec(vec![0x5a; 4096]);
++        let op = AsyncIoOperation::write_from_vec((block * BLOCK) as i64, data, block);
++        io.submit_data_operation(op).unwrap();
++    }
++    io.dispatch();
++    drop(io);
++    let mut other = queue(&disk);
++    for block in [0, 77, blocks - 1] {
++        assert_eq!(read(other.as_mut(), block * BLOCK, 4096), vec![0x5a; 4096]);
++    }
++}
++
+ #[test]
+ fn a_full_queue_answers_would_block_until_a_completion_is_taken() {
+     let drive = drive();
+diff --git a/virtio-devices/src/seccomp_filters.rs b/virtio-devices/src/seccomp_filters.rs
+index 1a542e5..7fdd750 100644
+--- a/virtio-devices/src/seccomp_filters.rs
++++ b/virtio-devices/src/seccomp_filters.rs
+@@ -115,14 +115,10 @@ fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+ 
+ fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+     vec![
+-        // The local COW engine sets up a ring on each queue's thread and
+-        // sleeps while another queue holds the blocks it changes.
+-        #[cfg(feature = "local-cow")]
+-        (libc::SYS_clock_nanosleep, vec![]),
++        // The local COW engine reads its chain's index through a ring of the
++        // queue's thread, which it sets up at the first read.
+         #[cfg(feature = "local-cow")]
+         (libc::SYS_io_uring_setup, vec![]),
+-        #[cfg(feature = "local-cow")]
+-        (libc::SYS_nanosleep, vec![]),
+         (libc::SYS_fallocate, vec![]),
+         (libc::SYS_fcntl, vec![]),
+         (libc::SYS_fdatasync, vec![]),

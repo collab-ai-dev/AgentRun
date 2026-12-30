@@ -141,7 +141,8 @@ guard takes a decoded image once the last publication that reads it has ended.
 
 A cut of a running guest's drive waits at most 150 ms for the requests the drive holds. The bound is chosen under the
 200 ms a user may notice; design goal, not measured. On Cloud Hypervisor it is `local_cow.settle_wait_ms`, sent with each
-cut of a running drive (`settle_ms`); on Firecracker it is a constant of the VMM. A capture of a stopped Cloud Hypervisor
+cut of a running drive (`settle_ms`); on Firecracker it is a constant of the VMM. The seal of a stopped guest's drive waits
+longer, since nobody but the capture does: up to 10 s on Firecracker. A capture of a stopped Cloud Hypervisor
 guest names no bound, so upstream's holds there: up to 30 s for the requests and 10 s for the update's join
 ([vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md)). So does it for the stop of the vCPUs around a cut of two disks,
 which waits for every device's requests.

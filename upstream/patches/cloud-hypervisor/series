@@ -39,3 +39,4 @@
 0038-virtio-devices-a-failed-device-worker-goes-on-answer.patch
 0039-virtio-devices-a-LocalCow-drive-s-update-waits-as-lo.patch
 0040-virtio-devices-a-drive-may-offer-its-guest-no-flush.patch
+0041-block-a-LocalCow-queue-runs-its-requests-at-once.patch

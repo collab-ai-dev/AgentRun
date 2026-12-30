@@ -29,8 +29,13 @@ pub(crate) fn check_config(config: &VirtioBlockConfig) -> Result<(), VirtioBlock
     Ok(())
 }
 
-/// The bound of a running cut's wait for the requests a drive holds.
+/// The bound of a running cut's wait for the requests a drive holds: the guest runs meanwhile, and
+/// a drive of one queue holds the VMM's own thread.
 pub const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The bound of a seal's wait for them. A guest is paused before its drives are sealed where they
+/// are, so only the capture waits, and a slow disk does not fail it.
+pub const SEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a drive update asks of a local COW drive's engine.
 #[cfg(feature = "local-cow")]
@@ -77,10 +82,18 @@ pub(crate) fn cow_update(
     ))
 }
 
-/// Applies `update` to the engine of a drive's only queue. The queue's requests run whole on the
-/// thread that serves it, so a drive that answers an update holds no request: its completions are
-/// on the used ring already, and the settle is immediate. New requests wait in the available ring
-/// meanwhile, and the guest runs on.
+/// The refusal of an update while a queue of the drive still holds a request: the drive keeps its
+/// writer, and its requests go on.
+#[cfg(feature = "local-cow")]
+pub(crate) fn still_held(wait: std::time::Duration) -> VirtioBlockError {
+    VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Engine(format!(
+        "the drive still holds a request after {} ms",
+        wait.as_millis()
+    ))))
+}
+
+/// Applies `update` to the engine of a drive's only queue, which holds no request: its queue
+/// settled, and what ended is on the used ring.
 #[cfg(feature = "local-cow")]
 pub(crate) fn apply(
     engine: &mut super::io::local_cow::LocalCowEngine,
@@ -115,11 +128,20 @@ pub(crate) fn update_drive(
         return Ok(false);
     }
     let read_only = block.config.is_read_only;
+    // The drive's own path asks for the seal of its writer.
+    let wait = if path == block.config.path_on_host {
+        SEAL_WAIT
+    } else {
+        SETTLE_WAIT
+    };
     let resources = match &mut block.state {
         BlockRuntimeState::Configuring(resources, _) => resources.as_mut_slice(),
-        BlockRuntimeState::Inline(worker) => std::slice::from_mut(&mut worker.resources),
+        BlockRuntimeState::Inline(worker) => {
+            worker.update_local_cow(path, wait)?;
+            return Ok(true);
+        }
         BlockRuntimeState::Threaded(active) => {
-            update_workers(&active.worker_handles, path, read_only)?;
+            update_workers(&active.worker_handles, path, read_only, wait)?;
             return Ok(true);
         }
         BlockRuntimeState::Placeholder => return Ok(false),
@@ -150,25 +172,33 @@ pub(crate) fn follow_update(disk: &mut super::device::DiskProperties) {
     let _ = disk;
 }
 
-/// The update of a drive whose queues run on workers: every worker pauses (each settles its
-/// queue), each joins the update in turn and the last engine to join applies it, then every worker
-/// resumes. A refusal on any engine refuses the update, and the drive keeps its writer.
+/// The update of a drive whose queues run on workers: every worker settles its queue and pauses,
+/// all of them at once; each joins the update in turn and the last engine to join applies it; then
+/// every worker resumes. A queue that still holds a request, or a refusal of any engine, refuses
+/// the update, and the drive keeps its writer.
 #[cfg(feature = "local-cow")]
 fn update_workers(
     handles: &[super::worker::WorkerHandle],
     path: &str,
     read_only: bool,
+    wait: std::time::Duration,
 ) -> Result<(), VirtioBlockError> {
-    use super::worker::FlushMode;
-
     for handle in handles {
-        handle.pause(FlushMode::Drain);
+        handle.begin_settle(wait);
     }
     let mut result = Ok(());
+    // Every worker answers, also after one that holds a request.
     for handle in handles {
+        if !handle.settled() {
+            result = Err(still_held(wait));
+        }
+    }
+    for handle in handles {
+        if result.is_err() {
+            break;
+        }
         if let Err(err) = handle.update_disk_image(path.to_string(), read_only) {
             result = Err(err);
-            break;
         }
     }
     for handle in handles {
@@ -413,7 +443,10 @@ mod tests {
         engine.engine().leave();
         second.engine().leave();
         let after = open_descriptors(&dir.join("disk.cow"));
-        assert!(after < idle, "{after} descriptors after the leave, {idle} before");
+        assert!(
+            after < idle,
+            "{after} descriptors after the leave, {idle} before"
+        );
         assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
         assert_eq!(second.writer_path(), child.canonicalize().unwrap());
     }

@@ -26,6 +26,7 @@ vmm devices::virtio::block::virtio::io::local_cow::
 vmm devices::virtio::block::virtio::request::segments::
 vmm devices::virtio::queue::indirect::
 vmm devices::virtio::block::virtio::local_cow_drive::
+vmm devices::virtio::block::virtio::worker::local_cow::
 vmm io_uring::operation::vectored::
 firecracker api_server::request::vcpu_cgroup::
 firecracker api_server::request::dirty_pages::

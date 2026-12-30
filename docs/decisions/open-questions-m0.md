@@ -533,14 +533,6 @@ line, as the page says, so those two upstream lines change.
 device's own check (and its `EINVAL`) stays for a mapping that reaches it, and no mapping of a space descriptor can become executable,
 since the device also clears `VM_MAYEXEC` (an `mprotect` to `PROT_EXEC` answers `EACCES`). The `page` self-test accepts either answer.
 
-### The local COW engine's settle inside Firecracker
-
-[vmm/firecracker.md](../vmm/firecracker.md#local-cow-engine) bounds a running cut's settle at 150 ms of draining completions, and
-the async engine keeps requests in flight. The engine `agentrun-cow` gives the VMM is synchronous: one request runs whole on the
-thread that serves its queue. **Meanwhile**: a `LocalCow` request completes before its queue thread takes the next one, so a drive
-that answers an update holds no request and the settle is immediate; the 150 ms bound only logs a warning when an update takes
-longer. No submission batching across requests of one queue.
-
 ### Seccomp rules the Firecracker page calls "none new"
 
 [vmm/firecracker.md](../vmm/firecracker.md#block-device-size) says `BLKGETSIZE64` is already allowed on the VMM thread; the pinned
