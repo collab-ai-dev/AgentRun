@@ -155,6 +155,9 @@ impl DiskChain {
     /// Refuses a cut that would pass `MAX_LAYERS` layers, its writer counted: the cut seals the
     /// writer and adds a new one.
     pub fn check_room_for_cut(&self) -> Result<()> {
+        if self.sealed.len() + 2 > MAX_LAYERS {
+            crate::METRICS.cut_refused_full();
+        }
         ensure!(
             self.sealed.len() + 2 <= MAX_LAYERS,
             ChainFullSnafu {

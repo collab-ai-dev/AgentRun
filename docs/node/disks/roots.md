@@ -548,10 +548,11 @@ it. Holding the whole reservation to the commit would count those writes twice a
 
 ### Host bytes per sandbox
 
-Each sweep samples the host bytes of up to 64 running sandboxes in turn: the files of each VM's run
-and delta directories, each counted only for the blocks it holds of its own (from its extent map,
-read without writeback), so a writer counts what its guest wrote and a shared base counts nothing.
-The sample is reported per sandbox and never charged or refused.
+Each maintenance pass (`remote_block.maintenance_interval_secs`) samples the host bytes of up to 64 running sandboxes in
+turn: the allocated blocks of the files in each run's chain directory that have no other name. A writer so counts what its
+guest wrote; a linked base, and a sealed delta that a checkpoint holds too, count nothing, since neither goes with the run.
+The node reports the sum and the largest (`agentrun_sandbox_host_bytes`, `_largest`), and names the five largest in a
+warning at each pass while a data directory is above its high mark. The sample is never charged or refused.
 
 The sparse cache and the hydration store are swept to their budgets every 60 s, least recently used
 first: unset, the sparse cache's budget is a tenth of its filesystem up to 32 GiB, the hydration

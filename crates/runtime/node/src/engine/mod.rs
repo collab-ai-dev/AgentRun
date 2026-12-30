@@ -367,6 +367,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) stopped_guests: crate::entry::StoppedGuests,
     /// The stores whose versions wait for the origin.
     pub(crate) uploads: crate::versions::Lanes,
+    /// What each running sandbox holds of the node's disks.
+    pub(crate) host_bytes: Mutex<crate::entry::host_bytes::HostBytes>,
     /// What the cell was told of the disk versions here, and what it is told next.
     pub(crate) reports: Arc<crate::versions::Reports>,
     /// When this process began, by the engine's clock: a commit of a version that the process
@@ -642,6 +644,7 @@ impl<D: Driver + 'static> Engine<D> {
             compactions: crate::versions::CompactQueue::default(),
             stopped_guests: crate::entry::StoppedGuests::default(),
             uploads: crate::versions::Lanes::default(),
+            host_bytes: Mutex::default(),
             reports: Arc::default(),
             began_ms,
             take_turns: crate::entry::disk_versions::TakeTurns::default(),

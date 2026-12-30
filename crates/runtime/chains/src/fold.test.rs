@@ -157,6 +157,7 @@ fn a_fold_reads_as_the_deltas_it_folds() {
     let node = node(16);
     let (hold, expected) = four_deltas(&node);
     let chain = hold.chain("d3.d0.cow").unwrap();
+    let counted = crate::METRICS.folds();
     let middle = fold_window(
         &node.root.merging(),
         hold.dir(),
@@ -169,6 +170,8 @@ fn a_fold_reads_as_the_deltas_it_folds() {
     )
     .unwrap();
     assert_eq!(middle.name, "d2.d0.cow");
+    let folds = crate::METRICS.folds();
+    assert!(folds.0 > counted.0 && folds.1 >= counted.1 + middle.copied_blocks * BLOCK);
     assert_eq!(middle.folded, ["d2.d0.cow", "d1.d0.cow"]);
     assert_eq!(middle.level, 1);
     assert!(!hold.dir().join("d1.d0.cow").exists());

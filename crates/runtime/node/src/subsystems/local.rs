@@ -968,7 +968,7 @@ impl std::fmt::Display for LayoutLaps {
 }
 
 /// The name of a run's chain directory.
-fn run_dir_name(sandbox: SandboxId, generation: ExecutionGeneration) -> String {
+pub(crate) fn run_dir_name(sandbox: SandboxId, generation: ExecutionGeneration) -> String {
     format!("{sandbox}.g{}", generation.0)
 }
 

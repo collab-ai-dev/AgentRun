@@ -86,8 +86,9 @@ pub struct DeltaRoot {
 impl DeltaRoot {
     /// The delta root at `path`, its directories created if absent.
     pub fn open(path: &Path) -> Result<Self> {
-        create_dir(path, 0o755)?;
-        create_dir(&path.join("vms"), 0o755)?;
+        // Every VMM passes through these two to its own directory, and none lists the others.
+        shared_dir(path)?;
+        shared_dir(&path.join("vms"))?;
         for private in ["holds", "pins", "merging", "device-bases", "versions"] {
             create_dir(&path.join(private), 0o700)?;
         }
@@ -179,6 +180,18 @@ pub(crate) fn create_dir(path: &Path, mode: u32) -> Result<()> {
             path,
         }),
     }
+}
+
+/// Creates `path` as a directory that others pass through and do not list, or gives it that mode.
+fn shared_dir(path: &Path) -> Result<()> {
+    const MODE: u32 = 0o711;
+    create_dir(path, MODE)?;
+    let context = |op| IoSnafu { op, path };
+    let meta = fs::metadata(path).context(context("stat"))?;
+    if meta.permissions().mode() & 0o777 == MODE {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(MODE)).context(context("set the mode of"))
 }
 
 /// Removes a directory tree; a missing one is removed already.

@@ -34,6 +34,7 @@ pub(crate) mod handoff;
 pub(crate) mod held;
 pub(crate) mod holding;
 pub(crate) mod home;
+pub(crate) mod host_bytes;
 pub(crate) mod hydration;
 mod image_evict;
 pub(crate) mod image_uses;

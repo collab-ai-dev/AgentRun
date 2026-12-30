@@ -329,6 +329,7 @@ fn stage_fold(
             return Err(error);
         }
     };
+    crate::METRICS.folded(copied_blocks * BLOCK);
     Ok(StagedFold {
         path: staged,
         fold: Fold {

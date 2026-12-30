@@ -886,6 +886,11 @@ pub struct EngineMetrics {
     pub disk_paused_deleted_total: Counter,
     /// The bytes of the pauses the disk's relief deleted.
     pub disk_paused_deleted_bytes_total: Counter,
+    /// The bytes that the running sandboxes hold of the node's disks, each file with one name
+    /// alone, as each was last looked at.
+    pub sandbox_host_bytes: Gauge,
+    /// The bytes of the one of them that holds the most.
+    pub sandbox_host_bytes_largest: Gauge,
     /// Leases of flat memory images held by executions that map them.
     pub flat_memory_leases: Gauge,
     /// Decodes of flat memory images running.

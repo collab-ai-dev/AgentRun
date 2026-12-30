@@ -44,8 +44,8 @@ one capture is `<hold>.d<i>.<attempt>.cow`, and a memory layer `<hold>.m.cow` or
 one more than the largest generation that has a name in the VM's directory. The generations have gaps: a cut removes the name of the
 writer that it sealed, so the newest writer is the one of the largest generation and not the last of an unbroken count.
 
-Only the node lists or passes through `holds/`, `pins/`, `merging/`, `versions/` and `imports/` (mode `0700`). A VMM passes
-through `vms/` to its own directory and lists none. No chain directory changes under a reader's feet, so none takes a lock: a VM's directory gains names while its VMM runs (the deltas its
+The delta root and `vms/` are mode `0711`, mended at each open: a VMM passes through them to its own directory and lists none. Only the node lists or passes through `holds/`, `pins/`, `merging/`, `versions/` and `imports/` (mode `0700`).
+No chain directory changes under a reader's feet, so none takes a lock: a VM's directory gains names while its VMM runs (the deltas its
 captures seal, their indexes and folds) and loses a name only in two ways: an index that the next one replaces, or a delta that a fold replaced
 (the rebase below), removed only after the index naming the fold is written. The VMM opens only the files its current index names and never lists
 the directory. A hold

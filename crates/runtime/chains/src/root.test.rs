@@ -9,7 +9,8 @@ fn a_delta_root_has_its_directories_and_their_modes() {
     let root = data.delta_root().unwrap();
     assert_eq!(root.path(), dir.path().join("data/deltas"));
     for (name, mode) in [
-        ("vms", 0o755),
+        (".", 0o711),
+        ("vms", 0o711),
         ("holds", 0o700),
         ("pins", 0o700),
         ("merging", 0o700),
@@ -26,7 +27,13 @@ fn a_delta_root_has_its_directories_and_their_modes() {
         0o755
     );
     assert_eq!(data.flat_memory().unwrap(), flat);
-    // Opening again finds what exists.
+    // Opening again finds what exists, and mends the modes that others could list by.
+    for shared in [root.path().to_path_buf(), root.vms()] {
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        data.delta_root().unwrap();
+        let mode = fs::metadata(&shared).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o711, "{}", shared.display());
+    }
     let again = data.delta_root().unwrap();
     assert_eq!(again, root);
     let vm = root.vm("vm-1").unwrap();

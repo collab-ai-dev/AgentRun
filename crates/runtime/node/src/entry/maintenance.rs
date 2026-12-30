@@ -348,6 +348,7 @@ impl<D: Driver + 'static> Engine<D> {
             return report;
         }
         self.mend_rootfs_cuts(true);
+        self.sample_host_bytes();
         let store = match self.publication_store() {
             Ok(store) => store,
             Err(error) => {

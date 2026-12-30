@@ -83,10 +83,12 @@ fn the_room_for_a_cut_counts_the_sealed_writer_and_its_child() {
     Cut::run(&drive, "last.d0.cow", false, &mut updater).unwrap();
     let full = drive.chain().unwrap();
     assert_eq!(full.layers(), MAX_LAYERS);
+    let refused = crate::METRICS.cuts_refused_full();
     assert!(matches!(
         full.check_room_for_cut(),
         Err(crate::ChainError::ChainFull { .. })
     ));
+    assert!(crate::METRICS.cuts_refused_full() > refused);
 }
 
 #[test]
