@@ -1979,3 +1979,109 @@ fn a_disk_over_a_template_that_the_node_holds_stands_on_the_template_s_image() {
         Some(template.assembly_digest().to_string().as_str())
     );
 }
+
+/// What `node` publishes of the root disk of the checkpoint `artifact`, encoded by the plan that
+/// it made: the chain's document. Each of its new objects goes into `origin`, by name.
+fn publish_disk(
+    node: &FakeNode,
+    artifact: ArtifactId,
+    origin: &mut std::collections::BTreeMap<String, PathBuf>,
+) -> agentrun_artifact_format::Frozen<agentrun_artifact_format::DiskChainDocument> {
+    use agentrun_publication::disk::{DiskEncoder, LocalBase, read_document};
+    use agentrun_publication::{DiskBase, LocalDisk};
+    let engine = node.engine();
+    let operation = agentrun_identity::OperationId::new_create();
+    let order = crate::entry::publish::tests::order(artifact, operation);
+    engine.ensure_publication(order).unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let mut plan = steps.iter().rev().find_map(disk_plan).unwrap();
+    let plan: LocalDisk = serde_json::from_value(plan["local"].take()).unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let stop = agentrun_publication::Stop::new();
+    let encoder = DiskEncoder {
+        store: &store,
+        compression: plan.compression,
+        tenant: tenant(),
+        producer: "agentrun-test 1",
+        stop: &stop,
+        reserve: 0,
+    };
+    let encoded = |base: LocalBase<'_>| {
+        encoder
+            .local_named(base, &plan.deltas, plan.content_names)
+            .unwrap()
+    };
+    let disk = match &plan.base {
+        DiskBase::Chain(document) => encoded(LocalBase::Held(&read_document(document).unwrap())),
+        DiskBase::Registered(base) => {
+            encoded(LocalBase::Chain(&read_document(&base.document).unwrap()))
+        }
+        DiskBase::Image(image) => match &plan.derived_from {
+            Some(known) => encoded(LocalBase::Realized(image, &read_document(known).unwrap())),
+            None => encoded(LocalBase::Image(image)),
+        },
+    };
+    for layer in &disk.layers {
+        origin.insert(layer.name.to_string(), store.object_path(&layer.name));
+    }
+    disk.document
+}
+
+#[test]
+fn a_disk_that_goes_from_node_to_node_reads_as_its_guests_wrote_it() {
+    // Each node, for the files that the next one reads of it.
+    let mut nodes = vec![FakeNode::local()];
+    let (remote, disk, mut model, drive) = published_chain(&nodes[0], false);
+    let mut id = sandbox();
+    nodes[0]
+        .engine()
+        .create_from_published(remote_request(&nodes[0], id, &remote), remote, vec![disk])
+        .unwrap();
+    let mut origin = nodes[0].remote.objects.lock().clone();
+    let blocks = model.len() as u64 / 4096;
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    for hop in 0..4u8 {
+        let node = nodes.last().unwrap();
+        // The guest writes, over some of what the hop before left and beside it.
+        let mut wrote = Vec::new();
+        for write in 0..6u8 {
+            random = random.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(1);
+            wrote.push(((random >> 33) % blocks, [1 + hop * 8 + write; 4096]));
+        }
+        // Its filesystem's superblock says of which kind the disk is.
+        let mut first = [0u8; 4096];
+        first[1024 + 0x18..1024 + 0x1C].copy_from_slice(&2u32.to_le_bytes());
+        first[1024 + 0x38..1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        wrote.push((0, first));
+        for (block, bytes) in &wrote {
+            crate::entry::maintenance::tests::write_block(node, id, drive, *block, bytes);
+            let at = usize::try_from(block * 4096).unwrap();
+            model[at..at + 4096].copy_from_slice(bytes);
+        }
+
+        let artifact = crate::entry::publish::tests::snapshot_of(node, id);
+        let document = publish_disk(node, artifact, &mut origin);
+        let mut remote = node.publish_remote_of(id);
+        let image = image_name(drive);
+        remote.files.retain(|file| file.name != image);
+        origin.extend(node.remote.objects.lock().clone());
+        let disk = RemoteDisk {
+            drive,
+            document: document.bytes().to_vec(),
+            base: None,
+        };
+
+        let next = FakeNode::local();
+        next.remote.objects.lock().clone_from(&origin);
+        id = sandbox();
+        next.engine()
+            .create_from_published(remote_request(&next, id, &remote), remote, vec![disk])
+            .unwrap();
+        assert!(
+            read_disk(&next, id, drive, model.len()) == model,
+            "hop {hop} reads as it was written"
+        );
+        nodes.push(next);
+    }
+}

@@ -572,6 +572,17 @@ fn write_laid_out(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, b
 /// the sandbox's run without reading its base, as an engine records a whole-block write: the
 /// payload, then the block's byte of the map. A served device's base opens on Linux alone.
 fn write_writer(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byte: u8) {
+    write_block(node, sandbox, drive, block, &[byte; 4096]);
+}
+
+/// [`write_writer`] of the block `bytes`.
+pub(crate) fn write_block(
+    node: &FakeNode,
+    sandbox: SandboxId,
+    drive: u32,
+    block: u64,
+    bytes: &[u8; 4096],
+) {
     let link = node.run_dir_of(sandbox).join(format!("d{drive}"));
     let path = fs::canonicalize(link).unwrap();
     let file = fs::OpenOptions::new()
@@ -581,7 +592,7 @@ fn write_writer(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byt
         .unwrap();
     let io = agentrun_cow::PositionalIo::new(file.try_clone().unwrap());
     let layout = agentrun_cow::file::read_header(&io).unwrap().layout();
-    file.write_all_at(&[byte; 4096], layout.block_offset(block))
+    file.write_all_at(bytes, layout.block_offset(block))
         .unwrap();
     file.write_all_at(
         &[agentrun_cow::delta::Ownership::Data.as_byte()],

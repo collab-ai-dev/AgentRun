@@ -12,7 +12,11 @@ use crate::{Clock, SnapshotRequest};
 
 /// A checkpoint of a running sandbox of the node.
 pub(crate) fn snapshot(node: &FakeNode) -> ArtifactId {
-    let source = node.create();
+    snapshot_of(node, node.create())
+}
+
+/// A checkpoint of the running sandbox `source` of the node.
+pub(crate) fn snapshot_of(node: &FakeNode, source: agentrun_identity::SandboxId) -> ArtifactId {
     node.engine()
         .snapshot(
             source,

@@ -175,6 +175,11 @@ rejection exists; the subject is then `memory_backend`, the request's backends w
 other plan refusal names no subject, so the scheduler remembers the workload. A served plan reserves the node's shared device shape independently
 of the guest's vCPUs, so admission needs no sharing lookup.
 
+**Not built**: the planner does not choose the form of a restore's root and memory, and the ledger counts no ublk device or
+queue yet. The form is chosen where the restore's closure is fetched and laid out. A start that would open a backing while the
+remote process has withdrawn them (it is down or hung, or the host has no device room) is refused before anything is made,
+as a retryable node fault.
+
 ### The launch ledger
 
 Beside the capacity ledger, which sells the five resources a tenant buys, the control process keeps a **launch ledger** of
