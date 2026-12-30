@@ -7,7 +7,7 @@
 //! 1. A create of the template under its owner and the request's network boots the build
 //!    sandbox, whose ID derives from the operation, and waits until its application is ready
 //!    (a registered template the node does not hold is pulled first, as any registered start).
-//! 2. The engine settles, trims and sheds the guest, stops its reclaim, captures it into the
+//! 2. The engine runs the commands that the template names for its build, settles, trims and sheds the guest, stops its reclaim, captures it into the
 //!    staged artifact as a fork source with no children, and ends the sandbox whatever the
 //!    capture did.
 //! 3. The disposition names the sealed checkpoint; the cell's worker publishes and records it.
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_identity::{ArtifactId, InstanceId, NodeTag, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
-use agentrun_node::Engine;
+use agentrun_node::{Engine, StartupPrime};
 use agentrun_vmm_driver::Driver;
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -266,6 +266,11 @@ impl StartupBuilds {
     }
 }
 
+/// The commands that a template's `start` names for its startup build.
+pub(crate) fn prime_of(start: Option<&serde_json::Value>) -> Result<Option<StartupPrime>> {
+    Ok(start.map(StartupPrime::of).transpose()?.flatten())
+}
+
 /// One build, start to end.
 fn build<D: Driver + 'static>(
     engine: &Engine<D>,
@@ -274,6 +279,7 @@ fn build<D: Driver + 'static>(
     order: BuildOrder,
     start: WorkloadStart,
 ) -> Result<internal::NodeForkSourceSealed> {
+    let prime = prime_of(start.options.start.as_ref())?;
     let created = crate::control::start_workload(engine, resolver, start)?;
     let Some(execution) = created.sandbox.execution_id() else {
         engine.end_build(order.sandbox, order.operation);
@@ -281,8 +287,13 @@ fn build<D: Driver + 'static>(
             "the build sandbox names no execution",
         ));
     };
-    let artifact =
-        engine.capture_startup(order.sandbox, order.operation, Some(order.artifact), false)?;
+    let artifact = engine.capture_startup(
+        order.sandbox,
+        order.operation,
+        Some(order.artifact),
+        false,
+        prime.as_ref(),
+    )?;
     let mut sealed = crate::cell::sealed_descriptor(engine, owner, &artifact)?;
     // The store staged the artifact under the build's operation; the capture journaled one of
     // its own, which no seal of the artifact names.

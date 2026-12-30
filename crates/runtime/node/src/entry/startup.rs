@@ -57,7 +57,7 @@ use snafu::ResultExt;
 
 use crate::engine::Engine;
 use crate::entry::registered::image_transport;
-use crate::entry::{CreateRequest, StartOptions, StartSource, live_row};
+use crate::entry::{CreateRequest, StartOptions, StartSource, StartupPrime, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::restore::guest_failure;
 use crate::subsystems::{CommandEnd, GuestError};
@@ -334,8 +334,8 @@ impl<D: Driver + 'static> Engine<D> {
                 .guest
                 .run_command(&target, &key, argv, plan.settle_command_budget)
             {
-                Ok(CommandEnd::Exited { exit_code: 0 }) => {}
-                Ok(CommandEnd::Exited { exit_code }) => {
+                Ok(CommandEnd::Exited { exit_code: 0, .. }) => {}
+                Ok(CommandEnd::Exited { exit_code, .. }) => {
                     tracing::info!(%sandbox, ?argv, exit_code, "a settle command failed");
                 }
                 Ok(CommandEnd::Refused { reason }) | Err(GuestError::Unanswered { reason }) => {
@@ -475,6 +475,12 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let sandbox = SandboxId::standalone_create(node_tenant()?, core.identity.node_tag());
         let operation = OperationId::from_uuid(Uuid::now_v7());
+        let prime = (self.template_start(template).as_ref())
+            .map(StartupPrime::of)
+            .transpose()?
+            .flatten();
+        let lives = prime.as_ref().map_or(Duration::ZERO, StartupPrime::bound)
+            + core.settings.max_create_budget;
         let request = CreateRequest {
             sandbox_id: sandbox,
             placement_operation_id: None,
@@ -490,7 +496,7 @@ impl<D: Driver + 'static> Engine<D> {
             mem_resize: None,
             class: SandboxClass::LatencySensitive,
             limits: SandboxLimits::UNLIMITED,
-            lifecycle: crate::entry::prepare::build_lifecycle(core.settings.max_create_budget),
+            lifecycle: crate::entry::prepare::build_lifecycle(lives),
             labels: std::collections::BTreeMap::new(),
             metadata: std::collections::BTreeMap::new(),
             disk_mib: None,
@@ -503,7 +509,7 @@ impl<D: Driver + 'static> Engine<D> {
                 ..StartOptions::default()
             },
         )?;
-        let captured = self.capture_startup(sandbox, operation, None, true)?;
+        let captured = self.capture_startup(sandbox, operation, None, true, prime.as_ref())?;
         let startup = StartupCheckpoint {
             template: template.to_owned(),
             artifact_id: captured,

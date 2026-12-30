@@ -619,8 +619,10 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   checkpoint over the device of that chain with no playback, under the build's network binding. Its admission is the node's
   (a slot, a place of the starts lane, the node's memory) and no cell ledger charge, since the build's own sandbox has ended and
   the cell charged the build. The device's founder records the page runs of every read, in first-read order, each page once,
-  at most 16,384 runs; the node reads the record every 250 ms from the restore's readiness until it settles (growth of at most
-  1/64 over 2 s, or 30 s). The runs become the prefetch list of a chain document of their own over the seed's objects, which the
+  at most 16,384 runs. The restored guest answers its agent before its services touched their memory, so the node first runs the
+  template's readiness check again, within its own timeout, and then the commands of its `prime`; a check that does not pass and a
+  command that fails end the record. The node reads the record
+  every 250 ms from then on until it settles (growth of at most 1/64 over 2 s, or 30 s). The runs become the prefetch list of a chain document of their own over the seed's objects, which the
   node keeps by the artifact; the publication takes that chain as the checkpoint's sealed chain where the store still holds it
   whole, else encodes the image again with no order. A recording that fails is logged and costs only the order. Only a build the
   cell asked records: a node-configured template's startup checkpoint is never published. Measured on Firecracker (nested

@@ -44,7 +44,7 @@ fn a_build_settles_trims_sheds_stops_and_captures_as_its_artifact() {
     );
     let captured = node
         .engine()
-        .capture_startup(id, operation, Some(artifact), false)
+        .capture_startup(id, operation, Some(artifact), false, None)
         .unwrap();
     assert_eq!(captured, artifact);
     assert!(node.engine().holds_artifact(&artifact));
@@ -78,7 +78,7 @@ fn the_shed_carries_the_configured_steps_before_the_stop() {
     let id = running(&node);
     let operation = OperationId::from_uuid(Uuid::now_v7());
     node.engine()
-        .capture_startup(id, operation, None, false)
+        .capture_startup(id, operation, None, false, None)
         .unwrap();
     let script = node.guest.script.lock();
     assert!(script.commands.is_empty());
@@ -113,7 +113,7 @@ fn a_build_with_the_sdk_daemon_runs_one_command_through_it_before_it_settles() {
     let id = running_sdk(&node);
     let operation = OperationId::from_uuid(Uuid::now_v7());
     node.engine()
-        .capture_startup(id, operation, None, false)
+        .capture_startup(id, operation, None, false, None)
         .unwrap();
     let script = node.guest.script.lock();
     let [(sandbox, port, credential, argv), compared @ ..] = script.sdk_commands.as_slice() else {
@@ -137,7 +137,12 @@ fn a_build_with_the_sdk_daemon_runs_one_command_through_it_before_it_settles() {
 
 #[test]
 fn a_build_whose_image_runs_no_sdk_command_fails_and_names_what_is_missing() {
-    let missing = |code: i64| Some(CommandEnd::Exited { exit_code: code });
+    let missing = |code: i64| {
+        Some(CommandEnd::Exited {
+            exit_code: code,
+            stderr: String::new(),
+        })
+    };
     let refused = CommandAnswer::Refused("invalid default user: 'app'".to_owned());
     for (end, look, said) in [
         (CommandAnswer::Exited(127), missing(2), "no /bin/bash"),
@@ -156,7 +161,13 @@ fn a_build_whose_image_runs_no_sdk_command_fails_and_names_what_is_missing() {
         }
         let error = node
             .engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(
+                id,
+                OperationId::from_uuid(Uuid::now_v7()),
+                None,
+                false,
+                None,
+            )
             .unwrap_err();
         assert!(matches!(error, EngineError::SdkCommand { .. }), "{error}");
         assert!(error.to_string().contains(said), "{said}: {error}");
@@ -188,14 +199,26 @@ fn the_backend_sheds_after_the_agent_s_steps_only_where_the_plan_names_steps() {
     let node = FakeNode::new();
     let id = running(&node);
     node.engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(
+            id,
+            OperationId::from_uuid(Uuid::now_v7()),
+            None,
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(sheds(&node), 0, "a stop alone sheds nothing");
 
     let node = with_steps();
     let id = running(&node);
     node.engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(
+            id,
+            OperationId::from_uuid(Uuid::now_v7()),
+            None,
+            false,
+            None,
+        )
         .unwrap();
     let calls = node.host.calls();
     let shed = calls.iter().position(|call| *call == "shed").unwrap();
@@ -214,7 +237,13 @@ fn a_shed_that_ends_short_goes_on_and_one_in_doubt_fails_the_build() {
     let id = running(&node);
     assert!(
         node.engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(
+                id,
+                OperationId::from_uuid(Uuid::now_v7()),
+                None,
+                false,
+                None
+            )
             .is_ok(),
         "a shed stopped at its bound costs the checkpoint only its size"
     );
@@ -224,7 +253,13 @@ fn a_shed_that_ends_short_goes_on_and_one_in_doubt_fails_the_build() {
     let id = running(&node);
     let error = node
         .engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(
+            id,
+            OperationId::from_uuid(Uuid::now_v7()),
+            None,
+            false,
+            None,
+        )
         .unwrap_err();
     assert!(matches!(error, EngineError::Driver { .. }), "{error}");
     assert!(gone(&node, id), "a failed build ends its sandbox");
@@ -242,7 +277,7 @@ fn a_stop_answered_unsupported_passes_and_a_failed_step_fails_the_build() {
     let operation = OperationId::from_uuid(Uuid::now_v7());
     assert!(
         node.engine()
-            .capture_startup(id, operation, None, false)
+            .capture_startup(id, operation, None, false, None)
             .is_ok()
     );
 
@@ -255,7 +290,13 @@ fn a_stop_answered_unsupported_passes_and_a_failed_step_fails_the_build() {
         let id = running(&node);
         let error = node
             .engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(
+                id,
+                OperationId::from_uuid(Uuid::now_v7()),
+                None,
+                false,
+                None,
+            )
             .unwrap_err();
         assert!(
             matches!(error, EngineError::StartFailed { .. }),
@@ -277,7 +318,13 @@ fn a_failed_trim_is_logged_and_the_build_goes_on() {
     let id = running(&node);
     assert!(
         node.engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(
+                id,
+                OperationId::from_uuid(Uuid::now_v7()),
+                None,
+                false,
+                None
+            )
             .is_ok()
     );
 }
@@ -286,7 +333,10 @@ fn a_failed_trim_is_logged_and_the_build_goes_on() {
 fn a_settle_command_whose_end_is_unseen_fails_the_build_and_others_pass() {
     let node = FakeNode::new();
     for end in [
-        CommandEnd::Exited { exit_code: 2 },
+        CommandEnd::Exited {
+            exit_code: 2,
+            stderr: String::new(),
+        },
         CommandEnd::Refused {
             reason: "no root in this tenant".to_owned(),
         },
@@ -296,7 +346,13 @@ fn a_settle_command_whose_end_is_unseen_fails_the_build_and_others_pass() {
         let id = running(&node);
         assert!(
             node.engine()
-                .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+                .capture_startup(
+                    id,
+                    OperationId::from_uuid(Uuid::now_v7()),
+                    None,
+                    false,
+                    None
+                )
                 .is_ok(),
             "{end:?} goes on"
         );
@@ -307,7 +363,13 @@ fn a_settle_command_whose_end_is_unseen_fails_the_build_and_others_pass() {
     let id = running(&node);
     let error = node
         .engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(
+            id,
+            OperationId::from_uuid(Uuid::now_v7()),
+            None,
+            false,
+            None,
+        )
         .unwrap_err();
     assert!(matches!(error, EngineError::StartFailed { .. }), "{error}");
     assert!(gone(&node, id));

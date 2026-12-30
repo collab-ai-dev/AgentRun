@@ -18,6 +18,7 @@ use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, 
 use tokio::runtime::Handle;
 
 use crate::metrics::{PHASES, PhaseLabel};
+use crate::subsystems::guest::STDERR_KEPT;
 use crate::subsystems::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
     EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
@@ -804,14 +805,13 @@ impl GuestAgent for LinkedGuest {
         }
     }
 
-    fn run_command(
+    fn run_exec(
         &self,
         target: &GuestTarget,
         key: &str,
-        argv: &[String],
+        exec: agentrun_guest_wire::operations::ExecRequest,
         bound: Duration,
     ) -> Result<CommandEnd, GuestError> {
-        use agentrun_guest_wire::operations::{ExecRequest, RunAs, RunAsRoot};
         let key =
             IdempotencyKey::try_from(key.to_owned()).map_err(|reason| GuestError::Unanswered {
                 reason: format!("the command's key is refused: {reason}"),
@@ -820,17 +820,8 @@ impl GuestAgent for LinkedGuest {
         let connected = self.connect(target, bound)?;
         let session = connected.session;
         let deadline = tokio::time::Instant::now() + bound.saturating_sub(started.elapsed());
-        let exec = ExecRequest {
-            argv: argv.to_vec(),
-            cwd: None,
-            env: None,
-            run_as: Some(RunAs::Root(RunAsRoot {})),
-            confinement: None,
-            name: None,
-            supervision: None,
-            oom_score_adj: None,
-        };
         let end = self.runtime.block_on(async {
+            let mut stderr = Tail::default();
             let (accepted, mut stream) = match session.execute(key, exec, deadline).await {
                 Ok(opened) => opened,
                 // An answer that refuses the command: it never ran.
@@ -849,11 +840,13 @@ impl GuestAgent for LinkedGuest {
                     };
                 }
             };
-            match tokio::time::timeout_at(deadline, exit_of(&mut stream)).await {
+            let ended = ended_with(&mut stream, &mut stderr);
+            match tokio::time::timeout_at(deadline, ended).await {
                 Ok(Some(result)) => match result.setup_error {
                     Some(reason) => CommandEnd::Refused { reason },
                     None => CommandEnd::Exited {
                         exit_code: result.exit_code,
+                        stderr: stderr.text(),
                     },
                 },
                 Ok(None) => CommandEnd::Unseen {
@@ -1705,12 +1698,44 @@ fn nfs_lookups(
 async fn exit_of(
     stream: &mut agentrun_agent_link::ProcessStream,
 ) -> Option<agentrun_guest_wire::operations::ExecResult> {
+    ended_with(stream, &mut Tail::default()).await
+}
+
+/// The end of an execution, the last of its standard error kept in `stderr`.
+async fn ended_with(
+    stream: &mut agentrun_agent_link::ProcessStream,
+    stderr: &mut Tail,
+) -> Option<agentrun_guest_wire::operations::ExecResult> {
+    use agentrun_agent_link::ProcessEvent;
     while let Some(event) = stream.next().await {
-        if let agentrun_agent_link::ProcessEvent::Exit(result) = event {
-            return Some(result);
+        match event {
+            ProcessEvent::Exit(result) => return Some(result),
+            ProcessEvent::Output {
+                stream: agentrun_guest_wire::operations::OutputStream::Stderr,
+                data,
+                ..
+            } => stderr.push(&data),
+            _ => {}
         }
     }
     None
+}
+
+/// The last [`STDERR_KEPT`] bytes of what is pushed.
+#[derive(Debug, Default)]
+struct Tail(Vec<u8>);
+
+impl Tail {
+    fn push(&mut self, data: &[u8]) {
+        let data = &data[data.len().saturating_sub(STDERR_KEPT)..];
+        let over = (self.0.len() + data.len()).saturating_sub(STDERR_KEPT);
+        self.0.drain(..over);
+        self.0.extend_from_slice(data);
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0).trim().to_owned()
+    }
 }
 
 /// The guest's view of live filesystems: each tag at its mount point.

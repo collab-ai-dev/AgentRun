@@ -3,7 +3,7 @@ use std::time::Duration;
 use agentrun_internal_api::models as internal;
 use serde_json::json;
 
-use super::{Waited, allowance, build_time, take_wait};
+use super::{Waited, allowance, build_calls, build_time, take_wait};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -49,6 +49,18 @@ fn a_boot_adds_the_readiness_of_its_application() {
         let allowed = allowance(application.as_ref(), true, restart);
         assert_eq!(allowed, secs(more), "{application:?}");
     }
+}
+
+#[test]
+fn a_builds_lifetime_has_its_first_calls_twice() {
+    assert_eq!(build_calls(None), Duration::ZERO);
+    let ready = application(30, &json!({}));
+    assert_eq!(build_calls(Some(&ready)), secs(60));
+    let prime = json!({"prime": [
+        {"argv": ["/bin/a"], "timeout_ms": 20_000},
+        {"argv": ["/bin/b"], "timeout_ms": 5_000},
+    ]});
+    assert_eq!(build_calls(Some(&application(30, &prime))), secs(110));
 }
 
 #[test]

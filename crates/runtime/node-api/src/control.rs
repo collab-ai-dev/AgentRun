@@ -2727,9 +2727,13 @@ async fn prepare_startup_inner<D: Driver + 'static>(
         shared.engine.settings().max_create_budget,
         shared.settings.native(),
     )?;
-    // A build sandbox lives at most its build's budget and a grace, whatever lifecycle the
-    // request names, and carries the role a restart's inventory ends.
-    start.create.lifecycle = agentrun_node::build_lifecycle(start.create.budget);
+    // A build sandbox lives at most its build's budget, the time of its template's commands and
+    // a grace, whatever lifecycle the request names, and carries the role a restart's inventory
+    // ends.
+    let primes = crate::prepare::prime_of(start.options.start.as_ref())?
+        .as_ref()
+        .map_or(Duration::ZERO, agentrun_node::StartupPrime::bound);
+    start.create.lifecycle = agentrun_node::build_lifecycle(start.create.budget + primes);
     start.options.role = Some(agentrun_node_store::SandboxRole::Build);
     shared.prepares.start(
         shared.engine.clone(),

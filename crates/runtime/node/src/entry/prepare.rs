@@ -6,10 +6,13 @@
 //!   build is done with it; a kill that fails leaves the row to that bound.
 //! - **Operations.** The capture and the kill journal operations of their own, derived from the
 //!   build's: a node that restarts forgets the build, whose operation then has no disposition.
+//! - **Prime.** The commands that the template names run once the guest is ready, before anything
+//!   else of the capture (`prime`).
 //! - **Record.** Once the build sandbox ended, the first reads of a checkpoint sealed as the
 //!   artifact the cell named, which its publication carries to other nodes, are recorded where
 //!   the node records them (`recorder`). A node's own startup checkpoint is restored only here,
-//!   from its image, and records nothing.
+//!   from its image, and records nothing. Where the template names commands, a record that fails
+//!   fails the build: without it each sandbox would read what they read page by page.
 
 use std::time::Duration;
 
@@ -17,6 +20,8 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, Uuid
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::Engine;
+use crate::entry::prime::StartupPrime;
+use crate::entry::recorder::FirstCalls;
 use crate::entry::{LifecyclePolicy, Mutation, SnapshotRequest};
 use crate::error::Result;
 
@@ -49,24 +54,31 @@ fn derived(build: OperationId, what: &str) -> Mutation {
 
 impl<D: Driver + 'static> Engine<D> {
     /// Captures the ready build sandbox `sandbox` of the build `operation` as a startup
-    /// checkpoint: the startup steps, then an online capture sealed as `artifact` (else as the
-    /// capture's own), running the guest's `before_checkpoint` hook where `hooks` says. The
-    /// sandbox ends whether or not the capture succeeded. Answers the checkpoint.
+    /// checkpoint: the commands of `prime`, the startup steps, then an online capture sealed as
+    /// `artifact` (else as the capture's own), running the guest's `before_checkpoint` hook where
+    /// `hooks` says. The sandbox ends whether or not the capture succeeded. Answers the
+    /// checkpoint.
     pub fn capture_startup(
         &self,
         sandbox: SandboxId,
         operation: OperationId,
         artifact: Option<ArtifactId>,
         hooks: bool,
+        prime: Option<&StartupPrime>,
     ) -> Result<ArtifactId> {
-        // The recorder runs under the build's network, which the build's row names.
-        let network = self
-            .core
-            .row_any(&sandbox)
-            .ok()
-            .flatten()
-            .and_then(|entry| crate::entry::admit::binding_of(&entry));
-        let captured = self.startup_steps(sandbox, operation).and_then(|()| {
+        // The recorder runs under the build's network and asks its application's readiness check
+        // again: the build's row names both, and goes with the build.
+        let row = self.core.row_any(&sandbox).ok().flatten();
+        let network = (row.as_deref()).and_then(crate::entry::admit::binding_of);
+        let readiness = match &row {
+            Some(row) => crate::entry::disk_pause::BootRecord::of(&row.record)?,
+            None => None,
+        }
+        .and_then(|boot| boot.application)
+        .map(|application| application.readiness);
+        let primed = prime.map_or(Ok(()), |prime| self.prime_build(sandbox, operation, prime));
+        let stepped = primed.and_then(|()| self.startup_steps(sandbox, operation));
+        let captured = stepped.and_then(|()| {
             let request = SnapshotRequest {
                 mutation: derived(operation, "startup-capture"),
                 hook_timeout_ms: None,
@@ -77,7 +89,18 @@ impl<D: Driver + 'static> Engine<D> {
         self.end_build(sandbox, operation);
         let captured = captured?.artifact_id;
         if artifact.is_some() {
-            self.record_startup(captured, operation, network);
+            let first = FirstCalls {
+                readiness: readiness.as_ref(),
+                prime,
+            };
+            if let Err(error) = self.record_startup(captured, operation, network, first)
+                && prime.is_some()
+            {
+                if let Err(error) = self.release_artifact(captured.tenant(), captured) {
+                    tracing::warn!(artifact = %captured, %error, "the checkpoint of a failed build was not released");
+                }
+                return Err(error);
+            }
         }
         Ok(captured)
     }

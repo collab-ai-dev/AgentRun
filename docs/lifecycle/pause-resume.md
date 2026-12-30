@@ -171,7 +171,7 @@ does), so a guest with no hooks costs no exchange. Keys are `<op>:before_checkpo
 waits at most the lesser of `hook_timeout_ms` and 600 s (600 s where none is named); `after_restore` 60 s; a `source_resumed`
 failure is only recorded. A fork's parent runs `source_resumed` only while it is `running`, `snapshotting` or `forking`, holds a
 `before_checkpoint`, and the capture is not the node's own. No hook runs for a replica round, a startup build's capture or the
-restore that records first reads; a startup build runs `before_checkpoint` after readiness, where an abort fails the build.
+restore that records first reads; a startup build runs `before_checkpoint` after readiness and the start's `prime`, where an abort fails the build.
 
 Where the stored resume or restore sets `restart_application`, the node restarts the application after `after_restore` passes,
 under the key `<op>:application` and the row's environment epoch and revision, within the attempt's bound capped at the lesser

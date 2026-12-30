@@ -20,6 +20,13 @@ const ARGUMENTS_MAX: usize = 256;
 /// The most bytes of a path a probe or a hook asks for.
 const PATH_BYTES_MAX: usize = 2_048;
 
+/// The most commands a start has its startup build run.
+const PRIME_COMMANDS_MAX: usize = 32;
+
+/// The most milliseconds those commands may take together: a build holds its guest for them
+/// twice.
+const PRIME_MS_MAX: u64 = 600_000;
+
 /// The names of a hook's fields, for the refusals.
 struct Point {
     argv: &'static str,
@@ -85,6 +92,9 @@ pub fn check_template_start(start: &models::TemplateStart) -> Result<()> {
         if let Some(hook) = &hooks.after_restore {
             check_after_restore(hook)?;
         }
+    }
+    if let Some(prime) = &start.prime {
+        check_prime(prime)?;
     }
     check_sentry(start)?;
     let value = serde_json::to_value(start).context(EncodeSnafu {
@@ -168,6 +178,32 @@ fn check_liveness(
             check_path("start.liveness.probe.path", &probe.path)
         }
     }
+}
+
+/// The commands of a startup build.
+fn check_prime(commands: &[models::TemplatePrimeCommand]) -> Result<()> {
+    if commands.is_empty() || commands.len() > PRIME_COMMANDS_MAX {
+        return invalid("start.prime", "1 to 32 commands");
+    }
+    for command in commands {
+        check_command("start.prime.argv", &command.argv)?;
+        within(
+            "start.prime.timeout_ms",
+            command.timeout_ms,
+            (100, PRIME_MS_MAX),
+            "100 to 600,000",
+        )?;
+    }
+    let together: u64 = (commands.iter())
+        .map(|command| u64::from(command.timeout_ms))
+        .sum();
+    if together > PRIME_MS_MAX {
+        return invalid(
+            "start.prime",
+            "at most 600,000 ms for its commands together",
+        );
+    }
+    Ok(())
 }
 
 /// The hook before a capture: the capture waits for it, so it is synchronous.

@@ -6,7 +6,7 @@ use agentrun_guest_wire::ReclaimStep;
 use agentrun_guest_wire::operations::AgentRequest;
 use agentrun_guest_wire::operations::validate::validate;
 
-use super::{hello_of, reclaim_request};
+use super::{STDERR_KEPT, Tail, hello_of, reclaim_request};
 use crate::subsystems::RestoreHello;
 
 fn checked(request: super::ReclaimGuestRequest) {
@@ -477,4 +477,20 @@ fn a_request_the_agent_s_wire_cannot_carry_is_an_unsupported_refusal_never_sent(
         std::time::Instant::now() + Duration::from_secs(5),
     );
     assert_eq!(agent.taken.lock().clone(), vec![(2, "mount_nfs")]);
+}
+
+#[test]
+fn a_command_s_end_has_the_last_of_its_errors() {
+    let mut tail = Tail::default();
+    assert_eq!(tail.text(), "");
+    tail.push(b"first\n");
+    tail.push(b"no such module\n");
+    assert_eq!(tail.text(), "first\nno such module");
+    tail.push(&vec![b'a'; STDERR_KEPT - 1]);
+    tail.push(b"bc");
+    let text = tail.text();
+    assert_eq!(text.len(), STDERR_KEPT);
+    assert!(text.ends_with("aabc") && text.starts_with("aa"), "{text}");
+    tail.push(&vec![b'z'; 3 * STDERR_KEPT]);
+    assert_eq!(tail.text(), "z".repeat(STDERR_KEPT));
 }

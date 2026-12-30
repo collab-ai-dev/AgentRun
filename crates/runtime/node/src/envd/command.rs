@@ -290,7 +290,7 @@ fn missing_program<D: Driver + 'static>(
     );
     let argv = [TOOLS_SHELL.to_owned(), "-c".to_owned(), look];
     match core.guest.run_command(target, key, &argv, COMMAND_BOUND) {
-        Ok(CommandEnd::Exited { exit_code }) => {
+        Ok(CommandEnd::Exited { exit_code, .. }) => {
             let place = usize::try_from(exit_code).ok()?.checked_sub(1)?;
             PROGRAMS.get(place).copied()
         }

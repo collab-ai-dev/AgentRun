@@ -32,6 +32,10 @@ fn full() -> Value {
                 "mode": "async", "on_failure": "ignore", "timeout_ms": 60_000,
             },
         },
+        "prime": [
+            {"argv": ["/usr/bin/warm"], "timeout_ms": 599_900},
+            {"argv": ["/usr/bin/warm", "more"], "timeout_ms": 100},
+        ],
         "sentry": true,
         "sentry_options": {"cpu_mitigations": true, "indirect_branch_barrier": true},
     })
@@ -79,6 +83,12 @@ fn each_rule_of_a_start_has_its_last_good_and_its_first_bad_value() {
         ("/hooks/after_restore/timeout_ms", json!(100)),
         ("/hooks/after_restore/mode", json!("sync")),
         ("/hooks", Value::Null),
+        ("/prime", Value::Null),
+        ("/prime", json!([{"argv": ["a"], "timeout_ms": 600_000}])),
+        (
+            "/prime",
+            json!(vec![json!({"argv": ["a"], "timeout_ms": 18_750}); 32]),
+        ),
         ("/sentry_options", json!({})),
     ];
     for (pointer, value) in good {
@@ -105,6 +115,32 @@ fn each_rule_of_a_start_has_its_last_good_and_its_first_bad_value() {
         ("/cwd", json!("/a\0"), "start.cwd"),
         ("/user", json!("a\0"), "start.user"),
         ("/stop/argv", json!([]), "start.stop.argv"),
+        ("/prime", json!([]), "start.prime"),
+        (
+            "/prime",
+            json!(vec![json!({"argv": ["a"], "timeout_ms": 100}); 33]),
+            "start.prime",
+        ),
+        (
+            "/prime",
+            json!([{"argv": [], "timeout_ms": 100}]),
+            "start.prime.argv",
+        ),
+        (
+            "/prime",
+            json!([{"argv": ["a"], "timeout_ms": 99}]),
+            "start.prime.timeout_ms",
+        ),
+        (
+            "/prime",
+            json!([{"argv": ["a"], "timeout_ms": 600_001}]),
+            "start.prime.timeout_ms",
+        ),
+        (
+            "/prime",
+            json!(vec![json!({"argv": ["a"], "timeout_ms": 300_001}); 2]),
+            "commands together",
+        ),
         ("/stop/timeout_ms", json!(99), "start.stop.timeout_ms"),
         ("/stop/timeout_ms", json!(60_001), "start.stop.timeout_ms"),
         ("/dev_shm_mib", json!(0), "start.dev_shm_mib"),

@@ -1685,6 +1685,79 @@ fn hold_of_checkpoint(node: &FakeNode, artifact: ArtifactId) -> Hold {
 }
 
 #[test]
+fn a_recorder_s_reads_count_from_the_first_calls_of_its_guest() {
+    use crate::entry::recorder::FirstCalls;
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let id = sandbox();
+    let created = (node.engine())
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    // A create runs no command of a build.
+    assert!(node.guest.script.lock().execs.is_empty());
+    *node.backings.memory_record.lock() =
+        Some(agentrun_node_channel::records::backing::MemoryReadRecord {
+            version: agentrun_node_channel::records::RecordVersion::CURRENT,
+            reads: 5,
+            full: false,
+            runs: vec![[40, 3], [2, 2]],
+        });
+    let readiness = |timeout_ms: u32| agentrun_guest_wire::operations::ApplicationReadiness {
+        probe: serde_json::from_value(serde_json::json!({"kind": "tcp", "port": 80})).unwrap(),
+        period_ms: 1,
+        timeout_ms,
+    };
+    let start = serde_json::json!({"prime": [{"argv": ["warm"], "timeout_ms": 1_000}]});
+    let prime = crate::StartupPrime::of(&start).unwrap();
+    let operation = agentrun_identity::OperationId::from_uuid(agentrun_identity::Uuid::now_v7());
+    let record = |timeout_ms: u32| {
+        let readiness = readiness(timeout_ms);
+        let first = FirstCalls {
+            readiness: Some(&readiness),
+            prime: prime.as_ref(),
+        };
+        (node.engine()).record_reads(id, operation, created.sandbox.generation(), first)
+    };
+    let flushes = || node.backings.memory_flushes.lock().len();
+    // A check that never passes ends the record, before a command ran or a read was counted.
+    node.guest.script.lock().unready_probes = usize::MAX;
+    let error = record(20).unwrap_err();
+    assert!(error.to_string().contains("readiness check"), "{error}");
+    assert!(node.guest.script.lock().execs.is_empty());
+    assert_eq!(flushes(), 0);
+    // So does a command that fails, once the check passed.
+    {
+        let mut script = node.guest.script.lock();
+        script.unready_probes = 3;
+        script.probes = 0;
+        script
+            .program_ends
+            .insert("warm".to_owned(), crate::subsystems::CommandEnd::TimedOut);
+    }
+    let error = record(10_000).unwrap_err();
+    assert!(error.to_string().contains("prime"), "{error}");
+    assert_eq!(node.guest.script.lock().probes, 4);
+    assert_eq!(flushes(), 0);
+
+    node.guest.script.lock().program_ends.clear();
+    let (runs, _) = record(10_000).unwrap();
+    let runs: Vec<_> = (runs.iter())
+        .map(|run| (run.first_page, run.pages))
+        .collect();
+    assert_eq!(runs, [(40, 3), (2, 2)]);
+    assert!(flushes() > 1);
+    let script = node.guest.script.lock();
+    let (of, key, _) = script.execs.last().unwrap();
+    assert_eq!(*of, id);
+    // The restored guest has seen the build's keys: these are others.
+    assert!(key.ends_with(":prime:record:0"), "{key}");
+}
+
+#[test]
 fn a_capture_over_a_memory_device_keeps_its_read_record_and_a_failed_flush_costs_the_hint_only() {
     let node = FakeNode::served();
     let (remote, disk, _) = published_served(&node);

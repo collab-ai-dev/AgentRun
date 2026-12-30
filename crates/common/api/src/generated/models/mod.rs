@@ -369,6 +369,8 @@ pub mod template_mount_slot;
 pub use self::template_mount_slot::TemplateMountSlot;
 pub mod template_platform;
 pub use self::template_platform::TemplatePlatform;
+pub mod template_prime_command;
+pub use self::template_prime_command::TemplatePrimeCommand;
 pub mod template_readiness;
 pub use self::template_readiness::TemplateReadiness;
 pub mod template_registration;

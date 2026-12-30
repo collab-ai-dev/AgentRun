@@ -40,6 +40,9 @@ pub struct TemplateStart {
     pub dev_shm_mib: Option<u32>,
     #[serde(rename = "hooks", skip_serializing_if = "Option::is_none")]
     pub hooks: Option<models::TemplateHooks>,
+    /// Commands that a startup build runs once its guest is ready, so that what they leave in memory and what they read are in the checkpoint. They run as the application does, in this order, twice in a build; no other start runs them.
+    #[serde(rename = "prime", skip_serializing_if = "Option::is_none")]
+    pub prime: Option<Vec<models::TemplatePrimeCommand>>,
 }
 
 impl std::fmt::Debug for TemplateStart {
@@ -60,6 +63,7 @@ impl std::fmt::Debug for TemplateStart {
             .field("disk_atime", &self.disk_atime)
             .field("dev_shm_mib", &self.dev_shm_mib)
             .field("hooks", &self.hooks)
+            .field("prime", &self.prime)
             .finish()
     }
 }
@@ -86,6 +90,7 @@ impl TemplateStart {
             disk_atime: None,
             dev_shm_mib: None,
             hooks: None,
+            prime: None,
         }
     }
 }

@@ -73,6 +73,21 @@ pub(super) fn build_time(
     ceiling.saturating_add(readiness_time(application))
 }
 
+/// What the first calls of `application` add to the lifetime of a startup build: its readiness
+/// check and the commands it names for the build, each once in the build's guest and once more in
+/// the one that records what they read.
+pub(crate) fn build_calls(application: Option<&internal::TemplateStart>) -> Duration {
+    let prime = application
+        .and_then(|application| application.prime.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|command| Duration::from_millis(u64::from(command.timeout_ms)))
+        .fold(Duration::ZERO, Duration::saturating_add);
+    readiness_time(application)
+        .saturating_add(prime)
+        .saturating_mul(2)
+}
+
 /// The time an application's restart may take: its stop, its start and its readiness.
 fn restart_time(application: &internal::TemplateStart) -> Duration {
     let stop = application.stop.as_ref().map_or(Duration::ZERO, |stop| {

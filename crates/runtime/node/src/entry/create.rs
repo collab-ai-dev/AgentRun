@@ -2759,7 +2759,18 @@ pub(crate) fn start_application<D: Driver + 'static>(
             location: snafu::location!(),
         });
     }
-    let readiness = &application.readiness;
+    wait_ready(core, target, &application.readiness, deadline)
+}
+
+/// Waits for the readiness check of the guest's application: the probe every period, within the
+/// readiness timeout and `deadline`. A probe that does not pass in time fails the start.
+pub(crate) fn wait_ready<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &crate::subsystems::GuestTarget,
+    readiness: &agentrun_guest_wire::operations::ApplicationReadiness,
+    deadline: Instant,
+) -> Result<()> {
+    let sandbox = target.sandbox_id;
     let period = Duration::from_millis(u64::from(readiness.period_ms.max(1)));
     let until =
         deadline.min(Instant::now() + Duration::from_millis(u64::from(readiness.timeout_ms)));

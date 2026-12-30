@@ -32,7 +32,7 @@ document, never taken from the caller: a version never changes, so what is wrong
 4. Check the `start`: argv; readiness period 100 to 60,000 ms, timeout 1 to 1,800 s, probe target; `dev_shm_mib` 1 to 1,048,576;
 a liveness needs a restart of `on_failure` or `always`, a period of 1,000 to 600,000 ms, a timeout of 100 ms to the period, 1 to
 100 failures, an initial delay of at most an hour; hooks follow their points' rules (a `before_checkpoint` is sync, at most
-600 s; an `after_restore` at most 60 s); `disk_atime` `relatime` or absent (the node's default, `noatime`); `sentry_options`
+600 s; an `after_restore` at most 60 s); 1 to 32 `prime` commands of 100 to 600,000 ms each and at most 600,000 ms together; `disk_atime` `relatime` or absent (the node's default, `noatime`); `sentry_options`
 (seven options, [contracts/api/templates.md](../contracts/api/templates.md#templates)) only with `sentry: true`, and
 `indirect_branch_barrier` only with `cpu_mitigations` (`invalid_request` otherwise). Registration does not check the start's user
 against `tenant_root`: the guest's agent refuses an execution of root in a tenant with no root
@@ -173,6 +173,11 @@ fill makes no progress for `template.build_fill_stall_secs` (600). Builds over o
    2. **Boot and readiness.** A create of the template under its owner and the default network boots the guest, starts the application
 and waits until its readiness probe passes. The node waits for no service the probe does not cover
 ([contracts/api/templates.md](../contracts/api/templates.md)).
+Then it runs the commands of the start's `prime`, in their order: a probe says that the services answer, not that they did their first
+work, and what these commands leave (workers, caches, open files) is in the checkpoint of every sandbox. They run as the application does:
+its user, its directory and the sandbox's environment. A command that does not exit with 0 within its `timeout_ms`, or whose end the node
+did not see, fails the build with its last words on standard error, because the checkpoint would hold a half of their work. No other start
+runs them, and what they leave is in every sandbox of the version: they must make nothing that has to differ between sandboxes.
 
    3. **The SDK's command, then settle.** Where the template's start sets `envd: true`, the node runs `/bin/bash -l -c true` through the SDK daemon
 as the SDK does, with the daemon's default user, within 10 s. One that does not end with 0 fails the build with what is wrong: the first of
@@ -204,10 +209,12 @@ the template's owner that restores the checkpoint from the device of that chain,
 The recorder is admitted as a create is (a ledger charge, a slot, a place of the starts lane), and a refusal ends the record. It
 runs under the build's network input and egress policy, so its application's connections are new connections of the owner's
 sandbox, as those of every later start of the checkpoint are; no ticket names it and no route lists it. It runs until the readiness
-probe passes again and the guest's reads settle: the record has grown by
-no more than 1/64 in the last 2 s, read every 250 ms, and 30 s at most after the probe. That order becomes the chain's recorded
+probe passes again, the commands of `prime` ran again (under keys of their own, since the restored guest has seen those of the build)
+and the guest's reads settle: the record has grown by
+no more than 1/64 in the last 2 s, read every 250 ms, and 30 s at most after those first calls. That order becomes the chain's recorded
 order ([artifacts/remote-reads.md](../artifacts/remote-reads.md)). A recording that fails costs the checkpoint its order and nothing
-else. Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled. The
+else, except where the start names a `prime`: then it fails the build, because without the order each sandbox would read page by page what
+those calls touch. Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled. The
 recorder restores over the checkpoint's own disks and records only its memory: **a startup checkpoint's writable disk carries no
 recorded order**, since the restored guest finds what it read of the overlay's writable disk, which holds next to nothing but the
 upper and work directories, in the captured page cache, and reads its files from the images
@@ -223,7 +230,8 @@ finds its files in the captured page cache, so the record would hold next to not
 
    **Build sandboxes.** The build sandbox and the recorder carry the role `build` on their rows, and their IDs derive from the
 operation ([contracts/identity.md](../contracts/identity.md#how-a-sandbox-id-is-born)). Each lives at most the build's budget (the
-create budget plus the start's readiness timeout) plus 300 s (a constant), whatever lifecycle the request names; the node ends each
+create budget plus the start's readiness timeout), the time limits of its `prime` and 300 s (a constant), whatever lifecycle the request
+names; the operation stays open for the readiness timeout and the `prime` twice more, once for each of the two guests; the node ends each
 as soon as the build is done with it, and a kill that fails leaves the row to that bound. A start of the control process forgets
 every build, so its inventory ends every sandbox of role `build` before the node serves. No build sandbox pauses, is archived, is
 taken or is moved ([D-58](../decisions/register.md#deviations-from-sandbox-lab)).
@@ -235,7 +243,7 @@ the caller asks again. `hydrate: false` fills nothing for the build's guests, it
 first: the guests read their origins while the build lasts. Measured (M-292): 20 builds fetched 1,978-2,006 MiB against 5,957 MiB,
 each later build about 0.6 s longer.
 
-   **Limits.** A startup build captures its guest after the readiness probe and the settle, whatever its services still do. A first
+   **Limits.** A startup build captures its guest after the readiness probe, the `prime` and the settle, whatever its services still do. A first
 start on a node that has not decoded an overlay root's images reads each of their pages from the origin as the guest faults, except
 what a `hot` fill warmed of a build's image record; a build on a node whose VMM maps images as drives records none. A start that
 pulls the template first decodes every image whole, so the record helps only a node that serves the images. A startup checkpoint's writable disk carries no recorded order (step 7): of its disk chain, a `hot` node
@@ -259,7 +267,8 @@ the operation with `publication_failed`, and the name keeps its newest version. 
 checkpoint is of no other: one that publishes unchanged content every night adds a version every night, which its owner deletes.
 
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
-publishing node with its start and cuts it once the application is ready (600 s for the boot, and the readiness timeout the start declares); `memory: source` captures the source with its disk in one pause. A version whose
+publishing node with its start and cuts it once the application is ready and the commands of its `prime` ran (600 s for the boot, and the
+readiness timeout and the time limits the start declares; no recorder runs); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.
 
 ### Which version and checkpoint a start uses

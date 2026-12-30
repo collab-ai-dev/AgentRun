@@ -101,7 +101,7 @@ pub use entry::{
     daemon_of, kernel_switcher, node_runtime, node_tenant, read_reference, read_registered,
     read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
 };
-pub use entry::{BUILD_GRACE, build_lifecycle};
+pub use entry::{BUILD_GRACE, StartupPrime, build_lifecycle};
 pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
 pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};

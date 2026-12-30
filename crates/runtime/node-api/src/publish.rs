@@ -336,6 +336,9 @@ fn publish<D: Driver + 'static>(
         startup.start.as_ref(),
         deadline.saturating_duration_since(Instant::now()),
     );
+    let options = build_options(startup.start.as_ref())?;
+    let prime = crate::prepare::prime_of(options.start.as_ref())?;
+    let primes = (prime.as_ref()).map_or(Duration::ZERO, agentrun_node::StartupPrime::bound);
     let create = CreateRequest {
         sandbox_id: build,
         placement_operation_id: None,
@@ -353,7 +356,7 @@ fn publish<D: Driver + 'static>(
         mem_resize: None,
         class: SandboxClass::LatencySensitive,
         limits: SandboxLimits::UNLIMITED,
-        lifecycle: agentrun_node::build_lifecycle(budget),
+        lifecycle: agentrun_node::build_lifecycle(budget + primes),
         labels: std::collections::BTreeMap::new(),
         metadata: std::collections::BTreeMap::new(),
         disk_mib: None,
@@ -363,21 +366,26 @@ fn publish<D: Driver + 'static>(
         Some(resolver),
         WorkloadStart {
             create,
-            options: build_options(startup.start.as_ref())?,
+            options,
             registered: Some(Registered::Template(Box::new(reference))),
             warm: None,
             closure: None,
             unbound: None,
         },
     )?;
-    let captured = engine.snapshot_named(
-        build,
-        SnapshotRequest {
-            mutation: derived(mutation.operation_id, "publish-capture"),
-            hook_timeout_ms: None,
-        },
-        checkpoint,
-    );
+    let primed = prime.map_or(Ok(()), |prime| {
+        engine.prime_build(build, mutation.operation_id, &prime)
+    });
+    let captured = primed.and_then(|()| {
+        engine.snapshot_named(
+            build,
+            SnapshotRequest {
+                mutation: derived(mutation.operation_id, "publish-capture"),
+                hook_timeout_ms: None,
+            },
+            checkpoint,
+        )
+    });
     // The build sandbox ends whatever the capture did; a kill that fails leaves the row to the
     // sweep.
     match engine.kill(build, derived(mutation.operation_id, "publish-end")) {

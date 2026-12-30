@@ -60,7 +60,7 @@ use crate::toolkits::Toolkits;
 #[path = "version_start.rs"]
 mod version_start;
 #[path = "wait.rs"]
-mod wait;
+pub(crate) mod wait;
 #[path = "warm.rs"]
 pub mod warm;
 
@@ -1890,6 +1890,7 @@ impl CreateBoundary {
             env: None,
         };
         Ok(StartupBuild {
+            calls: wait::build_calls(record.start.as_ref()),
             request: internal::NodeTemplatePrepareRequest {
                 mutation,
                 sandbox_id: sandbox.to_string(),
@@ -2378,6 +2379,8 @@ pub const STARTUP_CLASSES_MAX: usize = 8;
 /// A startup build a request asks: the node that builds, and what the worker sends it.
 #[derive(Clone, Debug)]
 pub struct StartupBuild {
+    /// What the first calls of the version's application add to the build's lifetime.
+    pub calls: Duration,
     /// The node that builds.
     pub node: crate::nodes::NodeEntry,
     /// The build request.

@@ -1899,6 +1899,8 @@ pub struct Script {
     pub never_ready: Vec<String>,
     /// The readiness probes asked.
     pub probes: usize,
+    /// How many of the next probes do not pass.
+    pub unready_probes: usize,
     /// Every freeze and thaw of a guest's filesystems: the sandbox and whether it froze.
     pub freezes: Vec<(SandboxId, bool)>,
     /// Guests whose agent freezes no filesystem.
@@ -1939,8 +1941,16 @@ pub struct Script {
     >,
     /// Every command the node ran: the sandbox and its argv.
     pub commands: Vec<(SandboxId, Vec<String>)>,
+    /// The same commands whole, with their keys.
+    pub execs: Vec<(
+        SandboxId,
+        String,
+        agentrun_guest_wire::operations::ExecRequest,
+    )>,
     /// How every command ends; none exits 0.
     pub command_end: Option<crate::subsystems::CommandEnd>,
+    /// How the commands of a program end, by the first argument of their argv.
+    pub program_ends: BTreeMap<String, crate::subsystems::CommandEnd>,
     /// Every start of an SDK daemon: the sandbox, its key and the metadata document served.
     pub envd_launches: Vec<(SandboxId, String, String)>,
     /// Every initialization of an SDK daemon: the sandbox and its body.
@@ -2433,19 +2443,24 @@ impl GuestAgent for FakeGuest {
             .collect())
     }
 
-    fn run_command(
+    fn run_exec(
         &self,
         target: &GuestTarget,
-        _key: &str,
-        argv: &[String],
+        key: &str,
+        exec: agentrun_guest_wire::operations::ExecRequest,
         _bound: Duration,
     ) -> Result<crate::subsystems::CommandEnd, GuestError> {
         let mut script = self.script.lock();
-        script.commands.push((target.sandbox_id, argv.to_vec()));
-        Ok(script
-            .command_end
-            .clone()
-            .unwrap_or(crate::subsystems::CommandEnd::Exited { exit_code: 0 }))
+        let end = (exec.argv.first())
+            .and_then(|program| script.program_ends.get(program))
+            .or(script.command_end.as_ref())
+            .cloned();
+        script.commands.push((target.sandbox_id, exec.argv.clone()));
+        script.execs.push((target.sandbox_id, key.to_owned(), exec));
+        Ok(end.unwrap_or(crate::subsystems::CommandEnd::Exited {
+            exit_code: 0,
+            stderr: String::new(),
+        }))
     }
 
     fn freeze_filesystems(
@@ -2934,6 +2949,10 @@ impl GuestAgent for FakeGuest {
     ) -> Result<bool, GuestError> {
         let mut script = self.script.lock();
         script.probes += 1;
+        if script.unready_probes > 0 {
+            script.unready_probes -= 1;
+            return Ok(false);
+        }
         let argv0 = script
             .launched
             .iter()

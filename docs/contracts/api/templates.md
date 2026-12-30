@@ -48,7 +48,7 @@ caller names it.
 A version name is `owner/name@N`; a create may name `owner/name` (the latest, or for a startup restore the highest version with a ready
 startup checkpoint). The `start` object: `argv`, `user?`, `cwd?`, `env?`, `readiness{probe, period_ms 100..60000, timeout_secs 1..1800}` (a probe is `exec {argv}`, `tcp {port}` or `http {port, path}`),
 `liveness?{http_path|tcp, period_ms 1000..600000, timeout_ms, failure_threshold 1..100, initial_delay_ms <= 3600000}`, `restart?`
-(`never`, `on_failure`, `always`), `stop?`, `hooks?{before_checkpoint, after_restore}`, `disk_atime?`, `dev_shm_mib? 1..1048576`, `envd?`,
+(`never`, `on_failure`, `always`), `stop?`, `hooks?{before_checkpoint, after_restore}`, `prime?[{argv, timeout_ms 100..600000}]` (1 to 32 commands, 600,000 ms together; [what they do](../../control-plane/templates.md#startup-checkpoints)), `disk_atime?`, `dev_shm_mib? 1..1048576`, `envd?`,
 `sentry?` (default `false`: the only way to run a guest in the sentry), `sentry_options?{cpu_mitigations?, indirect_branch_barrier?, user_namespace?, landlock_file_rules?, tenant_root?, randomize_kstack_offset?, init_on_alloc?}` (each a boolean; `landlock_file_rules` and `tenant_root` default `true`,
 the other five `false`; refused without `sentry: true`, and `indirect_branch_barrier: true` without `cpu_mitigations: true`; unknown fields refused;
 what each option gives the guest: [sentry/integration.md](../../sentry/integration.md#registration-and-tools-releases)). `:template` takes the same

@@ -226,6 +226,9 @@ pub struct ApplicationRestart {
     pub expected_generation: Option<u64>,
 }
 
+/// How much of a command's standard error its end carries.
+pub const STDERR_KEPT: usize = 512;
+
 /// How a command the node ran in a guest ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandEnd {
@@ -233,6 +236,8 @@ pub enum CommandEnd {
     Exited {
         /// Its exit code.
         exit_code: i64,
+        /// The last [`STDERR_KEPT`] bytes of its standard error, as text.
+        stderr: String,
     },
     /// The guest did not run it: refused, or its setup failed.
     Refused {
@@ -401,13 +406,36 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
-    /// Runs `argv` as root under `key` and waits for its end within `bound`; one that runs past
-    /// it is ended. A link that runs no command answers that it has no answer.
+    /// Runs `argv` as root under `key`, as [`GuestLink::run_exec`] does.
     fn run_command(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        argv: &[String],
+        bound: Duration,
+    ) -> Result<CommandEnd, GuestError> {
+        use agentrun_guest_wire::operations::{ExecRequest, RunAs, RunAsRoot};
+        let exec = ExecRequest {
+            argv: argv.to_vec(),
+            cwd: None,
+            env: None,
+            run_as: Some(RunAs::Root(RunAsRoot {})),
+            confinement: None,
+            name: None,
+            supervision: None,
+            oom_score_adj: None,
+        };
+        self.run_exec(target, key, exec, bound)
+    }
+
+    /// Runs `exec` under `key` and waits for its end within `bound`; one that runs past it is
+    /// ended. A guest answers a key it has seen with its first answer. A link that runs no
+    /// command answers that it has no answer.
+    fn run_exec(
         &self,
         _target: &GuestTarget,
         _key: &str,
-        _argv: &[String],
+        _exec: agentrun_guest_wire::operations::ExecRequest,
         _bound: Duration,
     ) -> Result<CommandEnd, GuestError> {
         Err(GuestError::Unanswered {

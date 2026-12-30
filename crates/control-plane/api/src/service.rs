@@ -392,9 +392,11 @@ const FORK_LIFETIME_MS: i64 = 600_000 + PUBLICATION_LIFETIME_MS;
 /// How long the capture that is asked for ahead of the worker is waited for: its answer is that the
 /// node took it.
 const CAPTURE_AHEAD: Duration = Duration::from_secs(10);
-/// How long a template publication stays open.
+/// How long a template publication stays open; what the first calls of a version that it boots
+/// take is added.
 const TEMPLATE_PUBLISH_LIFETIME_MS: i64 = PUBLICATION_LIFETIME_MS;
-/// How long a startup build stays open: its start's 120 s, then a publication.
+/// How long a startup build stays open: its start's 120 s, then a publication; what its
+/// template's readiness check and commands take is added.
 const TEMPLATE_PREPARE_LIFETIME_MS: i64 = 120_000 + PUBLICATION_LIFETIME_MS;
 /// How long a toolkit build stays open: its own deadline, then a publication.
 const TOOLKIT_BUILD_LIFETIME_MS: i64 = TOOLKIT_BUILD_DEADLINE_MS + PUBLICATION_LIFETIME_MS;
@@ -2115,6 +2117,14 @@ impl ApiService {
             }),
             drop_page_cache: request.drop_page_cache,
         };
+        // A version with no memory of its source is booted for its checkpoint: its first calls
+        // count.
+        let calls = match snapshot_of {
+            internal::StartupSnapshotOf::Source => Duration::ZERO,
+            _ => crate::create::wait::build_calls(start.as_ref()),
+        };
+        let lifetime = TEMPLATE_PUBLISH_LIFETIME_MS
+            .saturating_add(i64::try_from(calls.as_millis()).unwrap_or(i64::MAX));
         let plan = internal::TemplatePublishPlan {
             request: node_request,
             backend: source.backend,
@@ -2169,7 +2179,7 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children: Vec::new(),
-                deadline: operation_deadline(self, TEMPLATE_PUBLISH_LIFETIME_MS),
+                deadline: operation_deadline(self, lifetime),
             })
             .await?;
         Ok(Reply {
@@ -2225,6 +2235,8 @@ impl ApiService {
             .startup_build(caller, &template, &request, mutation, &artifact)
             .await?;
         let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        let calls = i64::try_from(build.calls.as_millis()).unwrap_or(i64::MAX);
+        let lifetime = TEMPLATE_PREPARE_LIFETIME_MS.saturating_add(calls);
         let (view, created) = self
             .store
             .create_operation(&internal::OperationCreateRequest {
@@ -2260,7 +2272,7 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children: Vec::new(),
-                deadline: operation_deadline(self, TEMPLATE_PREPARE_LIFETIME_MS),
+                deadline: operation_deadline(self, lifetime),
             })
             .await?;
         Ok(Reply {
