@@ -958,7 +958,7 @@ async fn a_guest_promotes_the_background_flight_it_joins() {
         tokio::spawn(async move { read(&broker, &o, 0, (8 * K) as usize, ReadKind::Fill).await })
     };
     tokio::time::sleep(Duration::from_millis(15)).await;
-    assert_eq!(rig.engine.scheduler().snapshot().in_flight[1], 1);
+    assert_eq!(rig.engine.scheduler().snapshot().in_flight[2], 1);
     let started = Instant::now();
     // A guest needs the second chunk only: it waits for that, not the whole run.
     let got = read(&rig.broker, &o, K, 100, ReadKind::Guest)
@@ -972,7 +972,7 @@ async fn a_guest_promotes_the_background_flight_it_joins() {
     );
     let snapshot = rig.engine.scheduler().snapshot();
     assert_eq!(snapshot.promoted, 1);
-    assert_eq!(snapshot.in_flight[1], 0);
+    assert_eq!(snapshot.in_flight[2], 0);
     assert!(!background.is_finished());
     let whole = background.await.unwrap().unwrap();
     assert_eq!(whole, &data[..8 * K as usize]);
@@ -1446,7 +1446,7 @@ async fn under_many_readers_a_chunk_crosses_once() {
     let s = rig.engine.scheduler().snapshot();
     assert_eq!(
         (s.demand_in_flight, s.demand_outside, s.in_flight),
-        (0, 0, [0, 0, 0])
+        (0, 0, [0; 4])
     );
     assert_eq!(
         rig.engine.window_budget().free(),
@@ -1519,7 +1519,7 @@ async fn under_every_fault_kind_every_read_answers_its_bytes() {
     let s = rig.engine.scheduler().snapshot();
     assert_eq!(
         (s.demand_in_flight, s.demand_outside, s.in_flight),
-        (0, 0, [0, 0, 0])
+        (0, 0, [0; 4])
     );
     assert_eq!(s.blocked_guests, 0);
 }
@@ -2087,7 +2087,7 @@ async fn a_guest_promotes_the_background_flight_it_joins_while_it_waits_for_its_
     let scheduler = rig.engine.scheduler().clone();
     // The fill class at its floor while a guest reads: a fill waits for its place.
     let _held = scheduler
-        .acquire(RequestClass::Fill, u64::MAX, false, false)
+        .acquire(RequestClass::DiskFill, u64::MAX, false, false)
         .await;
     let blocked = scheduler.guest_blocked();
     let background = {
@@ -2095,7 +2095,7 @@ async fn a_guest_promotes_the_background_flight_it_joins_while_it_waits_for_its_
         tokio::spawn(async move { read(&broker, &o, 0, (8 * K) as usize, ReadKind::Fill).await })
     };
     tokio::time::sleep(Duration::from_millis(15)).await;
-    assert_eq!(scheduler.snapshot().waiting[2], 1, "the fill waits");
+    assert_eq!(scheduler.snapshot().waiting[3], 1, "the fill waits");
     assert!(fake.requests().is_empty());
     // A guest joins it: it starts at once as demand, and is counted a promotion.
     let got = read(&rig.broker, &o, K, 100, ReadKind::Guest)

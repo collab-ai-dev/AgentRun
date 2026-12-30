@@ -229,7 +229,8 @@ templates = ["/etc/agentrun/cpu/baseline.json", "/etc/agentrun/cpu/hide-rdseed.j
 
 [remote]
 startup_floor = 0
-fill_floor = 0
+memory_fill_floor = 0
+disk_fill_floor = 0
 publish_floor = 0
 startup_floor_follows = true
 floor_window_ms = 5000

@@ -664,7 +664,8 @@ async fn fetch_object(
         };
         // A pause holds no place among the node's requests.
         let asked = while_busy(until, "an object", || async {
-            let _turn = scheduler.acquire(RequestClass::Fill, 0, false, false).await;
+            // Mostly a moved guest's memory, and its next run waits for it.
+            let _turn = (scheduler.acquire(RequestClass::MemoryFill, 0, false, false)).await;
             client.range(peer, read(), until).await
         });
         let bytes = match asked.await {

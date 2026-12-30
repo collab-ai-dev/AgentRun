@@ -118,8 +118,10 @@ pub struct EngineSettings {
     pub hydration_dirs: Vec<PathBuf>,
     /// `hydration.automatic`: whether each running guest's chains are filled.
     pub hydration_automatic: bool,
-    /// `hydration.max_fills`: the fills that run at once.
+    /// `hydration.max_fills`: the fills of memory chains that run at once, and as many others.
     pub hydration_max_fills: usize,
+    /// `hydration.disk_delay_secs`: how long a running guest's disk waits before its fill.
+    pub hydration_disk_delay: Duration,
     /// `hydration.max_bytes`: what the hydration store may hold beyond the objects running
     /// guests read; 0 is a quarter of its filesystems, at most 1 TiB.
     pub hydration_max_bytes: u64,
@@ -348,6 +350,7 @@ impl EngineSettings {
             hydration_dirs: Vec::new(),
             hydration_automatic: true,
             hydration_max_fills: 8,
+            hydration_disk_delay: Duration::from_secs(30),
             hydration_max_bytes: 0,
             hydration_hot_cap_bytes: 32 << 20,
             hydration_hot_image_cap_bytes: 256 << 20,

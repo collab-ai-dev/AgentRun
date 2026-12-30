@@ -548,7 +548,7 @@ async fn a_whole_copy_that_was_never_checked_is_not_resumed() {
 /// The fill's sparse cache and a broker of the Fill class over it.
 fn cache_and_broker(fills: &Fills) -> (Arc<dyn ChunkStore>, agentrun_remote_reads::RangeBroker) {
     let cache = fills.sources.cache.clone().unwrap();
-    (cache, fills.broker(RequestClass::Fill).unwrap())
+    (cache, fills.broker(RequestClass::DiskFill).unwrap())
 }
 
 /// Turns the first byte of each of `chunks` in `name`'s cache entry under `root`.

@@ -61,7 +61,7 @@ fn the_scheduler_families_encode_by_class_and_why() {
     static REGISTRY: Registry = Registry::new();
     REGISTRY.register_collection(&METRICS);
     METRICS.places(RequestClass::Startup, 3, 2);
-    METRICS.floors([8, 1, 1]);
+    METRICS.floors([8, 64, 1, 1]);
     METRICS.started(RequestClass::Demand);
     METRICS.floor_changed(FloorChange::Cut { from: 8, to: 4 });
     METRICS.scheduler_bounds(128, 1024);

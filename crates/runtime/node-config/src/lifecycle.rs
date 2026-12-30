@@ -367,8 +367,11 @@ pub struct HydrationSettings {
     pub max_bytes: u64,
     /// Whether each running guest's chains are filled; off, they are left to their origins.
     pub automatic: bool,
-    /// Fills at once.
+    /// Fills of memory chains at once, and as many of disks and images.
     pub max_fills: u32,
+    /// How long the disk of a running guest waits before its fill starts, in seconds: a burst's
+    /// link goes to the guests' memory first.
+    pub disk_delay_secs: u64,
     /// The most bytes one hot fill warms of its chain's plan.
     pub hot_cap_bytes: u64,
     /// The most bytes one hot fill warms of an overlay image's recorded first reads.
@@ -389,6 +392,7 @@ impl Default for HydrationSettings {
             max_bytes: 0,
             automatic: true,
             max_fills: 8,
+            disk_delay_secs: 30,
             hot_cap_bytes: 32 << 20,
             hot_image_cap_bytes: 256 << 20,
             hot_budget_bytes: 10 << 30,

@@ -11,7 +11,7 @@ use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, ShardedCounter};
 
 use crate::broker::ReadStatsSnapshot;
 use crate::object::BrokerKind;
-use crate::scheduler::{FloorChange, RequestClass};
+use crate::scheduler::{BACKGROUND_CLASSES, FloorChange, RequestClass};
 
 /// The copies each family keeps.
 const SHARDS: usize = 64;
@@ -48,7 +48,8 @@ impl From<BrokerKind> for ReadsKind {
 #[label(name = "class")]
 pub(crate) enum FloorClass {
     Startup,
-    Fill,
+    MemoryFill,
+    DiskFill,
     Publish,
 }
 
@@ -281,16 +282,17 @@ impl EngineMetrics {
         self.scheduler_waiting.with(class).set(gauge(waiting));
     }
 
-    /// Records the startup, fill and publish floors.
-    pub(crate) fn floors(&self, floors: [usize; 3]) {
-        let [startup, fill, publish] = floors;
-        self.scheduler_floor
-            .with(FloorClass::Startup)
-            .set(gauge(startup));
-        self.scheduler_floor.with(FloorClass::Fill).set(gauge(fill));
-        self.scheduler_floor
-            .with(FloorClass::Publish)
-            .set(gauge(publish));
+    /// Records the floor of each background class, highest first.
+    pub(crate) fn floors(&self, floors: [usize; BACKGROUND_CLASSES]) {
+        let classes = [
+            FloorClass::Startup,
+            FloorClass::MemoryFill,
+            FloorClass::DiskFill,
+            FloorClass::Publish,
+        ];
+        for (class, floor) in classes.into_iter().zip(floors) {
+            self.scheduler_floor.with(class).set(gauge(floor));
+        }
     }
 
     /// Counts a move of the startup floor.

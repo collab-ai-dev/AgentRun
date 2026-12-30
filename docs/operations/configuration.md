@@ -90,12 +90,13 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `remote_block.playback_budget_mib` | 0 = built-in | Disk playback budget per restore | [node/disks/README.md](../node/disks/README.md) |
 | `remote_block.realizations` | `["served","assembled"]` | Standalone default realization set; served where both are allowed and the node serves; never empty | [node/disks/roots.md](../node/disks/roots.md) |
 | `remote_block.serve_overlay_startup_builds` | false | Off: a startup build over a DAX-mapped lower boots a flat copy of its writable disk; on: serve it so its reads are recorded | [node/disks/roots.md](../node/disks/roots.md) |
-| `remote.startup_floor`, `fill_floor`, `publish_floor` | 0 = 8, 0 = 1, 0 = 1 | The scheduler's class floors | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
+| `remote.startup_floor`, `memory_fill_floor`, `disk_fill_floor`, `publish_floor` | 0 = 8, 0 = 64 or what the budget leaves, 0 = 1, 0 = 1 | The scheduler's class floors; together at most `remote.background_budget` | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
 | `remote.startup_floor_follows`, `floor_window_ms`, `floor_hold_ms`, `floor_raise_percent`, `floor_queue_percent`, `floor_cut_percent` | true, 5,000, 2,000, 125, 300, 50 | The floors' adaptation (raise, hold and cut) | same |
 | `hydration.dirs` | `hydrated/` in each data directory | Store directories, one per filesystem | [node/remote-process.md](../node/remote-process.md) |
 | `hydration.max_bytes` | 0 = min(fs/4, 1 TiB) | Bytes the hydration store may hold, beyond objects a running guest reads | same |
 | `hydration.automatic` | true | Fill each running guest's chains; off, they are left to their origins | same |
-| `hydration.max_fills` | 8 | Fills at once | same |
+| `hydration.max_fills` | 8 | Fills of memory chains at once, and as many of disks and images | same |
+| `hydration.disk_delay_secs` | 30 | How long the disk of a running guest waits before its fill | same |
 | `hydration.hot_cap_bytes` | 32 MiB | The most bytes one hot fill warms of a chain's plan | same |
 | `hydration.hot_image_cap_bytes` | 256 MiB | The most bytes one hot fill warms of an overlay image's recorded first reads | [node/remote-process.md](../node/remote-process.md#hot-data) |
 | `hydration.hot_budget_bytes` | 10 GiB | The bytes the hot entries may hold in the sparse cache | same |

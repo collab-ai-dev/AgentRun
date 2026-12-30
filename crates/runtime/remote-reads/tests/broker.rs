@@ -525,7 +525,7 @@ fn many_threads_and_tasks_under_every_fault_kind_answer_their_bytes() {
     assert!(broker.flights_of(&object).is_empty());
     let snapshot = broker.engine().scheduler().snapshot();
     assert_eq!(snapshot.demand_in_flight + snapshot.demand_outside, 0);
-    assert_eq!(snapshot.in_flight, [0, 0, 0]);
+    assert_eq!(snapshot.in_flight, [0; 4]);
     assert_eq!(snapshot.blocked_guests, 0);
     let engine = broker.engine();
     assert_eq!(

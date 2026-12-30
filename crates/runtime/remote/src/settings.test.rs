@@ -80,10 +80,11 @@ fn the_remote_keys_reach_the_read_engine() {
     assert_eq!(
         (
             scheduler.startup_floor,
-            scheduler.fill_floor,
+            scheduler.memory_fill_floor,
+            scheduler.disk_fill_floor,
             scheduler.publish_floor
         ),
-        (8, 1, 1)
+        (8, 64, 1, 1)
     );
     assert_eq!(scheduler.demand_ceiling, 1_024);
     assert_eq!(scheduler.background_budget, 128);
@@ -94,7 +95,7 @@ fn the_remote_keys_reach_the_read_engine() {
 
     let mut configuration = NodeConfiguration::default();
     configuration.remote.startup_floor = 16;
-    configuration.remote.fill_floor = 2;
+    configuration.remote.disk_fill_floor = 2;
     configuration.remote.background_budget = 64;
     configuration.remote.demand_ceiling = 256;
     configuration.remote.window_budget_mib = 128;
@@ -105,7 +106,15 @@ fn the_remote_keys_reach_the_read_engine() {
     configuration.remote.floor_cut_percent = 25;
     let settings = ProcessSettings::from_section(&configuration.remote(), 32);
     let scheduler = settings.engine.scheduler;
-    assert_eq!((scheduler.startup_floor, scheduler.fill_floor), (16, 2));
+    // The memory fills' default is what a smaller budget has beside the others' floors.
+    assert_eq!(
+        (
+            scheduler.startup_floor,
+            scheduler.memory_fill_floor,
+            scheduler.disk_fill_floor
+        ),
+        (16, 45, 2)
+    );
     assert_eq!(
         (scheduler.background_budget, scheduler.demand_ceiling),
         (64, 256)

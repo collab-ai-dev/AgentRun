@@ -28,8 +28,11 @@ pub const ENDPOINT_ID_LEN: usize = 64;
 pub struct RemoteSettings {
     /// The startup class floor; 0 is 8.
     pub startup_floor: u32,
-    /// The fill class floor; 0 is 1.
-    pub fill_floor: u32,
+    /// The floor of the fills of memory chains; 0 is 64, or what the budget has beside the other
+    /// floors where that is less.
+    pub memory_fill_floor: u32,
+    /// The floor of the fills of disks and images; 0 is 1.
+    pub disk_fill_floor: u32,
     /// The publish class floor; 0 is 1.
     pub publish_floor: u32,
     /// Whether the startup floor adapts.
@@ -84,7 +87,8 @@ impl Default for RemoteSettings {
     fn default() -> Self {
         RemoteSettings {
             startup_floor: 0,
-            fill_floor: 0,
+            memory_fill_floor: 0,
+            disk_fill_floor: 0,
             publish_floor: 0,
             startup_floor_follows: true,
             floor_window_ms: 5_000,
@@ -112,6 +116,22 @@ impl Default for RemoteSettings {
 }
 
 impl RemoteSettings {
+    /// The floors of the startup, disk fill and publish classes together.
+    fn other_floors(&self) -> u32 {
+        let or = |floor: u32, default: u32| if floor == 0 { default } else { floor };
+        or(self.startup_floor, 8)
+            .saturating_add(or(self.disk_fill_floor, 1))
+            .saturating_add(or(self.publish_floor, 1))
+    }
+
+    /// The floor of the fills of memory chains that the process uses.
+    pub fn memory_fill_floor_used(&self) -> u32 {
+        match self.memory_fill_floor {
+            0 => (self.background_budget.saturating_sub(self.other_floors())).clamp(1, 64),
+            floor => floor,
+        }
+    }
+
     pub(crate) fn check(&self, check: &mut Check) {
         crate::metrics::check_listener(
             check,
@@ -125,6 +145,15 @@ impl RemoteSettings {
             self.memory_read_ahead_kib,
             MEMORY_READ_AHEAD_MAX_KIB,
         );
+        let floors = self
+            .other_floors()
+            .saturating_add(self.memory_fill_floor_used());
+        if floors > self.background_budget {
+            check.fail(
+                "remote.background_budget",
+                "the floors of the background classes together, or more",
+            );
+        }
         check.at_least("remote.floor_window_ms", self.floor_window_ms, 1);
         check.at_most("remote.floor_cut_percent", self.floor_cut_percent, 100);
         check.at_least("remote.floor_raise_percent", self.floor_raise_percent, 100);

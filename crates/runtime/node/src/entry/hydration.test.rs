@@ -100,6 +100,7 @@ fn serving_with(origin: &BTreeMap<String, Vec<u8>>, automatic: bool, max_bytes: 
         settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
         settings.hydration_automatic = automatic;
         settings.hydration_max_bytes = max_bytes;
+        settings.hydration_disk_delay = Duration::from_millis(DISK_DELAY_MS);
     });
     let store = node.settings.hydration_dirs[0].clone();
     node.remote.serves_fills.store(true, Ordering::SeqCst);
@@ -108,6 +109,9 @@ fn serving_with(origin: &BTreeMap<String, Vec<u8>>, automatic: bool, max_bytes: 
     *node.remote.fill_objects.lock() = origin.clone();
     node
 }
+
+/// How long a running guest's disk waits in these tests.
+const DISK_DELAY_MS: u64 = 60;
 
 /// Restores on `node` a checkpoint whose memory the remote process serves from `served`: the
 /// run maps the chain's memory device.
@@ -455,10 +459,17 @@ fn a_fill_whose_job_is_no_longer_derived_is_cancelled() {
     node.remote.serves_fills.store(true, Ordering::SeqCst);
     let chain = memory_chain(&node, false, &[1]);
     let engine = node.engine();
-    engine.core.hydration.state.lock().running.push((
-        "memory-gone".to_owned(),
-        ObjectDigest::from_bytes(*chain.as_bytes()),
-    ));
+    engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .running
+        .push(RunningFill {
+            key: "memory-gone".to_owned(),
+            chain: ObjectDigest::from_bytes(*chain.as_bytes()),
+            kind: JobKind::Memory,
+        });
     let report = engine.hydrate();
     assert_eq!((report.derived, report.cancelled), (0, 1));
     assert_eq!(
@@ -628,6 +639,10 @@ fn a_running_guest_s_served_disk_chain_is_filled_in_chain_order_for_its_tenant()
         .unwrap();
     assert_eq!(node.backings.roots.lock().len(), 1);
 
+    // The disk waits: a burst's link goes to its guests' memory first.
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.started, report.waiting), (1, 0, 1));
+    std::thread::sleep(Duration::from_millis(DISK_DELAY_MS));
     let report = engine.hydrate();
     assert_eq!((report.derived, report.started), (1, 1));
     settled(engine);

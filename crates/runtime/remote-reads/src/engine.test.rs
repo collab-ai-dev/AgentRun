@@ -26,5 +26,5 @@ fn an_engine_starts_with_its_rooms_free() {
     assert_eq!(engine.window_budget().free(), WINDOW_BUDGET);
     assert_eq!(engine.guest_room().free(), GUEST_WRITE_BEHIND);
     assert_eq!(engine.background_room().free(), BACKGROUND_WRITE_BEHIND);
-    assert_eq!(engine.scheduler().snapshot().floors, [8, 1, 1]);
+    assert_eq!(engine.scheduler().snapshot().floors, [8, 64, 1, 1]);
 }

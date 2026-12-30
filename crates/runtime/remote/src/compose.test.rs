@@ -237,7 +237,8 @@ async fn the_composed_engine_runs_the_node_file_s_scheduler_and_window() {
     configuration.remote.demand_ceiling = 48;
     configuration.remote.background_budget = 24;
     configuration.remote.startup_floor = 6;
-    configuration.remote.fill_floor = 3;
+    configuration.remote.memory_fill_floor = 5;
+    configuration.remote.disk_fill_floor = 3;
     configuration.remote.publish_floor = 2;
     configuration.remote.window_budget_mib = 96;
     let mut settings = ProcessSettings::from_section(&configuration.remote(), 32);
@@ -249,7 +250,7 @@ async fn the_composed_engine_runs_the_node_file_s_scheduler_and_window() {
     let scheduler = engine.scheduler();
     let rules = scheduler.settings();
     assert_eq!((rules.demand_ceiling, rules.background_budget), (48, 24));
-    assert_eq!(scheduler.snapshot().floors, [6, 3, 2]);
+    assert_eq!(scheduler.snapshot().floors, [6, 5, 3, 2]);
     assert_eq!(engine.window_budget().capacity(), 96 << 20);
 }
 
@@ -284,7 +285,7 @@ async fn the_engine_the_process_composes_counts_into_the_families_it_serves() {
         .fills
         .as_ref()
         .unwrap()
-        .broker(RequestClass::Fill)
+        .broker(RequestClass::DiskFill)
         .unwrap();
     let before = METRICS.reads_of(ReadsKind::Fill);
     let object = ObjectRef::new(name, bytes.len() as u64).with_copy(copy());

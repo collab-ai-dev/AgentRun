@@ -50,8 +50,8 @@ pub struct ProcessSettings {
     pub floor_follows: bool,
 }
 
-/// The read engine's settings of `remote`: each floor 0 is its default (startup 8, fill and
-/// publish 1), the startup floor's rules are the node file's, and the window budget is in MiB.
+/// The read engine's settings of `remote`: each floor 0 is its default (startup 8, memory fills 64
+/// or what the budget has beside the others, disk fills and uploads 1), the startup floor's rules are the node file's, and the window budget is in MiB.
 /// A read of one origin is hedged at `hedge_quantile` (`remote_read.hedge.quantile`).
 pub fn engine_settings(
     remote: &agentrun_node_config::RemoteSettings,
@@ -69,7 +69,11 @@ pub fn engine_settings(
             defaults.background_budget,
         ),
         startup_floor: floor(remote.startup_floor, defaults.startup_floor),
-        fill_floor: floor(remote.fill_floor, defaults.fill_floor),
+        memory_fill_floor: narrow(
+            u64::from(remote.memory_fill_floor_used()),
+            defaults.memory_fill_floor,
+        ),
+        disk_fill_floor: floor(remote.disk_fill_floor, defaults.disk_fill_floor),
         publish_floor: floor(remote.publish_floor, defaults.publish_floor),
         floor_rules: FloorRules {
             window: Duration::from_millis(remote.floor_window_ms.max(1)),

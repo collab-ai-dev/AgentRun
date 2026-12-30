@@ -270,7 +270,7 @@ impl Fills {
         let _ = self.peers.set(client);
     }
 
-    /// A broker of the Fill class reading for `tenant` and `artifact` the objects of the
+    /// A broker of `class` reading for `tenant` and `artifact` the objects of the
     /// manifest `source`, through the holders discovery names for it where the process reads
     /// peers.
     pub fn broker_for(
@@ -328,7 +328,7 @@ impl Fills {
         &self.hydration
     }
 
-    /// A broker of the Fill class over the process's sources and `complete` stores.
+    /// A broker of `class` over the process's sources.
     pub fn broker(&self, class: RequestClass) -> Result<RangeBroker> {
         let settings = BrokerSettings {
             kind: BrokerKind::Fill,
@@ -474,6 +474,7 @@ impl Fills {
             },
         };
         let mut fates = Vec::with_capacity(job.objects.len());
+        let class = class_of(job.kind);
         // One broker per manifest the job's objects are read under: its holders are found by it.
         let mut brokers: Vec<(String, Result<RangeBroker>)> = Vec::new();
         let tenant = Some(job.tenant_id);
@@ -489,12 +490,7 @@ impl Fills {
                 {
                     Some(at) => at,
                     None => {
-                        let broker = self.broker_for(
-                            RequestClass::Fill,
-                            &object.source,
-                            tenant,
-                            job.artifact,
-                        );
+                        let broker = self.broker_for(class, &object.source, tenant, job.artifact);
                         brokers.push((object.source.clone(), broker));
                         brokers.len() - 1
                     }
@@ -521,7 +517,7 @@ impl Fills {
                 crate::records::jobs::HotJob::Disk { source, .. }
                 | crate::records::jobs::HotJob::Memory { source, .. } => source,
             };
-            self.broker_for(RequestClass::Fill, source, tenant, job.artifact)
+            self.broker_for(class, source, tenant, job.artifact)
         });
         let hot = match (&job.hot, &broker) {
             (None, _) | (_, None) => None,
@@ -713,7 +709,7 @@ impl Fills {
     /// Withdraws `ranges` a hot fill brought into the sparse cache: answers the chunks
     /// withdrawn and the bytes handed back.
     pub async fn forget(&self, ranges: &[HotRange]) -> Result<(u64, u64)> {
-        let broker = self.broker(RequestClass::Fill)?;
+        let broker = self.broker(RequestClass::DiskFill)?;
         let mut chunks = 0;
         let mut bytes = 0;
         for range in ranges {
@@ -733,6 +729,15 @@ impl Fills {
             }
         }
         Ok((chunks, bytes))
+    }
+}
+
+/// The class of a job's requests: a guest on a memory device waits for its memory chain, so its
+/// fills go before those of disks and images.
+fn class_of(kind: JobKind) -> RequestClass {
+    match kind {
+        JobKind::Memory => RequestClass::MemoryFill,
+        _ => RequestClass::DiskFill,
     }
 }
 

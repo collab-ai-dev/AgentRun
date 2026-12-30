@@ -310,7 +310,7 @@ fn hydration_dirs_are_absolute_and_publication_runs_jobs() {
     // Each running guest's chains are filled, eight fills at once, unless the node file says.
     let default = HydrationSettings::default();
     assert!(default.automatic);
-    assert_eq!(default.max_fills, 8);
+    assert_eq!((default.max_fills, default.disk_delay_secs), (8, 30));
     assert!(
         !default.verify_digest,
         "a fill checks its chunks, not the whole object"

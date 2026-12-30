@@ -29,10 +29,13 @@
 //! derived, and walks the queue: the jobs that waited at the last pass in their places, less
 //! those no longer derived or now running; then the jobs of the sandboxes that started running
 //! since, in start order; then every other job in derivation order. It starts each job that
-//! misses objects from the node's stores while fewer than `hydration.max_fills` fill: none while
-//! the hydration store's disk is pressed, none while another job of its chain fills (they share
-//! the chain's bitmaps), and none within 30 s of the job's last unfinished fill. A job not
-//! started keeps its place and the walk goes on. A job names only the objects the stores lack.
+//! misses objects from the node's stores while fewer than `hydration.max_fills` of its kind
+//! fill (memory chains, and everything else): none while the hydration store's disk is pressed,
+//! none while another job of its chain fills (they share the chain's bitmaps), and none within
+//! 30 s of the job's last unfinished fill. The disk of a running guest waits
+//! `hydration.disk_delay_secs` from when a pass first saw it run, so that a burst's link goes to
+//! its memory first. A job not started keeps its place and the walk goes on. A job names only
+//! the objects the stores lack.
 //! Each fill runs on a thread of its own, blocked on the remote process, and its end wakes the
 //! next pass, as does a sandbox that started running. While starts are hot (a create runs, or
 //! the last ended less than 100 ms ago) passes are spaced 250 ms apart from their beginnings,
@@ -324,11 +327,18 @@ impl Drop for CreateRunning<'_> {
     }
 }
 
+/// A fill that runs: its job's key and kind, and the document of the chain it fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunningFill {
+    key: String,
+    chain: ObjectDigest,
+    kind: JobKind,
+}
+
 #[derive(Debug, Default)]
 struct HydrationState {
     held: Vec<HeldStartup>,
-    /// The key of each running fill, with the document of the chain it fills.
-    running: Vec<(String, ObjectDigest)>,
+    running: Vec<RunningFill>,
     retry: ahash::AHashMap<String, Instant>,
     /// Each finished head job of extents, until it counts as held no more.
     ranged: ahash::AHashMap<String, Instant>,
@@ -337,6 +347,8 @@ struct HydrationState {
     chains: ahash::AHashMap<(ObjectDigest, String), Arc<HeldChain>>,
     /// Their disk chains, likewise.
     disks: ahash::AHashMap<(ObjectDigest, String), Arc<HeldDisk>>,
+    /// When a pass first saw each of those disk chains' documents run.
+    disks_since: ahash::AHashMap<ObjectDigest, Instant>,
     /// What this engine last added to the process's waiting jobs and missing bytes.
     reported: (i64, i64),
     /// The bytes each running fill of the store misses, by key: what it commits of the budget.
@@ -933,9 +945,9 @@ impl<D: Driver + 'static> Engine<D> {
         let standings = Arc::new(standings(core, &running, &disks, &held, &jobs));
         core.hydration.state.lock().standings = Arc::clone(&standings);
         let running = core.hydration.state.lock().running.clone();
-        for (key, _) in running
+        for RunningFill { key, .. } in running
             .iter()
-            .filter(|(key, _)| !jobs.iter().any(|(_, job)| &job.key == key))
+            .filter(|fill| !jobs.iter().any(|(_, job)| job.key == fill.key))
         {
             report.cancelled += 1;
             if let Err(error) = core.remote.cancel_fill(key) {
@@ -957,6 +969,7 @@ impl<D: Driver + 'static> Engine<D> {
             core.settings.hydration_max_bytes,
             core.disk.as_ref(),
         );
+        let early = self.early_disks(&disks, &held, now);
         let mut committed = committed(core, &jobs, &standings);
         let mut complete = ahash::AHashSet::new();
         for (chain, mut job) in jobs {
@@ -980,15 +993,20 @@ impl<D: Driver + 'static> Engine<D> {
             report.missing_bytes += missing;
             {
                 let mut state = core.hydration.state.lock();
-                if state.running.iter().any(|(key, _)| *key == job.key) {
+                if state.running.iter().any(|fill| fill.key == job.key) {
                     report.running += 1;
                     continue;
                 }
                 // A chain's jobs share its bitmaps: one fills at a time, so neither finds the
                 // other's objects busy.
+                let alike = |fill: &&RunningFill| {
+                    (fill.kind == JobKind::Memory) == (job.kind == JobKind::Memory)
+                };
                 if pressed
-                    || state.running.len() >= core.settings.hydration_max_fills.max(1)
-                    || state.running.iter().any(|(_, running)| *running == chain)
+                    || early.contains(&job.key)
+                    || state.running.iter().filter(alike).count()
+                        >= core.settings.hydration_max_fills.max(1)
+                    || state.running.iter().any(|fill| fill.chain == chain)
                     || state.retry.get(&job.key).is_some_and(|due| *due > now)
                 {
                     report.waiting += 1;
@@ -1036,7 +1054,11 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 committed = committed.saturating_add(stored);
                 state.committed.insert(job.key.clone(), stored);
-                state.running.push((job.key.clone(), chain));
+                state.running.push(RunningFill {
+                    key: job.key.clone(),
+                    chain,
+                    kind: job.kind,
+                });
             }
             report.started += 1;
             METRICS.hydration_fills.inc();
@@ -1238,6 +1260,40 @@ impl<D: Driver + 'static> Engine<D> {
         (chains, disks)
     }
 
+    /// The keys of the jobs of running guests' disks that wait at `now`: a pass first saw the
+    /// disk run less than `hydration.disk_delay_secs` ago, and no held checkpoint asks for it
+    /// whole.
+    fn early_disks(
+        &self,
+        disks: &Running<HeldDisk>,
+        held: &[HeldStartup],
+        now: Instant,
+    ) -> ahash::AHashSet<String> {
+        let delay = self.core.settings.hydration_disk_delay;
+        let mut state = self.core.hydration.state.lock();
+        let since = &mut state.disks_since;
+        since.retain(|document, _| disks.iter().any(|(_, disk)| disk.document == *document));
+        let asked = |document: ObjectDigest| {
+            held.iter()
+                .filter(|startup| {
+                    matches!(
+                        startup.level,
+                        DistributionLevel::Disk | DistributionLevel::Full
+                    )
+                })
+                .flat_map(|startup| &startup.disks)
+                .any(|disk| disk.whole.document == document)
+        };
+        disks
+            .iter()
+            .filter(|(_, disk)| {
+                let since = *since.entry(disk.document).or_insert(now);
+                now.saturating_duration_since(since) < delay && !asked(disk.document)
+            })
+            .map(|(_, disk)| format!("rootfs-{}", disk.document))
+            .collect()
+    }
+
     /// Sweeps the hydration store to its budget, keeping what the last pass found kept and what
     /// a maintenance job pins.
     pub fn sweep_hydration(&self) -> crate::hydrated::Evicted {
@@ -1430,7 +1486,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         {
             let mut state = hydration.state.lock();
-            state.running.retain(|(running, _)| running != key);
+            state.running.retain(|fill| fill.key != key);
             state.committed.remove(key);
             if finished {
                 state.retry.remove(key);

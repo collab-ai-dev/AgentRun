@@ -244,10 +244,13 @@ store's budget ([control-plane/templates.md](../control-plane/templates.md#start
 
 2. It pins the objects running guests read, so the store's sweep leaves them.
 
-3. It starts a waiting job when disk pressure is normal, fewer than `hydration.max_fills` (8) run, the
-job's last failure is older than 30 s, and the store has room for the job's missing bytes.
+3. It starts a waiting job when disk pressure is normal, fewer than `hydration.max_fills` (8) of its kind
+run (memory chains are one kind, disks and images the other), the job's last failure is older than 30 s, and
+the store has room for the job's missing bytes. **The disk of a running guest waits**
+`hydration.disk_delay_secs` (30) from the pass that first saw it run: a burst's link goes to the guests' memory
+first. A held checkpoint that asks for the same disk whole ends the wait.
 
-4. The remote process reads a job's objects one at a time, in the Fill class, with 8 extents of 4 MiB
+4. The remote process reads a job's objects one at a time, in the class of its kind (memory fill or disk fill), with 8 extents of 4 MiB
 in flight (one object filled at 38.6, 143.7, 259.7 and 431.4 MiB/s with 1, 4, 8 and 16 in flight against a simulated origin; eight holds most of that for a 32 MiB buffer, M-34), into one directory of the store: the one that holds it already; in a store of one directory, that
 directory, measuring nothing; otherwise the first its name ranks whose filesystem, as the process's last measurement of it
 says, stays at or below `capacity.disk.refuse_above` with it (a filesystem the process has not measured has no room), and
@@ -331,8 +334,8 @@ guest reads. A job's own holds are counted references and survive a replacement.
 7. Counts as committed the bytes already whole in the store of every whole-object job's objects, each once, plus the
 missing bytes of the fills that run.
 
-8. Walks the queue while fewer than `hydration.max_fills` run. A job is admitted when it is not running, not complete, past
-its retry time, and committed plus its missing bytes fit the store's budget; a hot job must also be allowed (not lost
+8. Walks the queue. A job is admitted when it is not running, not complete, fewer than `hydration.max_fills` of its kind
+run, it is past its retry time and its disk's wait, and committed plus its missing bytes fit the store's budget; a hot job must also be allowed (not lost
 within the hour, not let go as idle unless its template has started since, and held already or within
 `hydration.hot_budget_bytes`). **A job not admitted keeps its place and the walk goes on**, so no job blocks the queue;
 an admitted one adds its missing bytes to the committed count.

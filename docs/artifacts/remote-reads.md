@@ -219,7 +219,8 @@ scheduler.
 |---|---|---|
 | Demand | A guest is blocked on the read | No budget; the demand ceiling |
 | Startup | A restore's bootstrap and playback, origin fetches for a restore | 8 at start; follows the origin (rule 11) |
-| Fill | Hydration fills and flattens | 1 |
+| Memory fill | Fills of memory chains | 64, or what the budget has beside the other floors |
+| Disk fill | Every other fill: disks, images, flattens | 1 |
 | Publish | Uploads of publication objects | 1 |
 
 1. Demand never queues behind another class and counts against no budget. Every guest-blocking request
@@ -228,10 +229,14 @@ order. A request a second guest joined starts outside it.
 
 2. A guest-blocking request holds its place until the bytes its read lacks have arrived.
 
-3. The three other classes share `remote.background_budget` (128) requests in flight. A request moves
+3. The four other classes share `remote.background_budget` (128) requests in flight. A request moves
 at most 4 MiB. A playback warm keeps no bytes once its run is cached: its slots hold markers.
 
-4. A class below its floor may always start one more, budget permitting.
+4. A class below its floor may always start one more, budget permitting. The floors together fit the
+budget, or the node file is refused: while guests read and every class waits, each class still gets its
+floor. **Memory fills have a class of their own**: a guest on a memory device faults on every page its
+chain does not hold here yet, so in a burst, when some guest always reads, eight fills of eight
+requests go on, and the disks, which a guest reads far less of, wait.
 
 5. While any demand request is in flight or any guest is blocked on a read (its own request, a joined
 request, or a backoff between two attempts), no class starts past its floor.
@@ -260,8 +265,8 @@ takes none. A doubled window and a window ahead with no room are cut to the firs
 and p50 of the busiest origin's times to a first byte, and moves the floor only where it held a
 waiting startup request back while a guest read: a cut to 50 % where the p50 is past 300 % of the
 lowest p10 within 5 s, held for 2 s; otherwise a raise by 25 %. The floor stays within
-`remote.startup_floor_min` (4) and `remote.startup_floor_max` (64, or the budget). Each move is
-logged.
+`remote.startup_floor_min` (4) and `remote.startup_floor_max` (64, or what the other floors leave of
+the budget: 62 by default). Each move is logged.
 
 A waiter wakes on the release that makes room, not on a timer. No request is cancelled to make room.
 A backing's broker retires when its last holder drops it; a fetch it ran on a task of its own ends with
@@ -273,7 +278,7 @@ offset, encoded length, decoded limit, representation, dictionary), sharded 64 w
 cache lines of its own, 64 units a shard (4,096 in flight or still read). The first reader decodes; the others wait for that
 one result, so N guests that miss one block of one template decode it once. A cancelled first reader releases the unit to
 the next waiter. Past the bound a reader decodes on its own. The decoded cache keeps the same allocation, and a reader that
-decodes a chain once, whole, keeps at most 1 MiB of it (design goals, not measured). **Measured**: the class floors 8, 1, 1 against 32, 4, 1 (M-70); the decoded cache at 128 MiB served a second sandbox's
+decodes a chain once, whole, keeps at most 1 MiB of it (design goals, not measured). **Measured**: the class floors 8, 1, 1 against 32, 4, 1 while fills were one class (M-70; the memory fills' floor is a design goal, not measured); the decoded cache at 128 MiB served a second sandbox's
 same reads at 94 % hits against 19 % at 16 MiB, at half the CPU (M-97); the write-behind bound
 against no bound (34.7 GiB held at 100 restores without it, RM-3 of [decisions/remote.md](../decisions/remote.md)). The
 demand ceiling, the write-behind rooms, the window budget's size and the thread counts are design goals, not measured.

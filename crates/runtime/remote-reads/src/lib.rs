@@ -79,9 +79,10 @@ pub use provider::{
     InFlight, ProviderChoice, ProviderOutcome, ProviderRecord, Providers, SplitMix64,
 };
 pub use scheduler::{
-    BACKGROUND_BUDGET, DEMAND_CEILING, DemandCeiling, FLOOR_INTERVAL, FloorChange, FloorRules,
-    FloorTimes, GuestWait, Permit, RequestClass, RequestScheduler, STARTUP_FLOOR,
-    STARTUP_FLOOR_MAX, STARTUP_FLOOR_MIN, SchedulerSettings, SchedulerSnapshot, StartupFloor,
+    BACKGROUND_BUDGET, BACKGROUND_CLASSES, DEMAND_CEILING, DemandCeiling, FLOOR_INTERVAL,
+    FloorChange, FloorRules, FloorTimes, GuestWait, MEMORY_FILL_FLOOR, Permit, RequestClass,
+    RequestScheduler, STARTUP_FLOOR, STARTUP_FLOOR_MAX, STARTUP_FLOOR_MIN, SchedulerSettings,
+    SchedulerSnapshot, StartupFloor,
 };
 pub use settling::{SETTLE_WAIT_LIMIT, Settling, SettlingHold};
 pub use source::{

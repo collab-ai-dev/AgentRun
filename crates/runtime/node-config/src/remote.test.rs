@@ -9,7 +9,8 @@ fn keys(f: impl FnOnce(&mut Check)) -> Vec<String> {
 #[test]
 fn the_defaults_are_the_documented_ones_and_valid() {
     let r = RemoteSettings::default();
-    assert_eq!((r.startup_floor, r.fill_floor, r.publish_floor), (0, 0, 0));
+    assert_eq!((r.startup_floor, r.publish_floor), (0, 0));
+    assert_eq!((r.memory_fill_floor, r.disk_fill_floor), (0, 0));
     assert!(r.startup_floor_follows);
     assert_eq!(
         (
@@ -310,4 +311,29 @@ fn a_metrics_listener_that_other_hosts_reach_has_a_token_or_is_said_to_be_open()
     assert_eq!(refused(&format!("{exposed}{open}")), 0);
     assert_eq!(refused(&format!("{exposed}{token}{open}")), 1);
     assert_eq!(refused("metrics_token_file = \"scraper.token\""), 1);
+}
+
+#[test]
+fn the_floors_of_the_background_classes_fit_its_budget() {
+    let floors = |budget: u32, floors: [u32; 4]| RemoteSettings {
+        background_budget: budget,
+        startup_floor: floors[0],
+        memory_fill_floor: floors[1],
+        disk_fill_floor: floors[2],
+        publish_floor: floors[3],
+        ..RemoteSettings::default()
+    };
+    let refused = |settings: RemoteSettings| keys(|check| settings.check(check));
+    for (settings, memory) in [
+        (floors(128, [0; 4]), 64),
+        (floors(24, [0; 4]), 14),
+        (floors(128, [32, 0, 4, 1]), 64),
+        (floors(64, [16, 40, 4, 4]), 40),
+    ] {
+        assert_eq!(settings.memory_fill_floor_used(), memory);
+        assert!(refused(settings).is_empty(), "{memory}");
+    }
+    for settings in [floors(10, [0; 4]), floors(64, [16, 41, 4, 4])] {
+        assert_eq!(refused(settings), ["remote.background_budget"]);
+    }
 }

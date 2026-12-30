@@ -67,7 +67,11 @@ fn class_of(job: &FetchJob) -> (RequestClass, bool) {
     match job.kind {
         ReadKind::Guest => (RequestClass::Demand, false),
         ReadKind::Startup { urgent } => (job.broker.settings.background_class, urgent),
-        ReadKind::Fill => (RequestClass::Fill, false),
+        // A fill's broker says what it fills; whatever else reads as a fill waits with the disks.
+        ReadKind::Fill => match job.broker.settings.background_class {
+            RequestClass::MemoryFill => (RequestClass::MemoryFill, false),
+            _ => (RequestClass::DiskFill, false),
+        },
     }
 }
 

@@ -4,7 +4,8 @@
 //! |---|---|---|
 //! | Demand | A guest is blocked on the read | No budget; the demand ceiling |
 //! | Startup | A restore's bootstrap and playback | 8 at start; follows the origin |
-//! | Fill | Hydration fills and flattens | 1 |
+//! | Memory fill | Fills of memory chains | 64 |
+//! | Disk fill | Every other fill: disks, images | 1 |
 //! | Publish | Uploads of publication objects | 1 |
 //!
 //! 1. Demand never queues behind another class and counts against no budget. Every guest-blocking
@@ -16,7 +17,9 @@
 //!    past its floor.
 //! 5. A freed slot goes to the highest waiting class, except the slots a waiting lower class's
 //!    floor keeps.
-//! 6. Inside a class a freed slot goes to the next requester, round robin; a request a start waits
+//! 6. The floors together fit the budget: the startup floor rises no further than the others leave
+//!    it, so each class gets its floor while guests read and every class waits.
+//! 7. Inside a class a freed slot goes to the next requester, round robin; a request a start waits
 //!    on goes first, in arrival order.
 //!
 //! A waiter wakes on the release that makes room, not on a timer. No request is cancelled to make
@@ -47,6 +50,12 @@ pub const STARTUP_FLOOR: usize = 8;
 pub const STARTUP_FLOOR_MIN: usize = 4;
 /// The greatest startup floor.
 pub const STARTUP_FLOOR_MAX: usize = 64;
+/// The floor of the fills of memory chains: eight fills of eight requests. A guest on a memory
+/// device faults on each page that its chain does not hold here yet, so in a burst, when some
+/// guest always reads, these fills go on.
+pub const MEMORY_FILL_FLOOR: usize = 64;
+/// The background classes.
+pub const BACKGROUND_CLASSES: usize = 4;
 /// How often the startup floor follows the origin.
 pub const FLOOR_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -58,8 +67,10 @@ pub enum RequestClass {
     Demand,
     /// A restore's bootstrap and playback, and origin fetches for a restore.
     Startup,
-    /// Hydration fills and flattens.
-    Fill,
+    /// Fills of memory chains.
+    MemoryFill,
+    /// Every other fill: of disks and of images.
+    DiskFill,
     /// Uploads of publication objects.
     Publish,
 }
@@ -69,15 +80,17 @@ impl RequestClass {
         match self {
             RequestClass::Demand => None,
             RequestClass::Startup => Some(0),
-            RequestClass::Fill => Some(1),
-            RequestClass::Publish => Some(2),
+            RequestClass::MemoryFill => Some(1),
+            RequestClass::DiskFill => Some(2),
+            RequestClass::Publish => Some(3),
         }
     }
 
     fn of_background(index: usize) -> RequestClass {
         match index {
             0 => RequestClass::Startup,
-            1 => RequestClass::Fill,
+            1 => RequestClass::MemoryFill,
+            2 => RequestClass::DiskFill,
             _ => RequestClass::Publish,
         }
     }
@@ -95,8 +108,9 @@ pub struct SchedulerSettings {
     /// The startup floor's bounds.
     pub startup_floor_min: usize,
     pub startup_floor_max: usize,
-    /// The fill and publish floors.
-    pub fill_floor: usize,
+    /// The floors of the fills of memory chains, of the other fills and of uploads.
+    pub memory_fill_floor: usize,
+    pub disk_fill_floor: usize,
     pub publish_floor: usize,
     /// How the startup floor follows the origin.
     pub floor_rules: FloorRules,
@@ -137,10 +151,28 @@ impl Default for SchedulerSettings {
             startup_floor: STARTUP_FLOOR,
             startup_floor_min: STARTUP_FLOOR_MIN,
             startup_floor_max: STARTUP_FLOOR_MAX,
-            fill_floor: 1,
+            memory_fill_floor: MEMORY_FILL_FLOOR,
+            disk_fill_floor: 1,
             publish_floor: 1,
             floor_rules: FloorRules::default(),
         }
+    }
+}
+
+impl SchedulerSettings {
+    /// The most the startup floor rises to: its own bound, and what the other floors leave of
+    /// the budget; never less than its least.
+    pub fn startup_floor_most(&self) -> usize {
+        let others = self.memory_fill_floor + self.disk_fill_floor + self.publish_floor;
+        self.startup_floor_max
+            .min(self.background_budget.saturating_sub(others))
+            .max(self.startup_floor_min.min(self.background_budget))
+    }
+
+    /// `floor` within the startup floor's bounds.
+    fn startup_floor_of(&self, floor: usize) -> usize {
+        let most = self.startup_floor_most();
+        floor.clamp(self.startup_floor_min.min(most), most)
     }
 }
 
@@ -230,13 +262,13 @@ struct State {
     demand_in_flight: usize,
     demand_outside: usize,
     demand_queue: VecDeque<Waiter>,
-    in_flight: [usize; 3],
-    queues: [ClassQueue; 3],
-    floors: [usize; 3],
+    in_flight: [usize; BACKGROUND_CLASSES],
+    queues: [ClassQueue; BACKGROUND_CLASSES],
+    floors: [usize; BACKGROUND_CLASSES],
     blocked_guests: usize,
     next_id: u64,
     startup_held_back: bool,
-    started: [u64; 4],
+    started: [u64; BACKGROUND_CLASSES + 1],
     promoted: u64,
     queued: u64,
     /// The families every change is published to.
@@ -282,16 +314,17 @@ pub struct SchedulerSnapshot {
     pub demand_in_flight: usize,
     /// Demand requests in flight outside the ceiling (promotions).
     pub demand_outside: usize,
-    /// Startup, fill and publish requests in flight.
-    pub in_flight: [usize; 3],
-    /// Demand, startup, fill and publish requests waiting.
-    pub waiting: [usize; 4],
-    /// The startup, fill and publish floors.
-    pub floors: [usize; 3],
+    /// The requests in flight of each background class, highest first: startup, memory fill,
+    /// disk fill, publish.
+    pub in_flight: [usize; BACKGROUND_CLASSES],
+    /// The requests waiting: demand, then each background class.
+    pub waiting: [usize; BACKGROUND_CLASSES + 1],
+    /// The floor of each background class.
+    pub floors: [usize; BACKGROUND_CLASSES],
     /// Guests blocked on a read.
     pub blocked_guests: usize,
-    /// Requests started, by class (demand, startup, fill, publish).
-    pub started: [u64; 4],
+    /// Requests started: demand, then each background class.
+    pub started: [u64; BACKGROUND_CLASSES + 1],
     /// Promotions.
     pub promoted: u64,
     /// Requests that waited for a place.
@@ -379,7 +412,7 @@ impl State {
         if self.demand_active() {
             return false;
         }
-        let reserved: usize = (class + 1..3)
+        let reserved: usize = (class + 1..BACKGROUND_CLASSES)
             .filter(|&lower| !self.queues[lower].is_empty())
             .map(|lower| self.floors[lower].saturating_sub(self.in_flight[lower]))
             .sum();
@@ -401,7 +434,7 @@ impl State {
         let mut held = false;
         loop {
             let mut granted = false;
-            for class in 0..3 {
+            for class in 0..BACKGROUND_CLASSES {
                 if self.queues[class].is_empty() {
                     continue;
                 }
@@ -448,11 +481,9 @@ impl RequestScheduler {
     /// A scheduler with `settings`, publishing to `metrics`.
     pub fn with_metrics(settings: SchedulerSettings, metrics: &'static EngineMetrics) -> Self {
         let floors = [
-            settings.startup_floor.clamp(
-                settings.startup_floor_min,
-                settings.startup_floor_max.max(settings.startup_floor_min),
-            ),
-            settings.fill_floor,
+            settings.startup_floor_of(settings.startup_floor),
+            settings.memory_fill_floor,
+            settings.disk_fill_floor,
             settings.publish_floor,
         ];
         metrics.scheduler_bounds(settings.background_budget, settings.demand_ceiling);
@@ -463,13 +494,13 @@ impl RequestScheduler {
                     demand_in_flight: 0,
                     demand_outside: 0,
                     demand_queue: VecDeque::new(),
-                    in_flight: [0; 3],
+                    in_flight: [0; BACKGROUND_CLASSES],
                     queues: Default::default(),
                     floors,
                     blocked_guests: 0,
                     next_id: 0,
                     startup_held_back: false,
-                    started: [0; 4],
+                    started: [0; BACKGROUND_CLASSES + 1],
                     promoted: 0,
                     queued: 0,
                     metrics,
@@ -496,16 +527,15 @@ impl RequestScheduler {
     /// What the scheduler holds now.
     pub fn snapshot(&self) -> SchedulerSnapshot {
         let state = self.inner.state.lock();
+        let mut waiting = [state.demand_queue.len(); BACKGROUND_CLASSES + 1];
+        for (waiting, queue) in waiting.iter_mut().skip(1).zip(&state.queues) {
+            *waiting = queue.len;
+        }
         SchedulerSnapshot {
             demand_in_flight: state.demand_in_flight,
             demand_outside: state.demand_outside,
             in_flight: state.in_flight,
-            waiting: [
-                state.demand_queue.len(),
-                state.queues[0].len,
-                state.queues[1].len,
-                state.queues[2].len,
-            ],
+            waiting,
             floors: state.floors,
             blocked_guests: state.blocked_guests,
             started: state.started,
@@ -603,15 +633,11 @@ impl RequestScheduler {
         }
     }
 
-    /// Sets the startup floor, within its bounds and the budget; answers the floor set.
+    /// Sets the startup floor, within its bounds and what the other floors leave of the budget;
+    /// answers the floor set.
     pub fn set_startup_floor(&self, floor: usize) -> usize {
         let settings = self.inner.settings;
-        let floor = floor
-            .clamp(
-                settings.startup_floor_min,
-                settings.startup_floor_max.max(settings.startup_floor_min),
-            )
-            .min(settings.background_budget);
+        let floor = settings.startup_floor_of(floor);
         let grants = {
             let mut state = self.lock();
             state.floors[0] = floor;
@@ -636,7 +662,7 @@ impl RequestScheduler {
         let mut floor = StartupFloor::new(
             self.snapshot().floors[0],
             settings.startup_floor_min,
-            settings.startup_floor_max.min(settings.background_budget),
+            settings.startup_floor_most(),
         )
         .with_rules(settings.floor_rules);
         let mut tick = tokio::time::interval(FLOOR_INTERVAL);
