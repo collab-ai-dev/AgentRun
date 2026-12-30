@@ -406,6 +406,18 @@ message BackingSummary {
   string incarnation = 4;
   uint64 backing = 5;
   bool ended = 6;
+  // The devices it reads through, each once, with the requests each answered: what a keeper
+  // judges beside the kernel's count of requests in flight.
+  repeated DeviceProgress devices = 7;
+}
+
+message DeviceProgress {
+  uint32 device_id = 1;
+  // The disk's sequence number, which the kernel gives no other disk.
+  uint64 disk_sequence = 2;
+  // The requests the device answered under this process. Several backings that read through
+  // one device name the same count.
+  uint64 answered = 3;
 }
 
 message Stored {

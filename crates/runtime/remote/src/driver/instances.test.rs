@@ -447,9 +447,14 @@ fn the_reads_move_the_count_of_one_member_and_then_of_the_next() {
     first.membership.flush_reads().unwrap();
     assert!(!second.records.join(MEMORY_READS).exists());
     assert!(first.records.join(MEMORY_READS).exists());
+    // The device's own count is what every member names to a keeper, the founder gone or not.
+    assert_eq!(first.membership.progress(), second.membership.progress());
+    assert_eq!(second.membership.progress()[0].answered, 5);
     drop(first.membership);
     served.add(2);
     assert_eq!((first.liveness.count(), second.liveness.count()), (5, 2));
+    let left = second.membership.progress();
+    assert_eq!((left[0].device_id, left[0].answered), (10, 7));
     drop(second.membership);
     served.add(1);
     assert_eq!(second.liveness.count(), 2);

@@ -615,6 +615,15 @@ impl ServedBacking for FakeServed {
         Ok(())
     }
 
+    /// Its device has answered one request for each flush.
+    fn progress(&self) -> Vec<agentrun_node_channel::remote::v1::DeviceProgress> {
+        vec![agentrun_node_channel::remote::v1::DeviceProgress {
+            device_id: self.record.device_id,
+            disk_sequence: self.record.disk_sequence,
+            answered: u64::from(self.log.lock().flushed),
+        }]
+    }
+
     fn lowers(&self) -> Vec<(u32, PathBuf)> {
         self.lowers
             .iter()
@@ -994,6 +1003,8 @@ pub(crate) mod stock {
         pub(crate) fails: Mutex<Option<Fails>>,
         pub(crate) fail_recovery: AtomicBool,
         pub(crate) fail_resize: AtomicBool,
+        /// Every device started fenced has a failed queue.
+        pub(crate) fail_queues: AtomicBool,
         /// The resizes of devices started ahead.
         pub(crate) resizes: AtomicU32,
         /// The starts that failed.
@@ -1031,6 +1042,7 @@ pub(crate) mod stock {
                 fails: Mutex::new(None),
                 fail_recovery: AtomicBool::new(false),
                 fail_resize: AtomicBool::new(false),
+                fail_queues: AtomicBool::new(false),
                 resizes: AtomicU32::new(0),
                 failed: AtomicU32::new(0),
                 counted: Mutex::new(Vec::new()),
@@ -1204,6 +1216,9 @@ pub(crate) mod stock {
             self.size = size;
             plane.resizes.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+        fn failed(&self) -> bool {
+            self.device.plane.fail_queues.load(Ordering::Relaxed)
         }
         fn bind(self: Box<Self>, _backing: Box<dyn BlockBacking>) -> Box<dyn PlaneDevice> {
             self.device

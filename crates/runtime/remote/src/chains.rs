@@ -22,7 +22,7 @@ use agentrun_artifact_format::{
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
 use agentrun_pager::{GenerationChain, GenerationPages, PageFetch};
-use agentrun_remote_reads::{ByteRoom, Delivered, ObjectRef, RangeBroker};
+use agentrun_remote_reads::{ByteRoom, Delivered, ObjectRef, RangeBroker, RoomGuard};
 use agentrun_ublk::{Detached, Handed};
 use snafu::ResultExt;
 use tokio::runtime::Handle;
@@ -485,28 +485,57 @@ impl Drop for Waiting {
     }
 }
 
+/// Waits for `length` bytes of `room` until `deadline`, a read's; none past it.
+pub(crate) async fn room_until(
+    room: &ByteRoom,
+    length: u64,
+    deadline: tokio::time::Instant,
+) -> Option<RoomGuard> {
+    tokio::time::timeout_at(deadline, room.take(length))
+        .await
+        .ok()
+}
+
+/// What a read answers that did not get its room by its deadline, counted.
+pub(crate) fn out_of_room() -> BoxError {
+    METRICS.device_reads_out_of_room_total.inc();
+    BoxError::new(RemoteError::refused(
+        "a device read waited for room among the waiting reads' buffers until its deadline",
+        true,
+    ))
+}
+
 /// Reads `length` bytes at `offset` of `reader` as a task: room for the whole length first
-/// (at most the whole room) holding no buffer, then the warms of what the chain lacks, then the
-/// read from held bytes and the bytes its warms waited for (whether or not their runs are in the
-/// sparse cache yet), decoded on this worker. Where warmed bytes went before the read took them
-/// (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`] times; then
-/// the read that may block runs on a blocking thread under a waiting-read permit. The room goes
-/// back once the answer is handed to the ring thread.
+/// (at most the whole room), waited for until the read's `deadline` and answered `EIO` past
+/// it, then the warms of what the chain lacks, then the read from held bytes and the bytes its
+/// warms waited for (whether or not their runs are in the sparse cache yet), decoded on this
+/// worker into a buffer made only once they are here. Where warmed bytes went before the read
+/// took them (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`]
+/// times; then the read that may block runs on a blocking thread under a waiting-read permit.
+/// The room goes back once the answer is handed to the ring thread.
 async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     reader: Arc<ChainReader<S>>,
     waiting: Arc<WaitingReads>,
-    offset: u64,
-    length: usize,
+    (offset, length): (u64, usize),
     mut lacking: Vec<(u8, std::ops::Range<u64>)>,
+    deadline: tokio::time::Instant,
     done: Detached,
 ) {
     let counted = Waiting::new(waiting.kind);
-    let held = waiting.room.take(length as u64).await;
-    let mut buf = done.buffer(length);
+    let Some(held) = room_until(&waiting.room, length as u64, deadline).await else {
+        done.finish(Vec::new(), Err(out_of_room()));
+        drop(counted);
+        return;
+    };
+    // The buffer is made once the bytes are here: a read that waits for the origin holds none.
+    let mut buf = Vec::new();
     for _ in 0..=WARM_AGAIN {
         let Some(mut delivered) = waiting.warm(&lacking).await else {
             break;
         };
+        if buf.len() != length {
+            buf = done.buffer(length);
+        }
         let read = delivered.serve(|| {
             SCRATCH.with(|scratch| {
                 reader
@@ -546,6 +575,9 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     // a blocking thread under one of the waiting-read permits, the read waiting for its permit as
     // this task. Its looks into the sparse cache run on that thread, so it never waits for a
     // second permit.
+    if buf.len() != length {
+        buf = done.buffer(length);
+    }
     let lane = waiting.broker.engine().waiting_reads().clone();
     let _ = lane
         .run(&waiting.blocking, move || {
@@ -595,12 +627,14 @@ impl<S: ByteSource + Send + Sync + 'static> agentrun_ublk::BlockBacking for Chai
         if lacking.is_empty() {
             return Handed::NotStarted(done);
         }
+        // One deadline for the whole read, from its hand-off: the guest's read deadline.
+        let deadline = tokio::time::Instant::now() + waiting.broker.guest_deadline();
         waiting.runtime.spawn(read_waiting(
             Arc::clone(&self.reader),
             Arc::clone(waiting),
-            offset,
-            length,
+            (offset, length),
             lacking,
+            deadline,
             done,
         ));
         Handed::Started

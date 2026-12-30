@@ -1,22 +1,31 @@
 //! The keepers of the remote process's backings, in the control process: every second a pass
-//! asks the remote process who serves and which backings it holds, judges them by the
-//! keepers' rules ([`agentrun_remote::Keeper`]) and ends each VM whose backing was lost
-//! (`backing_lost`). The pass also closes the backings no running execution of the node holds:
-//! the closes a crash or a lost answer left.
+//! asks the remote process who serves and which backings it holds, with the devices each reads
+//! through and the requests each answered, reads the kernel's count of requests in flight of
+//! each device once, judges them by the keepers' rules ([`agentrun_remote::Keeper`]) and ends
+//! each VM whose backing was lost (`backing_lost`). The pass also closes the backings no running
+//! execution of the node holds: the closes a crash or a lost answer left.
 //!
 //! A remote process that does not serve (down, hung, recovering, another major) has its guests
-//! stalled, not lost: nothing is judged and nothing is closed.
+//! stalled, not lost: nothing is judged and nothing is closed. A list that is not answered
+//! judges nothing either and leaves every clock where it was.
 //!
 //! While it serves, the pass also tells it the manifests the node holds: the whole index to a
 //! process not yet told, then the step of what was learned since.
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
-use agentrun_node::Engine;
 use agentrun_node::subsystems::RemoteChannel;
+use agentrun_node::{BackingEnd, Engine, METRICS};
 use agentrun_node_channel::remote::v1 as wire;
-use agentrun_remote::keeper::{EndReason, KeeperSettings, Observed, ProcessState};
+use agentrun_remote::keeper::{
+    DeviceKey, EndReason, KeeperSettings, Observed, ProcessState, SeenDevice,
+};
 use agentrun_remote::{BackingKey, BackingKind, Keeper};
 use agentrun_vmm_driver::Driver;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +44,74 @@ pub struct KeeperPass {
     pub closed: Vec<(BackingKind, SandboxId, u64)>,
     /// The held manifests told, where the pass told any.
     pub told_held: Option<usize>,
+    /// The longest a device held requests without answering one.
+    pub oldest_unanswered: Duration,
+}
+
+/// Reads the kernel's count of requests in flight on a device.
+pub trait InFlight: Send + std::fmt::Debug {
+    /// The requests in flight on `device`; none where it cannot be read, or where its ID names
+    /// another disk by now.
+    fn read(&mut self, device: DeviceKey) -> Option<u64>;
+
+    /// Forgets every device but `kept`.
+    fn keep_only(&mut self, kept: &HashMap<DeviceKey, Option<u64>>);
+}
+
+/// The counts in sysfs (`<root>/ublkb<id>/inflight`), each file kept open and read again from
+/// its start. A device's file is opened once its disk's sequence number is the one asked for.
+#[derive(Debug)]
+pub struct SysfsInFlight {
+    root: PathBuf,
+    open: HashMap<DeviceKey, File>,
+}
+
+impl SysfsInFlight {
+    /// The counts under `root`: `/sys/block` on a host.
+    pub fn under(root: PathBuf) -> Self {
+        SysfsInFlight {
+            root,
+            open: HashMap::new(),
+        }
+    }
+
+    fn open(&self, device: DeviceKey) -> Option<File> {
+        let dir = self.root.join(format!("ublkb{}", device.id));
+        let sequence = std::fs::read_to_string(dir.join("diskseq")).ok()?;
+        if sequence.trim().parse::<u64>().ok()? != device.disk_sequence {
+            return None;
+        }
+        File::open(dir.join("inflight")).ok()
+    }
+}
+
+/// The sum of the reads and the writes in flight that `text` names.
+fn in_flight_of(text: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut counts = text.split_whitespace().map(|n| n.parse::<u64>().ok());
+    let (reads, writes) = (counts.next()??, counts.next()??);
+    Some(reads.saturating_add(writes))
+}
+
+impl InFlight for SysfsInFlight {
+    fn read(&mut self, device: DeviceKey) -> Option<u64> {
+        if !self.open.contains_key(&device) {
+            let file = self.open(device)?;
+            self.open.insert(device, file);
+        }
+        let mut buffer = [0u8; 64];
+        let read = self.open.get(&device)?.read_at(&mut buffer, 0);
+        let count = read.ok().and_then(|n| in_flight_of(&buffer[..n]));
+        if count.is_none() {
+            // A device that went: its next read opens what has its ID then.
+            self.open.remove(&device);
+        }
+        count
+    }
+
+    fn keep_only(&mut self, kept: &HashMap<DeviceKey, Option<u64>>) {
+        self.open.retain(|device, _| kept.contains_key(device));
+    }
 }
 
 /// The keepers: their memory across passes and the channel they ask.
@@ -42,6 +119,15 @@ pub struct KeeperPass {
 pub struct BackingKeepers {
     channel: RemoteChannel,
     keeper: Keeper,
+    in_flight: Box<dyn InFlight>,
+}
+
+fn backing_end(reason: EndReason) -> BackingEnd {
+    match reason {
+        EndReason::Hung => BackingEnd::Hung,
+        EndReason::Ended => BackingEnd::Ended,
+        EndReason::NotReopened => BackingEnd::NotReopened,
+    }
 }
 
 fn kind_of(kind: i32) -> Option<BackingKind> {
@@ -60,11 +146,23 @@ fn wire_kind(kind: BackingKind) -> wire::BackingKind {
 }
 
 impl BackingKeepers {
-    /// Keepers asking the remote process at `channel`, judging by `settings`.
+    /// Keepers asking the remote process at `channel`, judging by `settings`, reading the
+    /// counts in flight in `/sys/block`.
     pub fn new(channel: RemoteChannel, settings: KeeperSettings) -> Self {
+        let sysfs = SysfsInFlight::under(PathBuf::from("/sys/block"));
+        BackingKeepers::reading(channel, settings, Box::new(sysfs))
+    }
+
+    /// Keepers that read the counts in flight through `in_flight`.
+    pub fn reading(
+        channel: RemoteChannel,
+        settings: KeeperSettings,
+        in_flight: Box<dyn InFlight>,
+    ) -> Self {
         BackingKeepers {
             channel,
             keeper: Keeper::new(settings),
+            in_flight,
         }
     }
 
@@ -83,10 +181,18 @@ impl BackingKeepers {
             _ => ProcessState::NotServing,
         };
         let listed = match process {
-            ProcessState::Serving { .. } => self.channel.list().unwrap_or_default(),
-            ProcessState::NotServing => Vec::new(),
+            ProcessState::Serving { .. } => self.channel.list(),
+            ProcessState::NotServing => Ok(Vec::new()),
         };
         report.serving = matches!(process, ProcessState::Serving { .. });
+        let listed = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                // Nothing is judged and no clock moves: a list that fails is no sign of a device.
+                tracing::warn!(%error, "the remote process's backings were not listed");
+                return report;
+            }
+        };
         if let ProcessState::Serving { pid, start_time } = process
             && let Some(update) = engine.held_update((pid, start_time))
         {
@@ -111,7 +217,9 @@ impl BackingKeepers {
             report.told_held = Some(entries);
         }
         // Each backing of a running execution of the node is judged; every other is closed.
+        // Each device's count in flight is read once, however many backings read through it.
         let mut observed = Vec::new();
+        let mut counts: HashMap<DeviceKey, Option<u64>> = HashMap::new();
         for summary in &listed {
             let (Some(kind), Ok(sandbox)) =
                 (kind_of(summary.kind), SandboxId::parse(&summary.sandbox))
@@ -122,6 +230,21 @@ impl BackingKeepers {
             // them already.
             let held = engine.holds_backings(sandbox, summary.execution);
             if held {
+                let mut devices = Vec::with_capacity(summary.devices.len());
+                for device in &summary.devices {
+                    let key = DeviceKey {
+                        id: device.device_id,
+                        disk_sequence: device.disk_sequence,
+                    };
+                    let in_flight = *counts
+                        .entry(key)
+                        .or_insert_with(|| self.in_flight.read(key));
+                    devices.push(SeenDevice {
+                        device: key,
+                        in_flight,
+                        answered: device.answered,
+                    });
+                }
                 observed.push(Observed {
                     key: BackingKey {
                         kind,
@@ -130,9 +253,7 @@ impl BackingKeepers {
                     },
                     ended: summary.ended,
                     served: true,
-                    // The kernel's count of requests in flight is not read here: a device that
-                    // fails ends its backing, which the list says.
-                    in_flight: 0,
+                    devices,
                 });
             } else if report.serving {
                 match self.channel.close(
@@ -148,9 +269,31 @@ impl BackingKeepers {
                 }
             }
         }
-        for (key, reason) in self.keeper.pass(now, process, &observed, |_| None) {
+        self.in_flight.keep_only(&counts);
+        let verdicts = self.keeper.pass(now, process, &observed);
+        report.oldest_unanswered = self.keeper.oldest_unanswered(now);
+        METRICS
+            .backing_oldest_unanswered_seconds
+            .set(i64::try_from(report.oldest_unanswered.as_secs()).unwrap_or(i64::MAX));
+        for (key, verdict) in verdicts {
+            let reason = verdict.reason;
+            if let Some(hung) = verdict.device {
+                tracing::warn!(
+                    sandbox = %key.sandbox,
+                    execution = key.execution,
+                    device = hung.device.id,
+                    disk_sequence = hung.device.disk_sequence,
+                    in_flight = hung.in_flight,
+                    answered = hung.answered,
+                    unmoved_secs = hung.unmoved.as_secs(),
+                    "a device holds its guest's requests and answers none"
+                );
+            }
             match engine.end_lost_backing(key.sandbox, key.execution) {
-                Ok(true) => report.ended.push((key.sandbox, key.execution, reason)),
+                Ok(true) => {
+                    METRICS.backing_ends_total.with(backing_end(reason)).inc();
+                    report.ended.push((key.sandbox, key.execution, reason));
+                }
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(sandbox = %key.sandbox, execution = key.execution, %error, "a run whose backing was lost did not end");
@@ -161,7 +304,8 @@ impl BackingKeepers {
     }
 }
 
-/// Runs the keepers every [`KEEPER_EVERY`] until `stop`, each pass on a blocking thread.
+/// Runs the keepers every [`KEEPER_EVERY`] until `stop`, each pass on a blocking thread; a pass
+/// that panics is followed by the next.
 pub async fn keep<D: Driver + 'static>(
     mut keepers: BackingKeepers,
     engine: Engine<D>,
@@ -177,21 +321,31 @@ pub async fn keep<D: Driver + 'static>(
         let now = tokio::time::Instant::now();
         let engine = engine.clone();
         let passed = tokio::task::spawn_blocking(move || {
-            let report = keepers.pass(&engine, now);
+            // A pass that panics loses nothing: the keepers come back, and the next tick passes.
+            let report = catch_unwind(AssertUnwindSafe(|| keepers.pass(&engine, now)));
             (keepers, report)
         })
         .await;
         match passed {
-            Ok((back, report)) => {
+            Ok((back, Ok(report))) => {
                 keepers = back;
                 for (sandbox, execution, reason) in report.ended {
                     tracing::warn!(%sandbox, execution, ?reason, "a keeper ended a run");
                 }
             }
+            Ok((back, Err(_))) => {
+                keepers = back;
+                tracing::error!("a keeper pass panicked; the next one runs at the next tick");
+            }
+            // Only a runtime that stops cancels the blocking task.
             Err(error) => {
-                tracing::error!(%error, "a keeper pass failed; the keepers stop");
+                tracing::warn!(%error, "a keeper pass was cancelled; the keepers stop");
                 return;
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "keepers.test.rs"]
+mod tests;

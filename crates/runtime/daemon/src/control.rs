@@ -1757,7 +1757,14 @@ impl<B: Backend> ControlProcess<B> {
         tokio::spawn(crate::keepers::keep(
             crate::keepers::BackingKeepers::new(
                 RemoteChannel::new(node.run_dir.join("remote.sock")),
-                agentrun_remote::keeper::KeeperSettings::default(),
+                agentrun_remote::keeper::KeeperSettings {
+                    worker_stall: Duration::from_secs(
+                        configuration.remote_block.device.worker_stall_secs,
+                    ),
+                    guest_read_deadline: Duration::from_secs(
+                        configuration.remote_read.guest_read_deadline_secs,
+                    ),
+                },
             ),
             engine.clone(),
             draining.clone(),

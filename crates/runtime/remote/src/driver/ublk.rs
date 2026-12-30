@@ -317,6 +317,10 @@ impl FencedDevice for UblkFenced {
             .map_err(device_error)
     }
 
+    fn failed(&self) -> bool {
+        self.device.failed()
+    }
+
     fn bind(self: Box<Self>, backing: Box<dyn BlockBacking>) -> Box<dyn PlaneDevice> {
         let UblkFenced {
             device,

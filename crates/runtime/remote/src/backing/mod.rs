@@ -215,6 +215,12 @@ pub trait ServedBacking: Send + Sync + fmt::Debug {
         BackingDevices::default()
     }
 
+    /// The devices it reads through, each once, with the requests each answered under this
+    /// process: what a keeper judges beside the kernel's count of requests in flight.
+    fn progress(&self) -> Vec<agentrun_node_channel::remote::v1::DeviceProgress> {
+        Vec::new()
+    }
+
     /// Stops serving, and waits for the end of the devices that nobody uses any more. Blocking.
     fn close(self: Box<Self>) -> Result<()>;
 

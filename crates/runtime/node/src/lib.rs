@@ -112,10 +112,10 @@ pub use envd::{
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{
-    CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed, FactPlane, METRICS,
-    NodePhases, OperationLabel, PHASES, PhaseLabel, PolicyReadSource, ReplicaOutcome, ReportKind,
-    RosterWrite, RowState, StartupFillState, TemplateTargetState, Timeline, VersionDropLabel,
-    timeline,
+    BackingEnd, CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed,
+    FactPlane, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel, PolicyReadSource,
+    ReplicaOutcome, ReportKind, RosterWrite, RowState, StartupFillState, TemplateTargetState,
+    Timeline, VersionDropLabel, timeline,
 };
 pub use placement::TicketRequest;
 pub use recovery::finish::FinishReport;

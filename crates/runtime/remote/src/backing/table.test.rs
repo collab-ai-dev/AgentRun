@@ -385,6 +385,16 @@ async fn a_flush_and_the_expected_vmm_reach_the_backing() {
     backings.expect_vmm(&opened.served, vmm).unwrap();
     assert_eq!(driver.log.lock().vmms, vec![vmm]);
     assert_eq!(driver.log.lock().flushed, 1);
+    // The list names the devices the backing reads through, with what each answered.
+    let listed = backings.list();
+    assert_eq!(listed.len(), 1);
+    let devices = &listed[0].devices;
+    assert_eq!(devices.len(), 1, "{devices:?}");
+    assert_eq!(devices[0].answered, 1);
+    assert_eq!(
+        devices[0].disk_sequence,
+        u64::from(devices[0].device_id) + 100
+    );
     assert_eq!(
         opened.wakes.next().await,
         Some(1),

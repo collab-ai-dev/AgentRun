@@ -511,6 +511,11 @@ impl RangeBroker {
         &self.inner.engine
     }
 
+    /// A guest's read deadline.
+    pub fn guest_deadline(&self) -> Duration {
+        self.inner.settings.guest_deadline
+    }
+
     /// The flights of `object` in the table now.
     pub fn flights_of(&self, object: &ObjectRef) -> Vec<Arc<Flight>> {
         self.inner.entry(&object.name).flights()

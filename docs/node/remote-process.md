@@ -84,8 +84,8 @@ under a churn of restores (inferred, not reproduced: a later churn showed no sta
 |---|---|---|
 | A ublk queue's ring loop: take requests, copy each read's answer under user copy, commit answers | A ring thread, beside other queues' loops | `remote.device_ring_threads` (64; 0 means 64). Measured (M-298): at 1,000 restores of 128 checkpoints whose parts the node held, the last guest was ready at 502-513 ms with 64 against 564-638 ms with 16, for 48 more threads and no measured resident memory |
 | A queue's reads and their decode (polled once inline on the ring thread within a small budget) that wait on no fetch, and those that must block on no fetch: a decoded image's file on a cold page cache | The device I/O pool | `remote.device_io_threads` (64) |
-| A memory device's read the node does not hold every byte of (one it holds is answered on its ring thread): handed off, it waits for room among 256 MiB of such reads' buffers holding no buffer and no thread, makes its buffer only then, fetches and decodes; the ring thread copies the answer out and commits it | A task of the device reads' runtime; only a fetch it joins is the serving runtime's | `remote.device_read_threads` (64), which no fill, fetch or publication shares: a guest's fault waits for this read, and on the serving runtime it waited behind work no guest waits for. Measured: at 1,000 restores of 128 checkpoints a read handed off took 6.6 ms on the serving runtime against 0.37 ms answered inline |
-| A served disk base's or an image device's read whose chain lacks bytes the node does not hold (the frames or ranges no decoded block keeps and no local class holds), as its ring thread tells without opening a file or making a read that may wait (bytes it cannot tell so count as lacking): handed off as a memory device's is, it takes room among the same 256 MiB, warms what its chain lacks through the broker (a warm of bytes held fetches nothing), then decodes on the worker from what is held and from the runs its warms waited for, in the sparse cache yet or not; a read whose warmed bytes went before it read them warms again, at most twice. A read whose warm fails, or whose bytes went a third time, reads on a blocking thread of the serving runtime under a permit of the reads the kernel would make wait (below), waiting for it as a task; that thread makes the read's own looks into the sparse cache and takes no second permit, and the read may fetch again: never on a device I/O pool thread, which no read that may wait on a fetch holds | A task of the device reads' runtime, as a memory device's read; its last resort a blocking thread of the serving runtime | The same runtime and the same room: a read that waits on a fetch holds no thread, and the queues' depth bounds the tasks (each holds its tag). `agentrun_remote_device_reads_waiting{kind}` counts them |
+| A memory device's read the node does not hold every byte of (one it holds is answered on its ring thread): handed off, it waits for room among 256 MiB of such reads' buffers holding no buffer and no thread, until the guest read deadline from its hand-off (`remote_read.guest_read_deadline_secs`, 30) and answered an I/O error past it, makes its buffer only then, fetches and decodes; the ring thread copies the answer out and commits it | A task of the device reads' runtime; only a fetch it joins is the serving runtime's | `remote.device_read_threads` (64), which no fill, fetch or publication shares: a guest's fault waits for this read, and on the serving runtime it waited behind work no guest waits for. Measured: at 1,000 restores of 128 checkpoints a read handed off took 6.6 ms on the serving runtime against 0.37 ms answered inline |
+| A served disk base's or an image device's read whose chain lacks bytes the node does not hold (the frames or ranges no decoded block keeps and no local class holds), as its ring thread tells without opening a file or making a read that may wait (bytes it cannot tell so count as lacking): handed off as a memory device's is, it takes room among the same 256 MiB by the same deadline, warms what its chain lacks through the broker (a warm of bytes held fetches nothing), then makes its buffer and decodes on the worker from what is held and from the runs its warms waited for, in the sparse cache yet or not; a read whose warmed bytes went before it read them warms again, at most twice. A read whose warm fails, or whose bytes went a third time, reads on a blocking thread of the serving runtime under a permit of the reads the kernel would make wait (below), waiting for it as a task; that thread makes the read's own looks into the sparse cache and takes no second permit, and the read may fetch again: never on a device I/O pool thread, which no read that may wait on a fetch holds | A task of the device reads' runtime, as a memory device's read; its last resort a blocking thread of the serving runtime | The same runtime and the same room: a read that waits on a fetch holds no thread, and the queues' depth bounds the tasks (each holds its tag). `agentrun_remote_device_reads_waiting{kind}` counts them |
 | Starting devices ahead of demand, and stopping what gone processes left ([ublk-devices.md](ublk-devices.md#device-marks)) | One thread for each kind kept (memory, disk), one device at a time and only while no start runs, and one sweeping thread that ends when its sweep does | 3 |
 | Taking the devices of a gone process back at the start ([ublk-devices.md](ublk-devices.md#recovery-by-a-new-remote-process)) | Threads of their own that end with the last recovery | 64 |
 | Opens, closes and takeovers of backings: their records directories and records, their devices, the block devices' descriptors | The block-file pool (threads `remote-block-file-<n>`), made as jobs need them, kept between jobs and ended after 10 s idle. An open, a close or a takeover takes one of 32 places before it is handed a thread and gives it back on that thread as its work ends, not when its answer's task next runs. A founding of a shared device gives its place back for one of 128 founding places where one is free, and keeps it where none is ([Backings and their records](#backings-and-their-records)) | 32 places and 128 founding places: 160 |
@@ -187,7 +187,8 @@ The **liveness record** holds one count that grows only while a serving unit ans
 and pages for a fault loop, requests and pages for a memory device, requests for a disk); it holds no
 metric. The path that moves the count wakes the unit's writer, which writes at most once a second and
 once more when the unit ends, at once: the end cuts the writer's wait short, so a close does not wait out its interval. A
-unit whose guest asks nothing writes nothing.
+unit whose guest asks nothing writes nothing. A shared device also keeps a count of its own of the requests it
+answered under this process, which every member names alike, the founder gone or not: the keepers judge that one.
 
 ## The keepers
 
@@ -197,15 +198,24 @@ order:
 1. **The remote process is not serving** (down, hung, recovering, another major): nothing is judged;
 its guests are stalled, not lost.
 
-2. **A backing hangs while its process serves**: a root backing that holds requests and answers none
-for `remote_block.device.worker_stall_secs` (120), or a memory backing that holds faults past the
-guest read deadline plus 30 s. The keeper ends the VM. When several root backings hang at once, the
-keeper waits 60 s for a process restart first. The keeper reads the kernel's count of blocked faults
-or of requests in flight first, and the liveness record only when that count is above zero. A pager's count is the `total:`
-line of `/proc/<vmm>/fdinfo/<uffd>`; the descriptor number is found once by scanning `/proc/<pid>/fd`, kept by pid and
-start time, and dropped when a read fails.
+2. **A backing hangs while its process serves**: the keepers judge each device a backing reads through
+(its disk's base, each image, a memory device and its base), each once however many backings share it.
+The `List` answer names each served backing's devices with the requests each answered under this
+process; the keeper reads the kernel's count of requests in flight from `/sys/block/ublkb<id>/inflight`,
+its file opened once the device's `diskseq` is the one named, kept open and read again from its start.
+A count of 0 starts the device's clock again, and so does an answered count that moved. A device that
+holds requests and whose answered count does not move for `remote_block.device.worker_stall_secs`
+(120) under a root backing, or for `remote_read.guest_read_deadline_secs` plus 30 s under a memory
+backing, hangs, and every VM that reads through it is ended, its log line naming the device, its
+requests in flight, its count and how long it stood. When more than one device hangs at once, the
+keeper waits 60 s for a process restart first, on one clock that a new serving process starts again. A
+count in flight that cannot be read leaves that device unjudged for the pass, its clock where it was;
+a `List` that is not answered judges nothing. The serving process's own number of open requests is
+never the first test: a stuck process may report zero.
 
 3. **A backing ended**, or a serving replacement did not reopen it: the keeper ends the VM.
+
+A pass that panics loses nothing: the keepers come back and the next tick passes.
 
 A VM a keeper ends commits `ended` with `end_reason: backing_lost`
 ([D-61](../decisions/register.md#deviations-from-sandbox-lab)). The keeper takes the VM's handle before the kill, so the VMM's
@@ -635,7 +645,7 @@ of which a setting bounds:
 | Decoded block cache | `remote.decoded_cache_mib` (128) |
 | Decode buffer pool | 32 MiB: 512 frames of 64 KiB or 2,048 blocks of 16 KiB |
 | Spare user-copy buffers | 64 MiB ([the ring loop](#threads)) |
-| Buffers of device reads that wait | 256 MiB, one room for every device's reads (memory devices, served disk bases, image devices): a read waiting on a fetch makes its buffer only once it has room among them, and a read past them waits for room as a task that holds none |
+| Buffers of device reads that wait | 256 MiB, one room for every device's reads (memory devices, served disk bases, image devices): a read waiting on a fetch makes its buffer only once it has room among them, and a read past them waits for room as a task that holds none, until its guest read deadline; `agentrun_remote_device_reads_out_of_room_total` counts the reads answered an I/O error there |
 | Response pieces | A pool of 256 MiB in pieces of `remote.response_piece_mib` (2); one HTTP response is at most 64 MiB |
 | Document budget | 2 GiB in flight; each document's own length afterward, until its readers release it |
 | Write-behind rooms | 256 MiB guests' runs, 128 MiB background runs |

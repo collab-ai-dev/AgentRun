@@ -35,7 +35,7 @@ control process waits on; the connection closing is the first sign the backing e
 
 | Request | Purpose |
 |---|---|
-| `Hello`, `Watch`, `List` | Status; a beat every 500 ms; every backing with records: one whose records name no backing the process serves is `ended`, unless an open or a close of its key runs (an open writes its records before it serves) |
+| `Hello`, `Watch`, `List` | Status; a beat every 500 ms; every backing with records: one whose records name no backing the process serves is `ended`, unless an open or a close of its key runs (an open writes its records before it serves); each served backing names its devices once (`device_id`, `disk_sequence`) with the requests each answered under this process, the count a keeper judges beside the kernel's count of requests in flight |
 | `OpenMemory`, `OpenRootfs`, `Close` | Open or close one execution's backing. Memberships and descriptor leases decide when an immutable disk device can retire and be reused |
 | `FlushMemory` | Make a memory backing publish its read record now |
 | `Fill`, `CancelFill` | Fill a job into the hydration store, keep complete disk inputs in the publication store, or bring hot ranges into the sparse cache |

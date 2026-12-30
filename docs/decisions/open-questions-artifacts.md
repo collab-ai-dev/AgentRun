@@ -140,8 +140,9 @@ The table of [node/disks/roots.md](../node/disks/roots.md#laying-out-a-published
 start allows, which the authorized descriptor does not name yet. **Reading taken**: a node whose remote process serves devices (its
 `Hello` names a device recovery and it serves) serves every published disk chain and every memory chain of a closure it does not hold
 (`served.json` in the closure, holes for the files the chains stand for); a node that serves none lays disks out as before and refuses a
-chained memory as unsupported. The keepers run in the control process with the judgment of the remote crate; they read no kernel count
-of requests in flight yet, so a hung backing is ended only when the remote process records it ended.
+chained memory as unsupported. The keepers run in the control process with the judgment of the remote crate; they read the kernel's count
+of requests in flight of each device a backing reads through, beside the count of answered requests that its
+`List` answer names ([node/remote-process.md](../node/remote-process.md#the-keepers)).
 
 ### The selected result outside a handoff
 

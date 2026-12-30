@@ -5,9 +5,11 @@
 //! it makes its own: room for its whole length, or the whole room for a read larger than it. So
 //! a burst of them holds bytes only for the reads actually being served, however full the room
 //! is when a read arrives, and a read past that room waits as a task rather than on a thread.
+//! It waits until its guest read deadline, from its hand-off, and is answered `EIO` past it.
 //! Its room goes back only once its answer is handed to the ring thread.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_error::BoxError;
 use agentrun_layer_codec::ByteSource;
@@ -31,6 +33,8 @@ pub struct MemoryReads<S> {
     source: Arc<DeviceSource<S>>,
     runtime: Handle,
     room: ByteRoom,
+    /// A guest's read deadline.
+    deadline: Duration,
 }
 
 impl<S> std::fmt::Debug for MemoryReads<S> {
@@ -41,18 +45,19 @@ impl<S> std::fmt::Debug for MemoryReads<S> {
 
 impl<S: ByteSource + Send + Sync + 'static> MemoryReads<S> {
     /// Serves `source`'s bytes, fetching what the node lacks through `waiting` on `runtime`,
-    /// within `room`.
+    /// within `room`, each read that waits for its room until `deadline` after its hand-off.
     pub fn new(
         source: Arc<DeviceSource<S>>,
         waiting: Arc<WaitingSource<S>>,
         runtime: Handle,
-        room: ByteRoom,
+        (room, deadline): (ByteRoom, Duration),
     ) -> Self {
         MemoryReads {
             waiting,
             source,
             runtime,
             room,
+            deadline,
         }
     }
 }
@@ -74,12 +79,17 @@ impl<S: ByteSource + Send + Sync + 'static> BlockBacking for MemoryReads<S> {
 
     fn read_detached(&self, offset: u64, length: usize, done: Detached) -> Handed {
         let (waiting, room) = (Arc::clone(&self.waiting), self.room.clone());
+        let deadline = tokio::time::Instant::now() + self.deadline;
         // The task is dropped where the runtime is gone, and the hand-off then answers EIO.
         self.runtime.spawn(async move {
             let counted = crate::chains::Waiting::new(crate::metrics::WaitingKind::Memory);
             // It waits for room for its whole length (at most the whole room) holding no buffer,
-            // and makes one only once it has that room.
-            let held = room.take(length as u64).await;
+            // until its deadline, and makes one only once it has that room.
+            let Some(held) = crate::chains::room_until(&room, length as u64, deadline).await else {
+                done.finish(Vec::new(), Err(crate::chains::out_of_room()));
+                drop(counted);
+                return;
+            };
             let mut buf = done.buffer(length);
             let read = waiting.read(offset, &mut buf).await.map_err(BoxError::new);
             done.finish(buf, read);

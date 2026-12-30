@@ -338,14 +338,17 @@ when its last member leaves, and the thread starts another.
 can wait, keeps it, and writes the served shapes when they change. With no shape short it looks again after 1 s; after
 a failed start ahead it waits 10 s.
 
-6. A taken device skips `START_DEV` and the elevator switch. A memory device taken so is presented in 2 to 8 ms at the
+6. A take passes over no failure: a kept device whose queue failed while it waited is stopped, and its start adds its
+own (`agentrun_remote_device_ahead_failed_total`), as one whose resize fails is.
+
+7. A taken device skips `START_DEV` and the elevator switch. A memory device taken so is presented in 2 to 8 ms at the
 median, against 14 to 25 ms where 20 restores start theirs at once and 69 to 89 ms where 128 do (M-299); no measured
 burst ends sooner for it, because the last guest waits for its pages, not for its device. Disk devices started from the
 start cut a create's device wait from 1.0-1.8 ms to 0.1 ms at the mean (M-301).
 
-7. An idle node that resizes holds 256 started devices, about 0.4 GiB of host memory.
+8. An idle node that resizes holds 256 started devices, about 0.4 GiB of host memory.
 
-8. A process that ends without a release leaves its kept devices started, with their records, and the next one's
+9. A process that ends without a release leaves its kept devices started, with their records, and the next one's
 `device-sweep` thread stops them. A release, which ends the node for
 good and removes the records that prove whose a device was, stops this process's devices 16 at once and then waits for
 that sweep to end before it answers, so a process that was killed, started and told to release at once leaves none. What

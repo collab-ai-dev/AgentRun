@@ -990,6 +990,11 @@ impl Backings {
                     continue;
                 };
                 let ended = ended || self.ended_since(&key, id);
+                let devices = if ended {
+                    Vec::new()
+                } else {
+                    self.progress_of(&key, id)
+                };
                 out.push(wire::BackingSummary {
                     kind: match kind {
                         BackingKind::Memory => wire::BackingKind::Memory,
@@ -1000,10 +1005,24 @@ impl Backings {
                     incarnation,
                     backing: id,
                     ended,
+                    devices,
                 });
             }
         }
         out
+    }
+
+    /// The devices backing `id` of `key` reads through and the requests each answered, where it
+    /// is the one served.
+    fn progress_of(&self, key: &BackingKey, id: u64) -> Vec<wire::DeviceProgress> {
+        let served = self
+            .entries
+            .lock()
+            .get(key)
+            .filter(|entry| entry.id == id)
+            .map(|entry| Arc::clone(&entry.served));
+        let progress = served.and_then(|served| served.lock().as_ref().map(|s| s.progress()));
+        progress.unwrap_or_default()
     }
 
     /// Whether backing `id` of `key`, whose records were read, ended. The key's lock is looked

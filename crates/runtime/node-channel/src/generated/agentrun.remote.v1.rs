@@ -503,7 +503,7 @@ pub struct Listed {
     #[prost(message, repeated, tag = "1")]
     pub backings: ::prost::alloc::vec::Vec<BackingSummary>,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BackingSummary {
     #[prost(enumeration = "BackingKind", tag = "1")]
     pub kind: i32,
@@ -517,6 +517,22 @@ pub struct BackingSummary {
     pub backing: u64,
     #[prost(bool, tag = "6")]
     pub ended: bool,
+    /// The devices it reads through, each once, with the requests each answered: what a keeper
+    /// judges beside the kernel's count of requests in flight.
+    #[prost(message, repeated, tag = "7")]
+    pub devices: ::prost::alloc::vec::Vec<DeviceProgress>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeviceProgress {
+    #[prost(uint32, tag = "1")]
+    pub device_id: u32,
+    /// The disk's sequence number, which the kernel gives no other disk.
+    #[prost(uint64, tag = "2")]
+    pub disk_sequence: u64,
+    /// The requests the device answered under this process. Several backings that read through
+    /// one device name the same count.
+    #[prost(uint64, tag = "3")]
+    pub answered: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Stored {

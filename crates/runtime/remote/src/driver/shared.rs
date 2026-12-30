@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument};
+use agentrun_node_channel::remote::v1::DeviceProgress;
 use agentrun_pager::PrefaultStop;
 use agentrun_pager::ReadRecord;
 use agentrun_ublk::{BlockFile, DeviceShape};
@@ -284,6 +285,15 @@ impl Membership {
         }
     }
 
+    /// The device and the requests it answered under this process.
+    pub fn answered(&self) -> DeviceProgress {
+        DeviceProgress {
+            device_id: self.presented.record.device_id,
+            disk_sequence: self.presented.record.disk_sequence,
+            answered: self.devices.answered(&self.name),
+        }
+    }
+
     /// Leaves; answers the device's end where it goes with this member.
     fn part(&self) -> Option<Arc<Gone>> {
         if self.has_left.swap(true, Ordering::AcqRel) {
@@ -352,6 +362,10 @@ impl ServedBacking for Membership {
         }
     }
 
+    fn progress(&self) -> Vec<DeviceProgress> {
+        vec![self.answered()]
+    }
+
     fn close(self: Box<Self>) -> Result<()> {
         self.liveness.end();
         close_all(vec![*self])
@@ -405,6 +419,10 @@ impl ServedBacking for Paired {
             base: Some(self.base.name.clone()),
             ..BackingDevices::default()
         }
+    }
+
+    fn progress(&self) -> Vec<DeviceProgress> {
+        vec![self.part.answered(), self.base.answered()]
     }
 
     fn close(self: Box<Self>) -> Result<()> {

@@ -106,8 +106,14 @@ pub struct RemoteMetrics {
     /// Devices started ahead whose resize to a start's size failed: each was stopped, and its
     /// start added its own.
     pub device_ahead_resize_failures_total: Counter,
+    /// Devices started ahead whose queue failed while they waited: each was stopped at a take,
+    /// and its start added its own.
+    pub device_ahead_failed_total: Counter,
     /// Device reads that failed, whichever path answered them: each answered the guest `EIO`.
     pub device_read_failures_total: Counter,
+    /// Device reads handed off that waited for room among the waiting reads' buffers until
+    /// their guest read deadline: each answered the guest `EIO`.
+    pub device_reads_out_of_room_total: Counter,
     /// Device reads handed off as tasks of the device reads' runtime and not yet answered, by
     /// the kind of device: each waits on a fetch holding no thread.
     pub device_reads_waiting: Gauge<WaitingKind, { WaitingKind::CARDINALITY }>,

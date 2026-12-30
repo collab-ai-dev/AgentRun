@@ -149,6 +149,20 @@ fn a_take_whose_resize_fails_stops_the_device_and_counts_it() {
 }
 
 #[test]
+fn a_kept_device_whose_queue_failed_is_stopped_and_not_taken() {
+    let node = Node::new();
+    let ahead = open(&node, 1);
+    until("the device is started", || ahead.ahead.kept(MEMORY) == 1);
+    let kept = node.started()[0];
+    let before = METRICS.device_ahead_failed_total.value();
+    ahead.plane.fail_queues.store(true, Ordering::Relaxed);
+    assert!(ahead.ahead.take(MEMORY, NOMINAL_BYTES).is_none());
+    assert!(!node.kernel.holds(kept), "the device is stopped");
+    assert!(METRICS.device_ahead_failed_total.value() > before);
+    ahead.close();
+}
+
+#[test]
 fn a_size_of_no_whole_started_blocks_or_an_unkept_shape_is_not_taken() {
     let node = Node::new();
     let ahead = open(&node, 1);

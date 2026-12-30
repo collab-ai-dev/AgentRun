@@ -150,6 +150,18 @@ pub enum DeathReason {
     BackingLost,
 }
 
+/// Why a keeper of the remote process's backings ended a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum BackingEnd {
+    /// A device its backing reads through held requests and answered none for its limit.
+    Hung,
+    /// The backing ended.
+    Ended,
+    /// A serving replacement did not reopen it.
+    NotReopened,
+}
+
 /// What one probe of a guest agent found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -650,6 +662,11 @@ pub struct EngineMetrics {
     pub memory_open_reopened_total: Counter,
     /// Runs a VMM's death ended, by reason.
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
+    /// Runs a keeper of the remote process's backings ended, by why.
+    pub backing_ends_total: Counter<BackingEnd, { BackingEnd::CARDINALITY }>,
+    /// The longest a device of the remote process has held requests without answering one, as
+    /// of the keepers' last pass.
+    pub backing_oldest_unanswered_seconds: Gauge,
     /// Probes of guest agents, by outcome.
     pub agent_checks_total: Counter<CheckOutcome, { CheckOutcome::CARDINALITY }>,
     /// Running guests whose agent is reported unresponsive.

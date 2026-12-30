@@ -8,18 +8,20 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use agentrun_daemon::keepers::BackingKeepers;
+use agentrun_daemon::keepers::{BackingKeepers, InFlight};
 use agentrun_node::subsystems::RemoteChannel;
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame, frame_length};
 use agentrun_node_store::NodeState;
-use agentrun_remote::keeper::{EndReason, KeeperSettings};
+use agentrun_remote::keeper::{DeviceKey, EndReason, KeeperSettings};
 use parking_lot::Mutex;
 use prost::Message;
 use support::{Node, sandbox};
@@ -30,6 +32,16 @@ fn serve(
     socket: PathBuf,
     phase: wire::Phase,
     listed: Vec<wire::BackingSummary>,
+    closes: Arc<Mutex<Vec<wire::Close>>>,
+) -> JoinHandle<()> {
+    serve_list(socket, phase, Arc::new(Mutex::new(listed)), closes)
+}
+
+/// [`serve`], answering `List` with what `listed` holds at the time.
+fn serve_list(
+    socket: PathBuf,
+    phase: wire::Phase,
+    listed: Arc<Mutex<Vec<wire::BackingSummary>>>,
     closes: Arc<Mutex<Vec<wire::Close>>>,
 ) -> JoinHandle<()> {
     let listener = UnixListener::bind(&socket).unwrap();
@@ -51,7 +63,7 @@ fn serve(
                     ..wire::Status::default()
                 }),
                 wire::request::Request::List(_) => wire::answer::Answer::Listed(wire::Listed {
-                    backings: listed.clone(),
+                    backings: listed.lock().clone(),
                 }),
                 wire::request::Request::Close(close) => {
                     closes.lock().push(close);
@@ -84,7 +96,74 @@ fn summary(
         incarnation: "control-1".to_owned(),
         backing: 3,
         ended,
+        devices: Vec::new(),
     }
+}
+
+/// Every device holds two requests.
+#[derive(Debug)]
+struct Busy;
+
+impl InFlight for Busy {
+    fn read(&mut self, _device: DeviceKey) -> Option<u64> {
+        Some(2)
+    }
+
+    fn keep_only(&mut self, _kept: &HashMap<DeviceKey, Option<u64>>) {}
+}
+
+/// A device that holds requests and whose count does not move for its limit ends the run that
+/// reads through it with `backing_lost`; another run on a device that answers goes on.
+#[test]
+fn a_device_that_holds_requests_and_answers_none_ends_its_run() {
+    let node = Node::new();
+    let stuck = node.create();
+    let answering = node.create();
+    let generation = |sandbox| node.engine().get(sandbox).unwrap().generation().0;
+    let dir = tempfile::Builder::new().prefix("kp").tempdir().unwrap();
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    let on = |sandbox, device_id, answered| {
+        let mut summary = summary(sandbox, generation(sandbox), false);
+        summary.devices = vec![wire::DeviceProgress {
+            device_id,
+            disk_sequence: u64::from(device_id) + 100,
+            answered,
+        }];
+        summary
+    };
+    let settings = KeeperSettings {
+        worker_stall: Duration::from_secs(120),
+        guest_read_deadline: Duration::from_secs(30),
+    };
+    let start = tokio::time::Instant::now();
+    let socket = dir.path().join("r.sock");
+    let listed = Arc::new(Mutex::new(vec![on(stuck, 5, 3), on(answering, 6, 1)]));
+    let _server = serve_list(
+        socket.clone(),
+        wire::Phase::Serving,
+        Arc::clone(&listed),
+        Arc::clone(&closes),
+    );
+    let stuck_generation = generation(stuck);
+    let mut keepers =
+        BackingKeepers::reading(RemoteChannel::new(&socket), settings, Box::new(Busy));
+    assert!(keepers.pass(node.engine(), start).ended.is_empty());
+    // The answering device has moved on by the limit; the stuck one has not.
+    *listed.lock() = vec![on(stuck, 5, 3), on(answering, 6, 40)];
+    let report = keepers.pass(node.engine(), start + Duration::from_secs(60));
+    assert_eq!(
+        report.ended,
+        vec![(stuck, stuck_generation, EndReason::Hung)]
+    );
+    assert_eq!(report.oldest_unanswered, Duration::from_secs(60));
+    assert_eq!(
+        node.engine().get(stuck).unwrap().end_reason(),
+        Some("backing_lost")
+    );
+    assert_eq!(
+        node.engine().get(answering).unwrap().state(),
+        NodeState::Running
+    );
 }
 
 #[test]

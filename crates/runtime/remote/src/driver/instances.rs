@@ -54,23 +54,33 @@ const RECORD_AGAIN: Duration = Duration::from_secs(1);
 /// How long a process that ends waits for the recoveries that already command the driver.
 const LEAVE_RECOVERIES: Duration = Duration::from_secs(1);
 
-/// Whose liveness count the reads of a shared device move: one member's at a time, handed on when
-/// that one leaves. The device's queues read it for each request.
+/// What the reads of a shared device move: the device's own count of answered requests, which a
+/// keeper judges for every member alike, and one member's liveness count at a time, handed on
+/// when that one leaves. The device's queues move it for each request.
 #[derive(Debug, Default)]
-pub struct Served(ArcSwapOption<Liveness>);
+pub struct Served(ArcSwapOption<Liveness>, AtomicU64);
 
 impl Served {
     /// The count of a device that `liveness` alone follows.
     #[cfg(test)]
     pub(crate) fn of(liveness: &Arc<Liveness>) -> Arc<Self> {
-        Arc::new(Served(ArcSwapOption::new(Some(Arc::clone(liveness)))))
+        Arc::new(Served(
+            ArcSwapOption::new(Some(Arc::clone(liveness))),
+            AtomicU64::new(0),
+        ))
     }
 
     /// The device answered `n` more requests.
     pub fn add(&self, n: u64) {
+        self.1.fetch_add(n, Ordering::Relaxed);
         if let Some(liveness) = self.0.load().as_ref() {
             liveness.add(n);
         }
+    }
+
+    /// The requests the device answered under this process.
+    pub fn answered(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
     }
 }
 
@@ -977,6 +987,12 @@ impl SharedDevices {
             (founded, presented)
         });
         founding.through(taken);
+    }
+
+    /// The requests the device of the instance `name` answered under this process; 0 where it is
+    /// gone.
+    pub fn answered(&self, name: &str) -> u64 {
+        self.served_of(name).map_or(0, |served| served.answered())
     }
 
     fn served_of(&self, name: &str) -> Option<Arc<Served>> {

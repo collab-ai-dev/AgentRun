@@ -130,7 +130,12 @@ fn backing(held_pages: u64, reader: Arc<Slow>, room: ByteRoom) -> MemoryReads<Ha
         reader,
         ReadKind::Guest,
     ));
-    MemoryReads::new(source, waiting, Handle::current(), room)
+    MemoryReads::new(
+        source,
+        waiting,
+        Handle::current(),
+        (room, std::time::Duration::from_secs(30)),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -320,4 +325,37 @@ async fn a_read_larger_than_the_room_waits_for_the_whole_room() {
     assert!(ok);
     assert_eq!(buf, bytes(), "it still answers every byte it was asked");
     assert_eq!(room.free(), 4 * PAGE_SIZE);
+}
+
+/// A read whose room is held by a read that never ends is answered `EIO` at its deadline, from
+/// its hand-off; the read that holds the room reads on.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_for_its_room_past_its_deadline_is_answered_eio() {
+    let reader = Arc::new(Slow {
+        data: bytes(),
+        go: Notify::new(),
+        reads: AtomicUsize::new(0),
+        waiting: Mutex::new(Vec::new()),
+    });
+    let room = ByteRoom::new(PAGE_SIZE);
+    let backing = backing(0, Arc::clone(&reader), room.clone());
+    let answers: Vec<_> = (0..2).map(|_| Arc::new(Mutex::new(None::<bool>))).collect();
+    for (n, answer) in answers.iter().enumerate() {
+        let noted = Arc::clone(answer);
+        let done = Detached::new(move |_, read| *noted.lock() = Some(read.is_ok()));
+        backing.read_detached(n as u64 * PAGE_SIZE, PAGE_SIZE as usize, done);
+    }
+    while reader.waiting.lock().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(29)).await;
+    assert!(answers[1].lock().is_none(), "the second waits for room");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        *answers[1].lock(),
+        Some(false),
+        "answered EIO at its deadline"
+    );
+    assert!(answers[0].lock().is_none(), "the first still reads");
+    assert_eq!(room.free(), 0);
 }

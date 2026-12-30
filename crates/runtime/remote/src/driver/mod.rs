@@ -1012,7 +1012,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             Arc::clone(&source),
             waiting,
             self.device_reads.clone(),
-            self.room.clone(),
+            (self.room.clone(), broker.guest_deadline()),
         );
         let backing: Box<dyn BlockBacking> = match &reads {
             Some(reads) => Box::new(Recorded {
@@ -1450,6 +1450,14 @@ impl ServedBacking for DeviceBacking {
 
     fn in_flight(&self) -> u64 {
         self.memberships().map(ServedBacking::in_flight).sum()
+    }
+
+    /// Each device once: two images of one shared device are judged as one.
+    fn progress(&self) -> Vec<agentrun_node_channel::remote::v1::DeviceProgress> {
+        let mut devices: Vec<_> = self.memberships().map(Membership::answered).collect();
+        devices.sort_by_key(|device| (device.device_id, device.disk_sequence));
+        devices.dedup();
+        devices
     }
 
     fn close(self: Box<Self>) -> Result<()> {

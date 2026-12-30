@@ -52,6 +52,8 @@ pub trait FencedDevice: Send + fmt::Debug {
     fn size(&self) -> u64;
     /// Resizes the device to `size` bytes (`UPDATE_SIZE`). Blocking.
     fn resize(&mut self, size: u64) -> Result<()>;
+    /// Whether a queue of the device failed while it waited: it serves nobody.
+    fn failed(&self) -> bool;
     /// Binds `backing`: the device serves it from now on.
     fn bind(self: Box<Self>, backing: Box<dyn BlockBacking>) -> Box<dyn PlaneDevice>;
     /// Stops and deletes the device. Blocking.
@@ -280,7 +282,8 @@ impl StartedAhead {
 
     /// A start's device of `shape`, resized to `size`: a kept device already of that size where
     /// there is one, else the newest kept; none where none is kept, `size` is not a whole number
-    /// of started blocks, or the resize fails (the device is then stopped). Blocking.
+    /// of started blocks, a queue of the device failed while it waited, or the resize fails (the
+    /// device is then stopped). Blocking.
     pub(super) fn take(&self, shape: DeviceShape, size: u64) -> Option<Waiting> {
         if size == 0 || !size.is_multiple_of(u64::from(STARTED_BLOCK)) {
             return None;
@@ -308,6 +311,16 @@ impl StartedAhead {
             waiting
         };
         self.wake.notify_all();
+        if waiting.device.failed() {
+            METRICS.device_ahead_failed_total.inc();
+            let dev_id = waiting.device.dev_id();
+            tracing::warn!(
+                dev_id,
+                "a device started ahead failed while it waited; it is stopped"
+            );
+            waiting.retire();
+            return None;
+        }
         if waiting.device.size() != size {
             let dev_id = waiting.device.dev_id();
             let resizing = Instant::now();
