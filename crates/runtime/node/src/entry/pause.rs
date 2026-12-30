@@ -91,6 +91,20 @@ impl PauseRun {
 }
 
 /// The staging directory of a final checkpoint directory.
+/// Refuses to carry the checkpoint `snapshot` off this node where it keeps the sandbox's scratch
+/// disks: they are no part of what an archive or a move carries, and would stay behind.
+pub(crate) fn check_portable(snapshot: &SnapshotRecord, what: &str) -> Result<()> {
+    if snapshot.keeps_scratch {
+        return Err(EngineError::Unsupported {
+            what: format!(
+                "{what} of a checkpoint that keeps its scratch disks, which restore on this node alone: resume the sandbox first"
+            ),
+            location: snafu::location!(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn staging_of(directory: &std::path::Path) -> PathBuf {
     let name = directory
         .file_name()
@@ -157,9 +171,11 @@ impl<D: Driver + 'static> Engine<D> {
             if let (Some(plan), Some(snapshot)) = (plan, &entry.record.snapshot)
                 && !crate::entry::archive::taken_over(core, sandbox, &plan, mutation.operation_id)?
             {
+                crate::entry::versioned::keeps_the_disk(&entry, CaptureKind::Archive, true)?;
                 if let Err(reason) = core.mounts.capturable(sandbox, CaptureKind::Archive) {
                     return NotCapturableSnafu { sandbox, reason }.fail();
                 }
+                check_portable(snapshot, "an archive")?;
                 let row = crate::entry::archive::archive_row(
                     sandbox,
                     snapshot.artifact_id,
@@ -185,6 +201,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         check_accepts(&entry, Command::Pause)?;
         check_run(&entry, mutation.run)?;
+        if request.filesystem_only {
+            let kind = CaptureKind::DiskPause;
+            crate::entry::versioned::keeps_the_disk(&entry, kind, plan.is_some())?;
+        }
         core.admit_capture_disk("a pause", sandbox, entry.record.execution_generation)?;
         let mut run = prepare_pause(
             core,
@@ -230,6 +250,8 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
     if entry.state != NodeState::Running {
         return Err(EngineError::conflict(sandbox, entry.state, "pause"));
     }
+    // No capture loses a disk that keeps versions, or takes the sandbox from their node.
+    crate::entry::versioned::keeps_the_disk(entry, capture, archive.is_some())?;
     // A checkpoint that is archived leaves this node, whoever asked the pause.
     let archived = archive.is_some().then_some(CaptureKind::Archive);
     for capture in std::iter::once(capture).chain(archived) {
@@ -707,6 +729,7 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
         memory_form: memory_form.to_owned(),
         disk_chain: disk_chain.and_then(agentrun_node_store::Section::new),
         memory_chain: None,
+        keeps_scratch: !run.drops_scratch() && crate::engine::scratch_mib_of(&paused.record) > 0,
     });
     let done = applied(
         &run.operation,

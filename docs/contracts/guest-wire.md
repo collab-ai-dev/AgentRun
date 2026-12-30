@@ -165,6 +165,7 @@ mutation's answer before it sends a dependent request.
 | Control | `CloseSession` | `control_jobs` |
 | Lifecycle | Filesystem mounts and device waits, `ReclaimGuest`, `QuiesceGuest`, `HoldWorkload`, `SetOnlineVcpus`, `SetOnlineMemory` | `lifecycle_jobs`, a dedicated thread each |
 | Recovery | `ThawGuest`, `ReleaseWorkload` | `recovery_jobs`, a dedicated thread each |
+| Write-back | `WriteBackBlock` | `write_back_jobs` (4: for each of the two disks that may keep versions, one that runs and one that waits), a dedicated thread each. It may last as long as the guest's disk is slow, so it takes no lifecycle place from a pause or a mount, and it waits for no ordinary work of a busy guest. Never remembered: each one writes back what is dirty by then |
 
 A request refused at admission is answered at once `resource_exhausted`, retryable; the reader reads on. An admitted
 request runs to its end whatever happens to its connection. The answer that starts or attaches a process precedes that
@@ -200,13 +201,14 @@ taken before the request starts.
 The wire has a major and a minor. Its recorded digest covers the four executable files above and every hand-written
 source of the wire crate; the crate's test fails when the encoding changes and the recorded digest does not. A change
 raises the minor where it only adds a frame, a field or a value, and the major otherwise. A change of an input's text
-that changes no frame, field or value records the digest again and keeps the version. The contract is **1.4**: minor 3
-adds the reclaim step `stop_reclaim`; minor 4 adds a cached NFS mount's bounds, `cache_secs` and `cache_lookups`.
+that changes no frame, field or value records the digest again and keeps the version. The contract is **1.6**: minor 3
+adds the reclaim step `stop_reclaim`; minor 4 adds a cached NFS mount's bounds, `cache_secs` and `cache_lookups`;
+minor 5 adds the write-back of one disk, `write_back_block`.
 
 | Rule | Holder |
 |---|---|
 | One major talks at any minor; each end sends only what the lower minor of the two defines | Both ends |
-| An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent; a mount of NFS that names a cached mount's bound needs minor 1.4, and one that names none mounts on any minor | The node |
+| An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent; a mount of NFS that names a cached mount's bound needs minor 1.4, and one that names none mounts on any minor; the write-back of a disk needs minor 1.5, and one without a name, which writes the root back, minor 1.6; a guest that lacks it is never cut for a disk version: the cut would lack the guest's last seconds, and nobody could tell | The node |
 | A node speaks the majors whose host side it carries, and advertises them in its inventory | The node |
 | Placement compares majors | The scheduler |
 | A checkpoint records its agent's wire; a node refuses a checkpoint of a major it does not speak before anything is fetched (from its descriptor, or right after its closure is laid out for a published checkpoint) | The node |
@@ -220,7 +222,7 @@ Every tools image carries a manifest; a node refuses an image whose manifest doe
 |---|---|
 | `format` | `tools-erofs` (a Linux tools drive) or `agent-disk-fat32` (a Windows or macOS agent disk); a node refuses another |
 | `schema_version`, `guest_roots`, `guest_init`, `guest_tools` | Exactly `1`, `overlay-layers`, `/agentrun/init` and `/run/agentrun-tools`; any other value is refused |
-| `tools_version` | `major.minor.patch`, now `2.6.0`. A node boots major 2 only, refuses a minor below 2.2 (the init mounts the writable root, and the agent its scratch disks, as the access-time argument says), and refuses an image with the SDK daemon below 2.3 (the agent answers the guest's metadata address). The minors: 2.3.1 the init mounts devpts and `/dev/shm` and links `/dev/fd` and the standard streams; 2.4 the drive can carry the sentry; 2.5 its OCI runtime; 2.6 `/tmp` is the root's directory on the writable disk, `/run` a tmpfs of 64 MiB, `/dev/shm` a tmpfs of the stated size or a quarter of the memory, and the agent keeps its workspaces' uppers on the writable disk |
+| `tools_version` | `major.minor.patch`, now `2.7.0`. A node boots major 2 only, refuses a minor below 2.2 (the init mounts the writable root, and the agent its scratch disks, as the access-time argument says), and refuses an image with the SDK daemon below 2.3 (the agent answers the guest's metadata address). The minors: 2.3.1 the init mounts devpts and `/dev/shm` and links `/dev/fd` and the standard streams; 2.4 the drive can carry the sentry; 2.5 its OCI runtime; 2.6 `/tmp` is the root's directory on the writable disk, `/run` a tmpfs of 64 MiB, `/dev/shm` a tmpfs of the stated size or a quarter of the memory, and the agent keeps its workspaces' uppers on the writable disk; 2.7 the init mounts the root's overlay without `volatile` where the boot says so, and the agent writes back the disk under the root's overlay |
 | `agent_wire_version` | A major the node speaks |
 | `tools_sha256` | The image's own digest, lowercase hex; the bytes must hash to it |
 | `busybox_sha256`, `agent_sha256`, `guest_init_sha256` | Required, each 64 lowercase hex digits |

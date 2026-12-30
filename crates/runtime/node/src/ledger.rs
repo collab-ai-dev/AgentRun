@@ -253,6 +253,25 @@ impl MaintenanceLedger {
         answer
     }
 
+    /// Admits a job writing under `dir` that gives back more than it takes, where its filesystem
+    /// can hold it at all: above the level that other work stops at it is the one that helps, and
+    /// a foreground job that waits for room waits for it too.
+    pub fn relieving(&self, dir: &Path, need: &Need) -> Result<Charge<'_>, Refused> {
+        let device = device_of(dir);
+        let reading = self.meter.measure(dir);
+        let mut state = self.state.lock();
+        let held = state.held_on(device).saturating_add(state.new_bytes(need));
+        if reading.is_none_or(|reading| reading.available >= held) {
+            Ok(Charge {
+                ledger: self,
+                taken: state.take(device, need),
+            })
+        } else {
+            METRICS.maintenance_ledger_refused_total.inc();
+            Err(Refused::Room)
+        }
+    }
+
     /// Admits a foreground job writing under `dir`, waiting for room until `deadline`; with no
     /// job running, it is answered at once.
     pub fn foreground(

@@ -330,6 +330,10 @@ impl Reason {
                 ..
             } => PublicCode::CreateOutcomeAmbiguous.answer(),
             Reason::Failed { code, .. } => internal(node_internal(*code)),
+            Reason::Rejected {
+                code: RejectionCode::DiskVersionNotFound,
+                ..
+            } => PublicCode::NotFound.answer(),
             Reason::Rejected { .. } => PublicCode::InvalidRequest.answer(),
             Reason::Duplicate => PublicCode::IdempotencyConflict.answer(),
         }
@@ -2302,11 +2306,12 @@ impl PlacementEngine {
                     }
                     return;
                 }
-                // Only a request no node runs ends here. Any other refusal is of this node, which
-                // is left out: it may have read the request as another sender's, have a clock that
-                // runs ahead, or hold a cancel of an earlier attempt. This replica's own clock and
-                // its own caller decide when the create is over.
-                if refusal.code() == RejectionCode::InvalidRequest {
+                // Only a request no node runs, or a disk version that is not where the create was
+                // sent for it, ends here. Any other refusal is of this node, which is left out: it
+                // may have read the request as another sender's, have a clock that runs ahead, or
+                // hold a cancel of an earlier attempt. This replica's own clock and its own caller
+                // decide when the create is over.
+                if refusal.code().ends_create() {
                     let why = Reason::Rejected {
                         code: refusal.code(),
                         detail: refusal.detail().to_owned(),

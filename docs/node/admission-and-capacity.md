@@ -56,7 +56,10 @@ checkpoint keeps; a request may state more, never less), and an overhead (`capac
 `memory_per_vcpu_mib` 4, `memory_remote_mib` 15 for the remote process's share of one guest, `cpu_millicores` 0; design goals, not measured),
 multiplied by the overcommit factor
 because it is resident whatever the guest touches. A paused sandbox is charged its disk alone. Scratch disks are
-charged beside the root, a paused row's only where its checkpoint keeps them. The kernel holds each VMM to the guest's
+charged beside the root, each rounded up to whole GiB: the API server asks placement for the root and the scratch disks
+of the request together, and the node charges its row the same, by one function of the domain crate. A paused row keeps
+the room of its scratch disks, since a resume lays them again. A row says both sizes when it moves (`resources.disk_mib`
+is the root's, `resources.scratch_mib` what stands beside it). The kernel holds each VMM to the guest's
 memory, the resident overhead and `capacity.memory.vmm_page_cache_mib` through `memory.max` on its cgroup leaf; the
 page cache allowance is not charged.
 
@@ -81,6 +84,7 @@ then the ledger, and code that holds the ledger runs no statement.**
 | `admitting` | The room of admissions decided and not committed yet; counted against every decision until the commit settles it |
 | `accepted` | The room of creates a scheduler was told `creating` for and whose row is not committed yet, by operation, with the tenant's part; stated as committed room and never written to disk |
 | `exiting` | For each VMM a kill or pause ended that is still exiting, what its row gave up: kept charged until the release after the exit |
+| `left` | For each sandbox that ended with disk versions on their way to the origin, the disk that their files take: kept charged until the last of them is safe or given up ([Disk versions](disks/versions.md)). The sweep sets it, at most one interval after the end |
 
 | Row state | Charged |
 |---|---|
@@ -291,6 +295,7 @@ A refusal travels as a reply, never as a transport status, so a scheduler can te
 | `request_deadline_exceeded` | All | None |
 | `sender_mismatch`, `stale_generation`, `duplicate_conflict`, `invalid_request`, `node_incarnation_mismatch` | All | None |
 | `offer_invalid_or_expired` | Offer | None |
+| `disk_version_not_found` | All | None: it ends the create, no other node is tried, and nothing is held against the node |
 
 The phases are `direct_create` (a `TryCreate`), `ticket_admission` (a wait ticket) and `create_with_offer`; a code illegal in its phase is replaced by
 `invalid_request`, which fails the create, and the refusal's detail names the code it replaced. A create with an offer that

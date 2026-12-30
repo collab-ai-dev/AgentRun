@@ -186,6 +186,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         } else {
             None
         },
+        keeps_scratch: false,
     });
     let ttl = *draw.pick(&[Some(300u64), Some(3_600), Some(86_400), None]);
     let now_ms = 1_790_000_000_000i64 + i64::try_from(draw.below(10_000_000)).unwrap_or(0);
@@ -301,6 +302,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         class: None,
         limits: None,
         role: None,
+        disk_versions: None,
     }
 }
 

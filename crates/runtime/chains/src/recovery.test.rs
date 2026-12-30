@@ -20,8 +20,14 @@ fn the_start_sweep_removes_what_no_one_owns() {
     fs::write(live.file(".i.index.1.1.tmp"), b"").unwrap();
     fs::write(live.file("drive-0.cow"), b"").unwrap();
     root.vm("gone").unwrap();
-    let report = sweep_at_start(root, |vm| vm == "live").unwrap();
-    assert_eq!(report.partial_folds, [".x.fold.1.2.tmp"]);
+    // An import that a kill left staged as a directory.
+    fs::create_dir_all(root.merging().join("import-1/inner")).unwrap();
+    fs::write(root.merging().join("import-1/inner/part"), b"partial").unwrap();
+    let mut report = sweep_at_start(root, |vm| vm == "live");
+    report.partial_folds.sort();
+    assert_eq!(report.partial_folds, [".x.fold.1.2.tmp", "import-1"]);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(fs::read_dir(root.merging()).unwrap().count(), 0);
     assert_eq!(report.holds, ["orphan"]);
     assert_eq!(report.pins, ["pin"]);
     assert_eq!(report.vms, ["gone"]);
@@ -54,4 +60,32 @@ fn the_lifecycle_sweep_spares_a_young_orphan_hold() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn the_start_sweep_goes_on_past_what_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt;
+    let node = node(4);
+    let root = &node.root;
+    // A directory in `merging/` whose content does not go: it is read-only.
+    let stuck = root.merging().join("stuck");
+    fs::create_dir_all(&stuck).unwrap();
+    fs::write(stuck.join("part"), b"partial").unwrap();
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+    let removable = fs::remove_file(stuck.join("part")).is_err();
+    let orphan_owner = node.checkpoint("orphan");
+    Hold::create(root, "orphan", &orphan_owner).unwrap();
+    fs::remove_dir(&orphan_owner).unwrap();
+    Pin::create(root, "pin").unwrap();
+    root.vm("gone").unwrap();
+    let report = sweep_at_start(root, |_| false);
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).unwrap();
+    // Root removes it all the same: then nothing is left to go past.
+    if removable {
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert!(report.partial_folds.is_empty());
+    }
+    assert_eq!(report.holds, ["orphan"]);
+    assert_eq!(report.pins, ["pin"]);
+    assert_eq!(report.vms, ["gone"]);
 }

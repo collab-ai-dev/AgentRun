@@ -490,6 +490,9 @@ pub struct CloudHvSettings {
     pub disk_queues: u32,
     /// The guest's disk read-ahead, in KiB.
     pub guest_disk_read_ahead_kib: u32,
+    /// Whether a Linux guest's disks offer it a flush. The host promises nothing past a loss of
+    /// its power, so the flush only costs the guest's syncs their time.
+    pub guest_flush: bool,
     /// Unanswered restores of a device at which read advice turns on; 0 is off.
     pub burst_restores_at: u32,
     /// How long the VMM's API may take to answer, in milliseconds.
@@ -515,6 +518,7 @@ impl Default for CloudHvSettings {
             kernel_features: KernelFeatures::default(),
             disk_queues: 4,
             guest_disk_read_ahead_kib: 1_024,
+            guest_flush: false,
             burst_restores_at: 10,
             api_ready_timeout_ms: 15_000,
             guest_boot_timeout_secs: 30,

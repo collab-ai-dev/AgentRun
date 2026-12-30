@@ -59,6 +59,10 @@ pub enum CaptureKind {
     Fork,
     /// A snapshot or checkpoint a user asked of a running sandbox.
     Snapshot,
+    /// A pause to the disk alone: the guest's memory is not kept, and its next start boots.
+    DiskPause,
+    /// A template publication of the root alone, without the source's memory.
+    RootTemplate,
 }
 
 impl CaptureKind {
@@ -87,7 +91,10 @@ impl CaptureKind {
     pub const fn starts_others(self) -> bool {
         matches!(
             self,
-            CaptureKind::Fork | CaptureKind::Snapshot | CaptureKind::TemplatePublication
+            CaptureKind::Fork
+                | CaptureKind::Snapshot
+                | CaptureKind::TemplatePublication
+                | CaptureKind::RootTemplate
         )
     }
 }
@@ -133,6 +140,11 @@ pub enum NotCapturableReason {
     LiveFsNodeLocal,
     /// A guest process holds a live mount.
     LiveFsBusy,
+    /// The capture would leave out a data disk that keeps versions, which holds the tenant's
+    /// work.
+    DataDisk,
+    /// The capture would take the sandbox from the node that has its disk versions.
+    DiskVersions,
 }
 
 impl NotCapturableReason {
@@ -145,6 +157,8 @@ impl NotCapturableReason {
             NotCapturableReason::LiveFsExclusive => "live_fs_exclusive",
             NotCapturableReason::LiveFsNodeLocal => "live_fs_node_local",
             NotCapturableReason::LiveFsBusy => "live_fs_busy",
+            NotCapturableReason::DataDisk => "data_disk",
+            NotCapturableReason::DiskVersions => "disk_versions",
         }
     }
 
@@ -231,6 +245,64 @@ pub enum Verdict {
     Refused(NotCapturableReason),
 }
 
+/// What a sandbox keeps versions of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeptVersions {
+    /// A data disk of it keeps versions.
+    pub data_disk: bool,
+    /// Versions may have its root.
+    pub root: bool,
+}
+
+impl KeptVersions {
+    /// Whether the sandbox keeps versions at all.
+    pub const fn any(self) -> bool {
+        self.data_disk || self.root
+    }
+}
+
+/// The way that works, which every refusal for a disk's sake names.
+pub const KEEPS_THE_DISK: &str =
+    "only a pause to memory with retention: node_local keeps the disk and its versions";
+
+/// Why the capture `capture` of a sandbox that keeps the versions `kept` is refused, where it
+/// is: before anything is written down or stopped. `archives`: the capture's checkpoint goes to
+/// an archive, now or later.
+///
+/// A data disk that keeps versions is in no checkpoint: a capture from which the sandbox, or
+/// another one, starts without it would lose the tenant's work without a word. The versions
+/// themselves stay on their node: nothing takes the sandbox from it.
+pub fn versions_verdict(
+    kept: KeptVersions,
+    capture: CaptureKind,
+    archives: bool,
+) -> Option<NotCapturableReason> {
+    use NotCapturableReason as R;
+    if !kept.any() {
+        return None;
+    }
+    let for_data = kept.data_disk.then_some(R::DataDisk);
+    match capture {
+        // To memory, on this node: the disk and its versions stay where they are.
+        CaptureKind::UserPause | CaptureKind::IdlePause | CaptureKind::ExpiryPause => {
+            archives.then_some(for_data.unwrap_or(R::DiskVersions))
+        }
+        // The root is the disk: the data disk would be laid out fresh at the next boot.
+        CaptureKind::DiskPause => for_data.or(archives.then_some(R::DiskVersions)),
+        CaptureKind::ReplicaRound
+        | CaptureKind::RunningMove
+        | CaptureKind::PausedMove
+        | CaptureKind::Archive => Some(for_data.unwrap_or(R::DiskVersions)),
+        // With the source's memory it would hold a guest that has the disk mounted.
+        CaptureKind::TemplatePublication => for_data,
+        // The root alone never claimed to have the data disk.
+        CaptureKind::RootTemplate => None,
+        // The children, and a rollback, would run without the disk. With root versions alone
+        // they work: the children keep no versions.
+        CaptureKind::Fork | CaptureKind::Snapshot => for_data,
+    }
+}
+
 /// The verdict of a capture of a sandbox whose live mounts are `mounts` under `policy`. A
 /// sandbox with no live mount is always allowed.
 pub fn verdict(policy: LiveFsCapture, mounts: &[LiveMountFacts], capture: CaptureKind) -> Verdict {
@@ -247,7 +319,10 @@ pub fn verdict(policy: LiveFsCapture, mounts: &[LiveMountFacts], capture: Captur
     {
         return Verdict::Refused(R::LiveFsUnattended);
     }
-    if capture == CaptureKind::TemplatePublication {
+    if matches!(
+        capture,
+        CaptureKind::TemplatePublication | CaptureKind::RootTemplate
+    ) {
         return Verdict::Refused(R::LiveFsTemplate);
     }
     if capture == CaptureKind::Fork && mounts.iter().any(|m| m.access == MountAccess::Exclusive) {

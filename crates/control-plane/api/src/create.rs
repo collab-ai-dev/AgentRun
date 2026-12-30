@@ -28,9 +28,9 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::start_vm::start_vm;
 use agentrun_scheduling::{
-    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, ResourceMeaning,
-    ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unmet, Unplaced, VCPU, VirtRequirement,
-    standard_catalog, unmet_trait,
+    DISK, FailureClass, MEMORY, NATIVE_NETWORK_SLOTS, PlacementConstraints, RejectionCode,
+    ResourceMeaning, ResourceVector, SANDBOX, TemplateDistance, UnixMs, Unmet, Unplaced, VCPU,
+    VirtRequirement, standard_catalog, unmet_trait,
 };
 use agentrun_telemetry::current_request_id;
 
@@ -41,6 +41,7 @@ use crate::census::{Census, Class};
 use crate::clock::Clock;
 use crate::config::{ClassLimits, ClassRate, class_rank};
 use crate::convert;
+use crate::data_disk::DataDisk;
 use crate::error::{ApiError, Result};
 use crate::fence::{self, Asked};
 use crate::metrics::NodeAnswerLabel;
@@ -53,9 +54,11 @@ use crate::quota::{Charged, QuotaGate};
 use crate::slots;
 use crate::targets::{self, Allowed, Memory, Needs, Room};
 use crate::tickets::TicketIssue;
-use crate::times::{CreateStep, CreateTimes, WarmTake};
+use crate::times::{CreateStep, CreateTimes, VersionElsewhere, WarmTake};
 use crate::toolkits::Toolkits;
 
+#[path = "version_start.rs"]
+mod version_start;
 #[path = "wait.rs"]
 mod wait;
 #[path = "warm.rs"]
@@ -241,6 +244,14 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
         .as_ref()
         .map(|l| same_shape("live filesystem", l))
         .transpose()?;
+    let sizes = request
+        .mounts
+        .iter()
+        .flatten()
+        .filter(|mount| mount.source.kind == public::MountSourceKind::Ephemeral)
+        .filter_map(|mount| mount.source.size_bytes);
+    start.scratch_mib = agentrun_domain::scratch_charge_mib(sizes)
+        .ok_or_else(|| invalid("mounts: the scratch disks are larger than any volume"))?;
     if mounts.is_none() && live_fs.is_none() {
         return Ok(());
     }
@@ -271,6 +282,37 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
             s.live_fs = live_fs;
         }
     }
+    Ok(())
+}
+
+/// Binds what a create keeps versions of to its start: its data disk as a mount of the node,
+/// the rules of its versions, what both take of a node's disk beside the root, and a node that
+/// keeps versions.
+fn bind_data_disk(start: &mut Start, disk: &DataDisk) -> Result<()> {
+    let (mounts, versions) = match &mut start.start {
+        internal::NodeStart::NodeBootConfigured(s) => (&mut s.mounts, &mut s.disk_versions),
+        internal::NodeStart::NodeBootRegistered(s) => (&mut s.mounts, &mut s.disk_versions),
+        internal::NodeStart::NodeRestoreStartupLocal(_)
+        | internal::NodeStart::NodeRestoreStartupRegistered(_)
+        | internal::NodeStart::NodeRestoreSnapshotConfigured(_)
+        | internal::NodeStart::NodeRestoreSnapshotRegistered(_) => {
+            return Err(invalid(
+                "only a boot takes data_disk: a restored sandbox has the disks of its snapshot",
+            ));
+        }
+    };
+    let mounts = mounts.get_or_insert_with(Vec::new);
+    if let Some(mount) = &disk.mount {
+        mounts.push(mount.clone());
+    }
+    *versions = Some(disk.versions.clone());
+    let sizes = mounts
+        .iter()
+        .filter(|mount| mount.source.kind == internal::NodeMountSourceKind::Ephemeral)
+        .filter_map(|mount| mount.source.size_bytes);
+    start.scratch_mib = agentrun_domain::beside_root_mib(sizes, Some(disk.space_bytes))
+        .ok_or_else(|| invalid("data_disk: the disks are larger than any volume"))?;
+    start.needs.versions = true;
     Ok(())
 }
 
@@ -331,6 +373,7 @@ fn check_start_paths(
         .iter()
         .map(|m| m.path.as_str())
         .chain(request.exports.as_deref())
+        .chain(request.data_disk.as_ref().map(|disk| disk.path.as_str()))
         .chain(live.iter().filter_map(|m| m.guest_path.as_deref()))
         .chain(open.filter_map(|slot| Some(slot.guest_path()?.as_str())));
     let mut paths = Vec::new();
@@ -665,6 +708,7 @@ pub(crate) fn check_env(env: &std::collections::HashMap<String, String>) -> Resu
     Ok(())
 }
 
+/// Why a cell refuses a data disk and the calls of disk versions.
 /// Every rule of a create that its request alone decides, before anything is read or charged. A
 /// refusal names the field.
 fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
@@ -694,6 +738,9 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
         diagnostics: _,
         memory_guard: _,
         source_policy,
+        // Bound by `data_disk::of_request`, with the tenant's policy.
+        data_disk: _,
+        disk_versions: _,
     } = request;
     if *timeout_secs == Some(0) {
         return Err(invalid("timeout_secs is at least 1"));
@@ -783,6 +830,8 @@ struct Start {
     vcpus: u32,
     mem_mib: u64,
     disk_mib: u64,
+    /// What the scratch disks that the request declares take of a node's disk beside the root.
+    scratch_mib: u64,
     served_from: public::ServedFrom,
     needs: Needs,
     /// The version it starts from; none for a bare name's, which the node resolves.
@@ -954,6 +1003,12 @@ impl CreateBoundary {
             slots::bind(&slots, request.mounts.as_mut())?;
         }
         bind_mounts(&mut start, &request)?;
+        let data_disk = crate::data_disk::of_request(caller.tenant, policy, &request)?;
+        if let Some(disk) = &data_disk {
+            bind_data_disk(&mut start, disk)?;
+            self.send_to_version(caller.tenant, &mut start, disk, &waited)
+                .await?;
+        }
         if mode.warm.is_some() {
             start.needs.mounts = slots::stock_demand(&slots);
         }
@@ -991,12 +1046,20 @@ impl CreateBoundary {
         let lifecycle = self.lifecycle(request.lifecycle.as_ref())?;
         let network =
             answered_within(waited.share(), self.network(caller.tenant, policy, &input)).await?;
+        if let Some(disk) = &data_disk {
+            self.past_a_full_node(caller.tenant, &mut start, disk, network.native, &waited)
+                .await?;
+        }
         let labels = request.labels.clone().unwrap_or_default();
         let timeout_ms = millis(waited.total());
-        let spent_ms = millis(waited.spent());
-        let budget = Budget::for_create(timeout_ms, spent_ms, self.settings.margin)
-            .map_err(|_| no_time_left())?;
-        let workload = internal::NodeWorkload {
+        let time_left = || {
+            let spent_ms = millis(waited.spent());
+            Budget::for_create(timeout_ms, spent_ms, self.settings.margin)
+                .map(|budget| (budget, spent_ms))
+                .map_err(|_| no_time_left())
+        };
+        let (mut budget, mut spent_ms) = time_left()?;
+        let mut workload = internal::NodeWorkload {
             restart_application: request.restart_application,
             tenant_id: caller.tenant.to_string(),
             start: start.start.clone(),
@@ -1020,8 +1083,16 @@ impl CreateBoundary {
                 .transpose()?,
             remote_memory,
             rootfs,
-            archive_target: policy.archive_target,
-            archive_after_secs: crate::pause::own_pause_delay(policy),
+            // A disk that keeps versions stays on its node: nothing of the sandbox is archived,
+            // now or later, and a pause that would archive it is refused by name.
+            archive_target: match data_disk {
+                Some(_) => internal::ArchiveTarget::None,
+                None => policy.archive_target,
+            },
+            archive_after_secs: match data_disk {
+                Some(_) => None,
+                None => crate::pause::own_pause_delay(policy),
+            },
             replica_period_secs: policy.replica_period_secs,
             env: request.env.clone(),
         };
@@ -1065,132 +1136,177 @@ impl CreateBoundary {
                 return Err(no_time_left());
             }
         }
-        // A create that stock serves needs none of what follows.
-        let encoded = serde_json::to_value(&workload)
-            .map_err(|error| ApiError::Encode {
-                what: "start",
-                error,
-                location: snafu::location!(),
-            })
-            .and_then(|value| {
-                agentrun_identity::canon(&value)
-                    .map_err(|error| invalid(format!("the start does not encode: {error}")))
-            })?;
-        if encoded.len() > WORKLOAD_MAX_BYTES {
-            // Each part of a start is held to its own bound where it enters the system, so this
-            // is the last net.
-            return Err(invalid(format!(
-                "the start is larger than {} KiB",
-                WORKLOAD_MAX_BYTES >> 10
-            )));
-        }
-        let mut needs = start.needs.clone();
-        needs.network = targets::named(&workload.network.required_capabilities);
-        let constraints = needs
-            .constraints(Allowed {
-                virt: crate::policy::virt_of(policy),
-                remote_memory: &workload.remote_memory,
-                // A boot lays its root out of the template's files, whichever way.
-                rootfs: match start.needs.memory {
-                    Some(_) => &workload.rootfs,
-                    None => &[],
+        // A create that stock serves needs none of what follows. One whose data disk begins as a
+        // version is placed a second time where a node says that the version is not there: never
+        // more than that, and in the time of the first.
+        let mut second = (data_disk.as_ref())
+            .and_then(|disk| Some((disk, disk.may_be_elsewhere()?)))
+            .filter(|_| !version_start::has_record(&start));
+        let mut named = Vec::new();
+        let mut was_placed = false;
+        loop {
+            if std::mem::replace(&mut was_placed, true) {
+                (budget, spent_ms) = time_left()?;
+                workload.budget_ms = budget.as_ms();
+                workload.start = start.start.clone();
+                operation = OperationId::new_create();
+                times.runs_as(operation);
+            }
+            let encoded = serde_json::to_value(&workload)
+                .map_err(|error| ApiError::Encode {
+                    what: "start",
+                    error,
+                    location: snafu::location!(),
+                })
+                .and_then(|value| {
+                    agentrun_identity::canon(&value)
+                        .map_err(|error| invalid(format!("the start does not encode: {error}")))
+                })?;
+            if encoded.len() > WORKLOAD_MAX_BYTES {
+                // Each part of a start is held to its own bound where it enters the system, so this
+                // is the last net.
+                return Err(invalid(format!(
+                    "the start is larger than {} KiB",
+                    WORKLOAD_MAX_BYTES >> 10
+                )));
+            }
+            let mut needs = start.needs.clone();
+            needs.network = targets::named(&workload.network.required_capabilities);
+            let constraints = needs
+                .constraints(Allowed {
+                    virt: crate::policy::virt_of(policy),
+                    remote_memory: &workload.remote_memory,
+                    // A boot lays its root out of the template's files, whichever way.
+                    rootfs: match start.needs.memory {
+                        Some(_) => &workload.rootfs,
+                        None => &[],
+                    },
+                })?
+                .normalize()
+                .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
+            let (resources, meanings) = self.resources(&start, network.native)?;
+            targets::check_nodes(&constraints, &self.nodes.view(), &self.placer.node_facts())?;
+            let kind = match &mode.warm {
+                Some(spec) => CreateKind::Build {
+                    key: agentrun_scheduling::WarmKeyText::parse(&spec.key)
+                        .map_err(|error| invalid(format!("the warm key: {error}")))?,
                 },
-            })?
-            .normalize()
-            .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
-        let (resources, meanings) = self.resources(&start, network.native)?;
-        targets::check_nodes(&constraints, &self.nodes.view(), &self.placer.node_facts())?;
-        let kind = match &mode.warm {
-            Some(spec) => CreateKind::Build {
-                key: agentrun_scheduling::WarmKeyText::parse(&spec.key)
-                    .map_err(|error| invalid(format!("the warm key: {error}")))?,
-            },
-            // A create that waits by ticket is served by stock that becomes idle meanwhile.
-            None => CreateKind::Create {
-                stock: plan
-                    .as_ref()
-                    .and_then(|(_, plan)| plan.for_offers(operation)),
-            },
-        };
-        let place = PlaceRequest {
-            operation,
-            tenant: caller.tenant,
-            arrival: UnixMs(arrival_ms),
-            not_after: UnixMs(
-                budget
-                    .not_after(arrival_ms.saturating_add(spent_ms))
-                    .unix_ms(),
-            ),
-            queue_until: UnixMs(
-                arrival_ms.saturating_add(self.settings.wait_ceiling_secs.saturating_mul(1_000)),
-            ),
-            request: resources,
-            meanings,
-            constraints,
-            workload: encoded,
-            kind,
-        };
-        // Asked again by the placement, which decides. A charge taken for a create it refuses
-        // costs two calls, and counts against the creates beside it until it is given back.
-        times.enter(CreateStep::Quota);
-        if let Err(why) = self.placer.admits(caller.tenant) {
-            times.not_placed(&why);
-            return Err(refusal(&why));
-        }
-        let runs_for = place.not_after.0.saturating_sub(self.clock.unix_ms());
-        let mut charge = Charged::new(
-            Arc::clone(&self.quota),
-            Arc::clone(&self.placer),
-            operation,
-            tokio::time::Instant::now()
-                + Duration::from_millis(runs_for)
-                + self.settings.clock_skew_allowance,
-            self.quota.acquire(caller.tenant, &caller.policy, 1).await?,
-        );
-        times.enter(CreateStep::Place);
-        let placed = self.placer.place(place, waited.left()).await;
-        times.enter(CreateStep::Answer);
-        let why = match placed {
-            // Stock is not a public sandbox: its build answers the ID it built.
-            Ok(placed) if mode.warm.is_some() => {
-                let stock = self.stock_built(caller.tenant, placed)?;
-                charge.keep();
-                return Ok(Created::Stock(stock));
+                // A create that waits by ticket is served by stock that becomes idle meanwhile.
+                None => CreateKind::Create {
+                    stock: plan
+                        .as_ref()
+                        .and_then(|(_, plan)| plan.for_offers(operation)),
+                },
+            };
+            let place = PlaceRequest {
+                operation,
+                tenant: caller.tenant,
+                arrival: UnixMs(arrival_ms),
+                not_after: UnixMs(
+                    budget
+                        .not_after(arrival_ms.saturating_add(spent_ms))
+                        .unix_ms(),
+                ),
+                queue_until: UnixMs(
+                    arrival_ms
+                        .saturating_add(self.settings.wait_ceiling_secs.saturating_mul(1_000)),
+                ),
+                request: resources,
+                meanings,
+                constraints,
+                workload: encoded,
+                kind,
+            };
+            // Asked again by the placement, which decides. A charge taken for a create it refuses
+            // costs two calls, and counts against the creates beside it until it is given back.
+            times.enter(CreateStep::Quota);
+            if let Err(why) = self.placer.admits(caller.tenant) {
+                times.not_placed(&why);
+                return Err(refusal(&why));
             }
-            Ok(placed) if placed.born == Born::Stock => {
-                // The build of the stock holds its quota.
-                charge.give_back();
-                let sandbox = self.ready(caller, placed, public::ServedFrom::Warm)?;
-                times.take(WarmTake::Offered);
-                if let Some((profile, plan)) = &plan {
-                    self.offer_taken(caller, profile, plan, operation);
+            let runs_for = place.not_after.0.saturating_sub(self.clock.unix_ms());
+            let mut charge = Charged::new(
+                Arc::clone(&self.quota),
+                Arc::clone(&self.placer),
+                operation,
+                tokio::time::Instant::now()
+                    + Duration::from_millis(runs_for)
+                    + self.settings.clock_skew_allowance,
+                self.quota.acquire(caller.tenant, &caller.policy, 1).await?,
+            );
+            times.enter(CreateStep::Place);
+            let placed = tokio::select! {
+                biased;
+                placed = self.placer.place(place, waited.left()) => placed,
+                record = self.node_fails(
+                    caller.tenant, &start, second, operation, network.native, &waited,
+                ) => {
+                    // The placement was dropped: nothing more is sent for this operation, and
+                    // where nothing was, nothing of it is anywhere.
+                    if !self.placer.is_sent(operation) {
+                        charge.give_back();
+                    }
+                    tracing::info!(%operation, "a create leaves the node of its disk version, which can take nothing, for another one");
+                    if let Some((disk, _)) = second.take() {
+                        let why = VersionElsewhere::NoRoom;
+                        version_start::from_record(&mut start, disk, *record, why)
+                            .map_err(|error| error.with_sandbox_ids(named.clone()))?;
+                    }
+                    continue;
                 }
-                return Ok(Created::Sandbox(Box::new(sandbox)));
+            };
+            times.enter(CreateStep::Answer);
+            let why = match placed {
+                // Stock is not a public sandbox: its build answers the ID it built.
+                Ok(placed) if mode.warm.is_some() => {
+                    let stock = self.stock_built(caller.tenant, placed)?;
+                    charge.keep();
+                    return Ok(Created::Stock(stock));
+                }
+                Ok(placed) if placed.born == Born::Stock => {
+                    // The build of the stock holds its quota.
+                    charge.give_back();
+                    let sandbox = self.ready(caller, placed, public::ServedFrom::Warm)?;
+                    times.take(WarmTake::Offered);
+                    if let Some((profile, plan)) = &plan {
+                        self.offer_taken(caller, profile, plan, operation);
+                    }
+                    return Ok(Created::Sandbox(Box::new(sandbox)));
+                }
+                Ok(placed) => {
+                    let sandbox = self.ready(caller, placed, start.served_from)?;
+                    charge.keep();
+                    return Ok(Created::Sandbox(Box::new(sandbox)));
+                }
+                Err(why) => why,
+            };
+            times.not_placed(&why.reason);
+            let attempts = self.attempt_ids(caller.tenant, operation, &why);
+            named.extend(&attempts);
+            if why.leaves_no_sandbox() {
+                charge.give_back();
+            } else {
+                charge.failed(&attempts);
             }
-            Ok(placed) => {
-                let sandbox = self.ready(caller, placed, start.served_from)?;
-                charge.keep();
-                return Ok(Created::Sandbox(Box::new(sandbox)));
-            }
-            Err(why) => why,
-        };
-        times.not_placed(&why.reason);
-        let attempts = self.attempt_ids(caller.tenant, operation, &why);
-        if why.leaves_no_sandbox() {
-            charge.give_back();
-        } else {
-            charge.failed(&attempts);
+            // What a node said of it is told here alone: its text may name a path of the host, a
+            // format of the fleet or a provider's address.
+            tracing::info!(
+                %operation,
+                request_id = current_request_id().map(tracing::field::display),
+                reason = ?why.reason,
+                nodes = ?why.attempts,
+                "a create was not placed"
+            );
+            let Some((disk, version)) = second
+                .take()
+                .filter(|_| version_start::is_not_here(&why.reason))
+            else {
+                return Err(refusal(&why.reason).with_sandbox_ids(named));
+            };
+            self.once_more(caller.tenant, &mut start, disk, version, &waited)
+                .await
+                .map_err(|error| error.with_sandbox_ids(named.clone()))?;
         }
-        // What a node said of it is told here alone: its text may name a path of the host, a
-        // format of the fleet or a provider's address.
-        tracing::info!(
-            %operation,
-            request_id = current_request_id().map(tracing::field::display),
-            reason = ?why.reason,
-            nodes = ?why.attempts,
-            "a create was not placed"
-        );
-        Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
 
     /// The network a create of `source` by `tenant` runs under when it names none: that of the
@@ -1356,6 +1472,7 @@ impl CreateBoundary {
                             vcpus: self.settings.default_vcpus,
                             mem_mib: self.settings.default_mem_mib,
                             disk_mib: self.settings.default_disk_mib,
+                            scratch_mib: 0,
                             served_from: public::ServedFrom::Snapshot,
                             // The node resolves the checkpoint, so nothing is known of it here.
                             needs: Needs::default(),
@@ -1450,6 +1567,7 @@ impl CreateBoundary {
             vcpus,
             mem_mib,
             disk_mib,
+            scratch_mib: 0,
             served_from: public::ServedFrom::Snapshot,
             needs: Needs {
                 template: registered_template
@@ -1510,6 +1628,7 @@ impl CreateBoundary {
             vcpus: startup.vcpus,
             mem_mib: startup.mem_mib,
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+            scratch_mib: 0,
             served_from: public::ServedFrom::Snapshot,
             needs,
             template: Some(record),
@@ -1615,10 +1734,12 @@ impl CreateBoundary {
                     warm: None,
                     vcpus_max,
                     mem_resize,
+                    disk_versions: None,
                 }),
                 vcpus,
                 mem_mib,
                 disk_mib: self.settings.default_disk_mib,
+                scratch_mib: 0,
                 served_from: public::ServedFrom::Template,
                 needs: Needs::default(),
                 template: None,
@@ -1645,10 +1766,12 @@ impl CreateBoundary {
                         warm: None,
                         vcpus_max,
                         mem_resize,
+                        disk_versions: None,
                     }),
                     vcpus,
                     mem_mib,
                     disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+                    scratch_mib: 0,
                     served_from: public::ServedFrom::Template,
                     needs,
                     template: Some(record),
@@ -1703,6 +1826,7 @@ impl CreateBoundary {
             vcpus,
             mem_mib,
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+            scratch_mib: None,
         };
         let virt = crate::policy::virt_of(policy);
         let allowed = Allowed {
@@ -1746,6 +1870,7 @@ impl CreateBoundary {
                 warm: None,
                 vcpus_max: None,
                 mem_resize: None,
+                disk_versions: None,
             }),
             budget_ms: millis(budget),
             effective_lifecycle: self.lifecycle(None)?,
@@ -2064,7 +2189,13 @@ impl CreateBoundary {
             (SANDBOX, 1),
             (VCPU, u64::from(start.vcpus).saturating_mul(1_000)),
             (MEMORY, start.mem_mib.saturating_mul(MIB)),
-            (DISK, start.disk_mib.saturating_mul(MIB)),
+            (
+                DISK,
+                start
+                    .disk_mib
+                    .saturating_add(start.scratch_mib)
+                    .saturating_mul(MIB),
+            ),
         ];
         if native {
             entries.push((NATIVE_NETWORK_SLOTS, 1));
@@ -2663,6 +2794,10 @@ pub fn refusal(why: &Reason) -> ApiError {
             "the guest did not become ready",
         ),
         Reason::Unsupported => unsupported("no node of this cell can ever take the create"),
+        Reason::Rejected {
+            code: RejectionCode::DiskVersionNotFound,
+            ..
+        } => crate::data_disk::version_gone(),
         // A node's words are for the operator: they may name the node's own files.
         Reason::Rejected {
             code,

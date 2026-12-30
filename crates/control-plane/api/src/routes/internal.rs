@@ -44,6 +44,18 @@ pub fn internal_router(state: &State) -> Router<State> {
             post(archive_handoff_round),
         )
         .route("/internal/v1/replicas:commit", post(replica_commit))
+        .route(
+            "/internal/v1/disk-versions:commit",
+            post(disk_version_commit),
+        )
+        .route(
+            "/internal/v1/disk-versions:report",
+            post(disk_version_report),
+        )
+        .route(
+            "/internal/v1/disk-versions:roster",
+            post(disk_version_roster),
+        )
         .route("/internal/v1/replicas:release", post(replica_release))
         .route("/internal/v1/runs:ended", post(run_ended))
         .route("/internal/v1/kept-copies:check", post(kept_copy))
@@ -333,6 +345,80 @@ async fn archive_commit(
                 Method::POST,
                 &InternalPath::new("/internal/v1/archives/commits"),
                 Some(encode("archive commit", &wrapped)?),
+            )
+            .await;
+            committed(&s, &node, answer).await
+        }
+        .await,
+    )
+}
+
+/// A node asks whether a durable version fits, or records it: the store judges the node's word
+/// that the version's sandbox was born on it.
+async fn disk_version_commit(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
+    internal_respond(
+        async {
+            let commit: internal::DiskVersionCommitRequest =
+                decode_internal("disk version commit", body)?;
+            let wrapped = internal::StoreDiskVersionCommit {
+                caller: caller_of(&s, &node)?,
+                commit,
+            };
+            let answer = relay::<internal::DiskVersionCommitAnswer>(
+                &s,
+                Method::POST,
+                &InternalPath::new("/internal/v1/disk-versions/commits"),
+                Some(encode("disk version commit", &wrapped)?),
+            )
+            .await;
+            committed(&s, &node, answer).await
+        }
+        .await,
+    )
+}
+
+/// A node tells what changed of the disk versions of its sandboxes.
+async fn disk_version_report(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
+    internal_respond(
+        async {
+            let report: internal::DiskVersionReport = decode_internal("disk version report", body)?;
+            let wrapped = internal::StoreDiskVersionReport::new(caller_of(&s, &node)?, report);
+            let answer = relay::<internal::DiskVersionReportAnswer>(
+                &s,
+                Method::POST,
+                &InternalPath::new("/internal/v1/disk-version-index/reports"),
+                Some(encode("disk version report", &wrapped)?),
+            )
+            .await;
+            committed(&s, &node, answer).await
+        }
+        .await,
+    )
+}
+
+/// A node names the sandboxes that it has disk versions of, a page at a time.
+async fn disk_version_roster(
+    Axum(s): Axum<State>,
+    Extension(node): Extension<NodeId>,
+    body: Received,
+) -> Response {
+    internal_respond(
+        async {
+            let roster: internal::DiskVersionRoster = decode_internal("disk version roster", body)?;
+            let wrapped = internal::StoreDiskVersionRoster::new(caller_of(&s, &node)?, roster);
+            let answer = relay::<internal::DiskVersionReportAnswer>(
+                &s,
+                Method::POST,
+                &InternalPath::new("/internal/v1/disk-version-index/rosters"),
+                Some(encode("disk version roster", &wrapped)?),
             )
             .await;
             committed(&s, &node, answer).await

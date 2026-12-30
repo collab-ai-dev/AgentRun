@@ -28,6 +28,114 @@ pub enum LaneLabel {
     Starts,
     /// Work after an answer.
     Background,
+    /// Takes of disk versions.
+    Versions,
+}
+
+/// Why a disk version left its node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum VersionDropLabel {
+    /// No rule of its sandbox held it any more.
+    Rule,
+    /// The versions were over their space.
+    Space,
+    /// Its end time passed.
+    Expired,
+    /// Its sandbox ended.
+    Ended,
+    /// Its tenant deleted it.
+    Deleted,
+    /// The host was reset: a file of before it may lack what its header says it has.
+    HostReset,
+}
+
+/// Where a take of a disk version was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "at")]
+pub enum VersionTakeAt {
+    /// The call, or what the sandbox is.
+    Request,
+    /// The room of the sandbox's versions.
+    Space,
+    /// A disk has as many files as it can: the folds are behind, or cannot go into it.
+    Chain,
+    /// The guest did not write its file systems back.
+    Guest,
+    /// Another operation of the sandbox, or another run of it.
+    Sandbox,
+    /// The node's disk, or its database.
+    Node,
+    /// The cut: a request of the disk did not end.
+    Cut,
+    /// The record.
+    Record,
+}
+
+/// A step of a take of a disk version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum VersionTakeStep {
+    /// The guest writes its file systems back, and runs on.
+    WriteBack,
+    /// The wait for the sandbox's lock, and the open row.
+    Journal,
+    /// The cut of the disks.
+    Cut,
+    /// The files and the record of the version.
+    Record,
+    /// The whole time under the sandbox's lock.
+    Lock,
+}
+
+/// How the upload of a disk version ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum VersionUploadEnd {
+    /// The version is durable.
+    Durable,
+    /// Its tenant's quota has no room for it.
+    OverQuota,
+    /// A file of it is lost, or its content is refused.
+    Failed,
+    /// It was deleted, or its end time passed.
+    Deleted,
+}
+
+/// How a call that tells the cell of disk versions ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum VersionReportEnd {
+    /// The cell answered it.
+    Answered,
+    /// It had no answer: it is told again.
+    Unanswered,
+}
+
+/// How the import of a disk version ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum VersionImportEnd {
+    /// It was read from the origin.
+    Fetched,
+    /// It was copied from another data directory of the node.
+    Copied,
+    /// It was not made: the starts that waited for it are refused.
+    Failed,
+}
+
+/// Which part of an upload of a disk version is tried again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum VersionUploadRetry {
+    /// The encode.
+    Encode,
+    /// A send.
+    Send,
+    /// The cell gave no answer, a layer has no copy for now, or the disk has no room.
+    Wait,
+    /// Nothing helps before an operator acts.
+    Operator,
 }
 
 /// Why a VMM's death ended its run.
@@ -138,6 +246,8 @@ pub enum Holder {
     /// A read of an origin that ran while the answer was gathered: a fetch, a fill, a decode, or
     /// the whole closure of a start.
     Read,
+    /// A version of a disk that is at the origin, or on its way there.
+    DiskVersion,
     /// A file of the node's own stores.
     File,
 }
@@ -283,7 +393,8 @@ impl From<RefusalCode> for CreateRefusal {
             | RefusalCode::StaleGeneration
             | RefusalCode::DuplicateConflict
             | RefusalCode::NodeIncarnationMismatch
-            | RefusalCode::OfferInvalidOrExpired => CreateRefusal::Other,
+            | RefusalCode::OfferInvalidOrExpired
+            | RefusalCode::DiskVersionNotFound => CreateRefusal::Other,
         }
     }
 }
@@ -423,6 +534,15 @@ pub const ENVD_PHASE_EDGES: [f64; 12] = [
     0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 5.0, 10.0, 30.0,
 ];
 
+/// 10 edges from a quarter of a second to ten minutes.
+pub const VERSION_IMPORT_EDGES: [f64; 10] =
+    [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 180.0, 600.0];
+
+/// 12 edges from 250 µs to a minute.
+pub const VERSION_TAKE_EDGES: [f64; 12] = [
+    0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.1, 0.5, 2.5, 10.0, 60.0,
+];
+
 /// 14 edges from 10 µs to 10 s.
 pub const LANE_WAIT_EDGES: [f64; 14] = [
     0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.01, 0.05, 0.25,
@@ -442,6 +562,64 @@ pub struct EngineMetrics {
     /// Each call's wait for its lane.
     #[metric(buckets = LANE_WAIT_EDGES)]
     pub lane_wait_seconds: Histogram<14, LaneLabel, { LaneLabel::CARDINALITY }>,
+    /// The stores of disk versions that this process has open.
+    pub disk_version_stores: Gauge,
+    /// Disk versions recorded.
+    pub disk_versions_taken_total: Counter,
+    /// Takes of disk versions that recorded none, by where they were refused.
+    pub disk_version_takes_refused_total: Counter<VersionTakeAt, { VersionTakeAt::CARDINALITY }>,
+    /// How long each step of a take took.
+    #[metric(buckets = VERSION_TAKE_EDGES)]
+    pub disk_version_take_step_seconds:
+        Histogram<12, VersionTakeStep, { VersionTakeStep::CARDINALITY }>,
+    /// Bytes of the files that takes of disk versions sealed.
+    pub disk_version_sealed_bytes_total: Counter,
+    /// Bytes that folds of disk versions wrote: something is folded twice where they are many
+    /// times what was sealed.
+    pub disk_version_folded_bytes_total: Counter,
+    /// Bytes of files that a fold replaced and that a running VMM still reads: no sandbox is
+    /// charged for them.
+    pub disk_version_replaced_bytes: Gauge,
+    /// Guests that a cut of two disks may have left stopped, which the sweep runs again.
+    pub stopped_guests: Gauge,
+    /// Disk versions that left the node, by why: whether tenants lose versions to the space.
+    pub disk_versions_dropped_total: Counter<VersionDropLabel, { VersionDropLabel::CARDINALITY }>,
+    /// Folds that a compaction of disk versions placed.
+    pub disk_version_folds_total: Counter,
+    /// Bytes that sealed files of disk versions had on the disk, never wrote and gave back.
+    pub disk_version_given_back_bytes_total: Counter,
+    /// The stores of disk versions that wait for a turn of their compaction.
+    pub disk_version_compactions_waiting: Gauge,
+    /// How long the first of them has waited: one thread is too few where this grows.
+    pub disk_version_compaction_oldest_seconds: Gauge,
+    /// Files that name objects of disk versions at the origin and cannot be read: until there is
+    /// none, this node answers no claim, and the origin's collector takes nothing.
+    pub disk_version_documents_unreadable: Gauge,
+    /// Disk versions that wait for the origin.
+    pub disk_version_uploads_waiting: Gauge,
+    /// How long ago the oldest of them was taken.
+    pub disk_version_upload_oldest_seconds: Gauge,
+    /// Uploads of disk versions that ended, by how.
+    pub disk_version_uploads_ended_total:
+        Counter<VersionUploadEnd, { VersionUploadEnd::CARDINALITY }>,
+    /// Turns of uploads that failed and come again, by the part that failed.
+    pub disk_version_upload_retries_total:
+        Counter<VersionUploadRetry, { VersionUploadRetry::CARDINALITY }>,
+    /// Disk versions brought to where a start needs them, by how that ended.
+    pub disk_version_imports_ended_total:
+        Counter<VersionImportEnd, { VersionImportEnd::CARDINALITY }>,
+    /// How long each of them took, whoever waited.
+    #[metric(buckets = VERSION_IMPORT_EDGES)]
+    pub disk_version_import_seconds: Histogram<10>,
+    /// The sandboxes whose disk versions changed and that the cell is not told of yet.
+    pub disk_version_lists_waiting: Gauge,
+    /// How long ago the oldest change came that the cell has not said it knows.
+    pub disk_version_list_oldest_seconds: Gauge,
+    /// Calls that told the cell of disk versions, by how they ended.
+    pub disk_version_reports_total: Counter<VersionReportEnd, { VersionReportEnd::CARDINALITY }>,
+    /// Sandboxes whose versions the cell asked for whole: after a restart it has some otherwise,
+    /// and while both run that is rare.
+    pub disk_version_lists_asked_whole_total: Counter,
     /// The rows the node holds, by state; ended rows are not counted.
     pub sandboxes: Gauge<RowState, { RowState::CARDINALITY }>,
     /// Writes of sandbox rows, by whether the roster shows them.
@@ -565,6 +743,9 @@ pub struct EngineMetrics {
     pub disk_pressure: Gauge,
     /// The disk's reading, in millionths used.
     pub disk_used_ppm: Gauge,
+    /// The free inodes of the data directory that has the fewest: a chain is many small files,
+    /// and a file system without inodes is full with room to spare.
+    pub data_dir_free_inodes: Gauge,
     /// The checkpoints of moved sandboxes that this node keeps until the sandbox runs elsewhere.
     pub handoff_exports_held: Gauge,
     /// The bytes the disk guard evicted, of every kind.

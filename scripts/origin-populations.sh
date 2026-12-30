@@ -1733,29 +1733,12 @@ PY
   (cd "${mount_dir}/${node}" && find . -name 'remote.*.json' -type f -exec cp --parents -t "${records}" {} + 2> /dev/null)
 }
 
-op_ublk_list() { # every ublk device on the host: its number, when its node was made, who holds it
-  local dev made holders
-  printf 'device\tmade_s\tholders\n'
-  for dev in /dev/ublkc*; do
-    [[ -e ${dev} ]] || continue
-    made=$(stat -c %Z "${dev}" 2> /dev/null || echo 0)
-    holders=$(fuser "${dev}" 2> /dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+$' | tr '\n' ',' | sed 's/,$//')
-    printf '%s\t%s\t%s\n' "${dev#/dev/ublkc}" "${made}" "${holders:--}"
-  done
-}
-
-op_ublk_leaks() { # after the remote processes stopped: the devices this run left. A device made
-  # before either remote process started, or one a live process still holds, is another tenant's:
-  # check the timestamps before believing a leak
+op_ublk_leaks() { # after the remote processes stopped: the devices this run left
   local after="${report_dir}/ublk/after.tsv" leaks
   [[ -n ${first_remote_start_s} ]] || return 0
-  op_ublk_list > "${after}"
-  leaks=$(awk -F '\t' -v since="${first_remote_start_s}" '
-    NR == FNR { if (FNR > 1) before[$1 "\t" $2] = 1; next }
-    FNR > 1 && !(($1 "\t" $2) in before) {
-      if ($2 >= since && $3 == "-") print $1
-      else printf "not this run'"'"'s: ublk %s made at %s held by %s\n", $1, $2, $3 > "/dev/stderr"
-    }' "${report_dir}/ublk/before.tsv" "${after}" 2>> "${report_dir}/ublk/not-ours.log" | tr '\n' ' ')
+  acc_ublk_devices > "${after}"
+  leaks=$(acc_ublk_left "${report_dir}/ublk/before.tsv" "${first_remote_start_s}" "${after}" \
+    2>> "${report_dir}/ublk/not-ours.log" | tr '\n' ' ')
   if [[ -n ${leaks} ]]; then
     acc_fail "the host keeps ublk devices this run made, unheld: ${leaks}(ublk/after.tsv)"
   else
@@ -1805,7 +1788,7 @@ run_cell() { # <source> <realization> <memory backend> <guest MiB> <rtt> <loss>
   if [[ -z ${origin_endpoint} ]]; then
     op_shape "${rtt}" "${loss}" || { acc_fail "${tag}: the store's link was not shaped: $(op_tail "${report_dir}/store.log" 1)"; return 1; }
   fi
-  op_ublk_list > "${report_dir}/ublk/${tag}.before.tsv"
+  acc_ublk_devices > "${report_dir}/ublk/${tag}.before.tsv"
   op_scrape "${tag}" before
   # A new bench process resets its revisions, so each cell needs a fresh fence: the first is one
   # past --push-fence.
@@ -1840,7 +1823,7 @@ run_cell() { # <source> <realization> <memory backend> <guest MiB> <rtt> <loss>
   # two publications, but the whole cell's change, read after one more, does not.
   sleep 12
   op_scrape "${tag}" after
-  op_ublk_list > "${report_dir}/ublk/${tag}.after.tsv"
+  acc_ublk_devices > "${report_dir}/ublk/${tag}.after.tsv"
   op_held "${tag}" producer
   op_held "${tag}" consumer
   (( status == 0 ))
@@ -2124,7 +2107,7 @@ acc_vmm_accounts
 
 # ---- the host before the run -------------------------------------------------------------------
 acc_alone "at start" || acc_note "WARN the host is not this run's alone at start: every cell waits for the quiet gate"
-op_ublk_list > "${report_dir}/ublk/before.tsv"
+acc_ublk_devices > "${report_dir}/ublk/before.tsv"
 
 # ---- the scratch filesystem --------------------------------------------------------------------
 # Restores are served over memory backings, whose pager sockets are the deepest the node binds.

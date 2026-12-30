@@ -5,6 +5,7 @@
 #[cfg(test)]
 extern crate self as agentrun_publication;
 
+pub mod block_set;
 pub mod canonical;
 pub mod disk;
 pub mod encode;
@@ -22,6 +23,7 @@ pub mod send;
 mod stop;
 pub mod store;
 pub mod target;
+pub mod version;
 
 pub use error::{FailureClass, PublicationError, Result, SourceError};
 pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};

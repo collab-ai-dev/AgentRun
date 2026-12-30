@@ -56,6 +56,139 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ApplicationStatus"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/sandboxes/{sandbox_id}/disk-versions:
+    post:
+      operationId: postInternalSandboxesSandboxIdDiskVersions
+      summary: Take a disk version of a running sandbox
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionTakeRequest"}
+      responses:
+        "201":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: getInternalSandboxesSandboxIdDiskVersions
+      summary: List the disk versions of a sandbox, oldest first
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: tenant_id
+          in: query
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: cursor
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 20}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 1000}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/sandboxes/{sandbox_id}/disk-versions/rules:
+    put:
+      operationId: putInternalSandboxesSandboxIdDiskVersionsRules
+      summary: Replace the rules of a sandbox's disk versions
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionRulesRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/sandboxes/{sandbox_id}/disk-versions/{version_id}:
+    patch:
+      operationId: patchInternalSandboxesSandboxIdDiskVersionsVersionId
+      summary: Change the labels, the mark or the end time of a disk version
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: version_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionAmendRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: deleteInternalSandboxesSandboxIdDiskVersionsVersionId
+      summary: Drop a disk version whatever holds it
+      security:
+        - {nodeControl: []}
+      x-agentrun-callers: [control]
+      parameters:
+        - name: sandbox_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: version_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NodeDiskVersionDeleteRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersion"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/sandboxes/{sandbox_id}/environment:
     get:
       operationId: getInternalSandboxesSandboxIdEnvironment
@@ -1441,6 +1574,69 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ArchiveCommitAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions:commit:
+    post:
+      operationId: postInternalDiskVersionsCommit
+      summary: Ask whether a disk version would be recorded, and record one whose objects are at the origin
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-callers: [node]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionCommitRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionCommitAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions:report:
+    post:
+      operationId: postInternalDiskVersionsReport
+      summary: Tell what changed of the disk versions that a node holds
+      description: >-
+        Fills the index that a tenant lists its disk versions by. The answer names the sandboxes
+        whose list the store does not have as the report says: the node sends each of them whole.
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-callers: [node]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionReport"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionReportAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions:roster:
+    post:
+      operationId: postInternalDiskVersionsRoster
+      summary: Name every sandbox whose disk versions a node holds, a range of IDs at a time
+      description: >-
+        The store ends what it has of this node in the range and the page does not name, and
+        answers the sandboxes whose list it has otherwise or not at all.
+      security:
+        - {nodeIdentity: []}
+      x-agentrun-callers: [node]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionRoster"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionReportAnswer"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/archives:handoff:
     post:
       operationId: postInternalArchivesHandoff
@@ -1845,6 +2041,231 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/StoreHandoffAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/commits:
+    post:
+      operationId: postInternalDiskVersionsCommits
+      summary: Apply one node's commit of a disk version in one transaction
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/StoreDiskVersionCommit"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionCommitAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/expirations:
+    post:
+      operationId: postInternalDiskVersionsExpirations
+      summary: End a page of the durable disk versions whose end time is long past, each in a transaction of its own
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [admin_worker]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionExpiryRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionExpiryAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/{version}:
+    get:
+      operationId: getInternalDiskVersionsVersion
+      summary: Read the record of a durable disk version whose end time has not come
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+        - name: tenant_id
+          in: query
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionRecord"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/{version}:amend:
+    post:
+      operationId: postInternalDiskVersionsVersionAmend
+      summary: Give the record of a durable disk version a new end time, labels or keep
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionRecordAmend"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionRecordAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-versions/{version}:release:
+    post:
+      operationId: postInternalDiskVersionsVersionRelease
+      summary: Release the record of a deleted disk version, and keep it from being recorded again
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionRecordRelease"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionRecordAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-version-index/reports:
+    post:
+      operationId: postInternalDiskVersionIndexReports
+      summary: Apply one report of a node over what it stands on
+      description: >-
+        In one transaction. What a report says of a sandbox is applied only over the list that it
+        was made against; the durability and the end time of a durable version are its record's
+        and no report changes them.
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/StoreDiskVersionReport"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionReportAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-version-index/rosters:
+    post:
+      operationId: postInternalDiskVersionIndexRosters
+      summary: Compare one page of a node's roster with the index
+      description: >-
+        In one transaction.
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/StoreDiskVersionRoster"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionReportAnswer"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-version-index:query:
+    post:
+      operationId: postInternalDiskVersionIndexQuery
+      summary: Read a page of a tenant's disk versions, newest first
+      description: >-
+        Labels and states are looked for in the rows that are read, 5,000 at most for one page: a
+        page may be short or empty and have a next one.
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DiskVersionIndexQuery"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionIndexPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-version-index/{version}:
+    get:
+      operationId: getInternalDiskVersionIndexVersion
+      summary: Read what the index has of one disk version
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/DiskVersionId"}
+        - name: tenant_id
+          in: query
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionIndexEntry"}
+        default: {$ref: "#/components/responses/Error"}
+  /internal/v1/disk-version-usage:
+    get:
+      operationId: getInternalDiskVersionUsage
+      summary: Read what the disk versions of a tenant take, a page of sandboxes at a time
+      security:
+        - {internalBearer: []}
+      x-agentrun-callers: [api_server]
+      parameters:
+        - name: tenant_id
+          in: query
+          required: true
+          schema: {$ref: "#/components/schemas/TenantId"}
+        - name: after
+          in: query
+          required: false
+          schema: {$ref: "#/components/schemas/SandboxId"}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1, maximum: 1000}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DiskVersionUsagePage"}
         default: {$ref: "#/components/responses/Error"}
   /internal/v1/handoffs:
     get:
@@ -4068,7 +4489,7 @@ components:
         size: {type: integer, format: int64, minimum: 0}
         media_type: {type: string, minLength: 1, maxLength: 256}
     ArtifactId: {type: string, pattern: "^art1-(pub-)?[a-z0-9]{8}-[0-9a-f]{32}$"}
-    ArtifactKind: {type: string, enum: [rootfs, snapshot, toolkit]}
+    ArtifactKind: {type: string, enum: [rootfs, snapshot, toolkit, disk_version]}
     ArtifactManifest:
       type: object
       additionalProperties: false
@@ -4477,6 +4898,291 @@ components:
       enum: [killed, expired, host_lost]
       description: "host_lost: an operator retired the incarnation that ran the sandbox, and nothing of it was left elsewhere."
     DiskAtime: {type: string, enum: [noatime, relatime]}
+    DiskVersion: {"type": "object", "additionalProperties": false, "required": ["id", "sequence", "taken_at_ms", "labels", "keep", "durability"], "properties": {"id": {"$ref": "#/components/schemas/DiskVersionId"}, "sequence": {"type": "integer", "format": "int64", "minimum": 0}, "taken_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "data_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "root_disk_bytes": {"type": "integer", "format": "int64", "minimum": 1}, "labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durability": {"$ref": "#/components/schemas/DiskVersionDurability"}, "expires_at_ms": {"type": "integer", "format": "int64", "minimum": 0}, "upload_refused": {"$ref": "#/components/schemas/DiskVersionUploadRefused"}, "amendments": {"type": "integer", "format": "int64", "minimum": 0, "description": "How often its node changed its labels, its mark or its end time; absent: never. Of two answers about one version the one with the higher count is the later one. No tenant is told it."}}}
+    DiskVersionAmend: {"type": "object", "additionalProperties": false, "required": [], "properties": {"labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durable": {"type": "boolean"}, "expires_after_secs": {"type": "integer", "format": "int64", "minimum": 0, "maximum": 3153600000}}}
+    DiskVersionDurability: {"type": "string", "enum": ["local", "uploading", "durable"]}
+    DiskVersionId: {"type": "string", "pattern": "^dv1-ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}-[0-9a-f]{32}$"}
+    DiskVersionLabels: {"type": "object", "maxProperties": 16, "additionalProperties": {"type": "string", "maxLength": 128}}
+    DiskVersionPage: {"type": "object", "additionalProperties": false, "required": ["versions", "rules", "versions_bytes", "layers"], "properties": {"versions": {"type": "array", "items": {"$ref": "#/components/schemas/DiskVersion"}}, "next_cursor": {"type": "string", "minLength": 1, "maxLength": 20, "description": "The cursor of the next page; absent at the end."}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "versions_bytes": {"type": "integer", "format": "int64", "minimum": 0}, "layers": {"type": "integer", "format": "int64", "minimum": 0}}}
+    DiskVersionRules: {"type": "object", "additionalProperties": false, "required": [], "properties": {"keep_last_count": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 4294967295}, "keep_last_secs": {"type": "integer", "format": "int64", "minimum": 1}, "max_bytes": {"type": "integer", "format": "int64", "minimum": 1}}}
+    DiskVersionTake: {"type": "object", "additionalProperties": false, "required": [], "properties": {"labels": {"$ref": "#/components/schemas/DiskVersionLabels"}, "keep": {"type": "boolean"}, "durable": {"type": "boolean"}, "expires_after_secs": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 3153600000}, "root": {"type": "boolean"}}}
+    DiskVersionUploadRefused: {"type": "string", "enum": ["over_quota", "failed"]}
+    DiskVersionObject:
+      type: object
+      additionalProperties: false
+      description: One object of a durable disk version, its document or a layer.
+      required: [name, bytes]
+      properties:
+        name: {$ref: "#/components/schemas/OriginObjectName"}
+        bytes: {type: integer, format: int64, minimum: 1}
+        copy: {$ref: "#/components/schemas/CopyId"}
+        new: {type: boolean, description: "In a commit: the upload stored the copy and reuses none that was present."}
+    DiskVersionCommitRequest:
+      type: object
+      additionalProperties: false
+      required: [version, origin_id, document, objects, commit_not_after, sent]
+      properties:
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 65
+          description: The document and every layer it names, each once. With `sent` each names its copy at the origin.
+          items: {$ref: "#/components/schemas/DiskVersionObject"}
+        commit_not_after: {type: integer, format: int64, minimum: 0, description: "Unix milliseconds. The store records nothing past it, by its own clock."}
+        sent: {type: boolean, description: "Whether the objects are at the origin. Without it the store writes nothing and says whether the version would fit."}
+    DiskVersionCommitOutcome:
+      type: string
+      enum: [committed, fits, over_quota, deleted, expired, late, superseded, stale_copies, foreign]
+      description: "`deleted` and `expired`: the version has ended, and its node drops its copy. `late`: `commit_not_after` is past by the store's clock, and the node sends the commit again. `superseded`: a newer run of the node was admitted. `stale_copies`: a condemnation took a named copy, and nothing was written. `foreign`: the sandbox of the version was born on another node, and this one never commits it; no refusal says so, since one may be of the credential and pass."
+    DiskVersionCommitAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/DiskVersionCommitOutcome"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        store_time_ms: {type: integer, format: int64, minimum: 0, description: "With `late` only: the store's clock."}
+        stale:
+          type: array
+          maxItems: 65
+          description: With `stale_copies` only, the objects to store again.
+          items: {$ref: "#/components/schemas/OriginObjectName"}
+    DiskVersionRecord:
+      type: object
+      additionalProperties: false
+      description: What a node needs to start a disk from a durable version that it does not hold.
+      required: [version, origin_id, document, objects]
+      properties:
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 65
+          description: The document and every layer it names, each with its newest copy at the origin; one without a copy was lost there.
+          items: {$ref: "#/components/schemas/DiskVersionObject"}
+    DiskVersionRecordAmend:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, operation_id, request_digest]
+      description: "`version` or `alone`, and never both."
+      properties:
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        request_digest: {$ref: "#/components/schemas/ManifestDigest"}
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        alone: {$ref: "#/components/schemas/DiskVersionRecordAlone"}
+    DiskVersionRecordAlone:
+      type: object
+      additionalProperties: false
+      required: [only_later]
+      description: What the tenant asked for, where no node holds the version or the node is silent. The store counts the time by its own clock.
+      properties:
+        expires_after_secs: {type: integer, format: int64, minimum: 0, maximum: 3153600000}
+        labels: {$ref: "#/components/schemas/DiskVersionLabels"}
+        keep: {type: boolean}
+        only_later: {type: boolean, description: "Refuse an earlier end time: the node may still hold the version and would keep it past that."}
+    DiskVersionRecordRelease:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, operation_id, request_digest]
+      properties:
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        operation_id: {$ref: "#/components/schemas/OperationId"}
+        request_digest: {$ref: "#/components/schemas/ManifestDigest"}
+        version: {$ref: "#/components/schemas/DiskVersion"}
+    DiskVersionRecordAnswer:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: {$ref: "#/components/schemas/DiskVersionRecordOutcome"}
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        replayed: {type: boolean, description: "The call was applied before, under the same operation."}
+    DiskVersionRecordOutcome:
+      type: string
+      enum: [done, not_found, ended, earlier]
+      description: "`not_found`: no record, and nothing says that the version ended, so it may still be on its way. `ended`: it was deleted, or its end time has come. `earlier`: the end time asked for lies before the one that stands, and `only_later` was set."
+    DiskVersionReport:
+      type: object
+      additionalProperties: false
+      description: At most 80 rows, where a sandbox is one and each version that it names is one.
+      required: [disks]
+      properties:
+        disks:
+          type: array
+          minItems: 1
+          maxItems: 80
+          items: {$ref: "#/components/schemas/DiskVersionListChange"}
+    DiskVersionListChange:
+      type: object
+      additionalProperties: false
+      description: What changed of the disk versions of one sandbox.
+      required: [sandbox_id, digest, size_bytes, held_bytes]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        base: {type: string, pattern: "^sha256:[0-9a-f]{64}$", description: "The digest of the list that the store was told before. Absent: `versions` is the whole list, or its first part."}
+        digest: {type: string, pattern: "^sha256:[0-9a-f]{64}$", description: "The digest of the list after this change."}
+        size_bytes: {type: integer, format: int64, minimum: 1, description: "The size of the disks that keep versions."}
+        held_bytes: {type: integer, format: int64, minimum: 0, description: "What the versions take on the node."}
+        gone: {type: boolean, default: false, description: "Nothing is left of the store: the sandbox ended. Its versions that are not durable end with it."}
+        versions:
+          type: array
+          maxItems: 80
+          description: Taken or changed since.
+          items: {$ref: "#/components/schemas/DiskVersion"}
+        ended:
+          type: array
+          maxItems: 80
+          description: Ended by a delete or by their end time. None is durable, since the record of a durable one says when it ended.
+          items: {$ref: "#/components/schemas/EndedDiskVersion"}
+        dropped:
+          type: array
+          maxItems: 80
+          description: Dropped by a rule. Only versions that the store was told of.
+          items: {$ref: "#/components/schemas/DiskVersionId"}
+    EndedDiskVersion:
+      type: object
+      additionalProperties: false
+      required: [version, ended_at_ms]
+      properties:
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        ended_at_ms: {type: integer, format: int64, minimum: 0}
+    DiskVersionReportAnswer:
+      type: object
+      additionalProperties: false
+      required: [whole]
+      properties:
+        whole:
+          type: array
+          maxItems: 1000
+          description: The sandboxes whose whole list the node is to send, with no `base`.
+          items: {$ref: "#/components/schemas/SandboxId"}
+    DiskVersionRoster:
+      type: object
+      additionalProperties: false
+      description: The sandboxes in one range of IDs whose disk versions the node holds, by ID.
+      required: [disks]
+      properties:
+        after: {$ref: "#/components/schemas/SandboxId", description: "The range begins behind it; absent: at the first ID there is."}
+        upto: {$ref: "#/components/schemas/SandboxId", description: "The range ends with it; absent: at the last ID there is."}
+        disks:
+          type: array
+          maxItems: 1000
+          items: {$ref: "#/components/schemas/DiskVersionRosterEntry"}
+    DiskVersionRosterEntry:
+      type: object
+      additionalProperties: false
+      required: [sandbox_id, digest]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        digest: {type: string, pattern: "^sha256:[0-9a-f]{64}$", description: "Of the list that the store was told last; where this process told it none, of the list as it is."}
+    DiskVersionState:
+      type: string
+      description: "`lost`: no run of the version's node is admitted, and the version is not durable. It is computed as the row is read."
+      enum: [local, uploading, durable, ended, lost]
+    DiskVersionIndexEntry:
+      type: object
+      additionalProperties: false
+      required: [version, state]
+      properties:
+        version: {$ref: "#/components/schemas/DiskVersion"}
+        state: {$ref: "#/components/schemas/DiskVersionState"}
+        ended_at_ms: {type: integer, format: int64, minimum: 0}
+    DiskVersionIndexPlace:
+      type: object
+      additionalProperties: false
+      required: [taken_at_ms, version]
+      properties:
+        taken_at_ms: {type: integer, format: int64, minimum: 0}
+        version: {$ref: "#/components/schemas/DiskVersionId"}
+    DiskVersionIndexQuery:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, limit]
+      properties:
+        tenant_id: {$ref: "#/components/schemas/TenantId"}
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        labels: {$ref: "#/components/schemas/DiskVersionLabels"}
+        state: {$ref: "#/components/schemas/DiskVersionState"}
+        taken_from_ms: {type: integer, format: int64, minimum: 0}
+        taken_before_ms: {type: integer, format: int64, minimum: 0}
+        after: {$ref: "#/components/schemas/DiskVersionIndexPlace"}
+        limit: {type: integer, format: int32, minimum: 1, maximum: 1000}
+    DiskVersionIndexPage:
+      type: object
+      additionalProperties: false
+      required: [versions]
+      properties:
+        versions:
+          type: array
+          maxItems: 1000
+          items: {$ref: "#/components/schemas/DiskVersionIndexEntry"}
+        next:
+          description: The last row that was looked at; absent after the last page.
+          $ref: "#/components/schemas/DiskVersionIndexPlace"
+    DiskVersionUsage:
+      type: object
+      additionalProperties: false
+      description: What the disk versions of one sandbox take on its node. An estimate, and never less than before.
+      required: [sandbox_id, size_bytes, held_bytes, held_mib_seconds, dropped_versions]
+      properties:
+        sandbox_id: {$ref: "#/components/schemas/SandboxId"}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+        held_bytes: {type: integer, format: int64, minimum: 0}
+        held_mib_seconds: {type: integer, format: int64, minimum: 0}
+        dropped_versions: {type: integer, format: int64, minimum: 0}
+        ended_at_ms: {type: integer, format: int64, minimum: 0}
+    DurableDiskVersionUsage:
+      type: object
+      additionalProperties: false
+      description: What the durable versions of a tenant take at the origin, an object that several share counted once, and the bounds of its policy.
+      required: [versions, stored_bytes, versions_max, bytes_max]
+      properties:
+        versions: {type: integer, format: int64, minimum: 0}
+        stored_bytes: {type: integer, format: int64, minimum: 0}
+        versions_max: {type: integer, format: int64, minimum: 0}
+        bytes_max: {type: integer, format: int64, minimum: 0}
+    DiskVersionUsagePage:
+      type: object
+      additionalProperties: false
+      required: [disks, durable]
+      properties:
+        disks:
+          type: array
+          maxItems: 1000
+          items: {$ref: "#/components/schemas/DiskVersionUsage"}
+        durable: {$ref: "#/components/schemas/DurableDiskVersionUsage"}
+        next: {$ref: "#/components/schemas/SandboxId", description: "The last sandbox of the page; absent after the last page."}
+    DiskVersionExpiryRequest:
+      type: object
+      additionalProperties: false
+      required: [grace_secs, limit]
+      properties:
+        grace_secs: {type: integer, format: int64, minimum: 0, maximum: 86400}
+        limit: {type: integer, format: int32, minimum: 1, maximum: 256}
+        after: {$ref: "#/components/schemas/DiskVersionExpiryPlace"}
+    DiskVersionExpiryPlace:
+      type: object
+      additionalProperties: false
+      required: [expires_at_ms, version]
+      properties:
+        expires_at_ms: {type: integer, format: int64, minimum: 0}
+        version: {$ref: "#/components/schemas/DiskVersionId"}
+    DiskVersionExpiryAnswer:
+      type: object
+      additionalProperties: false
+      required: [ended, failed]
+      properties:
+        ended: {type: integer, format: int64, minimum: 0}
+        failed: {type: integer, format: int64, minimum: 0, description: "Versions that could not be ended: the store's log names each, and the next round tries them again."}
+        next:
+          description: Where the next page begins; absent after the last.
+          $ref: "#/components/schemas/DiskVersionExpiryPlace"
     Disposition: {type: string, enum: [applied, not_applied, gone, indeterminate]}
     DistributionLevel: {type: string, enum: [head, hot, disk, full]}
     EgressMode: {type: string, enum: [native]}
@@ -5655,6 +6361,7 @@ components:
           maxItems: 8
           items: {$ref: "#/components/schemas/NodeToolkitMount"}
         export_path: {type: string, minLength: 2, maxLength: 4096}
+        disk_versions: {$ref: "#/components/schemas/NodeDiskVersions"}
         warm: {$ref: "#/components/schemas/NodeWarmSpec"}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_resize: {$ref: "#/components/schemas/MemResize"}
@@ -5683,6 +6390,7 @@ components:
           maxItems: 8
           items: {$ref: "#/components/schemas/NodeToolkitMount"}
         export_path: {type: string, minLength: 2, maxLength: 4096}
+        disk_versions: {$ref: "#/components/schemas/NodeDiskVersions"}
         warm: {$ref: "#/components/schemas/NodeWarmSpec"}
         vcpus_max: {type: integer, format: int32, minimum: 1, maximum: 32}
         mem_resize: {$ref: "#/components/schemas/MemResize"}
@@ -5889,6 +6597,27 @@ components:
         agent_ready_us: {type: integer, format: int64, minimum: 0}
         running_commit_us: {type: integer, format: int64, minimum: 0}
         total_us: {type: integer, format: int64, minimum: 0}
+    NodeDiskVersionAmendRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "amend"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "amend": {"$ref": "#/components/schemas/DiskVersionAmend"}}}
+    NodeDiskVersionDeleteRequest: {"type": "object", "additionalProperties": false, "required": ["mutation"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}}}
+    NodeDiskVersionRulesRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "rules"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "bound_bytes": {"type": "integer", "format": "int64", "minimum": 0, "description": "The most bytes that the disks that keep versions and the space of their versions take together, by the tenant's policy; absent: the room of the node alone bounds them."}}}
+    NodeDiskVersionTakeRequest: {"type": "object", "additionalProperties": false, "required": ["mutation", "take"], "properties": {"mutation": {"$ref": "#/components/schemas/NodeMutationRequest"}, "take": {"$ref": "#/components/schemas/DiskVersionTake"}}}
+    NodeDiskVersions: {"type": "object", "additionalProperties": false, "required": [], "description": "What of a boot keeps disk versions beside its data disk, where its root begins, and by which rules.", "properties": {"root": {"type": "boolean"}, "root_from_version": {"$ref": "#/components/schemas/DiskVersionId"}, "rules": {"$ref": "#/components/schemas/DiskVersionRules"}, "durable": {"$ref": "#/components/schemas/NodeDurableVersion"}}}
+    NodeDurableVersion:
+      type: object
+      additionalProperties: false
+      required: [version_id, size_bytes, origin_id, document, objects]
+      description: The version that the data disk begins as, where the origin has it. A node that has the version itself starts from its own files and reads nothing of this.
+      properties:
+        version_id: {$ref: "#/components/schemas/DiskVersionId"}
+        size_bytes: {type: integer, format: int64, minimum: 1, description: The size of the disk that the version is of.}
+        origin_id: {$ref: "#/components/schemas/OriginId"}
+        document: {$ref: "#/components/schemas/ManifestDigest"}
+        objects:
+          type: array
+          minItems: 1
+          maxItems: 65
+          description: The document and every layer it names, each with its newest copy at the origin.
+          items: {$ref: "#/components/schemas/DiskVersionObject"}
     NodeDiscardRunAnswer:
       type: object
       additionalProperties: false
@@ -6021,6 +6750,17 @@ components:
           oneOf:
             - {$ref: "#/components/schemas/NodeRunFence"}
             - {type: "null"}
+    NodeKeptVersions:
+      type: object
+      additionalProperties: false
+      required: [data_disk, root]
+      description: >-
+        What the sandbox keeps disk versions of; absent where it keeps none. No checkpoint holds
+        such a data disk and no other node has the versions, so a caller refuses by it what
+        would leave them behind.
+      properties:
+        data_disk: {type: boolean, description: "Its data disk keeps versions. The record's mounts name no data disk."}
+        root: {type: boolean, description: "Versions may hold its root."}
     NodeLiveFs:
       type: object
       additionalProperties: false
@@ -6147,6 +6887,8 @@ components:
         fs: {$ref: "#/components/schemas/NodeMountEphemeralFs"}
         owner: {type: string, pattern: "^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}$"}
         mode: {type: integer, format: int64, minimum: 0, maximum: 4095}
+        keeps_versions: {type: boolean, description: "An ephemeral disk that keeps disk versions: no capture leaves it out."}
+        from_version: {$ref: "#/components/schemas/DiskVersionId"}
         access: {$ref: "#/components/schemas/NodeMountAccess"}
         subpath: {type: string, minLength: 1, maxLength: 512}
         secret_ref: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", x-agentrun-secret: false}
@@ -6892,6 +7634,7 @@ components:
           type: array
           maxItems: 64
           items: {$ref: "#/components/schemas/NodeMountDeclaration"}
+        kept_versions: {$ref: "#/components/schemas/NodeKeptVersions"}
         live_fs: {$ref: "#/components/schemas/NodeLiveFs"}
         toolkit_mounts:
           type: array
@@ -7821,6 +8564,11 @@ components:
         vcpus: {type: integer, format: int32, minimum: 1}
         mem_mib: {type: integer, format: int64, minimum: 1}
         disk_mib: {type: integer, format: int64, minimum: 1}
+        scratch_mib:
+          type: integer
+          format: int64
+          minimum: 1
+          description: What the scratch disks are charged beside the root's disk, each rounded up to whole GiB. Absent where the sandbox has none.
     RestartApplicationRequest:
       type: object
       additionalProperties: false
@@ -8284,6 +9032,27 @@ components:
       properties:
         caller: {$ref: "#/components/schemas/NodeInstanceKey"}
         commit: {$ref: "#/components/schemas/ArchiveCommitRequest"}
+    StoreDiskVersionCommit:
+      type: object
+      additionalProperties: false
+      required: [caller, commit]
+      properties:
+        caller: {$ref: "#/components/schemas/NodeInstanceKey"}
+        commit: {$ref: "#/components/schemas/DiskVersionCommitRequest"}
+    StoreDiskVersionReport:
+      type: object
+      additionalProperties: false
+      required: [caller, report]
+      properties:
+        caller: {$ref: "#/components/schemas/NodeInstanceKey"}
+        report: {$ref: "#/components/schemas/DiskVersionReport"}
+    StoreDiskVersionRoster:
+      type: object
+      additionalProperties: false
+      required: [caller, roster]
+      properties:
+        caller: {$ref: "#/components/schemas/NodeInstanceKey"}
+        roster: {$ref: "#/components/schemas/DiskVersionRoster"}
     StoreDistributedTemplates:
       type: object
       additionalProperties: false
@@ -8920,6 +9689,10 @@ components:
         rootfs: {$ref: "#/components/schemas/RootfsRealizations"}
         virt: {$ref: "#/components/schemas/TenantVirt"}
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
+        data_disk_gib_max: {type: integer, format: int64, minimum: 0, description: "The most GiB that the data disk of a sandbox and the space of its disk versions take together; 0 lets the tenant have neither. Absent: 64."}
+        disk_version_keep_last_count: {type: integer, format: int64, minimum: 0, maximum: 4294967295, description: "The newest this many disk versions stay, where a create's rules name neither a count nor a time; 0 fills in none. Absent: 100."}
+        durable_disk_version_gib_max: {type: integer, format: int64, minimum: 0, description: "The most GiB that the distinct objects of the tenant's durable disk versions take at the origin; 0 lets the tenant have none. Absent: 1024."}
+        durable_disk_version_max: {type: integer, format: int64, minimum: 0, description: "The most durable disk versions of the tenant; 0 lets it have none. Absent: 10000."}
         config_revision:
           description: The operator's version of the tenant's settings. The store refuses a lower one, and other settings under the same one. Absent, the last write wins within one `auth_epoch`.
           type: integer

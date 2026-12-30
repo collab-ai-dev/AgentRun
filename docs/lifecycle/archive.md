@@ -121,6 +121,9 @@ checkpoint of a paused sandbox whose archive target is `none`, which ends the sa
 `end_reason: disk_pressure` ([node/disks/roots.md](../node/disks/roots.md#accounting-by-filesystem)). A tenant's read
 of such a sandbox answers `410 gone` while the ended row lasts, then `404`, as for any sandbox its node ended ([contracts/errors.md](../contracts/errors.md#rules)).
 
+A sandbox that keeps disk versions pauses with no archive, so on a managed node each of its pauses is one that the
+guard may end, and its disk versions end with it. Only a `durable` disk version outlives that.
+
 A standalone node deletes no checkpoint: its tenant lists its checkpoints as snapshots and deletes them itself. At critical
 pressure a standalone node evicts refetchable bytes, refuses every admission that adds bytes (`disk_full`), and reports its
 pressure; nothing it holds as a paused sandbox goes.

@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_chains::names::{hold_of_checkpoint, next_writer_name, sealed_name};
-use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, Writer, ensure_parent_index};
+use agentrun_chains::{
+    Cut, Drive, DriveUpdater, Served, Settled, VmDir, Writer, ensure_parent_index, not_taken,
+    served_by_process, settle,
+};
 use agentrun_cow::{DirtySet, DirtySlot, DriveUpdate};
 use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::OperationId;
@@ -24,8 +27,9 @@ use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_weight;
 use agentrun_vmm_driver::timeouts::{RESIZE_POLL, UNPLUG_STALL};
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, DriverError, MemoryForm,
-    ResizeRequest, Resized, Result, RootCut, Round, RoundRequest,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, CutBase, DiskCut,
+    DiskCutRequest, DriverError, MemoryForm, ResizeRequest, Resized, Result, RootCut, Round,
+    RoundRequest,
 };
 use agentrun_vmm_ir::{DriveRole, DriveSlot, HostPath, MemoryState, VmDescription, WrittenPages};
 
@@ -56,6 +60,15 @@ pub const MEMORY_WRITER: &str = "memory.cow";
 /// The step a memory resize plugs or unplugs.
 pub const MEMORY_STEP_MIB: u64 = 128;
 
+/// How long the node waits for the answer to a drive update of a running guest. The VMM waits
+/// 150 ms at most for the drive's own requests and then for its queues to join; this is more
+/// than both, so a slow answer still comes as an answer.
+pub const DRIVE_UPDATE_BOUND: Duration = Duration::from_secs(15);
+
+/// How long the node waits for the VMM to say that an earlier drive update ended, after a wait
+/// for its answer ran out: until then nobody can say which file the drive serves.
+pub const DRIVE_SERVED_BOUND: Duration = Duration::from_secs(30);
+
 /// A drive update the VMM applies: `PATCH /drives/{id}` naming the writer itself (a seal) or a
 /// child made over it (a switch).
 struct ApiDriveUpdater {
@@ -66,9 +79,29 @@ struct ApiDriveUpdater {
     /// The host that gives a new writer to the VMM's account.
     host: Arc<dyn VmmHost>,
     account: Option<VmmAccount>,
+    /// The VMM's process, whose open files say which writer it serves.
+    pid: u32,
 }
 
 impl DriveUpdater for ApiDriveUpdater {
+    fn serves(&mut self, file: &Path) -> Served {
+        // The VMM works on one request at a time: once it answers this one, an earlier update
+        // of the drive has ended, and its open files say where that left it.
+        let answered = self
+            .api
+            .call(
+                &ApiCall::GetInstanceInfo,
+                &[],
+                self.bound.max(DRIVE_SERVED_BOUND),
+            )
+            .is_ok();
+        match served_by_process(self.pid, file) {
+            Served::NoProcess => Served::NoProcess,
+            served if answered => served,
+            _ => Served::Unknown,
+        }
+    }
+
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
         let path = match update {
             DriveUpdate::Seal => self.own_path.clone(),
@@ -96,7 +129,7 @@ impl DriveUpdater for ApiDriveUpdater {
             rate_limiter: None,
         });
         self.api
-            .call(&call, &[], self.bound)
+            .call(&call, &[], self.bound.max(DRIVE_UPDATE_BOUND))
             .map(drop)
             .map_err(BoxError::new)
     }
@@ -115,6 +148,7 @@ impl DeltaDrive {
         bound: Duration,
         host: &Arc<dyn VmmHost>,
         account: Option<VmmAccount>,
+        pid: u32,
     ) -> ApiDriveUpdater {
         ApiDriveUpdater {
             api,
@@ -123,6 +157,7 @@ impl DeltaDrive {
             bound,
             host: Arc::clone(host),
             account,
+            pid,
         }
     }
 
@@ -150,6 +185,47 @@ fn delta_drives(inner: &VmInner, description: &VmDescription) -> Vec<DeltaDrive>
             })
         })
         .collect()
+}
+
+/// Shares with the VMM's group every file of `drive`'s chain directory that is not a writer: at
+/// a cut the engine stands again on the files that the chain's names give, and the folds and the
+/// index that the node placed there while the guest ran are its own, which no VMM may read.
+/// A file that cannot be shared is logged; the cut then adds a layer and goes on.
+fn share_chain_files(host: &Arc<dyn VmmHost>, inner: &VmInner, drive: &DeltaDrive) {
+    let dir = drive.chain_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let writer = fs::canonicalize(drive.drive.link()).ok();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if regular
+            && Some(&path) != writer.as_ref()
+            && let Err(error) = host.share(&path)
+        {
+            tracing::warn!(
+                backend_id = %inner.backend_id,
+                path = %path.display(),
+                %error,
+                "a file of a drive's chain was not shared with the VMM; its cut adds a layer to the engine's chain"
+            );
+        }
+    }
+}
+
+/// Logs the files of `drive`'s chain that the VMM's engine did not take at a cut.
+fn note_taken(inner: &VmInner, drive: &DeltaDrive) {
+    if let Ok(Some(missing)) = not_taken(&drive.drive, inner.process.pid())
+        && !missing.is_empty()
+    {
+        tracing::warn!(
+            backend_id = %inner.backend_id,
+            drive = drive.slot.index,
+            ?missing,
+            "the VMM's engine did not take the files that the chain names after a cut; it reads its old list"
+        );
+    }
 }
 
 fn is_delta(path: &Path) -> bool {
@@ -386,6 +462,7 @@ impl FirecrackerDriver {
         // Where the VMM reaches the files it writes, refused before anything changes where the
         // checkpoint is on another filesystem.
         let staging = staging_dir(inner.delta_dir.as_deref(), request.dir, operation)?;
+        self.settle_drives(inner, &state.manifest.spec, operation)?;
         if state.rounds.unsettled {
             self.settle_rounds(inner, &mut state, operation)?;
         }
@@ -550,13 +627,32 @@ impl FirecrackerDriver {
                 self.config.timeouts.control,
                 &self.host,
                 inner.account,
+                inner.process.pid(),
             );
             let result = match form {
                 CaptureForm::Resumes => {
+                    // The engine stands on the files that the chain's names give only where the
+                    // parent's index names them: it is built again where the capture before this
+                    // one left folds in the VM's directory.
+                    if let Err(error) = ensure_parent_index(&drive.drive) {
+                        tracing::warn!(
+                            backend_id = %inner.backend_id,
+                            drive = drive.slot.index,
+                            %error,
+                            "a drive's parent index was not built; its cut adds a layer to the engine's chain"
+                        );
+                    }
+                    // After the index: one that was built just now is a new file, which the
+                    // VMM's group has to read as well.
+                    share_chain_files(&self.host, inner, drive);
                     // A sealed delta is named for its hold: the checkpoint directory's name.
                     let hold = hold_of_checkpoint(request.dir).unwrap_or_else(|| name.clone());
                     let name = sealed_name(&hold, drive.drive.index(), None);
-                    Cut::run(&drive.drive, &name, false, &mut updater).map(|cut| cut.sealed)
+                    // The next writer has the engine look the chain up again by its names: an
+                    // engine that only adds to its own list is full after 31 cuts.
+                    Cut::run(&drive.drive, &name, true, &mut updater)
+                        .inspect(|_| note_taken(inner, drive))
+                        .map(|cut| cut.sealed)
                 }
                 CaptureForm::Ends | CaptureForm::Held => {
                     match drive.drive.seal_in_place(&mut updater) {
@@ -1085,7 +1181,7 @@ impl FirecrackerDriver {
         for drive in sealed {
             let index = u32::try_from(drive.index).unwrap_or(u32::MAX);
             let child = next_writer_name(&drive.chain_dir, index);
-            Writer::create_child(&drive.chain_dir, &child, &drive.writer, false).map_err(
+            Writer::create_child(&drive.chain_dir, &child, &drive.writer, true).map_err(
                 |error| {
                     chain_error(
                         operation,
@@ -1169,18 +1265,57 @@ impl FirecrackerDriver {
         }
     }
 
+    /// Settles, on each writable chain of the VM, a move to a new writer that a stop of the node
+    /// or a lost answer left open: before every cut and capture, and when the VM is adopted. A
+    /// drive with one writer costs a listing of its directory and no request. A move that
+    /// nobody can tell of refuses the operation and keeps every file.
+    pub(crate) fn settle_drives(
+        &self,
+        inner: &VmInner,
+        description: &VmDescription,
+        operation: &'static str,
+    ) -> Result<()> {
+        for drive in delta_drives(inner, description) {
+            let updater = std::cell::RefCell::new(drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+                inner.process.pid(),
+            ));
+            match settle(&drive.drive, &|file| updater.borrow_mut().serves(file)) {
+                Ok(Settled::Nothing | Settled::NoProcess) => {}
+                Ok(settled) => {
+                    tracing::info!(
+                        backend_id = %inner.backend_id,
+                        drive = drive.slot.index,
+                        ?settled,
+                        "an open move of a drive to a new writer is settled"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(
+                        backend_id = %inner.backend_id,
+                        drive = drive.slot.index,
+                        %error,
+                        "an open move of a drive to a new writer is not settled; its files are kept"
+                    );
+                    return Err(chain_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "settle a drive's move",
+                        error,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Cuts the root's delta while the guest runs.
     pub(crate) fn cut_root_drive(&self, op: OperationId, inner: &VmInner) -> Result<RootCut> {
         let operation = "cut_root";
-        let state = inner.state.lock();
-        if !matches!(state.phase, Phase::Running | Phase::Suspended) {
-            return Err(DriverError::failed(
-                operation,
-                Disposition::NotApplied,
-                format!("the VM is {:?}", state.phase),
-            ));
-        }
-        let description = state.manifest.spec.clone();
+        let description = inner.description();
         let Some(root) = delta_drives(inner, &description)
             .into_iter()
             .find(|drive| drive.slot.role == DriveRole::TemplateDisk)
@@ -1190,24 +1325,193 @@ impl FirecrackerDriver {
                 "the root is not a local delta",
             ));
         };
-        let name = sealed_name(&format!("cut-{op}"), root.drive.index(), None);
-        let mut updater = root.updater(
-            inner.api(),
-            self.config.timeouts.control,
-            &self.host,
-            inner.account,
-        );
-        let cut = Cut::run(&root.drive, &name, false, &mut updater).map_err(|error| {
-            chain_error(operation, Disposition::Indeterminate, "cut the root", error)
-        })?;
-        let path = |name: &str| {
-            HostPath::from_path(&root.chain_dir().join(name))
-                .map_err(|error| DriverError::unsupported(operation, error.to_string()))
+        let request = DiskCutRequest {
+            drive: root.slot.index,
+            sealed: sealed_name(&format!("cut-{op}"), root.drive.index(), None),
         };
+        let cut = self
+            .cut_drives(operation, inner, std::slice::from_ref(&request))?
+            .pop()
+            .ok_or_else(|| {
+                DriverError::failed(operation, Disposition::Indeterminate, "no disk was cut")
+            })?;
         Ok(RootCut {
-            sealed: path(&cut.sealed)?,
-            writer: path(&cut.child)?,
+            sealed: cut.sealed,
+            writer: cut.writer,
         })
+    }
+
+    /// Cuts the disks `cuts` of a running VM, in order. Every disk is checked first: it is a
+    /// local delta, its name is free, and its chain has room for one more file.
+    ///
+    /// Two disks or more are cut under one stop of the vCPUs, so that they are of one moment:
+    /// between two cuts a guest could sync a write to the disk that is cut already and then
+    /// write to the other, and the cuts would have the later write without the earlier. The
+    /// vCPUs run again whatever the cuts answered, and also where the stop itself answered an
+    /// error, since it may have stopped them all the same.
+    pub(crate) fn cut_drives(
+        &self,
+        operation: &'static str,
+        inner: &VmInner,
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
+        // The VM's state is held for the whole cut: no other operation of the VM runs beside it.
+        let mut state = inner.state.lock();
+        if !matches!(state.phase, Phase::Running | Phase::Suspended) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!("the VM is {:?}", state.phase),
+            ));
+        }
+        let description = state.manifest.spec.clone();
+        self.settle_drives(inner, &description, operation)?;
+        let drives = delta_drives(inner, &description);
+        let mut chosen = Vec::with_capacity(cuts.len());
+        for (place, cut) in cuts.iter().enumerate() {
+            let Some(drive) = drives.iter().find(|drive| drive.slot.index == cut.drive) else {
+                return Err(DriverError::unsupported(
+                    operation,
+                    format!("drive {} is not a local delta", cut.drive),
+                ));
+            };
+            let taken = cuts[..place]
+                .iter()
+                .any(|earlier| earlier.drive == cut.drive || earlier.sealed == cut.sealed);
+            if taken || fs::symlink_metadata(drive.chain_dir().join(&cut.sealed)).is_ok() {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::NotApplied,
+                    format!("the sealed name {} was used before", cut.sealed),
+                ));
+            }
+            if let Err(error) = ensure_parent_index(&drive.drive) {
+                tracing::warn!(
+                    backend_id = %inner.backend_id,
+                    drive = cut.drive,
+                    %error,
+                    "a drive's parent index was not built; its cut adds a layer to the engine's chain"
+                );
+            }
+            // After the index: one that was built just now is a new file, which the VMM's
+            // group has to read as well.
+            share_chain_files(&self.host, inner, drive);
+            drive
+                .drive
+                .chain()
+                .and_then(|chain| chain.check_room_for_cut())
+                .map_err(|error| {
+                    chain_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "check a drive's chain",
+                        error,
+                    )
+                })?;
+            chosen.push(drive);
+        }
+        // One disk needs no stop: the VMM seals it between two requests of the guest.
+        let stops = chosen.len() > 1 && state.phase == Phase::Running;
+        if !stops {
+            return self.cut_chosen(operation, inner, chosen, cuts);
+        }
+        let stopped_at = std::time::Instant::now();
+        let stopped = self.pause(inner, operation);
+        let done = match &stopped {
+            Ok(()) => self.cut_chosen(operation, inner, chosen, cuts),
+            Err(_) => Ok(Vec::new()),
+        };
+        let resumed = agentrun_vmm_driver::resume_after_stop(|| self.resume(inner, operation));
+        let stop = stopped_at.elapsed();
+        match resumed {
+            Ok(tries) => tracing::debug!(
+                backend_id = %inner.backend_id,
+                disks = cuts.len(),
+                stop_us = u64::try_from(stop.as_micros()).unwrap_or(u64::MAX),
+                tries,
+                "the vCPUs were stopped for a cut of several disks"
+            ),
+            Err(error) => {
+                // The guest stays stopped; the phase says so, and a resume of the VM starts it.
+                state.phase = Phase::Suspended;
+                tracing::error!(
+                    backend_id = %inner.backend_id,
+                    %error,
+                    "the vCPUs were not resumed after a cut of several disks"
+                );
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Indeterminate,
+                    format!("the vCPUs were not resumed after the cut: {error}"),
+                ));
+            }
+        }
+        stopped?;
+        done
+    }
+
+    /// Cuts each of `chosen`, which were checked, in order.
+    fn cut_chosen(
+        &self,
+        operation: &'static str,
+        inner: &VmInner,
+        chosen: Vec<&DeltaDrive>,
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
+        let mut done = Vec::with_capacity(cuts.len());
+        for (place, (drive, request)) in chosen.into_iter().zip(cuts).enumerate() {
+            let mut updater = drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+                inner.process.pid(),
+            );
+            let cut =
+                Cut::run(&drive.drive, &request.sealed, true, &mut updater).map_err(|error| {
+                    // An update that the VMM refused was taken back, and the drive serves its
+                    // writer: where no disk was cut before it, nothing happened at all.
+                    let taken_back = matches!(
+                        error,
+                        agentrun_chains::ChainError::Update { .. }
+                            | agentrun_chains::ChainError::NotSealed { .. }
+                    );
+                    let disposition = if place == 0 && taken_back {
+                        Disposition::NotApplied
+                    } else {
+                        Disposition::Indeterminate
+                    };
+                    chain_error(operation, disposition, "cut a drive", error)
+                })?;
+            note_taken(inner, drive);
+            let path = |name: &str| {
+                HostPath::from_path(&drive.chain_dir().join(name))
+                    .map_err(|error| DriverError::unsupported(operation, error.to_string()))
+            };
+            let chain = drive.drive.chain().map_err(|error| {
+                chain_error(
+                    operation,
+                    Disposition::Indeterminate,
+                    "read a cut drive's chain",
+                    error,
+                )
+            })?;
+            let base = match chain.base() {
+                (agentrun_cow::delta::ParentKind::RawFile, name) => CutBase::File(path(name)?),
+                (_, name) => CutBase::Device(name.to_owned()),
+            };
+            done.push(DiskCut {
+                drive: request.drive,
+                sealed: path(&cut.sealed)?,
+                writer: path(&cut.child)?,
+                size_bytes: chain.size(),
+                base,
+                // The driver shares the node's files with the VMM and builds the parent's index
+                // before each cut, so the engine stands on a fold at the cut after it.
+                takes_folds: true,
+            });
+        }
+        Ok(done)
     }
 
     /// Builds each writer's parent index again where it no longer names the files its names

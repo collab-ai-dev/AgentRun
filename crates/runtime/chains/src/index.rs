@@ -12,7 +12,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::chain_index::OWNER_ZERO;
-use agentrun_cow::delta::{Ownership, OwnershipMap};
+use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap};
 use agentrun_cow::file::load_sealed_map;
 use agentrun_cow::{ChainIndex, PositionalIo};
 use snafu::{ResultExt, ensure};
@@ -37,22 +37,33 @@ impl Owners {
         let mut bytes = vec![0u8; blocks as usize];
         // Oldest first, so each newer owner overwrites the older ones.
         for (k, map) in maps.iter().enumerate().rev() {
-            ensure!(
-                map.blocks() == blocks,
-                RefusedSnafu {
-                    reason: "the maps of one chain differ in size",
-                }
-            );
-            for (block, ownership) in map.owned() {
-                bytes[block as usize] = match ownership {
-                    Ownership::Zero => OWNER_ZERO,
-                    _ => (k + 1) as u8,
-                };
-            }
+            cover(&mut bytes, k, map)?;
         }
         Ok(Owners {
             bytes,
             count: maps.len() as u8,
+        })
+    }
+
+    /// The owners of `chain`, from the map of each of its sealed deltas: one map at a time is in
+    /// memory.
+    pub fn of_chain(chain: &DiskChain) -> Result<Self> {
+        let sealed = chain.sealed();
+        let mut bytes = vec![0u8; chain.size().div_ceil(BLOCK) as usize];
+        ensure!(
+            sealed.len() < usize::from(OWNER_ZERO),
+            RefusedSnafu {
+                reason: "a chain of more files than an owner byte can name",
+            }
+        );
+        // Oldest first, so each newer owner overwrites the older ones.
+        for (k, delta) in sealed.iter().enumerate().rev() {
+            let map = sealed_map(&chain.dir().join(&delta.name))?;
+            cover(&mut bytes, k, &map)?;
+        }
+        Ok(Owners {
+            bytes,
+            count: sealed.len() as u8,
         })
     }
 
@@ -111,6 +122,23 @@ impl Owners {
     }
 }
 
+/// Puts what `map`, the map of the file at position `k`, newest first, owns over `bytes`.
+fn cover(bytes: &mut [u8], k: usize, map: &OwnershipMap) -> Result<()> {
+    ensure!(
+        map.blocks() as usize == bytes.len(),
+        RefusedSnafu {
+            reason: "the maps of one chain differ in size",
+        }
+    );
+    for (block, ownership) in map.owned() {
+        bytes[block as usize] = match ownership {
+            Ownership::Zero => OWNER_ZERO,
+            _ => (k + 1) as u8,
+        };
+    }
+    Ok(())
+}
+
 /// Reads and checks the index `<name>.index` in `dir`: every owner page.
 pub fn read_index(dir: &Path, name: &str) -> Result<(Vec<u64>, Owners)> {
     let path = dir.join(index_name(name));
@@ -135,6 +163,33 @@ pub fn index_matches(chain: &DiskChain) -> bool {
     read_index(chain.dir(), &head.name).is_ok_and(|(inodes, owners)| {
         inodes == chain.inodes() && owners.bytes.len() as u64 == chain.size().div_ceil(4096)
     })
+}
+
+/// Whether `<head>.index` beside `chain`'s head names the chain: read from its first page and
+/// its length alone, whatever the size of the disk. That is all that can be wrong with an index
+/// that is there, since one is written under another name and renamed when it is whole; the
+/// sum of an owner page is checked by whoever loads the page.
+pub fn index_fits(chain: &DiskChain) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Some(head) = chain.head() else {
+        return false;
+    };
+    let path = chain.dir().join(index_name(&head.name));
+    let Ok(file) = fs::File::open(&path) else {
+        return false;
+    };
+    let mut page = [0u8; agentrun_cow::chain_index::INDEX_PAGE as usize];
+    if file.read_exact_at(&mut page, 0).is_err() {
+        return false;
+    }
+    let Ok(header) = agentrun_cow::chain_index::IndexHeader::decode(&page) else {
+        return false;
+    };
+    header.size() == chain.size()
+        && header.inodes() == chain.inodes()
+        && file
+            .metadata()
+            .is_ok_and(|meta| meta.len() == header.layout().file_length)
 }
 
 /// The map of each sealed delta of `chain`, newest first.
@@ -175,19 +230,37 @@ pub fn build_owners(chain: &DiskChain, index_dir: &Path) -> Result<Owners> {
         let inodes: Vec<u64> = sealed[1..].iter().map(|s| s.inode).collect();
         if let Ok((named, owners)) = read_index(index_dir, &below.name)
             && named == inodes
-            && owners.bytes.len() as u64 == chain.size().div_ceil(4096)
+            && owners.bytes.len() as u64 == chain.size().div_ceil(BLOCK)
         {
             let head = sealed_map(&chain.dir().join(&sealed[0].name))?;
             return owners.extend(&head);
         }
     }
-    Owners::from_maps(&maps(chain)?)
+    Owners::of_chain(chain)
 }
 
 /// Writes `<head>.index` into `dir` for a chain of `size` bytes whose sealed deltas have
 /// `inodes` (newest first): whole under a temporary name, owner pages first and header last,
 /// then renamed in place.
 pub fn write_index(
+    dir: &Path,
+    head: &str,
+    size: u64,
+    inodes: &[u64],
+    owners: &Owners,
+) -> Result<PathBuf> {
+    let staged = stage_index(dir, head, size, inodes, owners)?;
+    let to = dir.join(index_name(head));
+    rename(&staged, &to).inspect_err(|_| {
+        let _ = remove_name(&staged);
+    })?;
+    Ok(to)
+}
+
+/// Writes the index that [`write_index`] writes whole under a temporary name in `dir` and leaves
+/// it there: the caller renames it to its place, in another directory of the same filesystem
+/// where it likes.
+pub(crate) fn stage_index(
     dir: &Path,
     head: &str,
     size: u64,
@@ -201,8 +274,7 @@ pub fn write_index(
         }
     );
     let bytes = ChainIndex::encode(size, inodes, &owners.bytes).context(FormatSnafu)?;
-    let name = index_name(head);
-    let staged = dir.join(temporary_name(&name, "index"));
+    let staged = dir.join(temporary_name(&index_name(head), "index"));
     let result = (|| {
         let file = File::options()
             .write(true)
@@ -226,13 +298,12 @@ pub fn write_index(
         file.write_all_at(&bytes[..header], 0).context(IoSnafu {
             op: "write a chain index header",
             path: &staged,
-        })?;
-        rename(&staged, &dir.join(&name))
+        })
     })();
     if result.is_err() {
         let _ = remove_name(&staged);
     }
-    result.map(|()| dir.join(name))
+    result.map(|()| staged)
 }
 
 /// Writes the 4096-byte pages of `bytes` at `offset` that are not all zero; the others stay
@@ -249,7 +320,7 @@ fn write_sparse(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
 /// Writes `chain`'s index beside its head unless one that names the chain is there already;
 /// returns whether it wrote one.
 pub fn ensure_index(chain: &DiskChain) -> Result<bool> {
-    if index_matches(chain) {
+    if index_fits(chain) {
         return Ok(false);
     }
     let owners = build_owners(chain, chain.dir())?;

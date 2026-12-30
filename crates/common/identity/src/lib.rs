@@ -14,6 +14,7 @@ mod artifact;
 pub mod base36;
 mod counters;
 mod digest;
+mod disk_version;
 mod error;
 mod hash;
 pub mod link;
@@ -31,6 +32,7 @@ pub use counters::{
 pub use digest::{
     ChainIdentity, ContentDigest, DigestRoute, ObjectDigest, SemanticDigest, canon, request_digest,
 };
+pub use disk_version::{DISK_VERSION_ID_LEN, DiskVersionId};
 pub use error::{IdentityError, Refusal, Result};
 pub use hash::{SharedHash, follow_on, keep, v7, v8};
 pub use mount::{MountSessionId, MountSessionKind, ProviderSession};

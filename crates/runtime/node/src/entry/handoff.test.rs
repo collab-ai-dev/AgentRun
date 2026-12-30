@@ -355,6 +355,48 @@ fn a_paused_handoff_that_does_not_commit_stays_paused() {
 }
 
 #[test]
+fn a_paused_sandbox_that_kept_its_scratch_disks_is_not_moved_or_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(crate::subsystems::TemplateHooks::default(), adapter as _);
+    let id = crate::testing::sandbox();
+    let options = crate::testing::mounted(vec![crate::testing::scratch_disk("cache")]);
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    let engine = node.engine();
+    let pause = |archived: bool| crate::PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived,
+    };
+    // A pause to memory that stays here keeps the disks.
+    engine.pause(id, pause(false)).unwrap();
+    assert_eq!(state(&node, id), NodeState::Paused);
+    // Its checkpoint restores here alone: a move and an archive would leave the disks behind.
+    let moved = engine.handoff_pause(id, mutation(), record(false));
+    assert!(
+        matches!(moved, Err(crate::EngineError::Unsupported { .. })),
+        "{moved:?}"
+    );
+    let archived = engine.pause(id, pause(true));
+    assert!(
+        matches!(archived, Err(crate::EngineError::Unsupported { .. })),
+        "{archived:?}"
+    );
+    // Nothing was written down: the sandbox is paused as before, and resumes with its disk.
+    assert_eq!(state(&node, id), NodeState::Paused);
+    assert!(told(&node).is_empty());
+    assert_eq!(
+        engine.resume(id, mutation()).unwrap().state(),
+        NodeState::Running
+    );
+}
+
+#[test]
 fn a_kill_ends_a_held_vm() {
     let node = FakeNode::new();
     let id = node.create();

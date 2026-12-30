@@ -47,6 +47,7 @@ mod restore;
 mod settings;
 pub mod subsystems;
 mod usage_series;
+pub mod versions;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
 pub use background::{Background, MEMORY_SAMPLE_PERIOD, parse_meminfo};
@@ -59,11 +60,16 @@ pub use engine::{
     PlacedCreate, ProbeState, RecoveryGate, RestorePlace, RoomStanding, RootfsSection, RowTally,
     SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount, StockView,
     TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
-    random_bytes,
+    random_bytes, scratch_mib_of,
 };
 pub use entry::claims;
+pub use entry::disk_versions::{
+    AmendVersion, IDLE_STORE, TakeTurn, TakeTurns, TakeVersion, VersionPage, VersionView,
+    WRITE_BACK_BOUND,
+};
 pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
 pub use entry::pushed_tools;
+pub use entry::version_imports::{DurableObject, DurableVersion, VersionImport};
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
     CancelOutcome, CarriedFile, Command, CondemnationMode, CondemnedObject, CreateOutcome,
@@ -79,7 +85,8 @@ pub use entry::{
     TemplateIdentity, TemplatePull, TemplateRegistration, WarmBuildRequest, WarmFailure,
     WarmKillOutcome, WarmProbeReport, WarmProfile, accepts, check_template_name,
     configured_registrations, hold_registered_files, is_stock, restate_bindings, row_diagnostics,
-    row_live_mounts, row_network, row_toolkits, standing_bindings, standing_slots,
+    row_kept_versions, row_live_mounts, row_network, row_toolkits, standing_bindings,
+    standing_slots,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,
@@ -106,7 +113,8 @@ pub use kp::{Crash, Point};
 pub use metrics::{
     CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed, FactPlane, METRICS,
     NodePhases, OperationLabel, PHASES, PhaseLabel, PolicyReadSource, ReplicaOutcome, ReportKind,
-    RosterWrite, RowState, StartupFillState, TemplateTargetState, Timeline, timeline,
+    RosterWrite, RowState, StartupFillState, TemplateTargetState, Timeline, VersionDropLabel,
+    timeline,
 };
 pub use placement::TicketRequest;
 pub use recovery::finish::FinishReport;

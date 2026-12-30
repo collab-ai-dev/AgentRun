@@ -12,7 +12,7 @@ use agentrun_cp_placement::nodes::NodeList;
 use agentrun_cp_placement::planner::{Start, StartAnswer};
 use agentrun_domain::NodeCapability;
 use agentrun_error::PublicCode;
-use agentrun_identity::{ArtifactId, InstanceId, OperationId};
+use agentrun_identity::{ArtifactId, InstanceId, NodeId, OperationId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::models::template_platform;
 use agentrun_scheduling::{
@@ -43,7 +43,10 @@ impl Room {
         Room {
             vcpus: resources.vcpus,
             mem_mib: resources.mem_mib,
-            disk_mib: resources.disk_mib,
+            // What the sandbox takes of a node's disk: its root, and the scratch disks beside it.
+            disk_mib: resources
+                .disk_mib
+                .saturating_add(resources.scratch_mib.unwrap_or(0)),
         }
     }
 
@@ -198,6 +201,12 @@ pub struct Needs {
     pub mounts: Vec<MountDemand>,
     /// What its network needs of a node.
     pub network: Vec<String>,
+    /// Whether a disk of it keeps versions: only a node whose backend cuts a running disk
+    /// takes it.
+    pub versions: bool,
+    /// The one node that can take it: the node that holds the disk version a disk of it
+    /// begins as.
+    pub node: Option<NodeId>,
     /// The memory it restores; none for a start that reads none, and for one whose checkpoint
     /// its node resolves.
     pub memory: Option<Memory>,
@@ -234,8 +243,9 @@ impl Needs {
             required_capabilities: (self.backend.map(backend_capability).into_iter())
                 .chain(self.guest)
                 .chain(self.network)
+                .chain((self.versions).then(|| NodeCapability::DiskVersions.to_string()))
                 .collect(),
-            pinned_node: None,
+            pinned_node: self.node,
             cpu_template: Some(memory.cpu_template).filter(|template| !template.is_empty()),
             restore_format: memory.restore_format,
             // A template a node file names is on every node that names it, and no node states it.
@@ -292,6 +302,8 @@ impl Restore<'_> {
             guest: None,
             mounts: mount_demands(self.mounts),
             network: named(self.network),
+            versions: false,
+            node: None,
             memory: self.memory,
         }
         .constraints(Allowed {
@@ -458,6 +470,15 @@ pub fn targets(
         .iter()
         .filter_map(|key| entry_of(view, key).cloned())
         .collect()
+}
+
+/// Whether `node` takes creates now and has room for `request`, as the nodes' reports say. A node
+/// that this replica does not hear has none.
+pub(crate) fn has_room(facts: &NodeList, node: &NodeId, request: &ResourceVector) -> bool {
+    let ask = facts.ask(request);
+    facts
+        .places_of(node)
+        .any(|place| facts.copies(place, &ask).is_some_and(|copies| copies > 0))
 }
 
 /// Refuses a start that no node of the cell takes, before anything is charged for it.

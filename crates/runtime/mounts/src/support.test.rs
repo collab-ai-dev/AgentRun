@@ -18,8 +18,9 @@ fn each_backend_serves_what_its_table_says() {
     let linux = GuestOs::Linux;
     use SourceKind as K;
     assert_eq!(backend_support(&fc, linux, K::Ephemeral), Support::Served);
+    assert_eq!(backend_support(&ch, linux, K::Ephemeral), Support::Served);
     assert!(matches!(
-        backend_support(&ch, linux, K::Ephemeral),
+        backend_support(&ch, GuestOs::Windows, K::Ephemeral),
         Support::Refused(_)
     ));
     assert_eq!(

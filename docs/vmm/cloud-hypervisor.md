@@ -45,7 +45,7 @@ no thread.
 
 | Required features | Desktop features (macOS) |
 |---|---|
-| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input` |
+| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero`, `local_cow_update`, `local_cow_settle_bound`, `no_guest_flush` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input` |
 
 ## The calls the node makes
 
@@ -132,17 +132,33 @@ TAP the jail reuses for the next guest.
 | Queues | One engine per queue over one shared image; ring depth 1 to 128; 128 pending slots per queue (a full set answers `WouldBlock`); requests above 64 MiB refused; a read marks its guest ranges dirty |
 | Submission | Every drain of a virtqueue ends with a dispatch of the engine, even after an error, so accepted requests progress and data, flush and zero requests are admitted in guest order |
 | Engine failure | A ring completion error sets a failed flag and fabricates no completion (the kernel may still hold the buffers); the next pause's metadata sync fails "Local COW I/O failed", so the pause fails ([Pause failure](#pause-failure)) |
-| Update | `PUT vm.local-cow-update {"id": "<drive>", "seal": true}` seals the writer where it is; `{"id": "<drive>", "switch": true, "path": "<child>"}` moves the drive to the child, sealing the writer first if it was written since its seal. Exactly one verb; no descriptor. |
+| Update | `PUT vm.local-cow-update {"id": "<drive>", "seal": true}` seals the writer where it is; `{"id": "<drive>", "switch": true, "path": "<child>"}` moves the drive to the child, sealing the writer first if it was written since its seal. Exactly one verb; no descriptor. `settle_ms` (at most and by default 30,000) bounds the drain of the drive's own requests; a request held for longer refuses the update, and the drive keeps its writer |
 | Update barrier | The VMM thread puts the change in a slot shared by the drive's queues and wakes the parked workers; each engine joins (refused if it holds a request); the engine that completes the count applies the change; the others leave at their next wake. The manager waits at most 10 s for the join, then withdraws the change. |
-| Running cut | A drive of a running guest is paused alone for the update with the block device's own pause: the VMM thread waits for its active requests within upstream's bounds (the pause drains up to 30 s, the update join up to 10 s), syncs metadata and parks its workers, serves the update, and always resumes the drive. The vCPUs never stop. A drain or a join that does not finish within its bound refuses the cut. |
+| Running cut | A drive of a running guest is paused alone for the update with the block device's own pause: the VMM thread waits for its active requests for at most `settle_ms` (upstream's 30 s where the caller names none; the join after it up to 10 s), syncs metadata and parks its workers, serves the update, and always resumes the drive. The vCPUs never stop. A drain or a join that does not finish within its bound refuses the cut. |
 | Descriptor | A drive answers `fd()` and its physical size from its current writer, so after a cut the lock and size name the new writer and the first writer's inode is freed |
 | Device parents | The VMM thread may `ioctl(BLKROGET)`, `BLKGETDISKSEQ` and `BLKGETSIZE64` to check an immutable device parent, also when a cut opens a rebased child |
 | Discard | Discard and write-zeroes are capped at 128 MiB (262144 sectors); a whole-disk trim never holds a queue's thread |
 | Optimal I/O size | `DiskConfig.guest_optimal_io_size` (bytes) overrides the reported optimal I/O size; the node sets half the read-ahead it wants, so a guest kernel does not read ahead 8 MiB on a file-backed disk |
 | Seccomp | VMM thread: `flock`, `fstatfs`, the identity ioctls |
-| Feature | `local_cow_update` (the engine itself is a build feature, not a listed string) |
+| Features | `local_cow_update`, `local_cow_settle_bound` (the engine itself is a build feature, not a listed string) |
 
-The running cut keeps upstream's pause bounds: it waits up to 30 s for the drain and 10 s for the join.
+The node cuts a running guest's disks with `local_cow.settle_wait_ms` (150) as the bound. One disk is cut with no stop of
+the guest. Two are cut between one `vm.pause` and one `vm.resume`, so that they are of one moment
+([node/disks/versions.md](../node/disks/versions.md)).
+
+## No flush for the guest
+
+**Problem.** Nothing on a node outlives a loss of its power: a host that lost it is cleaned whole. A flush of the guest
+therefore reaches an engine that does nothing with it, and costs each sync of the guest one more trip through the queue.
+
+| Item | Specification |
+|---|---|
+| API | `DiskConfig.no_guest_flush: true`: the drive offers neither `VIRTIO_BLK_F_FLUSH` nor the switch of the cache's mode (`VIRTIO_BLK_F_CONFIG_WCE`) |
+| Writes | The drive completes a write as it is. Upstream syncs the image after each write of a guest that took no flush; that stays for a guest that was offered one and did not take it, as the protocol says |
+| Restore | A guest keeps what its kernel acknowledged: a snapshot in which it took the flush goes on with it |
+| Node | Sent for every disk of a Linux guest, read-only ones too, unless `vmm.cloud_hv.guest_flush` is `true` (default `false`). Windows, macOS and Android guests keep the flush. Firecracker offers none by default |
+| In the guest | `/sys/block/vd*/queue/write_cache` reads `write through`; the kernel sends no flush |
+| Feature | `no_guest_flush` |
 
 ## Written pages
 

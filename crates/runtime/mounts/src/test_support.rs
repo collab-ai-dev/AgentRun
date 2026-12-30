@@ -63,6 +63,8 @@ pub(crate) fn scratch(mount: &str, path: &str, size_bytes: u64) -> Declaration {
         mount,
         path,
         Source::Ephemeral(ScratchSpec {
+            keeps_versions: false,
+            from_version: None,
             size_bytes,
             fs: ScratchFs::Ext4,
             owner: None,

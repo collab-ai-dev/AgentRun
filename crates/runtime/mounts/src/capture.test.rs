@@ -228,3 +228,103 @@ fn the_facts_read_each_providers_locality() {
         }]
     );
 }
+
+/// Every kind of capture: a new one does not compile before it has a row here.
+const ALL_KINDS: [CaptureKind; 12] = [
+    CaptureKind::UserPause,
+    CaptureKind::IdlePause,
+    CaptureKind::ExpiryPause,
+    CaptureKind::ReplicaRound,
+    CaptureKind::RunningMove,
+    CaptureKind::PausedMove,
+    CaptureKind::Archive,
+    CaptureKind::TemplatePublication,
+    CaptureKind::Fork,
+    CaptureKind::Snapshot,
+    CaptureKind::DiskPause,
+    CaptureKind::RootTemplate,
+];
+
+/// What a sandbox with a data disk that keeps versions, and one with root versions alone, are
+/// answered for `capture`: (kept to memory on the node, archived).
+fn expected(capture: CaptureKind, data_disk: bool) -> (bool, bool) {
+    // true: refused.
+    match capture {
+        CaptureKind::UserPause | CaptureKind::IdlePause | CaptureKind::ExpiryPause => (false, true),
+        CaptureKind::DiskPause => (data_disk, true),
+        CaptureKind::ReplicaRound
+        | CaptureKind::RunningMove
+        | CaptureKind::PausedMove
+        | CaptureKind::Archive => (true, true),
+        CaptureKind::TemplatePublication | CaptureKind::Fork | CaptureKind::Snapshot => {
+            (data_disk, data_disk)
+        }
+        CaptureKind::RootTemplate => (false, false),
+    }
+}
+
+#[test]
+fn no_capture_loses_a_disk_that_keeps_versions_without_a_refusal() {
+    let data = KeptVersions {
+        data_disk: true,
+        root: false,
+    };
+    let both = KeptVersions {
+        data_disk: true,
+        root: true,
+    };
+    let root = KeptVersions {
+        data_disk: false,
+        root: true,
+    };
+    for capture in ALL_KINDS {
+        // A sandbox that keeps no versions is never refused here.
+        for archives in [false, true] {
+            assert_eq!(
+                versions_verdict(KeptVersions::default(), capture, archives),
+                None
+            );
+        }
+        for (kept, data_disk) in [(data, true), (both, true), (root, false)] {
+            let (local, archived) = expected(capture, data_disk);
+            for (archives, refused) in [(false, local), (true, archived)] {
+                let verdict = versions_verdict(kept, capture, archives);
+                assert_eq!(
+                    verdict.is_some(),
+                    refused,
+                    "{capture:?} of {kept:?}, archived {archives}: {verdict:?}"
+                );
+                // The reason names the data disk where one would be lost.
+                if let Some(reason) = verdict {
+                    let named = if data_disk {
+                        NotCapturableReason::DataDisk
+                    } else {
+                        NotCapturableReason::DiskVersions
+                    };
+                    assert_eq!(reason, named, "{capture:?}");
+                }
+            }
+        }
+    }
+    assert_eq!(NotCapturableReason::DataDisk.as_str(), "data_disk");
+    assert_eq!(NotCapturableReason::DiskVersions.as_str(), "disk_versions");
+    assert!(KEEPS_THE_DISK.contains("node_local"));
+}
+
+#[test]
+fn a_publication_of_the_root_alone_takes_no_live_mount_either() {
+    let facts = [LiveMountFacts {
+        access: MountAccess::ReadOnly,
+        node_local: false,
+    }];
+    assert_eq!(
+        verdict(
+            LiveFsCapture::RemountOnResume,
+            &facts,
+            CaptureKind::RootTemplate
+        ),
+        Verdict::Refused(NotCapturableReason::LiveFsTemplate)
+    );
+    assert!(CaptureKind::RootTemplate.starts_others());
+    assert!(!CaptureKind::DiskPause.starts_others() && !CaptureKind::DiskPause.leaves_node());
+}

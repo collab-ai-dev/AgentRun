@@ -1336,6 +1336,9 @@ components:
         guest_optimal_io_size:
           type: integer
           format: int64
+        no_guest_flush:
+          type: boolean
+          default: false
 
     NetConfig:
       type: object

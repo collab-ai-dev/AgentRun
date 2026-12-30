@@ -17,6 +17,7 @@ pub(crate) mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
 pub(crate) mod disk_settle;
+pub mod disk_versions;
 pub(crate) mod encode;
 pub(crate) mod ended;
 pub(crate) mod environment;
@@ -64,11 +65,17 @@ pub(crate) mod served_hold;
 pub(crate) mod slots;
 pub(crate) mod snapshot;
 mod startup;
+mod stopped_guests;
 mod sweep;
 mod toolkit_flights;
 pub mod toolkits;
 mod touch;
 pub(crate) mod unarchive;
+mod version_clones;
+pub mod version_imports;
+mod version_index;
+mod version_uploads;
+pub(crate) mod versioned;
 pub(crate) mod warm;
 
 use std::collections::BTreeMap;
@@ -140,12 +147,14 @@ pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoi
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart, row_toolkits};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
+pub use versioned::row_kept_versions;
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
     WarmProfile, is_stock,
 };
 
 pub(crate) use kill::{EndRecord, end_run, end_run_as};
+pub(crate) use stopped_guests::StoppedGuests;
 
 use crate::clock::after_secs;
 use crate::engine::{Core, Engine, next_generation};
@@ -360,6 +369,12 @@ impl<D: agentrun_vmm_driver::Driver> Drop for HotWork<'_, D> {
 pub struct StartOptions {
     /// The request's live mounts.
     pub mounts: crate::subsystems::LiveMounts,
+    /// What the start says of disk versions: whether they may have the root, and the rules. A
+    /// data disk that keeps versions is one of the mounts.
+    pub disk_versions: Option<agentrun_domain::DiskVersionsSpec>,
+    /// The version that the data disk begins as, where the origin has it: read by a node that
+    /// has no file of the version.
+    pub durable_version: Option<version_imports::DurableVersion>,
     /// The network the run's egress is admitted under; none admits no native egress.
     pub network: Option<NetworkBinding>,
     /// The environment a take's application restart delivers to the guest.
@@ -462,6 +477,14 @@ pub struct ArchivedLease {
 }
 
 impl StartOptions {
+    /// What the start brought along of `version`, where the origin has it.
+    pub(crate) fn durable_of(
+        &self,
+        version: agentrun_identity::DiskVersionId,
+    ) -> Option<&version_imports::DurableVersion> {
+        (self.durable_version.as_ref()).filter(|durable| durable.version == version)
+    }
+
     /// Whether the start binds nothing beside its request.
     pub fn is_empty(&self) -> bool {
         self.mounts.is_empty()
@@ -473,6 +496,7 @@ impl StartOptions {
             && self.early_kill.is_none()
             && !self.restart_application
             && self.diagnostics.is_none()
+            && self.disk_versions.is_none()
             && self.toolkits.is_empty()
             && self.start.is_none()
             && self.roots == RootSet::default()

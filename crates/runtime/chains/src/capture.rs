@@ -11,8 +11,8 @@ use crate::cut::{Cut, Drive, DriveUpdater};
 use crate::error::{IoSnafu, RefusedSnafu, Result};
 use crate::fold::{Fold, FoldPolicy, fold_window};
 use crate::hold::Hold;
-use crate::index::{Owners, build_owners, index_matches, read_index, write_index};
-use crate::names::{base_name, fold_name, image_name, index_name, sealed_name};
+use crate::index::{Owners, build_owners, index_fits, read_index, stage_index, write_index};
+use crate::names::{fold_name, image_name, index_name, sealed_name};
 use crate::root::{DeltaRoot, VmDir, identity, link_once, remove_name, rename};
 
 /// What a capture left.
@@ -108,18 +108,18 @@ impl Rebase {
 /// (from the index below, else from every map) and renames it in place. Returns whether it
 /// wrote one.
 pub fn ensure_parent_index(drive: &Drive) -> Result<bool> {
-    let chain = drive.chain()?;
-    let Some(parent) = chain.head() else {
+    let Some(parent_chain) = parent_chain(drive)? else {
         return Ok(false);
     };
-    let parent_chain = DiskChain::from_head(drive.vm().path(), &parent.name)?;
-    if index_matches(&parent_chain) {
+    // The first page says whether it fits: this runs under the sandbox's lock at each cut.
+    if index_fits(&parent_chain) {
         return Ok(false);
     }
     let owners = build_owners(&parent_chain, drive.vm().path())?;
+    let parent = parent_chain.head().map(|head| head.name.clone());
     write_index(
         drive.vm().path(),
-        &parent.name,
+        &parent.unwrap_or_default(),
         parent_chain.size(),
         &parent_chain.inodes(),
         &owners,
@@ -128,6 +128,81 @@ pub fn ensure_parent_index(drive: &Drive) -> Result<bool> {
         remove_name(&drive.vm().file(&index_name(&below.name)))?;
     }
     Ok(true)
+}
+
+/// The index of the parent of a drive's writer, written whole beside its place.
+///
+/// The files below a running writer change where a compaction folded them, and the index of its
+/// parent goes with them. The next cut would build it from every map of the chain, under the
+/// sandbox's lock: tens of milliseconds for a chain of many files of a large disk. So whoever
+/// changed the chain builds it here with no lock held, and takes the lock for a rename.
+#[derive(Debug)]
+pub struct ParentIndex {
+    staged: PathBuf,
+    parent: String,
+    /// The file below the parent: nothing reads its index once the parent has one.
+    below: Option<String>,
+    inodes: Vec<u64>,
+}
+
+impl ParentIndex {
+    /// Builds the index of the parent of `drive`'s writer in `merging`, a directory of the
+    /// filesystem of the VM's. `None` where the one in its place fits, and where the writer
+    /// stands on no sealed file. No lock is needed: a chain that changes while it is read gives
+    /// an index that [`ParentIndex::place`] leaves out, or an error that means no more.
+    pub fn stage(drive: &Drive, merging: &Path) -> Result<Option<Self>> {
+        let Some(chain) = parent_chain(drive)? else {
+            return Ok(None);
+        };
+        let Some(parent) = chain.head().filter(|_| !index_fits(&chain)) else {
+            return Ok(None);
+        };
+        let owners = build_owners(&chain, drive.vm().path())?;
+        let inodes = chain.inodes();
+        let staged = stage_index(merging, &parent.name, chain.size(), &inodes, &owners)?;
+        Ok(Some(ParentIndex {
+            staged,
+            parent: parent.name.clone(),
+            below: chain.sealed().get(1).map(|below| below.name.clone()),
+            inodes,
+        }))
+    }
+
+    /// Puts the index in its place where `drive`'s writer still stands on the very files that it
+    /// names, and answers whether it did; removes it otherwise. The caller holds the sandbox's
+    /// lock.
+    pub fn place(self, drive: &Drive) -> Result<bool> {
+        let placed = parent_chain(drive).and_then(|chain| {
+            let same = chain.is_some_and(|chain| {
+                chain.head().is_some_and(|head| head.name == self.parent)
+                    && chain.inodes() == self.inodes
+            });
+            if same {
+                rename(&self.staged, &drive.vm().file(&index_name(&self.parent)))?;
+                if let Some(below) = &self.below {
+                    remove_name(&drive.vm().file(&index_name(below)))?;
+                }
+            }
+            Ok(same)
+        });
+        if !matches!(placed, Ok(true)) {
+            self.remove();
+        }
+        placed
+    }
+
+    /// Removes the index: nobody can use it any more.
+    pub fn remove(&self) {
+        let _ = remove_name(&self.staged);
+    }
+}
+
+/// The chain below the writer of `drive`; `None` where it stands on no sealed file.
+fn parent_chain(drive: &Drive) -> Result<Option<DiskChain>> {
+    let chain = drive.chain()?;
+    (chain.head())
+        .map(|parent| DiskChain::from_head(drive.vm().path(), &parent.name))
+        .transpose()
 }
 
 /// Folds the hold's chain `head` heads by `policy`, keeping `owners` in step, and writes the
@@ -236,7 +311,7 @@ pub fn capture_paused(
 /// `drive-<i>.img`, keeping its mode: a hard link of the file the base names, or across disks a
 /// copy, counted.
 pub fn link_base_into(vm: &VmDir, drive: u32, checkpoint: &Path) -> Result<(PathBuf, LinkOutcome)> {
-    let base = vm.file(&base_name(drive));
+    let base = crate::cut::base_link(vm, drive);
     let source = std::fs::canonicalize(&base).context(IoSnafu {
         op: "resolve the base",
         path: &base,

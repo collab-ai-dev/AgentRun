@@ -691,24 +691,53 @@ impl CreateBoundary {
     /// The profile of `tenant` whose stock can serve the create: one that resolves to the same
     /// start, the one written as the create is before any other. None where the create refuses
     /// warm delivery, asks a resizable boot, restores a named snapshot, binds a mount no take
-    /// carries, or sets an environment that stock would show to less than a create of its own.
+    /// carries, names a data disk or disk versions, or sets an environment that stock would
+    /// show to less than a create of its own.
     pub(super) fn covering_profile(
         &self,
         tenant: TenantId,
         request: &public::CreateSandboxRequest,
         start: &Start,
     ) -> Option<Arc<ResolvedProfile>> {
-        if request
-            .delivery
+        // Each field is named: a new one does not compile until somebody decides whether stock,
+        // which was built without it, can serve a create that names it.
+        let public::CreateSandboxRequest {
+            source,
+            delivery,
+            mounts,
+            // Stock has no disk that keeps versions, and none can be laid under a guest that
+            // runs.
+            data_disk,
+            disk_versions,
+            // Read by `environment_fits_stock`.
+            env: _,
+            restart_application: _,
+            // The take carries them to the node, which applies them to the sandbox it hands out.
+            lifecycle: _,
+            class: _,
+            limits: _,
+            network: _,
+            labels: _,
+            timeout_secs: _,
+            live_fs: _,
+            toolkits: _,
+            exports: _,
+            diagnostics: _,
+            memory_guard: _,
+            source_policy: _,
+        } = request;
+        if delivery
             .as_ref()
             .and_then(|delivery| delivery.warm)
             .is_some_and(|warm| warm == public::delivery::Warm::Never)
-            || !stock_carries(request.mounts.as_deref())
+            || data_disk.is_some()
+            || disk_versions.is_some()
+            || !stock_carries(mounts.as_deref())
             || !environment_fits_stock(request, &start.start)
         {
             return None;
         }
-        if let public::CreateSource::BootSource(boot) = &request.source
+        if let public::CreateSource::BootSource(boot) = source
             && (boot.vcpus_resize.is_some() || boot.mem_resize.is_some())
         {
             return None;
@@ -1272,6 +1301,7 @@ impl CreateBoundary {
                 vcpus: start.vcpus,
                 mem_mib: start.mem_mib,
                 disk_mib: start.disk_mib.max(1),
+                scratch_mib: None,
             },
             effective_lifecycle: workload.effective_lifecycle.clone(),
             network: workload.network.clone(),

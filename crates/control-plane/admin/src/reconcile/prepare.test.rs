@@ -90,6 +90,7 @@ fn request() -> NodeTemplatePrepareRequest {
             vcpus: 2,
             mem_mib: 1024,
             disk_mib: 0,
+            scratch_mib: None,
         },
         ..NodeTemplatePrepareRequest::default()
     };

@@ -66,6 +66,25 @@ fn a_job_fits_where_the_used_bytes_and_every_running_job_s_stay_under_the_ceilin
 }
 
 #[test]
+fn a_job_that_gives_back_more_than_it_takes_runs_above_the_ceiling() {
+    let meter = Meter::used(90);
+    let ledger = ledger(&meter);
+    let dir = dir();
+    assert_eq!(
+        ledger.background(dir.path(), &output(1)).unwrap_err(),
+        Refused::Room
+    );
+    let first = ledger.relieving(dir.path(), &output(6)).unwrap();
+    // The bytes that are there bound it all the same, with what the others hold.
+    assert_eq!(
+        ledger.relieving(dir.path(), &output(5)).unwrap_err(),
+        Refused::Room
+    );
+    drop(first);
+    assert!(ledger.idle());
+}
+
+#[test]
 fn the_available_bytes_must_cover_what_is_held() {
     // With no ceiling below the filesystem's size, the available bytes bound the jobs.
     let meter = Arc::new(Meter(Mutex::new(Some(DiskReading {

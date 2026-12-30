@@ -207,6 +207,11 @@ pub(crate) fn header_of(path: &Path) -> Result<DeltaHeader> {
     read_header(&PositionalIo::new(file)).context(DeltaSnafu)
 }
 
+/// The ownership map of the sealed delta at `path`: which blocks it owns as data and as zeros.
+pub(crate) fn sealed_map(path: &Path) -> Result<OwnershipMap> {
+    Ok(OpenDelta::open(path, true)?.map)
+}
+
 /// Opens the sealed delta `name` in `dir`.
 fn sealed_delta(dir: &Path, name: &str) -> Result<SealedDelta> {
     let path = dir.join(name);

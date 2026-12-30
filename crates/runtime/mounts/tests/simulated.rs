@@ -93,6 +93,8 @@ fn scratch(name: &str, path: &str, gib: u64) -> Declaration {
         name: MountName::parse(name).unwrap(),
         guest_path: GuestPath::parse(path).unwrap(),
         source: Source::Ephemeral(ScratchSpec {
+            keeps_versions: false,
+            from_version: None,
             size_bytes: gib * GIB - 1,
             fs: ScratchFs::Ext4,
             owner: Some(ScratchOwner::parse("1000").unwrap()),

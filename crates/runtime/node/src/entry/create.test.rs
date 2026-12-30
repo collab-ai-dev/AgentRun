@@ -167,6 +167,8 @@ fn a_refusal_names_a_provider_only_where_the_node_does_not_serve_it() {
     // The provider is served here; the disk beside its mount is not.
     let mut disk = live_mount("cache", "/cache", "vol-c").fields().clone();
     disk.source = Source::Ephemeral(ScratchSpec {
+        keeps_versions: false,
+        from_version: None,
         size_bytes: 1 << 50,
         fs: ScratchFs::Ext4,
         owner: None,

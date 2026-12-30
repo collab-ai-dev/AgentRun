@@ -13,11 +13,13 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_error::BoxError;
 use agentrun_identity::CopyId;
 use agentrun_internal_api::models::{OriginCopiesAnswer, OriginCopiesRequest};
-use agentrun_publication::target::{CopyRegistry, PRESENT_BATCH};
+use agentrun_publication::target::PRESENT_BATCH;
 use agentrun_remote_reads::BoxFuture;
 use bytes::Bytes;
 
 use crate::error::RemoteError;
+
+pub use agentrun_publication::target::CopyRegistry;
 
 /// One node-to-cell exchange: a JSON body posted to a path of the cell's API servers, answered
 /// with the status and the body.

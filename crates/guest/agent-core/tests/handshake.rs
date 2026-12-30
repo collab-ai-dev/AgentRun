@@ -285,6 +285,79 @@ async fn a_request_past_its_class_jobs_is_refused_at_once_and_retryable() {
 }
 
 #[tokio::test]
+async fn a_write_back_has_places_of_its_own_beside_ordinary_and_lifecycle_work() {
+    let bounds = AgentBounds {
+        jobs: 1,
+        write_back_jobs: 2,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, record) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    // Every ordinary place is taken, and a write-back still runs, on a thread of its own.
+    let held = client.request("a", "get_application", None).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let disk = json!({"name": "work"});
+    let id = client
+        .request("w1", "write_back_block", Some(disk.clone()))
+        .await;
+    assert_eq!(client.answer(id).await.operation, "block_written_back");
+    // A key answers nothing twice: the same key writes back again.
+    let id = client
+        .request("w1", "write_back_block", Some(disk.clone()))
+        .await;
+    assert_eq!(client.answer(id).await.operation, "block_written_back");
+    assert_eq!(
+        *record.blocking.lock(),
+        [
+            (
+                "write_back_block".to_owned(),
+                "agentrun-lifecycle".to_owned()
+            ),
+            (
+                "write_back_block".to_owned(),
+                "agentrun-lifecycle".to_owned()
+            ),
+        ]
+    );
+    // Two write-backs hang in a slow disk: a third is refused at once, and a pause of the
+    // guest still gets its place.
+    *agent.platform().write_backs_hang.lock() = true;
+    let first = client
+        .request("w2", "write_back_block", Some(disk.clone()))
+        .await;
+    let second = client
+        .request("w3", "write_back_block", Some(disk.clone()))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let third = client.request("w4", "write_back_block", Some(disk)).await;
+    let error = client.refusal(third).await;
+    assert_eq!(error.code, AgentErrorCode::ResourceExhausted);
+    assert!(error.retryable);
+    for key in ["q1", "q2"] {
+        let id = client
+            .request(key, "quiesce_guest", Some(json!({"generation": 1})))
+            .await;
+        assert_eq!(client.answer(id).await.operation, "guest_quiesced");
+    }
+    *agent.platform().write_backs_hang.lock() = false;
+    agent.platform().write_backs_go.notify_all();
+    let mut answered = Vec::new();
+    for _ in 0..2 {
+        match client.next().await {
+            Some(Event::Control(GuestFrame::Response(answer))) => answered.push(answer.request_id),
+            other => panic!("{other:?}"),
+        }
+    }
+    answered.sort_unstable();
+    let mut expected = vec![first, second];
+    expected.sort_unstable();
+    assert_eq!(answered, expected);
+    agent.platform().gate.notify_one();
+    assert_eq!(client.answer(held).await.operation, "application");
+}
+
+#[tokio::test]
 async fn requests_in_flight_on_a_connection_are_bounded() {
     let bounds = AgentBounds {
         in_flight_per_connection: 1,

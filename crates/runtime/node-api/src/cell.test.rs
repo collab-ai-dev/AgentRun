@@ -197,6 +197,27 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
     );
 }
 
+#[test]
+fn a_record_of_a_sandbox_that_keeps_versions_has_no_restore_specification() {
+    let record = |kept_versions| internal::NodeSandboxRecord {
+        sandbox_id: "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6".into(),
+        template_ref: "t0a1b2c3/base:1".into(),
+        cpu_template: "t2".into(),
+        kept_versions,
+        ..internal::NodeSandboxRecord::default()
+    };
+    assert!(restore_spec(&record(None)).is_ok());
+    for (data_disk, root) in [(true, false), (false, true), (true, true)] {
+        let kept = internal::NodeKeptVersions { data_disk, root };
+        let error = restore_spec(&record(Some(kept))).unwrap_err();
+        assert_eq!(
+            agentrun_error::ErrorExt::status_code(&error),
+            agentrun_error::ErrorExt::status_code(&crate::NodeApiError::unsupported("x"))
+        );
+        assert!(error.to_string().contains("keeps disk versions"), "{error}");
+    }
+}
+
 /// The next node sees nothing of the old run but the specification: every field that both have is
 /// in it, and nothing of the run.
 #[test]

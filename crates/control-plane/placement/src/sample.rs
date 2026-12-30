@@ -207,7 +207,13 @@ pub fn sample(
         looked: 0,
     };
     let whole = ranks_whole_list(nodes.len(), probe.demand.stock_key.is_some());
-    let end = if whole {
+    let end = if let Some(pinned) = &probe.demand.constraints.pinned_node {
+        // Only the node it names can take it: no walk finds another.
+        for place in nodes.places_of(pinned) {
+            walk.look(place);
+        }
+        WalkEnd::Whole
+    } else if whole {
         for place in 0..nodes.len() {
             walk.look(place);
         }

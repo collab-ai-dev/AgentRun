@@ -187,6 +187,7 @@ fn a_resume_owes_a_resize_only_where_the_sandbox_runs_at_another_size() {
         vcpus: 2,
         mem_mib: 1024,
         disk_mib: 4096,
+        scratch_mib: None,
     };
     assert_eq!(resize_owed(&resources, None, None), None);
     assert_eq!(resize_owed(&resources, Some(2), Some(1024)), None);
@@ -223,6 +224,7 @@ fn spec(mode: internal::MemResizeMode) -> internal::SandboxRestoreSpec {
             vcpus: 2,
             mem_mib: 1024,
             disk_mib: 4096,
+            scratch_mib: None,
         },
         vcpus_max: Some(4),
         mem_resize: Some(internal::MemResize {
@@ -313,6 +315,7 @@ fn a_memory_restore_is_placed_with_room_for_the_larger_of_each_dimension() {
         vcpus: 2,
         mem_mib: 1024,
         disk_mib: 4096,
+        scratch_mib: None,
     };
     assert_eq!(archived_room(&paused, MemoryRestore, None, None), (2, 1024));
     // Restored at its paused size, then resized: room for both.

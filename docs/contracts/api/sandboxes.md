@@ -70,6 +70,7 @@ state accepts.
 | `timeout_secs` | How long the caller waits for ready, 1 or more. The default is the ceiling, and a value above it is cut to it. **The ceiling** is `placement.create_wait_timeout_secs` (60) and [what the start is known to need](../../lifecycle/create.md#cluster-side-managed-cell) |
 | `mounts`, `live_fs` | Live mounts ([node/mounts.md](../../node/mounts.md#live-mounts)); a create with a provider's mount (`source.kind: provider`) names `live_fs` (`delivery: nfs`, `capture`, optional `hold_budget_ms` 1 to 600,000, with `remount_on_resume` alone), one with none names none: a scratch disk or a filesystem device alone names none. A cached provider's mount may bound its cache: `cache_secs` (1 to 3,600) and `cache_lookups` (`all`, `positive`); either on a mount that is not cached is `400` |
 | `toolkits`, `exports` | Toolkit mounts (at most 8) and an export path ([node/toolkits-and-exports.md](../../node/toolkits-and-exports.md)) |
+| `data_disk`, `disk_versions` | A disk of its own that keeps disk versions, and their rules ([Disk versions](#disk-versions)) |
 | `diagnostics` | `{enabled, period_secs?, top_n?, watermark_percent?, include_cmdline?}` |
 | `memory_guard.early_kill` | Absent: the node's default |
 | `source_policy` | Refused, `unsupported_combination`: no node keeps a start off a class of source. A snapshot restore's `remote_memory` and `root` name the backends it may use: each must be one the tenant may use (`400` names the one that is not), and on any other source they are `400` |
@@ -229,6 +230,127 @@ an ended one `410`. The node bounds the read at 30 s and the API server at 45 s;
 
 `POST /v1/sandboxes/{id}/exports {toolkit, as}` (idempotency key) and `GET /v1/sandboxes/{id}/exports`
 ([node/toolkits-and-exports.md](../../node/toolkits-and-exports.md#exports)).
+
+## Disk versions
+
+A sandbox whose create names `data_disk` has one ext4 disk of its own at `data_disk.path`, beside the root, and may
+take **disk versions** of it: the disk as it was at an instant, while the guest runs on
+([node/disks/versions.md](../../node/disks/versions.md)). In this API "version" alone means a version of a template
+or of a network policy; these are always "disk versions".
+
+| Create field | Limits |
+|---|---|
+| `data_disk.path` | Absolute, 2 to 4,096 characters, and not over, under or equal to a mount, a toolkit or an export |
+| `data_disk.size_gib` | 1 to 256 |
+| `data_disk.owner`, `data_disk.mode` | For a fresh disk alone: a name or uid of at most 32 characters, and 0 to 07777 |
+| `data_disk.from_version` | A disk version of the same tenant: the disk begins as it and keeps versions itself. `size_gib` is the version's (`400` names the right one). Another tenant's version, one past its end time, and one of a sandbox that ended are `404 disk_version_not_found`; `409` where the node's base of such a disk was made again since the version. The create goes to the node that took the version. A durable version starts on another node too, where that one is full, silent or gone, and the create then waits until all of the disk is there: a `503` that comes meanwhile is to be sent again, and the node goes on reading |
+| `disk_versions.root` | Disk versions may hold the root too. Such a root keeps the syncs of its overlay, which costs writes, and its versions hold everything the guest wrote to the root: credentials, shell history, logs |
+| `disk_versions.root_from_version` | A disk version of the same tenant that holds a root: the root begins as it, over the same template's image. The create names the same template in the same version as the sandbox of the version did: another one is `400`, since what the guest wrote is a broken file system over other images. Named without `root` the sandbox keeps no versions of its own root. The create starts on the version's node, also where `data_disk.from_version` names another version. A version that holds no root is `400` |
+| `disk_versions.rules` | `keep_last_count`, `keep_last_secs`, `max_bytes`, each at least 1. `max_bytes` absent is the size of the disk, and it is charged to the sandbox beside the disk |
+
+Only a boot takes them, and warm stock serves no such create. `disk_versions` that names neither `data_disk` nor
+the root is `400`. A version holds the data disk, the root, or both: a take says `root` where the sandbox asked for
+root versions, and a sandbox that keeps versions of its root alone takes the root at every take.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /v1/sandboxes/{id}/disk-versions` | `{labels?, keep?, durable?, expires_after_secs?, root?}` | `201` and the disk version |
+| `GET /v1/sandboxes/{id}/disk-versions` | `cursor`, `limit` (1 to 1,000, default 100) | `{versions, next_cursor, rules, versions_bytes, layers}`, oldest first |
+| `PUT /v1/sandboxes/{id}/disk-versions/rules` | The whole set of rules: one that is left out is gone | The first page of the list |
+| `PATCH /v1/sandboxes/{id}/disk-versions/{version}` | `{labels?, keep?, durable?, expires_after_secs?}`; labels are added, `expires_after_secs: 0` takes the end time away | The disk version |
+| `DELETE /v1/sandboxes/{id}/disk-versions/{version}` | — | `200` and the disk version as it was last |
+
+A disk version: `{id, sequence, taken_at_ms, data_disk_bytes?, root_disk_bytes?, labels, keep, durability,
+expires_at_ms?, upload_refused?}`. At most 16 labels, a name and a value of at most 128 characters each.
+
+- **Every mutation takes an idempotency key.** A take under the same key answers the same disk version; under a new
+  key it cuts another one. The key of a take is therefore never optional in a client.
+- **A disk version is safe against the loss of its node only when `durability` is `durable`.** `uploading` is as
+  `local`.
+- **A disk version holds the data disk, and the root where the create asked for it.** What belongs together, such
+  as an agent's session record and its files, belongs under the one path. A version that holds the root is never
+  durable.
+- A take answers `409` where the sandbox keeps no disk versions, is not running, changed while its guest wrote back,
+  or its guest refuses; `503` (try again with the same key) where the guest needs more than 60 s, another take of
+  the sandbox runs, or the space is used up by versions that something holds.
+- A version that is not there, of another sandbox, past its end time or spelled another way is `404`.
+- Calls that would lose the data disk are refused as `not_capturable`: a snapshot, a fork, a move, a pause to the
+  disk alone or with an archive, a template with memory. A pause to memory with `retention: node_local` keeps it.
+  A sandbox that keeps versions of its root alone is captured as any other, and its children keep no versions.
+
+- A sandbox that keeps disk versions pauses without an archive. A node of a cell that is short of disk may end
+  such a paused sandbox (`end_reason: disk_pressure`), and its disk versions end with it.
+
+**In a cell** the API server checks every range before it asks a node, and the node checks again:
+
+- A create that names `data_disk` goes only to a node that states `disk.versions`
+  ([contracts/fact-plane.md](../fact-plane.md)); where no node of the cell does, it is `400` at once.
+- A create whose disk names `from_version` starts on the node that holds the version. The node is read from the
+  version's ID, and no store is asked. While that node is silent or full the create waits for it within its own
+  time; a node that left the cell took its versions with it (`404`); and where this replica's list of nodes may be
+  older than the node, the answer is `503` and never `404`.
+- The tenant's policy bounds the disk and the space of its versions together (`data_disk_gib_max`, 64 GiB; 0 lets
+  the tenant have neither), at the create and at new rules. Where rules name neither `keep_last_count` nor
+  `keep_last_secs`, the policy's `disk_version_keep_last_count` (100; 0 fills in none) is the count.
+- A tenant whose policy replicates its sandboxes (`replica_period_secs`) has no data disk and no root versions: a
+  replica does not carry a disk that keeps versions (`unsupported_combination`).
+- Nothing of such a sandbox is archived: its create names no archive target to its node, whatever the tenant's
+  policy says, and a pause that asks for an archive is refused by name.
+- A take, the list and new rules go to the node that runs the sandbox; an amend and a delete go to the node the
+  version is on, whatever became of the sandbox. A take has 240 s there, any other call 15 s.
+- **A durable version outlives its sandbox and its node.** It ends by a delete or at its end time. An amend and a
+  delete work for as long as it is there: on its node first, and then on its record in the control store
+  ([control-plane/store.md](../../control-plane/store.md)). Where the node has dropped its own copy or has left the
+  cell, the record alone is changed. While the node does not answer, a delete is `503`, since the node could record
+  the version again, and an amend is `503` but for one: a later end time, or none, is promised at once.
+- While a version is being recorded as durable, a delete and a new end time of it answer `503`: the same call works
+  a moment later.
+- A tenant's durable versions are bounded by the policy (`durable_disk_version_gib_max`, 1,024 GiB,
+  and `durable_disk_version_max`, 10,000): objects that versions share count once. A version that does not fit stays on its node
+  as `local` with `upload_refused: over_quota`, and nothing tries it again until an amend asks with `durable: true`.
+- An end time is a whole second: it is never before the time that was asked for, and less than a second after it.
+
+| Status | Of which route | When |
+|---|---|---|
+| `200`, `201` | All; `201` is a take's | Done. `Idempotency-Replayed: true` where the key was used before for the same request |
+| `400 invalid_request` | All | A body outside its schema, a label, an end time, a limit, a cursor or a rule out of range, a mutation without a key; a take with `root` and `durable` |
+| `401`, `403` | All | No credential, or one that the tenant's policy does not hold |
+| `404 not_found` | All | No such sandbox of this tenant; a version that is not there, of another sandbox, past its end time or spelled another way |
+| `409 conflict`, `409 idempotency_conflict` | Mutations | The sandbox keeps no disk versions, does not run, or changed meanwhile; the key was used for another request |
+| `409 not_capturable`, `409 unsupported_combination` | A take, an amend | The guest cannot write back; `durable` or `root` where the deployment has neither |
+| `410 gone` | All | The sandbox ended |
+| `429` | All | The tenant's rate |
+| `503 owner_unavailable`, `503` | All | The node does not answer, a take is to be sent again with the same key, or the version is being recorded as durable |
+
+### The disk versions of all sandboxes
+
+A cell keeps an index of the disk versions of a tenant. The standalone node has none, and answers these routes as
+`unsupported_combination`.
+
+| Route | Query or body | Answer |
+|---|---|---|
+| `GET /v1/disk-versions` | `sandbox_id`, `label` (`key=value`, at most 16, a version has all of them), `state`, `taken_from_ms`, `taken_before_ms`, `cursor`, `limit` | `{versions, next_cursor}`, newest first |
+| `GET /v1/disk-versions/{version}` | — | One of the list |
+| `PATCH`, `DELETE /v1/disk-versions/{version}` | As below the sandbox | As below the sandbox. It is the same call, and a key that was used on one of the two paths names the same request on the other |
+| `GET /v1/disk-version-usage` | `cursor`, `limit` | `{disks, durable, next_cursor}`: one row for each sandbox that keeps or kept disk versions, by its ID, and what all the durable versions take of what the policy allows |
+
+One of the list: `{version, sandbox_id, state, ended_at_ms?}`.
+
+| `state` | Meaning |
+|---|---|
+| `local`, `uploading`, `durable` | The version is there, with this durability |
+| `ended` | A delete, its end time or the end of its sandbox took it. It stays in the list for 30 days. A version that a rule dropped does not: the rows of the usage count those |
+| `lost` | Its node left the cell, and nothing but that node had it |
+
+- **The index is behind the nodes**, by some seconds as a rule. A version that was taken a moment ago is `404` by its
+  ID until its node has told of it, though a create can start from it already. A version that became durable is
+  `durable` here at once. So a client waits here for `durable`, and never asks here whether a take worked.
+- **A page can be short or empty and have a next one.** Labels and states are looked for in the versions that are
+  read, 5,000 at the most for one page. The list is at its end where `next_cursor` is null.
+- `held_mib_seconds` and `dropped_versions` of the usage never go down. They are an estimate: a node measures when
+  the versions of a sandbox change, and what happened between two measurements is not in them. They are for a
+  tenant's own planning, and no measure for a bill.
+- `sandbox_id` and a version of another tenant are `404`, before anything is asked.
 
 ## Tickets
 

@@ -114,3 +114,42 @@ fn an_outliving_vmm_is_taken_at_its_exit_with_how_long_it_was_kept() {
         "taken once"
     );
 }
+
+fn vm(vm: u32) -> LiveVm<u32> {
+    LiveVm {
+        vm,
+        backend_id: BackendId::new(BackendKind::Firecracker, 1, u64::from(vm)).unwrap(),
+        generation: ExecutionGeneration(1),
+    }
+}
+
+#[test]
+fn a_call_that_waits_for_its_vmm_holds_up_no_other_sandbox() {
+    let live: Live<u32> = Live::default();
+    let (slow, other) = (sandbox(), sandbox());
+    let _ = live.file(slow, vm(7));
+    let _ = live.file(other, vm(8));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let (live, slow) = (&live, &slow);
+        let call = scope.spawn(move || {
+            live.with(slow, |vm| {
+                entered.send(()).unwrap();
+                answered.recv().unwrap();
+                vm.vm
+            })
+        });
+        inside.recv().unwrap();
+        // The VMM of the first one has not answered.
+        assert_eq!(live.with(&other, |vm| vm.vm), Some(8));
+        assert_eq!(live.take(&other).map(|vm| vm.vm), Some(8));
+        assert_eq!(live.sandboxes().len(), 1);
+        assert_eq!(live.with(slow, |vm| vm.vm), Some(7), "two may read it");
+        let taken = scope.spawn(move || live.take(slow).map(|vm| vm.vm));
+        answer.send(()).unwrap();
+        assert_eq!(call.join().unwrap(), Some(7));
+        assert_eq!(taken.join().unwrap(), Some(7), "after the call");
+    });
+    assert!(live.with(&slow, |vm| vm.vm).is_none());
+}

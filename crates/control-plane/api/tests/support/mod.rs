@@ -998,6 +998,8 @@ pub struct FakePlacer {
     pub nodes: Vec<Arc<FakeNode>>,
     script: Mutex<VecDeque<Script>>,
     pub requests: Mutex<Vec<PlaceRequest>>,
+    /// Whether an attempt of the creates that wait ([`Script::Wait`]) left for a node.
+    pub sent: AtomicBool,
     pub terms: Mutex<Vec<(TenantId, TenantTerms)>>,
     pub refuse_terms: AtomicBool,
     /// What each node's live stream states of its operator's drain.
@@ -1140,6 +1142,10 @@ impl Placer for FakePlacer {
             let strays = Arc::clone(&self.killed) as Arc<dyn Strays>;
             placed.map(|placed| Delivered::new(placed, Some(strays)))
         })
+    }
+
+    fn is_sent(&self, _operation: OperationId) -> bool {
+        self.sent.load(Ordering::SeqCst)
     }
 
     fn is_ready(&self) -> bool {
@@ -1403,6 +1409,7 @@ impl Cell {
             script: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             terms: Mutex::new(Vec::new()),
+            sent: AtomicBool::new(false),
             refuse_terms: AtomicBool::new(false),
             drains: Mutex::new(BTreeMap::new()),
             silent: Mutex::new(BTreeMap::new()),

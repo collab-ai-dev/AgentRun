@@ -26,7 +26,10 @@ pub fn backend_support(matrix: &CapabilityMatrix, os: GuestOs, kind: SourceKind)
         SourceKind::Ephemeral => match matrix.backend {
             Backend::Firecracker => Support::Served,
             Backend::Simulated => Support::AcceptedUnmounted,
-            Backend::CloudHypervisor => Support::Refused("the backend takes no scratch disk"),
+            Backend::CloudHypervisor if os == GuestOs::Linux => Support::Served,
+            Backend::CloudHypervisor => {
+                Support::Refused("the backend gives scratch disks to Linux guests alone")
+            }
         },
         SourceKind::HostDirectory | SourceKind::ExternalSocket => {
             if matrix.vhost_user_fs.available(os, true) {

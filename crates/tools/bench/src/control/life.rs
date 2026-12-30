@@ -33,7 +33,7 @@ impl Node {
         })
     }
 
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({"node_id": self.key.node_id, "instance_uid": self.key.instance_uid.to_string()})
     }
 
@@ -79,7 +79,7 @@ fn uuid(kind: u16, n: u64, m: u8) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-fn digest(seed: &str) -> String {
+pub(crate) fn digest(seed: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("sha256:{}", hex::encode(Sha256::digest(seed.as_bytes())))
 }
@@ -205,6 +205,13 @@ fn restore_spec() -> Value {
     })
 }
 
+/// The copy that an object was written as: a version 7 UUID as one spells it in a key.
+pub(crate) fn object_copy(name: &str) -> String {
+    let hex = digest(name);
+    let hex = hex.trim_start_matches("sha256:");
+    format!("01900000{}7{}8{}", &hex[..4], &hex[4..7], &hex[7..22])
+}
+
 /// The checkpoint of a sandbox, of two objects and a root of its own.
 fn checkpoint(artifact: &str, pause: Uuid) -> Result<Value, Error> {
     let manifest = json!({
@@ -219,17 +226,11 @@ fn checkpoint(artifact: &str, pause: Uuid) -> Result<Value, Error> {
         boundary::from_value(manifest.clone()).map_err(part("a checkpoint's manifest"))?;
     let manifest_digest =
         artifacts::manifest_digest(&model).map_err(part("a checkpoint's manifest"))?;
-    // The copy each object was written as: a version 7 UUID as one spells it in a key.
-    let copy = |name: &str| {
-        let hex = digest(name);
-        let hex = hex.trim_start_matches("sha256:");
-        format!("01900000{}7{}8{}", &hex[..4], &hex[4..7], &hex[7..22])
-    };
     let objects = [digest(artifact), digest(&format!("object {artifact}"))];
     let root = digest(&format!("root {artifact}"));
     let copies: Vec<Value> = objects
         .iter()
-        .map(|name| json!({"name": name, "copy": copy(name), "new": true}))
+        .map(|name| json!({"name": name, "copy": object_copy(name), "new": true}))
         .collect();
     Ok(json!({
         "artifact_id": artifact,
@@ -243,7 +244,7 @@ fn checkpoint(artifact: &str, pause: Uuid) -> Result<Value, Error> {
         "memory_base": null,
         "boot_fingerprint": digest("boot"),
         "vcpus": 1, "mem_mib": 512, "disk_mib": 1024,
-        "durable_locations": [format!("origin://o1/roots/{root}.{}", copy(&root))],
+        "durable_locations": [format!("origin://o1/roots/{root}.{}", object_copy(&root))],
         "memory_chain": null,
         "rootfs_chain": null,
         "copies": copies,

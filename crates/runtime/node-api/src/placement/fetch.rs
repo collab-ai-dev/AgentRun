@@ -1,9 +1,10 @@
-//! What a placed start needs and the node does not hold: a registered template or the closure of
-//! a published checkpoint, of an origin, and the network policies it names, of the cell. It is
-//! fetched while the start holds no worker and no place of the starts lane, so a source that
+//! What a placed start needs and the node does not hold: a registered template, the closure of
+//! a published checkpoint or a disk version, of an origin, and the network policies it names, of
+//! the cell. It is fetched while the start holds no worker and no place of the starts lane, so a source that
 //! stalls stops no other start.
 //!
-//! The starts of one template share one pull, waiting for it with no thread each. The pull is
+//! The starts of one template, or of one disk version, share one pull, waiting for it with no
+//! thread each. The pull is
 //! nobody's: it runs to its end within a budget of its own, whichever start gives up, and serves
 //! the starts that come after. An origin's pulls take at most the node's places for them; a
 //! start past those is busy at once, naming the origin.
@@ -16,7 +17,10 @@ use agentrun_error::{ErrorExt, InternalCode, StatusCode as Closed};
 use agentrun_identity::TenantId;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{PreAdmissionClass, Refusal, RefusalCode, RefusalSubject};
-use agentrun_node::{Engine, EngineError, NetworkBinding, StartSource};
+use agentrun_node::{
+    CreateRequest, Engine, EngineError, LaneKind, NetworkBinding, StartOptions, StartSource,
+    VersionImport,
+};
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -32,7 +36,7 @@ use crate::start::{Registered, WorkloadStart, ensure_policies, network_binding};
 const CHECKPOINTS: usize = 64;
 
 /// How a fetch went; the starts of one template share the error of their pull.
-type Fetched = Result<(), Arc<NodeApiError>>;
+type Fetched<T = ()> = Result<T, Arc<NodeApiError>>;
 
 /// The fetches of the placed starts.
 #[derive(Debug)]
@@ -68,17 +72,65 @@ impl Drop for Flight {
 }
 
 /// What a start lacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Missing {
     /// The registered template it boots.
     Template,
     /// The published checkpoint it restores.
     Checkpoint,
+    /// The disk version its data disk begins as.
+    Version(Box<VersionImport>),
 }
 
-/// What `start` lacks that is fetched before a worker runs it. A start that allows no served
-/// root is none of a template the node lacks: its worker refuses it.
+/// The times a start asks for the version of its disk: a second time where the node's own files
+/// of it, which were to be copied, went meanwhile and the origin has it.
+const VERSION_ASKS: u8 = 2;
+
+/// What a start was fetched already: it asks for nothing without end.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Asked {
+    template: bool,
+    checkpoint: bool,
+    versions: u8,
+}
+
+impl Asked {
+    /// Notes that `missing` is fetched for the start now.
+    pub(super) fn note(&mut self, missing: &Missing) {
+        match missing {
+            Missing::Template => self.template = true,
+            Missing::Checkpoint => self.checkpoint = true,
+            Missing::Version(_) => self.versions += 1,
+        }
+    }
+}
+
+/// What `start` lacks that is fetched before a worker runs it, and was not `asked` for: its
+/// template or its checkpoint first, then the version of its disk, which has to be where the
+/// template's image puts the VM. A version the start may not have is refused here.
 pub(super) fn missing<D: Driver + 'static>(
+    engine: &Engine<D>,
+    start: &WorkloadStart,
+    asked: Asked,
+) -> Result<Option<Missing>, NodeApiError> {
+    if let Some(missing) = missing_source(engine, start) {
+        let again = match &missing {
+            Missing::Template => asked.template,
+            _ => asked.checkpoint,
+        };
+        // One that is not here after its fetch: the worker says why.
+        return Ok((!again).then_some(missing));
+    }
+    if asked.versions >= VERSION_ASKS {
+        return Ok(None);
+    }
+    let lacks = engine.lacks_version(&start.create, &start.options)?;
+    Ok(lacks.map(|import| Missing::Version(Box::new(import))))
+}
+
+/// The template or the checkpoint `start` lacks. A start that allows no served root is none of a
+/// template the node lacks: its worker refuses it.
+fn missing_source<D: Driver + 'static>(
     engine: &Engine<D>,
     start: &WorkloadStart,
 ) -> Option<Missing> {
@@ -124,14 +176,19 @@ impl Default for Fetches {
 
 impl Fetches {
     /// Waits for the pull of `template` in flight, or for the one `pull` runs now, where fewer
-    /// than `places` pulls of `origin` run.
+    /// than `places` pulls of `origin` run; without an origin, that many copies within the node.
     async fn join(
         self: &Arc<Self>,
         template: &str,
-        origin: &str,
+        origin: Option<&str>,
         places: usize,
         pull: impl FnOnce() -> Result<(), NodeApiError> + Send + 'static,
     ) -> Fetched {
+        let refuse = |refusal: Refusal| match origin {
+            Some(origin) => of_origin(refusal, origin),
+            None => refused(refusal),
+        };
+        let origin = origin.unwrap_or_default();
         let mut landed = {
             let mut flights = self.flights.lock();
             match flights.get(template) {
@@ -140,11 +197,10 @@ impl Fetches {
                     let mut origins = self.origins.lock();
                     let pulls = origins.entry(origin.to_owned()).or_default();
                     if *pulls >= places.max(1) {
-                        let refusal = Refusal::busy(
+                        return Err(refuse(Refusal::busy(
                             "every pull place of the origin is taken",
                             BUSY_RETRY_AFTER_MS,
-                        );
-                        return Err(of_origin(refusal, origin));
+                        )));
                     }
                     *pulls += 1;
                     let (tell, landed) = watch::channel(None);
@@ -169,10 +225,10 @@ impl Fetches {
         };
         match landed.wait_for(Option::is_some).await {
             Ok(outcome) => outcome.clone().unwrap_or(Ok(())),
-            Err(_) => Err(of_origin(
-                Refusal::new(RefusalCode::NodeFault, "the template's pull panicked"),
-                origin,
-            )),
+            Err(_) => Err(refuse(Refusal::new(
+                RefusalCode::NodeFault,
+                "the pull panicked",
+            ))),
         }
     }
 }
@@ -184,20 +240,14 @@ pub(super) async fn fetch<D: Driver + 'static>(
     missing: Missing,
     left: Duration,
 ) -> Fetched {
-    let fetched = async {
+    in_time(left, async {
         match missing {
             Missing::Template => boot(shared, start).await,
             Missing::Checkpoint => checkpoint(shared, start, left).await,
+            Missing::Version(import) => version(shared, *import).await,
         }
-    };
-    tokio::time::timeout(left, fetched)
-        .await
-        .unwrap_or_else(|_| {
-            Err(refused(Refusal::classify(
-                PreAdmissionClass::Expired,
-                "the create's deadline passed while it waited for its origin",
-            )))
-        })
+    })
+    .await
 }
 
 /// The binding of `network`, once the policies it names are read of the cell, within `left`. A
@@ -247,7 +297,59 @@ async fn boot<D: Driver + 'static>(shared: &Arc<Shared<D>>, start: &WorkloadStar
     };
     let places = shared.engine.settings().template_pulls;
     let fetches = &shared.placement.fetches;
-    fetches.join(&reference, &origin, places, pull).await
+    fetches.join(&reference, Some(&origin), places, pull).await
+}
+
+/// Waits for the import of a disk version, which is the node's and not the start's: the starts
+/// of one version share it, and it goes on when all of them have given up. A read of the origin
+/// takes one of the node's places for that origin, a copy between two data directories one of
+/// as many.
+async fn version<D: Driver + 'static>(shared: &Arc<Shared<D>>, import: VersionImport) -> Fetched {
+    let name = import.name();
+    let origin = import.origin().map(str::to_owned);
+    let task = Arc::clone(shared);
+    let bring = move || Ok(task.engine.import_version(&import)?);
+    let places = shared.engine.settings().template_pulls;
+    let fetches = &shared.placement.fetches;
+    fetches.join(&name, origin.as_deref(), places, bring).await
+}
+
+/// Waits, `wait` at the longest, until the version that the data disk of `create` begins as is
+/// where the VM will be: for a create that no placement brought. Answers the time it has left.
+pub(crate) async fn with_version<D: Driver + 'static>(
+    shared: &Arc<Shared<D>>,
+    create: &CreateRequest,
+    options: &StartOptions,
+    wait: Duration,
+) -> Fetched<Duration> {
+    let began = Instant::now();
+    if options.mounts.mounts.is_empty() {
+        return Ok(wait);
+    }
+    for _ in 0..VERSION_ASKS {
+        let (create, options) = (create.clone(), options.clone());
+        let lacks = shared.run(LaneKind::Starts, move |engine| {
+            Ok(engine.lacks_version(&create, &options)?)
+        });
+        let Some(import) = lacks.await.map_err(Arc::new)? else {
+            break;
+        };
+        let left = wait.saturating_sub(began.elapsed());
+        in_time(left, version(shared, import)).await?;
+    }
+    Ok(wait.saturating_sub(began.elapsed()))
+}
+
+/// What `fetched` answers, within `left`.
+async fn in_time(left: Duration, fetched: impl Future<Output = Fetched>) -> Fetched {
+    tokio::time::timeout(left, fetched)
+        .await
+        .unwrap_or_else(|_| {
+            Err(refused(Refusal::classify(
+                PreAdmissionClass::Expired,
+                "the create's deadline passed while it waited for its origin",
+            )))
+        })
 }
 
 /// Runs `work` for a checkpoint on a blocking thread, within the node's places for them.
@@ -322,7 +424,7 @@ async fn checkpoint<D: Driver + 'static>(
         let task = Arc::clone(shared);
         let pull = move || Ok(task.engine.pull_for_restore(&pull, PULL_BUDGET)?);
         let places = shared.engine.settings().template_pulls;
-        fetches.join(&reference, &origin, places, pull).await
+        fetches.join(&reference, Some(&origin), places, pull).await
     };
     let (held, ()) = tokio::try_join!(lay_out, pulled)?;
     closure.held = held.map(Arc::new);

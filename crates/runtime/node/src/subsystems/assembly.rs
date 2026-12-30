@@ -67,6 +67,44 @@ pub struct LayeredMemory {
     pub runs: Option<PathBuf>,
 }
 
+fn no_chains(what: &str) -> BoxError {
+    BoxError::new(crate::error::EngineError::Unsupported {
+        what: format!("{what}, on a node that lays out no chain"),
+        location: snafu::location!(),
+    })
+}
+
+/// The disk version that a boot's data disk begins as, held for the start.
+#[derive(Clone, Copy, Debug)]
+pub struct BootVersion<'a> {
+    /// The hold that keeps the version's chain while the start runs.
+    pub hold: &'a agentrun_chains::Hold,
+    /// The newest file of the chain in the hold.
+    pub head: &'a str,
+    /// The file that the chain stands on, where it is not the one the disk has of its own.
+    pub base: Option<&'a Path>,
+}
+
+/// The versions a boot's disks begin as: each disk at most one, and at least one of them is
+/// there where a start lays out from versions at all.
+#[derive(Clone, Copy, Debug)]
+pub struct BootVersions<'a> {
+    /// The version the root begins as.
+    pub root: Option<BootVersion<'a>>,
+    /// The version the data disk begins as.
+    pub data: Option<BootVersion<'a>>,
+}
+
+impl<'a> BootVersions<'a> {
+    /// The holds of the versions, in the order the layout ties them.
+    pub fn holds(&self) -> impl Iterator<Item = &'a agentrun_chains::Hold> {
+        [self.root, self.data]
+            .into_iter()
+            .flatten()
+            .map(|version| version.hold)
+    }
+}
+
 /// A restore laid out over a checkpoint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaidOutRestore {
@@ -240,6 +278,48 @@ pub trait StartAssembly: Send + Sync {
         spec: VmSpec,
         process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError>;
+
+    /// Lays out a boot whose data disk that keeps versions begins as the version `version`
+    /// holds: the run lands where the hold is, has the version's files by links of its own and
+    /// a writer over the newest. A version that is named is the one source of that disk: a
+    /// layout that cannot read it fails, and never lays a fresh disk in its place.
+    fn lay_out_boot_from(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+        _template: &ResolvedTemplate,
+        _spec: VmSpec,
+        _process: Option<BackendId>,
+        _versions: BootVersions<'_>,
+    ) -> Result<VmSpec, BoxError> {
+        Err(no_chains("a disk that begins as a disk version"))
+    }
+
+    /// The delta root that a boot of the template `reference` lands in whatever else it begins
+    /// with, since its root lies over an image there; none where no image ties it.
+    fn boot_root(&self, _reference: &str) -> Result<Option<PathBuf>, BoxError> {
+        Ok(None)
+    }
+
+    /// The image of holes of `size_bytes` in the data directory that holds `beside`.
+    fn holes(&self, _size_bytes: u64, _beside: &Path) -> Result<PathBuf, BoxError> {
+        Err(no_chains("an image of holes"))
+    }
+
+    /// Writes the whole content of a disk of `size_bytes` as the one sealed file `name` in the
+    /// directory `dir`, over the image of holes of its data directory, with the file's index
+    /// beside it. `room` is asked for the bytes of the file before the first of them is written.
+    /// A failure leaves what it wrote: the caller removes the directory.
+    fn import_disk(
+        &self,
+        _dir: &Path,
+        _name: &str,
+        _size_bytes: u64,
+        _content: crate::subsystems::disk_import::DiskContent<'_>,
+        _room: &mut crate::subsystems::disk_import::AskRoom<'_>,
+    ) -> Result<(), BoxError> {
+        Err(no_chains("a disk that comes from elsewhere"))
+    }
 
     /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run
     /// of `sandbox`, into the chain directory of `process` where the start took one. Where
@@ -496,6 +576,19 @@ pub trait StartAssembly: Send + Sync {
     /// The templates held at their head.
     fn template_heads(&self) -> Vec<super::local::TemplateHeadRecord> {
         Vec::new()
+    }
+
+    /// The base that a boot lays the writable root of the template `reference` over: the
+    /// template's own image, or, where it has none, the base of holes of `size_bytes` in the
+    /// data directory of `beside`. A root that begins as a disk version, whose store is at
+    /// `beside`, stands on that same base. None where the node holds no template.
+    fn root_base(
+        &self,
+        _reference: &str,
+        _size_bytes: u64,
+        _beside: &Path,
+    ) -> Result<Option<std::path::PathBuf>, BoxError> {
+        Ok(None)
     }
 
     /// Whether the template `reference` is held at its head.

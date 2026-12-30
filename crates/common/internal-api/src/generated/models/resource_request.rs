@@ -11,6 +11,9 @@ pub struct ResourceRequest {
     pub mem_mib: u64,
     #[serde(rename = "disk_mib")]
     pub disk_mib: u64,
+    /// What the scratch disks are charged beside the root's disk, each rounded up to whole GiB. Absent where the sandbox has none.
+    #[serde(rename = "scratch_mib", skip_serializing_if = "Option::is_none")]
+    pub scratch_mib: Option<u64>,
 }
 
 impl ResourceRequest {
@@ -19,6 +22,7 @@ impl ResourceRequest {
             vcpus,
             mem_mib,
             disk_mib,
+            scratch_mib: None,
         }
     }
 }

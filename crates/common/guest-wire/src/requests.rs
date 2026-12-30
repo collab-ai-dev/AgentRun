@@ -23,6 +23,11 @@ pub enum RequestClass {
     Lifecycle,
     /// A recovery job, on a dedicated thread.
     Recovery,
+    /// A write-back of one disk, on a dedicated thread, in places of its own: it may last as
+    /// long as the guest's disk is slow, and neither takes a place from a pause or a mount nor
+    /// waits for the ordinary work of a busy guest. Never remembered: each one writes back what
+    /// is dirty by then.
+    WriteBack,
 }
 
 impl RequestClass {
@@ -34,6 +39,7 @@ impl RequestClass {
             RequestClass::Control => "control",
             RequestClass::Lifecycle => "lifecycle",
             RequestClass::Recovery => "recovery",
+            RequestClass::WriteBack => "write_back",
         }
     }
 }
@@ -66,7 +72,7 @@ const fn rules(
     }
 }
 
-use RequestClass::{Control, Lifecycle, Ordinary, Reader, Recovery};
+use RequestClass::{Control, Lifecycle, Ordinary, Reader, Recovery, WriteBack};
 
 /// Every operation of the wire, in the operation schema's order.
 pub const OPERATIONS: [OperationRules; AgentRequest::OPERATIONS.len()] = [
@@ -81,6 +87,7 @@ pub const OPERATIONS: [OperationRules; AgentRequest::OPERATIONS.len()] = [
     rules("unmount_filesystems", Lifecycle, false, false),
     rules("mount_block", Lifecycle, false, false),
     rules("unmount_block", Lifecycle, false, false),
+    rules("write_back_block", WriteBack, false, false),
     rules("mount_nfs", Lifecycle, false, false),
     rules("unmount_nfs", Lifecycle, false, false),
     rules("place_nfs_placeholders", Lifecycle, false, false),
@@ -144,10 +151,17 @@ impl AgentRequest {
 
     /// The lowest wire that defines everything this request carries: a mount of NFS that bounds
     /// a cached mount (`cache_secs`, `cache_lookups`) or says that its servers were replaced
-    /// needs 1.4; a reclaim that stops the guest's DAMON reclaim needs 1.3; every other request
-    /// is 1.0.
+    /// needs 1.4; a reclaim that stops the guest's DAMON reclaim needs 1.3; the write-back of a
+    /// disk needs 1.5; every other request is 1.0.
     pub fn required_wire(&self) -> GuestWireVersion {
         match self {
+            // An agent that does not know it is never asked: a cut without the write-back
+            // would lack the guest's last seconds, and nobody could tell. A request without a
+            // name, which means the root, came with the minor after it.
+            AgentRequest::WriteBackBlock(request) => GuestWireVersion {
+                major: 1,
+                minor: if request.name.is_none() { 6 } else { 5 },
+            },
             AgentRequest::MountNfs(mount)
                 if mount.servers_replaced.is_some()
                     || mount

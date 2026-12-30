@@ -36,6 +36,7 @@ pub mod api;
 pub mod capture;
 pub mod config;
 pub mod cpu_profile;
+mod cut;
 mod driver;
 mod error;
 pub mod features;

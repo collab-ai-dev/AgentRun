@@ -203,6 +203,37 @@ fn postgres_loses_no_registration_to_a_follower() {
     assert_eq!(report["registration"]["calls"], 80);
 }
 
+/// The commits beside the reports are as many as the ones alone, and the store holds what the
+/// nodes told last.
+#[test]
+fn a_store_that_holds_another_list_than_was_told_is_unsound() {
+    let sqlite = ["--backend", "sqlite"];
+    let report = sound_and_broken(
+        "version-reports",
+        &sqlite,
+        "another list than was told of 1 sandboxes",
+    );
+    for phase in ["alone", "beside"] {
+        for kind in ["archive", "version"] {
+            assert_eq!(report[phase][kind]["calls"], 10, "{phase} {kind}");
+        }
+    }
+    assert!(report["report"]["calls"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn postgres_takes_commits_beside_the_reports() {
+    let Some(bin) = std::env::var_os(POSTGRES_BIN) else {
+        eprintln!("not run: {POSTGRES_BIN} names no PostgreSQL");
+        return;
+    };
+    let bin = bin.to_str().unwrap();
+    let args = ["--backend", "postgres", "--postgres-bin", bin];
+    let (output, report) = checked("version-reports", &args);
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    assert_eq!(report["beside"]["version"]["calls"], 10);
+}
+
 #[test]
 fn a_view_that_lost_a_change_is_unsound() {
     let report = sound_and_broken("view", &[], "changes of a publish were Written");

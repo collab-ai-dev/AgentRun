@@ -298,6 +298,19 @@ impl NetworkArguments {
     }
 }
 
+/// The argument that has the init and the agent mount the root's overlay without `volatile`.
+pub const ROOT_SYNCS: &str = "agentrun_root_syncs";
+
+/// The options of the root's overlay after its directories: with `volatile` a sync of the root
+/// writes nothing, which is right as long as nothing reads the root's disk after a crash.
+pub const fn overlay_tail(root_syncs: bool) -> &'static str {
+    if root_syncs {
+        "index=on,redirect_dir=on,xino=auto,metacopy=on"
+    } else {
+        "index=on,redirect_dir=on,xino=auto,metacopy=on,volatile"
+    }
+}
+
 /// The kernel arguments of a Linux guest that the node renders and the init and agent read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BootArguments {
@@ -319,6 +332,9 @@ pub struct BootArguments {
     pub direct: Vec<String>,
     /// `agentrun_android=1`.
     pub android: bool,
+    /// `agentrun_root_syncs=1`: the root's overlay keeps its syncs (it is mounted without
+    /// `volatile`), for a guest whose root disk is cut while it runs.
+    pub root_syncs: bool,
     /// `agentrun_reclaim_min_age_ms`: the age after which the agent's DAMON context pages out
     /// untouched file pages, for a guest whose memory grows.
     pub reclaim_min_age_ms: Option<u64>,
@@ -358,6 +374,9 @@ impl BootArguments {
         }
         if self.android {
             out.push("agentrun_android=1".to_string());
+        }
+        if self.root_syncs {
+            out.push(format!("{ROOT_SYNCS}=1"));
         }
         if let Some(age) = self.reclaim_min_age_ms {
             out.push(format!("agentrun_reclaim_min_age_ms={age}"));
@@ -476,6 +495,18 @@ impl BootArguments {
                         Some(decimal(value).ok_or_else(|| boot_error_of(word, "decimal ms"))?);
                 }
                 "agentrun_android" => out.android = value == "1",
+                ROOT_SYNCS => {
+                    // Any other value is no setting: a guest that guessed would run a root
+                    // whose syncs do nothing under a node that cuts it.
+                    ensure!(
+                        value == "1",
+                        BootArgumentSnafu {
+                            argument: word,
+                            reason: "exactly 1",
+                        }
+                    );
+                    out.root_syncs = true;
+                }
                 "aspace" => aspace = value == "on",
                 "mitigations" => sentry.cpu_mitigations = value != "off",
                 "agentrun_sentry_branch_barrier" => sentry.indirect_branch_barrier = value == "on",

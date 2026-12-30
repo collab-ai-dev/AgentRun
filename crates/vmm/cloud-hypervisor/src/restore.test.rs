@@ -19,6 +19,7 @@ fn disk(id: &str, path: &str, image_type: ImageType) -> DiskConfig {
         sparse: image_type == ImageType::LocalCow,
         guest_block_size: 4096,
         guest_optimal_io_size: Some(524_288),
+        no_guest_flush: false,
         rate_limiter_config: None,
     }
 }

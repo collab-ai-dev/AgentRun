@@ -57,6 +57,8 @@ pub struct Translation<'a> {
     pub max_phys_bits: Option<u8>,
     pub disk_queues: u32,
     pub optimal_io_bytes: u64,
+    /// The disks of a Linux guest offer it a flush.
+    pub guest_flush: bool,
     /// The node turns free page reporting on (`machine.balloon_free_page_reporting`).
     pub free_page_reporting: bool,
     /// A desktop guest's framebuffer file and size, and where its pointer socket is made.
@@ -137,6 +139,12 @@ pub fn disk_queues_for(disk_queues: u32, vcpus: u32) -> u32 {
     disk_queues.min(vcpus).max(1)
 }
 
+/// Whether the disks of a guest of `os` offer it no flush, which reached an engine that does
+/// nothing with it: Linux guests alone, unless the node offers them one (`guest_flush`).
+pub fn no_guest_flush(os: GuestOs, guest_flush: bool) -> bool {
+    os == GuestOs::Linux && !guest_flush
+}
+
 /// One drive's configuration.
 pub fn disk_config(
     slot: &DriveSlot,
@@ -144,6 +152,7 @@ pub fn disk_config(
     limits: SandboxLimits,
     disk_queues: u32,
     optimal_io_bytes: u64,
+    no_guest_flush: bool,
 ) -> DiskConfig {
     let cow = local_cow(slot);
     DiskConfig {
@@ -164,6 +173,7 @@ pub fn disk_config(
         sparse: !slot.read_only,
         guest_block_size: slot.block_size.bytes(),
         guest_optimal_io_size: Some(optimal_io_bytes),
+        no_guest_flush,
         rate_limiter_config: if slot.rate_limited() {
             limiter_if_any(limits.disk())
         } else {
@@ -339,6 +349,7 @@ pub fn vm_config(description: &VmDescription, with: &Translation<'_>) -> Result<
                 spec.limits,
                 disk_queues_for(with.disk_queues, spec.boot.vcpus_max()),
                 with.optimal_io_bytes,
+                no_guest_flush(os, with.guest_flush),
             )
         })
         .collect();

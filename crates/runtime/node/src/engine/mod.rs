@@ -9,13 +9,14 @@ mod chores;
 mod fence;
 mod guards;
 mod identity;
-mod journal;
+pub(crate) mod journal;
 mod lanes;
 mod live;
 mod locks;
 mod moves;
 mod origin_reads;
 mod revisions;
+mod shares;
 mod stock;
 mod tasks;
 mod unrecorded;
@@ -53,8 +54,8 @@ pub use fence::{AdmissionFence, DrainProgress, FenceReason};
 pub use guards::{RestoreGates, RestorePlace, StartGuard};
 pub use identity::{NodeIdentity, OWNER_KEY_FILE, load_or_create_owner_key, random_bytes};
 pub use journal::{
-    ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, ErrorRecord, HandoffRecord,
-    OperationRequest, RootfsSection, SNAPSHOT_KIND, TimingSection,
+    ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, DiskVersionsSection, ErrorRecord,
+    HandoffRecord, OperationRequest, RootfsSection, SNAPSHOT_KIND, TimingSection, VersionedDisk,
 };
 pub use lanes::{Lane, LaneError, LaneKind, Lanes};
 pub use live::{Launch, Live, LiveVm};
@@ -65,7 +66,8 @@ pub(crate) use stock::{BuildGuard, Pick};
 pub use stock::{StockClaim, StockCount, StockView, WarmStock};
 pub use unrecorded::{UnrecordedKill, UnrecordedKills};
 
-pub(crate) use book::demand_of;
+pub use book::scratch_mib_of;
+pub(crate) use book::{demand_of, disk_mib_of};
 pub(crate) use journal::{
     advance, applied, begin, decode, failed, in_doubt, next_generation, replay, section,
 };
@@ -158,6 +160,12 @@ pub struct EngineParts<D: Driver> {
     pub remote: Arc<dyn RemoteStore>,
     /// The control store's archive calls.
     pub archives: Arc<dyn ArchiveAuthority>,
+    /// The control store's calls for the disk versions that are to be durable.
+    pub version_cell: Arc<dyn crate::versions::VersionAuthority>,
+    /// Where the objects of those versions go.
+    pub version_origin: Arc<dyn crate::versions::VersionOrigin>,
+    /// The control store's calls for the lists that a tenant reads of its disk versions.
+    pub version_index: Arc<dyn crate::versions::VersionIndex>,
     /// The catalog of the tenants' network policies, where the node keeps one: what a run's
     /// network is judged by after it opened.
     pub policies: Option<crate::policies::PolicyCatalog>,
@@ -181,6 +189,7 @@ impl<D: Driver> EngineParts<D> {
         guest: Arc<dyn GuestAgent>,
         assembly: Arc<dyn StartAssembly>,
     ) -> Self {
+        let origin = crate::subsystems::RemoteChannel::new(settings.run_dir.join("remote.sock"));
         EngineParts {
             settings,
             store,
@@ -195,6 +204,9 @@ impl<D: Driver> EngineParts<D> {
             publication: Arc::new(NoPublication),
             remote: Arc::new(NoRemote),
             archives: Arc::new(NoArchives),
+            version_cell: Arc::new(crate::versions::NoVersionAuthority),
+            version_origin: Arc::new(origin),
+            version_index: Arc::new(crate::versions::NoVersionIndex),
             policies: None,
             memory: MemoryReading {
                 total_bytes: u64::MAX / 2,
@@ -239,6 +251,9 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) publication: Arc<dyn Publication>,
     pub(crate) remote: Arc<dyn RemoteStore>,
     pub(crate) archives: Arc<dyn ArchiveAuthority>,
+    pub(crate) version_cell: Arc<dyn crate::versions::VersionAuthority>,
+    pub(crate) version_origin: Arc<dyn crate::versions::VersionOrigin>,
+    pub(crate) version_index: Arc<dyn crate::versions::VersionIndex>,
     pub(crate) policies: Option<crate::policies::PolicyCatalog>,
     pub(crate) fence: AdmissionFence,
     pub(crate) gate: RecoveryGate,
@@ -334,6 +349,25 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) condemning: Mutex<()>,
     /// The condemnations the node database holds.
     pub(crate) condemnations: std::sync::atomic::AtomicU64,
+    /// The open stores of disk versions, one object for each directory.
+    pub(crate) stores: crate::versions::Stores,
+    /// The disk versions that came from elsewhere.
+    pub(crate) imports: crate::versions::Imports,
+    /// The stores that wait for a compaction.
+    pub(crate) compactions: crate::versions::CompactQueue,
+    /// The guests that a cut of two disks may have left stopped.
+    pub(crate) stopped_guests: crate::entry::StoppedGuests,
+    /// The stores whose versions wait for the origin.
+    pub(crate) uploads: crate::versions::Lanes,
+    /// What the cell was told of the disk versions here, and what it is told next.
+    pub(crate) reports: Arc<crate::versions::Reports>,
+    /// When this process began, by the engine's clock: a commit of a version that the process
+    /// before it sent is good for a while yet.
+    pub(crate) began_ms: i64,
+    /// The takes of disk versions that run: one of a sandbox at a time.
+    pub(crate) take_turns: crate::entry::disk_versions::TakeTurns,
+    /// Whether a sweep of this process opened every store of disk versions once.
+    pub(crate) versions_swept: AtomicBool,
 }
 
 /// The control process's engine. Cloning it shares it.
@@ -395,6 +429,9 @@ impl<D: Driver + 'static> Engine<D> {
             publication,
             remote,
             archives,
+            version_cell,
+            version_origin,
+            version_index,
             policies,
             memory,
             disk,
@@ -415,6 +452,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 .into_error(source)
             })?;
+        let began_ms = clock.now_ms();
         let kills_dir = settings.unrecorded_kills_dir();
         let (unrecorded, entries) = UnrecordedKills::open(&kills_dir).context(IoSnafu {
             what: "open the unrecorded kills",
@@ -568,6 +606,9 @@ impl<D: Driver + 'static> Engine<D> {
             publication,
             remote,
             archives,
+            version_cell,
+            version_origin,
+            version_index,
             policies,
             fence,
             gate,
@@ -579,6 +620,15 @@ impl<D: Driver + 'static> Engine<D> {
             condemnations: std::sync::atomic::AtomicU64::new(
                 u64::try_from(condemnations.len()).unwrap_or(u64::MAX),
             ),
+            stores: crate::versions::Stores::default(),
+            imports: crate::versions::Imports::default(),
+            compactions: crate::versions::CompactQueue::default(),
+            stopped_guests: crate::entry::StoppedGuests::default(),
+            uploads: crate::versions::Lanes::default(),
+            reports: Arc::default(),
+            began_ms,
+            take_turns: crate::entry::disk_versions::TakeTurns::default(),
+            versions_swept: AtomicBool::new(false),
         };
         Ok(Engine {
             core: Arc::new(core),
@@ -683,6 +733,13 @@ impl<D: Driver + 'static> Engine<D> {
             settings.data_dirs.as_slice()
         };
         let mut devices = Vec::with_capacity(dirs.len());
+        if let Some(free) = (dirs.iter())
+            .filter_map(|dir| core.disk.free_inodes(dir))
+            .min()
+        {
+            (crate::metrics::METRICS.data_dir_free_inodes)
+                .set(i64::try_from(free).unwrap_or(i64::MAX));
+        }
         let (mut size, mut available, mut measured) = (0u64, 0u64, false);
         for dir in dirs {
             let device = std::fs::metadata(dir).ok().map(|metadata| metadata.dev());

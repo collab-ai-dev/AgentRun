@@ -189,6 +189,29 @@ pub(crate) fn holdings(
     bytes
 }
 
+/// Adds what the store of disk versions in `store` holds, by device: the allocated bytes of
+/// each of its files once. A version links the files that its sandbox's chain and hold link, so
+/// a file of two links is the store's and theirs, and both go with the sandbox; a file of more
+/// links is also another sandbox's, and is freed by neither.
+pub(crate) fn add_store(store: &Path, bytes: &mut BTreeMap<u64, u64>) {
+    let mut seen = AHashSet::new();
+    add_store_files(store, &mut seen, bytes);
+}
+
+fn add_store_files(path: &Path, seen: &mut AHashSet<(u64, u64)>, bytes: &mut BTreeMap<u64, u64>) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            add_store_files(&entry.path(), seen, bytes);
+        }
+    } else if meta.is_file() && meta.nlink() <= 2 && seen.insert((meta.dev(), meta.ino())) {
+        let held = bytes.entry(meta.dev()).or_default();
+        *held = held.saturating_add(meta.blocks().saturating_mul(512));
+    }
+}
+
 /// The device of the filesystem holding `path`.
 fn device_of(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.dev())
@@ -518,7 +541,16 @@ impl<D: Driver + 'static> Engine<D> {
                 } else {
                     let directory = Path::new(&snapshot.directory);
                     let hold = hold_of(core, directory);
-                    holdings(directory, hold.as_deref(), short, device_of)
+                    let mut bytes = holdings(directory, hold.as_deref(), short, device_of);
+                    // Its disk versions end with it: they weigh what they hold.
+                    if let Some(store) = self.store_dir(entry.sandbox_id) {
+                        let wanted = device_of(&store)
+                            .is_some_and(|device| short.get(&device).is_some_and(|n| *n > 0));
+                        if wanted {
+                            add_store(&store, &mut bytes);
+                        }
+                    }
+                    bytes
                 };
                 Some(Pause {
                     sandbox: entry.sandbox_id,
@@ -634,7 +666,12 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let directory = PathBuf::from(&snapshot.directory);
         let hold = hold_of(core, &directory);
-        let bytes = checkpoint_bytes(&directory, hold.as_deref())
+        let mut held = checkpoint_bytes(&directory, hold.as_deref());
+        let store = self.store_dir(sandbox);
+        if let Some(store) = &store {
+            add_store(store, &mut held);
+        }
+        let bytes = held
             .values()
             .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
         if let Err(error) = core.publication.stop(sandbox) {
@@ -650,6 +687,11 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         // A pause's encode ends with the paused state: a later encode writes nothing.
         crate::entry::encode::end_pause_encode(core, sandbox);
+        // Its disk versions go now and not at the sweep, as its checkpoint does.
+        if store.is_some() {
+            let staged = self.stage_store_end(sandbox);
+            crate::versions::unlink(staged);
+        }
         // The checkpoint goes now, not at a release, so the next reading sees its bytes gone.
         // Its record goes first: files a failure leaves are the sweep's.
         let freed = match drop_checkpoint(core, artifact) {

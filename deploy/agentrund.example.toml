@@ -67,6 +67,8 @@ starts = 0
 reads = 16
 mutations = 64
 background = 8
+# Takes of disk versions at once: each waits for its guest to write its disk back.
+versions = 64
 
 # The bounds of this node's placement, each with its own default. `worker_queue_capacity` holds
 # the creates admitted here that wait for one of `node.placement_workers` (at least that many): one
@@ -347,6 +349,9 @@ kind = "linux"
 # kernel = "/opt/agentrun/kernels/vmlinux-6.6-cloudhv"
 # boot_args = "console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
 # api_ready_timeout_ms = 15000
+# Whether a Linux guest's disks offer it a flush. Nothing on a node outlives a loss of its power,
+# so a flush only costs the guest's syncs their time.
+# guest_flush = false
 
 # The CPU templates this node may pin a guest to.
 #

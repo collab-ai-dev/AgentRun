@@ -9,6 +9,7 @@ use axum::routing::MethodFilter;
 use super::body::Size;
 use super::roles::AccessRole;
 use super::{Call, Reply, routes};
+use crate::call::CallClass;
 use crate::error::Result;
 
 /// One route of the store API.
@@ -27,6 +28,8 @@ pub struct Route {
     pub roles: &'static [AccessRole],
     /// The most its body holds.
     pub body: Size,
+    /// Whose turns it takes.
+    pub class: CallClass,
     /// What serves it on a call thread; the metrics are read with every thread taken too.
     pub(super) run: Option<fn(&Call<'_>) -> Result<Reply>>,
 }
@@ -49,6 +52,15 @@ macro_rules! verb {
     };
 }
 
+macro_rules! class {
+    () => {
+        CallClass::Ordinary
+    };
+    (index) => {
+        CallClass::Index
+    };
+}
+
 macro_rules! run {
     (metrics) => {
         None
@@ -58,9 +70,10 @@ macro_rules! run {
     };
 }
 
-/// `METHOD "path" : "verb" => handler [roles] body;`
+/// `METHOD "path" : "verb" => handler [roles] body, class;`
 macro_rules! routes {
-    ($($method:ident $path:literal $(: $verb:literal)? => $run:ident [$($role:ident)+] $($size:ident)?;)+) => {
+    ($($method:ident $path:literal $(: $verb:literal)? => $run:ident [$($role:ident)+] $($size:ident)?
+        $(, $class:ident)?;)+) => {
         &[$(Route {
             name: stringify!($run),
             method: stringify!($method),
@@ -69,6 +82,7 @@ macro_rules! routes {
             verb: verb!($($verb)?),
             roles: &[$(AccessRole::$role),+],
             body: size!($($size)?),
+            class: class!($($class)?),
             run: run!($run),
         }),+]
     };
@@ -114,6 +128,16 @@ pub const ROUTES: &[Route] = routes! {
     POST "/internal/v1/archives/handoffs" => post_handoff_commit [ApiServer] Commit;
     POST "/internal/v1/replicas/commits" => post_replica_commit [ApiServer] Commit;
     POST "/internal/v1/replicas/releases" => post_replica_release [ApiServer] Record;
+    POST "/internal/v1/disk-versions/commits" => post_disk_version_commit [ApiServer] Document;
+    POST "/internal/v1/disk-versions/expirations" => post_disk_version_expirations [AdminWorker] Record;
+    GET "/internal/v1/disk-versions/{version}" => get_disk_version [ApiServer];
+    POST "/internal/v1/disk-versions/{version}" : "amend" => amend_disk_version [ApiServer] Record;
+    POST "/internal/v1/disk-versions/{version}" : "release" => release_disk_version [ApiServer] Record;
+    POST "/internal/v1/disk-version-index/reports" => post_disk_version_report [ApiServer] Document, index;
+    POST "/internal/v1/disk-version-index/rosters" => post_disk_version_roster [ApiServer] Document, index;
+    POST "/internal/v1/disk-version-index:query" => post_disk_version_query [ApiServer] Record, index;
+    GET "/internal/v1/disk-version-index/{version}" => get_disk_version_entry [ApiServer], index;
+    GET "/internal/v1/disk-version-usage" => get_disk_version_usage [ApiServer], index;
     GET "/internal/v1/handoffs" => get_handoffs [AdminWorker];
     GET "/internal/v1/handoffs/{sandbox_id}" => get_handoff [ApiServer];
     POST "/internal/v1/handoffs/{sandbox_id}" : "assign" => assign_handoff [ApiServer] Record;
@@ -180,6 +204,13 @@ pub struct CallName(Option<usize>);
 impl CallName {
     /// A call that no route made.
     pub const INTERNAL: CallName = CallName(None);
+
+    /// Whose turns its calls take: those of its route.
+    pub(crate) fn class(self) -> CallClass {
+        self.0
+            .and_then(|at| ROUTES.get(at))
+            .map_or(CallClass::Ordinary, |route| route.class)
+    }
 
     /// Every route's.
     pub(super) fn all() -> impl Iterator<Item = (CallName, &'static Route)> {

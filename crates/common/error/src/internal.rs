@@ -109,6 +109,7 @@ internal_codes! {
     WireMismatch => "wire_mismatch";
     ArchiveSettling => "archive_settling";
     NotHeld => "not_held";
+    DiskVersionNotFound => "disk_version_not_found";
 }
 
 impl InternalCode {
@@ -161,7 +162,9 @@ impl InternalCode {
                     PublicAnswer::DEPENDENCY_AWAY
                 }
             },
-            I::Cancelled => P::NotFound.answer(),
+            // The version is not here; "the sandbox is not here" is another code, which makes
+            // the API server look for another owner.
+            I::Cancelled | I::DiskVersionNotFound => P::NotFound.answer(),
             I::IdempotencyConflict => P::IdempotencyConflict.answer(),
             I::Ambiguous => match kind {
                 OperationKind::Create => P::CreateOutcomeAmbiguous.answer(),

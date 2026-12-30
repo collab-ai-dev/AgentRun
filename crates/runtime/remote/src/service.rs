@@ -446,16 +446,27 @@ impl RemoteService {
     }
 
     async fn abort_uploads(&self, abort: wire::AbortUploads) -> answer::Answer {
-        let Some(publications) = &self.publications else {
-            return refuse("this remote process publishes nothing", false);
-        };
-        let uploads: BTreeMap<String, String> = abort.uploads.into_iter().collect();
-        let left = publications.abort_uploads(uploads).await;
+        // An upload with no ID is one that this process began for a store and knows itself.
+        let (known, uploads): (Vec<_>, Vec<_>) =
+            (abort.uploads.into_iter()).partition(|(_, upload)| upload.is_empty());
+        let mut left = Vec::new();
+        if !known.is_empty()
+            && let Some(origin) = &self.origin
+        {
+            let keys: Vec<String> = known.into_iter().map(|(key, _)| key).collect();
+            left = origin.give_up_uploads(&keys).await;
+        }
+        if !uploads.is_empty() {
+            let Some(publications) = &self.publications else {
+                return refuse("this remote process publishes nothing", false);
+            };
+            let uploads: BTreeMap<String, String> = uploads.into_iter().collect();
+            left.extend(publications.abort_uploads(uploads).await.into_keys());
+        }
         if left.is_empty() {
             closed()
         } else {
-            let keys: Vec<&str> = left.keys().map(String::as_str).collect();
-            refuse(format!("uploads left open: {}", keys.join(", ")), true)
+            refuse(format!("uploads left open: {}", left.join(", ")), true)
         }
     }
 

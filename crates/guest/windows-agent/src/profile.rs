@@ -51,6 +51,7 @@ pub fn refusal_of(operation: &str) -> Option<&'static str> {
         | "unmount_filesystems"
         | "mount_block"
         | "unmount_block"
+        | "write_back_block"
         | "mount_nfs"
         | "unmount_nfs"
         | "place_nfs_placeholders"

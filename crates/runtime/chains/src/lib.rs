@@ -15,6 +15,8 @@
 //! - [`copy`]: the copy of a base across disks, counted ([`METRICS`]).
 //! - [`recovery`]: the sweeps of the driver's start and of the lifecycle.
 //! - [`round_owned`]: the pages a running handoff's round copied, beside the round's file.
+//! - [`versions`]: the store of a sandbox's disk versions: its files, its counts and the pure
+//!   rules over them.
 //!
 //! Nothing here merges in the background or decides when to cut or fold: the caller does.
 
@@ -25,6 +27,8 @@ mod metrics;
 
 pub mod capture;
 pub mod chain;
+pub mod claim;
+pub mod content;
 pub mod copy;
 pub mod cut;
 pub mod device;
@@ -36,20 +40,28 @@ pub mod recovery;
 pub mod root;
 pub mod round_owned;
 pub mod shards;
+pub mod versions;
 pub mod writer;
 
 pub use agentrun_block_sys::ExpectedDevice;
-pub use capture::{Capture, Rebase, capture_paused, capture_running, ensure_parent_index};
+pub use capture::{
+    Capture, ParentIndex, Rebase, capture_paused, capture_running, ensure_parent_index,
+};
 pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
+pub use claim::{BOOT_FILE, Claimed, claim_for_boot, remove_discarded};
+pub use content::{ChainContent, Owner, owned_blocks};
 pub use copy::{LinkOutcome, link_or_copy};
-pub use cut::{BaseSource, Cut, CutRecovery, Drive, DriveUpdater, PendingCut};
+pub use cut::{
+    BaseSource, Cut, Drive, DriveUpdater, PendingCut, Served, Settled, base_link, not_taken,
+    served_by_process, served_by_seal, settle,
+};
 pub use device::{
     MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, device_alias, device_descriptor_name,
     identify_device,
 };
 pub use error::{ChainError, Result};
 pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, fold_apart, place_kept_fold};
-pub use hold::{HOLD_MOST, Hold, Pin, lay_out};
+pub use hold::{HOLD_MOST, Hold, Pin, lay_out, lay_out_version};
 pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};
 pub use root::{DataDirectory, DeltaRoot, VmDir};

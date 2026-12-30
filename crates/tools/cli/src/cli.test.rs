@@ -589,3 +589,264 @@ fn a_certificate_and_its_key_go_together() {
         assert_eq!(refused, ErrorKind::MissingRequiredArgument);
     }
 }
+
+fn create(args: &[&str]) -> Result<CreateArgs, clap::Error> {
+    let mut all = vec!["agentrun", "sandbox", "create"];
+    all.extend_from_slice(args);
+    match Cli::try_parse_from(all)?.command {
+        Command::Sandbox(SandboxCommand::Create(args)) => Ok(*args),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_create_names_its_data_disk_its_version_and_its_rules() {
+    let version = format!("dv1-{SANDBOX}-0123456789abcdef0123456789abcdef");
+    let args = create(&[
+        "--template",
+        "base",
+        "--data-disk",
+        "/work",
+        "--data-disk-gib",
+        "4",
+        "--from-version",
+        &version,
+        "--keep-last-count",
+        "7",
+        "--versions-max-bytes",
+        "1048576",
+    ])
+    .unwrap();
+    let request = args.request().unwrap().unwrap();
+    let disk = request.data_disk.unwrap();
+    assert_eq!((disk.path.as_str(), disk.size_gib), ("/work", 4));
+    assert_eq!(disk.from_version.as_deref(), Some(version.as_str()));
+    let rules = request.disk_versions.unwrap().rules.unwrap();
+    assert_eq!(
+        (rules.keep_last_count, rules.max_bytes),
+        (Some(7), Some(1_048_576))
+    );
+    assert_eq!(rules.keep_last_secs, None);
+    // No rule named: the server's are in force.
+    let args = create(&[
+        "--template",
+        "base",
+        "--data-disk",
+        "/work",
+        "--data-disk-gib",
+        "1",
+    ]);
+    let request = args.unwrap().request().unwrap().unwrap();
+    let versions = request.disk_versions.as_ref().unwrap();
+    assert!(request.data_disk.is_some() && versions.rules.is_none() && versions.root.is_none());
+
+    // Versions of the root alone: no data disk, and the root named in the versions.
+    let args = create(&[
+        "--template",
+        "base",
+        "--root-versions",
+        "--keep-last-count",
+        "3",
+    ])
+    .unwrap();
+    let request = args.request().unwrap().unwrap();
+    let versions = request.disk_versions.unwrap();
+    assert!(request.data_disk.is_none() && versions.root == Some(true));
+    assert_eq!(
+        versions.rules.and_then(|rules| rules.keep_last_count),
+        Some(3)
+    );
+    // A root that begins as a version keeps no versions of its own unless it says so.
+    let args = create(&["--template", "base", "--root-from-version", &version]).unwrap();
+    let request = args.request().unwrap().unwrap();
+    let versions = request.disk_versions.unwrap();
+    assert_eq!(
+        (versions.root, versions.root_from_version),
+        (None, Some(version.clone()))
+    );
+
+    // A disk needs its size, a size its disk, and a restore has the disks of its snapshot.
+    for refused in [
+        vec!["--template", "base", "--data-disk", "/work"],
+        vec!["--template", "base", "--data-disk-gib", "1"],
+        vec![
+            "--template",
+            "base",
+            "--data-disk",
+            "/work",
+            "--data-disk-gib",
+            "257",
+        ],
+        vec![
+            "--template",
+            "base",
+            "--data-disk",
+            "/work",
+            "--data-disk-gib",
+            "1",
+            "--startup",
+        ],
+        vec!["--template", "base", "--from-version", "dv1-x"],
+        vec![
+            "--request",
+            "create.json",
+            "--data-disk",
+            "/work",
+            "--data-disk-gib",
+            "1",
+        ],
+        vec!["--template", "base", "--keep-last-count", "0"],
+    ] {
+        assert!(create(&refused).is_err(), "{refused:?}");
+    }
+    let rules_alone = create(&["--template", "base", "--keep-last-secs", "60"]).unwrap();
+    assert!(rules_alone.request().unwrap_err().contains("--data-disk"));
+}
+
+#[test]
+fn the_commands_of_disk_versions_parse_and_a_take_needs_its_key() {
+    let cli = parse(&[
+        "disk-version",
+        "take",
+        SANDBOX,
+        "--key",
+        "take-1",
+        "--label",
+        "a=b",
+        "--keep",
+        "--root",
+        "--expires-after-secs",
+        "60",
+    ]);
+    let Command::DiskVersion(DiskVersionCommand::Take {
+        key,
+        labels,
+        keep,
+        durable,
+        expires_after_secs,
+        root,
+        ..
+    }) = cli.command
+    else {
+        panic!("not a take");
+    };
+    assert_eq!(key.as_str(), "take-1");
+    assert_eq!(labels, [("a".to_string(), "b".to_string())]);
+    assert_eq!((keep, durable, expires_after_secs), (true, false, Some(60)));
+    assert!(root);
+    let both = [
+        "agentrun",
+        "disk-version",
+        "take",
+        SANDBOX,
+        "--key",
+        "k",
+        "--root",
+        "--durable",
+    ];
+    let both = Cli::try_parse_from(both).unwrap_err();
+    assert_eq!(both.kind(), ErrorKind::ArgumentConflict);
+    let unkeyed = Cli::try_parse_from(["agentrun", "disk-version", "take", SANDBOX]).unwrap_err();
+    assert_eq!(unkeyed.kind(), ErrorKind::MissingRequiredArgument);
+
+    let cli = parse(&[
+        "disk-version",
+        "list",
+        SANDBOX,
+        "--limit",
+        "5",
+        "--cursor",
+        "9",
+    ]);
+    assert!(matches!(
+        cli.command,
+        Command::DiskVersion(DiskVersionCommand::List { ref list, .. })
+            if list.limit == Some(5) && list.cursor.as_deref() == Some("9")
+    ));
+    // The rules a command names are the whole set: none named is none in force.
+    let cli = parse(&["disk-version", "rules", SANDBOX, "--keep-last-secs", "3600"]);
+    let Command::DiskVersion(DiskVersionCommand::Rules { rules, .. }) = cli.command else {
+        panic!("not rules");
+    };
+    assert_eq!(rules.rules().unwrap().keep_last_secs, Some(3_600));
+    let cli = parse(&["disk-version", "rules", SANDBOX]);
+    let Command::DiskVersion(DiskVersionCommand::Rules { rules, .. }) = cli.command else {
+        panic!("not rules");
+    };
+    assert!(rules.rules().is_none());
+    let help = Cli::command()
+        .find_subcommand("disk-version")
+        .and_then(|command| command.find_subcommand("rules"))
+        .map(|command| command.get_about().unwrap().to_string())
+        .unwrap();
+    assert!(help.contains("whole set"), "{help}");
+
+    let cli = parse(&[
+        "disk-version",
+        "amend",
+        SANDBOX,
+        "dv1-x",
+        "--keep",
+        "false",
+        "--expires-after-secs",
+        "0",
+    ]);
+    assert!(matches!(
+        cli.command,
+        Command::DiskVersion(DiskVersionCommand::Amend {
+            keep: Some(false),
+            expires_after_secs: Some(0),
+            ..
+        })
+    ));
+    let cli = parse(&["disk-version", "delete", SANDBOX, "dv1-x"]);
+    assert!(matches!(
+        cli.command,
+        Command::DiskVersion(DiskVersionCommand::Delete { ref version_id, .. }) if version_id == "dv1-x"
+    ));
+
+    let search = [
+        "disk-version",
+        "search",
+        "--sandbox",
+        SANDBOX,
+        "--label",
+        "a=b",
+        "--state",
+        "lost",
+        "--taken-from-ms",
+        "5",
+        "--taken-before-ms",
+        "9",
+        "--limit",
+        "3",
+    ];
+    let Command::DiskVersion(DiskVersionCommand::Search {
+        sandbox,
+        labels,
+        state,
+        taken_from_ms,
+        taken_before_ms,
+        list,
+    }) = parse(&search).command
+    else {
+        panic!("not a search");
+    };
+    assert_eq!(sandbox.unwrap().to_string(), SANDBOX);
+    assert_eq!(labels, [("a".to_string(), "b".to_string())]);
+    assert_eq!(state.unwrap().model(), models::DiskVersionState::Lost);
+    assert_eq!(
+        (taken_from_ms, taken_before_ms, list.limit),
+        (Some(5), Some(9), Some(3))
+    );
+    let cli = parse(&["disk-version", "get", "dv1-x"]);
+    assert!(matches!(
+        cli.command,
+        Command::DiskVersion(DiskVersionCommand::Get { ref version_id }) if version_id == "dv1-x"
+    ));
+    let cli = parse(&["disk-version", "usage", "--all"]);
+    assert!(matches!(
+        cli.command,
+        Command::DiskVersion(DiskVersionCommand::Usage(ref list)) if list.all
+    ));
+}

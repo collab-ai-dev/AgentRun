@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use agentrun_cow::delta::ParentKind;
+use agentrun_cow::delta::{MAX_LAYERS, ParentKind};
 use agentrun_cow::device::{DeviceDescriptor, DeviceRecord};
 use snafu::{ResultExt, ensure};
 
@@ -14,7 +14,10 @@ use crate::chain::DiskChain;
 use crate::copy::{LinkOutcome, link_or_copy};
 use crate::cut::{BaseSource, Drive};
 use crate::error::{FormatSnafu, IoSnafu, RefusedSnafu, Result};
-use crate::names::{base_name, check_name, index_name, temporary_name, writer_name};
+use crate::names::{
+    VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, index_name, temporary_name,
+    writer_name,
+};
 use crate::root::{DataDirectory, DeltaRoot, VmDir, link_once, remove_tree, rename};
 use crate::writer::{Writer, WriterOptions};
 
@@ -255,9 +258,33 @@ pub fn lay_out(
     base: BaseSource<'_>,
     options: WriterOptions,
 ) -> Result<Writer> {
+    lay_out_most(hold, head, drive, base, options, HOLD_MOST)
+}
+
+/// Lays out a start of drive `drive` from the chain of a disk version, which `hold` keeps while
+/// the start runs: as [`lay_out`], for a chain as deep as a store of versions keeps one. The
+/// writer that it creates is the limit: a chain that leaves no room for it is refused.
+pub fn lay_out_version(
+    hold: &Hold,
+    head: &str,
+    drive: &Drive,
+    base: BaseSource<'_>,
+    options: WriterOptions,
+) -> Result<Writer> {
+    lay_out_most(hold, head, drive, base, options, MAX_LAYERS - 2)
+}
+
+fn lay_out_most(
+    hold: &Hold,
+    head: &str,
+    drive: &Drive,
+    base: BaseSource<'_>,
+    options: WriterOptions,
+    most: usize,
+) -> Result<Writer> {
     let chain = hold.chain(head)?;
     ensure!(
-        chain.sealed().len() <= HOLD_MOST,
+        chain.sealed().len() <= most,
         RefusedSnafu {
             reason: "the hold is deeper than a restore lays out",
         }
@@ -273,8 +300,11 @@ pub fn lay_out(
     let (kind, base_parent) = chain.base();
     match (kind, base) {
         (ParentKind::RawFile, BaseSource::File(path)) => {
+            // The numbered name of this drive, or the fixed name of a disk that keeps versions,
+            // which a clone may have at another place than its source had it.
             ensure!(
-                base_parent == base_name(drive.index()),
+                base_parent == base_name(drive.index())
+                    || [VERSIONED_BASE, VERSIONED_ROOT_BASE].contains(&base_parent),
                 RefusedSnafu {
                     reason: "the chain's base is not the drive's base name",
                 }

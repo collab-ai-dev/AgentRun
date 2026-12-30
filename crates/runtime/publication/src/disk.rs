@@ -49,9 +49,9 @@ const LAYER_MEMBER: &str = "overlaybd.commit";
 /// The ZFile block of a disk layer.
 const ZFILE_BLOCK: u32 = 16 << 10;
 /// The piece an encode reads at once.
-const PIECE: u64 = 1 << 20;
+pub(crate) const PIECE: u64 = 1 << 20;
 /// The deepest chain this producer qualifies.
-const MAX_LAYER_DEPTH: u16 = 64;
+pub(crate) const MAX_LAYER_DEPTH: u16 = 64;
 /// The encoder build, part of the index key of encoded deltas.
 const ENCODER_BUILD: &str = env!("CARGO_PKG_VERSION");
 /// The directory of the index of encoded deltas, under the objects.
@@ -207,7 +207,7 @@ impl Write for OffsetWriter<'_> {
 
 /// How a layer is named.
 #[derive(Clone, Copy, Debug)]
-enum Naming {
+pub(crate) enum Naming {
     /// By the SHA-256 of the object.
     Content,
     /// By a fresh assigned name of the tenant.
@@ -216,7 +216,7 @@ enum Naming {
 
 /// Writes one layer object into the store: the layer file encoded from what `feed` gives,
 /// wrapped in its archive, read back, named and committed.
-fn write_layer(
+pub(crate) fn write_layer(
     store: &PublicationStore,
     virtual_size: u64,
     compression: Compression,
@@ -1340,7 +1340,7 @@ impl DiskEncoder<'_> {
 
     /// The base's bootstrap extents and each new layer's; carried inline for all of them or for
     /// none: inline only where the base carries all of its and the total fits.
-    fn bootstrap(
+    pub(crate) fn bootstrap(
         &self,
         base: &[BootstrapExtent],
         layers: &[EncodedLayer],

@@ -406,6 +406,10 @@ pub fn policy_of(section: &TenantSection, tenant: TenantId, now_ms: u64) -> inte
         rootfs: section.rootfs.clone(),
         virt: section.virt.0,
         replica_period_secs: section.replica_period_secs,
+        data_disk_gib_max: section.data_disk_gib_max,
+        disk_version_keep_last_count: section.disk_version_keep_last_count,
+        durable_disk_version_gib_max: section.durable_disk_version_gib_max,
+        durable_disk_version_max: section.durable_disk_version_max,
         config_revision: section.config_revision,
         updated_at: i64::try_from(now_ms).unwrap_or(i64::MAX),
     }

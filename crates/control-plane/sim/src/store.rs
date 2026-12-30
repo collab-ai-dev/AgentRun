@@ -21,8 +21,8 @@ use agentrun_cp_store::backend::postgres::{
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Database, Lock, Row, Tx, Value};
 use agentrun_cp_store::logic::{
-    anchors, artifacts, evacuations, handoffs, nodes, notices, operations, page, retention,
-    templates, tenants, tenures, toolkits,
+    anchors, artifacts, disk_versions, evacuations, handoffs, nodes, notices, operations, page,
+    retention, templates, tenants, tenures, toolkits,
 };
 use agentrun_cp_store::schema::Table;
 use agentrun_cp_store::{CallBounds, Store, StoreError};
@@ -31,11 +31,12 @@ use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     AnchorCommand, AnchorPruneAnswer, AnchorPruneRequest, AnchorStateQuery, AnchorStates,
     AnchorWrite, ArchivedAnchorCounts, ArtifactReadyAnswer, ArtifactReadyOutcome,
-    ArtifactReadyRequest, ArtifactSealRequest, Evacuation, EvacuationPage, EvacuationProgress,
-    ExpiredOperationPage, HandoffRecoveryPage, InternalArtifactRecord, InternalErrorCode,
-    InternalOperationView, NodeContactQuery, NodeContactStates, NodeContacts, NodeContactsRecorded,
-    NodeInstanceKey, NodeNotice, NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot,
-    NodeWatchBatch, OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
+    ArtifactReadyRequest, ArtifactSealRequest, DiskVersionExpiryAnswer, DiskVersionExpiryRequest,
+    Evacuation, EvacuationPage, EvacuationProgress, ExpiredOperationPage, HandoffRecoveryPage,
+    InternalArtifactRecord, InternalErrorCode, InternalOperationView, NodeContactQuery,
+    NodeContactStates, NodeContacts, NodeContactsRecorded, NodeInstanceKey, NodeNotice,
+    NodeNoticeBatch, NodeNoticePage, NodeRecord, NodeRegistrySnapshot, NodeWatchBatch,
+    OperationEventBatch, OperationFailureRequest, OperationKind, OperationLease,
     OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
     RetiredIncarnations, RetiredRunsRequest, RetiredRunsSettled, SandboxAnchor,
     SandboxAnchorSnapshot, StoreDistributedTemplates, StoreTemplateRecord,
@@ -560,6 +561,31 @@ impl StoreApi for SimStore {
         self.call("prune tombstones", Access::Write, &|tx| {
             retention::prune(tx, request)
         })
+    }
+
+    async fn expire_disk_versions(
+        &self,
+        request: &DiskVersionExpiryRequest,
+    ) -> CallResult<DiskVersionExpiryAnswer> {
+        let grace = i64::try_from(request.grace_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        let limit = i64::from(request.limit);
+        let due = self.call("find disk versions to end", Access::Read, &|tx| {
+            disk_versions::due(tx, grace, request.after.as_ref(), limit)
+        })?;
+        let mut answer = DiskVersionExpiryAnswer::new(0, 0);
+        for place in &due {
+            let ended = self.call("end a disk version", Access::Write, &|tx| {
+                disk_versions::expire(tx, &place.version, grace)
+            });
+            match ended {
+                Ok(true) => answer.ended += 1,
+                Ok(false) => {}
+                Err(_) => answer.failed += 1,
+            }
+        }
+        let is_full = i64::try_from(due.len()) == Ok(limit);
+        answer.next = due.into_iter().next_back().filter(|_| is_full);
+        Ok(answer)
     }
 
     async fn handoffs(&self, after: Option<&str>, limit: u32) -> CallResult<HandoffRecoveryPage> {

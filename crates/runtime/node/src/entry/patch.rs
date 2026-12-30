@@ -111,6 +111,11 @@ impl<D: Driver + 'static> Engine<D> {
             if let Err(reason) = core.mounts.check_unattended(sandbox, unattended) {
                 return NotCapturableSnafu { sandbox, reason }.fail();
             }
+            crate::entry::versioned::check_lifecycle(
+                crate::entry::versioned::kept_of(&entry.record)?,
+                lifecycle.on_expiry,
+                lifecycle.expiry_pause_kind.as_deref(),
+            )?;
             patched.record.lifecycle = lifecycle;
         }
         let operation = begin(

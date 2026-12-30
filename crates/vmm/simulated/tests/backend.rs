@@ -16,9 +16,9 @@ use agentrun_identity::{OperationId, SandboxId};
 use agentrun_vmm_driver::cpu_template::CpuTemplateCatalog;
 use agentrun_vmm_driver::discovery::{AdoptionExpectation, UnownedReason};
 use agentrun_vmm_driver::{
-    CaptureForm, CaptureRequest, CreateRequest, DiskFate, Disposition, Driver, DriverError,
-    ExitStatus, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest, RestoreRequest,
-    RoundRequest, StartRequest, Vm,
+    CaptureForm, CaptureRequest, CreateRequest, CutBase, DiskCutRequest, DiskFate, Disposition,
+    Driver, DriverError, ExitStatus, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest,
+    RestoreRequest, RoundRequest, StartRequest, Vm,
 };
 use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
@@ -1446,6 +1446,207 @@ fn a_root_cut_seals_the_writer_while_the_guest_runs() {
     )
     .unwrap();
     assert_eq!(chain_now.sealed().len(), 2);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+/// [`chain_spec`] with a writable data disk on a chain of its own, over the base name that a
+/// disk that keeps versions has in every VM.
+fn two_chain_spec(dir: &Path) -> VmSpec {
+    let mut spec = chain_spec(dir);
+    let base = dir.join("data.img");
+    std::fs::File::create(&base)
+        .unwrap()
+        .set_len(1 << 26)
+        .unwrap();
+    let drive = agentrun_chains::Drive::new(agentrun_chains::VmDir::at(dir), 5, &dir.join("d5"));
+    let writer = drive
+        .create_versioned(&base, 1 << 26, agentrun_chains::WriterOptions::default())
+        .unwrap();
+    spec.data_disks.push(agentrun_vmm_ir::DataDisk {
+        path: agentrun_vmm_ir::HostPath::from_path(&writer.path).unwrap(),
+        size_bytes: 1 << 26,
+        read_only: false,
+        scratch: false,
+        keeps_versions: false,
+        block_size: agentrun_vmm_ir::BlockSize::B4096,
+    });
+    spec
+}
+
+/// The indexes of the root's and the data disk's drives.
+fn root_and_data(description: &VmDescription) -> (usize, usize) {
+    let layout = description.layout();
+    let of = |wanted: fn(&agentrun_vmm_ir::DriveRole) -> bool| {
+        layout
+            .drives()
+            .iter()
+            .find(|slot| wanted(&slot.role))
+            .unwrap()
+            .index
+    };
+    (
+        of(|role| matches!(role, agentrun_vmm_ir::DriveRole::TemplateDisk)),
+        of(|role| matches!(role, agentrun_vmm_ir::DriveRole::DataDisk { .. })),
+    )
+}
+
+fn request(drive: usize, sealed: &str) -> DiskCutRequest {
+    DiskCutRequest {
+        drive,
+        sealed: sealed.to_owned(),
+    }
+}
+
+fn sealed_count(dir: &Path, head: &str) -> usize {
+    agentrun_chains::DiskChain::from_head(dir, head)
+        .unwrap()
+        .sealed()
+        .len()
+}
+
+#[test]
+fn a_cut_of_a_data_disk_seals_it_under_the_name_given_and_answers_its_chain() {
+    let node = node();
+    let chain = node.dir.path().join("deltas");
+    std::fs::create_dir_all(&chain).unwrap();
+    let description = node.description(two_chain_spec(&chain));
+    let (root, data) = root_and_data(&description);
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let cuts = node
+        .backend
+        .cut_disks(op(), &vm, &[request(data, "v1.d5.cow")])
+        .unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    let [cut] = cuts.as_slice() else {
+        panic!("one disk was asked for");
+    };
+    assert_eq!(cut.drive, data);
+    assert_eq!(cut.sealed.as_path(), chain.join("v1.d5.cow"));
+    assert!(agentrun_chains::writer::is_sealed(cut.sealed.as_path()).unwrap());
+    assert!(cut.writer.as_path().ends_with("drive-5.1.cow"));
+    assert!(!agentrun_chains::writer::is_sealed(cut.writer.as_path()).unwrap());
+    assert_eq!(cut.size_bytes, 1 << 26);
+    assert_eq!(
+        cut.base,
+        CutBase::File(agentrun_vmm_ir::HostPath::from_path(&chain.join("versioned.base")).unwrap())
+    );
+    assert!(cut.takes_folds);
+    // The root was not touched.
+    assert!(!agentrun_chains::writer::is_sealed(&chain.join("drive-0.cow")).unwrap());
+    // A sealed name stands for one content: it is refused a second time, and nothing is cut.
+    for again in [
+        vec![request(data, "v1.d5.cow")],
+        vec![request(root, "v2.d0.cow"), request(data, "v1.d5.cow")],
+        vec![request(data, "v3.d5.cow"), request(data, "v4.d5.cow")],
+        vec![request(root, "v5.cow"), request(data, "v5.cow")],
+    ] {
+        let error = node.backend.cut_disks(op(), &vm, &again).unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied);
+    }
+    assert!(!agentrun_chains::writer::is_sealed(&chain.join("drive-0.cow")).unwrap());
+    assert_eq!(sealed_count(&chain, "v1.d5.cow"), 1);
+    // A drive that is no chain is refused before any disk is cut.
+    let error = node
+        .backend
+        .cut_disks(
+            op(),
+            &vm,
+            &[request(data, "v6.d5.cow"), request(99, "v6.d9.cow")],
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("drive 99"), "{error}");
+    assert!(!chain.join("v6.d5.cow").exists());
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn two_disks_are_cut_in_one_call_and_a_fault_between_them_keeps_the_first() {
+    let node = node();
+    let chain = node.dir.path().join("deltas");
+    std::fs::create_dir_all(&chain).unwrap();
+    let description = node.description(two_chain_spec(&chain));
+    let (root, data) = root_and_data(&description);
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let cuts = node
+        .backend
+        .cut_disks(
+            op(),
+            &vm,
+            &[request(root, "a.d0.cow"), request(data, "a.d5.cow")],
+        )
+        .unwrap();
+    assert_eq!(
+        cuts.iter().map(|cut| cut.drive).collect::<Vec<_>>(),
+        [root, data]
+    );
+    assert!(cuts[0].writer.as_path().ends_with("drive-0.1.cow"));
+    assert!(cuts[1].writer.as_path().ends_with("drive-5.1.cow"));
+    assert!(
+        matches!(&cuts[0].base, CutBase::File(base) if base.as_path().ends_with("drive-0.base"))
+    );
+    // A refusal before the first cut leaves both disks as they were.
+    node.host.inject_for(vm.backend_id(), Fault::CutFails);
+    let both = [request(root, "b.d0.cow"), request(data, "b.d5.cow")];
+    let error = node.backend.cut_disks(op(), &vm, &both).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(!chain.join("b.d0.cow").exists() && !chain.join("b.d5.cow").exists());
+    // A fault between the two: the first stands, sealed over all that the guest wrote, and
+    // the second disk still has its writer. The call cannot say that nothing happened.
+    node.host.inject_for(vm.backend_id(), Fault::LaterCutFails);
+    let error = node.backend.cut_disks(op(), &vm, &both).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert_eq!(vm.state(), VmState::Running);
+    assert_eq!(sealed_count(&chain, "b.d0.cow"), 2);
+    assert!(!chain.join("b.d5.cow").exists());
+    assert!(!agentrun_chains::writer::is_sealed(&chain.join("drive-5.1.cow")).unwrap());
+    // The next call goes on from there, under new names.
+    let cuts = node
+        .backend
+        .cut_disks(
+            op(),
+            &vm,
+            &[request(root, "c.d0.cow"), request(data, "c.d5.cow")],
+        )
+        .unwrap();
+    assert!(cuts[0].writer.as_path().ends_with("drive-0.3.cow"));
+    assert!(cuts[1].writer.as_path().ends_with("drive-5.2.cow"));
+    assert_eq!(sealed_count(&chain, "c.d0.cow"), 3);
+    assert_eq!(sealed_count(&chain, "c.d5.cow"), 2);
+    // The root cut is the case of one disk, and counts in the same chain.
+    let root_cut = node.backend.cut_root(op(), &vm).unwrap();
+    assert!(root_cut.writer.as_path().ends_with("drive-0.4.cow"));
+
+    // Two disks are cut under one stop of the vCPUs, which run again whatever happened: where
+    // the stop answered an error nothing is cut, and the resume is made all the same.
+    node.host.inject_for(vm.backend_id(), Fault::CutStopFails);
+    let both = [request(root, "d.d0.cow"), request(data, "d.d5.cow")];
+    let error = node.backend.cut_disks(op(), &vm, &both).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(!chain.join("d.d0.cow").exists() && !chain.join("d.d5.cow").exists());
+    // A resume that fails twice is made a third time.
+    for _ in 0..2 {
+        node.host.inject_for(vm.backend_id(), Fault::CutResumeFails);
+    }
+    node.backend.cut_disks(op(), &vm, &both).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    // After three failures the cuts stand, the call cannot say so, and the guest is stopped
+    // until somebody resumes it: a VM that says what it is.
+    for _ in 0..3 {
+        node.host.inject_for(vm.backend_id(), Fault::CutResumeFails);
+    }
+    let later = [request(root, "e.d0.cow"), request(data, "e.d5.cow")];
+    let error = node.backend.cut_disks(op(), &vm, &later).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert_eq!(vm.state(), VmState::Suspended);
+    assert!(chain.join("e.d0.cow").exists() && chain.join("e.d5.cow").exists());
+    node.backend.unsuspend(op(), &vm).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    // One disk stops nothing: no fault of the stop is met.
+    node.host.inject_for(vm.backend_id(), Fault::CutStopFails);
+    node.backend
+        .cut_disks(op(), &vm, &[request(data, "f.d5.cow")])
+        .unwrap();
     node.backend.kill(op(), vm).unwrap();
 }
 

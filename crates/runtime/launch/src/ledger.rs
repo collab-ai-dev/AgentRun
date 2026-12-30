@@ -7,6 +7,7 @@
 //! - **accepted**: room of placed creates the node answered for and did not admit yet;
 //! - **admitting**: room of admissions decided and not committed yet;
 //! - **exiting**: for each VMM a kill or pause ended that is still exiting, what its row gave up.
+//! - **left**: for each sandbox that ended, the disk of the files that wait for the origin still.
 //!
 //! Every decision checks that all five plus what it asks fit the ceiling. A refused decision
 //! leaves the ledger unchanged, and every release is idempotent. All but the offered room is
@@ -129,6 +130,8 @@ pub struct LedgerView {
     pub admitting: Charge,
     /// Room kept for VMMs still exiting.
     pub exiting: Charge,
+    /// Room that ended sandboxes still take: files on their way to the origin.
+    pub left: Charge,
     /// The number of rows charged.
     pub rows: usize,
     /// The number of live offers and holds.
@@ -145,7 +148,8 @@ impl LedgerView {
         self.committed
             .checked_add(&self.accepted)?
             .checked_add(&self.admitting)?
-            .checked_add(&self.exiting)
+            .checked_add(&self.exiting)?
+            .checked_add(&self.left)
     }
 
     /// Everything the ledger holds against its ceiling.
@@ -202,6 +206,9 @@ pub struct CapacityLedger {
     /// What each exiting VMM keeps, by the tenant whose row gave it up.
     exiting_vmms: BTreeMap<BackendId, Vec<(TenantId, Charge)>>,
     exiting: Charge,
+    /// What the files of each ended sandbox take that wait for the origin still.
+    left_by: BTreeMap<SandboxId, Charge>,
+    left: Charge,
     next_admission: u64,
 }
 
@@ -221,6 +228,8 @@ impl CapacityLedger {
             admitting: Charge::ZERO,
             exiting_vmms: BTreeMap::new(),
             exiting: Charge::ZERO,
+            left_by: BTreeMap::new(),
+            left: Charge::ZERO,
             next_admission: 1,
         }
     }
@@ -259,6 +268,7 @@ impl CapacityLedger {
             accepted: self.accepted,
             admitting: self.admitting,
             exiting: self.exiting,
+            left: self.left,
             rows: self.rows.len(),
             offers: self.offers.len(),
             accepts: self.accepts.len(),
@@ -701,6 +711,29 @@ impl CapacityLedger {
             self.tenant_gives_back(*tenant, room);
         }
         Some(kept_by(&kept))
+    }
+
+    /// Charges the ended sandbox `sandbox` the `room` that its files still take, in place of what
+    /// it was charged for them before; nothing takes the charge away. The files are there
+    /// already, so the ceiling is not asked. A total that would overflow changes nothing.
+    pub fn set_left(&mut self, sandbox: SandboxId, room: Charge) -> Result<()> {
+        let before = self.left_by.get(&sandbox).copied().unwrap_or(Charge::ZERO);
+        let left = self
+            .left
+            .saturating_sub(&before)
+            .checked_add(&room)
+            .context(OverflowSnafu {
+                what: "the room of ended sandboxes",
+            })?;
+        self.left = left;
+        self.tenant_holds(sandbox.tenant(), &room);
+        self.tenant_gives_back(sandbox.tenant(), &before);
+        if room.is_zero() {
+            self.left_by.remove(&sandbox);
+        } else {
+            self.left_by.insert(sandbox, room);
+        }
+        Ok(())
     }
 
     /// A VMM kept charged to its exit runs its row's guest again: what it kept becomes the room

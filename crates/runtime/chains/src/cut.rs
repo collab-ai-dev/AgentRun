@@ -2,16 +2,20 @@
 //! switch the guest to a new writer over it.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::DriveUpdate;
 use agentrun_cow::delta::ParentKind;
 use agentrun_error::BoxError;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 
-use crate::chain::DiskChain;
-use crate::error::{IoSnafu, NotSealedSnafu, RefusedSnafu, Result, UpdateSnafu};
-use crate::names::{base_name, check_name, next_writer_name, writer_name};
+use crate::chain::{DiskChain, header_of};
+use crate::error::{IoSnafu, NotSealedSnafu, RefusedSnafu, Result, UnsettledSnafu, UpdateSnafu};
+use crate::names::{
+    VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, fold_name, index_name,
+    is_writer_of, newest_writer_name, next_writer_name, writer_name,
+};
 use crate::root::{VmDir, link_once, make_read_only, point_symlink, remove_name};
 use crate::writer::{Writer, WriterOptions, is_sealed};
 
@@ -20,6 +24,12 @@ use crate::writer::{Writer, WriterOptions, is_sealed};
 pub trait DriveUpdater {
     /// Runs `update` on the drive: settles it, then seals its writer or switches it to a child.
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError>;
+
+    /// Whether the VMM serves `file`, asked after an update whose answer was lost or refused.
+    /// A VMM answers any request first, so that an earlier update of it has ended, and then its
+    /// open files are read ([`served_by_process`]); where no VMM holds the drive, the seal of
+    /// the old writer says it ([`served_by_seal`]).
+    fn serves(&mut self, file: &Path) -> Served;
 }
 
 /// What a drive's chain stands on.
@@ -29,6 +39,23 @@ pub enum BaseSource<'a> {
     File(&'a Path),
     /// A device descriptor already in the VM's directory, under this name.
     Device(&'a str),
+}
+
+/// The name in `vm` of the raw file that drive `drive` stands on: the numbered name where it
+/// is there, else the name that the chain of the drive's newest writer names. Every place that
+/// finds a drive's base asks here: the data disk that keeps versions has a name of its own.
+pub fn base_link(vm: &VmDir, drive: u32) -> PathBuf {
+    let numbered = vm.file(&base_name(drive));
+    if fs::symlink_metadata(&numbered).is_ok() {
+        return numbered;
+    }
+    let writer = newest_writer_name(vm.path(), drive);
+    let chain = DiskChain::from_writer(vm.path(), &writer)
+        .or_else(|_| DiskChain::from_head(vm.path(), &writer));
+    match chain {
+        Ok(chain) if chain.base().0 == ParentKind::RawFile => vm.file(chain.base().1),
+        _ => numbered,
+    }
 }
 
 /// One drive of a VM: its chain directory, its index, and the symlink in the VM's run
@@ -86,6 +113,51 @@ impl Drive {
             BaseSource::Device(name) => (ParentKind::DeviceDescriptor, name.to_owned()),
         };
         self.create_over(kind, &parent, size, options)
+    }
+
+    /// Creates the first writer of a data disk that keeps versions over the file `base`, named
+    /// [`VERSIONED_BASE`] and not by the drive's number, and points the drive's symlink at it.
+    pub fn create_versioned(
+        &self,
+        base: &Path,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Writer> {
+        self.create_named(VERSIONED_BASE, base, size, options)
+    }
+
+    /// [`Drive::create_versioned`] for a root that keeps versions: its base is named
+    /// [`VERSIONED_ROOT_BASE`], since a VM may have both disks.
+    pub fn create_versioned_root(
+        &self,
+        base: &Path,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Writer> {
+        self.create_named(VERSIONED_ROOT_BASE, base, size, options)
+    }
+
+    fn create_named(
+        &self,
+        name: &str,
+        base: &Path,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Writer> {
+        let link = self.vm.file(name);
+        std::os::unix::fs::symlink(base, &link).context(IoSnafu {
+            op: "link the base",
+            path: &link,
+        })?;
+        self.create_over(ParentKind::RawFile, name, size, options)
+    }
+
+    /// The name in the VM's directory of the raw file the drive's chain stands on, read from
+    /// the chain and never made of the drive's number; `None` for a chain over a device.
+    pub fn base_link(&self) -> Result<Option<PathBuf>> {
+        let chain = self.chain()?;
+        let (kind, name) = chain.base();
+        Ok((kind == ParentKind::RawFile).then(|| self.vm.file(name)))
     }
 
     /// Creates the drive's first writer over the parent `parent` of kind `kind` in the VM's
@@ -162,8 +234,7 @@ impl Drive {
     }
 }
 
-/// The names of a cut in flight. The node keeps them until the cut ends, so that after a crash
-/// it reads the writer's `sealed` byte and finishes or undoes the cut.
+/// The names of a cut in flight, between its preparation and the drive update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingCut {
     /// The writer the cut seals.
@@ -181,16 +252,6 @@ pub struct Cut {
     pub sealed: String,
     /// The child writer's name.
     pub child: String,
-}
-
-/// What the recovery of an interrupted cut did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CutRecovery {
-    /// The writer was sealed: the cut stands, and the drive names the child.
-    Stood,
-    /// The writer was not sealed: the drive names the writer again; the child and the sealed
-    /// name are gone.
-    Undone,
 }
 
 impl Cut {
@@ -224,9 +285,11 @@ impl Cut {
         Ok(pending)
     }
 
-    /// The drive update and what follows it: the VMM seals the writer and serves the child; the
-    /// node checks the writer is sealed, and if it is not, points the drive back at the writer
-    /// and removes the child.
+    /// The drive update and what follows it: the VMM seals the writer and serves the child, and
+    /// the sealed file keeps the one name that its child knows it by. An update that fails, or
+    /// that left the writer unsealed, is settled at once as a move that a stop left ([`settle`]):
+    /// an answer that was lost may stand for a move that was made, and one that timed out for a
+    /// move that the VMM still makes.
     pub fn send(
         drive: &Drive,
         pending: &PendingCut,
@@ -238,20 +301,31 @@ impl Cut {
                 child: vm.file(&pending.child),
             })
             .context(UpdateSnafu);
-        if is_sealed(&vm.file(&pending.writer))? {
-            // The answer may be lost while the cut stood.
+        let stood = || Cut {
+            sealed: pending.sealed.clone(),
+            child: pending.child.clone(),
+        };
+        if result.is_ok() && is_sealed(&vm.file(&pending.writer))? {
             make_read_only(&vm.file(&pending.writer))?;
-            return Ok(Cut {
-                sealed: pending.sealed.clone(),
-                child: pending.child.clone(),
-            });
+            // Under its writer's name too, a fold that replaces the sealed file would free
+            // nothing while the VM runs.
+            if pending.sealed != pending.writer {
+                remove_name(&vm.file(&pending.writer))?;
+            }
+            keep_first_name(vm, drive.index(), &pending.child)?;
+            return Ok(stood());
         }
-        Self::undo(drive, pending)?;
-        result?;
-        NotSealedSnafu {
-            name: pending.writer.clone(),
+        let serves = std::cell::RefCell::new(updater);
+        match settle(drive, &|file| serves.borrow_mut().serves(file))? {
+            Settled::Stood { .. } => Ok(stood()),
+            Settled::TakenBack { .. } | Settled::Nothing | Settled::NoProcess => {
+                result?;
+                NotSealedSnafu {
+                    name: pending.writer.clone(),
+                }
+                .fail()
+            }
         }
-        .fail()
     }
 
     /// A whole cut: [`Cut::prepare`], then [`Cut::send`].
@@ -265,26 +339,6 @@ impl Cut {
         Self::send(drive, &pending, updater)
     }
 
-    /// Recovers a cut a crash interrupted: reads the writer's `sealed` byte, and finishes the
-    /// cut (sealed) or undoes it (not sealed).
-    pub fn recover(drive: &Drive, pending: &PendingCut) -> Result<CutRecovery> {
-        let vm = drive.vm();
-        let writer = vm.file(&pending.writer);
-        if is_sealed(&writer)? {
-            ensure!(
-                vm.file(&pending.child).exists(),
-                RefusedSnafu {
-                    reason: "the writer is sealed but the cut's child is gone",
-                }
-            );
-            drive.point_at(&pending.child)?;
-            make_read_only(&writer)?;
-            return Ok(CutRecovery::Stood);
-        }
-        Self::undo(drive, pending)?;
-        Ok(CutRecovery::Undone)
-    }
-
     /// Points the drive back at the writer and removes the child and the sealed name.
     fn undo(drive: &Drive, pending: &PendingCut) -> Result<()> {
         let vm = drive.vm();
@@ -295,6 +349,298 @@ impl Cut {
         }
         Ok(())
     }
+}
+
+/// What a VMM says of one file of a drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    /// It answered a request, and has the file open.
+    Yes,
+    /// It answered a request, and does not have it open.
+    No,
+    /// Nobody can say: it did not answer, or its files could not be read.
+    Unknown,
+    /// There is no VMM process any more.
+    NoProcess,
+}
+
+/// What [`settle`] found of a drive and did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// No move was open.
+    Nothing,
+    /// The VMM serves the next writer: the cut stands, and the drive names the writer `child`.
+    Stood {
+        /// The writer the guest writes to.
+        child: String,
+    },
+    /// The VMM serves the old writer: the drive names it again, and the next writer is gone.
+    TakenBack {
+        /// The writer the guest writes to.
+        writer: String,
+    },
+    /// No VMM process is left: no request can be under way, and the row of the sandbox decides
+    /// what becomes of the files.
+    NoProcess,
+}
+
+/// A writer of a drive, as its directory has it.
+struct Named {
+    name: String,
+    inode: u64,
+    sealed: bool,
+    /// The name it knows its parent by, where that is a sealed delta.
+    parent: Option<String>,
+}
+
+/// The writers of drive `index` in `vm`, one of each file.
+fn writers_of(vm: &VmDir, index: u32) -> Result<Vec<Named>> {
+    let dir = vm.path();
+    let entries = fs::read_dir(dir).context(IoSnafu {
+        op: "list a VM's directory",
+        path: dir,
+    })?;
+    let mut writers: Vec<Named> = Vec::new();
+    for entry in entries {
+        let entry = entry.context(IoSnafu {
+            op: "list a VM's directory",
+            path: dir,
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_writer_of(&name, index) {
+            continue;
+        }
+        let path = dir.join(&name);
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || writers.iter().any(|w| w.inode == metadata.ino()) {
+            continue;
+        }
+        if metadata.len() == 0 {
+            // A writer that a kill left before its header was written: no VMM was told of it.
+            remove_name(&path)?;
+            continue;
+        }
+        let header = header_of(&path)?;
+        let parent =
+            (header.parent_kind == ParentKind::SealedDelta).then(|| header.parent_name.clone());
+        writers.push(Named {
+            name,
+            inode: metadata.ino(),
+            sealed: header.sealed,
+            parent,
+        });
+    }
+    Ok(writers)
+}
+
+fn inode_of(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path).ok().map(|m| m.ino())
+}
+
+/// Settles a move of `drive` to a new writer that a stop of the node or a lost answer left open:
+/// one function for a running and for a paused guest, before every cut and capture and when a
+/// node adopts a VM.
+///
+/// A drive with one writer has no open move, and `serves` is not asked. Two writers of which one
+/// stands on the other are the move: `serves` says which of them the VMM has, and the move is
+/// finished or taken back. Where nobody can say, nothing is removed and the call fails: the
+/// VMM may still go on to the next writer.
+pub fn settle(drive: &Drive, serves: &dyn Fn(&Path) -> Served) -> Result<Settled> {
+    let vm = drive.vm();
+    let writers = writers_of(vm, drive.index())?;
+    // The newest writer is the one no other stands on.
+    let stands_on = |child: &Named, parent: &Named| {
+        child
+            .parent
+            .as_ref()
+            .is_some_and(|name| inode_of(&vm.file(name)) == Some(parent.inode))
+    };
+    let top = writers
+        .iter()
+        .find(|w| !writers.iter().any(|other| stands_on(other, w)));
+    let old = top.and_then(|top| writers.iter().find(|w| stands_on(top, w)));
+    let (Some(top), Some(old)) = (top, old) else {
+        // One writer. A kill between the link of its sealed name and its child left that name: a
+        // second name of a file that is still written, with which a later fold would free
+        // nothing.
+        if let [only] = writers.as_slice()
+            && !only.sealed
+        {
+            remove_aliases(vm, only)?;
+        }
+        return Ok(Settled::Nothing);
+    };
+    let unsettled = |reason: &'static str| {
+        crate::METRICS.move_unsettled();
+        UnsettledSnafu {
+            drive: drive.index(),
+            reason,
+        }
+        .fail()
+    };
+    match serves(&vm.file(&top.name)) {
+        Served::NoProcess => return Ok(Settled::NoProcess),
+        Served::Unknown => return unsettled("nobody can say which writer the VMM serves"),
+        Served::Yes if !old.sealed => {
+            return unsettled("the VMM serves the next writer over a parent that is not sealed");
+        }
+        Served::Yes => {
+            drive.point_at(&top.name)?;
+            for sealed in writers.iter().filter(|w| w.inode != top.inode && w.sealed) {
+                make_read_only(&vm.file(&sealed.name))?;
+                // Its child knows it by another name: the writer's name goes.
+                let known = writers
+                    .iter()
+                    .filter(|child| stands_on(child, sealed))
+                    .filter_map(|child| child.parent.as_ref())
+                    .any(|name| *name != sealed.name);
+                if known {
+                    remove_name(&vm.file(&sealed.name))?;
+                }
+            }
+            keep_first_name(vm, drive.index(), &top.name)?;
+            crate::METRICS.move_settled();
+            return Ok(Settled::Stood {
+                child: top.name.clone(),
+            });
+        }
+        Served::No => {}
+    }
+    match serves(&vm.file(&old.name)) {
+        Served::Yes => {}
+        Served::NoProcess => return Ok(Settled::NoProcess),
+        Served::No | Served::Unknown => {
+            return unsettled("the VMM serves neither writer of the move");
+        }
+    }
+    drive.point_at(&old.name)?;
+    remove_name(&vm.file(&top.name))?;
+    if let Some(sealed) = top.parent.as_ref().filter(|name| **name != old.name) {
+        // Only the capture of a paused guest makes these before the move ends.
+        remove_name(&vm.file(&index_name(sealed)))?;
+        remove_name(&vm.file(&fold_name(drive.index(), sealed)))?;
+        remove_name(&vm.file(sealed))?;
+    }
+    keep_first_name(vm, drive.index(), &old.name)?;
+    crate::METRICS.move_settled();
+    Ok(Settled::TakenBack {
+        writer: old.name.clone(),
+    })
+}
+
+/// Keeps the name of the drive's first writer, which a VM's description names its drive by,
+/// once a cut took it from the file that it sealed: a symlink to the writer `writer` that the
+/// guest writes, and no second link of a sealed file. A file under that name stays.
+fn keep_first_name(vm: &VmDir, index: u32, writer: &str) -> Result<()> {
+    let first = vm.file(&writer_name(index));
+    let is_file = fs::symlink_metadata(&first).is_ok_and(|m| m.is_file());
+    if is_file {
+        return Ok(());
+    }
+    point_symlink(&first, Path::new(writer))
+}
+
+/// Removes each sealed delta's name in `vm` that is a second name of the writer `writer`.
+fn remove_aliases(vm: &VmDir, writer: &Named) -> Result<()> {
+    let dir = vm.path();
+    let entries = fs::read_dir(dir).context(IoSnafu {
+        op: "list a VM's directory",
+        path: dir,
+    })?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_delta = name.ends_with(".cow") && !name.starts_with('.');
+        if is_delta && name != writer.name && inode_of(&dir.join(&name)) == Some(writer.inode) {
+            remove_name(&dir.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// The sealed deltas of `drive`'s chain, as its names give them, that the process `pid` does not
+/// have open: after a cut, the files that the VMM's engine did not take. An engine that cannot
+/// stand on the names goes on with the list that it had and says nothing, so each such cut
+/// brings its chain nearer to the limit and a fold frees nothing. Counted where any is named.
+/// None where the files of the process cannot be read.
+#[cfg(target_os = "linux")]
+pub fn not_taken(drive: &Drive, pid: u32) -> Result<Option<Vec<String>>> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Ok(None);
+    };
+    let open: std::collections::HashSet<(u64, u64)> = entries
+        .flatten()
+        .filter_map(|entry| fs::metadata(entry.path()).ok())
+        .map(|meta| (meta.dev(), meta.ino()))
+        .collect();
+    let chain = drive.chain()?;
+    let missing: Vec<String> = chain
+        .sealed()
+        .iter()
+        .filter(|delta| !open.contains(&(delta.device, delta.inode)))
+        .map(|delta| delta.name.clone())
+        .collect();
+    if !missing.is_empty() {
+        crate::METRICS.rebase_missed();
+    }
+    Ok(Some(missing))
+}
+
+/// The sealed deltas that a process does not have open: only Linux shows the files of another
+/// process.
+#[cfg(not(target_os = "linux"))]
+pub fn not_taken(_drive: &Drive, _pid: u32) -> Result<Option<Vec<String>>> {
+    Ok(None)
+}
+
+/// What the seal of the old writer `writer` says of `file`, where no VMM holds the drive and
+/// the node seals the writer itself at the move: the old writer is served until it is sealed,
+/// and the next one from then on.
+pub fn served_by_seal(writer: &Path, file: &Path) -> Served {
+    let Ok(sealed) = is_sealed(writer) else {
+        return Served::Unknown;
+    };
+    let old = inode_of(writer).is_some() && inode_of(writer) == inode_of(file);
+    if old != sealed {
+        Served::Yes
+    } else {
+        Served::No
+    }
+}
+
+/// Whether the process `pid` has `file` open, by its device and inode: what a VMM that just
+/// answered a request serves.
+#[cfg(target_os = "linux")]
+pub fn served_by_process(pid: u32, file: &Path) -> Served {
+    let Ok(target) = fs::metadata(file) else {
+        return Served::Unknown;
+    };
+    let fds = format!("/proc/{pid}/fd");
+    let entries = match fs::read_dir(&fds) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Served::NoProcess,
+        Err(_) => return Served::Unknown,
+    };
+    let mut unread = false;
+    for entry in entries {
+        match entry.and_then(|entry| fs::metadata(entry.path())) {
+            Ok(open) if open.dev() == target.dev() && open.ino() == target.ino() => {
+                return Served::Yes;
+            }
+            Ok(_) => {}
+            // A descriptor that closed while the directory was read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unread = true,
+        }
+    }
+    if unread { Served::Unknown } else { Served::No }
+}
+
+/// Whether the process `pid` has `file` open: only Linux shows the files of another process.
+#[cfg(not(target_os = "linux"))]
+pub fn served_by_process(_pid: u32, _file: &Path) -> Served {
+    Served::Unknown
 }
 
 #[cfg(test)]

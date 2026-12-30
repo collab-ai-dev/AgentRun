@@ -646,11 +646,12 @@ impl ThreadedWorker {
 
     fn kick_worker(&mut self, resume: bool, ops: &mut EventOps) {
         match std::mem::replace(&mut self.state, WorkerState::Parked) {
-            WorkerState::Paused(worker) => {
+            WorkerState::Paused(mut worker) => {
                 if !resume {
                     self.state = WorkerState::Paused(worker);
                     return;
                 }
+                super::local_cow_drive::follow_update(&mut worker.resources.disk);
                 Self::register_runtime_events(&worker.resources, ops);
                 self.state = WorkerState::Running(worker);
             }

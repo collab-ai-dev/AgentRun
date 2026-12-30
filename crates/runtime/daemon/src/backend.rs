@@ -716,6 +716,11 @@ impl DiskMeter for Statvfs {
             available: stat.f_bavail.saturating_mul(stat.f_frsize),
         })
     }
+
+    fn free_inodes(&self, dir: &Path) -> Option<u64> {
+        let stat = rustix::fs::statvfs(dir).ok()?;
+        (stat.f_files > 0).then_some(stat.f_favail)
+    }
 }
 
 /// The simulated host's filesystems, as a scenario filled them.
@@ -1085,6 +1090,8 @@ pub fn cloud_hypervisor_config(
     config.netns_path.clone_from(&inputs.netns);
     config.disk_queues = settings.disk_queues;
     config.guest_disk_read_ahead_kib = settings.guest_disk_read_ahead_kib;
+    config.guest_flush = settings.guest_flush;
+    config.settle_wait = std::time::Duration::from_millis(configuration.local_cow.settle_wait_ms);
     config.burst_restores_at = settings.burst_restores_at;
     config.timeouts = Timeouts::cloud_hypervisor(std::time::Duration::from_millis(
         settings.api_ready_timeout_ms,

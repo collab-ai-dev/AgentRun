@@ -43,6 +43,10 @@ pub struct CreateSandboxRequest {
     /// The export path.
     #[serde(rename = "exports", skip_serializing_if = "Option::is_none")]
     pub exports: Option<String>,
+    #[serde(rename = "data_disk", skip_serializing_if = "Option::is_none")]
+    pub data_disk: Option<models::DataDisk>,
+    #[serde(rename = "disk_versions", skip_serializing_if = "Option::is_none")]
+    pub disk_versions: Option<models::DiskVersionsRequest>,
     #[serde(rename = "diagnostics", skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
     #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
@@ -68,6 +72,8 @@ impl std::fmt::Debug for CreateSandboxRequest {
             .field("live_fs", &self.live_fs)
             .field("toolkits", &self.toolkits)
             .field("exports", &self.exports)
+            .field("data_disk", &self.data_disk)
+            .field("disk_versions", &self.disk_versions)
             .field("diagnostics", &self.diagnostics)
             .field("memory_guard", &self.memory_guard)
             .field("source_policy", &self.source_policy)
@@ -93,6 +99,8 @@ impl CreateSandboxRequest {
             live_fs: None,
             toolkits: None,
             exports: None,
+            data_disk: None,
+            disk_versions: None,
             diagnostics: None,
             memory_guard: None,
             source_policy: None,

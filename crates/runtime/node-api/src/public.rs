@@ -8,7 +8,8 @@
 //! parent's checkpoint. A create of a boot tries a take of the tenant's warm stock first unless it
 //! refuses warm delivery; the tenant's warm profiles of the node's own templates are served here
 //! and kept by the node. What a standalone node cannot do (a published fork, archive, migration,
-//! registered templates, snapshots' catalog, toolkits, network policies, operations) and what the
+//! registered templates, snapshots' catalog, toolkits, network policies, operations, the disk
+//! versions of all sandboxes) and what the
 //! engine does not run yet answers `unsupported_combination`; an unknown action `501`.
 
 use std::sync::Arc;
@@ -100,6 +101,24 @@ impl PublicRoutes {
                 "/v1/sandboxes/{target}/exports",
                 get(exports_read::<D>).post(sub_resource::<D>),
             )
+            .route(
+                "/v1/sandboxes/{target}/disk-versions",
+                post(crate::disk_versions::take::<D>).get(crate::disk_versions::list::<D>),
+            )
+            .route(
+                "/v1/sandboxes/{target}/disk-versions/rules",
+                axum::routing::put(crate::disk_versions::rules::<D>),
+            )
+            .route(
+                "/v1/sandboxes/{target}/disk-versions/{version}",
+                axum::routing::patch(crate::disk_versions::amend::<D>)
+                    .delete(crate::disk_versions::delete::<D>),
+            )
+            // The list of all sandboxes, a version by its ID alone and the usage are of the
+            // cell's index.
+            .route("/v1/disk-versions", any(not_offered::<D>))
+            .route("/v1/disk-versions/{*rest}", any(not_offered::<D>))
+            .route("/v1/disk-version-usage", any(not_offered::<D>))
             .route("/v1/operations/{*rest}", any(not_offered::<D>))
             .route("/v1/snapshots", get(list_snapshots::<D>))
             .route(
@@ -167,7 +186,7 @@ fn answer(result: Result<Response>, kind: OperationKind) -> Response {
 }
 
 /// The caller's tenant, and the sandbox a path names, which must be the tenant's.
-fn sandbox_of<D: Driver + 'static>(
+pub(crate) fn sandbox_of<D: Driver + 'static>(
     shared: &Shared<D>,
     headers: &HeaderMap,
     id: &str,
@@ -182,7 +201,7 @@ fn sandbox_of<D: Driver + 'static>(
 
 /// The mutation of a keyed request: its operation from the tenant, the sandbox and the key, its
 /// digest from the route and the body.
-fn mutation_of<T: serde::Serialize>(
+pub(crate) fn mutation_of<T: serde::Serialize>(
     headers: &HeaderMap,
     tenant: TenantId,
     sandbox: &SandboxId,
@@ -283,18 +302,20 @@ async fn create<D: Driver + 'static>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let created = create_inner(&shared, &headers, &body).await;
-    if let Err(error) = &created {
-        crate::placement::count_refused(error);
+    match create_inner(&shared, &headers, &body).await {
+        Ok(response) => response,
+        Err(error) => {
+            crate::placement::count_refused(&error);
+            crate::control::wire(&error, OperationKind::Create)
+        }
     }
-    answer(created, OperationKind::Create)
 }
 
 async fn create_inner<D: Driver + 'static>(
-    shared: &Shared<D>,
+    shared: &Arc<Shared<D>>,
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<Response> {
+) -> Result<Response, Arc<NodeApiError>> {
     let entered = Instant::now();
     let tenant = shared.credentials.tenant(headers)?;
     let request: public::CreateSandboxRequest = decode(body, false)?;
@@ -304,7 +325,7 @@ async fn create_inner<D: Driver + 'static>(
         .min(CREATE_WAIT)
         .min(shared.engine.settings().max_create_budget);
     if wait.is_zero() {
-        return Err(NodeApiError::invalid("timeout_secs is at least 1"));
+        return Err(NodeApiError::invalid("timeout_secs is at least 1").into());
     }
     let sandbox = SandboxId::standalone_create(tenant, shared.engine.identity().node_tag());
     let mut start = public_start(
@@ -315,6 +336,8 @@ async fn create_inner<D: Driver + 'static>(
         shared.settings.native(),
     )?;
     let owner = shared.owner.clone();
+    let left = crate::placement::with_version(shared, &start.create, &start.options, wait).await;
+    start.create.budget = left?;
     let submitted = Instant::now();
     let request_took = submitted.saturating_duration_since(entered);
     let (mut record, sandbox, dispatch_took, returned) = shared

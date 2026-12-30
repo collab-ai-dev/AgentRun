@@ -927,7 +927,9 @@ impl MountPlane {
                             mode: spec.mode,
                         });
                     }
-                    armed.data_disks.push(scratch_data_disk(delta, shape));
+                    armed
+                        .data_disks
+                        .push(scratch_data_disk(delta, shape, spec.versioned()));
                 }
                 (Some(Binding::Filesystem { tag, socket }), _) => {
                     let profile = declaration

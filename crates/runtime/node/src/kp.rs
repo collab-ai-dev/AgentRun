@@ -65,6 +65,12 @@ kill_points! {
     kp_t1 => "T1";
     /// Take, after the `running` and take commit.
     kp_t2 => "T2";
+    /// Take of a disk version, its row in the journal, before its disks are cut.
+    kp_dv1 => "DV1";
+    /// Take of a disk version, its disks cut, before the version is recorded.
+    kp_dv2 => "DV2";
+    /// Take of a disk version, the version recorded, before its row is closed.
+    kp_dv3 => "DV3";
     /// Restore of a checkpoint not held locally, after its closure was fetched and before the
     /// admitting transaction.
     kp_rr1 => "RR1";
@@ -128,13 +134,32 @@ kill_points! {
     kp_e4 => "E4";
 }
 
-/// Restart, inventory: a discovered VMM of `sandbox` before the driver adopts it. Adoption is no
-/// operation of its own: a test's hook sees it under a fresh operation ID.
-#[inline(never)]
-pub(crate) fn kp_ad1(sandbox: &SandboxId) {
-    std::hint::black_box(sandbox);
-    #[cfg(test)]
-    reached(Point::Named("AD1"), &OperationId::new_create());
+/// Points of work that is no operation of its own: a test's hook sees each under a fresh
+/// operation ID.
+macro_rules! kill_points_of_a_sandbox {
+    ($($(#[$meta:meta])* $name:ident => $label:literal;)*) => {
+        $(
+            $(#[$meta])*
+            #[inline(never)]
+            pub(crate) fn $name(sandbox: &SandboxId) {
+                std::hint::black_box(sandbox);
+                #[cfg(test)]
+                reached(Point::Named($label), &OperationId::new_create());
+            }
+        )*
+    };
+}
+
+kill_points_of_a_sandbox! {
+    /// Restart, inventory: a discovered VMM of the sandbox before the driver adopts it.
+    kp_ad1 => "AD1";
+    /// Compaction of a sandbox's versions, a fold written, before it is placed in the store.
+    kp_cf1 => "CF1";
+    /// Compaction, the fold placed in the store, before the running VM stands on it.
+    kp_cf2 => "CF2";
+    /// Upload of a version, the chain of the upload written, before the version is written as
+    /// durable.
+    kp_du1 => "DU1";
 }
 
 /// Just before a commit of a step of `operation`.

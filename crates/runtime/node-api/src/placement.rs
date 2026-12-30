@@ -70,6 +70,8 @@ use crate::start::{Attempt, Bind, WorkloadStart, workload_start};
 mod fetch;
 mod offers;
 
+pub(crate) use self::fetch::with_version;
+
 use fetch::{Fetches, Missing};
 
 /// How long the end of a create is kept for a query.
@@ -391,6 +393,7 @@ fn rejection_code(code: RefusalCode) -> wire::RejectionCode {
         R::InvalidRequest => W::InvalidRequest,
         R::NodeIncarnationMismatch => W::NodeIncarnationMismatch,
         R::OfferInvalidOrExpired => W::OfferInvalidOrExpired,
+        R::DiskVersionNotFound => W::DiskVersionNotFound,
     }
 }
 
@@ -580,6 +583,9 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
         I::ArtifactUnavailable | I::NoWarm | I::StockHeld | I::NotHere | I::NotHeld => {
             (C::HostFault, N::ArtifactUnavailable)
         }
+        // The refusal of its own ends a create before this; any other call that meets it
+        // named something that is not there.
+        I::DiskVersionNotFound => (C::Invalid, N::InvalidRequest),
         I::RemoteUnavailable => (C::HostFault, N::RemoteUnavailable),
         I::NetworkUnavailable => (C::HostFault, N::NetworkUnavailable),
         I::BackingFailed => (C::HostFault, N::BackingFailed),
@@ -619,6 +625,13 @@ fn refusal_of(error: &NodeApiError) -> Option<Refusal> {
                 RefusalCode::DuplicateConflict,
                 engine.to_string(),
             )),
+            // The disk version a data disk begins as is not in this node's stores: the scheduler
+            // ends the create on that, and holds nothing against this node.
+            EngineError::DiskVersions {
+                code: InternalCode::DiskVersionNotFound,
+                what,
+                ..
+            } => Some(Refusal::new(RefusalCode::DiskVersionNotFound, what.clone())),
             // A start from a startup checkpoint the node has not built yet is the scheduler's
             // to answer as such, never a fault of this host: nothing was started.
             EngineError::SnapshotNotReady { template, .. } => Some(
@@ -784,7 +797,9 @@ fn shape(vector: Option<&facts::ResourceVector>) -> Option<internal::ResourceReq
     whole.then(|| internal::ResourceRequest {
         vcpus: u32::try_from(millicores / 1_000).unwrap_or(u32::MAX),
         mem_mib: memory / MIB,
+        // The disk a placement asks for is the root's and that of the scratch disks beside it.
         disk_mib: disk / MIB,
+        scratch_mib: None,
     })
 }
 
@@ -1155,7 +1170,7 @@ async fn started<D: Driver + 'static>(
         let bound = fetch::network(shared, &tenant, &network, left);
         start.options.network = unless_cancelled(&run.cancelled, bound).await??;
     }
-    let mut fetched = false;
+    let mut asked_for = fetch::Asked::default();
     loop {
         let missing = {
             let worker = shared.placement.workers.acquire();
@@ -1166,14 +1181,16 @@ async fn started<D: Driver + 'static>(
             let mut asked = start.clone();
             let ran = shared.run(LaneKind::Starts, move |engine| {
                 asked.create.budget = budget.saturating_sub(received.elapsed());
-                start_accepted(&task, engine, &operation, asked, &accepted, fetched)
+                start_accepted(&task, engine, &operation, asked, &accepted, asked_for)
             });
             match ran.await.map_err(Arc::new)? {
                 Step::Done(reply) => return Ok(reply),
                 Step::Lacks(missing) => missing,
             }
         };
-        fetched = true;
+        // One thing is missing at a time: where the version of a disk has to be is known once
+        // the template is here. So a start asks again until it lacks nothing.
+        asked_for.note(&missing);
         let left = budget.saturating_sub(run.received.elapsed());
         let fetch = fetch::fetch(shared, &mut start, missing, left);
         unless_cancelled(&run.cancelled, fetch).await??;
@@ -1188,15 +1205,15 @@ enum Step {
     Lacks(Missing),
 }
 
-/// Starts an accepted create in the room held for it, unless it lacks what was not `fetched`
-/// yet.
+/// Starts an accepted create in the room held for it, unless it lacks what it was not
+/// `asked_for` yet.
 fn start_accepted<D: Driver + 'static>(
     shared: &Shared<D>,
     engine: &Engine<D>,
     operation: &str,
     start: WorkloadStart,
     accepted: &AcceptedCreate<D>,
-    fetched: bool,
+    asked_for: fetch::Asked,
 ) -> Result<Step, NodeApiError> {
     if start.create.budget.is_zero() {
         return Err(NodeApiError::from(EngineError::Refused {
@@ -1207,7 +1224,7 @@ fn start_accepted<D: Driver + 'static>(
             location: snafu::location!(),
         }));
     }
-    if !fetched && let Some(missing) = fetch::missing(engine, &start) {
+    if let Some(missing) = fetch::missing(engine, &start, asked_for)? {
         return Ok(Step::Lacks(missing));
     }
     let owner = &shared.owner;
@@ -1429,7 +1446,7 @@ pub(crate) fn judge<D: Driver + 'static>(
             vcpus: resources.vcpus,
             memory_mib: resources.mem_mib,
             disk_mib: resources.disk_mib,
-            scratch_mib: 0,
+            scratch_mib: resources.scratch_mib.unwrap_or(0),
             native_network,
         })
         .map_err(|error| Refusal::new(RefusalCode::InvalidRequest, error.to_string()))?;

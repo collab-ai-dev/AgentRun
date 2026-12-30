@@ -21,6 +21,7 @@ blocks its guest writes.
 | [operations.md](operations.md) | The engine a VMM runs: reads, writes, zeros, flush, concurrency, the ring, errors |
 | [chains.md](chains.md) | Seal, cut, holds, pins, folds, rebase, the depth limit, recovery and release |
 | [roots.md](roots.md) | Root shapes, drives, images, served bases, filesystems, data directories and their shards, the disk guard |
+| [versions.md](versions.md) | Disk versions: what a version is, the version store, folds behind the answers, rules, space, a reset of the host, the calls that would lose a data disk |
 
 ## Root modes of a start
 
@@ -93,7 +94,7 @@ another shard, and nothing moves between shards.
 | `node.data_dirs` | `[node.system_dir]` | One directory on each disk the node uses; each is a shard, with its delta root `deltas/` ([roots.md](roots.md#data-directories)) |
 | `capacity.disk.usage_refresh_secs` | 5 | How often the control and remote processes measure each data directory's filesystem |
 | `local_cow.allocate_ahead_kib` | 32 | Chunk allocated at a writer's first write into it: a power of two from 8 to 1024, or 0 |
-| `local_cow.settle_wait_ms` | 150 | The bound of a Firecracker cut's drain; Cloud Hypervisor keeps upstream's |
+| `local_cow.settle_wait_ms` | 150 | The bound of the drain at a cut of a running Cloud Hypervisor drive; Firecracker's is a constant of the VMM, 150 ms |
 | `local_cow.fold_fanin`, `hold_most` | 4, 16 | Fold tiers and the deepest hold |
 | `remote_block.serve_held_images` | `false` | Keep every start on a served root |
 | `remote_block.lower_dax` | `auto` | Attach overlay images as DAX pmem |

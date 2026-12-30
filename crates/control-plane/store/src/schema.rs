@@ -6,7 +6,7 @@
 //! text for every layout number ever used, so the change fails until [`LAYOUT`] moves to a new number.
 
 /// The layout number this build declares. A number is never used twice.
-pub const LAYOUT: i64 = 8;
+pub const LAYOUT: i64 = 9;
 
 /// The columns that hold the stamps of the feeds, with the rows a feed reads of each. Every one is
 /// the first of an index.
@@ -760,6 +760,96 @@ tables! {
         name: "tenant_network_catalogs",
         columns: &[text("tenant_id"), text("epoch"), int("revision"), int("floor")],
         key: &["tenant_id"],
+        indexes: &[],
+        foreign_keys: &[],
+        checks: &[],
+        sqlite_only: false,
+    };
+    DiskVersionDisks => TableDef {
+        // The disks of one sandbox that keeps versions, as its node reported them last.
+        name: "disk_version_disks",
+        columns: &[
+            text("sandbox_id"),
+            text("tenant_id"),
+            text("node_id"),
+            // Of the list of versions that the store was told.
+            text("digest"),
+            int("size_bytes"),
+            int("held_bytes"),
+            // The bytes held, in MiB, times the seconds, up to `measured_at`.
+            int("held_mib_secs"),
+            // The versions that rules dropped.
+            int("dropped"),
+            int("measured_at"),
+            int("open"),
+            int_null("ended_at"),
+        ],
+        key: &["sandbox_id"],
+        indexes: &[
+            index("disk_version_disks_tenant", &["tenant_id", "sandbox_id"]),
+            partial(
+                "disk_version_disks_node",
+                &["node_id", "sandbox_id"],
+                Partial::Equals("open", 1),
+            ),
+            partial("disk_version_disks_ended", &["ended_at"], Partial::NotNull("ended_at")),
+        ],
+        foreign_keys: &[],
+        checks: &[],
+        sqlite_only: false,
+    };
+    DiskVersions => TableDef {
+        // The versions of every tenant. The row of a durable one is part of its record; the others
+        // are an index that reports fill, and nothing depends on them.
+        name: "disk_versions",
+        columns: &[
+            // It begins with the sandbox's ID: the versions of a sandbox are one range of the key.
+            text("version_id"),
+            text("tenant_id"),
+            int("taken_at_ms"),
+            text("durability"),
+            int_null("expires_at"),
+            // The end time again, only of a durable version that has not ended: what the expiry
+            // reads, and nothing else.
+            int_null("due_at"),
+            int_null("ended_at"),
+            // The calls that changed the record, for a repeat of one.
+            text("calls"),
+            text("body"),
+        ],
+        key: &["version_id"],
+        indexes: &[
+            index("disk_versions_tenant", &["tenant_id", "taken_at_ms", "version_id"]),
+            partial("disk_versions_due", &["due_at", "version_id"], Partial::NotNull("due_at")),
+            partial("disk_versions_ended", &["ended_at"], Partial::NotNull("ended_at")),
+        ],
+        foreign_keys: &[],
+        checks: &[],
+        sqlite_only: false,
+    };
+    DiskVersionTenants => TableDef {
+        // What the durable versions of a tenant take together. Its lock is what makes two commits
+        // of one tenant count one after the other.
+        name: "disk_version_tenants",
+        columns: &[text("tenant_id"), int("versions"), int("stored_bytes")],
+        key: &["tenant_id"],
+        indexes: &[],
+        foreign_keys: &[],
+        checks: &[],
+        sqlite_only: false,
+    };
+    DiskVersionObjects => TableDef {
+        // Each object that a durable version of the tenant reaches, with the number of the
+        // versions that reach it: it is counted once, and goes with the last of them.
+        name: "disk_version_objects",
+        columns: &[
+            text("tenant_id"),
+            text("origin"),
+            text("object_name"),
+            int("bytes"),
+            int("versions"),
+        ],
+        key: &["tenant_id", "origin", "object_name"],
         indexes: &[],
         foreign_keys: &[],
         checks: &[],

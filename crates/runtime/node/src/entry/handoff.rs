@@ -336,9 +336,11 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::conflict(sandbox, entry.state, "handoff"));
         };
         let moved = agentrun_mounts::CaptureKind::PausedMove;
+        crate::entry::versioned::keeps_the_disk(&entry, moved, false)?;
         if let Err(reason) = core.mounts.capturable(sandbox, moved) {
             return crate::error::NotCapturableSnafu { sandbox, reason }.fail();
         }
+        crate::entry::pause::check_portable(&snapshot, "a move")?;
         let existing = self.archive_stage(&sandbox)?;
         match existing {
             Some((_, Some(record))) if record.migration == handoff.migration => {

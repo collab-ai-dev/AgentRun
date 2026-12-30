@@ -73,7 +73,8 @@ impl DataDirectory {
     }
 }
 
-/// A delta root: `vms/`, `holds/`, `pins/`, `merging/` and `device-bases/`.
+/// A delta root: `vms/`, `holds/`, `pins/`, `merging/`, `device-bases/`, `versions/` and, once
+/// a disk version came from elsewhere, `imports/`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DeltaRoot {
     path: PathBuf,
@@ -84,7 +85,7 @@ impl DeltaRoot {
     pub fn open(path: &Path) -> Result<Self> {
         create_dir(path, 0o755)?;
         create_dir(&path.join("vms"), 0o755)?;
-        for private in ["holds", "pins", "merging", "device-bases"] {
+        for private in ["holds", "pins", "merging", "device-bases", "versions"] {
             create_dir(&path.join(private), 0o700)?;
         }
         Ok(DeltaRoot {
@@ -110,6 +111,14 @@ impl DeltaRoot {
     /// `merging/`.
     pub fn merging(&self) -> PathBuf {
         self.path.join("merging")
+    }
+
+    /// `versions/`, created if absent: the stores of the sandboxes that keep disk versions,
+    /// one directory each. No VMM's rules name it: a VMM reads the links of its own `vms/<vm>/`.
+    pub fn versions(&self) -> Result<PathBuf> {
+        let path = self.path.join(crate::versions::VERSIONS_DIR);
+        create_dir(&path, 0o700)?;
+        Ok(path)
     }
 
     /// `vms/`.

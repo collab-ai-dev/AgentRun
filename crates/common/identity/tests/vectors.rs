@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use agentrun_identity::{
-    ArtifactId, ArtifactPurpose, DigestRoute, ExecutionId, InstanceId, NodeTag, OperationId,
-    OwnPauseCause, SandboxId, TenantId, Uuid, request_digest,
+    ArtifactId, ArtifactPurpose, DigestRoute, DiskVersionId, ExecutionId, InstanceId, NodeTag,
+    OperationId, OwnPauseCause, SandboxId, TenantId, Uuid, request_digest,
 };
 use serde_json::Value;
 
@@ -68,10 +68,39 @@ fn sandbox_ids_are_refused_in_order() {
 }
 
 #[test]
+fn disk_version_ids_parse_into_their_parts() {
+    for item in load("identity/disk-version-id.valid.json")
+        .as_array()
+        .unwrap()
+    {
+        let text = s(item, "text");
+        let id = DiskVersionId::parse(text).unwrap();
+        let expect = &item["expect"];
+        assert_eq!(id.sandbox().to_string(), s(expect, "sandbox"));
+        assert_eq!(id.tenant().as_str(), s(expect, "tenant"));
+        assert_eq!(id.tag().as_str(), s(expect, "tag"));
+        assert_eq!(id.uuid().to_string(), s(expect, "uuid"));
+        assert_eq!(id.to_string(), text, "one spelling");
+    }
+}
+
+#[test]
+fn disk_version_ids_are_refused_in_order() {
+    for item in load("identity/disk-version-id.invalid.json")
+        .as_array()
+        .unwrap()
+    {
+        let text = s(item, "text");
+        let refusal = DiskVersionId::parse(text).unwrap_err().refusal().unwrap();
+        assert_eq!(refusal.as_str(), s(&item["expect"], "refused"), "{text}");
+    }
+}
+
+#[test]
 fn every_derivation_matches_its_vector() {
     let items = load("identity/derived.valid.json");
     let items = items.as_array().unwrap();
-    assert_eq!(items.len(), 22);
+    assert_eq!(items.len(), 23);
     for item in items {
         let name = s(item, "name");
         let i = &item["inputs"];
@@ -119,6 +148,9 @@ fn every_derivation_matches_its_vector() {
             "archive artifact" => {
                 ArtifactId::archive(sandbox(i), n(i, "tenancy"), op(i, "pause_operation"))
                     .to_string()
+            }
+            "disk version artifact" => {
+                ArtifactId::disk_version(DiskVersionId::parse(s(i, "version")).unwrap()).to_string()
             }
             "traffic resume" => OperationId::traffic_resume(
                 sandbox(i),

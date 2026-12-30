@@ -41,13 +41,17 @@ pub struct ToolsVersion {
 
 impl ToolsVersion {
     /// The tools version this build describes.
-    pub const CURRENT: ToolsVersion = ToolsVersion::new(2, 6, 0);
+    pub const CURRENT: ToolsVersion = ToolsVersion::new(2, 7, 0);
     /// The lowest a node boots: the init mounts the writable root, and the agent its scratch
     /// disks, as the access-time argument says.
     pub const MIN_BOOTED: ToolsVersion = ToolsVersion::new(2, 2, 0);
     /// The lowest a node boots with the SDK daemon: the agent answers the guest's metadata
     /// address.
     pub const MIN_WITH_ENVD: ToolsVersion = ToolsVersion::new(2, 3, 0);
+    /// The lowest whose root keeps the versions a disk version of the root needs: the init
+    /// mounts the root's overlay without `volatile` where the boot says so, and the agent
+    /// writes the disk under it back.
+    pub const MIN_WITH_ROOT_SYNCS: ToolsVersion = ToolsVersion::new(2, 7, 0);
 
     /// A version.
     pub const fn new(major: u32, minor: u32, patch: u32) -> ToolsVersion {

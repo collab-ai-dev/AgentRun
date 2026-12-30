@@ -1,6 +1,6 @@
 [package]
 name = "agentrun-block-sys"
-description = "Safe read-only block-device identity and size, file extents and mappings, and the copy of a file by its data extents"
+description = "Safe read-only block-device identity and size, file extents and mappings, the start of a file's write-back, and the copy of a file by its data extents"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

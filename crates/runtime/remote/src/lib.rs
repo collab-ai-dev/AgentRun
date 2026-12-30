@@ -44,6 +44,7 @@ pub mod inventory;
 pub mod keeper;
 pub mod metrics;
 pub mod missing;
+pub mod open_uploads;
 pub mod peer;
 pub mod process;
 pub mod publication;

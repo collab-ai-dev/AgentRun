@@ -15,9 +15,9 @@ use crate::backend::{Access, Tx};
 use crate::error::{Refusal, Result, StoreError, refuse};
 use crate::logic::policy_feed::Poll;
 use crate::logic::{
-    PAGE_DEFAULT, PAGE_MAX, anchors, archives, artifacts, condemnations, copies, evacuations,
-    handoffs, network, nodes, notices, operations, retention, templates, tenants, tenures,
-    toolkits,
+    PAGE_DEFAULT, PAGE_MAX, anchors, archives, artifacts, condemnations, copies,
+    disk_version_index, disk_versions, evacuations, handoffs, network, nodes, notices, operations,
+    retention, templates, tenants, tenures, toolkits,
 };
 
 fn uuid(text: &str) -> Result<agentrun_identity::Uuid> {
@@ -115,6 +115,14 @@ struct TemplateQuery {
 #[serde(deny_unknown_fields)]
 struct TenantQuery {
     tenant_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    tenant_id: String,
+    after: Option<String>,
+    limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -531,6 +539,113 @@ pub(super) fn post_replica_release(c: &Call<'_>) -> Result<Reply> {
         let outcome = archives::replica_release(tx, &request)?;
         Ok(models::ReplicaReleaseAnswer { outcome })
     })
+}
+
+// ---- durable disk versions
+
+fn stale_disk_version(objects: Vec<String>) -> models::DiskVersionCommitAnswer {
+    models::DiskVersionCommitAnswer {
+        stale: Some(objects),
+        ..models::DiskVersionCommitAnswer::new(models::DiskVersionCommitOutcome::StaleCopies)
+    }
+}
+
+pub(super) fn post_disk_version_commit(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreDiskVersionCommit = c.body()?;
+    c.commit(stale_disk_version, |tx| disk_versions::commit(tx, &request))
+}
+
+/// Each version is ended in a transaction of its own, or one tenant's count would be held while
+/// another tenant's record is waited for. One that cannot be ended is named in the log and passed
+/// by: it keeps none after it alive.
+pub(super) fn post_disk_version_expirations(c: &Call<'_>) -> Result<Reply> {
+    let request: models::DiskVersionExpiryRequest = c.body()?;
+    let grace_ms = i64::try_from(request.grace_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let limit = i64::from(request.limit);
+    let due = c.transaction(Access::Read, |tx| {
+        disk_versions::due(tx, grace_ms, request.after.as_ref(), limit)
+    })?;
+    let full = due.len() as i64 >= limit;
+    let mut answer = models::DiskVersionExpiryAnswer::new(0, 0);
+    for place in due {
+        let ended = c.transaction(Access::Write, |tx| {
+            disk_versions::expire(tx, &place.version, grace_ms)
+        });
+        let version = place.version.clone();
+        answer.next = Some(place);
+        match ended {
+            Ok(ended) => answer.ended += u64::from(ended),
+            // The database itself is away: nothing after this one would be ended either.
+            Err(error @ StoreError::Unavailable { .. }) => return Err(error),
+            Err(error) => {
+                answer.failed += 1;
+                tracing::error!(%version, %error, "a disk version past its end time is not ended");
+                if matches!(error, StoreError::TimedOut { .. }) {
+                    // A row that another holds, or the end of the call's own time: the next page
+                    // begins after it.
+                    return Reply::json(StatusCode::OK, &answer);
+                }
+            }
+        }
+    }
+    answer.next = answer.next.filter(|_| full);
+    Reply::json(StatusCode::OK, &answer)
+}
+
+pub(super) fn get_disk_version(c: &Call<'_>) -> Result<Reply> {
+    let q: TenantQuery = c.query()?;
+    let version = c.param("version")?;
+    c.read(|tx| disk_versions::record(tx, version, &q.tenant_id))
+}
+
+pub(super) fn amend_disk_version(c: &Call<'_>) -> Result<Reply> {
+    let version = c.param("version")?;
+    let request: models::DiskVersionRecordAmend = c.body()?;
+    c.write(|tx| disk_versions::amend(tx, version, &request))
+}
+
+pub(super) fn release_disk_version(c: &Call<'_>) -> Result<Reply> {
+    let version = c.param("version")?;
+    let request: models::DiskVersionRecordRelease = c.body()?;
+    c.write(|tx| disk_versions::release(tx, version, &request))
+}
+
+// ---- the disk versions of a tenant, as the nodes tell of them
+
+pub(super) fn post_disk_version_report(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreDiskVersionReport = c.body()?;
+    c.write(|tx| disk_version_index::report(tx, &request))
+}
+
+/// The sandboxes that the page does not name end a few at a time: a node that lost its disk names
+/// none, and had any number of them.
+pub(super) fn post_disk_version_roster(c: &Call<'_>) -> Result<Reply> {
+    let request: models::StoreDiskVersionRoster = c.body()?;
+    loop {
+        let (answer, more) =
+            c.transaction(Access::Write, |tx| disk_version_index::roster(tx, &request))?;
+        if !more {
+            return Reply::json(StatusCode::OK, &answer);
+        }
+    }
+}
+
+pub(super) fn post_disk_version_query(c: &Call<'_>) -> Result<Reply> {
+    let query: models::DiskVersionIndexQuery = c.body()?;
+    c.read(|tx| disk_version_index::query(tx, &query))
+}
+
+pub(super) fn get_disk_version_entry(c: &Call<'_>) -> Result<Reply> {
+    let q: TenantQuery = c.query()?;
+    let version = c.param("version")?;
+    c.read(|tx| disk_version_index::get(tx, version, &q.tenant_id))
+}
+
+pub(super) fn get_disk_version_usage(c: &Call<'_>) -> Result<Reply> {
+    let q: UsageQuery = c.query()?;
+    let after = after_sandbox(q.after)?;
+    let limit = page(q.limit)?;
+    c.read(|tx| disk_version_index::usage_page(tx, &q.tenant_id, after.as_deref(), limit))
 }
 
 // ---- handoff recoveries

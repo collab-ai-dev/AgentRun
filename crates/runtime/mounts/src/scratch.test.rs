@@ -47,6 +47,8 @@ fn shape(gib: u32) -> ScratchShape {
 #[test]
 fn a_size_rounds_up_to_whole_gib() {
     let spec = |size_bytes| ScratchSpec {
+        keeps_versions: false,
+        from_version: None,
         size_bytes,
         fs: ScratchFs::Xfs,
         owner: None,
@@ -284,7 +286,7 @@ fn sparse_deltas_are_made_fresh_and_removed_once() {
 #[test]
 fn the_drive_of_a_scratch_disk_is_writable_scratch_of_4096_byte_blocks() {
     let delta = HostPath::new("/d/sb/data.delta").unwrap();
-    let disk = scratch_data_disk(&delta, shape(3));
+    let disk = scratch_data_disk(&delta, shape(3), false);
     assert_eq!(disk.path, delta);
     assert_eq!(disk.size_bytes, 3 * GIB);
     assert!(!disk.read_only);

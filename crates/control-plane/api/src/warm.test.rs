@@ -23,6 +23,7 @@ fn a_boot_builds_stock_and_a_node_local_startup_restore_does_not() {
         warm: None,
         vcpus_max: None,
         mem_resize: None,
+        disk_versions: None,
     });
     set_warm(&mut boot, spec("local:base")).unwrap();
     let internal::NodeStart::NodeBootConfigured(boot) = boot else {
@@ -1155,6 +1156,7 @@ mod restore {
             vcpus: 1,
             mem_mib: 512,
             disk_mib: 1_024,
+            scratch_mib: 0,
             served_from: public::ServedFrom::Template,
             needs: crate::targets::Needs::default(),
             template: Some(Arc::new(record)),

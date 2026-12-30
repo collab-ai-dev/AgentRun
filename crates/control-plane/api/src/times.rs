@@ -11,7 +11,7 @@ use agentrun_cp_placement::engine::Reason;
 use agentrun_error::{HttpStatus, OperationKind, PublicCode};
 use agentrun_identity::OperationId;
 use agentrun_metrics::{Collection, Counter, Histogram, LabelSet};
-use agentrun_scheduling::{FailureClass, Unplaced};
+use agentrun_scheduling::{FailureClass, RejectionCode, Unplaced};
 use agentrun_telemetry::current_request_id;
 use tokio::time::Instant;
 
@@ -140,6 +140,21 @@ pub enum Refill {
     Failed,
 }
 
+/// Why a create whose data disk begins as a version went with the version's record to whichever
+/// node can start it, and not to the node that took the version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "reason")]
+pub enum VersionElsewhere {
+    /// That node is full, takes no creates, or is not heard.
+    NoRoom,
+    /// It left the cell.
+    Left,
+    /// This replica could not tell which node it is, or may not call it.
+    Doubt,
+    /// A node said that the version is not there: the create was placed a second time.
+    NotHere,
+}
+
 const EDGES: [f64; 19] = [
     0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
     5.0, 10.0, 30.0, 60.0, 120.0,
@@ -161,6 +176,9 @@ pub struct CreateMetrics {
     pub warm_takes_total: Counter<WarmTake, { WarmTake::CARDINALITY }>,
     /// Replacements of taken stock, by what became of them.
     pub warm_refills_total: Counter<Refill, { Refill::CARDINALITY }>,
+    /// Creates that started a data disk from the record of its version, by why.
+    pub create_version_elsewhere_total:
+        Counter<VersionElsewhere, { VersionElsewhere::CARDINALITY }>,
 }
 
 /// The process's families of creates.
@@ -353,6 +371,10 @@ impl CreateTimes {
         self.placement = Some(match why {
             Reason::QueueFull => CreateEnd::QueueFull,
             Reason::QuotaExceeded => CreateEnd::Quota,
+            Reason::Rejected {
+                code: RejectionCode::DiskVersionNotFound,
+                ..
+            } => CreateEnd::Denied,
             Reason::Unsupported | Reason::Rejected { .. } => CreateEnd::Invalid,
             Reason::Unplaced(Unplaced::OutcomeAmbiguous)
             | Reason::Failed {

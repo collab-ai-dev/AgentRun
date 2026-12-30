@@ -715,6 +715,14 @@ fn a_walk_with_no_candidate_decides_what_the_create_does() {
         ),
         Selection::Unsupported
     );
+    // A create that names its node is not judged by the nodes that it does not name.
+    assert_eq!(
+        finish(
+            vec![Assessment::Infeasible(Infeasibility::Pinned); 3],
+            AttemptSummary::default()
+        ),
+        Selection::Requeue
+    );
     for returns in [Infeasibility::WithdrawnBackend, Infeasibility::Draining] {
         assert_eq!(
             finish(

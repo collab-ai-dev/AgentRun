@@ -42,6 +42,7 @@ pub(crate) struct Admission {
     pub(crate) control: Arc<Semaphore>,
     pub(crate) lifecycle: Arc<Semaphore>,
     pub(crate) recovery: Arc<Semaphore>,
+    pub(crate) write_back: Arc<Semaphore>,
     connections: Arc<Semaphore>,
     recovery_connections: Arc<Semaphore>,
 }
@@ -128,6 +129,7 @@ impl<P: GuestPlatform> Agent<P> {
                     control: Arc::new(Semaphore::new(bounds.control_jobs)),
                     lifecycle: Arc::new(Semaphore::new(bounds.lifecycle_jobs)),
                     recovery: Arc::new(Semaphore::new(bounds.recovery_jobs)),
+                    write_back: Arc::new(Semaphore::new(bounds.write_back_jobs)),
                     connections: Arc::new(Semaphore::new(bounds.connections)),
                     recovery_connections: Arc::new(Semaphore::new(bounds.recovery_connections)),
                 },

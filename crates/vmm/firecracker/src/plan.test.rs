@@ -275,6 +275,7 @@ fn a_read_only_extra_disk_keeps_its_absolute_path() {
         size_bytes: 1 << 20,
         read_only: true,
         scratch: false,
+        keeps_versions: false,
         block_size: BlockSize::B4096,
     }];
     let description = VmDescription::new(spec).unwrap();

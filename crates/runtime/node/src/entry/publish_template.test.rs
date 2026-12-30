@@ -470,6 +470,8 @@ fn a_publication_with_its_source_s_memory_refuses_a_scratch_disk_untouched() {
         name: agentrun_mounts::MountName::parse("cache").unwrap(),
         guest_path: agentrun_domain::GuestPath::parse("/cache").unwrap(),
         source: agentrun_mounts::Source::Ephemeral(ScratchSpec {
+            keeps_versions: false,
+            from_version: None,
             size_bytes: 1 << 30,
             fs: ScratchFs::Ext4,
             owner: None,

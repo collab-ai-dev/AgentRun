@@ -131,3 +131,39 @@ fn an_index_is_written_whole_then_read_and_built_from_the_index_below() {
     assert_eq!(build_owners(&b, vm).unwrap(), extended);
     assert!(!index_matches(&a));
 }
+
+#[test]
+fn whether_an_index_fits_is_read_from_its_first_page() {
+    let node = node(64);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    Cut::run(&drive, "a.d0.cow", false, &mut updater).unwrap();
+    updater.engine.write(BLOCK, &[2; 4096]).unwrap();
+    Cut::run(&drive, "b.d0.cow", false, &mut updater).unwrap();
+    let vm = drive.vm().path();
+    let b = DiskChain::from_head(vm, "b.d0.cow").unwrap();
+    let index = vm.join("b.d0.cow.index");
+    let _ = std::fs::remove_file(&index);
+    assert!(!index_fits(&b));
+    assert!(ensure_index(&b).unwrap());
+    assert!(index_fits(&b) && index_matches(&b));
+    // A byte of an owner page is no part of the question: whoever loads the page checks it.
+    let mut bytes = std::fs::read(&index).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::remove_file(&index).unwrap();
+    std::fs::write(&index, &bytes).unwrap();
+    assert!(index_fits(&b) && !index_matches(&b));
+    // A torn file, and the index of another chain, do not fit.
+    std::fs::remove_file(&index).unwrap();
+    std::fs::write(&index, &bytes[..last]).unwrap();
+    assert!(!index_fits(&b));
+    let a = DiskChain::from_head(vm, "a.d0.cow").unwrap();
+    assert!(ensure_index(&a).unwrap());
+    std::fs::remove_file(&index).unwrap();
+    std::fs::copy(vm.join("a.d0.cow.index"), &index).unwrap();
+    assert!(!index_fits(&b));
+    assert!(ensure_index(&b).unwrap());
+    assert!(index_fits(&b));
+}

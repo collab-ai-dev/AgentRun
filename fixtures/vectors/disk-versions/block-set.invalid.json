@@ -1,0 +1,37 @@
+[
+  {
+    "name": "15 bytes",
+    "bytes_hex": "010000000000000003000000000000",
+    "expect": {
+      "refused": "length"
+    }
+  },
+  {
+    "name": "an empty run",
+    "bytes_hex": "03000000000000000300000000000000",
+    "expect": {
+      "refused": "runs"
+    }
+  },
+  {
+    "name": "a run backwards",
+    "bytes_hex": "04000000000000000300000000000000",
+    "expect": {
+      "refused": "runs"
+    }
+  },
+  {
+    "name": "two runs that touch",
+    "bytes_hex": "0100000000000000030000000000000003000000000000000400000000000000",
+    "expect": {
+      "refused": "runs"
+    }
+  },
+  {
+    "name": "runs out of order",
+    "bytes_hex": "0500000000000000060000000000000001000000000000000200000000000000",
+    "expect": {
+      "refused": "runs"
+    }
+  }
+]

@@ -729,10 +729,12 @@ fn configured_boot() -> Start {
             warm: None,
             vcpus_max: None,
             mem_resize: None,
+            disk_versions: None,
         }),
         vcpus: 1,
         mem_mib: 512,
         disk_mib: 1_024,
+        scratch_mib: 0,
         served_from: public::ServedFrom::Template,
         needs: Needs::default(),
         template: None,
@@ -778,6 +780,8 @@ fn a_create_names_live_fs_exactly_when_it_names_a_provider_s_mount() {
     assert!(boot.live_fs.is_none());
     assert_eq!(boot.mounts.as_ref().map(Vec::len), Some(1));
     assert!(start.needs.mounts.is_empty());
+    // 64 MiB of scratch disk take a whole GiB of the node, beside the root.
+    assert_eq!(start.scratch_mib, 1_024);
 
     // A scratch disk beside a provider's volume, with its policy: one placement constraint.
     let mut start = configured_boot();

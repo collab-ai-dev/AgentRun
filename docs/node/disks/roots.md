@@ -295,6 +295,16 @@ At start the node creates every node directory, claims each `decoded/` and the f
 `scratch-bases/` for this host incarnation before the drivers start, and grants each VMM's ruleset read of
 the tools store, the scratch bases, and each shard's `decoded/` and `materialized/bases/`.
 
+**The claim of a directory for one boot of the host.** Nothing in a file tells the bytes that reached the disk
+before a reset of the host from those that did not: a decoded image can have its whole length and pages of
+zeros, and it would then be the base of every guest of its template. A claimed directory holds a file `.boot`
+with the kernel's boot ID. A start that finds the present boot's ID there leaves the directory as it is, however
+often it runs. A start that finds another ID, an empty file or none moves the whole directory aside with one
+rename to `<name>-discarded-<n>`, puts a fresh directory of the same mode with the present ID in its place, and
+removes every `<name>-discarded-*` on a thread of its own, also those that an earlier start was stopped in the
+middle of. What was discarded is made again at its first use: an image is decoded from its layers, a scratch base
+is formatted.
+
 ### Where each thing goes
 
 | What | Goes to | At a bound |
@@ -422,6 +432,10 @@ still short is left, however cold. A pass:
 2. deletes checkpoints only for what the archives do not cover (at most 4 a pass): a checkpoint
 qualifies when its sandbox is paused with no archive, its archive target is `none`, and no other
 sandbox names it. The sandbox ends with `end_reason: disk_pressure`.
+
+The disk versions of such a sandbox end with it, in the same pass, and they weigh in its order: each file of its
+version store counts once, also one that its checkpoint's hold links, and not one that the store of another sandbox
+links too ([node/disks/versions.md](versions.md#the-calls-of-one-sandbox)).
 
 A pass counts a checkpoint as what its deletion frees at once: the allocated bytes of the files that
 no other name links, and of the sealed deltas only it holds. A standalone node runs step 1 only, which finds nothing to

@@ -110,6 +110,10 @@ pub enum FakeFault {
     /// The next description of a checkpoint answers, then the checkpoint's files go: a relief
     /// that takes a kept copy just after a check of it.
     FilesGoAfterDescribe,
+    /// The next cut of disks ends with this disposition after the guest was stopped for it.
+    CutFails(Disposition),
+    /// The next call that runs a stopped guest again is not answered.
+    ResumeFails,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -425,6 +429,10 @@ impl agentrun_chains::DriveUpdater for Seal {
                 .map_err(agentrun_error::BoxError::new)?;
         }
         Ok(())
+    }
+
+    fn serves(&mut self, file: &std::path::Path) -> agentrun_chains::Served {
+        agentrun_chains::served_by_seal(&self.0, file)
     }
 }
 
@@ -1022,7 +1030,14 @@ impl Driver for FakeDriver {
 
     fn unsuspend(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
         self.call("unsuspend");
-        self.live(vm, "unsuspend")
+        self.live(vm, "unsuspend")?;
+        match self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ResumeFails))
+        {
+            Some(_) => Err(failed("unsuspend", Disposition::Indeterminate)),
+            None => Ok(()),
+        }
     }
 
     fn takes_rounds(&self, vm: &FakeVm) -> bool {
@@ -1099,6 +1114,65 @@ impl Driver for FakeDriver {
         }
         self.host.state.lock().journals.remove(&vm.backend_id);
         Ok(())
+    }
+
+    fn cut_disks(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        cuts: &[agentrun_vmm_driver::DiskCutRequest],
+    ) -> agentrun_vmm_driver::Result<Vec<agentrun_vmm_driver::DiskCut>> {
+        self.call("cut_disks");
+        self.live(vm, "cut_disks")?;
+        if let Some(FakeFault::CutFails(disposition)) =
+            (self.host).take(|fault| matches!(fault, FakeFault::CutFails(_)))
+        {
+            return Err(failed("cut_disks", disposition));
+        }
+        let failed = |error: String| {
+            agentrun_vmm_driver::DriverError::failed("cut_disks", Disposition::NotApplied, error)
+        };
+        let description = self
+            .vm_description(vm)
+            .ok_or_else(|| failed("the VM has no description".to_owned()))?;
+        let layout = description.layout();
+        let mut done = Vec::new();
+        for cut in cuts {
+            let slot = (layout.drives().iter())
+                .find(|slot| slot.index == cut.drive)
+                .ok_or_else(|| failed(format!("no drive {}", cut.drive)))?;
+            let dir = (slot.path.as_path().parent())
+                .ok_or_else(|| failed("a drive with no directory".to_owned()))?;
+            let index = u32::try_from(slot.index).map_err(|error| failed(error.to_string()))?;
+            let vm_dir = agentrun_chains::VmDir::at(dir);
+            let drive = agentrun_chains::Drive::new(
+                vm_dir.clone(),
+                index,
+                &vm_dir.file(&format!("d{index}")),
+            );
+            let text = |error: agentrun_chains::ChainError| failed(error.to_string());
+            agentrun_chains::capture::ensure_parent_index(&drive).map_err(text)?;
+            let writer = dir.join(drive.writer_name().map_err(text)?);
+            let made = agentrun_chains::Cut::run(&drive, &cut.sealed, true, &mut Seal(writer))
+                .map_err(text)?;
+            let path = |name: &str| {
+                agentrun_vmm_ir::HostPath::from_path(&dir.join(name))
+                    .map_err(|error| failed(error.to_string()))
+            };
+            let base = agentrun_chains::base_link(&vm_dir, index);
+            done.push(agentrun_vmm_driver::DiskCut {
+                drive: cut.drive,
+                sealed: path(&made.sealed)?,
+                writer: path(&made.child)?,
+                size_bytes: slot.size_bytes,
+                base: agentrun_vmm_driver::CutBase::File(
+                    agentrun_vmm_ir::HostPath::from_path(&base)
+                        .map_err(|error| failed(error.to_string()))?,
+                ),
+                takes_folds: true,
+            });
+        }
+        Ok(done)
     }
 
     fn cut_root(
@@ -1601,6 +1675,16 @@ impl Driver for FakeDriver {
 }
 
 /// What the fake guest does with hooks, and what it was asked.
+/// A step of a test in the middle of a guest's write-back.
+#[derive(Clone)]
+pub struct WriteBackStep(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for WriteBackStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteBackStep")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Script {
     /// Sandboxes whose `before_checkpoint` hook aborts.
@@ -1631,6 +1715,14 @@ pub struct Script {
     /// and the disk's name.
     pub blocks: Vec<(SandboxId, String)>,
     pub unmounted_blocks: Vec<(SandboxId, String)>,
+    /// Every disk a guest wrote back: the sandbox, the key and the disk's name.
+    pub write_backs: Vec<(SandboxId, String, String)>,
+    /// What the next write-backs answer in place of success, the first first.
+    /// `late` (no answer in time), `old` (an agent that cannot) or `refused`.
+    pub write_back_answers: std::collections::VecDeque<&'static str>,
+    /// What a guest's write-back runs before it answers: the test's own step in the middle of
+    /// a take.
+    pub during_write_back: Option<WriteBackStep>,
     /// Every live filesystem a guest mounted: the sandbox and the tag.
     pub filesystems: Vec<(SandboxId, String)>,
     /// Every live filesystem a guest unmounted strictly before a checkpoint, and every one it
@@ -2391,6 +2483,44 @@ impl GuestAgent for FakeGuest {
                 .push((target.sandbox_id, fs.tag.clone()));
         }
         Ok(())
+    }
+
+    fn write_back_block(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        name: Option<&str>,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let (answer, during) = {
+            let mut script = self.script.lock();
+            script.write_backs.push((
+                target.sandbox_id,
+                key.to_owned(),
+                name.unwrap_or("root").to_owned(),
+            ));
+            (
+                script.write_back_answers.pop_front(),
+                script.during_write_back.clone(),
+            )
+        };
+        if let Some(during) = during {
+            (during.0)();
+        }
+        match answer {
+            None => Ok(()),
+            Some("late") => Err(GuestError::Unanswered {
+                reason: "no answer within the bound".to_owned(),
+            }),
+            Some("old") => Err(GuestError::Unsupported {
+                reason: "write_back_block needs wire 1.5".to_owned(),
+            }),
+            Some(_) => Err(GuestError::Failed {
+                error: BoxError::new(crate::error::EngineError::invalid(
+                    "another filesystem is mounted over /work",
+                )),
+            }),
+        }
     }
 
     fn mount_block(
@@ -3503,6 +3633,20 @@ pub fn sandbox() -> SandboxId {
     SandboxId::from_uuid(tenant(), Uuid::now_v7(), NodeTag::from_value(42).unwrap())
 }
 
+/// Runs `work`, which ends where it stands, as the work of a killed process does, at the first
+/// kill point that `at` answers `true` for.
+pub(crate) fn crash_when(
+    mut at: impl FnMut(crate::kp::Point) -> bool + 'static,
+    work: impl FnOnce(),
+) {
+    use crate::kp::{Crash, hook};
+    hook::arm(move |point, _| at(point));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    hook::disarm();
+    let payload = outcome.expect_err("the work reached no such point");
+    assert!(payload.downcast_ref::<Crash>().is_some());
+}
+
 /// A mutation under a new operation.
 pub fn mutation() -> Mutation {
     let operation = OperationId::from_uuid(Uuid::now_v7());
@@ -3538,6 +3682,10 @@ pub struct FakeNode {
     pub network: Arc<FakeNetwork>,
     /// The fake control store's archive calls.
     pub archives: Arc<FakeArchives>,
+    /// The cell and the origin of the versions that are to be durable, where the node has them.
+    pub far: Option<Arc<crate::versions::testing::Far>>,
+    /// The cell that is told of the disk versions, where the node has one.
+    pub lists: Option<Arc<crate::versions::testing::ListsCell>>,
     /// The mount plane, where the node runs one.
     pub mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
     /// The network process's session activity, where a test sets one before a restart.
@@ -4742,6 +4890,14 @@ impl FakeNode {
         FakeNode::build(TemplateHooks::default(), |_| {}, true, Some(mounts))
     }
 
+    /// [`FakeNode::local_with_mounts`] with its settings changed by `tune`.
+    pub fn local_with_mounts_tuned(
+        mounts: Arc<dyn crate::subsystems::MountPlane>,
+        tune: impl FnOnce(&mut EngineSettings),
+    ) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), tune, true, Some(mounts))
+    }
+
     /// A node whose template's guest holds `hooks` and that runs the mount plane `mounts`.
     pub fn with_mounts(
         hooks: TemplateHooks,
@@ -4836,6 +4992,8 @@ impl FakeNode {
                 ..FakeNetwork::default()
             }),
             archives: Arc::new(FakeArchives::default()),
+            far: None,
+            lists: None,
             mounts: mounts.clone(),
             sessions: None,
             identity: StoreIdentity {
@@ -4912,6 +5070,13 @@ impl FakeNode {
         parts.archives = Arc::clone(&self.archives) as Arc<dyn crate::subsystems::ArchiveAuthority>;
         if let Some(mounts) = &self.mounts {
             parts.mounts = Arc::clone(mounts);
+        }
+        if let Some(far) = &self.far {
+            parts.version_cell = Arc::clone(far) as _;
+            parts.version_origin = Arc::clone(far) as _;
+        }
+        if let Some(lists) = &self.lists {
+            parts.version_index = Arc::clone(lists) as _;
         }
         if let Some(sessions) = &self.sessions {
             parts.sessions = Arc::clone(sessions);
@@ -5540,6 +5705,8 @@ pub fn scratch_disk(name: &str) -> agentrun_mounts::Declaration {
         name: agentrun_mounts::MountName::parse(name).unwrap(),
         guest_path: agentrun_domain::GuestPath::parse(&format!("/{name}")).unwrap(),
         source: agentrun_mounts::Source::Ephemeral(ScratchSpec {
+            keeps_versions: false,
+            from_version: None,
             size_bytes: 1 << 30,
             fs: ScratchFs::Ext4,
             owner: None,

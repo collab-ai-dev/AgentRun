@@ -32,32 +32,38 @@ pub struct SandboxQuery {
     pub consistent: bool,
 }
 
+/// The label filters of a list.
+pub(crate) fn push_labels(query: &mut Query, labels: &[(String, String)]) -> Result<()> {
+    check_label_filters(labels.len()).map_err(|error| {
+        InvalidArgumentSnafu {
+            what: "label filters",
+            reason: error.to_string(),
+        }
+        .build()
+    })?;
+    for (key, value) in labels {
+        if key.is_empty() || key.contains('=') {
+            return InvalidArgumentSnafu {
+                what: "label filter",
+                reason: format!("a label key is nonempty and holds no '=': {key:?}"),
+            }
+            .fail();
+        }
+        query.push("label", format!("{key}={value}"));
+    }
+    Ok(())
+}
+
 impl SandboxQuery {
     fn query(&self) -> Result<Query> {
         self.page.check()?;
-        check_label_filters(self.labels.len()).map_err(|error| {
-            InvalidArgumentSnafu {
-                what: "label filters",
-                reason: error.to_string(),
-            }
-            .build()
-        })?;
         let mut query = Query::default();
         query.push_opt("cursor", self.page.cursor.as_deref());
         query.push_opt("limit", self.page.limit);
         for state in &self.states {
             query.push("state", state);
         }
-        for (key, value) in &self.labels {
-            if key.is_empty() || key.contains('=') {
-                return InvalidArgumentSnafu {
-                    what: "label filter",
-                    reason: format!("a label key is nonempty and holds no '=': {key:?}"),
-                }
-                .fail();
-            }
-            query.push("label", format!("{key}={value}"));
-        }
+        push_labels(&mut query, &self.labels)?;
         if self.consistent {
             query.push("consistent", true);
         }

@@ -179,6 +179,12 @@ fn a_refusal_for_want_of_room_outweighs_a_fault_and_a_fault_a_snapshot_not_ready
             &[C::DuplicateConflict, C::SnapshotNotReady],
             RefusalWeight::SnapshotNotReady,
         ),
+        // A version that is not on a node is the lightest: it says nothing of the node.
+        (&[C::DiskVersionNotFound][..], RefusalWeight::VersionGone),
+        (
+            &[C::DiskVersionNotFound, C::SenderMismatch],
+            RefusalWeight::SenderDefect,
+        ),
         (&[C::NodeFault, C::SnapshotNotReady], RefusalWeight::Fault),
         (&[C::NodeFault, C::NodeBusy], RefusalWeight::Ordinary),
         (

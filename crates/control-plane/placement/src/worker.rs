@@ -789,6 +789,12 @@ impl<D: NodeDialer> PlacementWorker<D> {
         self.shared.door.unsettled()
     }
 
+    /// Whether an attempt left for a node for `operation`, which waits or was abandoned. Once its
+    /// caller left, nothing more is sent.
+    pub fn is_sent(&self, operation: OperationId) -> bool {
+        !self.shared.door.sent(operation).is_empty()
+    }
+
     /// The answer to a caller whose engine did not say how its create ended: a sandbox may exist,
     /// and the attempts that left name it.
     fn unsaid(&self, operation: OperationId) -> Delivery {

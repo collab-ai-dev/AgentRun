@@ -80,6 +80,8 @@ fn scratch(name: &str) -> Declaration {
         name: MountName::parse(name).unwrap(),
         guest_path: GuestPath::parse(&format!("/{name}")).unwrap(),
         source: Source::Ephemeral(ScratchSpec {
+            keeps_versions: false,
+            from_version: None,
             size_bytes: 1 << 30,
             fs: ScratchFs::Ext4,
             owner: None,

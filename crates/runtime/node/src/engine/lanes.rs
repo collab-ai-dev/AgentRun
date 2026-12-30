@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agentrun_error::{ErrorExt, PublicCode, StatusCode, stack_trace_debug};
+use agentrun_identity::TenantId;
 use snafu::{Location, Snafu};
 use tokio::sync::Semaphore;
 
+use super::shares::Shares;
 use crate::metrics::{LaneLabel, METRICS};
 use crate::settings::LaneBounds;
 
@@ -25,6 +27,8 @@ pub enum LaneKind {
     Starts,
     /// The worker of an operation after its answer.
     Background,
+    /// A take of a disk version: it waits for its guest, so it shares no place with a kill.
+    Versions,
 }
 
 impl LaneKind {
@@ -35,6 +39,7 @@ impl LaneKind {
             LaneKind::Mutations => "mutations",
             LaneKind::Starts => "starts",
             LaneKind::Background => "background",
+            LaneKind::Versions => "versions",
         }
     }
 
@@ -44,6 +49,7 @@ impl LaneKind {
             LaneKind::Mutations => LaneLabel::Mutations,
             LaneKind::Starts => LaneLabel::Starts,
             LaneKind::Background => LaneLabel::Background,
+            LaneKind::Versions => LaneLabel::Versions,
         }
     }
 }
@@ -80,6 +86,36 @@ impl ErrorExt for LaneError {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// Which gauge of a lane a guard holds up.
+#[derive(Clone, Copy, Debug)]
+enum Gauged {
+    Waiting,
+    Running,
+}
+
+/// One call counted in a gauge of its lane until this goes.
+#[derive(Debug)]
+struct Counted(Gauged, LaneLabel);
+
+impl Counted {
+    fn up(gauge: Gauged, label: LaneLabel) -> Self {
+        match gauge {
+            Gauged::Waiting => METRICS.lane_waiting.with(label).inc(),
+            Gauged::Running => METRICS.lane_running.with(label).inc(),
+        }
+        Counted(gauge, label)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        match self.0 {
+            Gauged::Waiting => METRICS.lane_waiting.with(self.1).dec(),
+            Gauged::Running => METRICS.lane_running.with(self.1).dec(),
+        }
     }
 }
 
@@ -136,20 +172,21 @@ impl Lane {
         let label = self.kind.label();
         let lane = self.kind.as_str();
         let waited = Instant::now();
-        METRICS.lane_waiting.with(label).inc();
+        // Each gauge comes down when its guard goes: where the caller stops waiting, and where
+        // the call panics.
+        let waiting = Counted::up(Gauged::Waiting, label);
         let place = Arc::clone(&self.places).acquire_owned().await;
-        METRICS.lane_waiting.with(label).dec();
+        drop(waiting);
         let place = place.map_err(|_| ClosedSnafu { lane }.build())?;
         METRICS
             .lane_wait_seconds
             .with(label)
             .observe_duration(waited.elapsed());
-        METRICS.lane_running.with(label).inc();
+        let running = Counted::up(Gauged::Running, label);
         let ran = tokio::task::spawn_blocking(move || {
             let _place = place;
-            let answer = call();
-            METRICS.lane_running.with(label).dec();
-            answer
+            let _running = running;
+            call()
         })
         .await;
         ran.map_err(|_| PanickedSnafu { lane }.build())
@@ -163,20 +200,23 @@ impl Lane {
 }
 
 /// Every lane's kind.
-const LANES: [LaneKind; 4] = [
+const LANES: [LaneKind; 5] = [
     LaneKind::Reads,
     LaneKind::Mutations,
     LaneKind::Starts,
     LaneKind::Background,
+    LaneKind::Versions,
 ];
 
-/// The engine's four lanes.
+/// The engine's lanes.
 #[derive(Debug)]
 pub struct Lanes {
     reads: Lane,
     mutations: Lane,
     starts: Lane,
     background: Lane,
+    versions: Lane,
+    takes: Shares,
 }
 
 impl Lanes {
@@ -187,6 +227,8 @@ impl Lanes {
             mutations: Lane::new(LaneKind::Mutations, bounds.mutations),
             starts: Lane::new(LaneKind::Starts, bounds.starts),
             background: Lane::new(LaneKind::Background, bounds.background),
+            versions: Lane::new(LaneKind::Versions, bounds.versions),
+            takes: Shares::half_of(bounds.versions),
         }
     }
 
@@ -197,6 +239,7 @@ impl Lanes {
             LaneKind::Mutations => &self.mutations,
             LaneKind::Starts => &self.starts,
             LaneKind::Background => &self.background,
+            LaneKind::Versions => &self.versions,
         }
     }
 
@@ -209,8 +252,32 @@ impl Lanes {
         self.lane(kind).run(call).await
     }
 
+    /// Runs the take of a disk version of `tenant`. One tenant has half of the lane at the most,
+    /// also where places are free: a take waits for its guest, and the slow guests of one tenant
+    /// must not hold up the takes of all others.
+    pub async fn run_take<R, F>(&self, tenant: TenantId, call: F) -> Result<R, LaneError>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let waiting = Counted::up(Gauged::Waiting, self.versions.kind.label());
+        let share = self.takes.enter(tenant).await;
+        drop(waiting);
+        let Some(share) = share else {
+            let lane = self.versions.kind.as_str();
+            return ClosedSnafu { lane }.fail();
+        };
+        self.versions
+            .run(move || {
+                let _share = share;
+                call()
+            })
+            .await
+    }
+
     /// Closes every lane.
     pub fn close(&self) {
+        self.takes.close();
         for kind in LANES {
             self.lane(kind).close();
         }

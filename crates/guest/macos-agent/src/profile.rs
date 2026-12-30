@@ -62,6 +62,7 @@ const TABLE: [(&str, Admission); AgentRequest::OPERATIONS.len()] = [
     ("unmount_filesystems", NO_MOUNTS),
     ("mount_block", NO_MOUNTS),
     ("unmount_block", NO_MOUNTS),
+    ("write_back_block", NO_MOUNTS),
     ("mount_nfs", NO_MOUNTS),
     ("unmount_nfs", NO_MOUNTS),
     ("place_nfs_placeholders", NO_MOUNTS),

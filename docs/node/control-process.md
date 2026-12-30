@@ -36,6 +36,7 @@ it holds no thread, so a burst of one kind never takes the threads another needs
 | `mutations` | Kill, delete, patch, touch, pause, snapshot, cancel, take, warm kill, fence, discard, condemnations, template targets, network policy updates, the start of a fork source, a startup build or a publication | `lanes.mutations` (64) |
 | `starts` | Everything that starts a guest, whichever entry asked: a direct create or batch, a placed create, a restore, a fork child, a take that waits for its guest, an API or traffic resume, a rollback, a tenant's fork; and the artifact transfers (publish an object, seal). Each holds its place for as long as it runs | `lanes.starts`: one for each CPU, from 32 to 256 |
 | `background` | The worker of a fork source and of an archived pause after their answer, the lay-out of a pushed startup checkpoint | `lanes.background` (8) |
+| `versions` | The take of a disk version. It waits up to 60 s for its guest to write the disk back, so it shares no place with a kill or a pause | `lanes.versions` (64) |
 
 - The starts lane is the one bound on the guests the node starts at once. A restore also takes a
 place in the **restore gate**, which bounds the restores the node holds, running or waiting for a
@@ -204,7 +205,7 @@ state, grouped:
 
 | Group | Holds |
 |---|---|
-| Live sandboxes | VMM handles, live launches, per-sandbox locks, running creates and restores, the exit watch, the SDK daemon watches, own pauses waiting for a retry |
+| Live sandboxes | VMM handles (each with a lock of its own, which a call of that VMM holds: the lock over all of them is for the lookup alone, so a VMM that is slow to answer holds up its own sandbox), live launches, per-sandbox locks, running creates and restores, the exit watch, the SDK daemon watches, own pauses waiting for a retry |
 | Reconciliation | The recovery gate, start progress, keeper and sweep passes, unreserved launches, unaccounted VMMs, unrecorded kills |
 | Publishing | Due publications and archives, the publication schedule and workers |
 | Catalog | Templates, tools drives, realizations, flat memory images, filled memory parts, held manifests, startup checkpoints, condemnations |

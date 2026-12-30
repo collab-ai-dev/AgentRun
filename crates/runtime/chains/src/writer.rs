@@ -80,6 +80,33 @@ impl Writer {
         size: u64,
         options: WriterOptions,
     ) -> Result<Self> {
+        Self::create_at(0, dir, name, parent_kind, parent_name, size, options)
+    }
+
+    /// Creates the empty file `name` in `dir` over the raw file `base_name`, for the content of
+    /// a whole disk that comes from elsewhere: at the level of an import, which no fold by count
+    /// takes in.
+    pub fn create_import(
+        dir: &Path,
+        name: &str,
+        base_name: &str,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Self> {
+        let level = crate::versions::IMPORTED_LEVEL;
+        let raw = ParentKind::RawFile;
+        Self::create_at(level, dir, name, raw, base_name, size, options)
+    }
+
+    fn create_at(
+        level: u8,
+        dir: &Path,
+        name: &str,
+        parent_kind: ParentKind,
+        parent_name: &str,
+        size: u64,
+        options: WriterOptions,
+    ) -> Result<Self> {
         check_name(name)?;
         let header = DeltaHeader {
             size,
@@ -88,7 +115,7 @@ impl Writer {
             parent_name: parent_name.to_owned(),
             flush_policy: options.flush_policy,
             payload_cache: options.payload_cache,
-            level: 0,
+            level,
             part_kind: PartKind::Payload,
             allocate_ahead: options.allocate_ahead,
             rebase: options.rebase,

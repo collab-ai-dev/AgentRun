@@ -229,6 +229,15 @@ fork_max = 100
 # and a sandbox that already exists is never judged again, so lowering one strands nothing.
 sandbox_vcpus_max = 32
 sandbox_mem_mib_max = 65536
+# The most GiB that the data disk of one sandbox and the space of its disk versions take together;
+# 0 gives the tenant no data disk. And how many of the newest disk versions stay where a create
+# names neither a count nor a time; 0 fills in none.
+data_disk_gib_max = 64
+disk_version_keep_last_count = 100
+# The most that the tenant's durable disk versions take at the origin, in GiB, an object that
+# several of them share counted once; and the most of them. 0 in either gives the tenant none.
+durable_disk_version_gib_max = 1024
+durable_disk_version_max = 10000
 # Which kind of node the tenant's sandboxes run on: `any` places them on every node; `hardware`
 # keeps them on nodes whose KVM uses the CPU's virtualization extensions, and `pvm` on PVM nodes.
 # A paused sandbox's memory restores only on the kind it ran on.

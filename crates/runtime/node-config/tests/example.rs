@@ -39,6 +39,7 @@ starts = 0
 reads = 16
 mutations = 64
 background = 8
+versions = 64
 
 [node.placement]
 worker_queue_capacity = 256

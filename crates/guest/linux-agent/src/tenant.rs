@@ -85,7 +85,8 @@ pub fn plan(boot: &BootArguments) -> Result<Vec<Step>, String> {
         steps.push(Step::Overlay {
             data: format!(
                 "lowerdir={IDMAP_DIR}/lower,upperdir={IDMAP_DIR}/root/upper,\
-                 workdir={IDMAP_DIR}/root/work,index=on,redirect_dir=on,xino=auto,metacopy=on,volatile"
+                 workdir={IDMAP_DIR}/root/work,{}",
+                agentrun_guest_wire::boot::overlay_tail(boot.root_syncs)
             ),
             noatime: boot.disk_atime == agentrun_guest_wire::boot::DiskAtime::Noatime,
         });

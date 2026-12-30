@@ -1082,3 +1082,240 @@ async fn the_catalogs_and_a_sandbox_s_reads_answer_as_described() {
     let listed = read("/v1/snapshots".to_owned()).await;
     assert_eq!(listed["snapshots"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_disk_version_routes_check_the_caller_the_ids_and_the_page_before_any_disk() {
+    let node = TestNode::new();
+    let router = node.router();
+    let id = create(&router).await;
+    let versions = format!("/v1/sandboxes/{id}/disk-versions");
+    let ask = async |method: &str, path: &str, token: &str, keyed: bool, body: Option<Value>| {
+        let key = key();
+        let headers: &[(&str, &str)] = if keyed {
+            &[("idempotency-key", key.as_str())]
+        } else {
+            &[]
+        };
+        call(&router, method, path, Some(token), headers, body).await
+    };
+
+    // A sandbox with no data disk: its list is an empty page with the rules in force, and a
+    // take is a conflict that names what is missing.
+    let page = ask("GET", &versions, TENANT_TOKEN, false, None).await;
+    assert_eq!(page.status, StatusCode::OK, "{:#}", page.body);
+    valid::<public::DiskVersionPage>(&page.body);
+    assert_eq!(page.body["versions"], json!([]));
+    assert_eq!(page.body["next_cursor"], Value::Null);
+    let take = ask("POST", &versions, TENANT_TOKEN, true, Some(json!({}))).await;
+    assert_eq!(take.status, StatusCode::CONFLICT, "{:#}", take.body);
+    assert!(
+        take.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("keeps no disk versions"),
+        "{:#}",
+        take.body
+    );
+    // A take without a key is refused: a repeat under a new key would cut a second version.
+    let unkeyed = ask("POST", &versions, TENANT_TOKEN, false, Some(json!({}))).await;
+    assert_eq!(
+        unkeyed.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        unkeyed.body
+    );
+
+    // The page: a limit of 0 and of 1,001 and a cursor in another spelling are refused.
+    for query in [
+        "limit=0",
+        "limit=1001",
+        "limit=x",
+        "cursor=07",
+        "cursor=%2B7",
+        "cursor=",
+    ] {
+        let refused = ask(
+            "GET",
+            &format!("{versions}?{query}"),
+            TENANT_TOKEN,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {:#}",
+            refused.body
+        );
+    }
+    let within = format!("{versions}?limit=1000&cursor=7");
+    let bounds = ask("GET", &within, TENANT_TOKEN, false, None).await;
+    assert_eq!(bounds.status, StatusCode::OK);
+
+    // Bodies: a label over the bound, an unknown field, a rule of 0.
+    let long = "x".repeat(129);
+    for body in [json!({"labels": {"a": long}}), json!({"keeps": true})] {
+        let refused = ask("POST", &versions, TENANT_TOKEN, true, Some(body)).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{:#}",
+            refused.body
+        );
+    }
+    // 128 characters that are not 128 bytes are within the bound: the take goes on to the disk.
+    let wide = "\u{78c1}".repeat(128);
+    let within = ask(
+        "POST",
+        &versions,
+        TENANT_TOKEN,
+        true,
+        Some(json!({"labels": {"a": wide}})),
+    );
+    assert_eq!(within.await.status, StatusCode::CONFLICT);
+    let rules = format!("{versions}/rules");
+    for body in [
+        json!({"keep_last_count": 0}),
+        json!({"max_bytes": 0}),
+        json!({"keep": 3}),
+    ] {
+        let refused = ask("PUT", &rules, TENANT_TOKEN, true, Some(body)).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{:#}",
+            refused.body
+        );
+    }
+    let none = ask(
+        "PUT",
+        &rules,
+        TENANT_TOKEN,
+        true,
+        Some(json!({"keep_last_count": 3})),
+    )
+    .await;
+    assert_eq!(none.status, StatusCode::CONFLICT, "{:#}", none.body);
+
+    // A version: text that is no ID, the ID of another sandbox, and one that was never taken
+    // are all not there.
+    let mine = format!("dv1-{id}-0190f1e2d3c47a5b8c6d7e8f90a1b2c3");
+    let other = create(&router).await;
+    let theirs = format!("dv1-{other}-0190f1e2d3c47a5b8c6d7e8f90a1b2c3");
+    for version in [
+        mine.clone(),
+        theirs,
+        format!("{mine}x"),
+        mine.to_uppercase(),
+        "nothing".to_owned(),
+    ] {
+        let path = format!("{versions}/{version}");
+        let amended = ask(
+            "PATCH",
+            &path,
+            TENANT_TOKEN,
+            true,
+            Some(json!({"keep": true})),
+        )
+        .await;
+        assert_eq!(
+            amended.status,
+            StatusCode::NOT_FOUND,
+            "{version}: {:#}",
+            amended.body
+        );
+        assert_eq!(amended.code(), "not_found");
+        let deleted = ask("DELETE", &path, TENANT_TOKEN, true, None).await;
+        assert_eq!(
+            deleted.status,
+            StatusCode::NOT_FOUND,
+            "{version}: {:#}",
+            deleted.body
+        );
+    }
+
+    // Another tenant: the sandbox is not there, on every route.
+    for (method, path, keyed, body) in [
+        ("POST", versions.clone(), true, Some(json!({}))),
+        ("GET", versions.clone(), false, None),
+        ("PUT", rules.clone(), true, Some(json!({}))),
+        ("PATCH", format!("{versions}/{mine}"), true, Some(json!({}))),
+        ("DELETE", format!("{versions}/{mine}"), true, None),
+    ] {
+        let foreign = ask(method, &path, OTHER_TOKEN, keyed, body).await;
+        assert_eq!(
+            foreign.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path}: {:#}",
+            foreign.body
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_takes_a_data_disk_only_as_the_contract_says() {
+    let node = TestNode::new();
+    let router = node.router();
+    let create = async |body: Value| {
+        call(
+            &router,
+            "POST",
+            "/v1/sandboxes",
+            Some(TENANT_TOKEN),
+            &[],
+            Some(body),
+        )
+        .await
+    };
+    let boot = json!({"kind": "boot", "template": TEMPLATE});
+    let refused = [
+        // Versions with no disk that keeps them.
+        json!({"source": boot, "disk_versions": {"rules": {"keep_last_count": 3}}}),
+        // Sizes outside 1 to 256 GiB, a relative path, a rule of 0, a field nobody knows.
+        json!({"source": boot, "data_disk": {"path": "/work", "size_gib": 0}}),
+        json!({"source": boot, "data_disk": {"path": "/work", "size_gib": 257}}),
+        json!({"source": boot, "data_disk": {"path": "work", "size_gib": 1}}),
+        json!({"source": boot, "data_disk": {"path": "/work", "size_gib": 1},
+               "disk_versions": {"rules": {"keep_last_secs": 0}}}),
+        json!({"source": boot, "data_disk": {"path": "/work", "size_gib": 1, "fs": "xfs"}}),
+        // A mount of the name that the data disk has on the node, and one at its path.
+        json!({"source": boot, "data_disk": {"path": "/work", "size_gib": 1},
+               "mounts": [{"name": "data-disk", "guest_path": "/other", "snapshot_policy": "excluded",
+                           "source": {"kind": "ephemeral", "size_bytes": 1_073_741_824, "fs": "ext4"}}]}),
+        json!({"source": boot, "data_disk": {"path": "/work", "size_gib": 1},
+               "mounts": [{"name": "cache", "guest_path": "/work", "snapshot_policy": "excluded",
+                           "source": {"kind": "ephemeral", "size_bytes": 1_073_741_824, "fs": "ext4"}}]}),
+        // Only a boot takes one.
+        json!({"source": {"kind": "restore", "template": TEMPLATE, "from": {"kind": "startup"}},
+               "data_disk": {"path": "/work", "size_gib": 1}}),
+    ];
+    for body in refused {
+        let answer = create(body.clone()).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::BAD_REQUEST,
+            "{body:#}: {:#}",
+            answer.body
+        );
+        assert_eq!(answer.code(), "invalid_request", "{body:#}");
+    }
+    // A version of another tenant is not there, before any store is asked.
+    let other =
+        agentrun_identity::SandboxId::standalone_create(support::other_tenant(), node.tag());
+    let foreign = create(
+        json!({"source": boot, "data_disk": {"path": "/work", "size_gib": 1,
+        "from_version": format!("dv1-{other}-0190f1e2d3c47a5b8c6d7e8f90a1b2c3")}}),
+    )
+    .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{:#}", foreign.body);
+    // A whole request reaches the engine: this node runs no mount plane, so it is refused there
+    // and not as a request that is wrong.
+    let whole = json!({"source": boot,
+        "data_disk": {"path": "/work", "size_gib": 2, "owner": "agent", "mode": 0o750},
+        "disk_versions": {"rules": {"keep_last_count": 10, "max_bytes": 1_073_741_824}}});
+    valid::<public::CreateSandboxRequest>(&whole);
+    let answer = create(whole).await;
+    assert_ne!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
+    assert_ne!(answer.code(), "invalid_request", "{:#}", answer.body);
+}

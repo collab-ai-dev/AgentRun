@@ -23,7 +23,8 @@ one difference in shape is sandbox-lab's: a standalone fork answers `201` with i
 
 | Resource | Routes | Page |
 |---|---|---|
-| Sandboxes | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `GET`, `PATCH`, `DELETE /v1/sandboxes/{id}`, actions `:pause`, `:resume`, `:snapshot`, `:fork`, `:rollback`, `:resize`, `:touch`, `:template`; `environment`, `application`, `network-policy`, `usage`, `diagnostics`, `exports`, `connect`, `ingress`, `ports/{port}/ticket` | [sandboxes.md](sandboxes.md) |
+| Sandboxes | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `GET`, `PATCH`, `DELETE /v1/sandboxes/{id}`, actions `:pause`, `:resume`, `:snapshot`, `:fork`, `:rollback`, `:resize`, `:touch`, `:template`; `environment`, `application`, `network-policy`, `usage`, `diagnostics`, `exports`, `disk-versions`, `connect`, `ingress`, `ports/{port}/ticket` | [sandboxes.md](sandboxes.md) |
+| Disk versions of all sandboxes | `GET /v1/disk-versions`, `GET`, `PATCH`, `DELETE /v1/disk-versions/{version}`, `GET /v1/disk-version-usage` | [sandboxes.md](sandboxes.md#the-disk-versions-of-all-sandboxes) |
 | Operations | `GET /v1/operations/{id}`, `GET /v1/operations/{id}/events` | [Operations](#synchronous-answers-and-operations) |
 | Snapshots | `GET /v1/snapshots`, `GET`, `DELETE /v1/snapshots/{artifact_id}` | [sandboxes.md](sandboxes.md#snapshots) |
 | Templates | `GET /v1/templates`, `PUT`, `GET`, `DELETE /v1/templates/{owner}/{name}`, `GET .../versions`, `POST .../startup`, `PUT`, `GET`, `DELETE .../distribution` | [templates.md](templates.md) |

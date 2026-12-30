@@ -5,8 +5,9 @@ use std::fmt::Write as _;
 use agentrun_sdk::CertificateDescriptor;
 use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult};
 use agentrun_sdk::models::{
-    ConnectTicket, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
-    Template, TemplateVersion, Toolkit,
+    ConnectTicket, DiskVersion, DiskVersionList, DiskVersionPage, DiskVersionUsage,
+    DiskVersionUsageList, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
+    Template, TemplateVersion, TenantDiskVersion, Toolkit,
 };
 use clap::ValueEnum;
 use serde::Serialize;
@@ -65,6 +66,15 @@ pub enum Output {
         toolkits: Vec<Toolkit>,
         next_cursor: Option<String>,
     },
+    DiskVersion(Box<DiskVersion>),
+    /// A page of a sandbox's disk versions, with the rules in force and what they hold.
+    DiskVersions {
+        page: Box<DiskVersionPage>,
+        next_cursor: Option<String>,
+    },
+    TenantDiskVersion(Box<TenantDiskVersion>),
+    TenantDiskVersions(DiskVersionList),
+    DiskVersionUsage(DiskVersionUsageList),
     PolicyVersion {
         version: Box<NetworkPolicyVersion>,
         created: Option<bool>,
@@ -118,6 +128,20 @@ fn wire<T: Serialize>(value: &T) -> String {
     }
 }
 
+fn disk_version(version: &DiskVersion) -> Vec<(&'static str, String)> {
+    vec![
+        ("id", version.id.clone()),
+        ("sequence", version.sequence.to_string()),
+        ("taken_at_ms", version.taken_at_ms.to_string()),
+        ("data_disk_bytes", or_dash(version.data_disk_bytes)),
+        ("root_disk_bytes", or_dash(version.root_disk_bytes)),
+        ("keep", version.keep.to_string()),
+        ("durability", wire(&version.durability)),
+        ("expires_at_ms", or_dash(version.expires_at_ms)),
+        ("labels", label_text(&version.labels)),
+    ]
+}
+
 fn or_dash<T: ToString>(value: Option<T>) -> String {
     value.map_or_else(|| "-".to_string(), |value| value.to_string())
 }
@@ -165,8 +189,11 @@ pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
 }
 
 fn labels(sandbox: &Sandbox) -> String {
-    let mut labels: Vec<_> = sandbox
-        .labels
+    label_text(&sandbox.labels)
+}
+
+fn label_text(labels: &std::collections::HashMap<String, String>) -> String {
+    let mut labels: Vec<_> = labels
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
@@ -303,6 +330,11 @@ impl Output {
                 toolkits,
                 next_cursor,
             } => json!({"toolkits": toolkits, "next_cursor": next_cursor}),
+            Output::DiskVersion(version) => value(version.as_ref()),
+            Output::DiskVersions { page, .. } => value(page.as_ref()),
+            Output::TenantDiskVersion(version) => value(version.as_ref()),
+            Output::TenantDiskVersions(list) => value(list),
+            Output::DiskVersionUsage(usage) => value(usage),
             Output::PolicyVersion { version, created } => {
                 let mut value = value(version.as_ref());
                 if let (Some(created), Value::Object(map)) = (created, &mut value) {
@@ -556,6 +588,100 @@ impl Output {
                 let mut out = table(
                     &["ARTIFACT_ID", "STATE", "SANDBOX_ID", "CREATED_AT_MS"],
                     &rows,
+                );
+                next(&mut out, next_cursor);
+                out
+            }
+            Output::DiskVersion(version) => pairs(&disk_version(version)),
+            Output::TenantDiskVersion(found) => {
+                let mut rows = disk_version(&found.version);
+                rows.push(("sandbox_id", found.sandbox_id.clone()));
+                rows.push(("state", wire(&found.state)));
+                rows.push(("ended_at_ms", or_dash(found.ended_at_ms)));
+                pairs(&rows)
+            }
+            Output::TenantDiskVersions(list) => {
+                let row = |found: &TenantDiskVersion| {
+                    vec![
+                        found.version.id.clone(),
+                        found.version.taken_at_ms.to_string(),
+                        wire(&found.state),
+                        or_dash(found.ended_at_ms),
+                        label_text(&found.version.labels),
+                    ]
+                };
+                let mut out = table(
+                    &["ID", "TAKEN_AT_MS", "STATE", "ENDED_AT_MS", "LABELS"],
+                    &list.versions.iter().map(row).collect::<Vec<_>>(),
+                );
+                next(&mut out, &list.next_cursor);
+                out
+            }
+            Output::DiskVersionUsage(usage) => {
+                let row = |disk: &DiskVersionUsage| {
+                    vec![
+                        disk.sandbox_id.clone(),
+                        disk.size_bytes.to_string(),
+                        disk.held_bytes.to_string(),
+                        disk.held_mib_seconds.to_string(),
+                        disk.dropped_versions.to_string(),
+                        or_dash(disk.ended_at_ms),
+                    ]
+                };
+                let mut out = table(
+                    &[
+                        "SANDBOX_ID",
+                        "SIZE_BYTES",
+                        "HELD_BYTES",
+                        "HELD_MIB_SECONDS",
+                        "DROPPED",
+                        "ENDED_AT_MS",
+                    ],
+                    &usage.disks.iter().map(row).collect::<Vec<_>>(),
+                );
+                let durable = &usage.durable;
+                let _ = writeln!(
+                    out,
+                    "durable: {} of {} versions, {} of {} bytes",
+                    durable.versions, durable.versions_max, durable.stored_bytes, durable.bytes_max
+                );
+                next(&mut out, &usage.next_cursor);
+                out
+            }
+            Output::DiskVersions { page, next_cursor } => {
+                let row = |version: &DiskVersion| {
+                    vec![
+                        version.id.clone(),
+                        version.sequence.to_string(),
+                        version.taken_at_ms.to_string(),
+                        version.keep.to_string(),
+                        wire(&version.durability),
+                        or_dash(version.expires_at_ms),
+                    ]
+                };
+                let mut out = table(
+                    &[
+                        "ID",
+                        "SEQUENCE",
+                        "TAKEN_AT_MS",
+                        "KEEP",
+                        "DURABILITY",
+                        "EXPIRES_AT_MS",
+                    ],
+                    &page.versions.iter().map(row).collect::<Vec<_>>(),
+                );
+                let rules = &page.rules;
+                let _ = writeln!(
+                    out,
+                    "rules: keep_last_count {}, keep_last_secs {}, max_bytes {}",
+                    or_dash(rules.keep_last_count),
+                    or_dash(rules.keep_last_secs),
+                    or_dash(rules.max_bytes),
+                );
+                let _ = writeln!(
+                    out,
+                    "versions_bytes: {}, layers: {}",
+                    page.versions_bytes, page.layers
                 );
                 next(&mut out, next_cursor);
                 out

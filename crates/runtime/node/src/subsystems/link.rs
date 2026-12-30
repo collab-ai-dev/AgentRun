@@ -581,6 +581,33 @@ impl GuestAgent for LinkedGuest {
         }
     }
 
+    fn write_back_block(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        name: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::WriteBackBlockRequest;
+        let asked = name.unwrap_or("the root");
+        let key = mount_key(target, &format!("write-back-block:{asked}:{key}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        let request = WriteBackBlockRequest {
+            name: name.map(str::to_owned),
+        };
+        match self.ask(target, &key, AgentRequest::WriteBackBlock(request), bound)? {
+            // The answer names the disk: another name is another disk's write-back.
+            AgentResponse::BlockWrittenBack(answer) if answer.name.as_deref() == name => Ok(()),
+            AgentResponse::BlockWrittenBack(answer) => Err(GuestError::Unanswered {
+                reason: format!(
+                    "the guest wrote the disk {} back and was asked for {asked}",
+                    answer.name.as_deref().unwrap_or("the root")
+                ),
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     fn mount_again(
         &self,
         target: &GuestTarget,

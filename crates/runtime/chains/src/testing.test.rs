@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
 use agentrun_error::BoxError;
@@ -90,12 +90,15 @@ impl Node {
 /// Runs each drive update on the engine that serves the drive.
 pub(crate) struct EngineUpdater {
     pub(crate) engine: CowEngine,
+    /// The writer that the engine has open.
+    pub(crate) serving: PathBuf,
 }
 
 impl EngineUpdater {
     pub(crate) fn open(drive: &Drive) -> Self {
         EngineUpdater {
             engine: CowEngine::open(drive.link(), EngineOptions::default()).unwrap(),
+            serving: std::fs::canonicalize(drive.link()).unwrap(),
         }
     }
 
@@ -111,8 +114,46 @@ impl DriveUpdater for EngineUpdater {
         match update {
             DriveUpdate::Seal => self.engine.seal(),
             DriveUpdate::Unseal => self.engine.unseal(),
-            DriveUpdate::Switch { child } => self.engine.switch_to(child),
+            DriveUpdate::Switch { child } => self.engine.switch_to(child).inspect(|()| {
+                self.serving = child.clone();
+            }),
         }
         .map_err(BoxError::new)
+    }
+
+    fn serves(&mut self, file: &Path) -> crate::cut::Served {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &Path| std::fs::metadata(path).map(|m| m.ino()).ok();
+        if inode(&self.serving) == inode(file) {
+            crate::cut::Served::Yes
+        } else {
+            crate::cut::Served::No
+        }
+    }
+}
+
+impl Node {
+    /// `cuts` cuts of drive 0 of the VM `id`: before cut `i` the guest writes block 0 and block
+    /// `i + 1`, so each sealed delta holds one block of its own and one that the next covers.
+    /// Answers the names of the sealed deltas, oldest first, and what the disk reads.
+    pub(crate) fn cuts(&self, id: &str, cuts: u64) -> (Drive, Vec<String>, Vec<u8>) {
+        let drive = self.drive(id);
+        let mut updater = EngineUpdater::open(&drive);
+        let mut names = Vec::new();
+        for i in 0..cuts {
+            updater
+                .engine
+                .write(0, &[0x80 + i as u8; BLOCK as usize])
+                .unwrap();
+            updater
+                .engine
+                .write((i + 1) * BLOCK, &[i as u8 + 1; BLOCK as usize])
+                .unwrap();
+            let name = format!("c{i}.d0.cow");
+            crate::cut::Cut::run(&drive, &name, false, &mut updater).unwrap();
+            names.push(name);
+        }
+        let bytes = updater.read_all();
+        (drive, names, bytes)
     }
 }

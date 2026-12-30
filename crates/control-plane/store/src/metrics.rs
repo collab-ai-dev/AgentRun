@@ -27,6 +27,8 @@ pub enum CallOutcome {
     Backend,
     /// The call's bounds were full.
     Overloaded,
+    /// The bounds of the index of disk versions were full, which are its own.
+    IndexFull,
     /// The call's thread ended without an answer.
     Panicked,
 }
@@ -99,6 +101,8 @@ pub struct StoreMetrics {
     pub calls_running: Gauge<(), 1>,
     /// Calls that wait for a call thread.
     pub calls_waiting: Gauge<(), 1>,
+    /// Calls of the index of disk versions that wait for one of its own turns.
+    pub index_calls_waiting: Gauge<(), 1>,
     /// Open connections to the database.
     pub connections_open: Gauge<(), 1>,
     /// Open connections to the database that no transaction uses.

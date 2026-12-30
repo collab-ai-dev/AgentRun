@@ -315,6 +315,9 @@ enum RejectionCode {
   REJECTION_CODE_WARM_CEILING = 15;
   REJECTION_CODE_SNAPSHOT_NOT_READY = 16;
   REJECTION_CODE_NODE_FAULT = 17;
+  // The disk version the create starts a disk from is not on this node. It ends the create:
+  // no other node is tried, and nothing is held against this one.
+  REJECTION_CODE_DISK_VERSION_NOT_FOUND = 18;
 }
 
 enum FailureClass {

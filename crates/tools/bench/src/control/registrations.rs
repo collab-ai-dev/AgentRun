@@ -64,7 +64,7 @@ pub(crate) struct Times {
 }
 
 impl Times {
-    fn of(mut samples: Vec<f64>) -> Self {
+    pub(crate) fn of(mut samples: Vec<f64>) -> Self {
         samples.sort_by(f64::total_cmp);
         let at = |share: f64| {
             let rank = (samples.len() as f64 * share).ceil() as usize;
@@ -81,7 +81,15 @@ impl Times {
         }
     }
 
-    fn figures(&self, name: &str, metrics: &mut Metrics) {
+    /// A line of a text report.
+    pub(crate) fn row(&self, name: &str) -> String {
+        format!(
+            "\n{name:<30}{:>8}{:>11.0}{:>11.0}{:>11.0}",
+            self.calls, self.p50_us, self.p99_us, self.max_us
+        )
+    }
+
+    pub(crate) fn figures(&self, name: &str, metrics: &mut Metrics) {
         metrics.lower(format!("{name}/p50"), Some(self.p50_us), "us");
         metrics.lower(format!("{name}/p99"), Some(self.p99_us), "us");
         metrics.lower(format!("{name}/max"), Some(self.max_us), "us");

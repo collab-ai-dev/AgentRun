@@ -140,6 +140,10 @@ struct AheadState {
     sizes: BTreeMap<DeviceShape, u64>,
     stopped: bool,
     released: bool,
+    /// The sweep of what gone processes left started is under way.
+    sweeping: bool,
+    /// The devices of gone processes that the sweep could not delete.
+    unswept: Vec<u32>,
 }
 
 /// The devices this process keeps started ahead of demand.
@@ -230,8 +234,15 @@ impl StartedAhead {
         }
         if !left.is_empty() {
             let ahead = Arc::downgrade(&this);
+            this.state.lock().sweeping = true;
             this.spawn("device-ahead-sweep".to_owned(), move || {
-                sweep(&ahead, left);
+                let unswept = sweep(&ahead, left);
+                if let Some(ahead) = ahead.upgrade() {
+                    let mut state = ahead.state.lock();
+                    state.sweeping = false;
+                    state.unswept = unswept;
+                    ahead.wake.notify_all();
+                }
             });
         }
         this
@@ -354,7 +365,33 @@ impl StartedAhead {
             });
         }
         tracing::info!(stopped, "the devices started ahead were released");
+        // A release ends a node for good, and the records that prove whose a device was go with
+        // it: the sweep of what earlier processes left runs to its end first.
+        let unswept = self.wait_swept();
+        if !unswept.is_empty() {
+            tracing::warn!(
+                devices = ?unswept,
+                "devices that earlier processes started are still there after the release: something has them open"
+            );
+        }
         stopped
+    }
+
+    /// Waits for the sweep of what gone processes left to end, for as long as all its passes can
+    /// take, and answers the devices that it could not delete.
+    fn wait_swept(&self) -> Vec<u32> {
+        let deadline = Instant::now() + SWEEP_GAP * SWEEP_PASSES;
+        let mut state = self.state.lock();
+        while state.sweeping && !state.stopped && Instant::now() < deadline {
+            let _ = self.wake.wait_until(&mut state, deadline);
+        }
+        state.unswept.clone()
+    }
+
+    /// The devices of gone processes that the sweep could not delete: something still has each
+    /// open. Empty while the sweep runs.
+    pub fn unswept(&self) -> Vec<u32> {
+        self.state.lock().unswept.clone()
     }
 
     /// Tells the threads to end; a take still hands out a kept device.
@@ -563,18 +600,19 @@ fn keep(ahead: &Weak<StartedAhead>, shape: DeviceShape) {
 }
 
 /// The sweep thread: [`SWEEP_PASSES`] sweeps at most, [`SWEEP_GAP`] apart, while a device is
-/// left.
-fn sweep(ahead: &Weak<StartedAhead>, mut left: Vec<(u32, DeviceMark)>) {
+/// left. Answers the devices that are still there.
+fn sweep(ahead: &Weak<StartedAhead>, mut left: Vec<(u32, DeviceMark)>) -> Vec<u32> {
+    let ids = |left: &[(u32, DeviceMark)]| left.iter().map(|(dev_id, _)| *dev_id).collect();
     for pass in 0..SWEEP_PASSES {
         let Some(ahead) = ahead.upgrade() else {
-            return;
+            return ids(&left);
         };
         if ahead.state.lock().stopped {
-            return;
+            return ids(&left);
         }
         left = ahead.sweep_once(left);
         if left.is_empty() || pass + 1 == SWEEP_PASSES {
-            return;
+            return ids(&left);
         }
         let deadline = Instant::now() + SWEEP_GAP;
         let mut state = ahead.state.lock();
@@ -582,6 +620,7 @@ fn sweep(ahead: &Weak<StartedAhead>, mut left: Vec<(u32, DeviceMark)>) {
             let _ = ahead.wake.wait_until(&mut state, deadline);
         }
     }
+    ids(&left)
 }
 
 fn record_path(records: &std::path::Path, dev_id: u32) -> PathBuf {

@@ -20,6 +20,7 @@ fn translation<'a>(run_dir: &'a Path) -> Translation<'a> {
         max_phys_bits: Some(46),
         disk_queues: 4,
         optimal_io_bytes: 524_288,
+        guest_flush: false,
         free_page_reporting: true,
         desktop: None,
     }

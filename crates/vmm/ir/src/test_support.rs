@@ -63,6 +63,7 @@ pub fn linux_spec(dir: &str) -> Result<VmSpec> {
         disk_atime: DiskAtime::Noatime,
         dev_shm_mib: None,
         sentry: false,
+        root_keeps_versions: false,
     })
 }
 

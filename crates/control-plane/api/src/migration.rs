@@ -259,6 +259,7 @@ impl ApiService {
                 "the source node does not own the sandbox",
             ));
         }
+        crate::data_disk::may_move(&record)?;
         let running = match record.state {
             internal::NodeSandboxLifecycle::Running => true,
             internal::NodeSandboxLifecycle::PausedLocalReady => false,

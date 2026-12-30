@@ -1008,9 +1008,15 @@ pub(crate) fn workload_start(
     let mut toolkits = agentrun_node::ToolkitStart::default();
     // The start a registered version carries, in the template start's shape.
     let mut application = None;
+    // Only a boot keeps disk versions: a restore has the disks of its checkpoint.
+    let mut disk_versions = None;
+    let mut durable_version = None;
     let (source, vcpus_max, resize, mounts, registered, warm) = match &workload.start {
         internal::NodeStart::NodeBootConfigured(boot) => {
             toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
+            disk_versions = crate::disk_versions::spec_of(&tenant, boot.disk_versions.as_ref())?;
+            durable_version =
+                crate::disk_versions::durable_of(&tenant, boot.disk_versions.as_ref())?;
             let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
             let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
             let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
@@ -1039,6 +1045,9 @@ pub(crate) fn workload_start(
         ),
         internal::NodeStart::NodeBootRegistered(boot) => {
             toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
+            disk_versions = crate::disk_versions::spec_of(&tenant, boot.disk_versions.as_ref())?;
+            durable_version =
+                crate::disk_versions::durable_of(&tenant, boot.disk_versions.as_ref())?;
             application = start_of(boot.application.as_ref())?;
             let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
             let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
@@ -1183,6 +1192,8 @@ pub(crate) fn workload_start(
             start: application,
             slots,
             roots,
+            disk_versions,
+            durable_version,
             ..StartOptions::default()
         },
         registered,
@@ -1450,7 +1461,26 @@ pub(crate) fn public_start(
     if let Some(labels) = &request.labels {
         check_labels(labels)?;
     }
-    let mounts = public_live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?;
+    let mut mounts = public_live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?;
+    // The data disk is a mount of the node with a name of its own; a tenant's mount of that
+    // name is refused with the other mounts.
+    let (data_disk, disk_versions) = crate::disk_versions::data_disk_of(
+        &sandbox.tenant(),
+        request.data_disk.as_ref(),
+        request.disk_versions.as_ref(),
+    )?;
+    if data_disk.is_some() && !matches!(request.source, public::CreateSource::BootSource(_)) {
+        return Err(NodeApiError::invalid(
+            "only a boot takes data_disk: a restored sandbox has the disks of its snapshot",
+        ));
+    }
+    if let Some(data_disk) = data_disk {
+        mounts.mounts.push(data_disk);
+        // The disk beside the tenant's mounts: one name and one path each, checked here so that
+        // the refusal is of the request on any node.
+        agentrun_mounts::MountSet::new(mounts.mounts.clone())
+            .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    }
     let network = request
         .network
         .as_ref()
@@ -1543,7 +1573,9 @@ pub(crate) fn public_start(
     let restart_application = request.restart_application == Some(true);
     Ok(PublicStart {
         // Warm stock takes a tenant's environment only with a restart of its application.
-        take_first: take_first && (environment.is_empty() || restart_application),
+        take_first: take_first
+            && disk_versions.is_none()
+            && (environment.is_empty() || restart_application),
         create,
         size: asked,
         options: StartOptions {
@@ -1553,6 +1585,7 @@ pub(crate) fn public_start(
             early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
             restart_application,
             diagnostics,
+            disk_versions,
             ..StartOptions::default()
         },
         network: request.network.clone(),

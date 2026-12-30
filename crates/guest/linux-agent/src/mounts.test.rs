@@ -78,3 +78,15 @@ fn a_plain_root_names_its_device() {
 fn no_device_is_held_off_linux() {
     assert!(!held_by_kernel("/dev/null"));
 }
+
+#[test]
+fn the_root_s_own_device_is_the_one_its_boot_argument_names() {
+    let of = |root: &str| root_device(&rooted(root));
+    assert_eq!(of("block:/dev/vda"), Some("/dev/vda".to_owned()));
+    assert_eq!(of("whole_disk:vdb"), Some("/dev/vdb".to_owned()));
+    assert_eq!(of("/dev/vdc"), Some("/dev/vdc".to_owned()));
+    // A root that is no disk of this guest: pmem, or an argument that names none.
+    assert_eq!(of("pmem:/dev/pmem0"), None);
+    assert_eq!(of("vda"), None);
+    assert_eq!(of(""), None);
+}

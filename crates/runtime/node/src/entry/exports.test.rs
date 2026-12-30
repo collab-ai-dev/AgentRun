@@ -431,6 +431,7 @@ fn a_boots_scratch_disks_mount_from_the_drives_after_the_templates_data_disks() 
         size_bytes: 1 << 30,
         read_only: false,
         scratch: true,
+        keeps_versions: false,
         block_size: agentrun_vmm_ir::BlockSize::B4096,
     });
     let laid = agentrun_vmm_ir::VmDescription::new(spec).unwrap();

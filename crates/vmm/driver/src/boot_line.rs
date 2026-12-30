@@ -295,6 +295,10 @@ pub fn node_words(description: &VmDescription, base: &str, line: &BootLine) -> V
         return Vec::new();
     }
     let mut words = Vec::new();
+    // The guest's root overlay keeps its syncs, so that a cut of the disk holds its writes.
+    if spec.root_keeps_versions {
+        words.push("agentrun_root_syncs=1".to_owned());
+    }
     if let Some(network) = &line.network
         && !spec.nics.is_empty()
     {

@@ -308,6 +308,45 @@ pub struct RootCut {
     pub writer: HostPath,
 }
 
+/// One disk of a cut of a running VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskCutRequest {
+    /// The drive's index in attach order.
+    pub drive: usize,
+    /// The name the sealed file gets in the VM's chain directory. The caller makes it of an ID
+    /// that is never given twice: a sealed name stands for one content for ever, in every
+    /// directory.
+    pub sealed: String,
+}
+
+/// What a cut of a running disk stands on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CutBase {
+    /// A raw file, by the name in the VM's chain directory that links it.
+    File(HostPath),
+    /// A read-only device, by its descriptor's name.
+    Device(String),
+}
+
+/// One disk that was cut while its guest ran on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskCut {
+    /// The drive's index in attach order.
+    pub drive: usize,
+    /// The sealed file: the head of the chain that holds every write the guest's requests had
+    /// returned before the cut.
+    pub sealed: HostPath,
+    /// The writer that the drive serves from here.
+    pub writer: HostPath,
+    /// The disk's size.
+    pub size_bytes: u64,
+    /// What the chain stands on.
+    pub base: CutBase,
+    /// Whether the VMM's engine looks the names below its writer's parent up again at its next
+    /// cut, so that a fold placed under those names frees the files it replaced.
+    pub takes_folds: bool,
+}
+
 /// A balloon's target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BalloonRequest {
@@ -513,7 +552,8 @@ pub trait Driver: Send + Sync {
     /// Pauses the guest's vCPUs.
     fn suspend(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
 
-    /// Runs a suspended guest again.
+    /// Runs a suspended guest again. A guest that runs already is a success: the caller may be
+    /// a process that asks again after the one that resumed it died.
     fn unsuspend(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
 
     /// Starts the VM's end (`SIGKILL`) and answers at once.
@@ -593,6 +633,21 @@ pub trait Driver: Send + Sync {
     fn cut_root(&self, op: OperationId, vm: &Self::Vm) -> Result<RootCut> {
         let _ = (op, vm);
         unsupported("cut_root")
+    }
+
+    /// Cuts the disks `cuts` of a running VM, in the order given: each writer is sealed by the
+    /// VMM between two requests of the guest, under the name its request gives, and the drive
+    /// serves a new writer over it. Everything that can refuse is checked for every disk before
+    /// the first is cut. An error after a cut stood leaves that sealed file in the VM's chain,
+    /// which loses nothing: the guest runs over everything it wrote.
+    fn cut_disks(
+        &self,
+        op: OperationId,
+        vm: &Self::Vm,
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
+        let _ = (op, vm, cuts);
+        unsupported("cut_disks")
     }
 
     /// Builds each writer's parent index again where it no longer names the files its names

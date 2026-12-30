@@ -14,10 +14,11 @@ use agentrun_cp_store::CallBounds;
 use agentrun_cp_store::backend::{Cond, Row, Select, Tx, Value as Cell};
 use agentrun_cp_store::error::Result;
 use agentrun_cp_store::logic::{
-    anchors, archives, artifacts, condemnations, copies as held, handoffs, network, notices,
-    operations, retention, templates, toolkits,
+    anchors, archives, artifacts, condemnations, copies as held, disk_version_index, disk_versions,
+    handoffs, network, notices, operations, retention, templates, toolkits,
 };
 use agentrun_cp_store::schema::Table;
+use agentrun_identity::{DiskVersionId, SandboxId};
 use agentrun_internal_api::models::{InternalOperationView, OperationKind};
 use postgres::{Client, NoTls};
 use serde_json::json;
@@ -29,7 +30,7 @@ const ROWS: usize = 10_000;
 const FETCHED: i64 = 1_500;
 const PAGE: i64 = 256;
 
-const LARGE: [&str; 11] = [
+const LARGE: [&str; 14] = [
     "anchors",
     "archive_attempts",
     "artifacts",
@@ -41,6 +42,9 @@ const LARGE: [&str; 11] = [
     "templates",
     "network_policy_contents",
     "network_policy_versions",
+    "disk_versions",
+    "disk_version_objects",
+    "disk_version_disks",
 ];
 
 /// A database of its own, whose sessions keep no plan for one value, and which goes with the test.
@@ -225,7 +229,65 @@ fn fill(tx: &mut dyn Tx) -> Result<()> {
     load(tx, Table::NetworkPolicyVersions, |row, i| {
         owner(row, i)?;
         row.set("policy_id", format!("filled-{i}"))
+    })?;
+    load(tx, Table::DiskVersions, |row, i| {
+        row.set("version_id", version_id(of(i)))?;
+        row.set("taken_at_ms", START_MS + i as i64)?;
+        // One in ten has an end time ahead of it, and one in ten ended.
+        let at = START_MS + 1_000_000 + i as i64;
+        row.set("due_at", Cell::opt_int((i % 10 == 0).then_some(at)))?;
+        row.set("ended_at", Cell::opt_int((i % 10 == 1).then_some(at)))
+    })?;
+    load(tx, Table::DiskVersionObjects, |row, i| {
+        row.set("object_name", format!("uuid7:{TENANT}-{}", instance(of(i))))
+    })?;
+    load(tx, Table::DiskVersionDisks, |row, i| {
+        row.set("sandbox_id", sandbox("tagaaaaa", of(i)))?;
+        // Most are of a node that is not there, and one in ten ended.
+        row.set("node_id", format!("node-{}", i % 300))?;
+        let ended = i % 10 == 1;
+        row.set("open", !ended)?;
+        row.set("ended_at", Cell::opt_int(ended.then_some(START_MS)))
     })
+}
+
+/// What a node tells of one version of sandbox `n`.
+fn version_report(n: u128) -> serde_json::Value {
+    let mut version = version_commit(n)["commit"]["version"].clone();
+    version["durability"] = json!("local");
+    json!({
+        "caller": node_json(&node("node-a", 1)),
+        "report": {"disks": [{
+            "sandbox_id": sandbox("tagaaaaa", n), "digest": digest("list"), "size_bytes": 1 << 30,
+            "held_bytes": 4096, "versions": [version]
+        }]}
+    })
+}
+
+/// A disk version of sandbox `n`, as its node commits it.
+fn version_commit(n: u128) -> serde_json::Value {
+    let version = version_id(n);
+    let (document, layer) = (digest(&version), format!("uuid7:{TENANT}-{}", instance(n)));
+    let object = |name: &str| json!({"name": name, "bytes": 4096, "copy": copy(name), "new": true});
+    json!({
+        "caller": node_json(&node("node-a", 1)),
+        "commit": {
+            "version": {
+                "id": version, "sequence": 0, "taken_at_ms": START_MS, "data_disk_bytes": 1 << 30,
+                "labels": {}, "keep": false, "durability": "uploading", "expires_at_ms": START_MS + 1_000
+            },
+            "origin_id": "o1",
+            "document": document,
+            "objects": [object(&document), object(&layer)],
+            "commit_not_after": START_MS + 300_000,
+            "sent": true
+        }
+    })
+}
+
+fn version_id(n: u128) -> String {
+    let sandbox = SandboxId::parse(&sandbox("tagaaaaa", n)).unwrap();
+    DiskVersionId::new(sandbox, instance(n)).to_string()
 }
 
 /// One row at least of each large table, by the writes that make them. Answers the tenant of the
@@ -237,6 +299,12 @@ async fn first_rows(h: &Harness) -> String {
     h.post("/internal/v1/archives/commits", API, commit.body(&a))
         .await
         .expect(200);
+    allow_versions(h, 1_000, 1_000_000);
+    let commits = "/internal/v1/disk-versions/commits";
+    let answer = h.post(commits, API, version_commit(1)).await;
+    assert_eq!(answer.expect(200)["outcome"], "committed");
+    let reports = "/internal/v1/disk-version-index/reports";
+    h.post(reports, API, version_report(3)).await.expect(200);
     let create = create_operation(op(1), TENANT, "k1", "a");
     h.post("/internal/v1/operations", API, create)
         .await
@@ -295,6 +363,17 @@ fn judge(h: &Harness, own: &OwnDatabase, t: &str) {
     let next = Commit::new(&sandbox("tagaaaaa", 2), 0, 2);
     let commit = serde_json::from_value(next.body(&a)).unwrap();
     let document = serde_json::from_value(policy_document("198.51.100.0/24")).unwrap();
+    let version = version_id(1);
+    let version_commit = serde_json::from_value(version_commit(2)).unwrap();
+    let report = serde_json::from_value(version_report(4)).unwrap();
+    let all = json!({"tenant_id": TENANT, "limit": 100});
+    let mut one = all.clone();
+    one["sandbox_id"] = json!(sandbox("tagaaaaa", 0x10_0000 + 7));
+    let [all, one] = [all, one].map(|query| serde_json::from_value(query).unwrap());
+    // A page of the roster: its range is empty here, and the rows of others are not read.
+    let page = json!({"after": sandbox("tagaaaaa", 5), "disks": []});
+    let roster = json!({"caller": node_json(&a), "roster": page});
+    let roster = serde_json::from_value(roster).unwrap();
     let ends = |view: InternalOperationView| assert_eq!(view.operation_id, op(1));
 
     type Body<'a> = Box<dyn Fn(&mut dyn Tx) -> Result<()> + Sync + 'a>;
@@ -328,12 +407,23 @@ fn judge(h: &Harness, own: &OwnDatabase, t: &str) {
         "handoffs" => |tx| handoffs::list(tx, None, PAGE);
         "notices" => |tx| notices::page(tx, 0, PAGE);
         "a sync of policies" => |tx| network::sync(tx, &sync);
+        "the record of a disk version" => |tx| disk_versions::record(tx, &version, TENANT);
+        "the disk versions of a tenant" => |tx| disk_version_index::query(tx, &all);
+        "the disk versions of a sandbox" => |tx| disk_version_index::query(tx, &one);
+        "what disk versions take" => |tx| disk_version_index::usage_page(tx, TENANT, None, 100);
+        "disk versions past their end" => |tx| disk_versions::due(tx, -10_000_000, None, PAGE);
     };
     let writes = cases! {
         "an archive commit" => |tx| archives::commit(tx, &commit);
         "a policy version" => |tx| network::publish(tx, t, "p", "v2", &document);
         "a prune" => |tx| retention::prune(tx, &prune);
         "a prune of contents" => |tx| network::prune_contents(tx, PAGE);
+        "a commit of a disk version" => |tx| disk_versions::commit(tx, &version_commit);
+        "the end of a disk version" => |tx| disk_versions::expire(tx, &version, -10_000);
+        "a prune of disk versions" => |tx| disk_versions::prune(tx, PAGE);
+        "a report of disk versions" => |tx| disk_version_index::report(tx, &report);
+        "a roster of disk versions" => |tx| disk_version_index::roster(tx, &roster);
+        "a prune of the disks" => |tx| disk_version_index::prune(tx, PAGE);
     };
 
     let mut before = counts(h, &mut client);

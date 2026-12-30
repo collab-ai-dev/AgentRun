@@ -17,6 +17,7 @@
 mod client;
 pub mod data_plane;
 mod desktop;
+mod disk_versions;
 mod endpoint;
 mod error;
 mod operations;
@@ -42,6 +43,7 @@ pub use client::{
     REQUEST_ID_HEADER,
 };
 pub use desktop::{DesktopLink, HELPER_TIMEOUT, new_desktop_grant};
+pub use disk_versions::DiskVersionQuery;
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};
 pub use operations::{OperationEvents, is_terminal};

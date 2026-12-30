@@ -1020,6 +1020,17 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             },
         )?;
+        // What the boot asks of disk versions is settled before the sandbox has a row; stock
+        // keeps none.
+        let disk_versions = match warm {
+            Some(_) => {
+                super::versioned::check_restore(options)?;
+                None
+            }
+            None => {
+                super::versioned::check_boot(core, sandbox, &template, &request.lifecycle, options)?
+            }
+        };
         let start = match warm {
             Some(_) => agentrun_mounts::StartKind::WarmStockBuild,
             None => agentrun_mounts::StartKind::Boot,
@@ -1055,6 +1066,10 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        record.disk_versions = match &disk_versions {
+            Some(kept) => section(kept)?,
+            None => None,
+        };
         self.envd_of(
             sandbox,
             options,
@@ -1112,6 +1127,9 @@ impl<D: Driver + 'static> Engine<D> {
         let template_disks = spec.data_disks.len();
         spec.data_disks.extend(mounted.data_disks.iter().cloned());
         spec.filesystems.extend(mounted.filesystems.iter().cloned());
+        // A root that keeps versions is laid out as a chain of its own, and its guest keeps the
+        // syncs of its overlay, so that a cut of the disk holds what the guest wrote back.
+        spec.root_keeps_versions = disk_versions.as_ref().is_some_and(|kept| kept.root);
 
         // A NIC takes a stocked process born holding a slot's TAP queue, with that slot, where
         // the driver keeps one; else its slot's TAP queue and the hub are lent for the start,
@@ -1158,9 +1176,65 @@ impl<D: Driver + 'static> Engine<D> {
             },
         };
         timeline.lap(PhaseLabel::VmmProcess);
-        let laid = match core
-            .assembly
-            .lay_out_boot(sandbox, generation, &template, spec, process.id())
+        // A disk that begins as a version: the version is held from here until the run has its
+        // links, and it is the one source of that disk.
+        let base = (spec.data_disks.iter())
+            .find(|disk| disk.keeps_versions)
+            .map(|disk| disk.path.as_path().to_path_buf());
+        let held = (|| {
+            let data = core.hold_origin(
+                sandbox,
+                disk_versions.as_ref(),
+                &template.reference,
+                base.as_deref(),
+                operation,
+            )?;
+            match core.hold_root_origin(
+                sandbox,
+                disk_versions.as_ref(),
+                &template.reference,
+                &spec,
+                operation,
+            ) {
+                Ok(root) => Ok((root, data)),
+                Err(error) => {
+                    if let Some(data) = data {
+                        data.done();
+                    }
+                    Err(error)
+                }
+            }
+        })();
+        let (root_origin, origin) = match held {
+            Ok(held) => held,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        let laid_out = if root_origin.is_some() || origin.is_some() {
+            core.assembly.lay_out_boot_from(
+                sandbox,
+                generation,
+                &template,
+                spec,
+                process.id(),
+                crate::subsystems::BootVersions {
+                    root: root_origin.as_ref().map(|origin| origin.source()),
+                    data: origin.as_ref().map(|origin| origin.source()),
+                },
+            )
+        } else {
+            core.assembly
+                .lay_out_boot(sandbox, generation, &template, spec, process.id())
+        };
+        if let Some(origin) = root_origin {
+            origin.done();
+        }
+        if let Some(origin) = origin {
+            origin.done();
+        }
+        let laid = match laid_out
             .map_err(|error| Core::<D>::subsystem("start assembly", "lay out a boot", error))
             .and_then(|spec| {
                 VmDescription::new(spec).map_err(|error| EngineError::invalid(error.to_string()))
@@ -1453,6 +1527,7 @@ impl<D: Driver + 'static> Engine<D> {
                 )));
             }
         }
+        super::versioned::check_restore(options)?;
         // The scratch disks are the checkpoint's drives, fresh over their bases: those the start
         // names, or else those its capture dropped.
         let carrying;
@@ -1768,6 +1843,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<Admitted<'a>> {
         draft.record.network = network_section(options.network.as_ref())?;
         draft.record.mounts = super::slots::mounts_section(&options.mounts)?;
+        charge_scratch(&mut draft.record, &options.mounts.mounts)?;
         let (toolkits, exports) = super::toolkits::sections_of(&options.toolkits)?;
         draft.record.toolkits = toolkits;
         draft.record.exports = exports;
@@ -2261,6 +2337,7 @@ impl<D: Driver + 'static> Engine<D> {
             memory_form: "image".to_owned(),
             disk_chain: disk_chain.and_then(Section::new),
             memory_chain: None,
+            keeps_scratch: false,
         });
         draft.record.warm = section(&crate::entry::warm::WarmSection {
             key: warm.key.clone(),
@@ -2435,6 +2512,33 @@ fn template_facts(template: &ResolvedTemplate) -> TemplateFacts {
     }
 }
 
+/// Records what the scratch disks among `mounts`, and the space of the row's disk versions,
+/// charge the row beside its root.
+fn charge_scratch(
+    record: &mut SandboxRecord,
+    mounts: &[agentrun_mounts::Declaration],
+) -> Result<()> {
+    let sizes = mounts
+        .iter()
+        .filter_map(|declaration| declaration.scratch())
+        .map(|spec| spec.size_bytes);
+    // The space of its disk versions stands beside the root too: what the rules name, else
+    // the size of the disks that keep versions.
+    let disk_mib = crate::engine::disk_mib_of(record);
+    let versions = super::versioned::section_of(record)?
+        .map(|kept| (kept.rules).space_bytes(kept.disks_bytes(disk_mib.saturating_mul(1 << 20))));
+    let scratch_mib = agentrun_domain::beside_root_mib(sizes, versions).ok_or_else(|| {
+        EngineError::invalid("the disks beside the root are larger than any volume")
+    })?;
+    if scratch_mib > 0 {
+        record.rootfs = section(&RootfsSection {
+            disk_mib,
+            scratch_mib,
+        })?;
+    }
+    Ok(())
+}
+
 /// The row of a new start.
 #[allow(clippy::too_many_arguments)]
 fn new_record<D: Driver + 'static>(
@@ -2501,7 +2605,10 @@ fn new_record<D: Driver + 'static>(
         memory: None,
         boot: None,
         remote_memory: None,
-        rootfs: section(&RootfsSection { disk_mib })?,
+        rootfs: section(&RootfsSection {
+            disk_mib,
+            scratch_mib: 0,
+        })?,
         rootfs_attachment: None,
         fs_attachments: None,
         scratch: None,
@@ -2518,6 +2625,7 @@ fn new_record<D: Driver + 'static>(
         class: Some(request.class),
         limits: (request.limits != SandboxLimits::UNLIMITED).then_some(request.limits),
         role: None,
+        disk_versions: None,
     })
 }
 

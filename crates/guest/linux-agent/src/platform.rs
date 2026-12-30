@@ -417,6 +417,10 @@ impl GuestPlatform for LinuxGuest {
                     .unmount_block(&self.mounts(), &request)
                     .map(AgentResponse::BlockUnmounted),
             ),
+            AgentRequest::WriteBackBlock(request) => self
+                .storage
+                .write_back_block(&self.mounts(), &request)
+                .map(AgentResponse::BlockWrittenBack),
             AgentRequest::ReclaimGuest(request) => Ok(AgentResponse::GuestReclaimed(
                 self.reclaim.run(&request, &self.storage.scratch_devices()),
             )),

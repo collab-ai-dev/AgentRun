@@ -12,6 +12,7 @@
 mod assembly;
 mod backings;
 pub(crate) mod chain_documents;
+pub mod disk_import;
 mod guest;
 mod health;
 mod link;
@@ -35,9 +36,9 @@ pub use agentrun_node_channel::records::peer::{
     ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
 };
 pub use assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate, RestoreMemory,
-    RunningClosure, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk, ServedImage,
-    StartAssembly, TemplateHooks,
+    BootVersion, BootVersions, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage,
+    ResolvedTemplate, RestoreMemory, RunningClosure, SERVED_CLOSURE, ServedChain, ServedClosure,
+    ServedDisk, ServedImage, StartAssembly, TemplateHooks,
 };
 pub use backings::{
     BackingConnection, BackingHold, BackingKind, DeviceIncarnation, ExpectedVmm, OpenedMemory,

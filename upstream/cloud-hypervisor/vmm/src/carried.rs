@@ -60,6 +60,11 @@ const FEATURES: &[&str] = &[
     "virtio_input",
     // A capture into a new image leaves zero pages holes (`memory_skip_zero`).
     "memory_skip_zero",
+    // `vm.local-cow-update` may say how long it waits for the drive's requests.
+    #[cfg(feature = "local-cow")]
+    "local_cow_settle_bound",
+    // A drive may offer its guest no flush (`no_guest_flush`).
+    "no_guest_flush",
 ];
 
 /// The feature strings of the carried changes.

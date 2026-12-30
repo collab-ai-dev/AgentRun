@@ -160,6 +160,12 @@ impl<D: Driver + 'static> Engine<D> {
         self.name_archives();
         // A guest a frozen cut left paused or frozen answers no settling ask.
         self.mend_cuts();
+        // After the open rows and the frozen cuts: a guest that a cut of two disks left
+        // stopped runs again, before anything asks it.
+        let ran = self.resume_stopped_cuts();
+        if ran > 0 {
+            tracing::info!(ran, "guests that a cut of two disks left stopped run again");
+        }
         self.rebuild_stock();
         let restated = crate::entry::admit::reconcile_admissions(core);
         if restated > 0 {
@@ -191,6 +197,7 @@ impl<D: Driver + 'static> Engine<D> {
         // Before anything restores, captures or pins: what a gone VMM or a crashed capture
         // left in the delta roots belongs to no one now.
         report.deltas_swept = self.sweep_delta_roots(&found);
+        self.core.leave_old_imports();
         let mut owned: HashMap<SandboxId, Vec<DiscoveredVm>> = HashMap::new();
         for vm in found.owned {
             owned
@@ -203,6 +210,15 @@ impl<D: Driver + 'static> Engine<D> {
         let mut in_flight: HashMap<SandboxId, Vec<OperationEntry>> = HashMap::new();
         for shard in core.store.shards() {
             for operation in shard.journal().in_flight().context(StoreSnafu)? {
+                // The open row of a disk version is settled by what its store has, before
+                // anything else looks at the sandbox: it stops no other step, and no row with
+                // it open is taken for a sandbox with two operations.
+                if operation.record.kind == agentrun_node_store::OperationKind::DiskVersion {
+                    if let Err(error) = self.settle_version_row(&operation) {
+                        tracing::warn!(sandbox = %operation.record.sandbox_id, operation = %operation.operation_id, %error, "the open row of a disk version is not settled; the next start asks again");
+                    }
+                    continue;
+                }
                 in_flight
                     .entry(operation.record.sandbox_id)
                     .or_default()
@@ -394,33 +410,30 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let mut swept = 0;
         for root in core.shards.roots() {
-            match agentrun_chains::recovery::sweep_at_start(root, lives) {
-                Ok(report) => {
-                    let count = report.vms.len()
-                        + report.holds.len()
-                        + report.pins.len()
-                        + report.partial_folds.len();
-                    if count > 0 || !report.temporaries.is_empty() {
-                        tracing::info!(
-                            root = %root.path().display(),
-                            vms = report.vms.len(),
-                            holds = report.holds.len(),
-                            pins = report.pins.len(),
-                            partial_folds = report.partial_folds.len(),
-                            temporaries = report.temporaries.len(),
-                            "removed the deltas a previous process left"
-                        );
-                    }
-                    swept += count;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        root = %root.path().display(),
-                        %error,
-                        "a delta root was not swept at the start; the next start sweeps it"
-                    );
-                }
+            let report = agentrun_chains::recovery::sweep_at_start(root, lives);
+            let count = report.vms.len()
+                + report.holds.len()
+                + report.pins.len()
+                + report.partial_folds.len();
+            if count > 0 || !report.temporaries.is_empty() {
+                tracing::info!(
+                    root = %root.path().display(),
+                    vms = report.vms.len(),
+                    holds = report.holds.len(),
+                    pins = report.pins.len(),
+                    partial_folds = report.partial_folds.len(),
+                    temporaries = report.temporaries.len(),
+                    "removed the deltas a previous process left"
+                );
             }
+            for reason in &report.failed {
+                tracing::warn!(
+                    root = %root.path().display(),
+                    reason,
+                    "the sweep of the start left a name behind and went on; the next start asks again"
+                );
+            }
+            swept += count;
         }
         swept
     }

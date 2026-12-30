@@ -25,14 +25,14 @@
 #   --agent <file> --busybox <file> --bwrap <file> | --no-bwrap
 #   --envd <file> --envd-version <v> --envd-commit <c>
 #   --sentry <file> --sentry-revision <r> [--sentry-oci <file>]
-#   --tools-version <major.minor.patch>   (default 2.6.0)
+#   --tools-version <major.minor.patch>   (default 2.7.0)
 #   --label <label>                       (default agentrun-tools; at most 15 bytes)
 #   --work <dir>                          (default <out>.work)
 #   --mkfs-erofs <path> --fsck-erofs <path>
 set -euo pipefail
 export LC_ALL=C
 
-TOOLS_VERSION=2.6.0
+TOOLS_VERSION=2.7.0
 UUID=00000000-0000-4000-8000-000000000000
 BLOCK=4096
 ALIGN=2097152

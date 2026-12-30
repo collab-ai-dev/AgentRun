@@ -955,6 +955,41 @@ fn a_final_refusal_fails_the_create() {
     assert!(!harness.engine.fairness().holds(op));
 }
 
+/// A node that has not the disk version a create starts a disk from ends the create: the other
+/// node is not asked, the tenant reads that the version is not there, and the node stays as
+/// good a candidate as it was.
+#[test]
+fn a_version_that_is_not_on_its_node_ends_the_create_and_weighs_nothing() {
+    let mut harness = Harness::new(2);
+    harness.engine.submit(request(1, 64), UnixMs(0)).unwrap();
+    let (op, dispatch, node, _) = try_create(&harness.round(10));
+    let reply = rejected_in(
+        op,
+        RejectionCode::DiskVersionNotFound,
+        RejectionPhase::DirectCreate,
+        "disk version x is not on this node",
+    );
+    let effects = harness.result(answered(op, dispatch, node.clone(), reply), 20);
+    let Some(Err(why)) = refused(&effects) else {
+        panic!("not refused: {effects:?}");
+    };
+    assert!(matches!(
+        why,
+        Reason::Rejected {
+            code: RejectionCode::DiskVersionNotFound,
+            by_node: true,
+            ..
+        }
+    ));
+    assert_eq!(why.public_answer().code, PublicCode::NotFound);
+    assert_eq!(harness.engine.state(op), Some(OperationState::Failed));
+    assert!(!harness.engine.fairness().holds(op));
+    // The next create may go to the same node at once.
+    harness.engine.submit(request(2, 64), UnixMs(30)).unwrap();
+    let (next, ..) = try_create(&harness.round(40));
+    assert_ne!(next, op);
+}
+
 #[test]
 fn a_direct_create_s_settlement_names_the_code_its_phase_rewrote() {
     let mut harness = Harness::new(2);

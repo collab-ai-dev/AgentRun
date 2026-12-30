@@ -45,11 +45,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agentrun_chains::capture::link_base_into;
-use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater};
+use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, served_by_seal};
 use agentrun_chains::index::{Owners, build_owners, write_index};
-use agentrun_chains::names::{
-    image_name, memory_fold_name, sealed_name, writer_generation_name, writer_name,
-};
+use agentrun_chains::names::{image_name, memory_fold_name, newest_writer_name, sealed_name};
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
     ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, FoldWindow, Hold, Rebase,
@@ -61,7 +59,7 @@ use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
-use agentrun_layer_codec::{ChainReader, ReadScratch};
+use agentrun_layer_codec::ChainReader;
 use agentrun_publication::store::FileSource;
 use agentrun_vmm_driver::{Capture, DiskFate, MemoryForm};
 use agentrun_vmm_ir::{DriveRole, HostPath, RestoreMode, Root, RootBacking, VmDescription, VmSpec};
@@ -71,10 +69,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate, RestoreMemory,
-    SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
+    BootVersions, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate,
+    RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
+use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
 use crate::subsystems::runs;
 use crate::subsystems::served::ServedRuns;
 
@@ -708,9 +707,6 @@ fn invalid(what: impl Into<String>) -> BoxError {
     boxed(EngineError::invalid(what))
 }
 
-/// The bytes an import reads and writes at once.
-const IMPORT_CHUNK: u64 = 1 << 20;
-
 /// Distinguishes the import directories of one process.
 static IMPORTS: AtomicU64 = AtomicU64::new(0);
 
@@ -831,21 +827,6 @@ fn name_writer(spec: &mut VmSpec, slot: &DeltaSlot, writer: &Path) -> Result<(),
     Ok(())
 }
 
-/// The newest writer of drive `index` in `vm`: the largest generation `drive-<i>.<g>.cow`, else
-/// `drive-<i>.cow`.
-fn current_writer(vm: &VmDir, index: u32) -> String {
-    let mut newest = writer_name(index);
-    let mut generation = 1u32;
-    loop {
-        let name = writer_generation_name(index, generation);
-        if fs::symlink_metadata(vm.file(&name)).is_err() {
-            return newest;
-        }
-        newest = name;
-        generation = generation.saturating_add(1);
-    }
-}
-
 /// The drive `index` of `vm`, attached by the symlink `d<i>` in the chain directory.
 fn drive_of(vm: &VmDir, index: u32) -> Drive {
     Drive::new(vm.clone(), index, &vm.file(&format!("d{index}")))
@@ -871,6 +852,10 @@ impl DriveUpdater for NodeUpdater {
             _ => {}
         }
         Ok(())
+    }
+
+    fn serves(&mut self, file: &Path) -> Served {
+        served_by_seal(&self.writer, file)
     }
 }
 
@@ -1329,10 +1314,12 @@ impl LocalAssembly {
         vm: &VmDir,
         record: &TemplateRecord,
         mut spec: VmSpec,
+        versions: BootVersions<'_>,
     ) -> Result<VmSpec, BoxError> {
         let description =
             VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         let layout = description.layout();
+        let mut began_as_version = 0usize;
         for slot in layout.drives().iter().filter(|slot| !slot.read_only) {
             let index = u32::try_from(slot.index).map_err(|_| invalid("a drive index"))?;
             let (base, delta) = match slot.role {
@@ -1370,14 +1357,50 @@ impl LocalAssembly {
                 _ => continue,
             };
             let drive = drive_of(vm, index);
-            let writer = drive
-                .create(
+            // A disk that keeps versions stands on the base name that such a disk has in every
+            // VM: a version of it is laid out under another sandbox's VM as it is.
+            let versioned = if delta.root {
+                spec.root_keeps_versions
+            } else {
+                delta
+                    .data_disk
+                    .and_then(|position| spec.data_disks.get(position))
+                    .is_some_and(|disk| disk.keeps_versions)
+            };
+            let begins_as = if delta.root {
+                versions.root
+            } else {
+                versions.data
+            };
+            let writer = if let Some(version) = begins_as {
+                began_as_version += 1;
+                let base = version.base.unwrap_or(&base);
+                agentrun_chains::hold::lay_out_version(
+                    version.hold,
+                    version.head,
+                    &drive,
+                    BaseSource::File(base),
+                    self.settings.writer,
+                )
+            } else if versioned && delta.root {
+                drive.create_versioned_root(&base, slot.size_bytes, self.settings.writer)
+            } else if versioned {
+                drive.create_versioned(&base, slot.size_bytes, self.settings.writer)
+            } else {
+                drive.create(
                     BaseSource::File(&base),
                     slot.size_bytes,
                     self.settings.writer,
                 )
-                .map_err(chain_error("create a drive's writer"))?;
+            }
+            .map_err(chain_error("create a drive's writer"))?;
             name_writer(&mut spec, &delta, &writer.path)?;
+        }
+        let asked = usize::from(versions.root.is_some()) + usize::from(versions.data.is_some());
+        if asked != began_as_version {
+            return Err(invalid(
+                "a disk version to begin as, and no such disk in the VM's description",
+            ));
         }
         VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         Ok(spec)
@@ -2667,7 +2690,7 @@ impl LocalAssembly {
                 .and_then(|at| spec.data_disks.get(at))
                 .is_some_and(|disk| disk.scratch);
             if capture.drops_scratch && scratch {
-                let base = vm.file(&agentrun_chains::names::base_name(slot.index));
+                let base = agentrun_chains::base_link(&vm, slot.index);
                 if !served_base
                     && fs::symlink_metadata(&base).is_ok()
                     && fs::symlink_metadata(capture.dir.join(image_name(slot.index))).is_err()
@@ -2684,7 +2707,7 @@ impl LocalAssembly {
             } else {
                 self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?
             };
-            let base = vm.file(&agentrun_chains::names::base_name(slot.index));
+            let base = agentrun_chains::base_link(&vm, slot.index);
             if !served_base
                 && fs::symlink_metadata(&base).is_ok()
                 && fs::symlink_metadata(capture.dir.join(image_name(slot.index))).is_err()
@@ -2764,7 +2787,7 @@ impl LocalAssembly {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let index = drive.index();
-        let mut writer = current_writer(vm, index);
+        let mut writer = newest_writer_name(vm.path(), index);
         if fs::symlink_metadata(vm.file(&writer)).is_err() {
             writer = named_writer;
         }
@@ -2790,7 +2813,7 @@ impl LocalAssembly {
             DiskFate::Cut => {
                 if fs::symlink_metadata(vm.file(head)).is_err() {
                     ensure_parent_index(drive).map_err(chain_error("index a drive's parent"))?;
-                    Cut::run(drive, head, false, &mut updater)
+                    Cut::run(drive, head, true, &mut updater)
                         .map_err(chain_error("cut a drive"))?;
                 }
                 let below = DiskChain::from_head(vm.path(), head)
@@ -3207,33 +3230,7 @@ impl LocalAssembly {
             .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
         let mut engine = CowEngine::open(&writer.path, EngineOptions::default())
             .map_err(|error| import_error("open an import's delta")(BoxError::new(error)))?;
-        let mut scratch = ReadScratch::new();
-        let mut buffer = vec![0u8; usize::try_from(IMPORT_CHUNK).unwrap_or(1 << 20)];
-        let sector = agentrun_layer_codec::SECTOR;
-        for mapping in reader.view() {
-            let start = mapping.offset().saturating_mul(sector);
-            let end = mapping.end().saturating_mul(sector).min(size);
-            let mut at = start;
-            while at < end {
-                let step = (end - at).min(IMPORT_CHUNK);
-                if mapping.zeroed() {
-                    engine
-                        .discard(at, step)
-                        .map_err(|error| import_error("zero a run")(BoxError::new(error)))?;
-                } else {
-                    let piece = buffer
-                        .get_mut(..usize::try_from(step).unwrap_or(0))
-                        .unwrap_or_default();
-                    reader
-                        .read(at, piece, &mut scratch)
-                        .map_err(|error| import_error("read a layer")(BoxError::new(error)))?;
-                    engine
-                        .write(at, piece)
-                        .map_err(|error| import_error("write a run")(BoxError::new(error)))?;
-                }
-                at += step;
-            }
-        }
+        crate::subsystems::disk_import::copy_layers(&reader, &mut engine, size)?;
         engine
             .flush()
             .and_then(|()| engine.seal())
@@ -3456,7 +3453,47 @@ impl StartAssembly for LocalAssembly {
         let ties: Vec<Tie<'_>> = tie.iter().map(|base| Tie::File(base)).collect();
         let root = self.place("a boot", &ties, sandbox, generation, process)?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self.lay_out_boot_in(&vm, &record, spec);
+        let laid = self.lay_out_boot_in(
+            &vm,
+            &record,
+            spec,
+            BootVersions {
+                root: None,
+                data: None,
+            },
+        );
+        if laid.is_err() {
+            self.discard_run(sandbox, generation, &vm);
+        }
+        laid
+    }
+
+    fn lay_out_boot_from(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        template: &ResolvedTemplate,
+        spec: VmSpec,
+        process: Option<BackendId>,
+        versions: BootVersions<'_>,
+    ) -> Result<VmSpec, BoxError> {
+        let record = self.template(&template.reference)?;
+        let tie = boot_tie(&record, &spec);
+        // The run has the versions' files by hard links: it lands where their holds are.
+        let mut ties: Vec<Tie<'_>> = versions
+            .holds()
+            .map(|hold| Tie::Hold(hold.name()))
+            .collect();
+        ties.extend(tie.iter().map(|base| Tie::File(base)));
+        let root = self.place(
+            "a boot from a disk version",
+            &ties,
+            sandbox,
+            generation,
+            process,
+        )?;
+        let vm = self.fresh_run(root, sandbox, generation, process)?;
+        let laid = self.lay_out_boot_in(&vm, &record, spec, versions);
         if laid.is_err() {
             self.discard_run(sandbox, generation, &vm);
         }
@@ -3926,6 +3963,41 @@ impl StartAssembly for LocalAssembly {
         fs::rename(&staged, &path).map_err(io_error("place a template's head record", &path))?;
         self.with_heads(|heads| heads.insert(template.reference.clone(), record));
         Ok(())
+    }
+
+    fn root_base(
+        &self,
+        reference: &str,
+        size_bytes: u64,
+        beside: &Path,
+    ) -> Result<Option<PathBuf>, BoxError> {
+        match &self.template(reference)?.disk_base {
+            Some(base) => Ok(Some(base.clone())),
+            None => holes(self.data_dir_holding(beside), size_bytes).map(Some),
+        }
+    }
+
+    fn boot_root(&self, reference: &str) -> Result<Option<PathBuf>, BoxError> {
+        let record = self.template(reference)?;
+        let tie = boot_tie(&record, &record.spec);
+        let root = tie.and_then(|base| self.shards.of_path(&base));
+        Ok(root.map(|root| root.path().to_path_buf()))
+    }
+
+    fn holes(&self, size_bytes: u64, beside: &Path) -> Result<PathBuf, BoxError> {
+        holes(self.data_dir_holding(beside), size_bytes)
+    }
+
+    fn import_disk(
+        &self,
+        dir: &Path,
+        name: &str,
+        size_bytes: u64,
+        content: DiskContent<'_>,
+        room: &mut AskRoom<'_>,
+    ) -> Result<(), BoxError> {
+        let holes = holes(self.data_dir_holding(dir), size_bytes)?;
+        write_disk(dir, name, &holes, content, self.settings.writer, room)
     }
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {

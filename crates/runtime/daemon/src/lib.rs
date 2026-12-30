@@ -48,6 +48,7 @@ pub mod toolkit_builds;
 pub mod toolkit_zip;
 pub mod topology;
 pub mod units;
+pub mod version_calls;
 pub mod warmup;
 
 pub use error::{DaemonError, Result};

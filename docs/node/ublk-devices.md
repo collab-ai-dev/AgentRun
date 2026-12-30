@@ -307,6 +307,12 @@ start cut a create's device wait from 1.0-1.8 ms to 0.1 ms at the mean (M-301).
 
 7. An idle node that resizes holds 256 started devices, about 0.4 GiB of host memory.
 
+8. A process that ends without a release leaves its kept devices started, with their records, and the next one sweeps
+them: at most 6 passes, 5 s apart, since a killed VMM may still have a device open. A release, which ends the node for
+good and removes the records that prove whose a device was, stops this process's devices 16 at once and then waits for
+that sweep to end before it answers, so a process that was killed, started and told to release at once leaves none. What
+the sweep could not delete is logged with its device IDs.
+
 Where the driver resizes, no added device of the memory or disk-base shape is stocked from the start: a burst of more than
 128 distinct checkpoints or images adds and starts each further device on its path, and is not measured at these counts
 ([Limits](#limits)).

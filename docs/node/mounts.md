@@ -17,7 +17,7 @@ guest:
 | Delivery | Backend | What it is |
 |---|---|---|
 | A live filesystem over vhost-user-fs | Cloud Hypervisor only | A host directory or a socket someone else serves |
-| A scratch disk | Firecracker | A disk no snapshot that may move carries |
+| A scratch disk | Firecracker, Cloud Hypervisor (Linux guests) | A disk no snapshot that may move carries |
 | A live mount | Firecracker (native network) | A provider's volume that the guest mounts over NFSv3 from a server of the node |
 
 A tenant's immutable toolkit is not a mount declaration: it reaches a guest as a toolkit mount or an export
@@ -80,7 +80,7 @@ virtio-fs binding is refused for a device mount.
 
 | Source | Firecracker | Cloud Hypervisor | Simulated |
 |---|---|---|---|
-| `ephemeral` | A scratch disk | Refused | Accepted; no guest mounts it |
+| `ephemeral` | A scratch disk | A scratch disk for a Linux guest; refused for any other | Accepted; no guest mounts it |
 | `host_directory` | Refused | Served when `vmm.virtiofsd` is set | Refused |
 | `external_socket` | Refused | Served | Refused |
 | `provider` | Served over the native network | Refused | Refused |
@@ -245,7 +245,7 @@ name or decimal uid) and `mode` (0 to 0o7777) of its fresh root.
 
 - **Admission** rounds a request's size up to whole GiB and refuses a disk larger than the guest volume the node
 sells. The sandbox row keeps its scratch disks; the guest volume is charged their size beside the root's, while
-the guest runs, and while paused only where its checkpoint keeps them. Restore compatibility lists them.
+the guest runs and while it is paused. Restore compatibility lists them.
 
 - **The base** is a sparse read-only file of the size with an empty filesystem, shared by every guest of that
 shape, built once under a lock of the shape with `mkfs` and 4096-byte blocks (an ext4 base leaves inode tables and

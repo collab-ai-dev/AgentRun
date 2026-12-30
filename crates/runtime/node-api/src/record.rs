@@ -252,14 +252,19 @@ pub(crate) fn disk_mib<D: Driver + 'static>(engine: &Engine<D>, view: &SandboxVi
 pub(crate) struct Beside {
     /// The disk its row is charged.
     pub(crate) disk_mib: u64,
+    /// What its scratch disks are charged beside it.
+    pub(crate) scratch_mib: u64,
     /// When its last replica was committed.
     pub(crate) replicated_at: Option<i64>,
 }
 
 /// What `engine` knows of the run of `view` beside its row; it reads no store.
 pub(crate) fn beside<D: Driver + 'static>(engine: &Engine<D>, view: &SandboxView) -> Beside {
+    let scratch_mib = agentrun_node::scratch_mib_of(&view.entry().record);
     Beside {
-        disk_mib: disk_mib(engine, view),
+        // The root's alone: a resume elsewhere sizes its root by it.
+        disk_mib: disk_mib(engine, view).saturating_sub(scratch_mib).max(1),
+        scratch_mib,
         replicated_at: engine.replicated_at_ms(view),
     }
 }
@@ -314,6 +319,7 @@ pub(crate) fn node_record(
     let toolkits = agentrun_node::row_toolkits(entry)
         .map(|kept| crate::start::kept_toolkits(&kept))
         .unwrap_or_default();
+    let kept = agentrun_node::row_kept_versions(entry)?;
     Ok(internal::NodeSandboxRecord {
         sandbox_id: entry.sandbox_id.to_string(),
         execution_id: view.execution_id().map(|id| id.uuid()),
@@ -341,6 +347,7 @@ pub(crate) fn node_record(
             vcpus: size.vcpus(),
             mem_mib: size.mem_mib(),
             disk_mib: known.disk_mib,
+            scratch_mib: (known.scratch_mib > 0).then_some(known.scratch_mib),
         },
         vcpus_max: record.vcpus_max,
         mem_resize,
@@ -366,6 +373,10 @@ pub(crate) fn node_record(
         ended_here: record.ended_here,
         archive_in_flight: record.commit_may_land.then_some(true),
         mounts,
+        kept_versions: kept.any().then_some(internal::NodeKeptVersions {
+            data_disk: kept.data_disk,
+            root: kept.root,
+        }),
         live_fs,
         toolkit_mounts: toolkits.mounts,
         export_path: toolkits.export_path,

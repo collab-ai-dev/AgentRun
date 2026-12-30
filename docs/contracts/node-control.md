@@ -59,6 +59,7 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | `POST .../{id}:publish-template`, `:checkpoint-root` | Template publication; the disk cut a template build needs |
 | `PUT /internal/v1/artifacts/{artifact_id}/publication`, `GET` the same | Start or join the publication of an artifact the node holds, `{operation_id, fence, stale?, ready?}` (`stale`: objects whose copies the store refused; `ready: true`: the store holds the artifact, and the published job ends); answers its status: `phase`, `manifest`, `manifest_digest`, `memory_chain`, `rootfs_chain`, `object_digests`, `durable_location`, `vcpus`, `mem_mib`, `disk_mib`, `failure` (the admin worker drives it, [control-plane/workers.md](../control-plane/workers.md)) |
 | `GET`, `PUT .../{id}/environment`; `GET .../{id}/application`, `POST .../application/restart` | As the public routes, at the owner |
+| `POST`, `GET .../{id}/disk-versions`; `PUT .../{id}/disk-versions/rules`; `PATCH`, `DELETE .../{id}/disk-versions/{version_id}` | The disk versions of a sandbox at its owner ([node/disks/versions.md](../node/disks/versions.md#the-calls-of-one-sandbox)). Each mutation carries `mutation` beside the public body (`take`, `rules`, `amend`); the rules carry `bound_bytes`, the most that the tenant's policy lets the disk and the space of its versions take together. A list's last page names no `next_cursor` |
 | `GET`, `PUT .../{id}/network-policy`; `GET`, `POST .../{id}/exports`; `GET .../{id}/usage`, `.../diagnostics`; `POST .../{id}/diagnostics/sentry-dumps` | As the public routes, at the owner |
 | `POST /internal/v1/artifacts/{artifact_id}:release` | `{tenant_id}`: drop this node's row of an artifact nothing will consume here again; idempotent; answers `{artifact_id, dropped}`. Sent by the API server after a snapshot delete, by the admin worker for a `release_kept_copy` notice and for an unpublished fork's checkpoint |
 | `POST /internal/v1/artifacts/{artifact_id}:prefetch`, `:hold` | A migration target fetches an artifact's objects ahead of the restore, and holds them until the restore or the hold's release ([lifecycle/migration.md](../lifecycle/migration.md)) |
@@ -93,6 +94,7 @@ says: request objects refuse unknown fields, integers only, times in Unix millis
 | `archive_after_secs`, `replica_period_secs` | int, optional | Pause and protection timers |
 | `env` | map text → text, optional | The environment ([guest/linux-agent.md](../guest/linux-agent.md)) |
 | `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path` | optional | Mount declarations ([node/mounts.md](../node/mounts.md)) |
+| `disk_versions` (of `boot_configured` and `boot_registered` alone) | `{root?, root_from_version?, rules?, durable?}`, optional | The rules of the disk versions of the boot's data disk: the ephemeral mount whose source says `keeps_versions`, which may name `from_version`. `durable` is what the control store has of that version, its origin, its size, its document and each object with its copy: a node without the version's files reads them there ([node/disks/versions.md](../node/disks/versions.md)). A workload with such a mount names no archive target, no archive delay and no replica period |
 
 **Configured starts** (`boot_configured`, `restore_startup_local`, `restore_snapshot_configured`) carry `application`, the start in the
 template start's shape: the node fills it from its configuration's template; a request that names a different start is refused.
@@ -107,7 +109,7 @@ take, and `ended`, whether its end is proven), `error` (or null). A repeat of a 
 **NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `envd?`, `backend`, `cpu_template`, `state`,
 `tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,
 `effective_lifecycle`, `effective_network`, `pause_kind` (or null), `resume_mode` (or null), `checkpoint_artifact_id` (or null), `memory_base?`,
-`application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
+`application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `kept_versions?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
 `exports?`, `created_at`, `updated_at`, `expires_at`.
 
 `effective_network` is the network as the request that bound it stated it (the create, the take, the restore or the last live policy update that
@@ -115,6 +117,10 @@ applied: its egress mode, required capabilities, adapter profile, inspection, pi
 node bound it to and the row's binding revision. The node keeps the statement in the row beside the digest, without the inline document (the
 selection names its digest); a live update that does not apply leaves the statement that stood. A run with no native network states the empty
 binding.
+
+`kept_versions` says what the sandbox keeps disk versions of (`data_disk`, `root`), and is absent where it keeps none. `mounts` are the live
+mounts that a restore binds again: they name no data disk. By `kept_versions` the API server refuses a fork that would leave the data disk
+behind and every move, before it accepts them, and a commit of an archive or a replica has no restore specification to make.
 
 `created_at` is when the sandbox was created: no verb moves it, a restore on another node takes it from the restore specification, and
 stock taken for a create is as old as its take. `updated_at` is the row's last write.
@@ -172,14 +178,17 @@ registration):
 | `POST /internal/v1/archives:handoff`, `:handoff-round`, `:abandon`, `:fail` | A migration's commit, its round, and an archive the node gives up or failed |
 | `POST /internal/v1/replicas:commit`, `replicas:release` | A protection round's replica on the anchor, and its release |
 | `POST /internal/v1/runs:ended` | A run that ended on the node and may have an anchor: the cell ends the anchor ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#the-nodes-report)) |
+| `POST /internal/v1/disk-versions:commit` | `{version, origin_id, document, objects, commit_not_after, sent}`: record a disk version as durable. Without `sent` nothing is written, and the answer says whether the version would fit the tenant's quota. The outcomes: `committed` (with the digest of the document that was recorded, which may be that of an earlier try), `fits`, `over_quota`, `deleted` and `expired` (the version has ended: the node drops its copy), `late` (with the store's time), `superseded`, `stale_copies`, and `foreign`: a node commits only versions of sandboxes that were born on it. A refusal is never an answer about the version: the node asks again, for a `403` may be of its certificate ([control-plane/store.md](../control-plane/store.md)) |
+| `POST /internal/v1/disk-versions:report` | `{disks}`, 80 rows at the most, a sandbox and each version it names one each: what changed of the disk versions of the node's sandboxes, each over the digest of the list that the cell was told before (`base`). Answers `{whole}`, the sandboxes that the node is to send whole. It says nothing that a create or an authorization reads ([node/disks/versions.md](../node/disks/versions.md#what-the-cell-is-told)) |
+| `POST /internal/v1/disk-versions:roster` | `{after?, upto?, disks}`, 1,000 at the most: every sandbox of the node in one range of IDs that has disk versions, with the digest of its list. What the cell has in that range and the node does not name has ended. Answers `{whole}` too |
 | `POST /internal/v1/kept-copies:check` | `{sandbox_id, artifact_id}`: answers `{needed}`, whether the sandbox's anchor names a checkpoint that the node keeps for other nodes; read-only ([lifecycle/archive.md](../lifecycle/archive.md)) |
 | `POST /internal/v1/origins/{origin_id}/copies:present` | `{names}` (at most 4,096): answers each name's `present` copy on the origin, or none; read-only ([artifacts/publication.md](../artifacts/publication.md#object-keys-and-copies)) |
 | `POST /internal/v1/origins/{origin_id}/copies:missing` | `{keys}` (at most 256 copy keys): the origin answered "not there" for these, asked by their exact keys with credentials it took. The store answers how many were `present` until then; none of them is answered to a publication again, and nothing is deleted ([artifacts/collection.md](../artifacts/collection.md#copies-the-origin-lost)) |
 | `POST /internal/v1/artifacts/ranges:discover` | Peer discovery ([control-plane/facts.md](../control-plane/facts.md#peer-discovery)) |
 | `POST /internal/v1/nodes/network-policy-catalog:sync`, `POST /internal/v1/nodes/network-policy-content:read` | The tenant policy catalogs and content a node needs (`NetworkPolicySyncRequest` answered `NodeNetworkPolicySyncResponse`, up to 18 MiB, which names each version asked for that it does not bring as `unknown` or `revoked`; `NetworkPolicyContentRequest` answered the document or `404`; every other node call answers at most 4 MiB). The API servers send `network-policies:prepare {tenant_id, required}` (at most 16, unique) to 8 nodes, those holding the tenant first, then by the SHA-256 of `"{tenant}:{node_id}"`, within 2 s; a node answers `202`, or `network_unavailable` with no policy source or with 1,024 tenants queued and this one not among them; a newer hint replaces an older one, and each maintenance pass takes 4 hints, 5 s each, a failed one queued again unless a newer one came |
 
-Each is idempotent by its operation or artifact: a lost answer is asked again and answered the same. An `archives:commit` or
-`replicas:commit` that names a copy a collector took answers `stale_copies` with the objects: nothing was committed, and the node stores a new copy of each
+Each is idempotent by its operation, artifact or disk version: a lost answer is asked again and answered the same. An `archives:commit`,
+`replicas:commit` or `disk-versions:commit` that names a copy a collector took answers `stale_copies` with the objects: nothing was committed, and the node stores a new copy of each
 before it asks again ([artifacts/publication.md](../artifacts/publication.md#readiness)).
 
 ## Node admin

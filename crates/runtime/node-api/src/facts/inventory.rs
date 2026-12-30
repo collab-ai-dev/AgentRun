@@ -37,7 +37,7 @@ pub(crate) struct Standing {
 }
 
 /// The capabilities the node states: the settings', its backend's, the guests it boots (none
-/// where it has nothing to boot a registered template from), whether it cuts a disk alone, the
+/// where it has nothing to boot a registered template from), whether it cuts a disk alone and whether a disk there keeps versions, the
 /// vCPU kind its restore format names (`virt.hardware`, `virt.pvm`) and what its network reaches,
 /// sorted, once each.
 pub(crate) fn capabilities<D: Driver + 'static>(
@@ -57,6 +57,9 @@ pub(crate) fn capabilities<D: Driver + 'static>(
     }
     if matrix.disk_capture {
         stated.push(NodeCapability::DiskCapture);
+    }
+    if matrix.disk_versions {
+        stated.push(NodeCapability::DiskVersions);
     }
     let mut capabilities = settings.capabilities.clone();
     capabilities.extend(stated.iter().map(ToString::to_string));

@@ -1179,6 +1179,21 @@ pub struct TenantSection {
     pub network_ceiling: Option<PolicyReferenceSetting>,
     #[serde(default)]
     pub replica_period_secs: Option<u64>,
+    /// The most GiB that a sandbox's data disk and the space of its disk versions take
+    /// together; 0 lets the tenant have neither. None: 64.
+    #[serde(default)]
+    pub data_disk_gib_max: Option<u64>,
+    /// The newest this many disk versions stay where a create's rules name neither a count nor
+    /// a time; 0 fills in none. None: 100.
+    #[serde(default)]
+    pub disk_version_keep_last_count: Option<u64>,
+    /// The most GiB that the distinct objects of the tenant's durable disk versions take at the
+    /// origin; 0 lets it have none. None: 1024.
+    #[serde(default)]
+    pub durable_disk_version_gib_max: Option<u64>,
+    /// The most durable disk versions of the tenant; 0 lets it have none. None: 10000.
+    #[serde(default)]
+    pub durable_disk_version_max: Option<u64>,
 }
 
 fn d_weight() -> u32 {

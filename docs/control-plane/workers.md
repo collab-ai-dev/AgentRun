@@ -15,7 +15,7 @@
 | Operation reconciliation | Every replica | `interval_secs` (5) | Ends the operations past their deadline and refreshes the set of open ones |
 | Passes | Every replica | When one is due | Looks each second for operations accepted meanwhile, and runs a pass of each coordinated operation that is due, 32 at a time, each under its own lease |
 | Contacts | The tenure holder only | `interval_secs` (5); a pass each `snapshot_interval_secs` (30) | The nodes' last contacts and the deadline mirror |
-| Judgement | The tenure holder only | `interval_secs` (5) | The reap, the settler, template targets, quota, pruning, notices |
+| Judgement | The tenure holder only | `interval_secs` (5) | The reap, the settler, template targets, quota, pruning, the end of disk versions, notices |
 | Moves | The tenure holder only | `interval_secs` (5) | Replica restores, handoffs, evacuations |
 | Warm controller | The tenure holder only | `warm_interval_secs` (10) | Plans and acts on warm stock through the API server |
 
@@ -131,6 +131,7 @@ fails holds up no other. Inside a step the calls run side by side, and one that 
 | | [Template targets](#template-targets) | 5 s | 32 |
 | | Quota, every `quota_reconcile_interval_secs` ([control-plane/facts.md](facts.md#quota-reconciliation)) | 5 s | 4 |
 | | [Prune](#pruning) | 2 s | 1 |
+| | [The end of disk versions](#the-end-of-disk-versions) | 5 s | 1 |
 | | [Retired hosts](#retired-hosts) | 5 s | 1 |
 | | [Notices](#node-notices) | 10 s | 16 |
 | Moves | [Replica restores](#replica-restores) | 15 s | 16 |
@@ -152,6 +153,13 @@ Every `tombstone_prune_interval_secs` (600), ask the store to drop what it kept 
 ([control-plane/store.md](store.md#retention)): the tombstones written more than `tombstone_retention_secs` (3 days) ago, and every other kind of
 row past its own retention. A pass drops at most 1,024 rows of a kind; while one leaves more, another follows, at most 16. A request for a
 dropped sandbox answers `404`.
+
+### The end of disk versions
+
+Every 60 s, end the durable disk versions whose end time is 600 s past, the earliest first
+([control-plane/store.md](store.md#disk-versions)). From its end time on no list and no create is told of a version; the 600 s are for clocks that disagree. The store
+ends each of a page of 256 in a transaction of its own, and names one that it cannot end in its log; the next page begins behind it. A pass goes on
+until a page comes back short. One that its budget cuts goes on in the next round where it stopped.
 
 ### Lost-node reap
 

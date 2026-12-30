@@ -70,7 +70,7 @@ Most of its measurements ran on a shared lab host; the records do not count them
 |---|---|
 | Problem | Captures add a delta each; attaching a deep chain read every map, and a chain past its depth limit refused captures |
 | Baseline | A capture folds the deltas of its lowest level that holds four into one of the next level, in place, before it publishes; a chain index maps each block's owner and is mapped read-only at attach ([node/disks/chains.md](../node/disks/chains.md)) |
-| Alternatives | Background merges (a capture depended on merges keeping up, and holds became unrestorable) |
+| Alternatives | Background merges (a capture depended on merges keeping up, and holds became unrestorable). ST-9 allows them for one kind of chain alone, where neither holds |
 | Cost | Tiered folds copy about 1.88 times the bytes written (DR-427); a fold reads one run at a time |
 | Failure | A fold writes a new file; names only gain; an engine keeps reading the files it holds open |
 | Evidence | DR-427 |
@@ -115,6 +115,32 @@ Most of its measurements ran on a shared lab host; the records do not count them
 | Evidence | DR-473, DR-167 (amended); issue 536: two disks each read about 3,245 MiB in a cold burst over 20 templates (M-285) |
 | Qualification | The two-disk burst of [implementation/benchmarks.md](../implementation/benchmarks.md): each disk reads its homed templates' share |
 | Reversal | A host whose disks differ so much in speed that a home by bytes overloads the slower |
+
+### ST-9. A chain that keeps disk versions is folded behind the answers
+
+| Field | Record |
+|---|---|
+| Problem | A disk version is taken while the guest runs, in a few milliseconds, as often as each minute. A fold inside the call (ST-5) would add the copy of up to the whole disk to a call that has to stay under the guest's notice, and a version store has no capture that could carry it |
+| Baseline | For the chains of a version store alone, one thread of the node folds behind the answers: for garbage, for depth and for the bound of files, by a pure choice over the newest chain ([node/disks/versions.md](../node/disks/versions.md#folds)). The stores have turns of one fold each, so a large disk costs a small one the wait for one fold. The fold writes a new file and takes the newest name of the files that it joined, so no version and no record changes. Every other chain keeps ST-5: a capture folds in place before it publishes |
+| Alternatives | A fold inside the take (the call would last as long as the copy, and a take each minute could never rest); no folds (a chain is full after 31 versions, and space of dropped versions never comes back); the fold of ST-5 at each capture (a version store has none) |
+| Cost | A take can meet a chain whose folds are behind: it is refused as retryable and asks again. The running VM has a chain of its own that must stand on the folds of every disk that keeps versions, or it fills up while the store's stays short. The bound of the folds (28 files) lies below the bound of the engine (32), so three takes fit while one fold is written. One thread folds for the whole node, and how far it is behind is a metric |
+| Failure | What ST-5 rejected background merges for does not hold here. A version is the name of one file and its hold is the store itself, so a fold that is late or that fails leaves every version readable; a take never waits for a fold, it is refused at the bound. A fold that dies leaves its partial file in `merging/`, which the start removes |
+| Evidence | The measurements of the design that this follows: 150 to 480 versions of one sandbox with a real guest, 400 in a store with the real engine, 17,280 by the pure functions |
+| Qualification | A model test that reads every version and every clone after each step, with folds between them; takes in a row past what a chain has room for, with nobody waiting for a fold, of which none fails for another reason than "the versions are being folded" (test `takes_in_a_row_are_refused_for_nothing_but_folds_that_are_behind`); a real guest whose two disks take 36 versions in a row, on each VMM |
+| Reversal | Folds that fall behind in ordinary use: more than one fold thread, before any fold moves into the call |
+
+### ST-10. A data disk that keeps versions holds the tenant's work
+
+| Field | Record |
+|---|---|
+| Problem | A scratch disk held only what can be made again (build caches, downloads), so every capture that may move left it out without a word. A data disk whose versions are kept exists for its content: the same capture would lose the work of an agent as the side effect of a pause |
+| Baseline | A scratch disk that keeps versions is a data disk. A capture, a fork, a move or a create that would lose it is refused by name, before anything is written down or stopped, with the way that works in its message: only a pause to memory that stays on its node keeps the disk ([node/disks/versions.md](../node/disks/versions.md#calls-that-would-lose-the-disk)). A template of the root alone never claimed the disk and is allowed. A scratch disk without versions keeps its old rule |
+| Alternatives | Archive the data disk with the sandbox (the archive would need every version or drop them; a durable version is the way to another node already); a quiet change of an archiving pause into a local one (the tenant asked for a pause that survives its node, and learns the difference when the node is gone); a warning in the answer (an agent does not read it) |
+| Cost | A sandbox with a data disk cannot be archived, moved, forked or replicated; an evacuation names it as unmovable. A plain pause under a policy that archives is refused, and the message names `node_local` |
+| Failure | A door that does not ask loses the disk silently. The verdict is one pure function over every kind of capture, and a new kind does not compile before it has an answer |
+| Evidence | — |
+| Qualification | A test that walks every kind of capture and every door, and after each refusal finds the guest running and the list of versions unchanged |
+| Reversal | A way to carry a data disk with its versions to another node in one capture |
 
 ## Difficulties
 

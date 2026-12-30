@@ -7,11 +7,11 @@
 use std::fs::{self, File};
 use std::io::{IoSlice, IoSliceMut};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentrun_chains::capture::{capture_running, ensure_parent_index};
 use agentrun_chains::chain::ChainReader;
-use agentrun_chains::cut::{BaseSource, Cut, CutRecovery, Drive, DriveUpdater};
+use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, Settled, settle};
 use agentrun_chains::recovery::sweep_merging;
 use agentrun_chains::{
     ChainError, DataDirectory, DeltaRoot, FoldPolicy, Hold, WriterOptions, lay_out,
@@ -45,6 +45,8 @@ impl Rng {
 /// The engines of a drive's queues; a drive update joins every one.
 struct Queues {
     engines: Vec<CowEngine>,
+    /// The writer that the engines have open.
+    serving: PathBuf,
 }
 
 impl Queues {
@@ -55,7 +57,10 @@ impl Queues {
             let next = engines[0].attach().unwrap();
             engines.push(next);
         }
-        Queues { engines }
+        Queues {
+            engines,
+            serving: fs::canonicalize(drive.link()).unwrap(),
+        }
     }
 
     fn read_all(&mut self) -> Vec<u8> {
@@ -83,7 +88,25 @@ impl DriveUpdater for Queues {
             engine.leave();
         }
         assert!(applied <= 1);
+        if let (Ok(()), DriveUpdate::Switch { child }) = (&result, update) {
+            self.serving = child.clone();
+        }
         result
+    }
+
+    fn serves(&mut self, file: &Path) -> Served {
+        served_by(&self.serving, file)
+    }
+}
+
+/// What a VMM that has `served` open says of `file`.
+fn served_by(served: &Path, file: &Path) -> Served {
+    use std::os::unix::fs::MetadataExt;
+    let inode = |path: &Path| std::fs::metadata(path).map(|m| m.ino()).ok();
+    if inode(served) == inode(file) {
+        Served::Yes
+    } else {
+        Served::No
     }
 }
 
@@ -397,10 +420,10 @@ impl Model {
         let name = format!("{}.d0.cow", self.name("lost"));
         let pending = Cut::prepare(&self.drive, &name, self.rebase).unwrap();
         self.queues = None;
-        assert_eq!(
-            Cut::recover(&self.drive, &pending).unwrap(),
-            CutRecovery::Undone
-        );
+        // The VMM was never told: it serves the old writer.
+        let old = self.drive.vm().file(&pending.writer);
+        let settled = settle(&self.drive, &|file| served_by(&old, file)).unwrap();
+        assert!(matches!(settled, Settled::TakenBack { .. }), "{settled:?}");
         self.stats.undone += 1;
     }
 
@@ -417,15 +440,15 @@ impl Model {
         self.queues
             .as_mut()
             .unwrap()
-            .update(&DriveUpdate::Switch { child })
+            .update(&DriveUpdate::Switch {
+                child: child.clone(),
+            })
             .unwrap();
         if self.rng.chance(50) {
             self.queues = None;
         }
-        assert_eq!(
-            Cut::recover(&self.drive, &pending).unwrap(),
-            CutRecovery::Stood
-        );
+        let settled = settle(&self.drive, &|file| served_by(&child, file)).unwrap();
+        assert!(matches!(settled, Settled::Stood { .. }), "{settled:?}");
         self.stats.stood += 1;
     }
 

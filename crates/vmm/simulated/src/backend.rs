@@ -20,11 +20,11 @@ use agentrun_vmm_driver::timeouts::KILL_EXIT_BOUND;
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::warn_tail;
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm,
-    MemoryImageLayout, MemorySource, ProbeLine, ProbeReport, ResizeRequest, Resized,
-    RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest, SnapshotDescription,
-    StartRequest, UsageRead, Vm, VmShape, VmUsage,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, CutBase,
+    DiskCut, DiskCutRequest, Driver, DriverError, Ended, ExitStatus, ExitWatch, FileIdentity,
+    HandleBack, MemoryForm, MemoryImageLayout, MemorySource, ProbeLine, ProbeReport, ResizeRequest,
+    Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
+    SnapshotDescription, StartRequest, UsageRead, Vm, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
@@ -768,7 +768,8 @@ impl SimBackend {
                 "the drive update was refused",
             ));
         }
-        let (sealed, writer) = rounds::cut(&drive, &op.to_string()).map_err(|error| {
+        let name = rounds::root_cut_name(&drive, &op.to_string());
+        let (sealed, writer) = rounds::cut(&drive, &name).map_err(|error| {
             DriverError::failed(operation, Disposition::NotApplied, error.to_string())
         })?;
         let path = |path: &Path| {
@@ -779,6 +780,146 @@ impl SimBackend {
             sealed: path(&sealed)?,
             writer: path(&writer)?,
         })
+    }
+
+    /// Cuts the chains of the disks `cuts` while the guest runs, in order, with the real seals
+    /// and switches. Every disk is checked before the first is cut.
+    fn cut_list(&self, vm: &SimVm, cuts: &[DiskCutRequest]) -> Result<Vec<DiskCut>> {
+        let operation = "cut_disks";
+        self.expect_state(vm, operation, &[VmState::Running, VmState::Suspended])?;
+        let description = vm.process.description();
+        let mut drives = Vec::with_capacity(cuts.len());
+        for (place, cut) in cuts.iter().enumerate() {
+            let drive = description
+                .layout()
+                .drives()
+                .iter()
+                .find(|slot| slot.index == cut.drive)
+                .and_then(rounds::chain_drive);
+            let Some(drive) = drive else {
+                return Err(DriverError::unsupported(
+                    operation,
+                    format!("drive {} is not a local delta", cut.drive),
+                ));
+            };
+            let taken = cuts[..place]
+                .iter()
+                .any(|earlier| earlier.drive == cut.drive || earlier.sealed == cut.sealed);
+            if taken || std::fs::symlink_metadata(drive.vm().file(&cut.sealed)).is_ok() {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::NotApplied,
+                    format!("the sealed name {} was used before", cut.sealed),
+                ));
+            }
+            drive
+                .chain()
+                .and_then(|chain| chain.check_room_for_cut())
+                .map_err(|error| {
+                    DriverError::failed(operation, Disposition::NotApplied, error.to_string())
+                })?;
+            drives.push(drive);
+        }
+        if self.host.take_fault(Call::Cut, Some(vm.backend_id)) == Some(Fault::CutFails) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the drive update was refused",
+            ));
+        }
+        // Several disks are of one moment: the vCPUs stop for their cuts and run again
+        // whatever the cuts answered, also where the stop itself answered an error.
+        if drives.len() < 2 || vm.state() != VmState::Running {
+            return self.cut_each(vm, &drives, cuts);
+        }
+        let id = Some(vm.backend_id);
+        self.host.reach("cut_stop", Edge::Entry, id);
+        vm.process.set_state(VmState::Suspended);
+        let stopped = match self.host.take_fault(Call::CutStop, id) {
+            Some(Fault::CutStopFails) => Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the stop of the vCPUs was refused",
+            )),
+            _ => Ok(()),
+        };
+        let done = match &stopped {
+            Ok(()) => self.cut_each(vm, &drives, cuts),
+            Err(_) => Ok(Vec::new()),
+        };
+        let resumed = agentrun_vmm_driver::resume_after_stop(|| {
+            match self.host.take_fault(Call::CutResume, id) {
+                Some(Fault::CutResumeFails) => Err(()),
+                _ => Ok(()),
+            }
+        });
+        if resumed.is_err() {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::Indeterminate,
+                "the vCPUs were not resumed after the cut",
+            ));
+        }
+        vm.process.set_state(VmState::Running);
+        self.host.reach("cut_stop", Edge::Return, id);
+        stopped?;
+        done
+    }
+
+    /// Cuts each of `drives`, which were checked, in order.
+    fn cut_each(
+        &self,
+        vm: &SimVm,
+        drives: &[agentrun_chains::Drive],
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
+        let operation = "cut_disks";
+        let mut done = Vec::with_capacity(cuts.len());
+        for (place, (drive, request)) in drives.iter().zip(cuts).enumerate() {
+            if place > 0
+                && self.host.take_fault(Call::LaterCut, Some(vm.backend_id))
+                    == Some(Fault::LaterCutFails)
+            {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Indeterminate,
+                    "the drive update of a later disk was refused",
+                ));
+            }
+            // Where nothing was cut yet a refusal leaves the VM as it was.
+            let disposition = if place == 0 {
+                Disposition::NotApplied
+            } else {
+                Disposition::Indeterminate
+            };
+            let failed = |error: agentrun_chains::ChainError| {
+                DriverError::failed(operation, disposition, error.to_string())
+            };
+            let (sealed, writer) = rounds::cut(drive, &request.sealed).map_err(failed)?;
+            let chain = drive.chain().map_err(|error| {
+                DriverError::failed(operation, Disposition::Indeterminate, error.to_string())
+            })?;
+            let path = |path: &Path| {
+                HostPath::from_path(path)
+                    .map_err(|error| DriverError::unsupported(operation, error.to_string()))
+            };
+            let base = match chain.base() {
+                (agentrun_cow::delta::ParentKind::RawFile, name) => {
+                    CutBase::File(path(&drive.vm().file(name))?)
+                }
+                (_, name) => CutBase::Device(name.to_owned()),
+            };
+            done.push(DiskCut {
+                drive: request.drive,
+                sealed: path(&sealed)?,
+                writer: path(&writer)?,
+                size_bytes: chain.size(),
+                base,
+                // No process holds the files of a simulated disk open.
+                takes_folds: true,
+            });
+        }
+        Ok(done)
     }
 
     fn update_manifest(&self, vm: &SimVm, change: impl FnOnce(&mut OwnerManifest)) -> Result<()> {
@@ -984,8 +1125,9 @@ impl Driver for SimBackend {
     }
 
     fn unsuspend(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        // A guest that runs already is a success: the caller may ask again after a stop.
         let result = self
-            .expect_state(vm, "unsuspend", &[VmState::Suspended])
+            .expect_state(vm, "unsuspend", &[VmState::Suspended, VmState::Running])
             .map(|_| vm.process.set_state(VmState::Running));
         self.outcome("unsuspend", op, Some(vm.backend_id), result)
     }
@@ -1164,6 +1306,18 @@ impl Driver for SimBackend {
             .reach("cut_root", Edge::Entry, Some(vm.backend_id));
         let result = self.cut(op, vm);
         self.outcome("cut_root", op, Some(vm.backend_id), result)
+    }
+
+    fn cut_disks(
+        &self,
+        op: OperationId,
+        vm: &SimVm,
+        cuts: &[DiskCutRequest],
+    ) -> Result<Vec<DiskCut>> {
+        self.host
+            .reach("cut_disks", Edge::Entry, Some(vm.backend_id));
+        let result = self.cut_list(vm, cuts);
+        self.outcome("cut_disks", op, Some(vm.backend_id), result)
     }
 
     fn index_disks(&self, op: OperationId, vm: &SimVm) -> Result<()> {

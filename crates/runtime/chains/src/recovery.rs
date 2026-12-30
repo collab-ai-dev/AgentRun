@@ -31,6 +31,8 @@ pub struct SweepReport {
     pub vms: Vec<String>,
     /// Temporary names (an index or a link that a crash cut short).
     pub temporaries: Vec<String>,
+    /// What could not be removed or listed, each with its error. The sweep went on past it.
+    pub failed: Vec<String>,
 }
 
 /// The names in `dir`; a missing directory has none.
@@ -48,15 +50,47 @@ fn names(dir: &Path) -> Result<Vec<String>> {
     }
 }
 
-/// Removes every partial fold in `merging/`: a fold that died there never reached its hold.
-pub fn sweep_merging(root: &DeltaRoot) -> Result<Vec<String>> {
-    let merging = root.merging();
-    let mut removed = Vec::new();
-    for name in names(&merging)? {
-        remove_name(&merging.join(&name))?;
-        removed.push(name);
+/// Removes a name of a swept directory, whatever it is: a file, a symlink or a tree.
+fn remove_any(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => remove_tree(path),
+        _ => remove_name(path),
     }
-    Ok(removed)
+}
+
+/// Removes everything in `merging/`: a fold that died there never reached its hold, and an
+/// import that was staged there as a directory never reached its place.
+pub fn sweep_merging(root: &DeltaRoot) -> Result<Vec<String>> {
+    let mut failed = Vec::new();
+    let removed = sweep_dir(&root.merging(), remove_any, &mut failed);
+    match failed.pop() {
+        None => Ok(removed),
+        Some(reason) => crate::error::SweepSnafu { reason }.fail(),
+    }
+}
+
+/// Removes each name of `dir` with `remove` and goes on past one that fails, which `failed`
+/// then names: one name that does not go must not keep the rest.
+fn sweep_dir(
+    dir: &Path,
+    remove: impl Fn(&Path) -> Result<()>,
+    failed: &mut Vec<String>,
+) -> Vec<String> {
+    let listed = match names(dir) {
+        Ok(listed) => listed,
+        Err(error) => {
+            failed.push(error.to_string());
+            return Vec::new();
+        }
+    };
+    let mut removed = Vec::new();
+    for name in listed {
+        match remove(&dir.join(&name)) {
+            Ok(()) => removed.push(name),
+            Err(error) => failed.push(error.to_string()),
+        }
+    }
+    removed
 }
 
 /// Removes each hold whose `.owner` names a checkpoint directory that does not exist, once the
@@ -79,8 +113,10 @@ pub fn sweep_orphan_holds(
         if now.duration_since(modified).unwrap_or_default() < guard {
             continue;
         }
-        remove_tree(&dir)?;
-        removed.push(name);
+        // A hold that does not go is asked again by the next sweep; the others go now.
+        if remove_tree(&dir).is_ok() {
+            removed.push(name);
+        }
     }
     Ok(removed)
 }
@@ -109,35 +145,52 @@ pub fn sweep_temporaries(dir: &Path) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// The sweep of the driver's start: every partial fold, every pin, each hold whose owner is gone
-/// (with no age guard: nothing captures before the driver starts), the directory of each VM for
-/// which `has_run_directory` answers no, and the temporary names of the VM directories and holds
-/// that stay.
-pub fn sweep_at_start(
-    root: &DeltaRoot,
-    has_run_directory: impl Fn(&str) -> bool,
-) -> Result<SweepReport> {
+/// The sweep of the driver's start: everything in `merging/`, every pin, each hold whose owner
+/// is gone (with no age guard: nothing captures before the driver starts), the directory of each
+/// VM for which `has_run_directory` answers no, and the temporary names of the VM directories and
+/// holds that stay. It goes on past what it cannot remove or list and names it in the report:
+/// one name that does not go must not keep every later start from the rest.
+pub fn sweep_at_start(root: &DeltaRoot, has_run_directory: impl Fn(&str) -> bool) -> SweepReport {
+    let mut failed = Vec::new();
     let mut report = SweepReport {
-        partial_folds: sweep_merging(root)?,
-        pins: sweep_pins(root)?,
-        holds: sweep_orphan_holds(root, Duration::ZERO, SystemTime::now())?,
+        partial_folds: sweep_dir(&root.merging(), remove_any, &mut failed),
+        pins: sweep_dir(&root.pins(), remove_tree, &mut failed),
         ..SweepReport::default()
     };
-    for vm in names(&root.vms())? {
+    match sweep_orphan_holds(root, Duration::ZERO, SystemTime::now()) {
+        Ok(holds) => report.holds = holds,
+        Err(error) => failed.push(error.to_string()),
+    }
+    let vms = names(&root.vms()).unwrap_or_else(|error| {
+        failed.push(error.to_string());
+        Vec::new()
+    });
+    for vm in vms {
         let dir = root.vms().join(&vm);
         if has_run_directory(&vm) {
-            report.temporaries.extend(sweep_temporaries(&dir)?);
+            match sweep_temporaries(&dir) {
+                Ok(names) => report.temporaries.extend(names),
+                Err(error) => failed.push(error.to_string()),
+            }
         } else {
-            remove_tree(&dir)?;
-            report.vms.push(vm);
+            match remove_tree(&dir) {
+                Ok(()) => report.vms.push(vm),
+                Err(error) => failed.push(error.to_string()),
+            }
         }
     }
-    for hold in names(&root.holds())? {
-        report
-            .temporaries
-            .extend(sweep_temporaries(&root.holds().join(hold))?);
+    let holds = names(&root.holds()).unwrap_or_else(|error| {
+        failed.push(error.to_string());
+        Vec::new()
+    });
+    for hold in holds {
+        match sweep_temporaries(&root.holds().join(hold)) {
+            Ok(names) => report.temporaries.extend(names),
+            Err(error) => failed.push(error.to_string()),
+        }
     }
-    Ok(report)
+    report.failed = failed;
+    report
 }
 
 #[cfg(test)]

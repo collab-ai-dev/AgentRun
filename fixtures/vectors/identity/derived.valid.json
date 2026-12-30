@@ -74,6 +74,13 @@
     "expect": "art1-t0a1b2c3-ecd9f8ab3546847b803c9cfcd8ad1b93"
   },
   {
+    "name": "disk version artifact",
+    "inputs": {
+      "version": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3"
+    },
+    "expect": "art1-t0a1b2c3-3b6a489a94788f23b6c6fe07dbcb0590"
+  },
+  {
     "name": "traffic resume",
     "inputs": {
       "sandbox": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",

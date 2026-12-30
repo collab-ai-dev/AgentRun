@@ -28,7 +28,7 @@ use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider, Rele
 use crate::session::{Endpoint, SessionIdentity, SessionRecord, prove_scratch_base};
 
 /// One GiB: admission rounds a scratch disk up to whole GiB.
-pub const GIB: u64 = 1 << 30;
+pub const GIB: u64 = agentrun_domain::SCRATCH_UNIT_BYTES;
 
 /// The directory of the bases, under the first data directory.
 pub const SCRATCH_BASES_DIR: &str = "scratch-bases";
@@ -132,13 +132,15 @@ pub fn admit_scratch(set: &MountSet, sellable_bytes: u64) -> Result<u64> {
     Ok(total)
 }
 
-/// The drive a scratch disk is to the VM: its delta, writable, scratch, 4096-byte blocks.
-pub fn scratch_data_disk(delta: &HostPath, shape: ScratchShape) -> DataDisk {
+/// The drive a scratch disk is to the VM: its delta, writable, scratch, 4096-byte blocks, and
+/// whether it keeps versions.
+pub fn scratch_data_disk(delta: &HostPath, shape: ScratchShape, keeps_versions: bool) -> DataDisk {
     DataDisk {
         path: delta.clone(),
         size_bytes: shape.size_bytes(),
         read_only: false,
         scratch: true,
+        keeps_versions,
         block_size: BlockSize::B4096,
     }
 }

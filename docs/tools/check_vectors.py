@@ -159,6 +159,32 @@ INST = "0190f000aaaa7bbb8ccc0dddeeeefff0"
 EXE = "0190f00011117222833304445555aaaa"
 
 
+def parse_disk_version_id(text: str):
+    """contracts/identity.md, Operations: `dv1-{sandbox}-{uuid}`, checked in the order of the sandbox ID."""
+    if len(text) != 84:
+        return {"refused": "invalid_length"}
+    if text[0:4] != "dv1-" or text[51] != "-":
+        return {"refused": "invalid_format"}
+    sandbox = parse_sandbox_id(text[4:51])
+    if "refused" in sandbox:
+        return sandbox
+    if any(c not in "0123456789abcdef" for c in text[52:]):
+        return {"refused": "invalid_character"}
+    return {"sandbox": text[4:51], "tenant": sandbox["tenant"], "tag": sandbox["tag"], "uuid": text[52:]}
+
+
+def disk_version_id_vectors():
+    sid, last = sandbox_id(T, int(OP, 16).to_bytes(16, "big"), TAG), sandbox_id(T, ((1 << 128) - 1).to_bytes(16, "big"), TAG)
+    good = f"dv1-{sid}-{OP}"
+    valid = [f"dv1-{sandbox_id(T, bytes(16), TAG)}-{'0' * 32}", good, f"dv1-{last}-{'f' * 32}"]
+    invalid = [good[:-1], good + "x", good[:52], "dv2" + good[3:], good[:52] + OP.upper(),
+               good[:43] + TAG.upper() + good[51:], good[:41] + good[42:] + "a"]
+    return {
+        "identity/disk-version-id.valid.json": [{"text": t, "expect": parse_disk_version_id(t)} for t in valid],
+        "identity/disk-version-id.invalid.json": [{"text": t, "expect": parse_disk_version_id(t)} for t in invalid],
+    }
+
+
 def identity_vectors():
     sid_values = [0, 1, (1 << 128) - 1, int(OP, 16)]
     valid = []
@@ -203,6 +229,9 @@ def identity_vectors():
         {"name": "archive artifact",
          "inputs": {"sandbox": sid, "tenancy": 7, "pause_operation": OP},
          "expect": "art1-" + T + "-" + v8(H("agentrun-archive-artifact", sid.encode(), struct.pack(">Q", 7), op)).hex()},
+        {"name": "disk version artifact",
+         "inputs": {"version": f"dv1-{sid}-{OP}"},
+         "expect": "art1-" + T + "-" + v8(H("agentrun-disk-version-artifact", sid.encode(), op)).hex()},
         {"name": "traffic resume",
          "inputs": {"sandbox": sid, "tenancy": 2, "execution": EXE},
          "expect": v8(H("agentrun-traffic-resume", sid.encode(), struct.pack(">Q", 2), exe)).hex()},
@@ -253,6 +282,10 @@ def identity_vectors():
 
 
 def check_identity(files):
+    for item in files["identity/disk-version-id.valid.json"] + files["identity/disk-version-id.invalid.json"]:
+        assert parse_disk_version_id(item["text"]) == item["expect"], item
+    assert all("refused" not in item["expect"] for item in files["identity/disk-version-id.valid.json"])
+    assert all("refused" in item["expect"] for item in files["identity/disk-version-id.invalid.json"])
     for item in files["identity/sandbox-id.valid.json"] + files["identity/sandbox-id.invalid.json"]:
         assert parse_sandbox_id(item["text"]) == item["expect"], item
     for item in files["identity/derived.valid.json"]:
@@ -273,6 +306,9 @@ def check_identity(files):
             got = v8(H("agentrun-resume-execution", uuid_bytes(i["attempt_operation"]))).hex()
         elif n == "archive artifact":
             got = "art1-" + T + "-" + v8(H("agentrun-archive-artifact", i["sandbox"].encode(), struct.pack(">Q", i["tenancy"]), uuid_bytes(i["pause_operation"]))).hex()
+        elif n == "disk version artifact":
+            v = parse_disk_version_id(i["version"])
+            got = "art1-" + v["tenant"] + "-" + v8(H("agentrun-disk-version-artifact", v["sandbox"].encode(), uuid_bytes(v["uuid"]))).hex()
         elif n == "traffic resume":
             got = v8(H("agentrun-traffic-resume", i["sandbox"].encode(), struct.pack(">Q", i["tenancy"]), uuid_bytes(i["execution"]))).hex()
         elif n == "own pause":
@@ -1035,10 +1071,15 @@ def guest_wire_vectors():
     keep = {"op": "keepalive"}
     shed = {"op": "request", "request_id": 2, "idempotency_key": "op-1:shed",
             "request": {"operation": "reclaim_guest", "payload": {"generation": 1, "steps": ["stop_reclaim"], "step_budget_ms": 5000}}}
+    back = {"op": "request", "request_id": 3, "idempotency_key": "op-2:write-back",
+            "request": {"operation": "write_back_block", "payload": {"name": "data"}}}
+    root = {"op": "request", "request_id": 4, "idempotency_key": "op-3:write-back", "request": {"operation": "write_back_block", "payload": {}}}
     valid = []
     for name, d, f in (("hello", "host", hello), ("hello with a restore seed", "host", seed), ("hello_ack", "guest", ack),
                        ("probe request", "host", ping), ("alive response", "guest", alive), ("a refusal at admission", "guest", err),
-                       ("keepalive", "host", keep), ("a startup build's reclaim stop (wire 1.3)", "host", shed)):
+                       ("keepalive", "host", keep), ("a startup build's reclaim stop (wire 1.3)", "host", shed),
+                       ("the write-back of the data disk (wire 1.5)", "host", back),
+                       ("the write-back of the root (wire 1.6)", "host", root)):
         valid.append({"name": name, "direction": d, "bytes_hex": guest_frame_bytes(f).hex(), "expect": {"frame": f}})
     bad_key = dict(ping, idempotency_key="k" * 129)
     invalid = [
@@ -1087,6 +1128,7 @@ PATTERN_TEXTS = {
     r"^sha256:[0-9a-f]{64}$": lambda n: f"sha256:{n:064x}",
     r"^[0-9a-f]{64}$": lambda n: f"{n:064x}",
     r"^[0-9a-f]{32}$": lambda n: f"0190f1e2d3c47a5b8c6d{n:012x}",
+    r"^[0-9a-f]{40}$": lambda n: f"{n:040x}",
     r"^[0-9a-f]{16}$": lambda n: f"{n:016x}",
     r"^[a-z0-9]{8}$": lambda n: T,
     r"^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$": lambda n: sandbox_id(T, int(OP, 16).to_bytes(16, "big"), TAG),
@@ -1100,6 +1142,8 @@ PATTERN_TEXTS = {
     r"^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$": lambda n: f"1.{n % 65536}.0",
     r"^/": lambda n: f"/srv/{n}",
     r"^(objects|roots)/": lambda n: f"roots/sha256:{n:064x}.{OP[:20]}{n:012x}",
+    r"^dv1-ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}-[0-9a-f]{32}$":
+        lambda n: f"dv1-{sandbox_id(T, int(OP, 16).to_bytes(16, 'big'), TAG)}-{OP[:20]}{n:012x}",
     r"^[0-9a-f-]+$": lambda n: f"0190f1e2-d3c4-7a5b-8c6d-{n:012x}",
 }
 
@@ -1733,6 +1777,101 @@ def decode_dirty_set(b):
     return {"page_size": page, "slots": slots}
 
 
+# ---- What a version store keeps of a version (node/disks/versions.md) ----
+
+RECORD_KEYS = ["id", "sequence", "cuts", "source", "taken_at_ms", "labels", "keep", "durability", "expires_at_ms", "upload_refused", "amendments"]
+
+
+def validate_version_record(text):
+    """A record: one JSON object with its keys in the order of the page, no space, and what is absent left out."""
+    r = json.loads(text)
+    check_keys(r, RECORD_KEYS, RECORD_KEYS[:8], "record")
+    if "refused" in parse_disk_version_id(r["id"]) or r["source"] not in ("call", "schedule"):
+        raise ValueError("record: id or source")
+    if not r["cuts"] or [d for d in ("root", "data") if d in r["cuts"]] != list(r["cuts"]):
+        raise ValueError("record: cuts")
+    for cut in r["cuts"].values():
+        check_keys(cut, ["head", "size_bytes"], ["head", "size_bytes"], "cut")
+    where = r["durability"]
+    if where.get("state") == "durable":
+        check_keys(where, ["state", "chain"], ["state", "chain"], "durability")
+        check_keys(where["chain"], ["document", "layers"], ["document"], "chain")
+        for layer in where["chain"].get("layers", []):
+            check_keys(layer, ["level", "blocks"], ["level"], "layer")
+    else:
+        check_keys(where, ["state"], ["state"], "durability")
+        if where["state"] not in ("local", "uploading"):
+            raise ValueError("record: state")
+    if r.get("upload_refused", "failed") not in ("over_quota", "failed") or r.get("amendments", 1) == 0:
+        raise ValueError("record: upload_refused or amendments")
+    if list(r["labels"]) != sorted(r["labels"]) or compact(r).decode() != text:
+        raise ValueError("record: another spelling")
+    return r
+
+
+def block_set(runs):
+    return b"".join(struct.pack("<QQ", first, end) for first, end in runs)
+
+
+def decode_block_set(b: bytes):
+    if len(b) % 16:
+        return {"refused": "length"}
+    runs = [struct.unpack_from("<QQ", b, at) for at in range(0, len(b), 16)]
+    for i, (first, end) in enumerate(runs):
+        if first >= end or (i and runs[i - 1][1] >= first):
+            return {"refused": "runs"}
+    return {"runs": [list(run) for run in runs]}
+
+
+def disk_version_vectors():
+    vid = f"dv1-{sandbox_id(T, int(OP, 16).to_bytes(16, 'big'), TAG)}-{OP}"
+    digest = lambda seed: "sha256:" + hashlib.sha256(seed).hexdigest()
+    data = {"head": "c12.d1.cow", "size_bytes": 1 << 32}
+    local = {"id": vid, "sequence": 12, "cuts": {"data": data}, "source": "call", "taken_at_ms": 1766900000000,
+             "labels": {"step": "12"}, "keep": False, "durability": {"state": "local"}}
+    chain = {"document": digest(b"document"), "layers": [{"level": 1}, {"level": 0, "blocks": digest(b"blocks")}]}
+    durable = dict(local, source="schedule", keep=True, durability={"state": "durable", "chain": chain},
+                   expires_at_ms=1767504800000, amendments=3)
+    both = dict(local, cuts={"root": {"head": "c12.r1.cow", "size_bytes": 1 << 33}, "data": data}, labels={"a": "", "b": "é"})
+    records = [("a local version of the data disk", local), ("a durable one with every field but a refusal", durable),
+               ("one of both disks", both), ("one on its way", dict(local, durability={"state": "uploading"})),
+               ("one that was refused", dict(local, upload_refused="over_quota")),
+               ("a durable one whose layers are not known", dict(local, durability={"state": "durable", "chain": {"document": digest(b"document")}}))]
+    text = compact(local).decode()
+    bad = [("a field that nobody knows", text[:-1] + ',"later":1}'),
+           ("one in a cut", text.replace('"size_bytes":4294967296', '"size_bytes":4294967296,"later":1')),
+           ("one in the state", text.replace('"state":"local"', '"state":"local","later":1')),
+           ("a disk that nobody knows", text.replace('"cuts":{"data"', '"cuts":{"swap"')),
+           ("a state that nobody knows", text.replace('"state":"local"', '"state":"lost"')),
+           ("no taken_at_ms", text.replace('"taken_at_ms":1766900000000,', "")),
+           ("a durable one without its chain", text.replace('"state":"local"', '"state":"durable"')),
+           ("an ID of another format", text.replace("dv1-", "dv2-")),
+           ("half of a record", text[:len(text) // 2])]
+    sets = [("no block", []), ("two runs", [(1, 3), (5, 6)]), ("a block past 2^32", [(1 << 40, (1 << 40) + 1)])]
+    bad_sets = [("15 bytes", block_set([(1, 3)])[:15]), ("an empty run", block_set([(3, 3)])), ("a run backwards", block_set([(4, 3)])),
+                ("two runs that touch", block_set([(1, 3), (3, 4)])), ("runs out of order", block_set([(5, 6), (1, 2)]))]
+    return {
+        "disk-versions/record.valid.json": [{"name": n, "record": r, "encoding": compact(r).decode()} for n, r in records],
+        "disk-versions/record.invalid.json": [{"name": n, "encoding": t} for n, t in bad],
+        "disk-versions/block-set.valid.json": [{"name": n, "bytes_hex": block_set(r).hex(), "expect": {"runs": [list(x) for x in r]}} for n, r in sets],
+        "disk-versions/block-set.invalid.json": [{"name": n, "bytes_hex": b.hex(), "expect": decode_block_set(b)} for n, b in bad_sets],
+    }
+
+
+def check_disk_versions(files):
+    for item in files["disk-versions/record.valid.json"]:
+        assert validate_version_record(item["encoding"]) == item["record"], item["name"]
+    for item in files["disk-versions/record.invalid.json"]:
+        try:
+            validate_version_record(item["encoding"])
+        except (ValueError, KeyError):
+            continue
+        raise AssertionError(f"accepted an invalid record: {item['name']}")
+    for item in files["disk-versions/block-set.valid.json"] + files["disk-versions/block-set.invalid.json"]:
+        assert decode_block_set(bytes.fromhex(item["bytes_hex"])) == item["expect"], item["name"]
+    assert all("refused" in item["expect"] for item in files["disk-versions/block-set.invalid.json"])
+
+
 def check_disk(files):
     for name, fill in (("disk/partial-write.valid.json", None), ("disk/zero-over-data.valid.json", None)):
         v = files[name]
@@ -2288,6 +2427,8 @@ def check_roots(files):
 def produce():
     files = {}
     files.update(identity_vectors())
+    files.update(disk_version_id_vectors())
+    files.update(disk_version_vectors())
     files.update(lease_vectors())
     files.update(policy_vectors())
     files.update(ticket_vectors())
@@ -2407,7 +2548,8 @@ def check_m0():
 
 
 def check():
-    names = list(produce().keys())
+    produced = produce()
+    names = list(produced)
     stray = [n for n in vector_files() if n not in names and not n.endswith(".expected.json")]
     if stray:
         print("vectors with no page-written decoder in this checker:", ", ".join(stray))
@@ -2418,7 +2560,12 @@ def check():
         return 1
     files = {n: load(n) for n in names}
     errors = 0
-    for fn in (check_identity, check_lease, check_policy, check_tickets, check_forwarded, check_guest_wire, check_node_control, check_protos, check_disk, check_manifests, check_layers, check_image_reads, check_roots):
+    for n in names:
+        # A changed contract page or schema changes the vectors in the same change.
+        if files[n] != (produced[n] if n.endswith(".bin") else json.loads(as_text(n, produced[n]))):
+            print("FAIL", n, "is not what the encoders produce now: run --write and copy the vectors")
+            errors += 1
+    for fn in (check_identity, check_disk_versions, check_lease, check_policy, check_tickets, check_forwarded, check_guest_wire, check_node_control, check_protos, check_disk, check_manifests, check_layers, check_image_reads, check_roots):
         try:
             fn(files)
         except AssertionError as e:

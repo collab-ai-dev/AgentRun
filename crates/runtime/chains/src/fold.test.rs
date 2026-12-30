@@ -41,6 +41,33 @@ fn past_hold_most_the_oldest_deltas_fold_so_that_hold_most_remain() {
 }
 
 #[test]
+fn no_fold_of_a_capture_takes_an_import_in() {
+    let import = IMPORTED_LEVEL;
+    // The tier above it folds and leaves it where it is.
+    assert_eq!(windows(&[0, 0, 0, 0, import]), [(0, 3)]);
+    let narrow = FoldPolicy {
+        fanin: 9,
+        hold_most: 3,
+    };
+    let plan = |levels: &[u8]| -> Vec<(usize, usize)> {
+        let windows = narrow.plan(levels).into_iter();
+        windows.map(|w| (w.newest, w.oldest)).collect()
+    };
+    // Three remain: the newest, the fold and the import.
+    assert_eq!(plan(&[0, 1, 2, 3, import]), [(1, 3)]);
+    assert_eq!(plan(&[0, 1, import]), []);
+    assert_eq!(plan(&[0, 1, 2, 3, 4]), [(2, 4)]);
+    let one = FoldPolicy {
+        fanin: 9,
+        hold_most: 1,
+    };
+    assert!(one.plan(&[0, import]).is_empty());
+    assert_eq!(folded_level(0), 1);
+    assert_eq!(folded_level(import - 1), import - 1);
+    assert_eq!(folded_level(import), import);
+}
+
+#[test]
 fn tiers_of_four_copy_each_block_about_six_times() {
     // 4,096 captures of distinct blocks: each fold copies the blocks of the deltas it folds.
     let policy = FoldPolicy::default();

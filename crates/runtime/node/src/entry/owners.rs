@@ -347,6 +347,7 @@ impl<D: Driver + 'static> Core<D> {
             );
         }
         hold(Holder::Import, kept);
+        hold(Holder::DiskVersion, self.version_paths()?);
         if owed {
             holders.unfinished = Some("a publication owes work".to_owned());
         }

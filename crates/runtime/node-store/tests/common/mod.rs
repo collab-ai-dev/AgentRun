@@ -137,6 +137,7 @@ pub fn record() -> SandboxRecord {
         class: None,
         limits: None,
         role: None,
+        disk_versions: None,
     }
 }
 
@@ -160,6 +161,7 @@ pub fn snapshot(artifact: ArtifactId) -> SnapshotRecord {
         memory_form: "full".to_owned(),
         disk_chain: None,
         memory_chain: None,
+        keeps_scratch: false,
     }
 }
 

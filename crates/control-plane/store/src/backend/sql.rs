@@ -53,8 +53,8 @@ pub(super) trait Engine {
     ) -> Result<()>;
     /// [`Tx::load`].
     fn load_rows(&mut self, table: Table, rows: &[Row]) -> Result<()>;
-    /// Runs one insert text for each of `rows`; the rows it inserted.
-    fn insert_rows(&mut self, table: Table, rows: &[Row]) -> Result<u64>;
+    /// Runs one insert text for each of `rows`; the rows it wrote.
+    fn insert_rows(&mut self, table: Table, rows: &[Row], taken: Taken) -> Result<u64>;
     /// [`Tx::raise`] of a list that is not empty.
     fn raise_rows(
         &mut self,
@@ -63,6 +63,33 @@ pub(super) trait Engine {
         column: &'static str,
         to: &[(Value, i64)],
     ) -> Result<u64>;
+}
+
+/// What an insert does with a row whose key is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Taken {
+    /// It leaves the row that is there.
+    Leave,
+    /// It writes the new one in its place.
+    Replace,
+}
+
+impl Taken {
+    /// The end of an insert into `def`.
+    pub(super) fn text(self, def: &TableDef) -> String {
+        if self == Taken::Leave {
+            return "ON CONFLICT DO NOTHING".to_owned();
+        }
+        let sets: Vec<String> = inserted(def)
+            .filter(|(_, column)| !def.key.contains(&column.name))
+            .map(|(_, column)| format!("{0} = excluded.{0}", column.name))
+            .collect();
+        format!(
+            "ON CONFLICT ({}) DO UPDATE SET {}",
+            def.key.join(", "),
+            sets.join(", ")
+        )
+    }
 }
 
 /// The highest stamp any row of a feed holds; null where there is none.
@@ -263,8 +290,14 @@ impl Text {
             }
             Cond::IsNull(c) => self.sql.push_str(&format!("{c} IS NULL")),
             Cond::NotNull(c) => self.sql.push_str(&format!("{c} IS NOT NULL")),
-            Cond::After(columns, values) => {
-                self.sql.push_str(&format!("({}) > (", columns.join(", ")));
+            Cond::After(columns, values) | Cond::Before(columns, values) => {
+                let side = if matches!(cond, Cond::After(..)) {
+                    ">"
+                } else {
+                    "<"
+                };
+                self.sql
+                    .push_str(&format!("({}) {side} (", columns.join(", ")));
                 for (i, value) in values.iter().enumerate() {
                     self.sql.push_str(if i == 0 { "" } else { ", " });
                     self.bind(Param::One(value.clone()));
@@ -411,6 +444,35 @@ impl<E: Engine> Tx for E {
         Ok(rows.into_iter().flatten().collect())
     }
 
+    fn distinct_by_steps(
+        &mut self,
+        table: Table,
+        column: &'static str,
+        filter: &[Cond],
+    ) -> Result<Vec<Value>> {
+        let def = table.def();
+        let mut text = Text::new(self.dialect(), "WITH RECURSIVE step(v) AS (SELECT (");
+        text.sql
+            .push_str(&format!("SELECT {column} FROM {}", def.name));
+        text.filter(def, filter);
+        text.sql.push_str(&format!(
+            " ORDER BY {column} LIMIT 1) UNION ALL SELECT (SELECT {column} FROM {}",
+            def.name
+        ));
+        text.filter(def, filter);
+        let and = if filter.is_empty() { "WHERE" } else { "AND" };
+        text.sql.push_str(&format!(
+            " {and} {column} > step.v ORDER BY {column} LIMIT 1) FROM step \
+             WHERE step.v IS NOT NULL) SELECT v FROM step WHERE v IS NOT NULL"
+        ));
+        let rows = self.rows(
+            &text.sql,
+            &text.params,
+            &[super::column_type(table, column)],
+        )?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
     fn held_without(
         &mut self,
         table: Table,
@@ -527,7 +589,14 @@ impl<E: Engine> Tx for E {
         if rows.is_empty() {
             return Ok(0);
         }
-        self.insert_rows(table, rows)
+        self.insert_rows(table, rows, Taken::Leave)
+    }
+
+    fn replace_all(&mut self, table: Table, rows: &[Row]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.insert_rows(table, rows, Taken::Replace).map(drop)
     }
 
     fn update(&mut self, row: &Row) -> Result<bool> {
@@ -596,5 +665,22 @@ impl<E: Engine> Tx for E {
         text.sql.push_str(&format!(" RETURNING {column}"));
         let rows = self.rows(&text.sql, &text.params, &[ColumnType::Int])?;
         Ok(scalar(rows))
+    }
+
+    fn add_where(
+        &mut self,
+        table: Table,
+        filter: &[Cond],
+        column: &'static str,
+        delta: i64,
+    ) -> Result<u64> {
+        let def = table.def();
+        let mut text = Text::new(
+            self.dialect(),
+            format!("UPDATE {} SET {column} = {column} + ", def.name),
+        );
+        text.bind(Param::One(Value::Int(delta)));
+        text.filter(def, filter);
+        self.execute(&text.sql, &text.params)
     }
 }

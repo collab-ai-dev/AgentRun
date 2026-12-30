@@ -13,6 +13,7 @@ fn a_capability_has_one_name() {
             "guest.macos.x86_64",
         ),
         (NodeCapability::DiskCapture, "capture.disk"),
+        (NodeCapability::DiskVersions, "disk.versions"),
         (NodeCapability::ToolkitBuild, "build.toolkit"),
     ];
     for (capability, name) in names {

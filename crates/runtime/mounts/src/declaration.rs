@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use agentrun_domain::{GuestPath, MountAccess, ProviderName, SlotName, Volume, check_guest_paths};
+use agentrun_identity::DiskVersionId;
 use agentrun_vmm_ir::{HostPath, MAX_FS_QUEUE_SIZE};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
@@ -601,6 +602,19 @@ pub struct ScratchSpec {
     pub owner: Option<ScratchOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ScratchMode>,
+    /// The disk keeps versions: it holds the tenant's work, and no capture may leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_versions: bool,
+    /// The version that the disk begins as. Such a disk keeps versions itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<DiskVersionId>,
+}
+
+impl ScratchSpec {
+    /// Whether the disk keeps versions: it was asked to, or it begins as one.
+    pub fn versioned(&self) -> bool {
+        self.keeps_versions || self.from_version.is_some()
+    }
 }
 
 /// A live host directory, exported by the node's virtiofsd.
@@ -836,6 +850,21 @@ fn check(fields: &DeclarationFields) -> Result<()> {
         Source::Ephemeral(spec) if spec.size_bytes == 0 => {
             return invalid("a scratch disk", "a size of at least one byte");
         }
+        Source::Ephemeral(spec) if spec.versioned() => {
+            if spec.fs != ScratchFs::Ext4 {
+                return invalid("a disk that keeps versions", "the filesystem ext4");
+            }
+            agentrun_domain::check_versioned_disk_bytes(spec.size_bytes).context(DomainSnafu {
+                what: "a disk that keeps versions",
+            })?;
+            // A disk that begins as a version has its content, with its owner and mode.
+            if spec.from_version.is_some() && (spec.owner.is_some() || spec.mode.is_some()) {
+                return invalid(
+                    "a disk from a version",
+                    "no owner and no mode: the version has its own",
+                );
+            }
+        }
         Source::InBand(in_band) => check_in_band_options(&in_band.options)?,
         _ => {}
     }
@@ -956,6 +985,17 @@ impl MountSet {
         check_guest_paths(mounts.iter().map(Declaration::guest_path)).context(DomainSnafu {
             what: "the mounts' guest paths",
         })?;
+        // Two would be cut one after the other, so at two instants.
+        let versioned = mounts
+            .iter()
+            .filter(|mount| mount.scratch().is_some_and(ScratchSpec::versioned))
+            .count();
+        if versioned > 1 {
+            return invalid(
+                "the mounts",
+                "at most one disk that keeps versions: put what belongs together under one mount point",
+            );
+        }
         Ok(MountSet(mounts))
     }
 
@@ -969,6 +1009,14 @@ impl MountSet {
                 "the request's mounts",
                 format!("mount `{}` is also the template's", clash.name()),
             );
+        }
+        // A template outlives a version.
+        if template.iter().any(|mount| {
+            mount
+                .scratch()
+                .is_some_and(|disk| disk.from_version.is_some())
+        }) {
+            return invalid("a template's mounts", "no disk that begins as a version");
         }
         MountSet::new(template.iter().chain(request).cloned().collect())
     }
@@ -996,6 +1044,13 @@ impl MountSet {
     /// The mount of `name`.
     pub fn get(&self, name: &MountName) -> Option<&Declaration> {
         self.0.iter().find(|d| d.name() == name)
+    }
+
+    /// The disk that keeps versions, where the start has one.
+    pub fn versioned(&self) -> Option<&Declaration> {
+        self.0
+            .iter()
+            .find(|mount| mount.scratch().is_some_and(ScratchSpec::versioned))
     }
 
     /// The scratch disks, in name order: the order of their drives.

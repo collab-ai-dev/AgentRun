@@ -226,6 +226,8 @@ dependencies = [
  "agentrun-error",
  "agentrun-metrics",
  "rustix",
+ "serde",
+ "serde_json",
  "snafu",
  "tempfile",
 ]
@@ -1240,6 +1242,7 @@ dependencies = [
  "parking_lot",
  "prost",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

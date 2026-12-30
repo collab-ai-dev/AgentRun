@@ -376,6 +376,7 @@ fn rejection_code(value: i32) -> Option<RejectionCode> {
         W::WarmCeiling => RejectionCode::WarmCeiling,
         W::SnapshotNotReady => RejectionCode::SnapshotNotReady,
         W::NodeFault => RejectionCode::NodeFault,
+        W::DiskVersionNotFound => RejectionCode::DiskVersionNotFound,
     })
 }
 
@@ -400,6 +401,7 @@ pub fn wire_rejection_code(code: RejectionCode) -> i32 {
         RejectionCode::WarmCeiling => W::WarmCeiling,
         RejectionCode::SnapshotNotReady => W::SnapshotNotReady,
         RejectionCode::NodeFault => W::NodeFault,
+        RejectionCode::DiskVersionNotFound => W::DiskVersionNotFound,
     }) as i32
 }
 

@@ -391,6 +391,8 @@ impl<D: Driver + 'static> Engine<D> {
         );
         let _span = span.enter();
         let mut timeline = crate::metrics::timeline(OperationLabel::WarmTake);
+        // Stock has no disk that keeps versions.
+        crate::entry::versioned::check_restore(&options)?;
         // Step 1: the incarnation.
         if let Some(target) = request.target_instance
             && target != core.identity.instance()

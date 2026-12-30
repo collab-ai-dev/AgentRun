@@ -341,7 +341,7 @@ fn the_node_file_s_origin_is_the_client_s() {
         id: "cell".into(),
         endpoint: "https://s3.example.net".into(),
         region: "eu".into(),
-        bucket: "b".into(),
+        bucket: "bkt".into(),
         prefix: String::new(),
         addressing: config::Addressing::VirtualHost,
         credentials: config::Credentials::Environment {},
@@ -354,7 +354,7 @@ fn the_node_file_s_origin_is_the_client_s() {
         panic!("an S3 origin stays one");
     };
     assert_eq!(converted.id, "cell");
-    assert_eq!(converted.bucket, "b");
+    assert_eq!(converted.bucket, "bkt");
     assert_eq!(
         converted.addressing,
         agentrun_origin::Addressing::VirtualHost

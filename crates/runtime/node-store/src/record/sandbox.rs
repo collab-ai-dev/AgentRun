@@ -103,6 +103,10 @@ pub struct SnapshotRecord {
     /// Its memory chain, which an encode sets on the row under the shard's writer alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_chain: Option<Section>,
+    /// The checkpoint keeps the sandbox's scratch disks: a pause to memory that stays on this
+    /// node. Such a checkpoint restores here alone, and is never archived or moved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_scratch: bool,
 }
 
 /// The end of a run that the control plane has yet to hear of.
@@ -280,6 +284,9 @@ pub struct SandboxRecord {
     /// What the sandbox is to the node; none for a tenant's sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<SandboxRole>,
+    /// What the sandbox keeps disk versions of, and by which rules; none where it keeps none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_versions: Option<Section>,
 }
 
 impl SandboxRecord {

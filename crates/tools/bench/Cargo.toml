@@ -42,6 +42,11 @@ path = "src/scheduling/main.rs"
 name = "agentrun-bench-control"
 path = "src/control/main.rs"
 
+# What the disk versions of a node cost, judged from inside the guest.
+[[bin]]
+name = "agentrun-bench-disk-versions"
+path = "src/disk_versions/main.rs"
+
 # What the public ingress pays to find a sandbox's owner, without a network.
 [[bin]]
 name = "agentrun-bench-owner-lookup"

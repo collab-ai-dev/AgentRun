@@ -208,7 +208,8 @@ With no feasible node the operation ends `unsupported`, or is requeued when no a
 with a feasible node whose trial is out it waits as `awaiting_trial`; when every feasible node was tried it ends unplaced: `outcome_ambiguous` when an attempt may be
 unanswered, `host_faults` when an admitted attempt failed, else by the **heaviest refusal** it met: an ordinary one (no room, busy, draining, unfit) makes it `no_capacity`, a fault `host_faults`,
 a snapshot that is not ready `snapshot_not_ready`, and one that read the create as another sender's or another request's `internal`. So one full node among nodes that lack the snapshot leaves the
-create to be tried again.
+create to be tried again. Two refusals end the create at the first node that says them, whatever nodes are left: `invalid_request`, a request no node runs, and
+`disk_version_not_found`, a disk version that is not on the node the create was sent to for it. The second weighs nothing against the node.
 
 ### The sample
 

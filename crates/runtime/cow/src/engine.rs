@@ -398,7 +398,9 @@ impl CowEngine {
         self.generation.layout.size
     }
 
-    /// The path of the writer the engine serves.
+    /// The path that the writer the engine serves was opened by. After an update of the drive an
+    /// engine that has not left it ([`CowEngine::leave`]) still names the writer before, whose
+    /// name may be gone: a caller that asks which file it is asks [`CowEngine::writer_file`].
     pub fn writer_path(&self) -> &Path {
         &self.generation.writer.path
     }

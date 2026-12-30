@@ -12,6 +12,7 @@
 mod budget;
 mod class;
 mod convert;
+mod disk_version;
 mod error;
 mod idempotency;
 mod limits;
@@ -34,6 +35,12 @@ pub use class::{
     BURST_SECS_MAX, FlowLimits, NEW_FLOWS_PER_SEC_MAX, OPEN_FLOWS_CEILING, SandboxClass,
     SandboxLimits, TokenRate,
 };
+pub use disk_version::{
+    DiskVersionsSpec, ROOT_NEVER_DURABLE, VERSION_EXPIRES_MAX_SECS, VERSION_LABEL_MAX_CHARS,
+    VERSION_LABELS_MAX, VERSION_PAGE_DEFAULT, VERSION_PAGE_MAX, VERSIONED_DISK_MAX_GIB,
+    VersionRules, check_version_labels, check_versioned_disk_bytes, parse_version_cursor,
+    version_expiry_ms, version_page_limit,
+};
 pub use error::{DomainError, Result};
 pub use idempotency::{IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_KEY_MIN_BYTES, IdempotencyKey};
 pub use limits::{
@@ -45,8 +52,9 @@ pub use limits::{
 };
 pub use mount::{
     BoundSlot, GUEST_PATH_MAX_BYTES, GuestPath, MOUNT_SLOTS_MAX, MountAccess, MountSlot,
-    MountSlots, ProviderName, RESERVED_GUEST_PATHS, SUBPATH_MAX_BYTES, SlotName, SlotRequest,
-    VOLUME_MAX_BYTES, Volume, check_guest_paths, check_subpath,
+    MountSlots, ProviderName, RESERVED_GUEST_PATHS, SCRATCH_UNIT_BYTES, SUBPATH_MAX_BYTES,
+    SlotName, SlotRequest, VOLUME_MAX_BYTES, Volume, beside_root_mib, check_guest_paths,
+    check_subpath, scratch_charge_mib,
 };
 pub use network::{
     ADAPTER_PROFILE_VERSION, DNS_SERVERS_MAX, GuestNetworkShape, check_dns_servers,

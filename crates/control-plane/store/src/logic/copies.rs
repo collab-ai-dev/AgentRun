@@ -286,7 +286,22 @@ pub fn present(
             );
         }
     }
-    let wanted: BTreeSet<&str> = request.names.iter().map(String::as_str).collect();
+    let names: Vec<&str> = request.names.iter().map(String::as_str).collect();
+    let newest = newest(tx, origin, &names)?;
+    let copies = request
+        .names
+        .iter()
+        .map(|name| OriginCopiesAnswerCopiesItem {
+            name: name.clone(),
+            copy: newest.get(name).map(ToString::to_string),
+        })
+        .collect();
+    Ok(OriginCopiesAnswer { copies })
+}
+
+/// The newest present copy on `origin` of each of `names` that has one.
+pub fn newest(tx: &mut dyn Tx, origin: &str, names: &[&str]) -> Result<BTreeMap<String, CopyId>> {
+    let wanted: BTreeSet<&str> = names.iter().copied().collect();
     let rows = tx.select(
         &Select::from(Table::ArtifactCopies)
             .when(Cond::Eq("origin", Value::text(origin)))
@@ -307,15 +322,7 @@ pub fn present(
             *entry = copy;
         }
     }
-    let copies = request
-        .names
-        .iter()
-        .map(|name| OriginCopiesAnswerCopiesItem {
-            name: name.clone(),
-            copy: newest.get(name).map(ToString::to_string),
-        })
-        .collect();
-    Ok(OriginCopiesAnswer { copies })
+    Ok(newest)
 }
 
 /// The names of `copies` whose copy no record of `origin` has bound yet.

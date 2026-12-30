@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use agentrun_chains::names::{sealed_name, writer_generation_name, writer_name};
+use agentrun_chains::names::{newest_writer_name, sealed_name};
 use agentrun_chains::round_owned::OwnedRuns;
 use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, ensure_parent_index};
 use agentrun_cow::DriveUpdate;
@@ -106,21 +106,6 @@ fn chain_index(name: &str) -> Option<u32> {
     name.strip_prefix("drive-")?.split('.').next()?.parse().ok()
 }
 
-/// The newest writer of drive `index` in `dir`: the largest generation `drive-<i>.<g>.cow`, else
-/// `drive-<i>.cow`.
-fn current_writer(dir: &Path, index: u32) -> String {
-    let mut newest = writer_name(index);
-    let mut generation = 1u32;
-    loop {
-        let name = writer_generation_name(index, generation);
-        if fs::symlink_metadata(dir.join(&name)).is_err() {
-            return newest;
-        }
-        newest = name;
-        generation = generation.saturating_add(1);
-    }
-}
-
 /// The chain drive of a writable slot whose file is a local chain's writer: its chain directory,
 /// its index, and the link `d<i>` beside the writers, pointed at the newest writer. None where
 /// the slot's file is no writer.
@@ -137,7 +122,7 @@ pub(crate) fn chain_drive(slot: &DriveSlot) -> Option<Drive> {
         .and_then(chain_index)
         .unwrap_or(u32::try_from(slot.index).ok()?);
     let drive = Drive::new(VmDir::at(dir), index, &dir.join(format!("d{index}")));
-    drive.point_at(&current_writer(dir, index)).ok()?;
+    drive.point_at(&newest_writer_name(dir, index)).ok()?;
     Some(drive)
 }
 
@@ -174,15 +159,24 @@ impl DriveUpdater for SealOnSwitch {
         }
         Ok(())
     }
+
+    fn serves(&mut self, file: &Path) -> agentrun_chains::Served {
+        agentrun_chains::served_by_seal(&self.writer, file)
+    }
 }
 
-/// Cuts the root's chain: the writer sealed as `cut-<stamp>` and the drive on a child over it.
+/// The name a root cut seals its writer under: `cut-<stamp>`.
+pub(crate) fn root_cut_name(drive: &Drive, stamp: &str) -> String {
+    sealed_name(&format!("cut-{stamp}"), drive.index(), None)
+}
+
+/// Cuts the chain of `drive`: the writer sealed as `name` and the drive on a child over it,
+/// which looks the names below its parent up again, as a VMM's engine does at its switch.
 /// Answers the sealed delta's and the child's paths.
-pub(crate) fn cut(drive: &Drive, stamp: &str) -> agentrun_chains::Result<(PathBuf, PathBuf)> {
+pub(crate) fn cut(drive: &Drive, name: &str) -> agentrun_chains::Result<(PathBuf, PathBuf)> {
     ensure_parent_index(drive)?;
     let writer = drive.vm().file(&drive.writer_name()?);
-    let name = sealed_name(&format!("cut-{stamp}"), drive.index(), None);
-    let cut = Cut::run(drive, &name, false, &mut SealOnSwitch { writer })?;
+    let cut = Cut::run(drive, name, false, &mut SealOnSwitch { writer })?;
     Ok((drive.vm().file(&cut.sealed), drive.vm().file(&cut.child)))
 }
 

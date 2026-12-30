@@ -20,11 +20,11 @@ fn a_hold_keeps_its_deltas_alive_until_it_is_released() {
     let chain = hold.link_chain(drive.vm().path(), "b.d0.cow").unwrap();
     assert_eq!(chain.sealed().len(), 2);
     assert_eq!(chain.dir(), hold.dir());
-    // The VM's writer name, its sealed name, and the hold's link.
+    // Its sealed name in the VM's directory and the hold's link: its writer's name went at the cut.
     let links = std::fs::metadata(hold.dir().join("a.d0.cow"))
         .unwrap()
         .nlink();
-    assert_eq!(links, 3);
+    assert_eq!(links, 2);
     // Linking again is the same links.
     hold.link_chain(drive.vm().path(), "b.d0.cow").unwrap();
     assert!(hold.owner_exists());
@@ -253,4 +253,90 @@ fn a_hold_deeper_than_a_restore_lays_out_is_refused() {
         )
         .is_err()
     );
+}
+
+/// A hold of the chain of two cuts of `drive`, and what its disk reads.
+fn held_cuts(node: &crate::testing::Node, drive: &Drive, name: &str) -> (Hold, Vec<u8>) {
+    let mut updater = EngineUpdater::open(drive);
+    for i in 0..2u64 {
+        updater
+            .engine
+            .write(i * BLOCK, &[i as u8 + 1; 4096])
+            .unwrap();
+        Cut::run(drive, &format!("{name}{i}.cow"), false, &mut updater).unwrap();
+    }
+    let hold = Hold::create(&node.root, name, &node.checkpoint(name)).unwrap();
+    let chain = hold
+        .link_chain(drive.vm().path(), &format!("{name}1.cow"))
+        .unwrap();
+    // A start opens the chain by its index.
+    ensure_index(&chain).unwrap();
+    (hold, updater.read_all())
+}
+
+#[test]
+fn a_versioned_disk_is_laid_out_at_any_place_and_a_numbered_one_at_its_own() {
+    let node = node(16);
+    let options = WriterOptions {
+        allocate_ahead: 0,
+        ..WriterOptions::default()
+    };
+    let size = node.blocks * BLOCK;
+    // The data disk that keeps versions, at place 1 of its source.
+    let source = Drive::new(
+        node.root.vm("source").unwrap(),
+        1,
+        &node.run.join("source-1"),
+    );
+    source.create_versioned(&node.base, size, options).unwrap();
+    assert_eq!(
+        source.base_link().unwrap(),
+        Some(source.vm().file(crate::names::VERSIONED_BASE))
+    );
+    assert_eq!(
+        crate::cut::base_link(source.vm(), 1),
+        source.vm().file(crate::names::VERSIONED_BASE)
+    );
+    let (hold, bytes) = held_cuts(&node, &source, "v");
+    // A clone has one more mount before it: the disk comes at place 4.
+    let clone = Drive::new(node.root.vm("clone").unwrap(), 4, &node.run.join("clone-4"));
+    lay_out_version(
+        &hold,
+        "v1.cow",
+        &clone,
+        BaseSource::File(&node.base),
+        options,
+    )
+    .unwrap();
+    assert_eq!(EngineUpdater::open(&clone).read_all(), bytes);
+    assert_eq!(
+        crate::cut::base_link(clone.vm(), 4),
+        clone.vm().file(crate::names::VERSIONED_BASE)
+    );
+    // A chain over a numbered base is another drive's at any other place.
+    let numbered = node.drive("numbered");
+    assert_eq!(
+        crate::cut::base_link(numbered.vm(), 0),
+        numbered.vm().file("drive-0.base")
+    );
+    let (hold, bytes) = held_cuts(&node, &numbered, "n");
+    let moved = Drive::new(node.root.vm("moved").unwrap(), 2, &node.run.join("moved-2"));
+    let refused = lay_out_version(
+        &hold,
+        "n1.cow",
+        &moved,
+        BaseSource::File(&node.base),
+        options,
+    );
+    assert!(refused.is_err());
+    let same = Drive::new(node.root.vm("same").unwrap(), 0, &node.run.join("same-0"));
+    lay_out_version(
+        &hold,
+        "n1.cow",
+        &same,
+        BaseSource::File(&node.base),
+        options,
+    )
+    .unwrap();
+    assert_eq!(EngineUpdater::open(&same).read_all(), bytes);
 }

@@ -10,6 +10,9 @@
 //!   bound to another tag closes the admission fence ([`NodeApi::tag_conflict`]).
 //! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
 //!   checkpoint's record as its seal wrote it, and its publication's status.
+//! - Durable disk versions (`disk-versions:commit`): from the version's record in its store.
+//! - The lists of disk versions (`disk-versions:report`, `disk-versions:roster`): what changed of
+//!   them, and the digest of each.
 //!
 //! The node records no compatibility or boot fingerprint of a checkpoint: each is the canonical
 //! digest of what the node does record (the backend, the CPU template and the agent wire; the
@@ -18,18 +21,20 @@
 use std::collections::HashMap;
 
 use agentrun_artifact_format::ObjectName;
-use agentrun_identity::{CopyId, NodeTag, Uuid};
+use agentrun_identity::{CopyId, NodeTag, ObjectDigest, SandboxId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::PolicyCatalog;
 use agentrun_node::subsystems::ArchiveAttempt;
+use agentrun_node::versions::{CommitAnswer, ListChange, RosterPage, VersionCommit};
 use agentrun_node::{
     CondemnationMode, CondemnedObject, Engine, FenceReason, LaneKind, PublicationStatus,
+    VersionView,
 };
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::error::{LaunchSnafu, NodeApiError, Result};
-use crate::record::{Owner, beside, node_record};
+use crate::record::{Owner, beside, node_record, same_shape};
 use crate::server::NodeApi;
 use crate::start::{digest_of, inline_content};
 
@@ -65,10 +70,19 @@ const SPEC_KEYS: [&str; 20] = [
     "diagnostics",
 ];
 
-/// The restore specification of a node record: its keys a restore carries.
+/// The restore specification of a node record: its keys a restore carries. The record of a sandbox
+/// that keeps disk versions has none.
 pub(crate) fn restore_spec(
     record: &internal::NodeSandboxRecord,
 ) -> Result<internal::SandboxRestoreSpec> {
+    // The specification carries no versions, and a restore lays no disk that keeps them: a
+    // sandbox restored from it would have lost its data disk without a word.
+    if record.kept_versions.is_some() {
+        return Err(NodeApiError::unsupported(format!(
+            "a restore of sandbox {}: it keeps disk versions, which stay on its node",
+            record.sandbox_id
+        )));
+    }
     let value = serde_json::to_value(record)
         .map_err(|error| NodeApiError::invalid(format!("a node record: {error}")))?;
     let kept: serde_json::Map<String, serde_json::Value> = value
@@ -580,6 +594,104 @@ pub fn replica_answer(
         // The round ends without a replica, and the next one stores what this one could not name.
         internal::ReplicaCommitOutcome::StaleCopies => A::Stale,
     }
+}
+
+/// `disk-versions:commit` of `commit`, whose objects are at `origin`.
+pub fn version_commit(
+    commit: &VersionCommit<'_>,
+    origin: &str,
+) -> Result<internal::DiskVersionCommitRequest> {
+    let objects = commit.objects.iter().map(|object| {
+        // The question before the sending has no copies: it says nothing of them.
+        let copy = object.copy.map(|copy| copy.to_string());
+        internal::DiskVersionObject {
+            new: copy.is_some().then_some(object.new),
+            copy,
+            ..internal::DiskVersionObject::new(object.name.to_string(), object.bytes)
+        }
+    });
+    Ok(internal::DiskVersionCommitRequest {
+        version: same_shape("a disk version", &VersionView::of(commit.version))?,
+        origin_id: origin.to_owned(),
+        document: commit.document.to_string(),
+        objects: objects.collect(),
+        commit_not_after: commit.not_after_ms,
+        sent: commit.sent,
+    })
+}
+
+/// The engine's reading of a `disk-versions:commit` answer; none where it lacks what its
+/// outcome needs, and then the node asks again.
+pub fn version_commit_answer(answer: &internal::DiskVersionCommitAnswer) -> Option<CommitAnswer> {
+    use internal::DiskVersionCommitOutcome as Outcome;
+    Some(match answer.outcome {
+        Outcome::Committed => CommitAnswer::Committed {
+            document: ObjectDigest::parse(answer.document.as_deref()?).ok()?,
+        },
+        Outcome::Fits => CommitAnswer::Fits,
+        Outcome::OverQuota => CommitAnswer::OverQuota,
+        Outcome::Deleted => CommitAnswer::Deleted,
+        Outcome::Expired => CommitAnswer::Expired,
+        Outcome::Late => CommitAnswer::Late {
+            store_time_ms: answer.store_time_ms?,
+        },
+        Outcome::Superseded => CommitAnswer::Superseded,
+        Outcome::StaleCopies => CommitAnswer::StaleCopies(answer.stale.clone().unwrap_or_default()),
+        Outcome::Foreign => CommitAnswer::Foreign,
+    })
+}
+
+/// `disk-versions:report` of `changes`.
+pub fn version_report(changes: &[(SandboxId, ListChange)]) -> Result<internal::DiskVersionReport> {
+    let version = |record| same_shape("a disk version", &VersionView::of(record));
+    let some = |count: usize| count > 0;
+    let mut disks = Vec::with_capacity(changes.len());
+    for (sandbox, change) in changes {
+        let versions = change
+            .versions
+            .iter()
+            .map(version)
+            .collect::<Result<Vec<_>>>()?;
+        let ended = change.ended.iter().map(|ended| {
+            Ok(internal::EndedDiskVersion::new(
+                version(&ended.record)?,
+                ended.ended_at_ms,
+            ))
+        });
+        let ended = ended.collect::<Result<Vec<_>>>()?;
+        let dropped: Vec<String> = change.dropped.iter().map(ToString::to_string).collect();
+        disks.push(internal::DiskVersionListChange {
+            base: change.base.clone(),
+            gone: change.gone.then_some(true),
+            versions: some(versions.len()).then_some(versions),
+            ended: some(ended.len()).then_some(ended),
+            dropped: some(dropped.len()).then_some(dropped),
+            ..internal::DiskVersionListChange::new(
+                sandbox.to_string(),
+                change.digest.clone(),
+                change.size_bytes,
+                change.held_bytes,
+            )
+        });
+    }
+    Ok(internal::DiskVersionReport::new(disks))
+}
+
+/// `disk-versions:roster` of `page`.
+pub fn version_roster(page: &RosterPage) -> internal::DiskVersionRoster {
+    let disks = page.disks.iter().map(|(sandbox, digest)| {
+        internal::DiskVersionRosterEntry::new(sandbox.to_string(), digest.clone())
+    });
+    internal::DiskVersionRoster {
+        after: page.after.map(|sandbox| sandbox.to_string()),
+        upto: page.upto.map(|sandbox| sandbox.to_string()),
+        ..internal::DiskVersionRoster::new(disks.collect())
+    }
+}
+
+/// The sandboxes that the cell wants whole; none where one of them is no sandbox's ID.
+pub fn version_lists_asked(answer: &internal::DiskVersionReportAnswer) -> Option<Vec<SandboxId>> {
+    answer.whole.iter().map(|id| id.parse().ok()).collect()
 }
 
 /// `archives:abandon` of `attempt`, whose attempt the node names `attempt_id`.

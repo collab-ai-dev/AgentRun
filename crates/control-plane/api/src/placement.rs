@@ -46,6 +46,13 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
         Box::pin(async { true })
     }
 
+    /// Whether an attempt left for a node for `operation`, whose create waits or was abandoned.
+    /// `true` where that is not known.
+    fn is_sent(&self, operation: OperationId) -> bool {
+        let _ = operation;
+        true
+    }
+
     /// What may still leave a sandbox nobody has: creates whose attempts are not all known to have
     /// ended, and strays not killed yet.
     fn unsettled(&self) -> usize {
@@ -195,6 +202,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn ended(&self, operation: OperationId) -> BoxFuture<'_, bool> {
         Box::pin(self.worker.ended(operation))
+    }
+
+    fn is_sent(&self, operation: OperationId) -> bool {
+        self.worker.is_sent(operation)
     }
 
     fn is_ready(&self) -> bool {

@@ -401,6 +401,20 @@ fn further() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(900)),
         Scenario::run(
+            "further.20-disk-versions",
+            "R1",
+            "Versions of a running data disk, and disks that begin as one",
+            crate::diskversions::disk_versions,
+        )
+        .within(Duration::from_secs(1200)),
+        Scenario::run(
+            "further.21-disk-versions-of-two-disks",
+            "R1",
+            "Versions that hold the root, two disks at one instant, and a disk whose older versions went",
+            crate::diskversions::disk_versions_of_two_disks,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.09-startup-hinting",
             "R2",
             "Startup hinting run",
@@ -1581,6 +1595,13 @@ fn delayed_collector_delete() -> Outcome {
     };
     crate::node::until("the node lets the publication's files go", SETTLE, || {
         let_go().len() >= 2
+    })
+    .map_err(|error| {
+        let kept = files_ending(&store, "").into_iter().filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            released.iter().any(|key| object_of(key) == name)
+        });
+        format!("{error}; it has {:?}", kept.collect::<Vec<_>>())
     })?;
     let released = let_go();
 

@@ -194,6 +194,9 @@ pub struct AttemptSummary {
 /// the others said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RefusalWeight {
+    /// The disk version the create starts a disk from is not on the node: it says nothing of the
+    /// node, which takes every other create.
+    VersionGone,
     /// The node read the request as another sender's or another request's: this replica's defect,
     /// not the caller's and no want of room.
     SenderDefect,
@@ -215,6 +218,7 @@ impl RefusalWeight {
             }
             RejectionCode::SnapshotNotReady => RefusalWeight::SnapshotNotReady,
             RejectionCode::NodeFault => RefusalWeight::Fault,
+            RejectionCode::DiskVersionNotFound => RefusalWeight::VersionGone,
             _ => RefusalWeight::Ordinary,
         }
     }
@@ -234,7 +238,9 @@ impl Unplaced {
             Some(RefusalWeight::SnapshotNotReady) => Unplaced::SnapshotNotReady,
             _ if summary.store_failed => Unplaced::Internal,
             Some(RefusalWeight::SenderDefect) => Unplaced::Internal,
-            Some(RefusalWeight::Ordinary) | None => Unplaced::NoCapacity,
+            Some(RefusalWeight::Ordinary | RefusalWeight::VersionGone) | None => {
+                Unplaced::NoCapacity
+            }
         }
     }
 

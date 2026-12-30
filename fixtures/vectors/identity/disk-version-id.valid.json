@@ -1,0 +1,29 @@
+[
+  {
+    "text": "dv1-ar1-t0a1b2c3-0000000000000000000000000-n9x8y7w6-00000000000000000000000000000000",
+    "expect": {
+      "sandbox": "ar1-t0a1b2c3-0000000000000000000000000-n9x8y7w6",
+      "tenant": "t0a1b2c3",
+      "tag": "n9x8y7w6",
+      "uuid": "00000000000000000000000000000000"
+    }
+  },
+  {
+    "text": "dv1-ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+    "expect": {
+      "sandbox": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "tenant": "t0a1b2c3",
+      "tag": "n9x8y7w6",
+      "uuid": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3"
+    }
+  },
+  {
+    "text": "dv1-ar1-t0a1b2c3-f5lxx1zz5pnorynqglhzmsp33-n9x8y7w6-ffffffffffffffffffffffffffffffff",
+    "expect": {
+      "sandbox": "ar1-t0a1b2c3-f5lxx1zz5pnorynqglhzmsp33-n9x8y7w6",
+      "tenant": "t0a1b2c3",
+      "tag": "n9x8y7w6",
+      "uuid": "ffffffffffffffffffffffffffffffff"
+    }
+  }
+]

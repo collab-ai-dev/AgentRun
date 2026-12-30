@@ -539,6 +539,8 @@ async fn every_verb_of_an_archived_sandbox_answers_that_it_has_to_be_resumed() {
         let expected = match &*operation.id {
             // The samples of a run are what its node keeps, whatever became of it.
             "getSandbox" | "deleteSandbox" | "resumeSandbox" | "getSandboxDiagnostics" => continue,
+            // A version outlives its sandbox: the node that took it is asked, and then the record.
+            "amendDiskVersion" | "deleteDiskVersion" => continue,
             // A ticket is signed with no word of the owner.
             "issueConnectTicket" | "issueIngressTicket" | "issuePortTicket" => {
                 (StatusCode::OK, Value::Null)

@@ -651,6 +651,9 @@ pub enum RejectionCode {
     WarmCeiling = 15,
     SnapshotNotReady = 16,
     NodeFault = 17,
+    /// The disk version the create starts a disk from is not on this node. It ends the create:
+    /// no other node is tried, and nothing is held against this one.
+    DiskVersionNotFound = 18,
 }
 impl RejectionCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -677,6 +680,7 @@ impl RejectionCode {
             Self::WarmCeiling => "REJECTION_CODE_WARM_CEILING",
             Self::SnapshotNotReady => "REJECTION_CODE_SNAPSHOT_NOT_READY",
             Self::NodeFault => "REJECTION_CODE_NODE_FAULT",
+            Self::DiskVersionNotFound => "REJECTION_CODE_DISK_VERSION_NOT_FOUND",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -706,6 +710,7 @@ impl RejectionCode {
             "REJECTION_CODE_WARM_CEILING" => Some(Self::WarmCeiling),
             "REJECTION_CODE_SNAPSHOT_NOT_READY" => Some(Self::SnapshotNotReady),
             "REJECTION_CODE_NODE_FAULT" => Some(Self::NodeFault),
+            "REJECTION_CODE_DISK_VERSION_NOT_FOUND" => Some(Self::DiskVersionNotFound),
             _ => None,
         }
     }

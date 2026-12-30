@@ -10,6 +10,8 @@ pub enum ArtifactKind {
     Snapshot,
     #[serde(rename = "toolkit")]
     Toolkit,
+    #[serde(rename = "disk_version")]
+    DiskVersion,
 }
 
 impl std::fmt::Display for ArtifactKind {
@@ -18,6 +20,7 @@ impl std::fmt::Display for ArtifactKind {
             Self::Rootfs => write!(f, "rootfs"),
             Self::Snapshot => write!(f, "snapshot"),
             Self::Toolkit => write!(f, "toolkit"),
+            Self::DiskVersion => write!(f, "disk_version"),
         }
     }
 }

@@ -70,6 +70,9 @@ pub struct FakePlatform {
     pub record: Arc<Record>,
     pub fail_seed: AtomicBool,
     pub gate: Arc<Notify>,
+    /// While set, a write-back of a disk does not end.
+    pub write_backs_hang: Mutex<bool>,
+    pub write_backs_go: parking_lot::Condvar,
     next_pid: AtomicU32,
 }
 
@@ -79,6 +82,8 @@ impl FakePlatform {
             record: Arc::new(Record::default()),
             fail_seed: AtomicBool::new(false),
             gate: Arc::new(Notify::new()),
+            write_backs_hang: Mutex::new(false),
+            write_backs_go: parking_lot::Condvar::new(),
             next_pid: AtomicU32::new(100),
         }
     }
@@ -372,6 +377,15 @@ impl GuestPlatform for FakePlatform {
             AgentRequest::ThawGuest(_) => Ok(AgentResponse::GuestThawed(ThawGuestResponse {
                 thawed: vec!["/".to_string()],
             })),
+            AgentRequest::WriteBackBlock(request) => {
+                let mut hang = self.write_backs_hang.lock();
+                while *hang {
+                    self.write_backs_go.wait(&mut hang);
+                }
+                Ok(AgentResponse::BlockWrittenBack(
+                    agentrun_guest_wire::operations::WriteBackBlockResponse { name: request.name },
+                ))
+            }
             request => Err(agentrun_agent_core::unsupported(format!(
                 "no {}",
                 request.operation()

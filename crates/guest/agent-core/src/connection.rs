@@ -470,7 +470,9 @@ impl<P: GuestPlatform> Connection<P> {
             _activity: self.context.activity.guard(),
         };
         match rules.class {
-            RequestClass::Lifecycle | RequestClass::Recovery => run_dedicated(job),
+            RequestClass::Lifecycle | RequestClass::Recovery | RequestClass::WriteBack => {
+                run_dedicated(job)
+            }
             _ => {
                 tokio::spawn(run_job(job));
             }
@@ -493,6 +495,7 @@ impl<P: GuestPlatform> Connection<P> {
             RequestClass::Control => (&admission.control, "control jobs are full"),
             RequestClass::Lifecycle => (&admission.lifecycle, "lifecycle jobs are full"),
             RequestClass::Recovery => (&admission.recovery, "recovery jobs are full"),
+            RequestClass::WriteBack => (&admission.write_back, "write-backs of disks are full"),
             RequestClass::Ordinary | RequestClass::Reader => (&admission.jobs, "jobs are full"),
         };
         let job = Arc::clone(jobs)

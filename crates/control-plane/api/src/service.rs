@@ -194,7 +194,7 @@ pub struct ApiService {
     toolkit_seal: ArcSwap<SealKeys>,
 }
 
-fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
+pub(crate) fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
     let value = serde_json::to_value(body).map_err(|error| ApiError::Encode {
         what: "request",
         error,
@@ -1100,6 +1100,7 @@ impl ApiService {
                 "the sandbox has no running guest",
             ));
         }
+        crate::data_disk::may_fork(&record)?;
         if request.count > 0 {
             // Each child is a sandbox of the parent's size, which the tenant may not start any
             // more where its ceiling was lowered since. A snapshot starts nothing.
@@ -2597,6 +2598,9 @@ impl ApiService {
         same_shape("exports", &answer.body)
     }
 }
+
+pub mod disk_version_index;
+pub mod disk_versions;
 
 #[cfg(test)]
 #[path = "service.test.rs"]

@@ -211,6 +211,10 @@ pub struct DataDisk {
     pub read_only: bool,
     /// A scratch disk: its fate at a capture is the checkpoint's, not the disk's.
     pub scratch: bool,
+    /// The disk keeps versions: its chain stands on the base name that such a disk has in
+    /// every VM, and no capture leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_versions: bool,
     pub block_size: BlockSize,
 }
 
@@ -451,6 +455,11 @@ pub struct VmSpec {
     pub dev_shm_mib: Option<u32>,
     /// Whether the guest runs its workload under the sentry.
     pub sentry: bool,
+    /// Whether the root keeps versions: its disk is laid out so that versions of it can be
+    /// taken while the guest runs, and the guest's root overlay keeps its syncs, so that a cut
+    /// of the disk holds what the guest wrote back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_keeps_versions: bool,
 }
 
 /// A checked VM description.
@@ -640,7 +649,8 @@ fn check_size(what: &'static str, size_bytes: u64, align: u64) -> Result<()> {
     Ok(())
 }
 
-/// Two drives never name one file: a VMM would open it twice.
+/// Two drives never name one file: a VMM would open it twice. Scratch disks of one shape are
+/// the exception, before their writers are laid out.
 fn check_paths(spec: &VmSpec) -> Result<()> {
     let mut seen: HashSet<&HostPath> = HashSet::new();
     let mut paths: Vec<&HostPath> = vec![&spec.tools.image.path];
@@ -656,10 +666,22 @@ fn check_paths(spec: &VmSpec) -> Result<()> {
     if let Some(overlay) = &spec.overlay {
         paths.extend(overlay.images.iter().map(|image| &image.path));
     }
-    paths.extend(spec.data_disks.iter().map(|disk| &disk.path));
+    paths.extend(
+        (spec.data_disks.iter())
+            .filter(|disk| !disk.scratch)
+            .map(|disk| &disk.path),
+    );
     for path in paths {
         if !seen.insert(path) {
             return invalid("the drives", format!("{path} is attached twice"));
+        }
+    }
+    // Two scratch disks of one shape name one shared base before their start lays a writer of
+    // its own over it for each: neither is the file that a VMM opens. A scratch disk still
+    // never names what another kind of drive does.
+    for disk in spec.data_disks.iter().filter(|disk| disk.scratch) {
+        if seen.contains(&disk.path) {
+            return invalid("the drives", format!("{} is attached twice", disk.path));
         }
     }
     Ok(())

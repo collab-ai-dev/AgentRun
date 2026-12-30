@@ -22,6 +22,7 @@ use crate::error::{ApiError, Result};
 use crate::events::Opener;
 use crate::list::Gaps;
 use crate::policy::TenantCaller;
+use crate::service::disk_version_index::DiskVersionQuery;
 use crate::service::{ForkPlan, ListQuery, Paused};
 
 const OTHER: OperationKind = OperationKind::Other;
@@ -93,6 +94,26 @@ pub fn public_router(state: &State) -> Router<State> {
             "/v1/sandboxes/{id}/exports",
             get(exports).post(create_export),
         )
+        .route(
+            "/v1/sandboxes/{id}/disk-versions",
+            post(take_disk_version).get(disk_versions),
+        )
+        .route(
+            "/v1/sandboxes/{id}/disk-versions/rules",
+            put(put_disk_version_rules),
+        )
+        .route(
+            "/v1/sandboxes/{id}/disk-versions/{version}",
+            axum::routing::patch(amend_disk_version).delete(delete_disk_version),
+        )
+        .route("/v1/disk-versions", get(tenant_disk_versions))
+        .route(
+            "/v1/disk-versions/{version}",
+            get(tenant_disk_version)
+                .patch(amend_tenant_disk_version)
+                .delete(delete_tenant_disk_version),
+        )
+        .route("/v1/disk-version-usage", get(disk_version_usage))
         .route("/v1/sandboxes/{id}/connect", post(connect))
         .route("/v1/sandboxes/{id}/ingress", post(ingress))
         .route("/v1/sandboxes/{id}/ports/{port}/ticket", post(port_ticket))
@@ -171,6 +192,19 @@ async fn create(
     .await
 }
 
+fn label_of(filter: &str) -> Result<(String, String)> {
+    let pair = filter.split_once('=').filter(|(key, _)| !key.is_empty());
+    let (key, value) = pair.ok_or_else(|| {
+        ApiError::refused(PublicCode::InvalidRequest, "a label filter is key=value")
+    })?;
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+/// The page size that a query names, where a number too large for one is out of range as any other.
+fn limit_of(pairs: &[(String, String)]) -> Result<Option<u32>> {
+    Ok(number(pairs, "limit")?.map(|limit| u32::try_from(limit).unwrap_or(u32::MAX)))
+}
+
 fn list_query(uri: &Uri) -> Result<ListQuery> {
     let pairs = pairs(uri.query())?;
     only(&pairs, &["cursor", "limit", "state", "label", "consistent"])?;
@@ -189,18 +223,12 @@ fn list_query(uri: &Uri) -> Result<ListQuery> {
                     )
                 })?,
             ),
-            "label" => {
-                let pair = value.split_once('=').filter(|(key, _)| !key.is_empty());
-                let (k, v) = pair.ok_or_else(|| {
-                    ApiError::refused(PublicCode::InvalidRequest, "a label filter is key=value")
-                })?;
-                labels.push((k.to_owned(), v.to_owned()));
-            }
+            "label" => labels.push(label_of(value)?),
             _ => {}
         }
     }
     Ok(ListQuery {
-        limit: number(&pairs, "limit")?.map(|l| u32::try_from(l).unwrap_or(u32::MAX)),
+        limit: limit_of(&pairs)?,
         cursor: single(&pairs, "cursor")?.map(str::to_owned),
         states,
         labels,
@@ -567,6 +595,211 @@ async fn sentry_dumps(
         let sandbox = sandbox_id(&id)?;
         let request: public::SandboxSentryDumpsRequest = decode_public(body)?;
         Answer::ok(&s.service.sentry_dumps(&caller, sandbox, request).await?)
+    })
+    .await
+}
+
+async fn take_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Received,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let request: public::TakeDiskVersionRequest = decode_public(body)?;
+        let reply = s
+            .service
+            .take_disk_version(&caller, sandbox, request, &key)
+            .await?;
+        Ok(Answer::json(reply.status, &reply.body)?.replayed(reply.replayed))
+    })
+    .await
+}
+
+async fn disk_versions(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let pairs = pairs(uri.query())?;
+        only(&pairs, &["cursor", "limit"])?;
+        let (cursor, limit) = (single(&pairs, "cursor")?, single(&pairs, "limit")?);
+        Answer::ok(
+            &s.service
+                .disk_versions(&caller, sandbox, cursor, limit)
+                .await?,
+        )
+    })
+    .await
+}
+
+async fn put_disk_version_rules(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Received,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let request: public::DiskVersionRules = decode_public(body)?;
+        let reply = s
+            .service
+            .set_disk_version_rules(&caller, sandbox, request, &key)
+            .await?;
+        Ok(Answer::ok(&reply.body)?.replayed(reply.replayed))
+    })
+    .await
+}
+
+async fn amend_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path((id, version)): Path<(String, String)>,
+    body: Received,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let request: public::AmendDiskVersionRequest = decode_public(body)?;
+        let amended = s
+            .service
+            .amend_disk_version(&caller, sandbox, &version, request, &key)
+            .await?;
+        Ok(Answer::ok(&amended.body)?.replayed(amended.replayed))
+    })
+    .await
+}
+
+async fn delete_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path((id, version)): Path<(String, String)>,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let sandbox = sandbox_id(&id)?;
+        let key = idempotency_key(&headers)?;
+        let dropped = s
+            .service
+            .delete_disk_version(&caller, sandbox, &version, &key)
+            .await?;
+        Ok(Answer::ok(&dropped.body)?.replayed(dropped.replayed))
+    })
+    .await
+}
+
+fn disk_version_query(uri: &Uri) -> Result<DiskVersionQuery> {
+    let pairs = pairs(uri.query())?;
+    let known = [
+        "cursor",
+        "limit",
+        "sandbox_id",
+        "label",
+        "state",
+        "taken_from_ms",
+        "taken_before_ms",
+    ];
+    only(&pairs, &known)?;
+    let state = single(&pairs, "state")?.map(|state| {
+        serde_json::from_value(serde_json::Value::String(state.to_owned())).map_err(|_| {
+            ApiError::refused(
+                PublicCode::InvalidRequest,
+                format!("{state} is not a state of a disk version"),
+            )
+        })
+    });
+    let labels = pairs.iter().filter(|(name, _)| name == "label");
+    Ok(DiskVersionQuery {
+        cursor: single(&pairs, "cursor")?.map(str::to_owned),
+        limit: limit_of(&pairs)?,
+        sandbox: single(&pairs, "sandbox_id")?.map(sandbox_id).transpose()?,
+        labels: labels
+            .map(|(_, filter)| label_of(filter))
+            .collect::<Result<_>>()?,
+        state: state.transpose()?,
+        taken_from_ms: number(&pairs, "taken_from_ms")?,
+        taken_before_ms: number(&pairs, "taken_before_ms")?,
+    })
+}
+
+async fn tenant_disk_versions(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    uri: Uri,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let query = disk_version_query(&uri)?;
+        Answer::ok(&s.service.tenant_disk_versions(&caller, query).await?)
+    })
+    .await
+}
+
+async fn tenant_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    Path(version): Path<String>,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        Answer::ok(&s.service.tenant_disk_version(&caller, &version).await?)
+    })
+    .await
+}
+
+async fn amend_tenant_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+    body: Received,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let key = idempotency_key(&headers)?;
+        let request: public::AmendDiskVersionRequest = decode_public(body)?;
+        let amended = s
+            .service
+            .amend_tenant_disk_version(&caller, &version, request, &key)
+            .await?;
+        Ok(Answer::ok(&amended.body)?.replayed(amended.replayed))
+    })
+    .await
+}
+
+async fn delete_tenant_disk_version(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let key = idempotency_key(&headers)?;
+        let dropped = s
+            .service
+            .delete_tenant_disk_version(&caller, &version, &key)
+            .await?;
+        Ok(Answer::ok(&dropped.body)?.replayed(dropped.replayed))
+    })
+    .await
+}
+
+async fn disk_version_usage(
+    Axum(s): Axum<State>,
+    Extension(caller): Extension<TenantCaller>,
+    uri: Uri,
+) -> Response {
+    tenant_route(caller, OTHER, async |caller| {
+        let pairs = pairs(uri.query())?;
+        only(&pairs, &["cursor", "limit"])?;
+        let (cursor, limit) = (single(&pairs, "cursor")?, limit_of(&pairs)?);
+        Answer::ok(&s.service.disk_version_usage(&caller, cursor, limit).await?)
     })
     .await
 }

@@ -10,6 +10,7 @@
 //! | A replaced node incarnation | [`nodes::REPLACED_RETENTION_MS`] after its withdrawal, once nothing names it |
 //! | A purged artifact record, with its manifest, objects and grants | [`PURGED_RETENTION_MS`] after its purge, once no record names it as its parent |
 //! | A purged condemnation | [`PURGED_RETENTION_MS`] after its purge; the latest of an origin stays, for its number |
+//! | The row of a disk version that ended, and of the disks of a sandbox that ended with every version that ended with them | [`disk_versions::ENDED_RETENTION_MS`] after its end |
 //! | A network policy's content that no anchor and no version names | [`network::CONTENT_RETENTION_MS`] after it was last found in use |
 //! | The row of a deleted copy | [`DELETED_COPY_RETENTION_MS`] after its decision |
 //!
@@ -20,7 +21,7 @@ use std::collections::BTreeSet;
 
 use agentrun_internal_api::models::{AnchorPruneAnswer, AnchorPruneRequest};
 
-use super::{anchors, copies, network, nodes, operations};
+use super::{anchors, copies, disk_version_index, disk_versions, network, nodes, operations};
 use crate::backend::{Cond, Lock, Select, Tx, Value};
 use crate::error::Result;
 use crate::schema::Table;
@@ -56,6 +57,8 @@ pub fn prune(tx: &mut dyn Tx, request: &AnchorPruneRequest) -> Result<AnchorPrun
         taken(tx)?,
         deleted_copies(tx, limit)?,
         network::prune_contents(tx, limit)? >= limit,
+        disk_versions::prune(tx, limit)? >= bound,
+        disk_version_index::prune(tx, limit)?,
     ];
     Ok(AnchorPruneAnswer {
         pruned,

@@ -47,6 +47,8 @@ atime=relatime
 dev_shm=
 aspace=
 userns=
+# With it a sync of the root writes nothing; a root that is cut while it runs keeps its syncs.
+volatile=,volatile
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         agentrun_root=*) root=${arg#*=} ;;
@@ -57,6 +59,10 @@ for arg in $(cat /proc/cmdline); do
             lower_dax=1
             ;;
         agentrun_direct=*) direct=${arg#*=} ;;
+        agentrun_root_syncs=*)
+            [ "${arg#*=}" = 1 ] || fail "agentrun_root_syncs is not 1"
+            volatile=
+            ;;
         agentrun_disk_atime=*)
             atime=${arg#*=}
             case "$atime" in
@@ -140,7 +146,7 @@ fi
 # The overlay and the direct subtrees; under the tenant's user namespace the tenant init mounts
 # both.
 if [ -z "$userns" ]; then
-    mount -t overlay -o "$atime,lowerdir=/mnt/lower,upperdir=/mnt/disk/upper,workdir=/mnt/disk/work,index=on,redirect_dir=on,xino=auto,metacopy=on,volatile" \
+    mount -t overlay -o "$atime,lowerdir=/mnt/lower,upperdir=/mnt/disk/upper,workdir=/mnt/disk/work,index=on,redirect_dir=on,xino=auto,metacopy=on$volatile" \
         overlay "$tree" || fail "cannot mount the overlay root"
     if [ -n "$direct" ]; then
         IFS=:

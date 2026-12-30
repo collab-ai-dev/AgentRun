@@ -586,6 +586,27 @@ pub trait GuestAgent: Send + Sync {
         Ok(())
     }
 
+    /// Has the guest write the filesystem of the scratch disk `name` back to its device while
+    /// every program runs on, before `deadline`: what was dirty when the guest took the request
+    /// is on the device when this answers, so a cut of the disk after it holds each write that
+    /// had returned in the guest before the call. `key` is new for each call: no answer of an
+    /// earlier write-back stands for this one. A guest whose agent cannot do it refuses, and
+    /// the caller then takes no cut: without the write-back the cut would lack the last
+    /// seconds, and nobody could tell.
+    /// `name` is none for the root: the agent writes back the filesystem under the root's
+    /// overlay, where the overlay's upper files live.
+    fn write_back_block(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _name: Option<&str>,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link writes no disk back".to_owned(),
+        })
+    }
+
     /// Has the guest unmount a scratch disk strictly under `key` (a busy one refuses, naming its
     /// holders; the path is parked on an empty read-only `tmpfs`), before `deadline`. Answers
     /// the device it was mounted from, where the guest mounted it.

@@ -33,6 +33,7 @@ mod auth;
 mod boundary;
 pub mod cell;
 mod control;
+mod disk_versions;
 mod distribution;
 mod error;
 mod facts;

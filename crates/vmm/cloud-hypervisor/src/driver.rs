@@ -814,6 +814,7 @@ impl Inner {
             max_phys_bits: self.config.max_phys_bits,
             disk_queues: self.config.disk_queues,
             optimal_io_bytes: self.config.optimal_io_bytes(),
+            guest_flush: self.config.guest_flush,
             free_page_reporting: self.config.balloon_free_page_reporting,
             desktop: (description.spec().runtime.os == GuestOs::Macos)
                 .then(|| self.desktop(&taken.run_dir, taken.backend_id))
@@ -1375,6 +1376,9 @@ impl Inner {
         };
         let vm = Self::handle(taken, found.manifest.clone(), phase, false);
         vm.record.lock().rounds = crate::rounds::MemoryRounds::of_journal(sets);
+        // A cut that the dead control process left half made is finished or taken back now; one
+        // that nobody can tell of is asked again before the VM's next cut, which it refuses.
+        let _ = self.settle_drives(&vm, "adopt");
         Ok(vm)
     }
 
@@ -1914,6 +1918,11 @@ impl Driver for CloudHypervisorDriver {
 
     fn unsuspend(&self, op: OperationId, vm: &ChVm) -> Result<()> {
         let _ = op;
+        if vm.phase() == VmPhase::Running {
+            // It runs already: a control process that died after the resume asks again, and
+            // what follows the resume (a thaw of the guest) is still owed.
+            return Ok(());
+        }
         self.inner.resume(vm, "unsuspend")?;
         vm.set_phase(VmPhase::Running);
         Ok(())
@@ -2018,6 +2027,16 @@ impl Driver for CloudHypervisorDriver {
     fn cut_root(&self, op: OperationId, vm: &ChVm) -> Result<agentrun_vmm_driver::RootCut> {
         let _ = op;
         self.inner.cut_root(vm)
+    }
+
+    fn cut_disks(
+        &self,
+        op: OperationId,
+        vm: &ChVm,
+        cuts: &[agentrun_vmm_driver::DiskCutRequest],
+    ) -> Result<Vec<agentrun_vmm_driver::DiskCut>> {
+        let _ = op;
+        self.inner.cut_disks(vm, cuts)
     }
 
     fn index_disks(&self, op: OperationId, vm: &ChVm) -> Result<()> {

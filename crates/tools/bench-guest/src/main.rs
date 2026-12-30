@@ -14,6 +14,8 @@
 //!   line for each, until killed.
 //! - `selfcheck`: the self-check's writer: acknowledged values on a direct-I/O disk file and in
 //!   anonymous memory, scanned on request; one line per write and no report.
+//! - `disk-fill`, `disk`: a file of random bytes, and a load of synced writes or of mixed direct
+//!   I/O over it, whose longest request is named; one JSON line.
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +30,7 @@ use agentrun_allocator as _;
 use clap::{Parser, Subcommand};
 use snafu::ResultExt;
 
+mod disk;
 mod error;
 mod probe;
 mod reach;
@@ -168,6 +171,22 @@ enum Command {
         #[arg(long, default_value_t = 4000)]
         pace_us: u64,
     },
+    /// Fill a file with random bytes and sync it.
+    DiskFill {
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[arg(long, default_value_t = 512)]
+        mib: u64,
+    },
+    /// Load the disk of a filled file.
+    Disk {
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[arg(long, value_enum)]
+        load: disk::DiskLoad,
+        #[arg(long, default_value_t = 20)]
+        seconds: u64,
+    },
     /// Time the first successful TCP connect.
     FirstPacket {
         /// The listener to reach.
@@ -196,8 +215,8 @@ fn line(value: &impl serde::Serialize) -> Result<()> {
         })
 }
 
-/// Runs a reach probe, answering its one line; none for another command.
-fn reach(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
+/// Runs a command that answers one line at the most and no report of the guest; none for another.
+fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
     Some(match command {
         Command::VsockConnect {
             cid,
@@ -284,6 +303,12 @@ fn reach(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
                     })
             },
         ),
+        Command::DiskFill { file, mib } => disk::fill(file, mib << 20),
+        Command::Disk {
+            file,
+            load,
+            seconds,
+        } => disk::run(file, *load, Duration::from_secs(*seconds)).and_then(|report| line(&report)),
         _ => return None,
     })
 }
@@ -291,7 +316,7 @@ fn reach(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
 fn run(args: Args) -> Result<()> {
     let start = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
-    if let Some(answered) = reach(&args.command, &stop) {
+    if let Some(answered) = one_line(&args.command, &stop) {
         return answered;
     }
     let report = match args.command {
@@ -389,9 +414,11 @@ fn run(args: Args) -> Result<()> {
         | Command::Sweep { .. }
         | Command::UdpAsk { .. }
         | Command::Listen { .. }
-        | Command::Selfcheck { .. } => {
+        | Command::Selfcheck { .. }
+        | Command::DiskFill { .. }
+        | Command::Disk { .. } => {
             return error::ArgumentsSnafu {
-                reason: "a reach probe answers on its own",
+                reason: "the command answers on its own",
             }
             .fail();
         }

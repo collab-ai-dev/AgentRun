@@ -1173,6 +1173,8 @@ fn template_spec(
         disk_atime: kit.disk_atime,
         dev_shm_mib: None,
         sentry,
+        // A template's VM keeps no versions of its root; a create of a sandbox says so.
+        root_keeps_versions: false,
     })
 }
 

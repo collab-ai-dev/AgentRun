@@ -53,6 +53,11 @@ and no line gives a reason for. The two drills over PostgreSQL need `--store-pos
 `--changed COMMIT` runs only the drills that the changed files can break, by a table in the script, and every drill for a file the table does not
 name: it serves while one works on a part. Before a branch lands, and before a release, the whole list runs.
 
+A drill gives the host back what it took of it. A ublk device outlives the process that served it, since the next process of its node takes it
+back, so a drill that kills a node starts that node's remote process once more at its end; a device that a record of the node still names then
+fails the drill. The runner lists the host's devices before its first item and after its last one, and its row `devices` fails where one that the
+run made is left and nobody holds it.
+
 `scripts/kubernetes-acceptance.py` runs what is shipped for Kubernetes: it builds every image from the container file, starts a cluster of its own in a container, applies the
 manifests with their placeholders filled in, and asks for what they promise: every replica ready within 60 s, no failed request while the ingress, the API servers and the store are
 rolled out, the listeners that a policy closes, a replica that stands still out of its Service within 30 s, the desktop's page and socket through its proxy, and the store's nightly copy.

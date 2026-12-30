@@ -87,20 +87,26 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | S2 | CP | Snapshot, after `snapshot` returns | seal commit | The writer holds the pages; recovery runs the fork source again under the same operation (`capture.md#what-a-failed-capture-leaves`) | BP at `snapshot` return |
 | S3 | VMM | Snapshot, step 4 | VMM answer | `still_running`, online, retryable: `indeterminate`, reconciled in its budget; other: `not_applied` | `SIGSTOP` the VMM past the 2 s control request |
 | S4 | CP | Fork source, step 6 encode | selected result | As E1 to E4 | BP in the encode |
-| C1 | CP | Cut, child made, update not sent | drive update | Symlink pointed back; child removed (`chains.md#recovery`) | BP before the drive update |
-| C2 | CP | Cut, update sent, answer lost | `sealed` byte | Read the writer's `sealed` byte; finish or undo | BP after the update is sent |
+| C1 | CP | Cut, child made, update not sent | which writer the VMM serves | The move is settled at adoption and before the next cut or capture: symlink pointed back; child and sealed name removed (`chains.md#recovery`) | BP before the drive update |
+| C2 | CP | Cut, update sent, answer lost | which writer the VMM serves | The move is settled: finished where the VMM serves the child over a sealed parent, taken back where it serves the old writer, and left whole with a refusal where nobody can say | BP after the update is sent |
 | C3 | VMM | Cut, settle | — | VMM exit ends the run; the writer's map rebuilds at reopen | `SIGKILL` the VMM in the settle |
 | C4 | disk | Cut, drain past 150 ms | — | Update refused; drive keeps its writer; counted; disk left to the next capture (`chains.md#bounded-drain`) | `dm-delay` 200 ms |
 | C5 | CP | Cut sealed, before the hold link | hold link | Capture retried; the sealed writer linked into a new hold | BP before the hold link |
 | L1 | VMM | Seal of a paused disk, before the sealed byte | sealed byte | The node seals again what the writer holds; map pages are idempotent | `SIGKILL` the VMM at BP on the header write |
 | L2 | CP | Seal, after the sealed byte, before the hold links | hold | Capture retried into a new hold | BP before the link |
 | L3 | disk | Seal write fails | — | Engine fatal; both writers stay unsealed; capture `not_applied` where the guest runs (`capture.md#what-a-failed-capture-leaves`) | `dm-error` on the map write |
-| L4 | VMM | Rotation of a multi-queue drive, gate half joined | gate | No partial switch exists: the writer is unsealed or sealed; the node finishes or undoes the cut by its `sealed` byte; the run ends `vmm_exited`; a hold or pin that took the sealed writer reads it whole (`chains.md#recovery`) | BP in a worker at the gate join, then `SIGKILL` the VMM |
+| L4 | VMM | Rotation of a multi-queue drive, gate half joined | gate | No partial switch exists: the writer is unsealed or sealed; the node settles the move by what the VMM serves, and with no VMM left removes nothing; the run ends `vmm_exited`; a hold or pin that took the sealed writer reads it whole (`chains.md#recovery`) | BP in a worker at the gate join, then `SIGKILL` the VMM |
 | F1 | CP | Fold in `merging/` | rename | The driver's start sweeps `merging/`; the hold is unchanged | BP before the rename |
 | F2 | CP | Fold renamed into the hold, the hold's index not written | hold index | The hold of the unpublished checkpoint is removed at the driver's start, or by the sweep after `orphan_age_guard_secs`; the capture runs again and publishes a hold with its index; no attach meets the partial hold (`chains.md#recovery`) | BP after the rename |
 | F3 | disk | Fold meets `ENOSPC` | — | The capture fails with its guest running; `merging/` holds no file; the hold is gone; a capture after room returns succeeds and folds (`chains.md#fold`) | `dm-flakey` full |
 | R1 | CP | Rebase, names moved, no switch | switch | The engine reads the files it holds open; the next switch stands on the folds | BP after the names move |
 | R2 | CP | Rebase, names moved, VM index not written | index rename | The next cut or capture rebuilds the VM's index before the switch; the switch stands on the folds; the guest self-check passes (`chains.md#recovery`) | BP before the index rename |
+| DV1 | CP | Take of a disk version, its row open, the disks not cut | cut | The row goes: no version, and the key takes one anew. A guest whose two disks are cut in one stop is resumed (`versions.md`) | BP before the cut |
+| DV2 | CP | Take, the disks cut, no record | record | As DV1. The cut file stays the guest's own, and the next version is cut over it | BP after the driver's `cut_disks` returns |
+| DV3 | CP | Take, the version recorded, its row open | journal row | The version is there, and the row is closed with it: the key answers that version | BP after the record |
+| CF1 | CP | Compaction, a fold written, not placed | rename | The start empties `merging/`; every version reads on over the old files; the next event of the store folds again | BP before the placement |
+| CF2 | CP | Compaction, the fold in the store, not under the running VM | names of the VM's directory | Every version reads on; the VM goes on over its own files, and stands on the store's after the first cut of the new process | BP after the rename |
+| DU1 | CP | Upload, the store of the cell has the version, the chain of the upload written, the version not | the version's record | The version waits; the cell is asked, nothing is sent again, and it is written as durable | BP between the two writes |
 | M1 | CP | Memory layer written, before its seal | seal | The writer stays the VM's; the next capture writes into it again | BP before seal step 4 |
 | M2 | CP | Memory layer seal, writer lock held | lock | Asks 1 s, then refuses the writer as held | The test holds the writer's `flock` |
 | RD1 | VMM | Round, harvest past 2 s | answer | Rounds end as failed; the stop's capture settles first; the VMM answers within 120 s; the late set joins the journal and goes back with the others; the guest self-check finds every page it wrote across the rounds. A VMM still stopped at 120 s: the capture is refused, the guest runs on (`capture.md#rounds`) | `SIGSTOP` the VMM 3 s in `PUT /dirty-pages/harvest` |
@@ -178,6 +184,9 @@ was written.
 | H3, H4 | Crashed in the engine's tests at every point of a handoff (tests `a_crash_at_every_point_of_a_committed_handoff`, `a_crash_at_every_point_of_an_abandoned_handoff`), and the scenario `r3.migration.interrupted-source` |
 | RP1 | Crashed in the engine's tests (test `a_crash_at_every_point_of_a_round_commits_it_once_or_not_at_all`) |
 | C1, C2, F1 | A model of the disk chain that ends the node before and after the update and during a fold (test `the_visible_disk_equals_the_model_on_several_queues`) |
+| DV1, DV2, DV3 | Crashed in the engine's tests at every point of a take of both disks (test `a_crash_at_every_point_of_a_take_leaves_the_version_or_nothing_of_it`), and the loop of kills under takes in the scenario `further.20-disk-versions`, at no chosen point |
+| CF1, CF2 | Crashed in the tests of the version store (test `a_crash_beside_the_placement_of_a_fold_loses_no_version_and_leaves_no_file`) |
+| DU1 | Crashed in the tests of the uploads (test `a_crash_between_the_last_two_writes_ends_durable_after_the_next_start`) |
 | L1 | A scenario of partial writes that ends the VMM at the header write, on a KVM host |
 | P8 | A scenario of the record of first reads, whose double fails `FlushMemory` |
 | K3 | Crashed in the API server's tests: each call of a kill is once the last that its replica makes, and another replica repeats the kill (test `whatever_call_goes_wrong_a_repeat_ends_the_sandbox`), and scenario `r2.killed-replica.kill` over a real store |

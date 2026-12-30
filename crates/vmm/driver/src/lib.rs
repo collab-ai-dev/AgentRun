@@ -37,6 +37,7 @@ pub mod read_ahead;
 pub mod slot_source;
 pub mod spawn;
 pub mod steps;
+pub mod stop;
 pub mod timeouts;
 pub mod validate;
 pub mod vmm_log;
@@ -45,10 +46,10 @@ pub use agentrun_error::Disposition;
 pub use boot_line::{BootLine, GuestFamily, GuestNetwork, KernelFeatures};
 pub use driver::{
     BalloonRequest, ByteRun, Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile,
-    Checkpointed, CreateRequest, DiskFate, Driver, Ended, HandleBack, JailClaim, MemoryForm,
-    MemoryImageLayout, MemorySource, MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized,
-    RestoreRequest, RootCut, Round, RoundRequest, ShedRequest, SnapshotDescription, StartRequest,
-    UsageRead, Vm, VmIo, VmShape, VmUsage,
+    Checkpointed, CreateRequest, CutBase, DiskCut, DiskCutRequest, DiskFate, Driver, Ended,
+    HandleBack, JailClaim, MemoryForm, MemoryImageLayout, MemorySource, MetricSample, ProbeLine,
+    ProbeReport, ResizeRequest, Resized, RestoreRequest, RootCut, Round, RoundRequest, ShedRequest,
+    SnapshotDescription, StartRequest, UsageRead, Vm, VmIo, VmShape, VmUsage,
 };
 pub use endpoint::{
     BorrowedEndpoint, EndpointKind, EndpointOwner, FileIdentity, NetworkAttachment,
@@ -57,3 +58,4 @@ pub use error::{DriverError, Result};
 pub use exit::{ExitSignal, ExitStatus, ExitWatch};
 pub use slot_source::{PooledSlot, SlotSource};
 pub use steps::{StartStep, StartSteps, StepLaps};
+pub use stop::{RESUME_TRIES, resume_after_stop};
