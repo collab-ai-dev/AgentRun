@@ -299,6 +299,11 @@ stripes, never copies a template to another shard and never moves anything betwe
 | The first data directory only | `scratch-bases/` |
 | The artifact root | Tools drives, the realization index, toolkits, `published/`, custody, chain documents. On the first data directory's filesystem |
 
+An object or a decoded image that the node looks for is looked for in every store that may hold it: the
+publication stores, each hydration directory, and each shard's `decoded/`. **Not built**: a pulled template and a
+closure fetched for a restore go to the first data directory whatever its load, and so does the lay-out of its disks;
+the image that such a lay-out stands on is looked for there only, since a link crosses no filesystem.
+
 The system directory may equal one data directory. The node checks at start, in order, and refuses to
 start on the first failure:
 

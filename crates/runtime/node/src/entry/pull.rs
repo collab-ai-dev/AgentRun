@@ -612,6 +612,7 @@ impl<D: Driver + 'static> Engine<D> {
                 images: &pull.images,
                 pool: &pull.pool,
                 copies: &pull.copies,
+                shards: &[],
                 purpose,
             },
             deadline_ms,
@@ -641,6 +642,8 @@ struct PulledFiles<'a> {
     images: &'a [Vec<u8>],
     pool: &'a [PoolPin],
     copies: &'a BTreeMap<String, String>,
+    /// The data directories whose decoded images are held too, where they are.
+    shards: &'a [PathBuf],
     purpose: &'a FetchPurpose,
 }
 
@@ -735,6 +738,7 @@ pub fn hold_registered_files(
             images: &root.images,
             pool: &pool,
             copies: &template.copies,
+            shards: &[],
             purpose: &FetchPurpose::start_waits(),
         },
         deadline_unix_ms,
@@ -744,11 +748,12 @@ pub fn hold_registered_files(
 }
 
 /// Decodes the images that the registered template `root` names, but not its root, into the
-/// decoded store under `data_dir`, fetched through `remote` before `until`. An image held already
-/// is not fetched again.
+/// decoded store under `data_dir`, fetched through `remote` before `until`. An image that one of
+/// the data directories `shards` holds is not fetched again.
 pub(super) fn hold_registered_images(
     remote: &dyn crate::subsystems::RemoteStore,
     data_dir: &Path,
+    shards: &[PathBuf],
     root: &crate::entry::RegisteredRoot,
     until: Instant,
 ) -> Result<()> {
@@ -761,6 +766,7 @@ pub(super) fn hold_registered_images(
         images: &root.images,
         pool: &[],
         copies: &root.template.copies,
+        shards,
         purpose: &FetchPurpose::later_starts(),
     };
     let deadline = u64::try_from(deadline).unwrap_or(u64::MAX);
@@ -861,6 +867,9 @@ fn decode_fetched(
         copies: files.copies,
     };
     chain_documents::tell_or_warn(data, bytes, held);
+    if let Some(path) = super::registered::held_path(files.shards, &document) {
+        return Ok(path);
+    }
     let path = decoded_path(data, &document);
     decoded::hold(&path, document.virtual_size, Some(until), || {
         let files: Vec<RemoteFile> = document

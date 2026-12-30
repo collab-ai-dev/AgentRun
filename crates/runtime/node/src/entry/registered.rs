@@ -376,6 +376,18 @@ pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> Pat
     )
 }
 
+/// The image of `document` in the decoded store of the first of the data directories `dirs` that
+/// holds it whole.
+pub(crate) fn held_path(dirs: &[PathBuf], document: &DiskChainDocument) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| decoded_path(dir, document))
+        .find(|path| {
+            crate::entry::image_uses::uses(path);
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == document.virtual_size)
+        })
+}
+
 /// Points each overlay image of a restored run at this node's decoded store: a checkpoint names
 /// the images where the node that captured it decoded them, and every node decodes a template's
 /// images under its own data directory by the same name. An image this node does not hold is

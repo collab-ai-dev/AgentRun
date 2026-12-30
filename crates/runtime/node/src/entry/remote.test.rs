@@ -174,6 +174,10 @@ fn a_base_image_stands_for_the_lowest_layers_and_stays_decoded() {
     let node = FakeNode::local();
     let (remote, disk, shown, drive) = published_chain(&node, true);
     let image = disk.base.clone().unwrap().1;
+    // The layer beneath the image is asked for by nobody: the origin holds it no more.
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let beneath = document.document().lowers[0].name.to_string();
+    node.remote.objects.lock().remove(&beneath).unwrap();
     let id = sandbox();
     node.engine()
         .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
@@ -189,15 +193,22 @@ fn a_base_image_stands_for_the_lowest_layers_and_stays_decoded() {
 }
 
 #[test]
-fn layers_the_publication_store_holds_are_read_in_place() {
-    let node = FakeNode::local();
+fn layers_that_a_store_of_the_node_holds_are_not_fetched() {
+    let node = FakeNode::local_with(|settings| {
+        settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
+    });
     let (remote, disk, shown, drive) = published_chain(&node, false);
-    let objects = node.dir.path().join("published").join("objects");
-    std::fs::create_dir_all(&objects).unwrap();
-    for (digest, path) in node.remote.objects.lock().iter() {
-        if digest.starts_with("sha256:") {
-            std::fs::copy(path, objects.join(digest)).unwrap();
-        }
+    // One in the store of what was published or installed, one in that of a served disk's fill.
+    let stores = [
+        node.dir.path().join("published").join("objects"),
+        node.settings.hydration_dirs[0].clone(),
+    ];
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    for (layer, store) in document.document().lowers.iter().zip(&stores) {
+        std::fs::create_dir_all(store).unwrap();
+        let name = layer.name.to_string();
+        let published = node.remote.objects.lock().remove(&name).unwrap();
+        std::fs::copy(published, store.join(&name)).unwrap();
     }
     let id = sandbox();
     node.engine()

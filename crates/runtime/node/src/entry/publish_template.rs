@@ -51,7 +51,7 @@ use crate::engine::{
     Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, applied, begin,
     failed,
 };
-use crate::entry::registered::{RegisteredRoot, decoded_path};
+use crate::entry::registered::{RegisteredRoot, decoded_path, held_path};
 use crate::entry::rootfs_cut::read_descriptor;
 use crate::entry::{Command, Mutation, check_accepts, check_run, decoded, live_row, pull};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu, SubsystemSnafu};
@@ -316,8 +316,9 @@ fn booted(record: &agentrun_node_store::SandboxRecord, source: &RegisteredRoot) 
         == Some(root.as_str())
 }
 
-/// The source's root as its documents name it, and where the node holds each layer decoded.
-fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
+/// The source's root as its documents name it, and where one of the data directories `shards`
+/// holds each layer decoded.
+fn source_root(shards: &[PathBuf], source: &RegisteredRoot) -> Result<SourceRoot> {
     let root = decode_document(&source.root)?;
     let RootRole::OverlayUpper {
         layers,
@@ -342,14 +343,12 @@ fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
     let mut paths = Vec::with_capacity(source.images.len());
     for bytes in &source.images {
         let document = decode_document(bytes)?;
-        let path = decoded_path(data_dir, &document);
-        crate::entry::image_uses::uses(&path);
-        if !path.is_file() {
-            return Err(unavailable(format!(
+        let path = held_path(shards, &document).ok_or_else(|| {
+            unavailable(format!(
                 "the source's image {} is not decoded on this node",
                 document.subject
-            )));
-        }
+            ))
+        })?;
         paths.push(path);
     }
     let layer_paths = paths.split_off(skip);
@@ -419,8 +418,9 @@ impl<D: Driver + 'static> Engine<D> {
         // are read while its guest runs, before anything is cut.
         let data_dir = &core.settings.data_dir;
         let remote = core.remote.as_ref();
-        pull::hold_registered_images(remote, data_dir, &order.source, order.deadline)?;
-        let source = source_root(data_dir, &order.source)?;
+        let shards = core.settings.shard_dirs();
+        pull::hold_registered_images(remote, data_dir, &shards, &order.source, order.deadline)?;
+        let source = source_root(&shards, &order.source)?;
         let compression = ObjectCompression::parse(&order.compression.to_string(), ZFILE_BLOCK_KIB)
             .map_err(builder("read the object compression"))?;
         let work = core

@@ -28,7 +28,7 @@ use crate::engine::ObjectRead;
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
 use crate::entry::create::load_checkpoint;
-use crate::entry::disk_settle::ClosureWait;
+use crate::entry::disk_settle::{ClosureWait, whole_in};
 use crate::entry::round_disk;
 use crate::entry::{CreateOutcome, CreateRequest, RootSet, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
@@ -620,12 +620,12 @@ impl<D: Driver + 'static> Engine<D> {
                 });
             }
         }
-        // An object the publication store holds whole (a hold's import installed it, or this
-        // node published it) is linked in place; the rest is fetched.
-        let data = core.settings.data_dir.as_path();
+        // An object that a store of the node holds whole (a hold's import installed it, this node
+        // published it, or a served disk's fill completed it) is linked; the rest is fetched.
+        let stores = core.chain_object_dirs();
         let mut wanted = Vec::with_capacity(remote.files.len());
         for file in &remote.files {
-            let held = held_object(data, &ObjectRead::of_key(&file.digest).name, file.size);
+            let held = whole_in(&stores, &ObjectRead::of_key(&file.digest).name, file.size);
             let linked = held.is_some_and(|object| {
                 let path = staging.join(&file.name);
                 path.parent()
@@ -1035,27 +1035,32 @@ impl<D: Driver + 'static> Engine<D> {
                 Some(_) => None,
                 None => chain_documents::template_base(data, &document),
             };
-            let below = template.as_ref().map_or(0, |(_, count)| *count);
+            // No layer beneath the image is read, whether the node holds the image or fetches it. An
+            // image of another size than the disk is no base: every layer is laid out.
+            let below = match (&disk.base, &template) {
+                (Some((count, image)), _) if image.size == document.virtual_size => *count,
+                (Some(_), _) => 0,
+                (None, template) => template.as_ref().map_or(0, |(_, count)| *count),
+            };
+            let stores = core.chain_object_dirs();
             let mut layers = Vec::with_capacity(document.lowers.len());
             let mut wanted = Vec::new();
             for (index, layer) in document.lowers.iter().enumerate() {
                 let name = layer.name.to_string();
-                if index < below {
-                    layers.push(fetched.join(name));
-                    continue;
+                let path = fetched.join(format!("layer-{index}"));
+                // Linked, so that the disk guard may take the store's own name meanwhile.
+                let held = index < below
+                    || whole_in(&stores, &name, layer.encoded_size).is_some_and(|object| {
+                        agentrun_chains::link_or_copy(&object, &path).is_ok()
+                    });
+                if !held {
+                    wanted.push(RemoteFile {
+                        digest: granted_key(grants, layer.name),
+                        size: layer.encoded_size,
+                        name: format!("layer-{index}"),
+                    });
                 }
-                match held_object(data, &name, layer.encoded_size) {
-                    Some(path) => layers.push(path),
-                    None => {
-                        let file = format!("layer-{index}");
-                        layers.push(fetched.join(&file));
-                        wanted.push(RemoteFile {
-                            digest: granted_key(grants, layer.name),
-                            size: layer.encoded_size,
-                            name: file,
-                        });
-                    }
-                }
+                layers.push(path);
             }
             let base = match &disk.base {
                 Some((count, image)) => {

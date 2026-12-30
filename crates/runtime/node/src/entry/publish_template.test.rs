@@ -581,6 +581,31 @@ fn a_publication_with_its_source_s_memory_refuses_a_scratch_disk_untouched() {
     assert!(node.guest.script.lock().freezes.is_empty());
 }
 
+/// A template that the node was configured with is decoded in its home, which may be the data
+/// directory of any disk.
+#[test]
+fn the_source_s_images_are_found_in_the_data_directory_of_any_disk() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.data_dirs = vec![settings.data_dir.clone(), settings.data_dir.join("data-2")];
+    });
+    let id = node.create();
+    let order = order(&node, id);
+    let second = &node.settings.data_dirs[1];
+    for bytes in &order.source.images {
+        let image = DiskChainDocument::decode(bytes).unwrap();
+        let home = decoded_path(second, image.document());
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        fs::rename(
+            decoded_path(&node.settings.data_dir, image.document()),
+            home,
+        )
+        .unwrap();
+    }
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    node.engine().publish_template(&order, &tools).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+}
+
 /// A running sandbox of `version`, whose guest has the version's images mounted.
 fn create_over(node: &FakeNode, version: &RegisteredRoot) -> SandboxId {
     use crate::subsystems::StartAssembly as _;

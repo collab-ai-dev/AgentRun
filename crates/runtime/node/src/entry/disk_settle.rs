@@ -519,6 +519,10 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Option<HeldDisk> {
         let data_dir = &self.core.settings.data_dir;
         let named = told.base.as_ref().and_then(|(count, image)| {
+            // One of another size than the disk stands for no layer.
+            if image.size != document.virtual_size {
+                return None;
+            }
             let path = decoded_image(data_dir, &image.digest);
             crate::entry::image_uses::uses(&path);
             std::fs::metadata(&path)
