@@ -301,6 +301,29 @@ fn a_fold_at_the_ceiling_is_made_once_and_leaves_a_place_for_the_stop() {
 }
 
 #[test]
+fn an_image_written_while_it_is_encoded_is_refused_and_not_indexed() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("image");
+    fs::write(&path, vec![1; 64 << 10]).unwrap();
+    let file = File::open(&path).unwrap();
+    let key = crate::store::file_key(&file, &path).unwrap();
+    check_unchanged(&file, &path, &key).unwrap();
+    // Another file under the same name is not the one that is read.
+    let other = root.path().join("other");
+    fs::write(&other, vec![2; 64 << 10]).unwrap();
+    fs::rename(&path, root.path().join("moved")).unwrap();
+    fs::rename(&other, &path).unwrap();
+    check_unchanged(&file, &path, &key).unwrap();
+    let written = File::options()
+        .write(true)
+        .open(root.path().join("moved"))
+        .unwrap();
+    written.set_len(32 << 10).unwrap();
+    let error = check_unchanged(&file, &path, &key).unwrap_err();
+    assert!(error.to_string().contains("written while"), "{error}");
+}
+
+#[test]
 fn an_entry_of_the_encode_cache_lives_on_from_its_use() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());

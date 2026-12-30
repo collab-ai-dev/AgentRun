@@ -48,8 +48,8 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::{
-    Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, applied, begin,
-    failed,
+    Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, SandboxGuard,
+    applied, begin, failed,
 };
 use crate::entry::registered::{RegisteredRoot, decoded_path, held_path};
 use crate::entry::rootfs_cut::read_descriptor;
@@ -619,7 +619,7 @@ impl<D: Driver + 'static> Engine<D> {
         source: &SourceRoot,
     ) -> Result<PinnedCut> {
         let core = &self.core;
-        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let lock = core.lock(sandbox, Access::Mutate)?;
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Snapshot)?;
         let Some((backend, generation)) = core.live.filed(&sandbox) else {
@@ -654,13 +654,15 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let cut = switched.cut?;
         index_cut(core, sandbox, operation);
-        drop(_lock);
-        self.pin_cut(operation, &cut, source)
+        self.pin_cut(&lock, operation, &cut, source)
     }
 
-    /// Links the cut's chain and its base under a pin, and the encode's plan over them.
+    /// Links the cut's chain and its base under a pin, and the encode's plan over them. The
+    /// sandbox's lock is held until every name is linked: the next capture's fold, a rollback
+    /// or a kill takes names of the chain away.
     fn pin_cut(
         &self,
+        _held: &SandboxGuard,
         operation: OperationId,
         cut: &RootCut,
         source: &SourceRoot,

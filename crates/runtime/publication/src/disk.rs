@@ -218,6 +218,19 @@ pub(crate) enum Naming {
     Assigned(TenantId),
 }
 
+/// Writes one layer object into the node's store as [`write_layer`] does, with a note of it that
+/// stands until something names the layer ([`PublicationStore::new_layers`]).
+fn write_noted_layer(
+    store: &PublicationStore,
+    virtual_size: u64,
+    compression: Compression,
+    naming: Naming,
+    feed: &mut dyn FnMut(&mut dyn RunSink) -> Result<()>,
+) -> Result<EncodedLayer> {
+    let note = |name: &ObjectName| store.note_new_layer(name);
+    write_layer_as(store, virtual_size, compression, naming, &note, feed)
+}
+
 /// Writes one layer object into the store: the layer file encoded from what `feed` gives,
 /// wrapped in its archive, read back, named and committed.
 pub(crate) fn write_layer(
@@ -225,6 +238,18 @@ pub(crate) fn write_layer(
     virtual_size: u64,
     compression: Compression,
     naming: Naming,
+    feed: &mut dyn FnMut(&mut dyn RunSink) -> Result<()>,
+) -> Result<EncodedLayer> {
+    write_layer_as(store, virtual_size, compression, naming, &|_| Ok(()), feed)
+}
+
+/// Writes one layer object into the store; `named` is told its name before the store has it.
+fn write_layer_as(
+    store: &PublicationStore,
+    virtual_size: u64,
+    compression: Compression,
+    naming: Naming,
+    named: &dyn Fn(&ObjectName) -> Result<()>,
     feed: &mut dyn FnMut(&mut dyn RunSink) -> Result<()>,
 ) -> Result<EncodedLayer> {
     let (staged, file) = store.create_staged("layer")?;
@@ -245,6 +270,7 @@ pub(crate) fn write_layer(
             Naming::Content => ObjectName::Content(hash_file(&path)?),
             Naming::Assigned(tenant) => ObjectName::Assigned(AssignedName::new_v7(tenant)),
         };
+        named(&name)?;
         store.commit(&path, &name, size)?;
         METRICS.layers_encoded_total.inc();
         Ok(EncodedLayer {
@@ -629,8 +655,8 @@ struct OpenedDelta {
 }
 
 impl OpenedDelta {
-    fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).context(IoSnafu { op: "open", path })?;
+    /// The sealed delta that `file`, opened at `path`, is.
+    fn of(file: File, path: &Path) -> Result<Self> {
         let io = PositionalIo::new(file.try_clone().context(IoSnafu {
             op: "duplicate a descriptor of",
             path,
@@ -818,14 +844,28 @@ fn index_entries(
     Ok(())
 }
 
-fn remember(path: &Path, layer: &EncodedLayer) -> Result<()> {
+/// Writes the index entry at `path` that names `layer`, whose note goes then.
+fn remember(store: &PublicationStore, path: &Path, layer: &EncodedLayer) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context(IoSnafu {
             op: "make the directory",
             path: parent,
         })?;
     }
-    PublicationStore::write_record(path, layer)
+    PublicationStore::write_record(path, layer)?;
+    store.forget_new_layer(&layer.name)
+}
+
+/// Refuses an encode of the file at `path`, whose key was `key`, where the file was written
+/// since: the layer holds bytes of two states.
+fn check_unchanged(file: &File, path: &Path, key: &str) -> Result<()> {
+    if file_key(file, path)? == key {
+        return Ok(());
+    }
+    refused(format!(
+        "{} was written while it was encoded",
+        path.display()
+    ))
 }
 
 /// The layer of the image at `path`, named by its content: from the index where an earlier
@@ -836,20 +876,22 @@ pub fn image_layer(
     compression: Compression,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
-    let index = index_path(store, DELTA_LAYERS, compression, &file_key(path)?);
+    let file = File::open(path).context(IoSnafu { op: "open", path })?;
+    let key = file_key(&file, path)?;
+    let index = index_path(store, DELTA_LAYERS, compression, &key);
     if let Some(layer) = indexed(store, &index) {
         METRICS.layers_reused_total.inc();
         return Ok(layer);
     }
-    let file = File::open(path).context(IoSnafu { op: "open", path })?;
     let size = file.metadata().context(IoSnafu { op: "stat", path })?.len();
     if size == 0 || !size.is_multiple_of(SECTOR) {
         return refused(format!("an image of {size} bytes, not whole sectors"));
     }
-    let layer = write_layer(store, size, compression, Naming::Content, &mut |sink| {
-        feed_image(&file, path, size, stop, sink)
+    let layer = write_noted_layer(store, size, compression, Naming::Content, &mut |sink| {
+        feed_image(&file, path, size, stop, sink)?;
+        check_unchanged(&file, path, &key)
     })?;
-    remember(&index, &layer)?;
+    remember(store, &index, &layer)?;
     Ok(layer)
 }
 
@@ -873,21 +915,24 @@ fn named_delta_layer(
     naming: Naming,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
+    let file = File::open(path).context(IoSnafu { op: "open", path })?;
+    let state = file_key(&file, path)?;
     let key = match naming {
-        Naming::Assigned(_) => file_key(path)?,
-        Naming::Content => format!("{}.content", file_key(path)?),
+        Naming::Assigned(_) => state.clone(),
+        Naming::Content => format!("{state}.content"),
     };
     let index = index_path(store, DELTA_LAYERS, compression, &key);
     if let Some(layer) = indexed(store, &index) {
         METRICS.layers_reused_total.inc();
         return Ok(layer);
     }
-    let delta = OpenedDelta::open(path)?;
+    let delta = OpenedDelta::of(file, path)?;
     let size = delta.header.size;
-    let layer = write_layer(store, size, compression, naming, &mut |sink| {
-        delta.feed(stop, sink)
+    let layer = write_noted_layer(store, size, compression, naming, &mut |sink| {
+        delta.feed(stop, sink)?;
+        check_unchanged(&delta.file, path, &state)
     })?;
-    remember(&index, &layer)?;
+    remember(store, &index, &layer)?;
     Ok(layer)
 }
 
@@ -936,7 +981,7 @@ fn fold_layers(
     let reader = ChainReader::from_layers(virtual_size, opened).context(LayerSnafu {
         what: "the layers a fold reads",
     })?;
-    write_layer(store, virtual_size, compression, naming, &mut |sink| {
+    write_noted_layer(store, virtual_size, compression, naming, &mut |sink| {
         feed_view(&reader, stop, sink)
     })
 }
@@ -1433,7 +1478,7 @@ impl DiskEncoder<'_> {
                     naming,
                     self.stop,
                 )?;
-                remember(&whole, &folded)?;
+                remember(self.store, &whole, &folded)?;
                 METRICS.tail_folds_total.inc();
                 METRICS.tail_folded_bytes_total.add(folded.encoded_size);
                 tracing::info!(

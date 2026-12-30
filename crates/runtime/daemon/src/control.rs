@@ -863,6 +863,8 @@ fn control_metrics<B: Backend>() -> &'static Registry {
     REGISTRY.register_collection(&agentrun_node_store::METRICS);
     REGISTRY.register_collection(&agentrun_net::NET_METRICS);
     REGISTRY.register_collection(&agentrun_mounts::METRICS);
+    REGISTRY.register_collection(&agentrun_publication::METRICS);
+    REGISTRY.register_collection(&agentrun_publication::ENCODE_METRICS);
     agentrun_tls::register_metrics(&REGISTRY);
     &REGISTRY
 }

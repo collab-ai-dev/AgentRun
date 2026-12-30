@@ -25,7 +25,8 @@
 //!   leaves the store, and an object named by its content that no other served store holds is
 //!   forgotten by the held index. Before it, each entry of the encode cache that nobody used for
 //!   [`CACHE_KEPT`] records its object as a candidate and goes, and so does one whose object is
-//!   gone; another is kept for a reuse.
+//!   gone; another is kept for a reuse. A layer that an encode named, and no index entry after it,
+//!   is a candidate too: what an encode that failed or died left behind.
 //!
 //! An export and a compaction are background jobs of the maintenance ledger, refused where the
 //! publication store's filesystem has no room for them now and tried again at the next pass: an
@@ -869,8 +870,8 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(swapped)
     }
 
-    /// Whether a retirement would have something to do now: a candidate past the orphan guard or
-    /// an aged entry of the encode cache. It is asked before the store is held, so that an encode
+    /// Whether a retirement would have something to do now: a candidate past the orphan guard, a
+    /// layer that only its encode named or an aged entry of the encode cache. It is asked before the store is held, so that an encode
     /// waits for no pass that takes nothing.
     fn retirement_is_due(&self, store: &PublicationStore, cutoff: i64) -> Result<bool> {
         let core = &self.core;
@@ -880,6 +881,12 @@ impl<D: Driver + 'static> Engine<D> {
             .read(|view| view.rootfs_objects_before(cutoff, 1))
             .context(StoreSnafu)?;
         if !candidates.is_empty() {
+            return Ok(true);
+        }
+        let new = store
+            .new_layers()
+            .map_err(publication("list the new layers"))?;
+        if !new.is_empty() {
             return Ok(true);
         }
         let entries = agentrun_publication::disk::cache_entries(store)
@@ -920,6 +927,7 @@ impl<D: Driver + 'static> Engine<D> {
             Err(error) => return failed("the owners of the store's objects", &error),
         };
         self.age_cache(store);
+        self.take_new_layers(store);
         let candidates = match core
             .store
             .node()
@@ -961,6 +969,34 @@ impl<D: Driver + 'static> Engine<D> {
                 txn.delete_rootfs_object(&digest)
             }) {
                 tracing::warn!(object = %digest, %error, "a candidate was not dropped");
+            }
+        }
+    }
+
+    /// Records each layer that an encode named, and that no index entry names after it, as a
+    /// candidate, and takes its note away. No encoder runs now, so each is what one left that
+    /// failed or died, or the layer of a compaction, whose head names it.
+    fn take_new_layers(&self, store: &PublicationStore) {
+        let new = match store.new_layers() {
+            Ok(new) if new.is_empty() => return,
+            Ok(new) => new,
+            Err(error) => {
+                tracing::warn!(%error, "the new layers were not listed");
+                return;
+            }
+        };
+        let names = new
+            .iter()
+            .filter(|name| store.object_path(name).exists())
+            .map(ToString::to_string)
+            .collect();
+        if let Err(error) = record_cache_candidates(&self.core, names) {
+            tracing::warn!(%error, "the new layers were not recorded");
+            return;
+        }
+        for name in &new {
+            if let Err(error) = store.forget_new_layer(name) {
+                tracing::warn!(layer = %name, %error, "the note of a new layer stays");
             }
         }
     }
@@ -1134,7 +1170,7 @@ fn owned_by_unfinished<D: Driver + 'static>(core: &Core<D>, candidate: &RootfsOb
         .is_some_and(|row| phase::PENDING.contains(&row.phase.as_str()))
 }
 
-/// Records each of `names` as a candidate the encode cache left, where it is not one already.
+/// Records each of `names` as a candidate that no cut made, where it is not one already.
 fn record_cache_candidates<D: Driver + 'static>(
     core: &Core<D>,
     names: BTreeSet<String>,

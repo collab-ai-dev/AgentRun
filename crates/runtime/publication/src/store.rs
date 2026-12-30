@@ -46,6 +46,9 @@ pub const OBJECTS_DIR: &str = "objects";
 pub const ROOTS_DIR: &str = "roots";
 /// The directory of objects in the making and of torn names moved aside.
 const STAGING_DIR: &str = ".staging";
+/// The directory, beside the objects, of the notes of new layers: an empty file for each layer
+/// that an encode named and that no index entry names yet.
+const NEW_LAYERS_DIR: &str = ".new-layers";
 
 /// How an object reached the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +214,57 @@ impl PublicationStore {
         ObjectDigest::parse(text.trim()).ok()
     }
 
+    fn new_layers_dir(&self) -> PathBuf {
+        self.objects().join(NEW_LAYERS_DIR)
+    }
+
+    /// Notes that an encode is about to name the layer `name`: until the layer's index entry
+    /// names it too, an encode that ends here leaves an object that only this note tells of.
+    pub(crate) fn note_new_layer(&self, name: &ObjectName) -> Result<()> {
+        let dir = self.new_layers_dir();
+        fs::create_dir_all(&dir).context(IoSnafu {
+            op: "make the directory",
+            path: &dir,
+        })?;
+        let path = dir.join(name.to_string());
+        File::create(&path).map(drop).context(IoSnafu {
+            op: "note the new layer",
+            path,
+        })
+    }
+
+    /// Takes the note of the layer `name` away: something names the layer now.
+    pub fn forget_new_layer(&self, name: &ObjectName) -> Result<()> {
+        remove_if_present(&self.new_layers_dir().join(name.to_string()))
+    }
+
+    /// The layers that an encode named and whose notes stand: with no encoder at work
+    /// ([`PublicationStore::reclaiming`]), those that encodes left on their way.
+    pub fn new_layers(&self) -> Result<Vec<ObjectName>> {
+        let dir = self.new_layers_dir();
+        let listed = |error| {
+            Err(error).context(IoSnafu {
+                op: "list",
+                path: &dir,
+            })
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return listed(error),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return listed(error),
+            };
+            let name = entry.file_name();
+            names.extend(name.to_str().and_then(|name| ObjectName::parse(name).ok()));
+        }
+        Ok(names)
+    }
+
     /// Where the store holds `name`.
     pub fn object_path(&self, name: &ObjectName) -> PathBuf {
         self.objects().join(name.to_string())
@@ -290,17 +344,27 @@ impl PublicationStore {
     }
 
     /// Lays out `artifact`'s closure from `source`, checking it against the seal's `layout`
-    /// before anything is copied, and the copy after.
+    /// before anything is copied, and the copy after. `chained` names the files that a chain
+    /// stands for: the encode reads the chain where it lies and nobody reads the file, which may
+    /// be a whole disk, so it is not copied.
     pub fn lay_out(
         &self,
         artifact: &ArtifactId,
         operation: &OperationId,
         source: &Path,
         layout: &[LayoutEntry],
+        chained: &[&str],
     ) -> Result<LaidOut> {
         let dir = self.closure_dir(artifact);
-        if dir.is_dir() {
-            compare_layout(&dir, layout)?;
+        // An attempt with another plan may have left out a file that this one reads.
+        let lacks = dir.is_dir()
+            && layout.iter().any(|entry| {
+                !chained.contains(&entry.name.as_str())
+                    && fs::symlink_metadata(dir.join(&entry.name))
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            });
+        if dir.is_dir() && !lacks {
+            compare_laid_out(&dir, layout, chained)?;
             return Ok(LaidOut {
                 dir,
                 reused: true,
@@ -327,7 +391,8 @@ impl PublicationStore {
         })?;
         let mut copied_bytes = 0u64;
         let copy = ExtentCopy::new();
-        for entry in layout {
+        let copied = |entry: &&LayoutEntry| !chained.contains(&entry.name.as_str());
+        for entry in layout.iter().filter(copied) {
             let from = source.join(&entry.name);
             let to = staging.join(&entry.name);
             if let Some(parent) = to.parent() {
@@ -359,14 +424,20 @@ impl PublicationStore {
             }
             copied_bytes += report.data_bytes;
         }
-        compare_layout(&staging, layout)?;
+        compare_laid_out(&staging, layout, chained)?;
+        if lacks {
+            fs::remove_dir_all(&dir).context(IoSnafu {
+                op: "remove the closure laid out for another plan",
+                path: &dir,
+            })?;
+        }
         match fs::rename(&staging, &dir) {
             Ok(()) => {}
             // Another attempt laid it out meanwhile: its copy stands.
             Err(error) if dir.is_dir() => {
                 tracing::warn!(%artifact, %error, "a laid-out closure appeared during the layout");
                 let _ = fs::remove_dir_all(&staging);
-                compare_layout(&dir, layout)?;
+                compare_laid_out(&dir, layout, chained)?;
             }
             Err(error) => {
                 return Err(error).context(IoSnafu {
@@ -652,6 +723,11 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
 /// of its sealed length. A file gone, added or of another length, a symlink or a special file
 /// ends the step.
 pub fn compare_layout(dir: &Path, layout: &[LayoutEntry]) -> Result<()> {
+    compare_laid_out(dir, layout, &[])
+}
+
+/// [`compare_layout`], of a copy that may lack the files `chained` names.
+fn compare_laid_out(dir: &Path, layout: &[LayoutEntry], chained: &[&str]) -> Result<()> {
     let mut found = BTreeSet::new();
     walk(dir, dir, &mut found)?;
     let expected: BTreeSet<&str> = layout.iter().map(|e| e.name.as_str()).collect();
@@ -660,6 +736,9 @@ pub fn compare_layout(dir: &Path, layout: &[LayoutEntry]) -> Result<()> {
     }
     for entry in layout {
         if !found.contains(&entry.name) {
+            if chained.contains(&entry.name.as_str()) {
+                continue;
+            }
             return changed(format!("{} is gone", entry.name));
         }
         let path = dir.join(&entry.name);
@@ -709,9 +788,11 @@ fn walk(root: &Path, dir: &Path, found: &mut BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-/// The descriptor-derived key of an immutable file: `<dev>-<ino>-<len>-<mtime>.<mtime_nsec>`.
-pub(crate) fn file_key(path: &Path) -> Result<String> {
-    let meta = fs::metadata(path).context(IoSnafu { op: "stat", path })?;
+/// The key of the immutable file that `file`, opened at `path`, is:
+/// `<dev>-<ino>-<len>-<mtime>.<mtime_nsec>`. The descriptor gives it: the path may name another
+/// file by now.
+pub(crate) fn file_key(file: &File, path: &Path) -> Result<String> {
+    let meta = file.metadata().context(IoSnafu { op: "stat", path })?;
     Ok(format!(
         "{}-{}-{}-{}.{}",
         meta.dev(),

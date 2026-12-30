@@ -27,6 +27,7 @@ agentrun-internal-api.workspace = true
 agentrun-launch.workspace = true
 agentrun-layer-codec.workspace = true
 agentrun-metrics.workspace = true
+agentrun-publication.workspace = true
 # The `/metrics` listener both processes serve.
 agentrun-telemetry.workspace = true
 agentrun-mounts.workspace = true
@@ -74,7 +75,6 @@ tar.workspace = true
 tracing-subscriber.workspace = true
 agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-cow.workspace = true
-agentrun-publication.workspace = true
 agentrun-ublk.workspace = true
 agentrun-ublk-sys.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }

@@ -1,5 +1,5 @@
-//! The publication's metrics. The remote process registers [`METRICS`], the control process
-//! [`ENCODE_METRICS`].
+//! The publication's metrics. The control process, which encodes, and the remote process, which
+//! sends, each serve both collections with their own counts.
 
 use agentrun_metrics::{Collection, Counter};
 

@@ -19,6 +19,21 @@ use crate::systemd::{Manager, Notifier, NotifyAddress};
 use crate::testkit::{node_file, short_dir};
 
 #[test]
+fn the_publication_s_families_are_served_beside_the_node_s() {
+    let mut names = std::collections::BTreeSet::new();
+    super::control_metrics::<SimBackend>().visit(&mut |family| {
+        names.insert(family.descriptor().name().to_owned());
+    });
+    for name in [
+        "agentrun_publication_steps_failed_total",
+        "agentrun_memory_encode_repairs_total",
+        "agentrun_sandbox_host_bytes_largest",
+    ] {
+        assert!(names.contains(name), "{name} is not among {names:?}");
+    }
+}
+
+#[test]
 fn a_node_file_is_loaded_and_checked() {
     let dir = short_dir("cf");
     let path = dir.path().join("config.toml");

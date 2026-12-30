@@ -22,6 +22,7 @@ fn a_closure_is_laid_out_once_and_answered_from_after() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     assert!(!laid.reused);
@@ -38,10 +39,49 @@ fn a_closure_is_laid_out_once_and_answered_from_after() {
             &operation(),
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     assert!(again.reused);
     assert_eq!(again.copied_bytes, 0);
+}
+
+#[test]
+fn a_file_that_a_chain_stands_for_is_not_copied() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let lay_out = |chained: &[&str]| {
+        store.lay_out(
+            &checkpoint.artifact,
+            &checkpoint.operation,
+            &checkpoint.dir,
+            &checkpoint.row.layout,
+            chained,
+        )
+    };
+    let laid = lay_out(&["memory.bin"]).unwrap();
+    assert!(!laid.dir.join("memory.bin").exists());
+    assert!(laid.dir.join("vmstate.bin").exists());
+    assert!(lay_out(&["memory.bin"]).unwrap().reused);
+    // A later plan that reads the file has it copied.
+    let whole = lay_out(&[]).unwrap();
+    assert!(!whole.reused && whole.copied_bytes > laid.copied_bytes);
+    assert_eq!(
+        fs::read(whole.dir.join("memory.bin")).unwrap(),
+        fs::read(checkpoint.dir.join("memory.bin")).unwrap()
+    );
+    assert!(lay_out(&["memory.bin"]).unwrap().reused);
+    // One whose checkpoint is gone too has no file to read, and the layout stays.
+    fs::remove_dir_all(&whole.dir).unwrap();
+    let laid = lay_out(&["memory.bin"]).unwrap();
+    fs::remove_dir_all(&checkpoint.dir).unwrap();
+    let error = lay_out(&[]).unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Gone { .. }),
+        "{error}"
+    );
+    assert!(laid.dir.join("vmstate.bin").exists());
 }
 
 #[test]
@@ -61,6 +101,7 @@ fn a_stale_staging_directory_is_removed_first() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     assert!(!staging.exists());
@@ -92,6 +133,7 @@ fn a_closure_unlike_its_seal_ends_the_step() {
                 &checkpoint.operation,
                 &checkpoint.dir,
                 &checkpoint.row.layout,
+                &[],
             )
             .unwrap_err();
         assert_eq!(error.class(), FailureClass::Terminal, "{change}: {error}");
@@ -114,6 +156,7 @@ fn a_gone_checkpoint_directory_is_gone() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap_err();
     assert!(
@@ -203,6 +246,7 @@ fn a_release_takes_the_closure_and_leaves_the_objects() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     let blob = laid.dir.join("vmstate.bin");

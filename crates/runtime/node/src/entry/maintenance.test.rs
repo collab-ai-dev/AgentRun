@@ -481,6 +481,45 @@ fn an_aged_entry_of_the_encode_cache_leaves_its_object_to_retirement() {
 }
 
 #[test]
+fn a_layer_whose_encode_ended_before_anything_named_it_is_retired() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let images = tempfile::tempdir().unwrap();
+    let image = images.path().join("image");
+    fs::write(&image, vec![5; 8192]).unwrap();
+    let encode = || {
+        agentrun_publication::disk::image_layer(
+            &store,
+            &image,
+            Default::default(),
+            &agentrun_publication::Stop::new(),
+        )
+    };
+    // The process ends between the layer's name and its index entry: no entry can be written.
+    let index = store.objects().join(".delta-layers");
+    fs::write(&index, b"").unwrap();
+    encode().unwrap_err();
+    fs::remove_file(&index).unwrap();
+    let left = store.new_layers().unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(store.object_path(&left[0]).exists());
+
+    // The pass that finds it records it, and the guard keeps it for a take in the meantime.
+    assert_eq!(engine.maintain(None).retired, 0);
+    assert!(store.new_layers().unwrap().is_empty());
+    assert!(store.object_path(&left[0]).exists());
+    node.clock.advance(5_000);
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!store.object_path(&left[0]).exists());
+
+    // A layer that its index names leaves no note.
+    let layer = encode().unwrap();
+    assert!(store.new_layers().unwrap().is_empty());
+    assert!(store.holds(&layer.name, layer.encoded_size));
+}
+
+#[test]
 fn a_retirement_with_nothing_to_take_does_not_hold_the_store() {
     let node = guarded_node();
     let engine = node.engine();

@@ -333,7 +333,28 @@ fn encode_within(
         .encoding_within(wait, stop)?
         .ok_or_else(|| crate::error::ReclaimingSnafu.build())?;
     let chained = check_plans(order, row)?;
-    let laid = store.lay_out(&artifact, &order.operation_id, &row.checkpoint, &row.layout)?;
+    // A plan that reads no file of the closure for a disk or a memory: its layers lie elsewhere.
+    let unread: Vec<&str> = [
+        match &order.memory {
+            Some(MemoryPlan::Sealed { file, .. }) => Some(file.as_str()),
+            None | Some(MemoryPlan::Blob | MemoryPlan::Encode { .. }) => None,
+        },
+        match &order.disk {
+            Some(DiskPlan::Local(local)) => Some(local.file.as_str()),
+            Some(DiskPlan::Cut(cut)) => Some(cut.file.as_str()),
+            None | Some(DiskPlan::Blob | DiskPlan::Flat(_)) => None,
+        },
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let laid = store.lay_out(
+        &artifact,
+        &order.operation_id,
+        &row.checkpoint,
+        &row.layout,
+        &unread,
+    )?;
     stop.check()?;
     let entry_size = |name: &str| row.entry(name).map_or(0, |e| e.size);
 

@@ -106,11 +106,14 @@ The `Encode` step lays the closure out under `published/` by copying it, so a co
 its source:
 
 1. It copies the checkpoint directory into `published/.<artifact>.<operation>.staging/`, each file's data extents only (holes
-stay holes; a filesystem that names no extents gets a full copy and a warning). A symlink or special file in the closure
+stay holes; a filesystem that names no extents gets a full copy and a warning). A file that a chain stands for (the base of a
+written disk, a memory whose layers the capture made) is not copied: the encode reads its layers where they lie, and nobody
+reads the file. A symlink or special file in the closure
 refuses the step. A stale staging directory of the same step is removed first.
 
 2. One rename makes it `published/<artifact>/`. A retried step that finds that directory answers from it and never asks for
-the source again, so a step retried after the checkpoint was reclaimed still has every file.
+the source again, so a step retried after the checkpoint was reclaimed still has every file it reads. One whose plan reads a
+file that the plan before it left to a chain lays the closure out again, from the checkpoint.
 
 3. The encode reads the laid-out files in place. Each object it names goes into `published/objects/<digest>` by a hard link;
 a link that fails for any reason other than an existing name (another filesystem, a missing feature, a permission) falls
@@ -118,8 +121,8 @@ back to a copy that is checked at its size. A name found at another size **befor
 `.staging/<name>.<uuidv7>.torn` (with a warning) and the object published again; only a name that appears at another size
 while this node links refuses the step. The store holds an object where a regular file of its size stands under its name.
 
-The layout costs the closure's data extents once. Memory is encoded as layers where the capture made layers, so the copy is
-the cost of the captured layers, not of the whole image.
+The layout so costs the VMM's state and the small files, and a memory or a disk only where it goes as a file or is encoded
+from its image.
 
 ## Object keys and copies
 
