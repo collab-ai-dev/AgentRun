@@ -271,6 +271,42 @@ fn a_laid_out_disk_is_taken_back_under_pressure_and_laid_out_again_once_there_is
     assert!(read_disk(&node, again, drive, shown.len()) == shown);
 }
 
+/// A layout that stopped between the hold's delta and its index, its name still the file of holes
+/// that stands for the served disk, is no layout: the next settle lays the disk out anew over
+/// what it left, and a restore reads the chain, not zeros.
+#[test]
+fn a_settle_that_stopped_short_is_laid_out_anew_and_never_reads_as_holes() {
+    let (node, remote, disk, shown, drive) = served_checkpoint(false);
+    let engine = node.engine();
+    restore(&node, &remote, &disk);
+    hold_layers(&node, &disk);
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    let directory = closure_dir(&node, remote.artifact_id);
+    let name = directory
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let hold = engine.core.hold_root(&name).holds().join(&name);
+    let head = hold.join(agentrun_chains::names::sealed_name(&name, drive, None));
+    let kept = node.dir.path().join("kept-delta");
+    std::fs::hard_link(&head, &kept).unwrap();
+    // Taken back under pressure, the closure serves its disk again over holes.
+    *node.disk.0.lock() = pressed();
+    assert_eq!(engine.guard_disk().laid_evicted, 1);
+    *node.disk.0.lock() = None;
+    // The stop: the delta is in the hold again, with no index, and the name is the holes.
+    std::fs::hard_link(&kept, &head).unwrap();
+    let index = hold.join(agentrun_chains::names::index_name(
+        &agentrun_chains::names::sealed_name(&name, drive, None),
+    ));
+    assert!(std::fs::symlink_metadata(&index).is_err());
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    assert!(std::fs::symlink_metadata(&index).is_ok());
+    let again = restore(&node, &remote, &disk);
+    assert!(read_disk(&node, again, drive, shown.len()) == shown);
+}
+
 #[test]
 fn the_disks_a_distribution_asked_are_taken_back_after_those_restores_noted() {
     let (node, noted, noted_disk, _, _) = served_checkpoint(true);

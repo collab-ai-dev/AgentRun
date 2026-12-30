@@ -1,7 +1,9 @@
 use std::os::unix::fs::MetadataExt;
 
+use agentrun_cow::DriveUpdate;
+
 use super::*;
-use crate::cut::Cut;
+use crate::cut::{Cut, DriveUpdater};
 use crate::index::ensure_index;
 use crate::testing::{BLOCK, EngineUpdater, node};
 
@@ -146,6 +148,72 @@ fn a_restore_lays_out_a_writer_over_the_hold_and_merges_nothing() {
         )
         .is_err()
     );
+}
+
+/// A stop at any link of a hold leaves no head there: the head is linked last, so a head that
+/// stands says that its chain is whole.
+#[test]
+fn a_hold_links_its_head_last_whichever_way_it_takes_a_chain() {
+    let node = node(16);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    Cut::run(&drive, "a.d0.cow", false, &mut updater).unwrap();
+    updater.engine.write(BLOCK, &[2; 4096]).unwrap();
+    Cut::run(&drive, "b.d0.cow", false, &mut updater).unwrap();
+    let vm = drive.vm().path().to_owned();
+    // Another file at the oldest name stands for the stop: the first link fails.
+    let stopped = |name: &str| {
+        let hold = Hold::create(&node.root, name, &node.checkpoint(name)).unwrap();
+        std::fs::write(hold.dir().join("a.d0.cow"), b"other").unwrap();
+        hold
+    };
+    let hold = stopped("cut");
+    assert!(hold.link_chain(&vm, "b.d0.cow").is_err());
+    assert!(std::fs::symlink_metadata(hold.dir().join("b.d0.cow")).is_err());
+    let hold = stopped("paused");
+    updater.engine.write(2 * BLOCK, &[3; 4096]).unwrap();
+    let writer = drive.writer_name().unwrap();
+    updater.update(&DriveUpdate::Seal).unwrap();
+    assert!(hold.link_paused(&vm, &writer, "paused.d0.cow").is_err());
+    assert!(std::fs::symlink_metadata(hold.dir().join("paused.d0.cow")).is_err());
+    // Taken again once the stop is behind it, the chain is whole.
+    std::fs::remove_file(hold.dir().join("a.d0.cow")).unwrap();
+    let chain = hold.link_paused(&vm, &writer, "paused.d0.cow").unwrap();
+    assert_eq!(chain.sealed().len(), 3);
+}
+
+/// A hold whose index a stop kept from being written is laid out all the same: the index is built
+/// again in the hold, and the restored engine attaches.
+#[test]
+fn a_layout_writes_the_index_a_stop_kept_from_its_hold() {
+    let node = node(16);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    Cut::run(&drive, "a.d0.cow", false, &mut updater).unwrap();
+    updater.engine.write(2 * BLOCK, &[3; 4096]).unwrap();
+    Cut::run(&drive, "ck.d0.cow", false, &mut updater).unwrap();
+    let snapshot = updater.read_all();
+    let hold = Hold::create(&node.root, "ck", &node.checkpoint("ck")).unwrap();
+    let chain = hold.link_chain(drive.vm().path(), "ck.d0.cow").unwrap();
+    assert!(!crate::index::index_fits(&chain));
+    let restored = Drive::new(
+        node.root.vm("restored").unwrap(),
+        0,
+        &node.run.join("restored-0"),
+    );
+    lay_out(
+        &hold,
+        "ck.d0.cow",
+        &restored,
+        BaseSource::File(&node.base),
+        WriterOptions::default(),
+    )
+    .unwrap();
+    assert!(crate::index::index_fits(&hold.chain("ck.d0.cow").unwrap()));
+    let mut engine = EngineUpdater::open(&restored);
+    assert_eq!(engine.read_all(), snapshot);
 }
 
 #[test]

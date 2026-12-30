@@ -45,9 +45,9 @@ use std::sync::{Arc, RwLock};
 
 use agentrun_chains::capture::{fold_and_index, link_base_into};
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, served_by_seal};
-use agentrun_chains::index::{build_owners, write_index};
+use agentrun_chains::index::{build_owners, index_fits, write_index};
 use agentrun_chains::names::{
-    image_name, memory_fold_name, newest_writer_name, sealed_name, temporary_name,
+    image_name, index_name, memory_fold_name, newest_writer_name, sealed_name, temporary_name,
 };
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
@@ -984,6 +984,30 @@ fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
 }
 
 /// The name of a checkpoint directory: the hold's.
+/// Whether `named`, the name of a published disk in its closure, is the disk's image and not the
+/// file of holes that stands in its place while the disk is served: a link of its base image, or
+/// a copy of one, which has blocks. A disk with no base image of its size stands on holes anyway.
+fn laid_image(named: &Path, disk: &PublishedDisk) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = fs::metadata(named) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let size = disk.document.virtual_size;
+    match &disk.base {
+        Some((image, layers)) if *layers <= disk.document.lowers.len() => match fs::metadata(image)
+        {
+            Ok(base) if base.len() == size => {
+                (base.dev(), base.ino()) == (meta.dev(), meta.ino()) || meta.blocks() > 0
+            }
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 fn hold_name(checkpoint: &Path) -> Result<String, BoxError> {
     checkpoint
         .file_name()
@@ -2730,9 +2754,13 @@ impl LocalAssembly {
                 continue;
             }
             let chain = if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
-                // A seal a crash interrupted after the hold took this drive.
-                hold.chain(&head)
-                    .map_err(chain_error("read a held chain"))?
+                // A seal a crash interrupted after the hold took this drive: its links are
+                // whole (the head is linked last), and its index is written again where the
+                // stop came before it, or after a fold that left it naming other files.
+                let chain = (hold.chain(&head)).map_err(chain_error("read a held chain"))?;
+                agentrun_chains::index::ensure_index(&chain)
+                    .map_err(chain_error("index a held chain"))?;
+                chain
             } else {
                 self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?
             };
@@ -3127,7 +3155,10 @@ impl LocalAssembly {
     }
 
     /// Lays out a published disk under its closure's directory: the image, one sealed delta of
-    /// the layers above it, the hold and the name. A disk laid out already is left as it is.
+    /// the layers above it, the hold and the name. A disk laid out already is left as it is: its
+    /// hold has the delta and an index that names it, and the name is the image, not the file of
+    /// holes that stands in its place while the disk is served. What an attempt that stopped
+    /// short left is no proof of anything, and the next one lays the disk out anew over it.
     fn lay_out_published_in(
         &self,
         checkpoint: &Path,
@@ -3138,8 +3169,9 @@ impl LocalAssembly {
         let head = sealed_name(&name, drive, None);
         let named = checkpoint.join(image_name(drive));
         if let Ok(hold) = self.open_hold(&name)
-            && hold.chain(&head).is_ok()
-            && fs::metadata(&named).is_ok_and(|meta| meta.is_file())
+            && let Ok(chain) = hold.chain(&head)
+            && index_fits(&chain)
+            && laid_image(&named, disk)
         {
             return Ok(());
         }
@@ -3198,17 +3230,30 @@ impl LocalAssembly {
                 Err(_) => Hold::create(root, &name, checkpoint)
                     .map_err(chain_error("create a closure's hold"))?,
             };
+            // The delta and index an earlier attempt left would stand in the way of this one's.
+            for left in [head.clone(), index_name(&head)] {
+                let path = hold.dir().join(left);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(io_error("take back an import's delta", &path)(error));
+                    }
+                }
+            }
             let chain = hold
                 .link_chain(&staging, &head)
                 .map_err(chain_error("hold an import"))?;
             write_index(hold.dir(), &head, chain.size(), &chain.inodes(), &owners)
                 .map_err(chain_error("write an import's index"))?;
-            // 5. The name, last.
-            if fs::symlink_metadata(&named).is_ok() {
-                fs::remove_file(&named).map_err(io_error("replace a disk's name", &named))?;
-            }
-            agentrun_chains::link_or_copy(&image, &named)
+            // 5. The name, last, by one rename over what stands for it: never no name at all.
+            let staged = checkpoint.join(temporary_name(&image_name(drive), "image"));
+            agentrun_chains::link_or_copy(&image, &staged)
                 .map_err(chain_error("name a published disk's image"))?;
+            fs::rename(&staged, &named).map_err(|error| {
+                let _ = fs::remove_file(&staged);
+                io_error("name a published disk's image", &named)(error)
+            })?;
             Ok(())
         });
         if let Err(error) = VmDir::at(&staging).remove() {

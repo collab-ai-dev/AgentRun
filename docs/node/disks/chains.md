@@ -234,7 +234,10 @@ referenced (template) set; the origin document and the produced objects are reco
 
 A **hold** keeps a checkpoint's sealed deltas alive: a link of each, the chain index of the newest,
 the device record of a chain that stands on a device, and `.owner`. A checkpoint has one hold for
-all its chains (its disks and its memory layer). The folds of a capture leave at most `HOLD_MOST`
+all its chains (its disks and its memory layer). A chain is linked into a hold oldest first and its
+head last, so a head that stands in a hold says that the chain below it is whole; a seal taken
+again after a stop passes over each link that stands, and writes the index again where it is
+missing or names other files. A restore does the same for a hold whose index is missing. The folds of a capture leave at most `HOLD_MOST`
 (16) sealed deltas in it. A restore lays out a hold of at most 30 sealed deltas (`LAY_OUT_MOST`, two below `MAX_LAYERS`) and a
 writer over them, maps the hold's index, and merges nothing: a hold is deeper than 16 only where a fold of its capture failed.
 
@@ -400,6 +403,8 @@ and the chain stored at the origin. Inherited checkpoint layers are sent; a regi
 |---|---|---|
 | A writer (VMM death) | The writer's allocations and recorded zeros | A reopen, or a seal of the writer by the node, rebuilds the map from them |
 | A seal (before the sealed byte) | A writer with some map pages written | The node seals again what the writer holds then; map pages are idempotent |
+| A hold's links (some deltas linked, the head not yet) | The older deltas in the hold, no head | The seal runs again: it passes over each link that stands and links the head last, then folds and writes the index |
+| A hold's index (the head linked, the index not written) | A whole chain in the hold, no index | The seal taken again writes the index before it goes on; a restore of the hold writes it before it links it |
 | A seal (after the sealed byte, before the hold links), the VMM alive | A sealed writer linked in the VM's directory only | Where the checkpoint is whole, the node links the sealed writer into its hold. Else the drive moves off its seal ([Off a seal](#off-a-seal)), the guest runs, and the capture is taken again |
 | The same, the VMM gone | The only link of the sealed writer is in the VM's directory | The driver's start keeps the directory of every VM whose row is `pausing` or `quarantined`; the node links the writer into the hold of the whole checkpoint and records it, and only then removes the directory |
 | A cut (child created, update not sent) | Two writers, the newer on the older; the VMM serves the older | The move is settled (below): the node points the symlink back and removes the child and the sealed name |

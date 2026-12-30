@@ -304,6 +304,41 @@ fn published_served(node: &FakeNode) -> (RemoteCheckpoint, RemoteDisk, u32) {
     (remote, disk, drive)
 }
 
+/// A capture over a served disk holds what the run wrote above the device: a resume whose hold
+/// lost that chain is refused, and never runs a fresh writer over the bare device.
+#[test]
+fn a_resume_over_a_served_disk_whose_hold_lost_its_chain_is_refused() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let engine = node.engine();
+    let id = sandbox();
+    engine
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap();
+    let request = crate::PauseRequest {
+        mutation: crate::testing::mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    let paused = engine.pause(id, request).unwrap();
+    let artifact = paused.checkpoint().unwrap();
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let held: crate::subsystems::HeldChains =
+        serde_json::from_value(record.disk_chain.clone().unwrap()).unwrap();
+    let hold = engine.core.hold_root(&held.hold).holds().join(&held.hold);
+    let head = hold.join(&held.drives[0].head);
+    let away = head.with_extension("away");
+    std::fs::rename(&head, &away).unwrap();
+    let refused = engine.resume(id, crate::testing::mutation()).unwrap_err();
+    assert!(refused.to_string().contains("keeps no chain"), "{refused}");
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+    std::fs::rename(&away, &head).unwrap();
+    engine.resume(id, crate::testing::mutation()).unwrap();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+}
+
 #[test]
 fn a_served_closure_whose_chain_is_decoded_here_maps_the_image_and_opens_no_memory_device() {
     let node = FakeNode::served();

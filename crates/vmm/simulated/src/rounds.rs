@@ -189,7 +189,7 @@ pub(crate) fn root_cut_name(drive: &Drive, stamp: &str) -> String {
 pub(crate) fn cut(drive: &Drive, name: &str) -> agentrun_chains::Result<(PathBuf, PathBuf)> {
     ensure_parent_index(drive)?;
     let writer = drive.vm().file(&drive.writer_name()?);
-    let cut = Cut::run(drive, name, false, &mut SealOnSwitch { writer })?;
+    let cut = Cut::run(drive, name, true, &mut SealOnSwitch { writer })?;
     Ok((drive.vm().file(&cut.sealed), drive.vm().file(&cut.child)))
 }
 

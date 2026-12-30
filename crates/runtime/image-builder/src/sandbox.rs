@@ -12,7 +12,7 @@
 //! |---|---|
 //! | A character device 0/0 | A whiteout (a 0/0 character device) |
 //! | A directory with `trusted.overlay.opaque=y` | An opaque directory |
-//! | A file with `trusted.overlay.metacopy` | The file, whole, with its data from the version |
+//! | A file with `trusted.overlay.metacopy` | The file, whole, with its data from the version; refused where its size is not that file's |
 //! | A directory with `trusted.overlay.redirect` | The directory, whole and opaque, and each directory under it whole: what it merges with, and the guest's changes |
 //! | Any other entry | The entry and its attributes, without `trusted.overlay.*` |
 //!
@@ -726,6 +726,19 @@ impl<S: ByteSource, L: ByteSource> Walk<'_, '_, '_, S, L> {
                 ),
             );
         };
+        // overlayfs gives a metadata copy the size of the file it copies: another size says that
+        // the walk found another file there, whose data would go under this name.
+        if lower.size != inode.size {
+            return refuse(
+                "a sandbox layer",
+                format!(
+                    "`{}` copies metadata of a file of {} bytes but states {}",
+                    String::from_utf8_lossy(path),
+                    lower.size,
+                    inode.size
+                ),
+            );
+        }
         self.lower_file(lower, path, &attrs)
     }
 

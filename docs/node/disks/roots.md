@@ -102,6 +102,12 @@ or the closure's hold still yields a chain. A held disk whose hold is gone (a de
 filesystem made again) is laid out again, and a restore refuses it rather than start the guest on the image alone, which would
 show it its base without the layers above.
 
+A layout of a published disk (by a restore, or by the settle of a served disk once its layers are held) takes the steps
+image, imported delta, hold, index, name. A hold that has the delta but no index naming it, or a disk file that is still the
+file of holes standing for a served disk (no blocks where the plan has a base image of the disk's size), is no layout. The
+next attempt removes the delta and index an earlier one left in the hold, links its own, writes the index, and names the
+image last by one rename over what stood there, so the closure never lacks the name.
+
 ### Laying out a published disk
 
 A restore of a checkpoint whose disk is a published chain decides the disk from the publication root, from the start's

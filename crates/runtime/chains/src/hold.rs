@@ -14,6 +14,7 @@ use crate::chain::DiskChain;
 use crate::copy::{LinkOutcome, link_or_copy};
 use crate::cut::{BaseSource, Drive};
 use crate::error::{FormatSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::index::ensure_index;
 use crate::names::{
     VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, index_name, temporary_name,
     writer_name,
@@ -88,24 +89,28 @@ impl Hold {
     }
 
     /// Links each sealed delta of the chain `head` heads in `from` into the hold, under the
-    /// names its children name them by; returns the chain as the hold holds it.
+    /// names its children name them by; returns the chain as the hold holds it. The oldest goes
+    /// first and the head last, so a head in the hold says that its whole chain is there: a
+    /// stop between two links leaves no head, and the next attempt passes over each link that
+    /// stands.
     pub fn link_chain(&self, from: &Path, head: &str) -> Result<DiskChain> {
         let chain = DiskChain::from_head(from, head)?;
-        for sealed in chain.sealed() {
+        for sealed in chain.sealed().iter().rev() {
             link_once(&from.join(&sealed.name), &self.dir.join(&sealed.name))?;
         }
         self.chain(head)
     }
 
     /// Links a paused drive's sealed writer `writer` in `from` into the hold as `sealed`, and
-    /// each sealed delta below it under its own name.
+    /// each sealed delta below it under its own name: oldest first and `sealed` last, as
+    /// [`Hold::link_chain`] does.
     pub fn link_paused(&self, from: &Path, writer: &str, sealed: &str) -> Result<DiskChain> {
         check_name(sealed)?;
         let chain = DiskChain::from_head(from, writer)?;
-        link_once(&from.join(writer), &self.dir.join(sealed))?;
-        for delta in chain.sealed().iter().skip(1) {
+        for delta in chain.sealed().iter().skip(1).rev() {
             link_once(&from.join(&delta.name), &self.dir.join(&delta.name))?;
         }
+        link_once(&from.join(writer), &self.dir.join(sealed))?;
         self.chain(sealed)
     }
 
@@ -164,10 +169,10 @@ impl Pin {
         &self.dir
     }
 
-    /// Links each sealed delta of the chain `head` heads in `from` into the pin.
+    /// Links each sealed delta of the chain `head` heads in `from` into the pin, oldest first.
     pub fn link_chain(&self, from: &Path, head: &str) -> Result<DiskChain> {
         let chain = DiskChain::from_head(from, head)?;
-        for sealed in chain.sealed() {
+        for sealed in chain.sealed().iter().rev() {
             link_once(&from.join(&sealed.name), &self.dir.join(&sealed.name))?;
         }
         DiskChain::from_head(&self.dir, head)
@@ -255,7 +260,8 @@ impl Pin {
 
 /// Lays out a start of drive `drive` from the chain `head` heads in `hold`, the hold of a
 /// checkpoint or of a disk version: links each sealed delta and the chain's index into the VM's
-/// directory, names the base, and creates a writer over the head. Merges nothing; refuses a hold
+/// directory, names the base, and creates a writer over the head. Merges nothing, and writes
+/// nothing in the hold but an index that is missing or names other files; refuses a hold
 /// deeper than [`LAY_OUT_MOST`].
 pub fn lay_out(
     hold: &Hold,
@@ -275,8 +281,11 @@ pub fn lay_out(
     for sealed in chain.sealed() {
         link_once(&hold.dir().join(&sealed.name), &vm.file(&sealed.name))?;
     }
-    let index = index_name(head);
-    if hold.dir().join(&index).exists() {
+    // An engine opens the index of its writer's parent or fails: one that a stop kept from
+    // being written, or that names other files, is built again in the hold first.
+    if !chain.sealed().is_empty() {
+        ensure_index(&chain)?;
+        let index = index_name(head);
         link_once(&hold.dir().join(&index), &vm.file(&index))?;
     }
     let (kind, base_parent) = chain.base();

@@ -49,6 +49,11 @@ fn trusted(name: &[u8], value: &[u8]) -> (u8, Vec<u8>, Vec<u8>) {
     (4, name.to_vec(), value.to_vec())
 }
 
+/// A metadata copy of a file of `len` bytes: overlayfs gives it that size and no data.
+fn metacopy(len: usize) -> Entry {
+    TinyExt4::file(&vec![0; len], vec![trusted(b"overlay.metacopy", b"")])
+}
+
 /// A sandbox's disk over the version: a new file, a whiteout of `/keep`, `/old` made opaque
 /// with one new entry, `/bin/tool` chmodded (a metadata copy), `/renamed` a redirect of
 /// `/moved`, a hard link, and a direct subtree.
@@ -73,7 +78,7 @@ fn sandbox_disk() -> Vec<u8> {
     );
     disk.add(old, b"c", TinyExt4::file(b"c", Vec::new()));
     let bin = disk.add(upper, b"bin", TinyExt4::dir(0o755, Vec::new()));
-    let mut tool = TinyExt4::file(b"", vec![trusted(b"overlay.metacopy", b"")]);
+    let mut tool = metacopy(b"#!/bin/sh\necho version\n".len());
     tool.mode = crate::tree::S_IFREG | 0o700;
     disk.add(bin, b"tool", tool);
     disk.add(
@@ -377,8 +382,11 @@ fn a_changed_file_keeps_its_other_names_when_its_own_goes() {
     let layer = changed(&version, |disk, upper, index| {
         let lib = disk.add(upper, b"lib", plain());
         disk.add(lib, b"one", TinyExt4::whiteout());
-        let copy = TinyExt4::file(b"", vec![trusted(b"overlay.metacopy", b"")]);
-        disk.add(index, &handle(&version, b"lib/one"), copy);
+        disk.add(
+            index,
+            &handle(&version, b"lib/one"),
+            metacopy(b"original".len()),
+        );
     });
     assert!(layer.values().any(|entry| entry.1 == b"original"));
 }
@@ -449,7 +457,7 @@ fn a_directory_that_moved_is_whole_wherever_the_guest_changed_it() {
         disk.add(upper, b"app", TinyExt4::whiteout());
         let srv = disk.add(upper, b"srv", redirect(b"/app"));
         let lib = disk.add(srv, b"lib", plain());
-        let mut mode = TinyExt4::file(b"", vec![trusted(b"overlay.metacopy", b"")]);
+        let mut mode = metacopy(b"a".len());
         mode.mode = crate::tree::S_IFREG | 0o600;
         disk.add(lib, b"a", mode);
         let deep = disk.add(lib, b"deep", plain());
@@ -457,7 +465,7 @@ fn a_directory_that_moved_is_whole_wherever_the_guest_changed_it() {
         disk.add(deep, b"c", TinyExt4::whiteout());
         disk.add(srv, b"bin", TinyExt4::whiteout());
         let programs = disk.add(srv, b"programs", redirect(b"bin"));
-        let mut stopped = TinyExt4::file(b"", vec![trusted(b"overlay.metacopy", b"")]);
+        let mut stopped = metacopy(b"stop".len());
         stopped.xattrs.push(trusted(b"overlay.redirect", b"stop"));
         disk.add(programs, b"halt", stopped);
         disk.add(programs, b"stop", TinyExt4::whiteout());
@@ -580,6 +588,24 @@ fn empty_disk(inodes: u32) -> (TinyExt4, u32, u32) {
     disk.add(ROOT_INO, b"work", TinyExt4::dir(0o700, Vec::new()));
     let direct = disk.add(ROOT_INO, b"direct", TinyExt4::dir(0o755, Vec::new()));
     (disk, upper, direct)
+}
+
+#[test]
+fn a_metadata_copy_of_another_size_than_the_file_it_copies_is_refused() {
+    let mut kit = Kit::new();
+    let lower = version(&mut kit);
+    let size = b"#!/bin/sh\necho version\n".len();
+    let disk = |len: usize| {
+        let mut disk = TinyExt4::new(0o755);
+        let upper = disk.add(ROOT_INO, b"upper", TinyExt4::dir(0o755, Vec::new()));
+        disk.add(ROOT_INO, b"work", TinyExt4::dir(0o700, Vec::new()));
+        let bin = disk.add(upper, b"bin", TinyExt4::dir(0o755, Vec::new()));
+        disk.add(bin, b"tool", metacopy(len));
+        disk.build()
+    };
+    assert!(encode(disk(size), &lower).is_ok());
+    let refused = encode(disk(size + 1), &lower).unwrap_err().to_string();
+    assert!(refused.contains("bin/tool"), "{refused}");
 }
 
 #[test]
