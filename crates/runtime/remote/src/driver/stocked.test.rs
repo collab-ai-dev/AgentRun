@@ -324,15 +324,53 @@ struct Life {
 
 const EIO: i32 = 5;
 
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let to = to.join(entry.file_name());
+/// The directories and files under `dir`, read whole: a directory has no bytes.
+type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+fn read_tree(dir: &Path, under: &Path, tree: &mut Tree) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let (path, name) = (entry.path(), under.join(entry.file_name()));
         // What another thread of the killed process removes meanwhile was removed before.
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => copy_dir(&entry.path(), &to),
-            _ => drop(std::fs::copy(entry.path(), to)),
+            Ok(kind) if kind.is_dir() => {
+                tree.insert(name.clone(), None);
+                read_tree(&path, &name, tree);
+            }
+            _ => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    tree.insert(name, Some(bytes));
+                }
+            }
+        }
+    }
+}
+
+/// Copies `from` as it stood at one moment. The killed process's other threads write on while
+/// it is read: one read of its files can hold a record that a thread wrote after the read passed
+/// its directory and miss the one it removed before the read came to it, which no kill ever
+/// leaves. Two reads in a row that agree are the files at one moment.
+fn copy_dir(from: &Path, to: &Path) {
+    let read = || {
+        let mut tree = Tree::new();
+        read_tree(from, Path::new(""), &mut tree);
+        tree
+    };
+    let mut tree = read();
+    for _ in 0..1_000 {
+        let again = read();
+        if again == tree {
+            break;
+        }
+        tree = again;
+    }
+    std::fs::create_dir_all(to).unwrap();
+    for (name, bytes) in tree {
+        match bytes {
+            None => std::fs::create_dir_all(to.join(name)).unwrap(),
+            Some(bytes) => std::fs::write(to.join(name), bytes).unwrap(),
         }
     }
 }

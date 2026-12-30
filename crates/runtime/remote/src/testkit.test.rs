@@ -784,6 +784,8 @@ pub(crate) mod stock {
         recovering: Mutex<BTreeSet<u64>>,
         /// What a kernel would not have survived, or a guest.
         pub(crate) faults: Mutex<Vec<String>>,
+        /// The processes that died.
+        dead: Mutex<BTreeSet<i32>>,
         /// The devices something has open, whose delete waits; those with a delete that waits.
         open: Mutex<BTreeSet<u32>>,
         deleting: Mutex<BTreeSet<u32>>,
@@ -844,6 +846,7 @@ pub(crate) mod stock {
 
         /// The process `pid` is gone: the devices it served wait for another server.
         pub(crate) fn server_died(&self, pid: i32) {
+            self.dead.lock().insert(pid);
             for info in self.devices.lock().values_mut() {
                 if info.state == UBLK_S_DEV_LIVE && info.ublksrv_pid == pid {
                     info.state = UBLK_S_DEV_QUIESCED;
@@ -1195,8 +1198,12 @@ pub(crate) mod stock {
             Ok(BlockFile::hold(block))
         }
         fn take_down(&self) -> Result<()> {
-            if self.plane.kernel.sequence(self.dev_id) != self.sequence {
-                self.plane.kernel.fault(format!(
+            let kernel = &self.plane.kernel;
+            // A thread of a killed process that a test leaves running reaches no kernel: what it
+            // finds of a device that another process has now harms nobody.
+            let is_dead = kernel.dead.lock().contains(&self.plane.pid);
+            if kernel.sequence(self.dev_id) != self.sequence && !is_dead {
+                kernel.fault(format!(
                     "the stop of device {} meets another disk",
                     self.dev_id
                 ));
