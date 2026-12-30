@@ -24,9 +24,8 @@ pub enum Fault {
     /// A capture (snapshot, checkpoint, held checkpoint) fails with this disposition, and the
     /// VM is left as that disposition says.
     CaptureFails(Disposition),
-    /// A checkpoint cannot send `SIGKILL`: the checkpoint fails `indeterminate` and the VM stays
-    /// registered, paused.
-    CheckpointSigkillFails,
+    /// The end of a VM cannot send `SIGKILL`: `indeterminate`, and the VM stays as it is.
+    SignalFails,
     /// A held VM cannot take its pages back: `not_applied`, and it does not run.
     ResumeHeldFails,
     /// A resize fails before the cap moved (`not_applied`) or after (`indeterminate`).
@@ -65,7 +64,7 @@ impl Fault {
             | Fault::AgentNeverHello => call == Call::Start,
             Fault::PauseFails { .. } => call == Call::Suspend,
             Fault::CaptureFails(_) => call == Call::Capture,
-            Fault::CheckpointSigkillFails => call == Call::Checkpoint,
+            Fault::SignalFails => call == Call::Signal,
             Fault::ResumeHeldFails => call == Call::ResumeHeld,
             Fault::ResizeFails { .. } => call == Call::Resize,
             Fault::KillSurvives => call == Call::Kill,
@@ -86,7 +85,7 @@ pub(crate) enum Call {
     Start,
     Suspend,
     Capture,
-    Checkpoint,
+    Signal,
     ResumeHeld,
     Resize,
     Kill,

@@ -57,6 +57,9 @@ pub(crate) struct ProcState {
     pub manifest: OwnerManifest,
     /// A capture of the VM was written: an image of every page is refused from then on.
     pub captured: bool,
+    /// Whether an earlier capture ran before the one that holds the VM: a VM run again stands
+    /// there once more.
+    pub captured_before: bool,
     /// The VM's rounds.
     pub rounds: SimRounds,
 }
@@ -491,6 +494,7 @@ impl SimHost {
                 vm: VmState::Unconfigured,
                 manifest: manifest(pid, start_ticks),
                 captured: false,
+                captured_before: false,
                 rounds: SimRounds::default(),
             }),
             began: Instant::now(),

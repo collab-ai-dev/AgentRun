@@ -230,6 +230,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -1847,7 +1848,6 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "agentrun-metrics",
- "agentrun-telemetry",
  "agentrun-vmm-driver",
  "agentrun-vmm-ir",
  "libc",
@@ -1947,7 +1947,6 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
- "tracing",
 ]
 
 [[package]]

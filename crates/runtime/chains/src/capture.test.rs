@@ -117,6 +117,41 @@ fn a_paused_capture_seals_in_place_and_holds_the_chain() {
 }
 
 #[test]
+fn a_pause_whose_fold_fails_keeps_its_chain_and_stands() {
+    let node = node(16);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    for cut in 0..4u64 {
+        updater
+            .engine
+            .write(cut * BLOCK, &[cut as u8 + 1; BLOCK as usize])
+            .unwrap();
+        Cut::run(&drive, &format!("c{cut}.d0.cow"), false, &mut updater).unwrap();
+    }
+    updater.engine.write(0, &[9; BLOCK as usize]).unwrap();
+    let expected = updater.read_all();
+    // A fold has no place to write: a full disk, for the capture.
+    fs::remove_dir(node.root.merging()).unwrap();
+    fs::write(node.root.merging(), b"").unwrap();
+    let failed = crate::METRICS.folds_failed();
+    let owner = node.checkpoint("p");
+    let done = capture_paused(
+        &node.root,
+        &drive,
+        "p",
+        &owner,
+        &mut updater,
+        FoldPolicy::default(),
+    )
+    .unwrap();
+    assert!(crate::METRICS.folds_failed() > failed);
+    assert!(done.folds.is_empty());
+    assert_eq!(done.chain.sealed().len(), 5);
+    assert_eq!(read_chain(&node, &done.chain), expected);
+    assert!(crate::index::index_matches(&done.chain));
+}
+
+#[test]
 fn a_missing_or_stale_parent_index_is_built_again_before_a_cut() {
     let node = node(16);
     let drive = node.drive("vm");

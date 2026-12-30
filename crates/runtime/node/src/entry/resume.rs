@@ -259,6 +259,20 @@ impl<D: Driver + 'static> Engine<D> {
         let _hot = crate::entry::HotWork::begin(core);
         // The archive is settled first, on the node.
         self.settle_archive_for_resume(&entry)?;
+        if core.mobility.goes_back(&sandbox) {
+            // The guest is here yet, stopped by a move that did not commit: it runs on in the VM
+            // it has, or that VM ends before another starts.
+            if restart_application {
+                self.end_held(&sandbox, mutation.operation_id);
+            } else {
+                self.go_back_again(sandbox)?;
+            }
+            let entry = live_row(core, sandbox)?;
+            if entry.state == NodeState::Running {
+                check_run(&entry, mutation.run)?;
+                return Ok(self.view(entry));
+            }
+        }
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Resume)?;
         check_run(&entry, mutation.run)?;

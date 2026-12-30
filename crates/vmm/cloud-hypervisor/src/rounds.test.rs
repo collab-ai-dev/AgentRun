@@ -141,7 +141,7 @@ fn a_file_s_set_is_its_data_runs_in_whole_pages() {
     fs::write(&data, vec![1u8; 10_000]).unwrap();
     let file = File::open(&data).unwrap();
     assert_eq!(
-        runs_of_file(&file, "test").unwrap(),
+        runs_of_file(&file, 0..u64::MAX, "test").unwrap(),
         vec![SetRun {
             offset: 0,
             length: 12_288
@@ -150,7 +150,7 @@ fn a_file_s_set_is_its_data_runs_in_whole_pages() {
     // An empty file names nothing.
     let empty = dir.path().join("empty");
     File::create(&empty).unwrap().set_len(64 << 10).unwrap();
-    let runs = runs_of_file(&File::open(&empty).unwrap(), "test").unwrap();
+    let runs = runs_of_file(&File::open(&empty).unwrap(), 0..u64::MAX, "test").unwrap();
     assert!(
         runs.is_empty()
             || runs
@@ -172,7 +172,7 @@ fn a_file_s_set_is_its_data_runs_in_whole_pages() {
     file.set_len(64 << 10).unwrap();
     file.write_all_at(&[7u8; 4], 4096).unwrap();
     file.write_all_at(&[7u8; 4096 + 10], 16_384).unwrap();
-    let runs = runs_of_file(&file, "test").unwrap();
+    let runs = runs_of_file(&file, 0..u64::MAX, "test").unwrap();
     let mut end = 0u64;
     for run in &runs {
         assert_eq!(run.offset % PAGE_BYTES, 0, "{runs:?}");

@@ -2,11 +2,11 @@
 //!
 //! - **The pause** runs as a memory pause does up to the `pausing` commit and the closing of
 //!   egress and mounts; then the guest freezes its filesystems instead of shedding memory, the
-//!   node stages the checkpoint's manifest (the VM's description, its template and the boot's
-//!   fingerprint), the driver ends the VM keeping its disks, the staged checkpoint is placed, and
-//!   the seal takes each writer sealed where it is into the checkpoint's hold. No memory is
-//!   written. The manifest is staged before the VM ends, so a crash after the end finds a
-//!   checkpoint whose manifest decodes, and recovery ends an adopted VM and seals.
+//!   driver stops the VM with each disk sealed where it is, and the node stages the checkpoint's
+//!   manifest (the VM's description, its template and the boot's fingerprint). No memory is
+//!   written. From there it is any pause: placed, retained, recorded, and only then the VM ends. A
+//!   crash after the manifest finds a checkpoint that decodes, which recovery seals; one before it
+//!   finds a stopped guest, which runs again before the pause does.
 //! - **The resume** is a boot, not a restore: a new writer over each disk's sealed chain, the
 //!   template's kernel and command line, the size the resume names (or the paused one). The
 //!   checkpoint's boot fingerprint must be the node's boot of its template now. Once the guest
@@ -39,9 +39,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::engine::{Core, LiveVm, OperationRequest, StartGuard, decode, section};
-use crate::entry::capture::{CaptureFate, Captured, fate, place, prepare_staging};
+use crate::entry::capture::{CaptureFate, fate, prepare_staging};
 use crate::entry::environment::EnvironmentView;
-use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_failed, seal_pause};
+use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_and_end, take_back};
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
@@ -348,10 +348,10 @@ fn manifest_of<D: Driver + 'static>(
     })
 }
 
-/// Step 11 of a pause of the disks alone and its seal, under the caller's lock: the manifest
-/// staged, the VM ended keeping its disks, the checkpoint placed, the writers sealed into the
-/// hold. A failure before the VM ended gives the guest back, thawed and running.
-pub(crate) fn end_keeping_disks<D: Driver + 'static>(
+/// Step 11 of a pause of the disks alone and its seal, under the caller's lock: the VM stopped with
+/// its disks sealed, the manifest staged, and from there as any pause. A failure gives the guest
+/// back, thawed and running.
+pub(crate) fn seal_disks_alone<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     pausing: &Arc<SandboxEntry>,
     checkpointing: &OperationDraft,
@@ -360,58 +360,55 @@ pub(crate) fn end_keeping_disks<D: Driver + 'static>(
     target: &GuestTarget,
 ) -> Result<Arc<SandboxEntry>> {
     let operation = run.operation.operation_id;
-    let staged = prepare_staging(&run.staging)
-        .and_then(|()| manifest_of(core, pausing, &live.vm))
-        .and_then(|manifest| {
-            manifest.write(&run.staging)?;
-            Ok(manifest)
-        });
-    let manifest = match staged {
+    let prepared =
+        prepare_staging(&run.staging).and_then(|()| manifest_of(core, pausing, &live.vm));
+    let manifest = match prepared {
         Ok(manifest) => manifest,
         Err(error) => {
             thaw(core, target, operation);
             return Err(runs_on(core, pausing, checkpointing, live, error)?);
         }
     };
-    let backend = live.backend_id;
-    let generation = live.generation;
-    // The VMM exits as the pause ends it; its layout stays until the seal took the disks.
-    let _release = core.hold_release(backend);
+    // A VMM that dies meanwhile keeps its layout until the seal took the disks.
+    let _release = core.hold_release(live.backend_id);
     kp::kp_p2(&operation);
-    if let Err(back) = core.driver.end_keeping_disks(operation, live.vm) {
-        let disposition = back.disposition();
+    if let Err(error) = core
+        .driver
+        .checkpoint_disks(operation, &live.vm, &run.staging)
+    {
+        let disposition = error.disposition();
         let error = EngineError::Driver {
-            operation: "end keeping disks",
-            source: back.error,
+            operation: "checkpoint disks",
+            source: error,
             location: snafu::location!(),
         };
-        let handle = back.vm.map(|vm| LiveVm {
-            vm,
-            backend_id: backend,
-            generation,
-        });
-        if handle.is_some() && fate(disposition) == CaptureFate::RunsOn {
+        if fate(disposition) == CaptureFate::RunsOn {
             thaw(core, target, operation);
         }
         return Err(capture_failed(
             core,
             pausing,
             checkpointing,
-            handle,
+            Some(live),
             disposition,
             error,
         )?);
     }
-    kp::kp_p3(&operation);
-    crate::entry::pause::release_servers(core, target.sandbox_id);
-    if let Err(error) = place(&run.staging, &run.directory) {
-        return Err(seal_failed(core, pausing, checkpointing, error)?);
+    // The manifest says that the checkpoint is whole: only once the disks are sealed.
+    let capture = manifest.capture(&run.staging);
+    if let Err(error) = manifest.write(&run.staging) {
+        return Err(take_back(
+            core,
+            pausing,
+            checkpointing,
+            run,
+            live,
+            &capture,
+            error,
+        )?);
     }
-    let captured = Captured {
-        capture: manifest.capture(&run.directory),
-        directory: run.directory.clone(),
-    };
-    seal_pause(core, pausing, run, &captured, Some(backend))
+    kp::kp_p3(&operation);
+    seal_and_end(core, pausing, checkpointing, run, live, capture)
 }
 
 /// The size and boot shape a cold boot of `entry` runs at, where the resume names a size other

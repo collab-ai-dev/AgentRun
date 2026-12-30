@@ -236,10 +236,10 @@ fn a_hold_deeper_than_a_restore_lays_out_is_refused() {
     let node = node(4);
     let drive = node.drive("vm");
     let mut updater = EngineUpdater::open(&drive);
-    for i in 0..=HOLD_MOST {
+    for i in 0..=LAY_OUT_MOST {
         Cut::run(&drive, &format!("c{i}.d0.cow"), false, &mut updater).unwrap();
     }
-    let head = format!("c{HOLD_MOST}.d0.cow");
+    let head = format!("c{LAY_OUT_MOST}.d0.cow");
     let hold = Hold::create(&node.root, "deep", &node.checkpoint("deep")).unwrap();
     hold.link_chain(drive.vm().path(), &head).unwrap();
     let restored = Drive::new(node.root.vm("r").unwrap(), 0, &node.run.join("r-0"));
@@ -253,6 +253,25 @@ fn a_hold_deeper_than_a_restore_lays_out_is_refused() {
         )
         .is_err()
     );
+    // One less deep, and deeper than a capture's folds leave a hold: the folds failed.
+    let head = format!("c{}.d0.cow", LAY_OUT_MOST - 1);
+    const { assert!(LAY_OUT_MOST > HOLD_MOST) };
+    let hold = Hold::create(&node.root, "unfolded", &node.checkpoint("unfolded")).unwrap();
+    hold.link_chain(drive.vm().path(), &head).unwrap();
+    ensure_index(&hold.chain(&head).unwrap()).unwrap();
+    let restored = Drive::new(node.root.vm("s").unwrap(), 0, &node.run.join("s-0"));
+    lay_out(
+        &hold,
+        &head,
+        &restored,
+        BaseSource::File(&node.base),
+        WriterOptions::default(),
+    )
+    .unwrap();
+    // The guest of that restore is captured again: there is room for a cut.
+    let mut updater = EngineUpdater::open(&restored);
+    updater.engine.write(0, &[9; BLOCK as usize]).unwrap();
+    Cut::run(&restored, "again.d0.cow", false, &mut updater).unwrap();
 }
 
 /// A hold of the chain of two cuts of `drive`, and what its disk reads.
@@ -300,7 +319,7 @@ fn a_versioned_disk_is_laid_out_at_any_place_and_a_numbered_one_at_its_own() {
     let (hold, bytes) = held_cuts(&node, &source, "v");
     // A clone has one more mount before it: the disk comes at place 4.
     let clone = Drive::new(node.root.vm("clone").unwrap(), 4, &node.run.join("clone-4"));
-    lay_out_version(
+    lay_out(
         &hold,
         "v1.cow",
         &clone,
@@ -321,7 +340,7 @@ fn a_versioned_disk_is_laid_out_at_any_place_and_a_numbered_one_at_its_own() {
     );
     let (hold, bytes) = held_cuts(&node, &numbered, "n");
     let moved = Drive::new(node.root.vm("moved").unwrap(), 2, &node.run.join("moved-2"));
-    let refused = lay_out_version(
+    let refused = lay_out(
         &hold,
         "n1.cow",
         &moved,
@@ -330,7 +349,7 @@ fn a_versioned_disk_is_laid_out_at_any_place_and_a_numbered_one_at_its_own() {
     );
     assert!(refused.is_err());
     let same = Drive::new(node.root.vm("same").unwrap(), 0, &node.run.join("same-0"));
-    lay_out_version(
+    lay_out(
         &hold,
         "n1.cow",
         &same,

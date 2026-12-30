@@ -147,6 +147,7 @@ that fails leaves the row as it was, and the next inventory pass ends it again.
 | Two operations in flight, two VMMs claiming one sandbox, or a request that does not decode | Quarantined as ambiguous |
 | A transitional row (`pausing`, `resuming`, `snapshotting`, `forking`, `rolling_back`, `killing`) with no journal | Quarantined |
 | A live VMM with a verified claim one generation behind an `ended` row, or at a paused row's generation | Ended again; the row stays; the store keeps the charge until the VMM exits |
+| A `running` row marked `runs_again` with its VMM | Adopted; its guest is given back what its capture took and runs on ([lifecycle/migration.md](../lifecycle/migration.md#rollback-on-the-source)) |
 | A `running` row with no VMM, or a paused or ended row with another live VMM | Quarantined |
 | A `running` row whose pager or immutable root base failed permanently | The VM is ended. A temporary remote restart waits for takeover; the disk's acknowledged writes remain in its local writer. |
 | A `warm` row with no VMM | Unwound |

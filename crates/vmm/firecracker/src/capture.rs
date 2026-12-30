@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_chains::names::{hold_of_checkpoint, next_writer_name, sealed_name};
+use agentrun_chains::names::{hold_of_checkpoint, sealed_name};
 use agentrun_chains::{
-    Cut, Drive, DriveUpdater, Served, Settled, VmDir, Writer, ensure_parent_index, not_taken,
+    Cut, Drive, DriveUpdater, Served, Settled, VmDir, ensure_parent_index, not_taken,
     served_by_process, settle,
 };
 use agentrun_cow::{DirtySet, DirtySlot, DriveUpdate};
@@ -52,7 +52,7 @@ use crate::rounds::{
     self, LentSet, ProcessMemory, ROUND_MEMORY_FILE, ROUND_SET_FILE, copy_runs, page_runs,
     set_of_extents,
 };
-use crate::vm::{HeldCapture, Phase, SealedDrive, VmInner, VmState};
+use crate::vm::{HeldCapture, Phase, VmInner, VmState};
 use agentrun_vmm_driver::jail::account::VmmAccount;
 
 /// The name of the writer of a layered guest's next layer, beside its base.
@@ -235,6 +235,73 @@ fn is_delta(path: &Path) -> bool {
         .and_then(|mut file| file.read_exact(&mut header))
         .is_ok()
         && agentrun_cow::DeltaHeader::decode(&header).is_ok()
+}
+
+/// Seals the writer of `drive` where it is, its guest paused. Where the run ends with the capture
+/// (`ends`), a VMM that died in its seal leaves the writer to the node: no VMM holds it, and what
+/// the capture took before is written, so the capture stands.
+fn seal_paused(
+    inner: &VmInner,
+    drive: &DeltaDrive,
+    updater: &mut dyn DriveUpdater,
+    ends: bool,
+) -> agentrun_chains::Result<String> {
+    match drive.drive.seal_in_place(updater) {
+        Err(error)
+            if ends
+                && inner
+                    .process
+                    .exit()
+                    .wait(agentrun_vmm_driver::timeouts::SEAL_EXIT_WAIT)
+                    .is_some() =>
+        {
+            tracing::warn!(
+                backend_id = %inner.backend_id,
+                drive = drive.slot.index,
+                %error,
+                "the VMM died in a pause's seal; the node seals the writer itself"
+            );
+            drive.drive.seal_unheld()
+        }
+        sealed => sealed,
+    }
+}
+
+/// Where a capture into `dir` of the VM `description` that a stop of the node cut short wrote the
+/// guest's memory, and where in that file: its own file, or the writer of the layer it was to
+/// write. None where neither is there: no capture began to write.
+fn stopped_memory(
+    description: &VmDescription,
+    dir: &Path,
+) -> agentrun_chains::Result<(Option<PathBuf>, u64)> {
+    let own = dir.join(MEMORY_FILE);
+    if own.exists() {
+        return Ok((Some(own), 0));
+    }
+    let layer = crate::driver::chain_dir(description).map(|chain| chain.join(MEMORY_WRITER));
+    match layer.filter(|layer| layer.exists()) {
+        Some(layer) => {
+            let size = agentrun_chains::chain::header_of(&layer)?.size;
+            Ok((Some(layer), agentrun_cow::delta::payload_offset(size)))
+        }
+        None => Ok((None, 0)),
+    }
+}
+
+/// Whether `file` is one of the capture into `dir`: in `dir`, or in the directory that `dir` was
+/// while the capture was staged (`.<name>.tmp` beside `<name>`), and the other way round.
+fn is_of_capture(file: &Path, dir: &Path) -> bool {
+    let Some(of) = file.parent() else {
+        return false;
+    };
+    let final_name = |dir: &Path| -> Option<PathBuf> {
+        let name = dir.file_name()?.to_str()?;
+        let staged = name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".tmp"));
+        Some(dir.with_file_name(staged.unwrap_or(name)))
+    };
+    final_name(of) == final_name(dir)
 }
 
 /// The memory file's size: the memory layout's image, else the memory ceiling.
@@ -431,6 +498,35 @@ impl FirecrackerDriver {
         backend(operation, disposition, error)
     }
 
+    /// Ends a capture that failed after the VMM had taken the guest's pages: gives them back,
+    /// moves each sealed drive on, runs the guest again (where it ran and does not run yet), and
+    /// removes the checkpoint's files. A guest that cannot have these back stays paused with its
+    /// files: `indeterminate`.
+    fn undo_failed(
+        &self,
+        inner: &VmInner,
+        state: &mut VmState,
+        taken: &HeldCapture,
+        resume: bool,
+        operation: &'static str,
+        error: FirecrackerError,
+    ) -> DriverError {
+        if let Err(undo) = self.undo_capture(inner, state, taken, operation) {
+            if inner.process.exit().status().is_some() {
+                return backend(operation, Disposition::Gone, error);
+            }
+            tracing::error!(
+                backend_id = %inner.backend_id,
+                dir = %taken.dir.display(),
+                error = %undo,
+                "a failed capture could not be taken back; the guest stays paused and its files stay"
+            );
+            return backend(operation, Disposition::Indeterminate, error);
+        }
+        let _ = delete_checkpoint(&taken.dir);
+        self.after_failed_capture(inner, resume, operation, error, Disposition::NotApplied)
+    }
+
     /// One capture of any form.
     pub(crate) fn capture(
         &self,
@@ -585,6 +681,15 @@ impl FirecrackerDriver {
                 Disposition::StillRunning,
             ));
         }
+        // What a failure from here on gives back: the VMM takes the guest's written pages into the
+        // memory file, and keeps no other record of them.
+        let taken = HeldCapture {
+            dir: request.dir.to_path_buf(),
+            memory: Some(target.file.clone()),
+            memory_offset: target.offset.unwrap_or(0),
+            stood_on: state.manifest.memory.clone(),
+            captured_before: state.captured,
+        };
         let create = ApiCall::SnapshotCreate(SnapshotCreate {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: staging.join(STATE_FILE).to_string_lossy().into_owned(),
@@ -600,8 +705,34 @@ impl FirecrackerDriver {
             .api()
             .call(&create, &[], self.config.timeouts.snapshot(image))
         {
+            // A VMM that refused the snapshot has its record of the written pages still. One whose
+            // answer was lost may have taken them: once it answers again, the snapshot has ended.
+            let lost = !error.answered();
+            let ended = lost
+                && inner
+                    .api()
+                    .call(&ApiCall::GetInstanceInfo, &[], DRIVE_SERVED_BOUND)
+                    .is_ok();
             restore_limit(self, &state);
             cleanup();
+            if ended {
+                return Err(self.undo_failed(
+                    inner,
+                    &mut state,
+                    &taken,
+                    was_running,
+                    operation,
+                    error,
+                ));
+            }
+            if lost {
+                let disposition = if inner.process.exit().status().is_some() {
+                    Disposition::Gone
+                } else {
+                    Disposition::Indeterminate
+                };
+                return Err(backend(operation, disposition, error));
+            }
             let _ = delete_checkpoint(request.dir);
             return Err(self.after_failed_capture(
                 inner,
@@ -618,7 +749,6 @@ impl FirecrackerDriver {
         // The disks, inside the same pause.
         let drives = delta_drives(inner, &description);
         let mut disks = Vec::new();
-        let mut sealed = Vec::new();
         let mut rootfs = None;
         let mut writable = Vec::new();
         for drive in &drives {
@@ -655,27 +785,7 @@ impl FirecrackerDriver {
                         .map(|cut| cut.sealed)
                 }
                 CaptureForm::Ends | CaptureForm::Held => {
-                    match drive.drive.seal_in_place(&mut updater) {
-                        // A pause whose VMM died in its seal: no VMM holds the writer, and its
-                        // snapshot is written, so the node seals the writer and the pause stands.
-                        Err(error)
-                            if form == CaptureForm::Ends
-                                && inner
-                                    .process
-                                    .exit()
-                                    .wait(agentrun_vmm_driver::timeouts::SEAL_EXIT_WAIT)
-                                    .is_some() =>
-                        {
-                            tracing::warn!(
-                                backend_id = %inner.backend_id,
-                                drive = drive.slot.index,
-                                %error,
-                                "the VMM died in a pause's seal; the node seals the writer itself"
-                            );
-                            drive.drive.seal_unheld()
-                        }
-                        sealed => sealed,
-                    }
+                    seal_paused(inner, drive, &mut updater, form == CaptureForm::Ends)
                 }
             };
             let sealed_name = match result {
@@ -688,21 +798,13 @@ impl FirecrackerDriver {
                         },
                         error,
                     );
-                    let _ = delete_checkpoint(request.dir);
-                    // A drive a seal in place already sealed is moved onto a new writer before
-                    // the guest runs again; where that fails the guest stays paused.
-                    if form != CaptureForm::Resumes
-                        && !sealed.is_empty()
-                        && self.move_drives_on(inner, &sealed, operation).is_err()
-                    {
-                        return Err(backend(operation, Disposition::Indeterminate, error));
-                    }
-                    return Err(self.after_failed_capture(
+                    return Err(self.undo_failed(
                         inner,
+                        &mut state,
+                        &taken,
                         was_running,
                         operation,
                         error,
-                        Disposition::NotApplied,
                     ));
                 }
             };
@@ -736,11 +838,6 @@ impl FirecrackerDriver {
                     node_local: None,
                 });
             }
-            sealed.push(SealedDrive {
-                index: drive.slot.index,
-                chain_dir: drive.chain_dir(),
-                writer: sealed_name,
-            });
             disks.push(CapturedDisk {
                 drive: drive.slot.index,
                 fate: form.disks(),
@@ -786,6 +883,19 @@ impl FirecrackerDriver {
             .map(|slot| Scratch { index: slot.index, fate: ScratchFate::Kept })
             .collect();
         let state_size = fs::metadata(&state_file).map(|m| m.len()).unwrap_or(0);
+        let saved_spec = match CheckpointManifest::spec_of(&description) {
+            Ok(spec) => spec,
+            Err(error) => {
+                return Err(self.undo_failed(
+                    inner,
+                    &mut state,
+                    &taken,
+                    was_running && !form.guest_runs_after(),
+                    operation,
+                    error,
+                ));
+            }
+        };
         let manifest = CheckpointManifest {
             schema_version: SCHEMA_VERSION,
             backend: BACKEND.into(),
@@ -819,14 +929,20 @@ impl FirecrackerDriver {
             writable_rootfs: rootfs,
             writable_disks: writable,
             scratch,
-            spec: CheckpointManifest::spec_of(&description)
-                .map_err(|error| backend(operation, Disposition::Applied, error))?,
+            spec: saved_spec,
         };
-        manifest
-            .write(request.dir)
-            .map_err(|error| backend(operation, Disposition::Applied, error))?;
-        let captured_before = std::mem::replace(&mut state.captured, true);
-        let stood_on = state.manifest.memory.clone();
+        // Without its manifest the checkpoint is none, and the guest goes on.
+        if let Err(error) = manifest.write(request.dir) {
+            return Err(self.undo_failed(
+                inner,
+                &mut state,
+                &taken,
+                was_running && !form.guest_runs_after(),
+                operation,
+                error,
+            ));
+        }
+        state.captured = true;
         if form != CaptureForm::Held {
             state.rounds = rounds::Rounds {
                 slots: state.rounds.slots.take(),
@@ -843,14 +959,7 @@ impl FirecrackerDriver {
             CaptureForm::Resumes => {}
             CaptureForm::Ends | CaptureForm::Held => {
                 state.phase = Phase::Held;
-                state.held = Some(HeldCapture {
-                    dir: request.dir.to_path_buf(),
-                    sealed,
-                    memory: target.file.clone(),
-                    memory_offset: target.offset.unwrap_or(0),
-                    stood_on,
-                    captured_before,
-                });
+                state.held = Some(taken);
             }
         }
         let mut files = vec![CapturedFile {
@@ -1079,6 +1188,75 @@ impl FirecrackerDriver {
         }
     }
 
+    /// Stops the guest and has the VMM seal each writable disk where it is, for a capture of the
+    /// disks alone into `dir`: a capture that ends, without its memory. A failure takes the seals
+    /// back and runs the guest again.
+    pub(crate) fn stop_disks(&self, inner: &VmInner, dir: &Path) -> Result<()> {
+        let operation = "checkpoint_disks";
+        let mut state = inner.state.lock();
+        if inner.process.exit().status().is_some() {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::Gone,
+                "the VMM exited",
+            ));
+        }
+        let was_running = match state.phase {
+            Phase::Running => true,
+            Phase::Suspended => false,
+            other => {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::NotApplied,
+                    format!("the VM is {other:?}"),
+                ));
+            }
+        };
+        let description = state.manifest.spec.clone();
+        self.settle_drives(inner, &description, operation)?;
+        if state.rounds.unsettled {
+            self.settle_rounds(inner, &mut state, operation)?;
+        }
+        if was_running {
+            self.pause(inner, operation)?;
+        }
+        let taken = HeldCapture {
+            dir: dir.to_path_buf(),
+            memory: None,
+            memory_offset: 0,
+            stood_on: state.manifest.memory.clone(),
+            captured_before: state.captured,
+        };
+        for drive in delta_drives(inner, &description) {
+            let mut updater = drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+                inner.process.pid(),
+            );
+            if let Err(error) = seal_paused(inner, &drive, &mut updater, true) {
+                let error = snafu::IntoError::into_error(
+                    crate::error::ChainSnafu {
+                        what: format!("seal drive {}", drive.slot.index),
+                    },
+                    error,
+                );
+                return Err(self.undo_failed(
+                    inner,
+                    &mut state,
+                    &taken,
+                    was_running,
+                    operation,
+                    error,
+                ));
+            }
+        }
+        state.phase = Phase::Held;
+        state.held = Some(taken);
+        Ok(())
+    }
+
     /// Runs a held VM again: with the guest still stopped, gives back the rounds and the
     /// capture's pages and moves each sealed drive onto a new writer; then unpauses and removes
     /// the checkpoint's files. A VM that cannot take its pages back answers `not_applied` and
@@ -1113,7 +1291,131 @@ impl FirecrackerDriver {
                 "the capture is not the one that holds the VM",
             ));
         };
-        self.give_back_journal(inner, &mut state, operation)?;
+        self.undo_capture(inner, &mut state, &held, operation)?;
+        self.resume(inner, operation)?;
+        state.phase = Phase::Running;
+        state.held = None;
+        if let Err(error) = delete_checkpoint(&held.dir) {
+            tracing::warn!(dir = %held.dir.display(), %error, "a held capture's files were not removed");
+        }
+        Ok(())
+    }
+
+    /// Runs an adopted VM again that an ended control process left in the middle of a capture into
+    /// `dir`. What the capture did is read from what it left: the pages it took are the data of
+    /// its memory file, and a drive it sealed names a sealed writer.
+    pub(crate) fn run_stopped_again(&self, inner: &VmInner, dir: &Path) -> Result<()> {
+        let operation = "resume_stopped";
+        let mut state = inner.state.lock();
+        if !matches!(state.phase, Phase::Running | Phase::Suspended) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!("the VM is {:?}", state.phase),
+            ));
+        }
+        let description = state.manifest.spec.clone();
+        self.settle_drives(inner, &description, operation)?;
+        // The capture may have raised the limit for its buffered writes.
+        if let Err(error) = self.host.set_memory_max(
+            &inner.leaf,
+            inner.memory_max.as_ref(),
+            state.memory_max_bytes,
+        ) {
+            tracing::warn!(backend_id = %inner.backend_id, %error, "memory.max was not given back after a capture");
+        }
+        let (memory, memory_offset) = stopped_memory(&description, dir).map_err(|error| {
+            chain_error(
+                operation,
+                Disposition::NotApplied,
+                "read the memory writer",
+                error,
+            )
+        })?;
+        self.take_back_lent(inner, memory.as_deref());
+        // A first capture records its image as what the guest's memory stands on.
+        let stood_on = match &state.manifest.memory {
+            MemoryState::Booted {
+                base: Some(base), ..
+            } if is_of_capture(base.as_path(), dir) => MemoryState::BOOTED,
+            memory => memory.clone(),
+        };
+        let taken = HeldCapture {
+            dir: dir.to_path_buf(),
+            memory,
+            memory_offset,
+            stood_on,
+            captured_before: false,
+        };
+        self.undo_capture(inner, &mut state, &taken, operation)?;
+        if state.phase != Phase::Running {
+            self.resume(inner, operation)?;
+            state.phase = Phase::Running;
+        }
+        if let Err(error) = delete_checkpoint(dir) {
+            tracing::warn!(dir = %dir.display(), %error, "the files of a capture that was cut short were not removed");
+        }
+        Ok(())
+    }
+
+    /// Takes back what a capture that a stop of the node cut short had lent to the VMM's account:
+    /// its directory in the chain directory, emptied, and the writer of the layer.
+    fn take_back_lent(&self, inner: &VmInner, memory: Option<&Path>) {
+        let owner = inner
+            .account
+            .as_ref()
+            .map(|account| (account.uid, account.gid));
+        let staging = inner.delta_dir.as_ref().map(|dir| dir.join(CAPTURE_DIR));
+        let taken = staging
+            .filter(|staging| staging.is_dir())
+            .map_or(Ok(()), |staging| {
+                capture_dir::take_back(&staging, owner).and_then(|()| capture_dir::clear(&staging))
+            })
+            .and_then(|()| memory.map_or(Ok(()), |memory| self.host.give(memory, None)));
+        if let Err(error) = taken {
+            tracing::warn!(backend_id = %inner.backend_id, %error, "what a capture that was cut short had lent was not taken back");
+        }
+    }
+
+    /// Takes a capture back: gives back the rounds and the pages it took, and moves each drive it
+    /// sealed onto a new writer. A failure leaves the guest as it stands.
+    fn undo_capture(
+        &self,
+        inner: &VmInner,
+        state: &mut VmState,
+        held: &HeldCapture,
+        operation: &'static str,
+    ) -> Result<()> {
+        self.give_back_journal(inner, state, operation)?;
+        self.give_back_taken(inner, state, held, operation)?;
+        self.move_drives_on(inner, &state.manifest.spec, &held.dir, operation)?;
+        // Every page the capture took is the guest's written page again and the capture's files
+        // go: the memory stands where it stood, so a booted guest's next capture is its first
+        // once more. Recorded before the guest runs.
+        if state.manifest.memory != held.stood_on {
+            let stood_on = held.stood_on.clone();
+            self.update_manifest(inner, state, |m| m.memory = stood_on)?;
+        }
+        state.captured = held.captured_before;
+        Ok(())
+    }
+
+    /// Gives the pages of a capture's memory file back to the VMM's record of written pages. A
+    /// VM that keeps no such record finds them at its next capture itself.
+    fn give_back_taken(
+        &self,
+        inner: &VmInner,
+        state: &VmState,
+        held: &HeldCapture,
+        operation: &'static str,
+    ) -> Result<()> {
+        let Some(memory) = held
+            .memory
+            .as_ref()
+            .filter(|_| state.manifest.track_dirty_pages == Some(true))
+        else {
+            return Ok(());
+        };
         let description = state.manifest.spec.clone();
         let image = image_bytes(&description);
         // Without a layout the capture's pages cannot be named to the VMM, and a guest run
@@ -1129,7 +1431,7 @@ impl FirecrackerDriver {
             .slots
             .clone()
             .unwrap_or_else(|| (4096, layout_slots(&layout)));
-        let extents = file_extents(&held.memory, held.memory_offset, image).map_err(|error| {
+        let extents = file_extents(memory, held.memory_offset, image).map_err(|error| {
             host_error(
                 operation,
                 Disposition::NotApplied,
@@ -1151,118 +1453,38 @@ impl FirecrackerDriver {
             &bytes,
             self.config.timeouts.snapshot(image),
             operation,
-        )?;
-        self.move_drives_on(inner, &held.sealed, operation)?;
-        // Every page the capture took is the guest's written page again and the capture's files
-        // go below: the memory stands where it stood, so a booted guest's next capture is its
-        // first once more. Recorded before the guest runs.
-        if state.manifest.memory != held.stood_on {
-            let stood_on = held.stood_on.clone();
-            self.update_manifest(inner, &mut state, |m| m.memory = stood_on)?;
-        }
-        state.captured = held.captured_before;
-        self.resume(inner, operation)?;
-        state.phase = Phase::Running;
-        state.held = None;
-        if let Err(error) = delete_checkpoint(&held.dir) {
-            tracing::warn!(dir = %held.dir.display(), %error, "a held capture's files were not removed");
-        }
-        Ok(())
+        )
     }
 
-    /// Moves each drive onto a new writer made over the writer a capture sealed, so the guest
-    /// never writes a sealed delta.
+    /// Moves each drive of `description` that the capture into `dir` sealed onto a new writer over
+    /// the sealed one, so that the guest never writes a sealed delta. A drive it did not reach
+    /// stays.
     fn move_drives_on(
         &self,
         inner: &VmInner,
-        sealed: &[SealedDrive],
+        description: &VmDescription,
+        dir: &Path,
         operation: &'static str,
     ) -> Result<()> {
-        for drive in sealed {
-            let index = u32::try_from(drive.index).unwrap_or(u32::MAX);
-            let child = next_writer_name(&drive.chain_dir, index);
-            Writer::create_child(&drive.chain_dir, &child, &drive.writer, true).map_err(
-                |error| {
-                    chain_error(
-                        operation,
-                        Disposition::NotApplied,
-                        "make a writer over a sealed one",
-                        error,
-                    )
-                },
-            )?;
-            let chain = Drive::new(
-                VmDir::at(&drive.chain_dir),
-                index,
-                &inner.run_dir.path().join(plan::drive_link(drive.index)),
+        let hold = hold_of_checkpoint(dir).unwrap_or_else(|| inner.backend_id.to_string());
+        for drive in delta_drives(inner, description) {
+            let mut updater = drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+                inner.process.pid(),
             );
-            let child_path = drive.chain_dir.join(&child);
-            self.host
-                .give(&child_path, inner.account.as_ref())
-                .map_err(|error| {
-                    host_error(
-                        operation,
-                        Disposition::NotApplied,
-                        "give a new writer to the VMM",
-                        error,
-                    )
-                })?;
-            let call = ApiCall::PatchDrive(DrivePatch {
-                drive_id: format!("d{}", drive.index),
-                path_on_host: Some(child_path.to_string_lossy().into_owned()),
-                rate_limiter: None,
-            });
-            inner
-                .api()
-                .call(&call, &[], self.config.timeouts.control)
-                .map_err(|error| backend(operation, Disposition::Indeterminate, error))?;
-            chain.point_at(&child).map_err(|error| {
+            Cut::move_on(&drive.drive, &hold, &mut updater).map_err(|error| {
                 chain_error(
                     operation,
-                    Disposition::Indeterminate,
-                    "point the drive's link",
+                    Disposition::NotApplied,
+                    "move a drive off its sealed writer",
                     error,
                 )
             })?;
         }
         Ok(())
-    }
-
-    /// Moves a checkpointed VMM whose `SIGKILL` could not be sent off each writer the snapshot
-    /// sealed.
-    pub(crate) fn move_off_sealed(&self, inner: &VmInner) -> Result<()> {
-        let sealed = inner
-            .state
-            .lock()
-            .held
-            .as_ref()
-            .map(|held| held.sealed.clone())
-            .unwrap_or_default();
-        self.move_drives_on(inner, &sealed, "checkpoint")
-    }
-
-    /// Waits for a checkpointed VMM's exit off the caller's thread: an error every 30 s while it
-    /// lives, then its run directory goes and its leaf is retired.
-    pub(crate) fn watch_checkpointed(&self, inner: Arc<VmInner>) {
-        self.release_counters(&inner);
-        let host = Arc::clone(&self.host);
-        let spawned = std::thread::Builder::new()
-            .name("fc-checkpointed".into())
-            .spawn(move || {
-                let exit = inner.process.exit();
-                while exit.wait(crate::driver::SURVIVOR_LOG_EVERY).is_none() {
-                    tracing::error!(backend_id = %inner.backend_id, "the VMM is alive after its checkpoint's SIGKILL");
-                }
-                if inner.release_once() {
-                    if let Err(error) = inner.run_dir.remove() {
-                        tracing::warn!(backend_id = %inner.backend_id, %error, "a run directory was not removed");
-                    }
-                    host.retire(inner.leaf.clone(), true);
-                }
-            });
-        if let Err(error) = spawned {
-            tracing::error!(%error, "a checkpointed VMM's exit is not watched");
-        }
     }
 
     /// Settles, on each writable chain of the VM, a move to a new writer that a stop of the node

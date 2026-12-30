@@ -18,6 +18,9 @@ pub struct ChainMetrics {
     /// give: it went on with its old list, so the cut brought its chain nearer to the limit and
     /// a fold freed nothing.
     drive_rebases_missed_total: Counter,
+    /// Folds of a capture that failed: its checkpoint keeps the chain as it was, deeper and with
+    /// more bytes than the fold would have left it.
+    chain_folds_failed_total: Counter,
 }
 
 impl std::fmt::Debug for ChainMetrics {
@@ -42,6 +45,16 @@ impl ChainMetrics {
     /// Counts an open move of a drive that could not be settled.
     pub(crate) fn move_unsettled(&self) {
         self.drive_moves_unsettled_total.inc();
+    }
+
+    /// Counts a fold of a capture that failed.
+    pub(crate) fn fold_failed(&self) {
+        self.chain_folds_failed_total.inc();
+    }
+
+    /// The folds of captures that failed since the process started.
+    pub fn folds_failed(&self) -> u64 {
+        self.chain_folds_failed_total.value()
     }
 
     /// Counts a cut whose engine did not take the files that the chain's names give. Only Linux

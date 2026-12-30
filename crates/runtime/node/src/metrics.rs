@@ -672,6 +672,9 @@ pub struct EngineMetrics {
     /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
     /// in time, or had no answer.
     pub capture_steps_unfinished_total: Counter,
+    /// Pauses whose checkpoint was not recorded: their guests were given their pages and disks
+    /// back.
+    pub pauses_taken_back_total: Counter,
     /// Own pauses that failed and wait for a retry.
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.

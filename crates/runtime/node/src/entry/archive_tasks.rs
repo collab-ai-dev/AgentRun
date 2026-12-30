@@ -108,11 +108,17 @@ impl<D: Driver + 'static> Engine<D> {
             }
             return REST;
         };
-        let rows = (named.into_iter().map(|row| (row, true)))
-            .chain(due.into_iter().map(|row| (row, false)));
-        for (row, is_named) in rows {
-            let sandbox = row.sandbox_id;
-            match tasks.claim(sandbox, row.class, threads(row.class), is_named) {
+        let back = core.mobility.going_back().into_iter();
+        let work = (named
+            .into_iter()
+            .map(|row| (row.sandbox_id, row.class, true)))
+        .chain(back.map(|sandbox| (sandbox, ArchiveClass::Handoff, false)))
+        .chain(
+            due.into_iter()
+                .map(|row| (row.sandbox_id, row.class, false)),
+        );
+        for (sandbox, class, is_named) in work {
+            match tasks.claim(sandbox, class, threads(class), is_named) {
                 Claimed::Taken => {}
                 Claimed::Stepping => continue,
                 Claimed::Later => {
@@ -161,13 +167,19 @@ impl<D: Driver + 'static> Engine<D> {
             again: false,
             rest: Some(REST),
         };
-        let driven = {
+        let (went, driven) = {
             let Some(_lock) = core.locks.acquire_within(sandbox, LOCK_WAIT) else {
                 return;
             };
-            self.drive_archive(&sandbox, &mut ArchiveReport::default())
+            (
+                self.go_back_again(sandbox),
+                self.drive_archive(&sandbox, &mut ArchiveReport::default()),
+            )
         };
+        let waits = went.is_err();
+        self.went_back(sandbox, went);
         match driven {
+            Ok(Driven::Rests) if waits => {}
             Ok(Driven::Rests) => step.rest = None,
             Ok(Driven::Again) => (step.again, step.rest) = (true, None),
             Ok(Driven::Paced) => {}

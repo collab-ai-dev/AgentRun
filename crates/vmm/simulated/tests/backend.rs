@@ -496,7 +496,8 @@ fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses
     // A restored guest never captures an image.
     let vm = create(&node, &node.backend, &description).unwrap();
     let dir = node.capture_dir("r1");
-    node.backend.checkpoint(op(), vm, capture(&dir)).unwrap();
+    node.backend.checkpoint(op(), &vm, capture(&dir)).unwrap();
+    node.backend.kill(op(), vm).unwrap();
     let restored = restore(&node, &description, &dir).unwrap();
     node.backend.reconnect_io(op(), &restored).unwrap();
     node.backend.resume_restored(op(), &restored).unwrap();
@@ -509,7 +510,7 @@ fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses
 }
 
 #[test]
-fn a_checkpoint_ends_the_vm_and_a_restore_brings_it_back_with_its_seed() {
+fn a_checkpoint_stops_the_vm_and_a_restore_brings_it_back_with_its_seed() {
     let node = node();
     let description = node.description(linux_spec("/srv/x").unwrap());
     let vm = create(&node, &node.backend, &description).unwrap();
@@ -522,9 +523,10 @@ fn a_checkpoint_ends_the_vm_and_a_restore_brings_it_back_with_its_seed() {
         matches!(agent.recv(), Some(GuestFrame::Ready(ready)) if ready.restored.as_deref() == Some("boot-id"))
     );
     let dir = node.capture_dir("c");
-    let checkpointed = node.backend.checkpoint(op(), vm, capture(&dir)).unwrap();
-    assert_eq!(checkpointed.exit.status(), Some(ExitStatus::KILLED));
-    assert_eq!(checkpointed.capture.disks[0].fate, DiskFate::SealedInPlace);
+    let captured = node.backend.checkpoint(op(), &vm, capture(&dir)).unwrap();
+    assert_eq!(captured.disks[0].fate, DiskFate::SealedInPlace);
+    assert_eq!(vm.state(), VmState::Held, "the caller ends the VM");
+    node.backend.kill(op(), vm).unwrap();
     assert_eq!(run_dirs(&node), 0);
     assert!(agent.recv().is_none(), "the old guest's connections ended");
 
@@ -557,7 +559,8 @@ fn a_restore_refuses_what_it_cannot_read() {
     let description = node.description(linux_spec("/srv/x").unwrap());
     let vm = create(&node, &node.backend, &description).unwrap();
     let dir = node.capture_dir("r");
-    node.backend.checkpoint(op(), vm, capture(&dir)).unwrap();
+    node.backend.checkpoint(op(), &vm, capture(&dir)).unwrap();
+    node.backend.kill(op(), vm).unwrap();
 
     let resizable = node.description(resizable_spec("/srv/x").unwrap());
     let error = restore(&node, &resizable, &dir).unwrap_err();
@@ -648,7 +651,7 @@ fn a_capture_failure_leaves_the_vm_as_its_disposition_says() {
 }
 
 #[test]
-fn a_failed_checkpoint_gives_the_handle_back_unless_the_vm_is_gone() {
+fn a_failed_checkpoint_leaves_the_vm_as_its_disposition_says() {
     let node = node();
     let description = node.description(linux_spec("/srv/x").unwrap());
 
@@ -657,39 +660,37 @@ fn a_failed_checkpoint_gives_the_handle_back_unless_the_vm_is_gone() {
         vm.backend_id(),
         Fault::CaptureFails(Disposition::StillRunning),
     );
-    let back = node
+    let error = node
         .backend
-        .checkpoint(op(), vm, capture(&node.capture_dir("1")))
+        .checkpoint(op(), &vm, capture(&node.capture_dir("1")))
         .unwrap_err();
-    assert_eq!(back.disposition(), Disposition::StillRunning);
-    let vm = back.vm.unwrap();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
     assert_eq!(vm.state(), VmState::Running);
 
-    node.host
-        .inject_for(vm.backend_id(), Fault::CheckpointSigkillFails);
-    let back = node
-        .backend
-        .checkpoint(op(), vm, capture(&node.capture_dir("2")))
-        .unwrap_err();
-    assert_eq!(back.disposition(), Disposition::Indeterminate);
-    let vm = back.vm.unwrap();
+    // A signal that cannot be sent leaves the VM paused, its checkpoint whole.
+    let dir = node.capture_dir("2");
+    node.backend.checkpoint(op(), &vm, capture(&dir)).unwrap();
+    node.host.inject_for(vm.backend_id(), Fault::SignalFails);
+    let error = node.backend.end(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
     assert_eq!(vm.state(), VmState::Held, "nothing runs the guest again");
+    assert!(dir.join(CHECKPOINT_FILE).exists());
     node.backend.kill(op(), vm).unwrap();
 
     let vm = create(&node, &node.backend, &description).unwrap();
     node.host
         .inject_for(vm.backend_id(), Fault::CaptureFails(Disposition::Gone));
-    let back = node
+    let error = node
         .backend
-        .checkpoint(op(), vm, capture(&node.capture_dir("3")))
+        .checkpoint(op(), &vm, capture(&node.capture_dir("3")))
         .unwrap_err();
-    assert_eq!(back.disposition(), Disposition::Gone);
-    assert!(back.vm.is_none());
+    assert_eq!(error.disposition(), Disposition::Gone);
+    node.backend.kill(op(), vm).unwrap();
     assert_eq!(run_dirs(&node), 0);
 }
 
 #[test]
-fn a_checkpoint_whose_vmm_survives_its_sigkill_stands() {
+fn a_checkpoint_that_is_taken_back_runs_the_guest_and_can_be_taken_again() {
     let node = node();
     let vm = create(
         &node,
@@ -697,20 +698,22 @@ fn a_checkpoint_whose_vmm_survives_its_sigkill_stands() {
         &node.description(linux_spec("/srv/x").unwrap()),
     )
     .unwrap();
-    let id = vm.backend_id();
-    node.host.inject_for(id, Fault::KillSurvives);
-    let checkpointed = node
-        .backend
-        .checkpoint(op(), vm, capture(&node.capture_dir("s")))
-        .unwrap();
-    assert_eq!(
-        checkpointed.exit.status(),
-        None,
-        "the launch stays reserved"
-    );
-    assert_eq!(node.host.live(), [id]);
-    assert!(node.host.crash(id));
-    assert!(checkpointed.exit.wait(Duration::from_secs(1)).is_some());
+    let dir = node.capture_dir("b");
+    let taken = node.backend.checkpoint(op(), &vm, capture(&dir)).unwrap();
+    assert_eq!(vm.state(), VmState::Held);
+    node.backend.resume_held(op(), &vm, &taken).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(!dir.join(CHECKPOINT_FILE).exists());
+    // Its memory stands where it stood: its next capture is its first again.
+    node.backend.checkpoint(op(), &vm, capture(&dir)).unwrap();
+
+    // The same for whoever finds the VM stopped and does not know what stopped it.
+    node.backend.resume_stopped(op(), &vm, &dir).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(!dir.join(CHECKPOINT_FILE).exists());
+    assert!(answers(&vm));
+    node.backend.resume_stopped(op(), &vm, &dir).unwrap();
+    node.backend.kill(op(), vm).unwrap();
 }
 
 #[test]
@@ -1039,12 +1042,15 @@ fn optional_operations_keep_their_defaults() {
         assert_eq!(error.disposition(), Disposition::NotApplied);
         assert!(error.to_string().contains("unsupported"), "{error}");
     }
-    // A pause of the disk alone ends the VM; its disks are the node's.
+    // A pause of the disk alone stops the VM; its disks are the node's.
     assert_eq!(
         node.backend.vm_description(&vm).unwrap().spec().size,
         node.description(linux_spec("/srv/x").unwrap()).spec().size
     );
-    let ended = node.backend.end_keeping_disks(op(), vm).unwrap();
+    let dir = node.capture_dir("disks");
+    node.backend.checkpoint_disks(op(), &vm, &dir).unwrap();
+    assert_eq!(vm.state(), VmState::Held);
+    let ended = node.backend.kill(op(), vm).unwrap();
     assert!(!ended.already_exited);
 }
 

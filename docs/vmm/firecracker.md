@@ -285,7 +285,7 @@ for buffered writes; pause; take the last round's set (`PUT /dirty-pages/harvest
 the larger of 120 s and the memory at 64 MiB/s; a full dump is always refused); read the given-back pages from
 `/proc/<pid>/maps` (a page the VMM maps from the base or from a layer its restore lent is not given back, and a VM whose lent
 layers the driver does not know, one it adopted, gives none back); `PATCH /drives/<id>` sealing each writable drive, then naming its child where the guest runs on;
-`PUT /written-pages {source: dirty_log}` where it applies; resume (a held capture stays paused); restore `memory.max`. A resize
+`PUT /written-pages {source: dirty_log}` where it applies; resume (a capture that ends or holds stays paused: the node ends the VM, or runs it again off its seals); restore `memory.max`. A resize
 raises `memory.max`, writes `cpu.max` and the weight, `PATCH /hotplug/memory {requested_size_mib}` (the size less the boot
 memory), polls `GET /hotplug/memory` for `plugged_size_mib` every 5 ms, waits out a shrink, patches the limiters and lowers
 `memory.max`. Firecracker hot-plugs no filesystem (`unsupported`). An end is `SIGKILL` answered at once; a kill waits at most

@@ -6,18 +6,24 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::DriveUpdate;
-use agentrun_cow::delta::ParentKind;
+use agentrun_cow::delta::{MAX_LAYERS, ParentKind};
 use agentrun_error::BoxError;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 
 use crate::chain::{DiskChain, header_of};
-use crate::error::{IoSnafu, NotSealedSnafu, RefusedSnafu, Result, UnsettledSnafu, UpdateSnafu};
+use crate::error::{
+    ChainFullSnafu, IoSnafu, NotSealedSnafu, RefusedSnafu, Result, UnsettledSnafu, UpdateSnafu,
+};
 use crate::names::{
     VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, fold_name, index_name,
-    is_writer_of, newest_writer_name, next_writer_name, writer_name,
+    is_writer_of, newest_writer_name, next_writer_name, sealed_name, writer_name,
 };
 use crate::root::{VmDir, link_once, make_read_only, point_symlink, remove_name};
 use crate::writer::{Writer, WriterOptions, is_sealed};
+
+/// The most times one capture's drives are moved on: a capture is taken again only after a stop
+/// of the node.
+const MOST_ATTEMPTS: u32 = 64;
 
 /// What a drive update reaches: the VMM that serves the drive (its API in production, an
 /// engine in a test).
@@ -268,6 +274,17 @@ impl Cut {
             .context(RefusedSnafu {
                 reason: "the drive's chain has no writer",
             })?;
+        Self::stand_child(drive, writer, sealed, rebase)
+    }
+
+    /// Links `writer` under `sealed`, creates a child over that name, and points the drive's
+    /// symlink at it.
+    fn stand_child(
+        drive: &Drive,
+        writer: String,
+        sealed: &str,
+        rebase: bool,
+    ) -> Result<PendingCut> {
         let vm = drive.vm();
         link_once(&vm.file(&writer), &vm.file(sealed))?;
         let child = next_writer_name(vm.path(), drive.index());
@@ -337,6 +354,40 @@ impl Cut {
     ) -> Result<Cut> {
         let pending = Self::prepare(drive, sealed, rebase)?;
         Self::send(drive, &pending, updater)
+    }
+
+    /// Moves the drive of a paused guest that runs on off a writer that a capture sealed, to a
+    /// new writer over it: an engine takes no write after a seal. The sealed file gets a name of
+    /// its own first, as a cut's has one: under a writer's name in the holds of later captures
+    /// it would stand where a restore makes the writer of its VM. The name counts attempts from
+    /// one, because `hold` itself keeps the name with none for its own capture, which may be
+    /// taken again. Answers none for a drive whose writer is open: the capture did not reach it.
+    pub fn move_on(
+        drive: &Drive,
+        hold: &str,
+        updater: &mut dyn DriveUpdater,
+    ) -> Result<Option<Cut>> {
+        let vm = drive.vm();
+        let writer = drive.writer_name()?;
+        let path = vm.file(&writer);
+        if !is_sealed(&path)? {
+            return Ok(None);
+        }
+        let sealed = DiskChain::from_head(vm.path(), &writer)?.sealed().len();
+        ensure!(sealed < MAX_LAYERS, ChainFullSnafu { sealed });
+        let inode = inode_of(&path);
+        let name = (1..=MOST_ATTEMPTS)
+            .map(|attempt| sealed_name(hold, drive.index(), Some(attempt)))
+            .find(|name| {
+                let taken = inode_of(&vm.file(name));
+                taken.is_none() || taken == inode
+            })
+            .context(RefusedSnafu {
+                reason: "every name of the capture's sealed writer is taken",
+            })?;
+        check_name(&name)?;
+        let pending = Self::stand_child(drive, writer, &name, true)?;
+        Self::send(drive, &pending, updater).map(Some)
     }
 
     /// Points the drive back at the writer and removes the child and the sealed name.

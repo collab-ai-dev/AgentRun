@@ -93,7 +93,7 @@ fn a_pause_of_the_disks_alone_seals_them_and_a_cold_boot_resumes_over_them() {
     assert_eq!(snapshot.memory_form, FILESYSTEM_ONLY);
     assert!(snapshot.disk_chain.is_some(), "the seal held no disk");
     let calls = node.host.calls();
-    assert!(calls.contains(&"end_keeping_disks"), "{calls:?}");
+    assert!(calls.contains(&"checkpoint_disks"), "{calls:?}");
     assert!(!calls.contains(&"checkpoint"), "{calls:?}");
     assert_eq!(node.guest.script.lock().freezes, vec![(id, true)]);
     // The checkpoint holds its manifest and each disk's base, and no memory.

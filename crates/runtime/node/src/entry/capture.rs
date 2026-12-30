@@ -212,6 +212,24 @@ pub(crate) fn record_checkpoint_with<D: Driver + 'static>(
     Ok(guard)
 }
 
+/// Takes the manifest out of a checkpoint whose guest is to run again. Without it no start of the
+/// node takes the checkpoint for a whole one: its memory would go with disks that the guest wrote
+/// after it. Its other files stay until the guest runs.
+pub(crate) fn unmake_checkpoint<D: Driver + 'static>(core: &Core<D>, directory: &Path) {
+    let files = [
+        core.driver.checkpoint_manifest_file(),
+        Some(crate::entry::disk_pause::DISK_CHECKPOINT_FILE),
+    ];
+    for file in files.into_iter().flatten() {
+        match fs::remove_file(directory.join(file)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!(directory = %directory.display(), file, %error, "a checkpoint that is taken back keeps its manifest");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Removes a checkpoint's files: its backend's, then its directory.
 pub(crate) fn remove_checkpoint<D: Driver + 'static>(
     core: &Core<D>,

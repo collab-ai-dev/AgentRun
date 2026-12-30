@@ -140,8 +140,9 @@ reported as worth asking again. Any other failure is ambiguous, and retryable be
 can settle it.
 
 A seal whose preparation fails after the capture succeeded: an online capture's sandbox runs on and
-the operation ends `failed`; a pause's run ends, because its VMM is gone and no checkpoint can be
-named; a running handoff's held VM runs again.
+the operation ends `failed`; a pause and a running handoff's stop take their checkpoint back, and the guest
+runs on, because the VMM is ended only after the checkpoint is recorded. A guest that cannot be given back
+stays paused with its files and its row is `quarantined`.
 
 A capture that succeeded is settled by what failed after it. A failure to read the pager's record of what the guest read
 costs only the hint: the checkpoint is sealed without it. A failure of the source's `after_restore` hook is reported, and the

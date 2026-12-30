@@ -232,8 +232,8 @@ own boot of the template" and calls a checkpoint sealed on disk when "the manife
 no VMM to write a manifest, and no page defines the fingerprint. **Reading taken**: the node writes the manifest itself,
 `disk-checkpoint.json` (mode 0400) in the checkpoint directory: the VM's description at the pause (from the driver, else the VM's owner
 manifest), the template reference, and the fingerprint, a SHA-256 of the template's kernel, command line, guest runtime, agent wire and
-network profile. It is staged before the driver ends the VM, so a crash after the end finds a checkpoint whose manifest decodes and
-recovery seals it (ending an adopted VM first), as it does a memory checkpoint. A resume whose fingerprint differs from the node's boot of
+network profile. It is written once the guest is paused and its writers are sealed, and before the VM is ended, so a manifest
+that decodes always stands beside whole disks: recovery retains and records it, then ends an adopted VM, as it does for a memory checkpoint. A resume whose fingerprint differs from the node's boot of
 the template now is refused `artifact_unavailable` and the row stays paused. The disks' bases are linked as `drive-<i>.img` and the
 sealed writers held as a memory pause's are; nothing of memory is written.
 
@@ -856,10 +856,10 @@ sweep probes again. Only an I/O or space failure degrades the store.
 
 ### A seal failure under a store that refuses its commit
 
-When a pause's seal cannot be prepared, the run ends, its VMM gone ([lifecycle/pause-resume.md](../lifecycle/pause-resume.md)). Where the
-store is truly degraded, the failure's own commit is refused too, and the row stays `pausing` with no VMM until a restart's inventory
-ends it. **Meanwhile**: as built. The inventory settles the row. A design answer would say whether such a row is ended in memory at
-once or waits for the inventory.
+When a pause's checkpoint cannot be retained or recorded, the guest runs on
+([lifecycle/pause-resume.md](../lifecycle/pause-resume.md)). Where the store refuses the shard commit that follows the end of the VMM, the
+row stays `pausing` with its checkpoint whole, held and recorded. **Meanwhile**: as built. A restart commits the row, and nothing the
+guest wrote is lost. A design answer would say whether the running node also tries that commit again once the store takes writes.
 
 ### A create a restart ended in `creating`
 
@@ -879,8 +879,7 @@ the seal kept its layout is read as the directory lies.
 ### A held capture refused by its rounds' record
 
 V12 (d) refuses the capture whose rounds' record names another checkpoint. **Reading taken**: this refusal is a seal failure like any
-other. The VM ends, the run ends and the migration does not commit. The guest does not run on, because the capture was taken and
-nothing names it.
+other. The checkpoint is taken back, the guest runs on where its pages and disks can be given back, and the migration does not commit.
 
 ### Flat memory images
 

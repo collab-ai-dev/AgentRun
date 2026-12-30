@@ -9,8 +9,7 @@ use super::HeldCapture;
 fn held(dir: &str) -> HeldCapture {
     HeldCapture {
         dir: PathBuf::from(dir),
-        sealed: Vec::new(),
-        memory: Path::new(dir).join("memory"),
+        memory: Some(Path::new(dir).join("memory")),
         memory_offset: 4096,
         stood_on: MemoryState::Paged {},
         captured_before: true,
@@ -33,7 +32,10 @@ fn a_staged_capture_is_found_at_its_final_name_with_its_memory_moved() {
         .placed_at(Path::new("/data/checkpoints/c1"))
         .unwrap();
     assert_eq!(placed.dir, Path::new("/data/checkpoints/c1"));
-    assert_eq!(placed.memory, Path::new("/data/checkpoints/c1/memory"));
+    assert_eq!(
+        placed.memory.as_deref(),
+        Some(Path::new("/data/checkpoints/c1/memory"))
+    );
     assert_eq!(placed.memory_offset, 4096);
 }
 

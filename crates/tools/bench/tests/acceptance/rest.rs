@@ -2998,8 +2998,8 @@ fn v04() -> Outcome {
 }
 
 /// V10 (c): a seal whose preparation fails after the capture: the node database refuses the
-/// checkpoint's record. The snapshot's sandbox runs on and its operation fails; the pause's run
-/// ends, its VMM gone.
+/// checkpoint's record. The sandbox runs on and its operation fails, for a snapshot and for a
+/// pause alike: a pause ends its VMM only once its checkpoint is recorded.
 fn v10c() -> Outcome {
     crate::real::needs_sim(
         "the scenario holds a snapshot's capture at its return while the node database refuses writes; a real node's write lock is a BEGIN IMMEDIATE transaction on its WAL-mode database, which a test can take, but no hold of a real capture at its return exists",
@@ -3051,7 +3051,8 @@ fn v10c() -> Outcome {
         "the snapshot's sandbox left {} VMMs",
         node.live_vmms()
     );
-    // The same for a pause: the seal fails after the VMM was checkpointed, so the run ends.
+    // The same for a pause: the seal fails after the VMM was checkpointed, and the guest is given
+    // back.
     let captured = node.host.hold_at("checkpoint", Edge::Return, None)?;
     let pause = {
         let client = client.clone();
@@ -3076,16 +3077,29 @@ fn v10c() -> Outcome {
         answer.is_err(),
         "a pause whose seal preparation failed answered {answer:?}"
     );
-    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
+    ensure!(
+        node.live_vmms() == 1,
+        "the pause's sandbox left {} VMMs",
+        node.live_vmms()
+    );
     node.block_on(async {
-        let ended = until_state(&client, &id, &["ended", "gone"], SETTLE).await?;
-        if let Some(record) = ended {
-            ensure!(
-                state(&record) == "ended",
-                "the pause's sandbox answers `{}`",
-                state(&record)
-            );
-        }
+        let read = client.get_sandbox(&id).await.ctx("get after the pause")?;
+        ensure!(
+            state(&read) == "running",
+            "the pause's sandbox answers `{}`",
+            state(&read)
+        );
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(
+            code == 0,
+            "the sandbox's exec after its pause answered {code}"
+        );
+        // The store takes writes again, and so does the pause.
+        client
+            .pause_sandbox(&id, &PauseRequest::default())
+            .await
+            .ctx("pause again")?;
+        until_state(&client, &id, &["paused"], SETTLE).await?;
         Ok(())
     })
 }
@@ -3587,19 +3601,17 @@ fn v12() -> Outcome {
         !on_target,
         "(d) the target runs the sandbox of a refused capture"
     );
-    // A seal that fails ends the run, its VMM gone; nothing moved.
-    match cell.block_on(client.get_sandbox(&moved)) {
-        Ok(read) => ensure!(
-            state(&read) == "ended",
-            "(d) after the refused seal the sandbox is `{}`",
-            state(&read)
-        ),
-        Err(error) => ensure!(
-            crate::steps::code_of(&error) == "gone",
-            "(d) after the refused seal a get answers {error}"
-        ),
-    }
-    Ok(())
+    // A seal that fails gives the guest back to its source; nothing moved.
+    cell.block_on(async {
+        let read = until_state(&client, &moved, &["running"], SETTLE).await?;
+        ensure!(
+            read.is_some(),
+            "(d) after the refused seal the sandbox is gone"
+        );
+        let (code, _) = exec(&client, &moved, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "(d) the guest's exec answered {code}");
+        Ok(())
+    })
 }
 
 /// A placement channel of a scheduler of the harness to a cell node: the frames it sends, and

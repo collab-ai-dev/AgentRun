@@ -14,7 +14,8 @@ use agentrun_chains::chain::ChainReader;
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, Settled, settle};
 use agentrun_chains::recovery::sweep_merging;
 use agentrun_chains::{
-    ChainError, DataDirectory, DeltaRoot, FoldPolicy, Hold, WriterOptions, lay_out,
+    ChainError, DataDirectory, DeltaRoot, FoldPolicy, Hold, LAY_OUT_MOST, METRICS, WriterOptions,
+    lay_out,
 };
 use agentrun_cow::delta::MAX_LAYERS;
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions, EngineRequest, UpdateOutcome};
@@ -115,7 +116,7 @@ fn served_by(served: &Path, file: &Path) -> Served {
 struct Stats {
     captures: u64,
     folds: u64,
-    refused_folds: u64,
+    failed_folds: u64,
     cuts: u64,
     full: u64,
     crashes: u64,
@@ -129,7 +130,7 @@ impl std::ops::AddAssign<&Stats> for Stats {
     fn add_assign(&mut self, other: &Stats) {
         self.captures += other.captures;
         self.folds += other.folds;
-        self.refused_folds += other.refused_folds;
+        self.failed_folds += other.failed_folds;
         self.cuts += other.cuts;
         self.full += other.full;
         self.crashes += other.crashes;
@@ -143,6 +144,8 @@ impl std::ops::AddAssign<&Stats> for Stats {
 struct Captured {
     hold: Hold,
     head: String,
+    /// The most sealed files its chain may have: a capture whose fold failed keeps the others.
+    most: usize,
     image: Vec<u8>,
 }
 
@@ -292,7 +295,7 @@ impl Model {
     fn check_holds(&self) {
         for captured in &self.holds {
             let chain = captured.hold.chain(&captured.head).unwrap();
-            assert!(chain.sealed().len() <= self.policy.hold_most);
+            assert!(chain.sealed().len() <= captured.most);
             let reader = ChainReader::open(&chain, &self.base).unwrap();
             let mut got = vec![0u8; reader.size() as usize];
             reader.read(0, &mut got).unwrap();
@@ -352,6 +355,7 @@ impl Model {
                 self.holds.push(Captured {
                     hold: done.hold,
                     head: done.head,
+                    most: self.policy.hold_most,
                     image: self.disk.clone(),
                 });
             }
@@ -363,12 +367,15 @@ impl Model {
         }
     }
 
-    /// A capture whose fold fails (the merging directory refuses new files): the capture fails
-    /// before its checkpoint is published, its hold goes, and the guest stays on its new writer.
+    /// A capture whose fold fails (the merging directory refuses new files) stands on the chain
+    /// as it is, up to what a restore lays out; past that it is refused and its hold goes. The
+    /// guest is on its new writer either way.
     /// The directory is moved aside and a file takes its place, so no fold can be written there
     /// whatever the test's privileges (a mode that refuses writes does not bind root).
     fn capture_with_failing_fold(&mut self) {
         self.queues();
+        let full = self.full();
+        let failed = METRICS.folds_failed();
         let name = self.name("ck");
         let owner = self.checkpoints.join(&name);
         fs::create_dir(&owner).unwrap();
@@ -395,14 +402,17 @@ impl Model {
                 self.holds.push(Captured {
                     hold: done.hold,
                     head: done.head,
+                    most: LAY_OUT_MOST,
                     image: self.disk.clone(),
                 });
             }
-            Err(_) => {
+            Err(ChainError::ChainFull { sealed, .. }) => {
+                assert!(full || sealed > LAY_OUT_MOST);
                 assert!(!self.root.holds().join(&name).exists());
-                self.stats.refused_folds += 1;
             }
+            Err(error) => panic!("{error:?}"),
         }
+        self.stats.failed_folds += METRICS.folds_failed() - failed;
     }
 
     /// The VMM dies: the writer keeps its allocations and recorded zeros.
@@ -548,7 +558,7 @@ fn check_reached(stats: &Stats) {
         "{stats:?}"
     );
     assert!(
-        stats.restores > 0 && stats.releases > 0 && stats.refused_folds > 0,
+        stats.restores > 0 && stats.releases > 0 && stats.failed_folds > 0,
         "{stats:?}"
     );
 }

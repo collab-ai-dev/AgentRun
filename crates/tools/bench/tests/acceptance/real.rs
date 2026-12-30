@@ -913,8 +913,9 @@ pub fn kill_point_of(call: &str, entry: bool) -> Option<&'static str> {
     Some(match (call, entry) {
         ("create", true) => "CR2",
         ("create", false) => "CR3",
-        ("checkpoint", true) => "P2",
-        ("checkpoint", false) => "P3",
+        // A pause of the disks alone passes the same points.
+        ("checkpoint" | "checkpoint_disks", true) => "P2",
+        ("checkpoint" | "checkpoint_disks", false) => "P3",
         // A held capture (a running handoff's) passes the pause's return point too.
         ("checkpoint_held", false) => "P3",
         ("snapshot", true) => "S1",

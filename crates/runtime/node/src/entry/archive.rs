@@ -539,6 +539,15 @@ impl<D: Driver + 'static> Engine<D> {
         if core.check_alive().is_err() || core.gate.in_inventory() {
             return report;
         }
+        for sandbox in core.mobility.going_back() {
+            let went = {
+                let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                    continue;
+                };
+                self.go_back_again(sandbox)
+            };
+            self.went_back(sandbox, went);
+        }
         let now = core.now_ms();
         let due = core.store.node().read(|view| {
             let mut due = Vec::new();
@@ -621,6 +630,17 @@ impl<D: Driver + 'static> Engine<D> {
             .map(|archive| (archive.stage, archive.record.handoff.clone())))
     }
 
+    /// The end of another try to run a held VM again, its sandbox's lock let go.
+    pub(crate) fn went_back(&self, sandbox: SandboxId, went: Result<bool>) {
+        match went {
+            Ok(true) => {
+                self.restore_after_rollback(sandbox);
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%sandbox, %error, "a held VM waits for its rollback"),
+        }
+    }
+
     /// Owes the migration of `attempt` the end of its handoff.
     pub(crate) fn tell_handoff(&self, attempt: &ArchiveAttempt, failure: HandoffFailure) {
         if let Some(handoff) = &attempt.handoff {
@@ -638,6 +658,14 @@ impl<D: Driver + 'static> Engine<D> {
         let mut archive = Archive::of(row)?;
         let now = core.now_ms();
         let entry = core.row_any(&archive.sandbox)?;
+        if entry
+            .as_ref()
+            .is_some_and(|entry| entry.state == NodeState::Pausing)
+        {
+            // The pause it is of is recorded and its row is not committed yet: it is no archive
+            // of a sandbox that ended.
+            return Ok(None);
+        }
         let Some(entry) =
             entry.filter(|entry| matches!(entry.state, NodeState::Paused | NodeState::Archiving))
         else {

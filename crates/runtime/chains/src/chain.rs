@@ -199,7 +199,7 @@ pub fn data_blocks(path: &Path, size: u64) -> Result<Vec<std::ops::Range<u64>>> 
 }
 
 /// The header of the delta at `path`.
-pub(crate) fn header_of(path: &Path) -> Result<DeltaHeader> {
+pub fn header_of(path: &Path) -> Result<DeltaHeader> {
     let file = File::open(path).context(IoSnafu {
         op: "open a delta",
         path,

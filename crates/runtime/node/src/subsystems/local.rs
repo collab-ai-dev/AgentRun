@@ -44,15 +44,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use agentrun_chains::capture::link_base_into;
+use agentrun_chains::capture::{fold_and_index, link_base_into};
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, served_by_seal};
-use agentrun_chains::index::{Owners, build_owners, write_index};
+use agentrun_chains::index::{build_owners, write_index};
 use agentrun_chains::names::{image_name, memory_fold_name, newest_writer_name, sealed_name};
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
-    ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, FoldWindow, Hold, Rebase,
-    Shards, Tie, Unplaced, VmDir, WriterOptions, ensure_parent_index, fold::fold_window,
-    fold_apart, lay_out,
+    ChainError, DataDirectory, DeltaRoot, DiskChain, FoldPolicy, FoldWindow, Hold, Rebase, Shards,
+    Tie, Unplaced, VmDir, WriterOptions, ensure_parent_index, fold::fold_window, fold_apart,
+    lay_out,
 };
 use agentrun_cow::DriveUpdate;
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
@@ -567,7 +567,7 @@ fn write_served(closure: &ServedClosure, dir: &Path) -> Result<(), BoxError> {
 /// keeps, into the checkpoint: the checkpoint's layers lie over the devices that closure
 /// serves, and a restore of it opens them again.
 fn carry_served(capture: &Capture) -> Result<(), BoxError> {
-    let Some(dir) = delta_slots(&capture.description)
+    let Some(dir) = delta_slots(&capture.description)?
         .first()
         .and_then(|slot| slot.path.parent().map(Path::to_path_buf))
     else {
@@ -780,30 +780,38 @@ struct DeltaSlot {
     data_disk: Option<usize>,
 }
 
-/// The writable delta drives of `description`: the template disk and each writable scratch
-/// disk whose file holds a delta.
-fn delta_slots(description: &VmDescription) -> Vec<DeltaSlot> {
-    description
-        .layout()
-        .drives()
-        .iter()
-        .filter(|slot| !slot.read_only)
-        .filter_map(|slot| {
-            let (root, data_disk) = match slot.role {
-                DriveRole::TemplateDisk => (true, None),
-                DriveRole::DataDisk { position } => (false, Some(position)),
-                _ => return None,
-            };
-            let path = slot.path.as_path().to_path_buf();
-            is_sealed(&path).ok()?;
-            Some(DeltaSlot {
-                index: u32::try_from(slot.index).ok()?,
-                path,
-                root,
-                data_disk,
-            })
-        })
-        .collect()
+/// The writable delta drives of `description`: the template disk and each writable data disk. A
+/// drive whose writer is gone or does not read refuses the capture: one that leaves it out would
+/// stand as a whole checkpoint, and a restore of it would find the disk empty.
+fn delta_slots(description: &VmDescription) -> Result<Vec<DeltaSlot>, BoxError> {
+    let layout = description.layout();
+    let mut slots = Vec::new();
+    for slot in layout.drives().iter().filter(|slot| !slot.read_only) {
+        let (root, data_disk) = match slot.role {
+            DriveRole::TemplateDisk => (true, None),
+            DriveRole::DataDisk { position } => (false, Some(position)),
+            _ => continue,
+        };
+        let path = slot.path.as_path().to_path_buf();
+        if let Err(error) = is_sealed(&path) {
+            return Err(boxed(EngineError::ArtifactUnavailable {
+                what: format!(
+                    "the writer {} of drive {} does not read: {error}",
+                    path.display(),
+                    slot.index
+                ),
+                location: snafu::location!(),
+            }));
+        }
+        slots.push(DeltaSlot {
+            index: u32::try_from(slot.index)
+                .map_err(|_| invalid(format!("drive {} is no drive's number", slot.index)))?,
+            path,
+            root,
+            data_disk,
+        });
+    }
+    Ok(slots)
 }
 
 /// Puts `writer` in `spec` where `slot` names its drive.
@@ -857,31 +865,6 @@ impl DriveUpdater for NodeUpdater {
     fn serves(&mut self, file: &Path) -> Served {
         served_by_seal(&self.writer, file)
     }
-}
-
-/// Folds the hold's chain `head` heads by `policy`, keeping `owners` in step, and writes the
-/// hold's index once, after the last fold.
-fn fold_and_index(
-    root: &DeltaRoot,
-    hold: &Hold,
-    head: &str,
-    mut owners: Owners,
-    policy: FoldPolicy,
-) -> agentrun_chains::Result<(DiskChain, Vec<Fold>)> {
-    let mut chain = hold.chain(head)?;
-    let levels: Vec<u8> = chain.sealed().iter().map(|s| s.level()).collect();
-    let mut folds = Vec::new();
-    for window in policy.plan(&levels) {
-        let fold = fold_window(&root.merging(), hold.dir(), &chain, window)?;
-        owners.fold(
-            u8::try_from(window.newest + 1).unwrap_or(u8::MAX),
-            u8::try_from(window.oldest + 1).unwrap_or(u8::MAX),
-        );
-        folds.push(fold);
-        chain = hold.chain(head)?;
-    }
-    write_index(hold.dir(), head, chain.size(), &chain.inodes(), &owners)?;
-    Ok((chain, folds))
 }
 
 /// The steps of one restore's layout, each the time since the one before, for its perf line.
@@ -1375,7 +1358,7 @@ impl LocalAssembly {
             let writer = if let Some(version) = begins_as {
                 began_as_version += 1;
                 let base = version.base.unwrap_or(&base);
-                agentrun_chains::hold::lay_out_version(
+                agentrun_chains::hold::lay_out(
                     version.hold,
                     version.head,
                     &drive,
@@ -2118,7 +2101,7 @@ impl LocalAssembly {
 
     fn seal_in(&self, capture: &Capture) -> Result<Option<HeldChains>, BoxError> {
         let name = hold_name(&capture.dir)?;
-        let slots = delta_slots(&capture.description);
+        let slots = delta_slots(&capture.description)?;
         let memory_writer = slots
             .first()
             .and_then(|slot| slot.path.parent())

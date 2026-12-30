@@ -37,8 +37,10 @@ use crate::engine::{
     Access, Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest, Phase,
     StartGuard, advance, applied, failed, next_generation,
 };
-use crate::entry::capture::{Captured, sealed_on_disk};
-use crate::entry::pause::{PauseRun, run_pause, seal_pause};
+use crate::entry::capture::{Captured, remove_checkpoint, sealed_on_disk, unmake_checkpoint};
+use crate::entry::pause::{
+    PauseRun, commit_pause, end_recorded, record_pause, release_servers, run_pause,
+};
 use crate::entry::resume::{OwnRestore, restore_own};
 use crate::entry::snapshot::{SnapshotRun, run_snapshot, seal_snapshot};
 use crate::entry::{end_run, ended_draft};
@@ -94,6 +96,8 @@ pub struct SettleReport {
 enum Deferred {
     Pause(Arc<SandboxEntry>, PauseRun),
     Snapshot(Arc<SandboxEntry>, SnapshotRun),
+    /// A guest that a move held stopped and that was on its way back to running.
+    GoesBack(Arc<SandboxEntry>),
     Resize(Arc<SandboxEntry>, OperationEntry),
     /// A live network policy update, settled by the kernel's evidence.
     PolicyUpdate(Arc<SandboxEntry>, OperationEntry),
@@ -372,9 +376,10 @@ impl<D: Driver + 'static> Engine<D> {
     /// Sweeps each delta root as the driver's start does: every pin and partial fold, each
     /// hold whose owner is gone, and each chain directory that no live VMM process and no live
     /// run owns. A process's directory lives while the discovery found its VMM, owned or not, or
-    /// its run directory stands; a run's `<sandbox>.g<generation>` while a discovered VMM claims
-    /// its sandbox or its row has not ended. A name of neither form is kept. Answers how many
-    /// went.
+    /// its run directory stands, or while a pause of its run is not decided; a run's
+    /// `<sandbox>.g<generation>` while a discovered VMM claims its sandbox, or while that is the
+    /// run its row is at: a paused row has none, its disks are in its checkpoint's hold. A name
+    /// of neither form is kept. Answers how many went.
     fn sweep_delta_roots(&self, found: &agentrun_vmm_driver::discovery::Discovery) -> usize {
         let core = &self.core;
         let run_dirs = core
@@ -394,16 +399,31 @@ impl<D: Driver + 'static> Engine<D> {
             .map(|vm| vm.backend_id)
             .chain(found.unowned.iter().map(|vmm| vmm.backend_id))
             .collect();
+        // The disks of a pause that was cut short are in the directory of its VMM alone until its
+        // checkpoint holds them, also where the VMM is gone. The row's recovery removes it.
+        let pausing: std::collections::HashSet<BackendId> = core
+            .store
+            .live_rows()
+            .iter()
+            .filter(|row| matches!(row.state, NodeState::Pausing | NodeState::Quarantined))
+            .filter_map(|row| row.record.backend_id)
+            .collect();
         let lives = |name: &str| {
             if let Ok(backend) = name.parse::<BackendId>() {
-                return running.contains(&backend) || run_dirs.join(name).exists();
+                return running.contains(&backend)
+                    || pausing.contains(&backend)
+                    || run_dirs.join(name).exists();
             }
-            match run_name_sandbox(name) {
-                Some(sandbox) => {
+            match run_of_name(name) {
+                Some((sandbox, generation)) => {
                     claimed.contains(&sandbox)
-                        || core
-                            .row(&sandbox)
-                            .is_some_and(|entry| entry.state != NodeState::Ended)
+                        || core.row(&sandbox).is_some_and(|entry| {
+                            generation >= entry.record.execution_generation
+                                && !matches!(
+                                    entry.state,
+                                    NodeState::Ended | NodeState::Paused | NodeState::Archiving
+                                )
+                        })
                 }
                 None => true,
             }
@@ -494,6 +514,69 @@ impl<D: Driver + 'static> Engine<D> {
             .launched_adopted(sandbox, live.generation, &live.vm);
         self.core.live.file(sandbox, live);
         report.adopted += 1;
+    }
+
+    /// [`Engine::hold`] for a VMM whose exit is watched already, its sandbox gated until the work
+    /// that its row left ran.
+    fn file_adopted(&self, sandbox: SandboxId, live: LiveVm<D::Vm>, report: &mut InventoryReport) {
+        self.core.live.file(sandbox, live);
+        self.core.gate.gate(sandbox, GateState::Unsettled);
+        report.adopted += 1;
+    }
+
+    /// Removes what was laid out for the run of `entry`, whose VMM a previous process saw the last
+    /// of: its row has its checkpoint now.
+    fn release_layout(&self, entry: &SandboxEntry) {
+        let Some(backend) = entry.record.backend_id else {
+            return;
+        };
+        if let Err(error) = self.core.assembly.release(entry.sandbox_id, backend) {
+            tracing::warn!(sandbox = %entry.sandbox_id, %backend, %error, "the layout of a paused run whose VMM is gone was not released");
+        }
+    }
+
+    /// Runs the guest of an adopted VM again that a previous process left in the middle of a
+    /// capture into `directory`, or its staging directory: a stopped guest answers nothing that
+    /// the capture's steps ask it, and its disks may be sealed. One that cannot be given back
+    /// quarantines the row.
+    fn give_back_stopped(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        operation: OperationId,
+        directory: &Path,
+        staging: &Path,
+    ) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let dir = if directory.exists() {
+            directory
+        } else {
+            staging
+        };
+        unmake_checkpoint(core, dir);
+        let Some((given, generation)) = core.live.with(&sandbox, |live| {
+            (
+                core.driver.resume_stopped(operation, &live.vm, dir),
+                live.generation,
+            )
+        }) else {
+            return Err(EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            )));
+        };
+        given.map_err(|source| EngineError::Driver {
+            operation: "resume a stopped capture",
+            source,
+            location: snafu::location!(),
+        })?;
+        if let Err(error) = core.assembly.ran_again(sandbox, generation) {
+            // The guest runs; its next capture finds no open writer and is refused.
+            tracing::warn!(%sandbox, %error, "no memory writer stands for the next capture");
+        }
+        if let Err(error) = remove_checkpoint(core, operation, dir) {
+            tracing::warn!(%sandbox, %error, "the files of an interrupted capture stay for the sweep");
+        }
+        Ok(())
     }
 
     /// The evidence of one row, by its state.
@@ -587,6 +670,15 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 self.hold(sandbox, live, report);
                 core.gate.gate(sandbox, GateState::Unsettled);
+                if entry.record.runs_again {
+                    // Its guest was on its way back from a move: whatever else the row left
+                    // waits for a guest that runs.
+                    if let Some(operation) = &operation {
+                        self.fail_operation(operation, Disposition::NotApplied)?;
+                    }
+                    deferred.push(Deferred::GoesBack(Arc::clone(entry)));
+                    return Ok(());
+                }
                 match (request, operation) {
                     (Some(OperationRequest::Pause { .. }), Some(operation)) => {
                         deferred.push(Deferred::Pause(
@@ -616,22 +708,14 @@ impl<D: Driver + 'static> Engine<D> {
                 let adopted = vm
                     .filter(|vm| vm.manifest.owner_lease.generation == generation)
                     .and_then(|vm| self.adopt(&vm, generation));
+                if let Some(live) = &adopted {
+                    core.launched_adopted(sandbox, live.generation, &live.vm);
+                }
                 if sealed_on_disk(core, &run.directory, &run.staging) {
-                    let mut exiting = None;
-                    // A VMM the seal ends keeps its layout until the seal took the disks.
+                    // A VMM that dies meanwhile keeps its layout until the seal took the disks.
                     let _release = adopted
                         .as_ref()
                         .map(|live| core.hold_release(live.backend_id));
-                    if let Some(live) = adopted {
-                        let backend = live.backend_id;
-                        if let Err((handle, _)) = core.end_vm(run.operation.operation_id, live) {
-                            if let Some(live) = handle {
-                                core.live.file(sandbox, live);
-                            }
-                            return self.quarantine(entry, Some(backend), Some(&operation), report);
-                        }
-                        exiting = Some(backend);
-                    }
                     let captured = captured_on_disk(
                         core,
                         &run.directory,
@@ -640,15 +724,37 @@ impl<D: Driver + 'static> Engine<D> {
                             .memory_form(sandbox, ExecutionGeneration(generation)),
                         run.drops_scratch(),
                     )?;
-                    crate::entry::pause::release_servers(core, sandbox);
-                    seal_pause(&self.core, entry, &run, &captured, exiting)?;
-                    report.sealed += 1;
+                    match (record_pause(&self.core, entry, &run, &captured), adopted) {
+                        (Ok(recorded), adopted) => {
+                            let exiting = adopted.as_ref().map(|live| live.backend_id);
+                            match adopted {
+                                Some(live) => {
+                                    end_recorded(core, sandbox, run.operation.operation_id, live);
+                                }
+                                None => release_servers(core, sandbox),
+                            }
+                            commit_pause(&self.core, entry, &run, &captured, recorded, exiting)?;
+                            if exiting.is_none() {
+                                // No exit of a VMM is left whose release would do it.
+                                self.release_layout(entry);
+                            }
+                            report.sealed += 1;
+                        }
+                        (Err(error), Some(live)) => {
+                            // The guest is whole in its stopped VM: it runs again, and the pause
+                            // after it.
+                            tracing::warn!(%sandbox, %error, "an interrupted pause's checkpoint was not recorded; the pause runs again");
+                            self.file_adopted(sandbox, live, report);
+                            deferred.push(Deferred::Pause(Arc::clone(entry), run));
+                        }
+                        // The checkpoint and the disks of the VMM that is gone stay as they are.
+                        (Err(error), None) => return Err(error),
+                    }
                     return Ok(());
                 }
                 match adopted {
                     Some(live) => {
-                        self.hold(sandbox, live, report);
-                        core.gate.gate(sandbox, GateState::Unsettled);
+                        self.file_adopted(sandbox, live, report);
                         deferred.push(Deferred::Pause(Arc::clone(entry), run));
                         Ok(())
                     }
@@ -671,6 +777,20 @@ impl<D: Driver + 'static> Engine<D> {
                 self.hold(sandbox, live, report);
                 core.gate.gate(sandbox, GateState::Unsettled);
                 if sealed_on_disk(core, &run.directory, &run.staging) {
+                    // The process may have ended between the checkpoint's last file and the
+                    // resume of its guest.
+                    let resumed = core.live.with(&sandbox, |live| {
+                        core.driver.unsuspend(run.operation.operation_id, &live.vm)
+                    });
+                    if let Some(Err(error)) = resumed {
+                        tracing::error!(%sandbox, %error, "the guest of a taken snapshot does not run again");
+                        return self.quarantine(
+                            entry,
+                            entry.record.backend_id,
+                            Some(&operation),
+                            report,
+                        );
+                    }
                     // A snapshot's guest runs on: its disks were cut, not sealed in place.
                     // Any snapshot may be a fork's source: it drops the scratch disks.
                     let captured = captured_on_disk(
@@ -1154,6 +1274,7 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = match &work {
             Deferred::Pause(entry, _)
             | Deferred::Snapshot(entry, _)
+            | Deferred::GoesBack(entry)
             | Deferred::Resize(entry, _)
             | Deferred::PolicyUpdate(entry, _) => entry.sandbox_id,
         };
@@ -1161,8 +1282,27 @@ impl<D: Driver + 'static> Engine<D> {
             return;
         };
         let outcome = match work {
-            Deferred::Pause(entry, run) => run_pause(&self.core, &entry, &run).map(|_| ()),
-            Deferred::Snapshot(entry, run) => run_snapshot(&self.core, &entry, &run).map(|_| ()),
+            Deferred::Pause(entry, run) => {
+                let operation = run.operation.operation_id;
+                let given = match entry.state {
+                    NodeState::Pausing => {
+                        self.give_back_stopped(&entry, operation, &run.directory, &run.staging)
+                    }
+                    _ => Ok(()),
+                };
+                match given {
+                    Ok(()) => run_pause(&self.core, &entry, &run).map(|_| ()),
+                    Err(error) => self.not_given_back(&entry, operation, error, report),
+                }
+            }
+            Deferred::Snapshot(entry, run) => {
+                let operation = run.operation.operation_id;
+                match self.give_back_stopped(&entry, operation, &run.directory, &run.staging) {
+                    Ok(()) => run_snapshot(&self.core, &entry, &run).map(|_| ()),
+                    Err(error) => self.not_given_back(&entry, operation, error, report),
+                }
+            }
+            Deferred::GoesBack(entry) => self.finish_going_back(&entry, report),
             Deferred::Resize(entry, operation) => self.rerun_resize(&entry, &operation),
             Deferred::PolicyUpdate(entry, operation) => {
                 self.settle_interrupted_update(&entry, &operation)
@@ -1183,6 +1323,54 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             core.gate.open(&sandbox);
         }
+    }
+
+    /// Runs the guest again that a previous process was giving back to a VM held for a move, or
+    /// goes on where it runs already.
+    fn finish_going_back(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        report: &mut InventoryReport,
+    ) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let operation = OperationId::new_create();
+        let Some(snapshot) = &entry.record.snapshot else {
+            return Err(EngineError::invalid(
+                "a row on its way back names no checkpoint",
+            ));
+        };
+        let directory = PathBuf::from(&snapshot.directory);
+        if let Err(error) = self.give_back_stopped(entry, operation, &directory, &directory) {
+            return self.not_given_back(entry, operation, error, report);
+        }
+        let Some(live) = core.live.take(&sandbox) else {
+            return Err(EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            )));
+        };
+        self.went_on(entry, live, operation);
+        Ok(())
+    }
+
+    /// Quarantines the row of a guest that [`Engine::give_back_stopped`] could not run again, and
+    /// answers why.
+    fn not_given_back(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        operation: OperationId,
+        error: EngineError,
+        report: &mut InventoryReport,
+    ) -> Result<()> {
+        let open = self
+            .core
+            .store
+            .shard_for(&entry.sandbox_id)
+            .journal()
+            .get(&operation)
+            .context(StoreSnafu)?;
+        self.quarantine(entry, entry.record.backend_id, open.as_ref(), report)?;
+        Err(error)
     }
 
     /// A grow interrupted after its charge: the stored request runs again, which brings the host
@@ -1463,11 +1651,13 @@ fn captured_on_disk<D: Driver + 'static>(
     })
 }
 
-/// The sandbox a run's chain-directory name `<sandbox>.g<generation>` names.
-fn run_name_sandbox(name: &str) -> Option<SandboxId> {
+/// The run that a chain directory's name `<sandbox>.g<generation>` names.
+fn run_of_name(name: &str) -> Option<(SandboxId, ExecutionGeneration)> {
     let (sandbox, generation) = name.rsplit_once(".g")?;
-    generation.parse::<u64>().ok()?;
-    sandbox.parse().ok()
+    Some((
+        sandbox.parse().ok()?,
+        ExecutionGeneration(generation.parse().ok()?),
+    ))
 }
 
 #[cfg(test)]

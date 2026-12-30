@@ -2263,61 +2263,53 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(self.fail_start(admitted, failure)?);
         }
         kp::kp_fz1(&operation);
-        // The VMM exits as the checkpoint ends it; its layout stays until the seal took the disks.
+        // A VMM that dies meanwhile keeps its layout until the seal took the disks.
         let release = core.hold_release(backend);
-        let checkpointed = core.driver.checkpoint(
-            operation,
-            live.vm,
-            agentrun_vmm_driver::CaptureRequest {
-                dir: &staging,
-                memory: core.assembly.memory_form(sandbox, generation),
-                deadline: Instant::now() + core.settings.hook_bound,
-            },
-        );
-        let capture = match checkpointed {
-            Ok(checkpointed) => {
-                let mut capture = checkpointed.capture;
-                capture.dir = directory.clone();
-                capture
-            }
-            Err(back) => {
-                let disposition = back.disposition();
-                let error = EngineError::Driver {
-                    operation: "checkpoint",
-                    source: back.error,
-                    location: snafu::location!(),
-                };
-                let failure = match back.vm {
-                    Some(vm) => self.end_failed(
-                        admitted,
-                        LiveVm {
-                            vm,
-                            backend_id: backend,
-                            generation,
-                        },
-                        error,
-                    ),
-                    None if disposition.may_release() => StartFailed::NotStarted(error),
-                    None => StartFailed::InDoubt { vm: None, error },
-                };
-                return Err(self.fail_start(admitted, failure)?);
-            }
-        };
-        kp::kp_fz2(&operation);
-        let sealed = crate::entry::capture::place(&staging, &directory).and_then(|()| {
-            core.assembly.seal(sandbox, &capture).map_err(|error| {
-                Core::<D>::subsystem("start assembly", "retain a capture's disks", error)
+        let sealed = core
+            .driver
+            .checkpoint(
+                operation,
+                &live.vm,
+                agentrun_vmm_driver::CaptureRequest {
+                    dir: &staging,
+                    memory: core.assembly.memory_form(sandbox, generation),
+                    deadline: Instant::now() + core.settings.hook_bound,
+                },
+            )
+            .map_err(|source| EngineError::Driver {
+                operation: "checkpoint",
+                source,
+                location: snafu::location!(),
             })
-        });
-        drop(release);
+            .and_then(|mut capture| {
+                kp::kp_fz2(&operation);
+                crate::entry::capture::place(&staging, &directory)?;
+                capture.dir = directory.clone();
+                core.assembly.seal(sandbox, &capture).map_err(|error| {
+                    Core::<D>::subsystem("start assembly", "retain a capture's disks", error)
+                })
+            });
         let disk_chain = match sealed {
             Ok(chain) => chain,
             Err(error) => {
-                // The capture ended the VMM: no checkpoint can be named, and the build ends.
-                self.end_start(admitted, &error)?;
-                return Err(error);
+                // No checkpoint can be named: the build ends, and its VM with it.
+                let failure = self.end_failed(admitted, live, error);
+                drop(release);
+                if let Err(error) =
+                    crate::entry::capture::remove_checkpoint(core, operation, &directory)
+                {
+                    tracing::debug!(%sandbox, %error, "the files of a failed build stay for the sweep");
+                }
+                return Err(self.fail_start(admitted, failure)?);
             }
         };
+        if let Err((handle, error)) = core.kill_vm(operation, live) {
+            tracing::error!(%sandbox, %error, "the VM of a frozen build did not end; it stays paused");
+            if let Some(live) = handle {
+                core.live.outlive(live);
+            }
+        }
+        drop(release);
         let now = core.now_ms();
         let mut draft = admitted.entry.to_draft();
         draft.state = NodeState::Paused;
@@ -2592,6 +2584,7 @@ fn new_record<D: Driver + 'static>(
         hooks: None,
         application: None,
         environment: None,
+        runs_again: false,
         backend_id: None,
         end_reason: None,
         ended_here: None,

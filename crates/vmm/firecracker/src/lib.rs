@@ -52,4 +52,4 @@ pub mod written;
 pub use capture::{MEMORY_WRITER, image_bytes};
 pub use driver::{FirecrackerDriver, OWNER_MANIFEST_VERSION, helper_body, make_device_node};
 pub use error::FirecrackerError;
-pub use vm::{FirecrackerVm, HeldCapture, Phase, SealedDrive};
+pub use vm::{FirecrackerVm, HeldCapture, Phase};

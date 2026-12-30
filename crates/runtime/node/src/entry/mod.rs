@@ -26,6 +26,7 @@ mod exports;
 pub(crate) mod failures;
 pub(crate) mod flat_build;
 pub(crate) mod fork;
+pub(crate) mod going_back;
 pub(crate) mod handoff;
 pub(crate) mod held;
 pub(crate) mod holding;

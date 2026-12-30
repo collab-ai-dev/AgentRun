@@ -359,8 +359,8 @@ A capture whose run table would pass the cap fails, and the guest runs on.
 | The control process dies between the VMM's write and the checkpoint's publication | The writer holds the pages | Recovery runs the pause or the fork source again under the same operation, which finds the pages in the writer |
 | The read-record retrieval of a served guest fails after the capture | The capture is whole | The checkpoint is sealed without a read record; the next restore plays back no hint |
 | A hook fails after the capture (`after_restore` of the source) | The checkpoint is sealed | The source's failure is reported; the checkpoint stands |
-| The disk seal fails after the memory write | The memory writer and the disk writer are both unsealed | The capture fails `not_applied` where the guest still runs; both writers stay the VM's |
-| The pager's record of given-back pages cannot be read, or another step that plans or prepares the seal fails | Nothing sealed | The seal fails as a failed preparation ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure)); the operation ends `failed`, no row stays capturing, and the files go to the node's sweep |
+| The disk seal fails after the memory write | A disk may be sealed, and the memory writer holds the capture's pages | The driver moves each sealed disk to a new writer over its seal and gives the pages back, then runs the guest: `still_running`. A guest that cannot be given back is not run: `indeterminate` |
+| The pager's record of given-back pages cannot be read, or another step that plans or prepares the seal fails | Nothing sealed | The seal fails as a failed preparation ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure)); the operation ends `failed`, the guest runs on, and the checkpoint's files are removed |
 | The run table would pass the cap | Nothing sealed | The capture fails; the guest runs on |
 | A capture finds the pages its VM wrote since its base nowhere | Nothing sealed | Refused `not_applied`; every later capture of the VM is refused the same way |
 

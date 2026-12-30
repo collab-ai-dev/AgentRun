@@ -8,9 +8,9 @@ use snafu::{ResultExt, ensure};
 use crate::chain::DiskChain;
 use crate::copy::{LinkOutcome, link_or_copy};
 use crate::cut::{Cut, Drive, DriveUpdater};
-use crate::error::{IoSnafu, RefusedSnafu, Result};
+use crate::error::{ChainFullSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::fold::{Fold, FoldPolicy, fold_window};
-use crate::hold::Hold;
+use crate::hold::{Hold, LAY_OUT_MOST};
 use crate::index::{Owners, build_owners, index_fits, read_index, stage_index, write_index};
 use crate::names::{fold_name, image_name, index_name, sealed_name};
 use crate::root::{DeltaRoot, VmDir, identity, link_once, remove_name, rename};
@@ -206,9 +206,10 @@ fn parent_chain(drive: &Drive) -> Result<Option<DiskChain>> {
 }
 
 /// Folds the hold's chain `head` heads by `policy`, keeping `owners` in step, and writes the
-/// hold's index once, after the last fold. A failed fold leaves the hold as the folds before it
-/// left it, and fails the capture.
-fn fold_and_index(
+/// hold's index once, after the last fold. A fold saves space and depth and holds nothing that the
+/// chain does not: where one fails (a full disk is the usual cause) the hold keeps the chain as
+/// it stands and the capture goes on. Only a hold too deep for a restore is refused.
+pub fn fold_and_index(
     root: &DeltaRoot,
     hold: &Hold,
     head: &str,
@@ -219,11 +220,30 @@ fn fold_and_index(
     let levels: Vec<u8> = chain.sealed().iter().map(|s| s.level()).collect();
     let mut folds = Vec::new();
     for window in policy.plan(&levels) {
-        let fold = fold_window(&root.merging(), hold.dir(), &chain, window)?;
-        owners.fold((window.newest + 1) as u8, (window.oldest + 1) as u8);
+        let fold = match fold_window(&root.merging(), hold.dir(), &chain, window) {
+            Ok(fold) => fold,
+            Err(error) => {
+                // The windows after this one are places in the chain that it would have left.
+                crate::METRICS.fold_failed();
+                tracing::warn!(
+                    hold = hold.name(),
+                    head,
+                    sealed = chain.sealed().len(),
+                    %error,
+                    "a fold of a capture failed; the capture keeps its chain as it is"
+                );
+                break;
+            }
+        };
+        owners.fold(
+            u8::try_from(window.newest + 1).unwrap_or(u8::MAX),
+            u8::try_from(window.oldest + 1).unwrap_or(u8::MAX),
+        );
         folds.push(fold);
         chain = hold.chain(head)?;
     }
+    let sealed = chain.sealed().len();
+    ensure!(sealed <= LAY_OUT_MOST, ChainFullSnafu { sealed });
     write_index(hold.dir(), head, chain.size(), &chain.inodes(), &owners)?;
     Ok((chain, folds))
 }

@@ -1315,23 +1315,62 @@ fn restart_p1() -> Outcome {
     })
 }
 
+/// A pause of `kind` interrupted at `edge` of the driver's `call`, then a restart: the sandbox
+/// ends paused, and resumes with what its guest wrote before the pause.
+fn restart_pause(call: &'static str, edge: Edge, kind: serde_json::Value) -> Outcome {
+    // The simulated guest keeps no files; a real one is asked for the digest of what it wrote.
+    let (write, read, kept) = if crate::real::is_real() {
+        (
+            "head -c 8388608 /dev/urandom > /var/tmp/before-the-pause && sha256sum /var/tmp/before-the-pause",
+            "sha256sum /var/tmp/before-the-pause",
+            true,
+        )
+    } else {
+        ("true", "true", false)
+    };
+    let mut node = node()?;
+    let client = node.client()?;
+    let (id, wrote) = node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let (code, wrote) = exec(&client, &id, &["/bin/sh", "-c", write]).await?;
+        ensure!(code == 0, "the guest's write answered {code}");
+        Ok::<_, String>((id, wrote))
+    })?;
+    let breakpoint = node.host.break_at(call, edge, None);
+    crash_during(&mut node, &breakpoint, move |client| async move {
+        answered(pause(&client, &id, kind).await)
+    })?;
+    let client = node.client()?;
+    node.block_on(until_state(&client, &id, &["paused"], SETTLE))?;
+    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
+    node.block_on(async {
+        client
+            .resume_sandbox(&id, &ResumeRequest::default())
+            .await
+            .ctx("resume after the restart")?;
+        until_running(&client, &id, SETTLE).await?;
+        let (code, back) = exec(&client, &id, &["/bin/sh", "-c", read]).await?;
+        ensure!(code == 0, "the guest's read answered {code}");
+        ensure!(
+            !kept || back == wrote,
+            "the guest wrote {wrote:?} before the pause and reads {back:?} after it"
+        );
+        Ok(())
+    })
+}
+
+/// [`restart_pause`] of both kinds of pause at `edge` of the call each makes.
+fn restart_pauses(edge: Edge) -> Outcome {
+    restart_pause("checkpoint", edge, json!({}))?;
+    restart_pause("checkpoint_disks", edge, json!({"kind": "filesystem_only"}))
+}
+
 fn restart_p2() -> Outcome {
-    restart_mutation(
-        |node| node.host.break_at("checkpoint", Edge::Entry, None),
-        |client, id| async move { answered(pause(&client, &id, json!({})).await) },
-        &["paused"],
-    )
-    .map(drop)
+    restart_pauses(Edge::Entry)
 }
 
 fn restart_p3() -> Outcome {
-    let (node, _) = restart_mutation(
-        |node| node.host.break_at("checkpoint", Edge::Return, None),
-        |client, id| async move { answered(pause(&client, &id, json!({})).await) },
-        &["paused"],
-    )?;
-    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
-    Ok(())
+    restart_pauses(Edge::Return)
 }
 
 fn restart_p5() -> Outcome {

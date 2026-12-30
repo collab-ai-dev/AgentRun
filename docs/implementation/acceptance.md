@@ -207,8 +207,8 @@ reference. A give back asked meanwhile settles first too (`node/memory/capture.m
 pause.
 
 - Expected: (a) sealed without a read record; the next restore plays back no hint; (b) the snapshot's `200` stands (final at step 5); the
-source's failure is reported; (c) the snapshot's sandbox runs on and its operation ends `failed`; the pause's run ends, its VMM gone.
-A failure of the record of given-back pages, or of any other step that plans the seal, settles as a failed preparation: the operation ends `failed`, no row stays capturing, and the files go to the node's sweep.
+source's failure is reported; (c) the snapshot's sandbox runs on and its operation ends `failed`; so does the pause's, which pauses once the store takes writes again.
+A failure of the record of given-back pages, or of any other step that plans the seal, settles as a failed preparation: the operation ends `failed`, no row stays capturing, and the checkpoint's files are removed.
 
 - Anchors: `node/memory/capture.md#what-a-failed-capture-leaves`, `lifecycle/snapshot-fork.md#capture-failure`.
 

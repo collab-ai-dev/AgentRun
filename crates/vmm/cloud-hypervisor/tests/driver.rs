@@ -1483,11 +1483,11 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
         })
     };
     let dir = node.capture_dir("died");
-    let checkpointed = node
+    let captured = node
         .driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -1496,7 +1496,7 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
         )
         .unwrap();
     killer.join().unwrap();
-    assert_eq!(checkpointed.capture.disks[0].fate, DiskFate::SealedInPlace);
+    assert_eq!(captured.disks[0].fate, DiskFate::SealedInPlace);
     let writer = node.path("chain").join("drive-0.cow");
     assert!(is_sealed(&writer).unwrap(), "the node sealed the writer");
     assert_eq!(
@@ -1508,21 +1508,21 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
             .exists(),
         "the checkpoint stands"
     );
-    assert!(checkpointed.exit.wait(Duration::from_secs(1)).is_some());
+    assert!(node.driver.kill(op(), vm).unwrap().already_exited);
 }
 
 #[test]
-fn a_checkpoint_ends_its_vm() {
+fn a_checkpoint_stops_its_vm_and_its_caller_ends_it() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
     let run_dir = vm.run_dir().to_path_buf();
     let known = node.host.process(vm.pid());
     let dir = node.capture_dir("end");
-    let checkpointed = node
+    let captured = node
         .driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -1530,14 +1530,177 @@ fn a_checkpoint_ends_its_vm() {
             },
         )
         .unwrap();
-    assert_eq!(checkpointed.capture.form, CaptureForm::Ends);
-    assert_eq!(
-        checkpointed.exit.wait(Duration::from_secs(1)),
-        Some(agentrun_vmm_driver::ExitStatus::KILLED)
+    assert_eq!(captured.form, CaptureForm::Ends);
+    assert!(
+        node.driver.wait_ended(&vm, Duration::ZERO).is_none(),
+        "the VM is its caller's to end"
     );
+    let ended = node.driver.kill(op(), vm).unwrap();
+    assert_eq!(ended.status, agentrun_vmm_driver::ExitStatus::KILLED);
     assert!(!run_dir.exists());
     node.driver.leaf_pass();
     assert!(known.leaf.removed.load(Ordering::Acquire));
+}
+
+/// The capture of `vm` into `dir` that its caller ends the VM after, memory as an image.
+fn checkpoint_into(
+    node: &Node,
+    vm: &ChVm,
+    dir: &Path,
+) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::Capture> {
+    let request = CaptureRequest {
+        dir,
+        memory: MemoryForm::Image,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    node.driver.checkpoint(op(), vm, request)
+}
+
+/// The writer that drive `drive` of the node's one VM stands on: the target of its name.
+fn stands_on(node: &Node, drive: usize) -> PathBuf {
+    fs::canonicalize(node.path("chain").join(format!("drive-{drive}.cow"))).unwrap()
+}
+
+#[test]
+fn a_checkpoint_whose_second_seal_fails_runs_the_guest_on_writers_that_take_writes() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let root = stands_on(&node, 0);
+    let before = api.endpoints().len();
+    // The first drive is sealed; the second's seal finds no room for its map.
+    api.script("vm.local-cow-update", Reply::Late(Duration::ZERO));
+    api.script(
+        "vm.local-cow-update",
+        Reply::Status(500, "no space left on device".into()),
+    );
+    let dir = node.capture_dir("full");
+    let error = checkpoint_into(&node, &vm, &dir).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning, "{error}");
+    assert_eq!(
+        api.endpoints()[before..],
+        [
+            "vm.pause",
+            "vm.snapshot",
+            "vm.local-cow-update",
+            "vm.local-cow-update",
+            "vm.local-cow-update",
+            "vm.resume"
+        ]
+    );
+    // The last update moved the sealed drive to a writer over its seal; the other's stands.
+    let update = body(&api, "vm.local-cow-update");
+    assert_eq!(
+        (&update["id"], &update["switch"]),
+        (&json!("d1"), &json!(true))
+    );
+    assert_ne!(stands_on(&node, 0), root);
+    for drive in [0, data] {
+        assert!(
+            !is_sealed(&stands_on(&node, drive)).unwrap(),
+            "drive {drive}"
+        );
+    }
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.join("memory-ranges").exists());
+
+    // The same VM is captured again once there is room.
+    let again = node.capture_dir("again");
+    checkpoint_into(&node, &vm, &again).unwrap();
+    assert_eq!(vm.phase(), VmPhase::Held);
+}
+
+#[test]
+fn a_guest_whose_drive_stays_on_its_seal_is_not_run_again() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    // The manifest cannot be written after the seal, and the move off the seal is refused.
+    let dir = node.capture_dir("unmoved");
+    fs::create_dir(dir.join(agentrun_vmm_cloud_hypervisor::restore::SANDBOX_MANIFEST_FILE))
+        .unwrap();
+    api.script("vm.local-cow-update", Reply::Late(Duration::ZERO));
+    api.script(
+        "vm.local-cow-update",
+        Reply::Status(500, "the drive update failed".into()),
+    );
+    let error = checkpoint_into(&node, &vm, &dir).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error}");
+    assert!(!api.endpoints().iter().any(|asked| asked == "vm.resume"));
+}
+
+#[test]
+fn a_stop_for_the_disks_alone_seals_each_and_the_guest_can_run_again() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let before = api.endpoints().len();
+    let dir = node.capture_dir("disks");
+    node.driver.checkpoint_disks(op(), &vm, &dir).unwrap();
+    assert_eq!(
+        api.endpoints()[before..],
+        ["vm.pause", "vm.local-cow-update", "vm.local-cow-update"]
+    );
+    assert_eq!(vm.phase(), VmPhase::Held);
+    for drive in [0, data] {
+        assert!(
+            is_sealed(&stands_on(&node, drive)).unwrap(),
+            "drive {drive}"
+        );
+    }
+    let capture = agentrun_vmm_driver::Capture {
+        form: CaptureForm::Ends,
+        dir: dir.clone(),
+        files: Vec::new(),
+        memory: MemoryForm::Image,
+        memory_bytes: 0,
+        disks: Vec::new(),
+        description,
+        given_back: Vec::new(),
+        drops_scratch: false,
+    };
+    node.driver.resume_held(op(), &vm, &capture).unwrap();
+    for drive in [0, data] {
+        assert!(
+            !is_sealed(&stands_on(&node, drive)).unwrap(),
+            "drive {drive}"
+        );
+    }
+    assert_eq!(api.endpoints().last().unwrap(), "vm.resume");
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn a_guest_that_a_dead_node_left_in_a_capture_runs_again() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    let dir = node.capture_dir("cut-short");
+    checkpoint_into(&node, &vm, &dir).unwrap();
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    let adopted = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap();
+    assert_eq!(adopted.phase(), VmPhase::Suspended);
+    assert!(is_sealed(&stands_on(&node, 0)).unwrap());
+    restarted.resume_stopped(op(), &adopted, &dir).unwrap();
+    assert!(!is_sealed(&stands_on(&node, 0)).unwrap());
+    assert_eq!(api.endpoints().last().unwrap(), "vm.resume");
+    assert_eq!(adopted.phase(), VmPhase::Running);
+    assert!(!dir.exists());
+    // Asked again of a guest that runs, it changes nothing.
+    let stands = stands_on(&node, 0);
+    restarted.resume_stopped(op(), &adopted, &dir).unwrap();
+    assert_eq!(stands_on(&node, 0), stands);
+    assert_eq!(adopted.phase(), VmPhase::Running);
 }
 
 // ---- restore
@@ -1548,7 +1711,7 @@ fn checkpoint_of(node: &Node) -> PathBuf {
     node.driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -1556,6 +1719,7 @@ fn checkpoint_of(node: &Node) -> PathBuf {
             },
         )
         .unwrap();
+    node.driver.kill(op(), vm).unwrap();
     dir
 }
 
@@ -2047,7 +2211,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
     node.driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -2055,6 +2219,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
             },
         )
         .unwrap();
+    node.driver.kill(op(), vm).unwrap();
     let memory = dir.join("memory-ranges");
     let claim = node.claim();
     // Copy-on-write was asked: a shared memory is restored by a copy all the same.

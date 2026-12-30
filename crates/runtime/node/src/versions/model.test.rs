@@ -447,7 +447,7 @@ impl Model {
         // The data disk comes at another place than its source had it.
         let index = if disk == Disk::Data { 3 } else { 0 };
         let drive = Drive::new(self.root.vm(&vm).unwrap(), index, &link);
-        agentrun_chains::lay_out_version(
+        agentrun_chains::lay_out(
             &held.hold,
             &held.head,
             &drive,

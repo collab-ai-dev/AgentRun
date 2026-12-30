@@ -306,14 +306,14 @@ fn the_steps_of_guest_network_and_servers_keep_their_order() {
 
         engine.pause(id, pause(false)).unwrap();
         let captured = |by: &[&'static str]| [&[first], &CUT[..], by, &["server: stop"]].concat();
-        assert_eq!(journal.take(), captured(&["checkpoint"]));
+        assert_eq!(journal.take(), captured(&["checkpoint", "kill"]));
         engine.resume(id, mutation()).unwrap();
         let restored = ["restore", "resume_restored", "server: start"];
         assert_eq!(journal.take(), [&restored[..], &SERVED].concat());
 
         // The disks alone: the guest boots again, and its application starts last.
         engine.pause(id, pause(true)).unwrap();
-        assert_eq!(journal.take(), captured(&["end_keeping_disks", "kill"]));
+        assert_eq!(journal.take(), captured(&["checkpoint_disks", "kill"]));
         engine.resume(id, mutation()).unwrap();
         assert_eq!(journal.take(), booted(["create", "server: start"]));
 

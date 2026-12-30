@@ -217,6 +217,7 @@ The sandbox record in `body`:
 | `snapshot` | The checkpoint the row stands on: artifact ID, directory, memory form, disk chain, memory chain (set by the encode) |
 | `warm` | The warm key, `ready_at`, frozen or running |
 | `hooks`, `application`, `environment` | The hooks the guest holds, the application start, the environment epoch and revision with delivery acknowledgements |
+| `runs_again` | Set on a `running` row whose guest a move held stopped and that is being run again: the guest may stand still yet, over the checkpoint that `snapshot` still names ([lifecycle/migration.md](../lifecycle/migration.md#rollback-on-the-source)) |
 | `backend_id` | The VMM's ID while a VM may exist; kept on a quarantined row |
 | `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is false for an end by which the sandbox left the node (an archive commit, a handoff, a run that its node discarded because the sandbox runs elsewhere), and for an archived restore whose run failed before it ran here (the sandbox stays archived on the checkpoint it restored from), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
 | `commit_may_land`, `end_owed` | Set by the end: whether the control store may come to hold an anchor of the run, and the end the cell has yet to hear of, with the kill's operation ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill)) |

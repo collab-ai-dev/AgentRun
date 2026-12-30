@@ -76,8 +76,8 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | T1 | CP | Take, steps 2 to 7 | take commit | Stock stays; an admission a crash left on stock is closed; stock with an unfinished configuration intent is destroyed (`warm-stock.md#restart`) | BP before the step 7 write |
 | T2 | CP | Take, after step 7 | — | `running`; a replay answers the sandbox it took | BP after the commit |
 | P1 | CP | Pause, steps 7 to 9 | `pausing` commit | Row `running` with the pause journaled: recovery runs the pause again under the same operation where it adopts the VMM (the hook answers once for each operation); with no VMM the row is quarantined and the operation ends `indeterminate` (`pause-resume.md#transition-table`) | BP after the shard commit of use "accepted" |
-| P2 | CP | Pause, steps 9 to 11 | driver `checkpoint` | Gated until its launch is held again, then captured again (`failure-matrix.md#failures-by-node-state`) | BP at `checkpoint` entry |
-| P3 | CP | Pause, after step 11 | seal | Manifest exists and decodes: the seal is finished; else an adopted VMM runs again and the pause runs again under `recovery`; no VMM: quarantined, operation `indeterminate` (`pause-resume.md#transition-table`) | BP at `checkpoint` return |
+| P2 | CP | Pause, steps 9 to 11 | driver `checkpoint` | Gated until its launch is held again; a guest the capture left stopped gets its disks and pages back and runs, then is captured again (`failure-matrix.md#failures-by-node-state`) | BP at `checkpoint` entry |
+| P3 | CP | Pause, after step 11 | seal | Manifest exists and decodes: the hold is made, the VMM ended, the seal finished; a VMM that is gone keeps its chain directory until the hold has its files. Else an adopted VMM runs again and the pause runs again under `recovery`; no VMM: quarantined, operation `indeterminate` (`pause-resume.md#transition-table`) | BP at `checkpoint` return |
 | P4 | CP | Pause, step 14 between the two commits | shard commit | Node database record that no row stands on is dropped by the reconcile; the row's seal is finished as P3 (`node/store.md#write-path` rules 5, 6) | BP after the node database commit |
 | P5 | CP | Pause, after step 14 | — | `paused`; a replay answers `200` with the record | BP after the commit of use "seal" |
 | P6 | VMM | Pause, step 11 | VMM answer | The capture failure table by disposition; `gone`: `quarantined`, `operation_outcome_ambiguous` (`snapshot-fork.md#capture-failure`) | `SIGKILL` the VMM at BP in `checkpoint` after the request |
@@ -134,6 +134,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | H1 | CP (target) | Inbound hold held | hold | The hold is lost; the migration asks again (`restart-and-adoption.md#what-the-restart-rebuilds`) | `SIGKILL` |
 | H2 | CP (source) | Rounds running | rounds | That delivery ends; recovery runs the handoff's pause again, alone, from the journal; a rounds record that disagrees with the VMM refuses the capture and the guest runs on (`migration.md#4-rounds-while-the-guest-runs`, item 8) | BP in `take_round` |
 | H3 | CP (source) | VM held, commit not sent | commit | The held VM is ended; the handoff goes on or rolls back by a restore (`migration.md#rollback-on-the-source`) | BP after `checkpoint_held` |
+| H3b | CP (source) | The held guest runs again, its row not yet without the mark | row `runs_again` | The VM is adopted and the guest runs on; the checkpoint is never restored; no VMM: quarantined (`migration.md#rollback-on-the-source`) | BP after `resume_held` |
 | H4 | CP (source) | Commit sent, answer lost | store transaction | Sent every second, guest stopped; the store answers by the attempt | `tc` loss on the answer |
 | H5 | CP (target) | Hold refused | `refused` | The source never runs on `refused` alone; abandon every second; `abandoned`: run the held VM; `committed`: end it, keep the copy | Target test double refuses `:hold` |
 | H6 | store | Down at commit | — | Source stays stopped to its deadline, then abandons with the guest stopped | Stop PostgreSQL |
@@ -181,6 +182,7 @@ was written.
 | E1, E2, E3, E4 | Crashed in the engine's tests (tests `e1_a_crash_before_select_leaves_the_row_pending_and_the_retry_installs_its_own`, `e2_a_crash_after_select_installs_the_selected_result_and_never_encodes_again`, `e3_and_e4_resume_from_the_row`), and the scenario `r2.encode-crash` |
 | A1, A2 | Crashed in the engine's tests at every point of an archived pause (test `a_crash_at_every_point_of_an_archived_pause_and_its_archive`) |
 | H2 | Crashed in the engine's tests (test `a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on`) |
+| H3b | The engine's tests `a_node_that_dies_once_a_held_guest_runs_keeps_the_guest_and_not_the_checkpoint` and `a_held_guest_that_ran_and_died_with_its_node_is_quarantined` |
 | H3, H4 | Crashed in the engine's tests at every point of a handoff (tests `a_crash_at_every_point_of_a_committed_handoff`, `a_crash_at_every_point_of_an_abandoned_handoff`), and the scenario `r3.migration.interrupted-source` |
 | RP1 | Crashed in the engine's tests (test `a_crash_at_every_point_of_a_round_commits_it_once_or_not_at_all`) |
 | C1, C2, F1 | A model of the disk chain that ends the node before and after the update and during a fold (test `the_visible_disk_equals_the_model_on_several_queues`) |

@@ -21,8 +21,13 @@ use crate::names::{
 use crate::root::{DataDirectory, DeltaRoot, VmDir, link_once, remove_tree, rename};
 use crate::writer::{Writer, WriterOptions};
 
-/// The deepest hold a restore lays out (`local_cow.hold_most`).
+/// The sealed deltas that a capture's folds leave in a hold (`local_cow.hold_most`).
 pub const HOLD_MOST: usize = 16;
+
+/// The deepest hold a restore lays out: over it and its writer there is room for one more cut, or
+/// for the move of a drive off a seal. A hold passes [`HOLD_MOST`] where a fold of its capture
+/// failed.
+pub const LAY_OUT_MOST: usize = MAX_LAYERS - 2;
 
 /// The name of a hold's owner symlink.
 pub const OWNER: &str = ".owner";
@@ -248,9 +253,10 @@ impl Pin {
     }
 }
 
-/// Lays out a restore of drive `drive` from the chain `head` heads in `hold`: links each sealed
-/// delta and the chain's index into the VM's directory, names the base, and creates a writer
-/// over the head. Merges nothing; refuses a hold deeper than [`HOLD_MOST`].
+/// Lays out a start of drive `drive` from the chain `head` heads in `hold`, the hold of a
+/// checkpoint or of a disk version: links each sealed delta and the chain's index into the VM's
+/// directory, names the base, and creates a writer over the head. Merges nothing; refuses a hold
+/// deeper than [`LAY_OUT_MOST`].
 pub fn lay_out(
     hold: &Hold,
     head: &str,
@@ -258,33 +264,9 @@ pub fn lay_out(
     base: BaseSource<'_>,
     options: WriterOptions,
 ) -> Result<Writer> {
-    lay_out_most(hold, head, drive, base, options, HOLD_MOST)
-}
-
-/// Lays out a start of drive `drive` from the chain of a disk version, which `hold` keeps while
-/// the start runs: as [`lay_out`], for a chain as deep as a store of versions keeps one. The
-/// writer that it creates is the limit: a chain that leaves no room for it is refused.
-pub fn lay_out_version(
-    hold: &Hold,
-    head: &str,
-    drive: &Drive,
-    base: BaseSource<'_>,
-    options: WriterOptions,
-) -> Result<Writer> {
-    lay_out_most(hold, head, drive, base, options, MAX_LAYERS - 2)
-}
-
-fn lay_out_most(
-    hold: &Hold,
-    head: &str,
-    drive: &Drive,
-    base: BaseSource<'_>,
-    options: WriterOptions,
-    most: usize,
-) -> Result<Writer> {
     let chain = hold.chain(head)?;
     ensure!(
-        chain.sealed().len() <= most,
+        chain.sealed().len() <= LAY_OUT_MOST,
         RefusedSnafu {
             reason: "the hold is deeper than a restore lays out",
         }

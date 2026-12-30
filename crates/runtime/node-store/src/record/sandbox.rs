@@ -198,6 +198,11 @@ pub struct SandboxRecord {
     /// The environment epoch and revision with delivery acknowledgements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<Section>,
+    /// A `running` row whose guest, held stopped by a move that did not commit, is being run
+    /// again: it may stand still yet, over a checkpoint that is older than what it does next. The
+    /// row keeps that checkpoint until the guest is whole again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runs_again: bool,
     /// The VMM's ID while a VM may exist; kept on a quarantined row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_id: Option<BackendId>,

@@ -46,8 +46,8 @@ Which failure yields which disposition, on both backends:
 | A pause request fails | The driver reads the VM's state: `still_running` when it reports running, else `indeterminate`. On Cloud Hypervisor a failed `vm.pause` counts as done only if `vm.info` reports `Paused` |
 | A snapshot fails after the pause | The VM is resumed: `still_running`; `indeterminate` if the resume fails |
 | A `kill` whose process survives `SIGKILL` for 2 s | `still_running`; the instance stays registered |
-| `SIGKILL` cannot be sent on a checkpoint | The checkpoint fails and the instance stays registered. Firecracker moves the VMM off each writer the snapshot sealed; Cloud Hypervisor answers `indeterminate`, so nothing runs the guest again |
-| The process is still alive 30 s after a checkpoint's `SIGKILL` | The checkpoint stands; the driver logs an error every 30 s and the VM's launch stays reserved |
+| A checkpoint fails after the pause | The driver takes it back: each sealed drive moves to a new writer over its seal, the guest gets its captured pages back, the capture's files are removed and the guest runs: `still_running`. Where a drive or the pages cannot be given back the guest is not run: `indeterminate`, and the VM stays paused with its files |
+| `SIGKILL` cannot be sent, or the process outlives it, after a checkpoint was recorded | The checkpoint stands and the pause answers; the node keeps the VM's handle and its launch until the process is gone |
 | A resize refused before the cap moves | `not_applied`; a failure after the cap moved is `indeterminate` |
 | A guest does not plug a grow's memory by the deadline | `indeterminate`: the leaf's limit stays raised and the same resize asked again waits again |
 | A vCPU cgroup proof or a memory proof fails at start | The node starts, logs why, and refuses each VM that needs the feature with `not_applied` (`unsupported`) |
@@ -57,7 +57,7 @@ Which failure yields which disposition, on both backends:
 | Group | Operations |
 |---|---|
 | Lifecycle | `create`, `restore`, `reconnect_io`, `resume_restored`, `guest_answered`, `suspend`, `unsuspend`, `kill`, `end`, `wait_ended`, `when_ended` |
-| Capture | `snapshot`, `snapshot_observed`, `checkpoint`, `checkpoint_held`, `resume_held`, `end_keeping_disks`, `cut_disks` (cut a list of a running VM's disks, each under a name the caller gives; `cut_root` is the case of the root alone, under a name of the operation), `index_disks` (build each writer's parent index again where it no longer names the files its names give; the guest runs on; the node calls it before a cut it orders itself) |
+| Capture | `snapshot`, `snapshot_observed`, `checkpoint`, `checkpoint_held`, `checkpoint_disks` (stop the guest and seal its writers, with no memory written), `resume_held`, `resume_stopped` (the same for a guest that a node which died left stopped in a capture: the driver finds what was sealed and captured by the files), `cut_disks` (cut a list of a running VM's disks, each under a name the caller gives; `cut_root` is the case of the root alone, under a name of the operation), `index_disks` (build each writer's parent index again where it no longer names the files its names give; the guest runs on; the node calls it before a cut it orders itself) |
 | Snapshot artifacts | `describe_snapshot`, `validate_snapshot`, `recover_snapshot`, `delete_snapshot`, `rebind_snapshot_template`, `derive_flat_snapshot` |
 | Devices | `attach_fs`, `detach_fs`, `balloon` |
 | Size | `resize`, `vm_shape` |
@@ -72,12 +72,12 @@ that answers a fact answers "not done" (none, an empty list, false). `restore_fo
 | Capture form | Operation | The VM after | Writable disks |
 |---|---|---|---|
 | Resumes | `snapshot` | Runs on | Each delta cut |
-| Ends | `checkpoint` | Ends: the answer comes once the VMM has `SIGKILL` | Each delta sealed where it is |
+| Ends | `checkpoint`, `checkpoint_disks` | Stays paused: the node ends it once the checkpoint is recorded, or runs it again (`resume_held`) | Each delta sealed where it is |
 | Held | `checkpoint_held` | Stays paused until the caller ends it or runs it again (`resume_held`) | Each delta sealed where it is |
 
-`resume_held` runs a held VM again: with the guest still stopped it gives back the rounds and the
-capture's pages, then unpauses, renames the memory file back, unseals each writer the capture sealed
-where no other chain links it, and removes the checkpoint and its holds. The guest's memory stands
+`resume_held` runs a paused VM again: with the guest still stopped it moves each drive to a new writer over
+the one the capture sealed ([node/disks/chains.md](../node/disks/chains.md#off-a-seal)), gives back the rounds and the
+capture's pages, renames the memory file back, then unpauses, and removes the checkpoint and its holds. The guest's memory stands
 again on what it stood on before the capture, in the driver's record too: a booted guest whose first
 capture was held and given back is captured as an image again. A VM that cannot take its
 pages back answers `not_applied` and does not run; the node ends it and restores its checkpoint.

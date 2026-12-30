@@ -41,10 +41,10 @@ use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, VMS_DIR, VSOCK_SOCKET};
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
-    BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine,
-    ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
-    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
+    BalloonRequest, Capture, CaptureForm, CaptureRequest, CreateRequest, Driver, DriverError,
+    Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, MetricSample, ProbeLine, ProbeReport,
+    ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
+    SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
@@ -75,8 +75,6 @@ pub const ADVICE_NORMAL_AFTER: Duration = Duration::from_secs(30);
 /// The files the VMM makes in `vmm/` that the node moves into the run directory before the guest
 /// runs.
 pub const MOVED_FILES: [&str; 3] = [API_SOCKET, VMM_LOG_FILE, VSOCK_SOCKET];
-/// How often the driver logs a VMM still alive after a checkpoint's `SIGKILL`.
-pub const SURVIVOR_LOG_EVERY: Duration = Duration::from_secs(30);
 
 /// The Firecracker driver.
 #[derive(Debug)]
@@ -1747,33 +1745,10 @@ impl Driver for FirecrackerDriver {
     fn checkpoint(
         &self,
         op: OperationId,
-        vm: FirecrackerVm,
+        vm: &FirecrackerVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<FirecrackerVm>> {
-        let inner = Arc::clone(&vm.inner);
-        let capture = match self.capture(op, &inner, &request, CaptureForm::Ends) {
-            Ok(capture) => capture,
-            Err(error) if error.disposition() == Disposition::Gone => {
-                self.release(&inner, false);
-                return Err(HandleBack::lost(error));
-            }
-            Err(error) => return Err(HandleBack::keep(vm, error)),
-        };
-        if let Err(error) = inner.signal()
-            && inner.process.exit().status().is_none()
-        {
-            let disposition = match self.move_off_sealed(&inner) {
-                Ok(()) => Disposition::StillRunning,
-                Err(_) => Disposition::Indeterminate,
-            };
-            return Err(HandleBack::keep(
-                vm,
-                host_error("checkpoint", disposition, "send SIGKILL", error),
-            ));
-        }
-        let exit = inner.process.exit();
-        self.watch_checkpointed(Arc::clone(&inner));
-        Ok(Checkpointed { capture, exit })
+    ) -> Result<Capture> {
+        self.capture(op, &vm.inner, &request, CaptureForm::Ends)
     }
 
     fn checkpoint_held(
@@ -1789,13 +1764,14 @@ impl Driver for FirecrackerDriver {
         self.run_held_again(op, &vm.inner, capture)
     }
 
-    fn end_keeping_disks(
-        &self,
-        op: OperationId,
-        vm: FirecrackerVm,
-    ) -> std::result::Result<Ended, HandleBack<FirecrackerVm>> {
-        // The run directory holds only links: the disks' writers stay in their chains.
-        self.kill(op, vm)
+    fn resume_stopped(&self, op: OperationId, vm: &FirecrackerVm, dir: &Path) -> Result<()> {
+        let _ = op;
+        self.run_stopped_again(&vm.inner, dir)
+    }
+
+    fn checkpoint_disks(&self, op: OperationId, vm: &FirecrackerVm, dir: &Path) -> Result<()> {
+        let _ = op;
+        self.stop_disks(&vm.inner, dir)
     }
 
     fn cut_root(&self, op: OperationId, vm: &FirecrackerVm) -> Result<RootCut> {

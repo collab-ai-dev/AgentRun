@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, BackendKind, OperationId};
-use agentrun_telemetry::FailureTracker;
 use agentrun_vmm_driver::cpu_template::{CpuTemplateCatalog, CpuTemplateSet, derived_set, qualify};
 use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, check_adoption, classify, remove_run_dir,
@@ -39,12 +38,11 @@ use agentrun_vmm_driver::jail::priority::{POOL_OOM_SCORE_ADJ, Priority};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCKET};
 use agentrun_vmm_driver::pool::{HotPace, POOL_MARKER_FILE, PoolMarker, ProcessPool};
 use agentrun_vmm_driver::spawn::{SpawnDiagnostics, spawn_wait_error, wait_for_api_socket};
-use agentrun_vmm_driver::timeouts::CHECKPOINT_SURVIVOR_LOG_EVERY;
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
-    BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest,
-    Driver, DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
+    BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, CreateRequest, Driver,
+    DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
     MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round,
     RoundRequest, ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead,
     VmShape,
@@ -121,7 +119,6 @@ pub(crate) struct Inner {
     pub(crate) taken: Mutex<Vec<Taken>>,
     pub(crate) refilling: AtomicBool,
     pub(crate) stopping: AtomicBool,
-    pub(crate) survivors: FailureTracker,
     /// What the node's start-up proofs proved: the settings' until they answer.
     pub(crate) proofs: RwLock<agentrun_vmm_ir::HostProofs>,
 }
@@ -215,10 +212,6 @@ impl CloudHypervisorDriver {
                 taken: Mutex::new(Vec::new()),
                 refilling: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
-                survivors: FailureTracker::new(
-                    "a VMM alive after its checkpoint's SIGKILL",
-                    CHECKPOINT_SURVIVOR_LOG_EVERY,
-                ),
             }),
         })
     }
@@ -1993,11 +1986,11 @@ impl Driver for CloudHypervisorDriver {
     fn checkpoint(
         &self,
         op: OperationId,
-        vm: ChVm,
+        vm: &ChVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<ChVm>> {
+    ) -> Result<Capture> {
         let _ = op;
-        self.inner.checkpoint(vm, &request)
+        self.inner.capture(vm, &request, CaptureForm::Ends)
     }
 
     fn checkpoint_held(
@@ -2015,13 +2008,14 @@ impl Driver for CloudHypervisorDriver {
         self.inner.resume_held(vm, capture)
     }
 
-    fn end_keeping_disks(
-        &self,
-        op: OperationId,
-        vm: ChVm,
-    ) -> std::result::Result<Ended, HandleBack<ChVm>> {
-        // The run directory holds no disk: the writers stay in their chains.
-        self.kill(op, vm)
+    fn resume_stopped(&self, op: OperationId, vm: &ChVm, dir: &Path) -> Result<()> {
+        let _ = op;
+        self.inner.resume_stopped(vm, dir)
+    }
+
+    fn checkpoint_disks(&self, op: OperationId, vm: &ChVm, dir: &Path) -> Result<()> {
+        let _ = op;
+        self.inner.checkpoint_disks(vm, dir)
     }
 
     fn cut_root(&self, op: OperationId, vm: &ChVm) -> Result<agentrun_vmm_driver::RootCut> {

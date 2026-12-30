@@ -153,11 +153,12 @@ pub struct ByteRun {
 pub enum CaptureForm {
     /// `snapshot`: the VM runs on, and each writable disk's delta is cut.
     Resumes,
-    /// `checkpoint`: the VM ends (the answer comes once the VMM has `SIGKILL`), and each delta
-    /// is sealed where it is.
+    /// `checkpoint`: the VM's run ends with the capture. It stays paused until the caller made
+    /// the checkpoint whole and ends it, or runs it again (`resume_held`), and each delta is
+    /// sealed where it is.
     Ends,
-    /// `checkpoint_held`: the VM stays paused until the caller ends it or runs it again
-    /// (`resume_held`), and each delta is sealed where it is.
+    /// `checkpoint_held`: as `checkpoint`, of a VM that may run on after its checkpoint is
+    /// recorded: of what it wrote since its rounds, where it has some.
     Held,
 }
 
@@ -246,15 +247,6 @@ pub struct Capture {
     /// The checkpoint drops the scratch disks (the node's word, which no driver sets): the
     /// seal keeps no data of theirs, and a restore finds each fresh over its base.
     pub drops_scratch: bool,
-}
-
-/// A checkpoint that ended its VM.
-#[derive(Debug)]
-pub struct Checkpointed {
-    pub capture: Capture,
-    /// The VMM's exit. A process still alive after its `SIGKILL` keeps the VM's launch
-    /// reserved until this fires; the checkpoint stands either way.
-    pub exit: ExitWatch,
 }
 
 /// A VM that ended.
@@ -594,16 +586,19 @@ pub trait Driver: Send + Sync {
         unsupported("snapshot_observed")
     }
 
-    /// Captures the VM and ends it; the answer comes once the VMM has `SIGKILL`. A `SIGKILL`
-    /// that cannot be sent fails the checkpoint and gives the handle back.
+    /// Captures the VM whose run ends with the capture, and keeps it paused. The disks' only
+    /// names are those of the VM until its caller has given them to the checkpoint and recorded
+    /// it: only then the caller ends the VM. Where one of these steps fails it runs the VM again
+    /// ([`Driver::resume_held`]).
     fn checkpoint(
         &self,
         op: OperationId,
-        vm: Self::Vm,
+        vm: &Self::Vm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<Self::Vm>>;
+    ) -> Result<Capture>;
 
-    /// Captures the VM and keeps it paused.
+    /// As [`Driver::checkpoint`], for a VM that may run on after its checkpoint is recorded: what
+    /// it wrote since its rounds, where it has some.
     fn checkpoint_held(
         &self,
         op: OperationId,
@@ -616,17 +611,18 @@ pub trait Driver: Send + Sync {
     /// A VM that cannot take its pages back answers `not_applied` and does not run.
     fn resume_held(&self, op: OperationId, vm: &Self::Vm, capture: &Capture) -> Result<()>;
 
-    /// Ends the VM and keeps its disks for a capture of the disks alone.
-    fn end_keeping_disks(
-        &self,
-        op: OperationId,
-        vm: Self::Vm,
-    ) -> std::result::Result<Ended, HandleBack<Self::Vm>> {
-        let _ = op;
-        Err(HandleBack::keep(
-            vm,
-            DriverError::unsupported("end_keeping_disks", "the backend does not offer it"),
-        ))
+    /// Runs an adopted VM again that a control process which is gone left in the middle of a
+    /// capture into `dir`: gives back the pages that the capture took, moves each drive off a
+    /// writer that is sealed, unpauses, and removes `dir`. A VM that runs already gets its pages
+    /// back. One that cannot take them back answers `not_applied` and does not run.
+    fn resume_stopped(&self, op: OperationId, vm: &Self::Vm, dir: &Path) -> Result<()>;
+
+    /// Stops the guest for a capture of its disks alone into `dir`: the VMM seals each writable
+    /// disk where it is, and no memory is written. As after [`Driver::checkpoint`] the VM stays
+    /// paused, and its caller ends it or runs it again ([`Driver::resume_held`]).
+    fn checkpoint_disks(&self, op: OperationId, vm: &Self::Vm, dir: &Path) -> Result<()> {
+        let _ = (op, vm, dir);
+        unsupported("checkpoint_disks")
     }
 
     /// Cuts the root's delta while the guest runs.

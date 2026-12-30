@@ -362,6 +362,82 @@ fn a_paused_disk_is_sealed_where_it_is() {
     assert!(other.seal_in_place(&mut Refusing).is_err());
 }
 
+/// The hold `name` of a pause of `drive`, whose writer is sealed: the names it keeps.
+fn hold_of_a_pause(node: &crate::testing::Node, drive: &Drive, name: &str) -> Vec<String> {
+    let hold = crate::hold::Hold::create(&node.root, name, &node.checkpoint(name)).unwrap();
+    let chain = hold
+        .link_paused(
+            drive.vm().path(),
+            &drive.writer_name().unwrap(),
+            &sealed_name(name, 0, None),
+        )
+        .unwrap();
+    chain.sealed().iter().map(|d| d.name.clone()).collect()
+}
+
+#[test]
+fn a_guest_that_runs_on_after_a_seal_moves_to_a_new_writer_and_is_captured_again() {
+    let node = node(8);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    // No capture reached the drive: nothing moves.
+    assert_eq!(Cut::move_on(&drive, "ck", &mut updater).unwrap(), None);
+    assert_eq!(names(&drive), ["drive-0.base", "drive-0.cow"]);
+
+    // The pause sealed it and failed: the engine takes no write until the drive moved.
+    drive.seal_in_place(&mut updater).unwrap();
+    assert!(updater.engine.write(BLOCK, &[2; 4096]).is_err());
+    let moved = Cut::move_on(&drive, "ck", &mut updater).unwrap().unwrap();
+    assert_eq!(moved.sealed, "ck.d0.1.cow");
+    updater.engine.write(BLOCK, &[2; 4096]).unwrap();
+    assert!(!is_sealed(&drive.vm().file(&drive.writer_name().unwrap())).unwrap());
+
+    // The same capture is taken again and fails again: each sealed file has its own name.
+    drive.seal_in_place(&mut updater).unwrap();
+    let moved = Cut::move_on(&drive, "ck", &mut updater).unwrap().unwrap();
+    assert_eq!(moved.sealed, "ck.d0.2.cow");
+    updater.engine.write(2 * BLOCK, &[3; 4096]).unwrap();
+    let expected = updater.read_all();
+
+    // The third time it stands. No file in its hold has a writer's name, so a restore makes the
+    // writer of its VM beside them.
+    drive.seal_in_place(&mut updater).unwrap();
+    assert_eq!(
+        hold_of_a_pause(&node, &drive, "ck"),
+        ["ck.d0.cow", "ck.d0.2.cow", "ck.d0.1.cow"]
+    );
+    let hold = crate::hold::Hold::open(&node.root, "ck").unwrap();
+    crate::index::ensure_index(&hold.chain("ck.d0.cow").unwrap()).unwrap();
+    let restored = Drive::new(node.root.vm("r").unwrap(), 0, &node.run.join("r-0"));
+    crate::hold::lay_out(
+        &hold,
+        "ck.d0.cow",
+        &restored,
+        BaseSource::File(&node.base),
+        WriterOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(read_drive(&restored), expected);
+}
+
+#[test]
+fn a_move_off_a_seal_that_the_vmm_refuses_leaves_the_drive_where_it_was() {
+    let node = node(8);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    drive.seal_in_place(&mut updater).unwrap();
+    let before = names(&drive);
+    assert!(Cut::move_on(&drive, "ck", &mut Refusing).is_err());
+    assert_eq!(names(&drive), before);
+    assert_eq!(drive.writer_name().unwrap(), "drive-0.cow");
+    // A move whose answer was lost stands.
+    let mut lost = LostAnswer(updater);
+    assert!(Cut::move_on(&drive, "ck", &mut lost).unwrap().is_some());
+    lost.0.engine.write(BLOCK, &[2; 4096]).unwrap();
+}
+
 /// Reads the whole disk through a fresh engine over the drive's link.
 fn read_drive(drive: &Drive) -> Vec<u8> {
     let mut engine =

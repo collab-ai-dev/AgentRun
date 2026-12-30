@@ -26,9 +26,9 @@ use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, UnownedReason, UnownedVmm,
 };
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed,
-    CreateRequest as DriverCreate, Driver, DriverError, Ended, ExitSignal, ExitStatus, ExitWatch,
-    HandleBack, ResizeRequest, Resized, RestoreRequest, SnapshotDescription, Vm, VmShape,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CreateRequest as DriverCreate, Driver,
+    DriverError, Ended, ExitSignal, ExitStatus, ExitWatch, HandleBack, ResizeRequest, Resized,
+    RestoreRequest, SnapshotDescription, Vm, VmShape,
 };
 use agentrun_vmm_ir::test_support::linux_spec;
 use agentrun_vmm_ir::{
@@ -593,33 +593,26 @@ impl Driver for FakeDriver {
     fn checkpoint(
         &self,
         _op: OperationId,
-        vm: FakeVm,
+        vm: &FakeVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<FakeVm>> {
+    ) -> agentrun_vmm_driver::Result<Capture> {
         self.call("checkpoint");
-        if let Err(error) = self.live(&vm, "checkpoint") {
-            return Err(HandleBack::lost(error));
-        }
+        self.live(vm, "checkpoint")?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
         {
-            return match disposition {
-                Disposition::Gone => {
-                    self.host.exit(vm.backend_id);
-                    Err(HandleBack::lost(failed("checkpoint", disposition)))
-                }
+            match disposition {
+                Disposition::Gone => self.host.exit(vm.backend_id),
                 Disposition::Applied => {
-                    self.write_checkpoint(&vm, request.dir);
-                    Err(HandleBack::keep(vm, failed("checkpoint", disposition)))
+                    self.write_checkpoint(vm, request.dir);
                 }
-                _ => Err(HandleBack::keep(vm, failed("checkpoint", disposition))),
-            };
+                _ => {}
+            }
+            return Err(failed("checkpoint", disposition));
         }
-        let (capture, _) = self.write_checkpoint(&vm, request.dir);
-        let exit = self.when_ended(&vm);
-        self.host.exit(vm.backend_id);
-        Ok(Checkpointed { capture, exit })
+        let (capture, _) = self.write_checkpoint(vm, request.dir);
+        Ok(capture)
     }
 
     fn checkpoint_held(
@@ -643,6 +636,18 @@ impl Driver for FakeDriver {
         Err(DriverError::unsupported(
             "resume_held",
             "the fake holds no VM",
+        ))
+    }
+
+    fn resume_stopped(
+        &self,
+        _op: OperationId,
+        _vm: &FakeVm,
+        _dir: &Path,
+    ) -> agentrun_vmm_driver::Result<()> {
+        Err(DriverError::unsupported(
+            "resume_stopped",
+            "the fake stops no VM",
         ))
     }
 

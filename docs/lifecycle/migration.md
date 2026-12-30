@@ -255,13 +255,16 @@ resume and a waking request get `409`; every mutation but a kill is refused whil
 |---|---|
 | The pause is refused (not running, an operation in flight) | The migration fails with that reason; the sandbox is untouched |
 | The source cannot commit before its stop timeout | The source runs its held VM again, or restores the guest where no VM is held, and reports; `stop_timeout`, `running_on_source` |
-| The held VM's resume is not answered and its VMM is still there | The guest may have written the disks its checkpoint shares: the node ends the VM and quarantines the sandbox |
+| The held VM's resume is not answered, or its VMM is gone by then | The guest may have written the disks its checkpoint shares: the sandbox is quarantined with the VM it has, and its checkpoint is never restored |
+| The held VM surely did not run | The node ends it and restores the guest from the checkpoint; `running_on_source` |
+| The source's store refuses the row of the way back | The guest stays stopped in its VM, over a whole checkpoint. The source tries again every second, and a resume of the sandbox, which the settled handoff lets through, is another try; the migration hears of the outcome once there is one |
 | The target did not take the last round before the stop | The source gives the rounds back before any stop; `target_failed`, `running_on_source` |
 | The export plans a file the source no longer holds | The publication is terminal and the handoff rolls back at once |
 | The encode of the stop's last pages over the rounds' chain is lost or fails | The publication is refused; `source_failed`, `running_on_source` |
 | The migrator aborts before the commit | `aborted`; the commit answers `superseded`; the source runs its guest again |
 | A tenant kills the sandbox | The anchor is deleted; the operation ends `ended` |
 | A control process of the source restarts with a VM held | It ends the held VM; the handoff goes on, or rolls back by a restore of the checkpoint |
+| It restarts while the held VM is on its way back (the row is `running` with `runs_again`) | It adopts the VM and finishes the way: the guest runs on with what it wrote meanwhile. With no VMM left the sandbox is quarantined |
 
 A rollback cancels the publication and reclaims what the handoff linked for the peers before the
 held VM runs again. The rollback gives the sandbox the deadline it had running, and does not start
@@ -277,17 +280,19 @@ paused handoff that fails, which stopped nothing. Running a held VM again goes i
 2. The row is read again: a row `quarantined` (a disk lost writes the guest was told were done) or `ended` (no worker serves its
 disk) ends the VM, which never runs.
 
-3. Resume the held VM; a failure ends it, and quarantines the row only where the outcome is indeterminate. The VMM takes the
+3. Write the row: `running`, with the running deadline and the mark `runs_again`, still over its checkpoint. It takes the charge
+the seal kept for the VM. From here the checkpoint may be older than the guest's disks, so no start of the node goes back to it.
+
+4. Resume the held VM. One that surely did not run gets its row `paused` again, then ends, and the checkpoint is restored; any
+other failure quarantines the row and keeps the VM. The VMM takes the
 capture's pages back into the guest's written set, so the memory writer the stop sealed is replaced by an empty one over the same
 parent: the guest's next capture (a snapshot, a pause or another move) is one layer over the memory it maps. Where no writer can be
 made the guest runs on and its captures are refused.
 
-4. Reattach the filesystems, reopen egress, remount scratch.
+5. Reopen egress, reattach the filesystems, remount scratch, file the handle.
 
-5. File the handle and restore the row: its snapshot, resume mode, checkpoint and pause kind put back; `running`; the expiry the
-running deadline.
-
-6. Settle the charge the seal kept.
+6. Write the row without the mark and without the checkpoint. A store that refuses it leaves the mark, which the next pause or
+the next start of the node takes away.
 
 7. Only then remove the checkpoint's artifact row; a failure here is left to the sweep.
 
@@ -317,7 +322,7 @@ paused plan on a sandbox that is neither `paused` nor `archiving`.
 |---|---|
 | The commit's answer is lost | The source sends it again; the store answers by the attempt. The source runs its guest again only when the store says the commit did not apply. |
 | The control store is down at the commit | The source stays stopped and sends the commit again until its deadline, then asks to abandon every second **with the guest still stopped**: the stop lasts as long as the store's outage, because the source never runs again on `refused` alone. This is a deliberate cost to availability: a running copy on each side would be two owners |
-| A seal fails after the stop | The row stays `pausing`; the migration ends `outcome_ambiguous` at its deadline, and the held VM stays held until a kill or a restart of the node |
+| A seal fails after the stop | The checkpoint is taken back and the guest runs on at the source; the migration ends `source_failed`. A guest that cannot be given back stays paused with its files, and its row is quarantined |
 | The node crashes between the end of an archive and the guest's restart | The sandbox is left paused with no journal; a tenant's resume starts it |
 | The target's restore answer is lost | `advance` reads the target's status; a run it proves is confirmed |
 | A late restore reaches a target after a revert | The target's fence refuses every restore at that tenancy or below ([archive.md](archive.md#the-target-node)); a restore names its target instance, so a request for an old instance is refused |

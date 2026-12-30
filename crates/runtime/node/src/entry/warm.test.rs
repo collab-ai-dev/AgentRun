@@ -603,6 +603,26 @@ fn a_frozen_build_enters_the_index_paused_and_charges_no_running_shape() {
 }
 
 #[test]
+fn a_frozen_build_whose_checkpoint_is_not_kept_ends_with_nothing_left() {
+    let node = FakeNode::local();
+    let id = sandbox();
+    // No hold can be made: a file is where their directory stands.
+    let holds = node.local.as_ref().unwrap().delta_root().holds();
+    std::fs::remove_dir_all(&holds).unwrap();
+    std::fs::write(&holds, b"in the way").unwrap();
+    node.engine()
+        .build_frozen(warm_request(node.boot_request(id), FROZEN))
+        .unwrap_err();
+    assert!(node.host.calls().contains(&"checkpoint"));
+    assert!(node.engine().warm_index().list().is_empty());
+    assert!(node.host.live().is_empty(), "the build's VM ended");
+    let left: Vec<_> = std::fs::read_dir(node.engine().core.settings.snapshots_dir())
+        .map(|found| found.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
 fn a_take_of_frozen_stock_restores_it_and_runs_the_owed_hook() {
     let node = FakeNode::with(
         TemplateHooks {

@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served};
 use agentrun_chains::versions::{VersionSource, base_identity};
-use agentrun_chains::{
-    ChainReader, DataDirectory, DeltaRoot, DiskChain, WriterOptions, lay_out_version,
-};
+use agentrun_chains::{ChainReader, DataDirectory, DeltaRoot, DiskChain, WriterOptions, lay_out};
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_identity::{CopyId, DiskVersionId, ObjectDigest, SandboxId, Uuid};
@@ -229,7 +227,7 @@ impl Bench {
     pub(crate) fn start_from(&self, vm: &str, held: &CheckedOut) -> (Drive, Engine) {
         let run = self.root.path().join(format!("{vm}-0"));
         let drive = Drive::new(self.root.vm(vm).unwrap(), 0, &run);
-        lay_out_version(
+        lay_out(
             &held.hold,
             &held.head,
             &drive,

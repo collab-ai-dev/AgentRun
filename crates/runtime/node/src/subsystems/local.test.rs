@@ -504,6 +504,21 @@ fn a_seal_interrupted_after_its_hold_is_finished_by_the_next() {
     assert!(capture.dir.join(image_name(drive)).exists());
 }
 
+#[test]
+fn a_checkpoint_that_lacks_the_writer_of_a_disk_is_not_kept() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let capture = fixture.capture("cp-m", &spec, CaptureForm::Ends);
+    fs::remove_file(root_writer(&spec)).unwrap();
+    let error = fixture.assembly.seal(sandbox, &capture).unwrap_err();
+    assert!(error.to_string().contains("does not read"), "{error}");
+    assert!(
+        Hold::open(fixture.assembly.delta_root(), "cp-m").is_err(),
+        "no hold names the checkpoint"
+    );
+}
+
 // ---------------------------------------------------------------- the engine over local chains
 
 fn pause() -> crate::PauseRequest {

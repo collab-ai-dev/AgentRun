@@ -95,6 +95,35 @@ fn a_running_handoff_holds_its_vm_and_ends_it_at_the_commit() {
 }
 
 #[test]
+fn a_stop_whose_checkpoint_is_not_kept_runs_the_guest_on_at_its_source() {
+    let node = FakeNode::local();
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    let stop = mutation();
+    // The name the checkpoint takes is a file's: the placement fails after the guest stopped.
+    let snapshots = node.engine().core.settings.snapshots_dir();
+    std::fs::create_dir_all(&snapshots).unwrap();
+    let taken = snapshots.join(format!("{backend}-{}", stop.operation_id));
+    std::fs::write(&taken, b"in the way").unwrap();
+    node.engine()
+        .handoff_pause(id, stop, record(true))
+        .unwrap_err();
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert!(node.host.stopped().is_empty());
+    assert_eq!(node.host.live(), [backend], "in the VM it had");
+    assert!(!node.engine().holds_vm(&id));
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert!(node.archives.commits.lock().is_empty());
+    // The next stop is kept, and its guest moves.
+    node.engine()
+        .handoff_pause(id, mutation(), record(true))
+        .unwrap();
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Ended);
+}
+
+#[test]
 fn a_refused_commit_is_never_a_rollback_alone() {
     let node = FakeNode::new();
     let id = node.create();

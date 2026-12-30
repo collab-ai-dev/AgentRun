@@ -28,9 +28,9 @@ use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, UnownedReason, UnownedVmm,
 };
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed,
-    CreateRequest as DriverCreate, Driver, DriverError, Ended, ExitSignal, ExitStatus, ExitWatch,
-    HandleBack, ResizeRequest, Resized, RestoreRequest, SnapshotDescription, Vm, VmShape,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CreateRequest as DriverCreate, Driver,
+    DriverError, Ended, ExitSignal, ExitStatus, ExitWatch, HandleBack, ResizeRequest, Resized,
+    RestoreRequest, SnapshotDescription, Vm, VmShape,
 };
 use agentrun_vmm_ir::test_support::linux_spec;
 use agentrun_vmm_ir::{
@@ -114,6 +114,10 @@ pub enum FakeFault {
     CutFails(Disposition),
     /// The next call that runs a stopped guest again is not answered.
     ResumeFails,
+    /// The next held guest runs again, and the call that asked for it hears nothing.
+    ResumeUnheard,
+    /// The node dies once the next stopped guest runs again, before the call answers.
+    NodeDiesOnceResumed,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -131,6 +135,7 @@ struct Proc {
     template: String,
     description: VmDescription,
     state: ProcState,
+    stopped: bool,
     silent: bool,
     oom_kills: u64,
     unowned: bool,
@@ -336,6 +341,24 @@ impl FakeHost {
         exit.fire(status);
     }
 
+    /// Notes that a capture stopped a VM's guest, or that it runs again.
+    fn stop(&self, backend: BackendId, stopped: bool) {
+        if let Some(proc) = self.state.lock().procs.get_mut(&backend) {
+            proc.stopped = stopped;
+        }
+    }
+
+    /// The live VMMs whose guest a capture left stopped.
+    pub fn stopped(&self) -> Vec<BackendId> {
+        self.state
+            .lock()
+            .procs
+            .values()
+            .filter(|proc| proc.state != ProcState::Exited && proc.stopped)
+            .map(|proc| proc.backend_id)
+            .collect()
+    }
+
     /// Makes a VMM's guest silent or answering.
     pub fn set_silent(&self, backend: BackendId, silent: bool) {
         if let Some(proc) = self.state.lock().procs.get_mut(&backend) {
@@ -423,7 +446,9 @@ impl agentrun_chains::DriveUpdater for Seal {
         &mut self,
         update: &agentrun_cow::DriveUpdate,
     ) -> std::result::Result<(), agentrun_error::BoxError> {
-        if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) {
+        let sealed =
+            agentrun_chains::writer::is_sealed(&self.0).map_err(agentrun_error::BoxError::new)?;
+        if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) && !sealed {
             agentrun_chains::writer::seal(&self.0)
                 .map(drop)
                 .map_err(agentrun_error::BoxError::new)?;
@@ -608,6 +633,7 @@ impl FakeDriver {
                 template: template.to_owned(),
                 description,
                 state,
+                stopped: false,
                 silent,
                 oom_kills: 0,
                 unowned: false,
@@ -723,6 +749,19 @@ impl FakeDriver {
         (capture, description)
     }
 
+    /// A stopped guest runs, then its capture's files go.
+    fn runs_again(&self, vm: &FakeVm, dir: &Path) {
+        self.host.stop(vm.backend_id, false);
+        if self
+            .host
+            .take(|fault| *fault == FakeFault::NodeDiesOnceResumed)
+            .is_some()
+        {
+            std::panic::resume_unwind(Box::new(crate::kp::Crash));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn read_checkpoint(dir: &Path) -> Option<FakeCheckpoint> {
         serde_json::from_slice(&fs::read(dir.join(CHECKPOINT_FILE)).ok()?).ok()
     }
@@ -742,6 +781,49 @@ impl FakeDriver {
     /// The VM a checkpoint the fake driver wrote in `dir` saved.
     pub fn saved_vm(dir: &Path) -> Option<VmDescription> {
         FakeDriver::read_checkpoint(dir).map(|checkpoint| checkpoint.description)
+    }
+
+    /// Moves each drive of the VM's chains that the capture into `dir` left on a sealed writer.
+    fn move_drives_on(
+        &self,
+        vm: &FakeVm,
+        dir: &Path,
+        operation: &'static str,
+    ) -> Result<(), DriverError> {
+        let refused = |error: String| {
+            agentrun_vmm_driver::DriverError::failed(operation, Disposition::NotApplied, error)
+        };
+        let hold = agentrun_chains::names::hold_of_checkpoint(dir)
+            .ok_or_else(|| refused(format!("{} names no hold", dir.display())))?;
+        let Some(description) = self.vm_description(vm) else {
+            return Ok(());
+        };
+        for slot in description.layout().drives() {
+            let (false, Some(dir), Ok(index)) = (
+                slot.read_only,
+                slot.path.as_path().parent(),
+                u32::try_from(slot.index),
+            ) else {
+                continue;
+            };
+            let vm_dir = agentrun_chains::VmDir::at(dir);
+            let drive = agentrun_chains::Drive::new(
+                vm_dir.clone(),
+                index,
+                &vm_dir.file(&format!("d{index}")),
+            );
+            // A layout with no chain has no writer to move.
+            let Ok(writer) = drive.writer_name() else {
+                continue;
+            };
+            let writer = dir.join(writer);
+            if agentrun_chains::writer::is_sealed(&writer).is_err() {
+                continue;
+            }
+            agentrun_chains::Cut::move_on(&drive, &hold, &mut Seal(writer))
+                .map_err(|error| refused(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn live(&self, vm: &FakeVm, operation: &'static str) -> Result<(), DriverError> {
@@ -1317,63 +1399,51 @@ impl Driver for FakeDriver {
     fn checkpoint(
         &self,
         _op: OperationId,
-        vm: FakeVm,
+        vm: &FakeVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<FakeVm>> {
+    ) -> agentrun_vmm_driver::Result<Capture> {
         self.call("checkpoint");
-        if let Err(error) = self.live(&vm, "checkpoint") {
-            return Err(HandleBack::lost(error));
-        }
-        if let Err(error) = self.check_form(&vm, "checkpoint", request.memory) {
-            return Err(HandleBack::keep(vm, error));
-        }
+        self.live(vm, "checkpoint")?;
+        self.check_form(vm, "checkpoint", request.memory)?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
         {
-            return match disposition {
-                Disposition::Gone => {
-                    self.host.exit(vm.backend_id);
-                    Err(HandleBack::lost(failed("checkpoint", disposition)))
-                }
+            match disposition {
+                Disposition::Gone => self.host.exit(vm.backend_id),
                 Disposition::Applied => {
-                    self.write_checkpoint(&vm, request.dir);
-                    Err(HandleBack::keep(vm, failed("checkpoint", disposition)))
+                    self.write_checkpoint(vm, request.dir);
                 }
-                _ => Err(HandleBack::keep(vm, failed("checkpoint", disposition))),
-            };
+                _ => {}
+            }
+            return Err(failed("checkpoint", disposition));
         }
-        let (mut capture, _) = self.write_checkpoint(&vm, request.dir);
+        let (mut capture, _) = self.write_checkpoint(vm, request.dir);
         capture.memory = request.memory;
-        self.captured(&vm, request.memory, false);
-        let exit = self.when_ended(&vm);
-        self.host.exit(vm.backend_id);
-        Ok(Checkpointed { capture, exit })
+        self.captured(vm, request.memory, false);
+        self.host.stop(vm.backend_id, true);
+        Ok(capture)
     }
 
-    fn end_keeping_disks(
+    fn checkpoint_disks(
         &self,
-        op: OperationId,
-        vm: FakeVm,
-    ) -> std::result::Result<Ended, HandleBack<FakeVm>> {
-        self.call("end_keeping_disks");
-        if let Err(error) = self.live(&vm, "end_keeping_disks") {
-            return Err(HandleBack::lost(error));
-        }
+        _op: OperationId,
+        vm: &FakeVm,
+        _dir: &Path,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("checkpoint_disks");
+        self.live(vm, "checkpoint_disks")?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
         {
             if disposition == Disposition::Gone {
                 self.host.exit(vm.backend_id);
-                return Err(HandleBack::lost(failed("end_keeping_disks", disposition)));
             }
-            return Err(HandleBack::keep(
-                vm,
-                failed("end_keeping_disks", disposition),
-            ));
+            return Err(failed("checkpoint_disks", disposition));
         }
-        self.kill(op, vm)
+        self.host.stop(vm.backend_id, true);
+        Ok(())
     }
 
     fn checkpoint_held(
@@ -1409,6 +1479,7 @@ impl Driver for FakeDriver {
         capture.form = CaptureForm::Held;
         capture.memory = request.memory;
         self.captured(vm, request.memory, false);
+        self.host.stop(vm.backend_id, true);
         Ok(capture)
     }
 
@@ -1426,8 +1497,48 @@ impl Driver for FakeDriver {
         {
             return Err(failed("resume_held", disposition));
         }
-        let _ = std::fs::remove_dir_all(&capture.dir);
+        if self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ResumeFails))
+            .is_some()
+        {
+            return Err(failed("resume_held", Disposition::NotApplied));
+        }
+        self.move_drives_on(vm, &capture.dir, "resume_held")?;
+        if self
+            .host
+            .take(|fault| *fault == FakeFault::ResumeUnheard)
+            .is_some()
+        {
+            self.host.stop(vm.backend_id, false);
+            return Err(failed("resume_held", Disposition::Indeterminate));
+        }
+        self.runs_again(vm, &capture.dir);
         Ok(())
+    }
+
+    fn resume_stopped(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        dir: &Path,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("resume_stopped");
+        self.live(vm, "resume_stopped")?;
+        if self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ResumeFails))
+            .is_some()
+        {
+            return Err(failed("resume_stopped", Disposition::NotApplied));
+        }
+        self.move_drives_on(vm, dir, "resume_stopped")?;
+        self.runs_again(vm, dir);
+        Ok(())
+    }
+
+    fn checkpoint_manifest_file(&self) -> Option<&'static str> {
+        Some(CHECKPOINT_FILE)
     }
 
     fn describe_snapshot(
