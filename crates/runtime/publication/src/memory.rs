@@ -492,8 +492,10 @@ pub struct GenerationOver<'a> {
     /// The byte runs of the pages it owns, where the caller names them; none takes the file's
     /// data runs, on a filesystem that shows holes page by page.
     pub owned: Option<&'a [std::ops::Range<u64>]>,
-    /// The parent is the chain the guest's memory stood on before its first round: another
-    /// checkpoint's of the subject's tenant, whose subject the parent's need not be.
+    /// The parent is the chain the guest's memory stood on before its first round, another
+    /// checkpoint's: whose subject the parent's need not be, nor of its tenant. The guest was
+    /// restored from it, so its tenant may read it, and the origin's store judges by the same rule
+    /// what an artifact may name.
     pub lineage: bool,
 }
 
@@ -522,7 +524,7 @@ pub fn encode_over(
         .transpose()?;
     if let Some(parent) = &parent
         && parent.subject != input.subject
-        && !(input.lineage && parent.subject.tenant() == input.subject.tenant())
+        && !input.lineage
     {
         return refused(format!(
             "a parent chain whose subject is {}",
@@ -672,7 +674,8 @@ pub struct LayersOver<'a> {
     pub state: &'a Path,
     /// How the data is stored.
     pub compression: Compression,
-    /// The artifact the chain realizes, of the parent's tenant.
+    /// The artifact the chain realizes. The parent's may be another tenant's: a guest often starts
+    /// from a template that its tenant may read and does not own.
     pub subject: ArtifactId,
     /// The producer build the document names.
     pub producer: &'a str,
@@ -689,12 +692,6 @@ pub fn encode_layers_over(
     stop: &Stop,
 ) -> Result<EncodedMemory> {
     let parent = stored_document(store, input.parent)?;
-    if parent.subject.tenant() != input.subject.tenant() {
-        return refused(format!(
-            "a parent chain whose subject is {}",
-            parent.subject
-        ));
-    }
     let pages = input
         .regions
         .iter()

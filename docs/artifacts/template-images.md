@@ -167,8 +167,10 @@ of the guest's `/`; the disk stays sparse.
 
 8. 
 
-   Holds the version as a template, its new images kept decoded as they were built, and builds its startup checkpoint as a prepare does (boot in a build sandbox, wait for
-the start, stop the vCPUs; no freeze, because the build sandbox ends at its checkpoint).
+   Holds the version as a template, its new images kept decoded as they were built, and builds its startup checkpoint as a prepare does,
+with every step of one ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)): a build sandbox boots, its
+application becomes ready, the version's `prime` and hook run, the guest settles, is trimmed and shed, and is captured (no freeze,
+because the build sandbox ends at its checkpoint); then a first restore records what it reads.
 
 9. 
 

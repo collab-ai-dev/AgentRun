@@ -767,7 +767,7 @@ fn a_generation_past_the_deepest_or_of_another_checkpoint_is_refused() {
 }
 
 #[test]
-fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
+fn a_first_round_lies_over_the_chain_of_another_checkpoint_whoever_owns_it() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
@@ -821,22 +821,27 @@ fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
     expected[(6 * PAGE) as usize..(7 * PAGE) as usize].fill(0x66);
     assert_eq!(read_memory(document, &from_store(&store)), expected);
 
-    // Another tenant's chain is no lineage.
+    // A guest restored from a template of another tenant is one of its own: the generations of
+    // the template keep their names, and the new one belongs to the guest's checkpoint.
     let elsewhere = ArtifactId::new_v7(
         false,
         agentrun_identity::TenantId::parse("t9z8y7x6").unwrap(),
     );
-    assert!(matches!(
-        encode_over(
-            &store,
-            &GenerationOver {
-                lineage: true,
-                ..over(&file, Some(parent), elsewhere)
-            },
-            &Stop::new()
-        ),
-        Err(crate::PublicationError::Refused { .. })
-    ));
+    let other = encode_over(
+        &store,
+        &GenerationOver {
+            lineage: true,
+            subject: elsewhere,
+            ..first
+        },
+        &Stop::new(),
+    )
+    .unwrap();
+    let theirs = other.document.document();
+    assert_eq!(theirs.subject, elsewhere);
+    let inherited = &restored.document.document().generations;
+    assert_eq!(theirs.generations[..inherited.len()], inherited[..]);
+    assert_eq!(read_memory(theirs, &from_store(&store)), expected);
 }
 
 #[test]

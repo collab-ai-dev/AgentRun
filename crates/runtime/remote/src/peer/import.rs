@@ -277,7 +277,14 @@ impl PeerImports {
             .map(|(digest, size)| SizedDigest { digest, size })
             .collect();
         let (held, fetched) = self
-            .gather(peer, &wanted, &objects_dir, until, Some(dir), Linking::Link)
+            .gather(
+                peer,
+                &wanted,
+                &objects_dir,
+                until,
+                Some(dir),
+                Gather::Import,
+            )
             .await?;
         fetched_bytes += fetched;
         if held.len() != wanted.len() {
@@ -453,7 +460,7 @@ impl PeerImports {
             return Err(RemoteError::refused("the store has no directory", false));
         };
         let (fetched, fetched_bytes) = self
-            .gather(&peer, &missing, &dir, until, None, Linking::None)
+            .gather(&peer, &missing, &dir, until, None, Gather::Ahead)
             .await
             .unwrap_or_else(|_| (Vec::new(), 0));
         held.extend(fetched);
@@ -464,7 +471,7 @@ impl PeerImports {
         })
     }
 
-    /// Brings `objects` into `into`: complete local objects linked where `linking` allows, the
+    /// Brings `objects` into `into`: complete local objects linked where `gather` allows, the
     /// others fetched 4 at a time from `peer`. After one fails no other starts; the started
     /// ones run to their end. Answers the objects now in `into` and the bytes fetched.
     async fn gather(
@@ -474,7 +481,7 @@ impl PeerImports {
         into: &Path,
         until: Instant,
         attempt: Option<&Path>,
-        linking: Linking,
+        gather: Gather,
     ) -> Result<(Vec<SizedDigest>, u64)> {
         let into = into.to_path_buf();
         let make = into.clone();
@@ -486,8 +493,8 @@ impl PeerImports {
         let mut to_fetch = Vec::new();
         for object in objects {
             let target = into.join(ObjectName::Content(object.digest).to_string());
-            let linked = match linking {
-                Linking::Link => {
+            let linked = match gather {
+                Gather::Import => {
                     let dirs = self.object_dirs.clone();
                     let object = *object;
                     let target = target.clone();
@@ -495,7 +502,7 @@ impl PeerImports {
                         .await
                         .map_err(blocking_error)?
                 }
-                Linking::None => false,
+                Gather::Ahead => false,
             };
             if linked {
                 done.push(*object);
@@ -522,9 +529,16 @@ impl PeerImports {
                 let peer = peer.clone();
                 let scheduler = self.scheduler.clone();
                 tasks.spawn(async move {
-                    fetch_object(&client, &peer, &scheduler, object, &target, until)
-                        .await
-                        .map(|()| object)
+                    fetch_object(
+                        &client,
+                        &peer,
+                        (&scheduler, gather.class()),
+                        object,
+                        &target,
+                        until,
+                    )
+                    .await
+                    .map(|()| object)
                 });
             }
             let Some(joined) = tasks.join_next().await else {
@@ -550,10 +564,25 @@ impl PeerImports {
     }
 }
 
+/// Who waits for the objects that are gathered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Linking {
-    Link,
-    None,
+enum Gather {
+    /// An import: a guest that stands still, or a start, waits for the whole closure. What the
+    /// node holds already is linked.
+    Import,
+    /// The objects of a round, fetched ahead while their guest runs.
+    Ahead,
+}
+
+impl Gather {
+    /// The class its requests wait in. A fill's floor is what the guests of this node leave it, so
+    /// a stopped guest's last objects would come one at a time behind other sandboxes' fills.
+    fn class(self) -> RequestClass {
+        match self {
+            Gather::Import => RequestClass::Startup,
+            Gather::Ahead => RequestClass::MemoryFill,
+        }
+    }
 }
 
 /// The first pause of a read answered busy before it asks again.
@@ -625,7 +654,7 @@ fn link_held(dirs: &[PathBuf], object: &SizedDigest, target: &Path) -> bool {
 async fn fetch_object(
     client: &Arc<PeerClient>,
     peer: &PeerEndpoint,
-    scheduler: &RequestScheduler,
+    (scheduler, class): (&RequestScheduler, RequestClass),
     object: SizedDigest,
     target: &Path,
     until: Instant,
@@ -664,8 +693,7 @@ async fn fetch_object(
         };
         // A pause holds no place among the node's requests.
         let asked = while_busy(until, "an object", || async {
-            // Mostly a moved guest's memory, and its next run waits for it.
-            let _turn = (scheduler.acquire(RequestClass::MemoryFill, 0, false, false)).await;
+            let _turn = scheduler.acquire(class, 0, false, false).await;
             client.range(peer, read(), until).await
         });
         let bytes = match asked.await {

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::{ContentDigest, OperationId};
-use agentrun_remote_reads::{Engine, EngineSettings};
+use agentrun_remote_reads::{Engine, EngineSettings, RequestClass};
 
-use super::{CANCELLED, ORDER, PeerImports, link_held};
+use super::{CANCELLED, Gather, ORDER, PeerImports, link_held};
 use crate::clock::unix_millis;
 use crate::peer::client::PeerFailure;
 use crate::peer::{ClientSettings, PeerClient, RangeIdentity};
@@ -196,4 +196,10 @@ async fn a_busy_source_is_waited_out_until_the_deadline_and_a_refusal_is_not() {
     let answer = super::while_busy(until, "a document", ask(1, refused)).await;
     assert!(matches!(answer, Err(PeerFailure::Refused { .. })));
     assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn an_import_waits_with_the_starts_and_a_round_with_the_fills() {
+    assert_eq!(Gather::Import.class(), RequestClass::Startup);
+    assert_eq!(Gather::Ahead.class(), RequestClass::MemoryFill);
 }
