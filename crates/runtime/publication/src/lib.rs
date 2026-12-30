@@ -30,8 +30,8 @@ pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};
 pub use record::{
     AnyCompressor, ArtifactRow, Compression, CopyRepair, CutDisk, DiskBase, DiskPlan, EncodeOrder,
     EncodedContent, FlatDisk, GrantedCopy, LayoutEntry, LocalDisk, MemoryImage, MemoryPlan,
-    PublicationOutcome, PublicationStep, RoundOrder, SendOrder, SentCopy, StepClass, StepKind,
-    StepRecord, StopOrder, ToolsDrive,
+    PublicationOutcome, PublicationStep, RegisteredBase, RoundOrder, SendOrder, SentCopy,
+    StepClass, StepKind, StepRecord, StopOrder, ToolsDrive,
 };
 pub use stop::Stop;
 

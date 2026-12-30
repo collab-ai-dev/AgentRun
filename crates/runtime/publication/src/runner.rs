@@ -388,6 +388,11 @@ fn failed(error: &PublicationError, open: BTreeMap<String, String>) -> Publicati
     if matches!(error, PublicationError::Gone { .. }) {
         return PublicationOutcome::Gone;
     }
+    if let PublicationError::Unreferenced { names, .. } = error {
+        return PublicationOutcome::Unreferenced {
+            names: names.clone(),
+        };
+    }
     PublicationOutcome::failed(error, open)
 }
 

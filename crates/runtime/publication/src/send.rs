@@ -10,6 +10,12 @@
 //!    root a commit refused, for copies a condemnation took meanwhile, plans once more: a new copy
 //!    of the root and of each object named, whatever the refused plan chose, and the other copies
 //!    as they are.
+//!
+//!    A layer the closure references is not in the publication store: its copy is the cell's
+//!    answer and nothing else. No answer ends the step for a later try, and a layer the origin
+//!    no longer holds ends it as [`PublicationError::Unreferenced`]: the closure is encoded again
+//!    with its base in it. A root that named a layer without a copy would be accepted, and no
+//!    other node could read it.
 //! 3. Each new copy is stored, four objects at a time; a stopped multipart upload is kept in the
 //!    outcome's `open` map for the next attempt to resume.
 //! 4. The root, the commit, is stored last: a reader that finds it finds every object it names.
@@ -38,7 +44,7 @@ use tokio::task::JoinSet;
 use crate::encode::{EncodedChain, EncodedPublication};
 use crate::error::{
     FormatSnafu, GoneSnafu, IoSnafu, OriginSnafu, PublicationError, RefusedSnafu, Result,
-    TaskSnafu, TooLargeSnafu,
+    TaskSnafu, TooLargeSnafu, UnansweredSnafu, UnreferencedSnafu,
 };
 use crate::journal::{SendPlan, StepJournal};
 use crate::metrics::METRICS;
@@ -127,7 +133,8 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
         .build()
         .into());
     }
-    let plan = plan(ctx, &artifact, order, &objects).await?;
+    let bound = Bound::of(ctx.store, objects, encoded.referenced());
+    let plan = plan(ctx, &artifact, order, &bound).await?;
     let stored = ctx.journal.sent(&artifact)?;
     let (sent_bytes, mut present_bytes) = upload(ctx, &artifact, order, &plan, &stored).await?;
     present_bytes += plan
@@ -204,11 +211,25 @@ pub fn hold_for_peers(
         }
         .fail();
     }
+    let referenced = encoded.referenced();
+    let granted: BTreeMap<ObjectName, CopyId> = order
+        .granted
+        .iter()
+        .map(|granted| (granted.name, granted.copy))
+        .collect();
+    // No peer serves what this node does not hold: the target reads it by its copy.
+    let lost: Vec<ObjectName> = (referenced.iter().map(|object| object.name))
+        .filter(|name| !granted.contains_key(name))
+        .collect();
+    if !lost.is_empty() {
+        return UnreferencedSnafu { names: lost }.fail();
+    }
     // A peer serves an object only by its digest: one named otherwise reaches a target from the
     // origin alone, so a root that names no copy there would commit a guest nobody can read.
-    if let Some(unread) = objects.iter().find(|object| {
-        object.name.content().is_none() && !order.granted.iter().any(|g| g.name == object.name)
-    }) {
+    if let Some(unread) = objects
+        .iter()
+        .find(|object| object.name.content().is_none() && !granted.contains_key(&object.name))
+    {
         return RefusedSnafu {
             reason: format!(
                 "no peer serves {} by its content and no copy of it is known at the origin",
@@ -217,7 +238,8 @@ pub fn hold_for_peers(
         }
         .fail();
     }
-    let names: BTreeSet<ObjectName> = objects.iter().map(|o| o.name).collect();
+    let bound: Vec<&StoredObject> = objects.iter().chain(&referenced).collect();
+    let names: BTreeSet<ObjectName> = bound.iter().map(|o| o.name).collect();
     let plan = match journal.read_plan(&artifact)? {
         Some(kept)
             if kept.manifest_digest == order.manifest_digest
@@ -226,12 +248,7 @@ pub fn hold_for_peers(
             kept
         }
         _ => {
-            let granted: BTreeMap<ObjectName, CopyId> = order
-                .granted
-                .iter()
-                .map(|granted| (granted.name, granted.copy))
-                .collect();
-            let mut copies: Vec<SentCopy> = objects
+            let mut copies: Vec<SentCopy> = bound
                 .iter()
                 .map(|object| {
                     let granted = granted.get(&object.name).copied();
@@ -258,15 +275,106 @@ pub fn hold_for_peers(
     Ok((kept, plan.copies))
 }
 
+/// What the root of a send binds a copy of.
+struct Bound {
+    /// Each object once, with whether the publication store holds it: a send stores a new copy of
+    /// one that it holds, and reads no other.
+    objects: Vec<(StoredObject, bool)>,
+}
+
+impl Bound {
+    /// `stored`, which the store holds, then `referenced`, of which it may hold any.
+    fn of(
+        store: &PublicationStore,
+        stored: Vec<StoredObject>,
+        referenced: Vec<StoredObject>,
+    ) -> Self {
+        let stored = stored.into_iter().map(|object| (object, true));
+        let referenced = referenced.into_iter().map(|object| {
+            let held = store.holds(&object.name, object.size);
+            (object, held)
+        });
+        Bound {
+            objects: stored.chain(referenced).collect(),
+        }
+    }
+
+    fn names(&self) -> BTreeSet<ObjectName> {
+        self.objects.iter().map(|(object, _)| object.name).collect()
+    }
+
+    fn holds(&self, name: &ObjectName) -> bool {
+        (self.objects.iter()).any(|(object, held)| *held && object.name == *name)
+    }
+}
+
+/// What the cell said of an object's copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Copies {
+    /// The origin holds this one.
+    Present(CopyId),
+    /// It holds none.
+    Absent,
+    /// The cell did not say.
+    Unanswered,
+}
+
+/// The copy of each of `asked` as the cell answers now: what it holds present, else a new one of
+/// an object the store holds, as after a lookup that was not answered. A layer the store does not
+/// hold has the cell's copy or the step ends. A copy of `refused`, which a commit was refused for,
+/// is none to bind: the answer is older than that commit, or its tenant may not name the copy.
+async fn settle_copies<'c, O: PublicationOrigin, R: CopyRegistry>(
+    ctx: &SendContext<'_, O, R>,
+    bound: &Bound,
+    refused: &BTreeSet<(ObjectName, CopyId)>,
+    asked: impl IntoIterator<Item = &'c mut SentCopy>,
+) -> Result<bool> {
+    let asked: Vec<&mut SentCopy> = asked.into_iter().collect();
+    let names: Vec<ObjectName> = asked.iter().map(|copy| copy.name).collect();
+    let answers = present(ctx, &names).await?;
+    let (mut changed, mut lost, mut unanswered) = (false, Vec::new(), 0usize);
+    for copy in asked {
+        let answer = match answers.get(&copy.name).copied() {
+            Some(Copies::Present(present)) if refused.contains(&(copy.name, present)) => {
+                Copies::Absent
+            }
+            answer => answer.unwrap_or(Copies::Unanswered),
+        };
+        let settled = match answer {
+            Copies::Present(present) => (present, false),
+            _ if bound.holds(&copy.name) => (CopyId::new_v7(), true),
+            Copies::Absent => {
+                lost.push(copy.name);
+                continue;
+            }
+            Copies::Unanswered => {
+                unanswered += 1;
+                continue;
+            }
+        };
+        if settled != (copy.copy, copy.new) {
+            (copy.copy, copy.new) = settled;
+            changed = true;
+        }
+    }
+    if !lost.is_empty() {
+        return UnreferencedSnafu { names: lost }.fail();
+    }
+    if unanswered > 0 {
+        return UnansweredSnafu { names: unanswered }.fail();
+    }
+    Ok(changed)
+}
+
 /// The send's plan: the kept one where it publishes this manifest, its reused copies asked
 /// again; else a new one, kept before any upload.
 async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     ctx: &SendContext<'_, O, R>,
     artifact: &ArtifactId,
     order: &SendOrder,
-    objects: &[StoredObject],
+    bound: &Bound,
 ) -> Result<SendPlan> {
-    let names: BTreeSet<ObjectName> = objects.iter().map(|o| o.name).collect();
+    let names = bound.names();
     let names_all =
         |copies: &[SentCopy]| copies.iter().map(|c| c.name).collect::<BTreeSet<_>>() == names;
     let repair = order.repair.as_ref().filter(|r| names_all(&r.copies));
@@ -274,6 +382,13 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     let refused = refused.transpose().context(OriginSnafu {
         what: "a refused root's location",
     })?;
+    let taken: BTreeSet<(ObjectName, CopyId)> = (repair.iter())
+        .flat_map(|repair| {
+            (repair.copies.iter())
+                .filter(|copy| repair.stale.contains(&copy.name))
+                .map(|copy| (copy.name, copy.copy))
+        })
+        .collect();
     let kept = ctx.journal.read_plan(artifact)?.filter(|kept| {
         kept.manifest_digest == order.manifest_digest
             && names_all(&kept.copies)
@@ -284,53 +399,24 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     let fresh = kept.is_none();
     let kept = kept.or_else(|| repair.map(|repair| repaired(repair, order.manifest_digest)));
     if let Some(mut kept) = kept {
-        let reused: Vec<ObjectName> = kept
-            .copies
-            .iter()
-            .filter(|c| !c.new)
-            .map(|c| c.name)
-            .collect();
-        let answers = present(ctx, &reused).await?;
-        let mut changed = fresh;
-        for copy in kept.copies.iter_mut().filter(|c| !c.new) {
-            let answer = answers.get(&copy.name).copied().flatten();
-            if answer != Some(copy.copy) {
-                changed = true;
-                match answer {
-                    Some(present) => copy.copy = present,
-                    None => {
-                        copy.copy = CopyId::new_v7();
-                        copy.new = true;
-                    }
-                }
-            }
-        }
-        if changed {
+        // A copy to reuse may have gone since, and a layer that the store does not hold has no
+        // other copy than one the origin has.
+        let asked = (kept.copies.iter_mut()).filter(|copy| !copy.new || !bound.holds(&copy.name));
+        let changed = settle_copies(ctx, bound, &taken, asked).await?;
+        if changed || fresh {
             ctx.journal.write_plan(artifact, &kept, fresh)?;
         }
         return Ok(kept);
     }
-    let all: Vec<ObjectName> = objects.iter().map(|o| o.name).collect();
-    let answers = present(ctx, &all).await?;
-    let mut copies: Vec<SentCopy> = objects
-        .iter()
-        .map(
-            |object| match answers.get(&object.name).copied().flatten() {
-                Some(copy) => SentCopy {
-                    name: object.name,
-                    copy,
-                    size: object.size,
-                    new: false,
-                },
-                None => SentCopy {
-                    name: object.name,
-                    copy: CopyId::new_v7(),
-                    size: object.size,
-                    new: true,
-                },
-            },
-        )
+    let mut copies: Vec<SentCopy> = (bound.objects.iter())
+        .map(|(object, _)| SentCopy {
+            name: object.name,
+            copy: CopyId::new_v7(),
+            size: object.size,
+            new: true,
+        })
         .collect();
+    settle_copies(ctx, bound, &taken, &mut copies).await?;
     copies.sort_by_key(|a| a.name);
     let plan = SendPlan {
         manifest_digest: order.manifest_digest,
@@ -362,36 +448,38 @@ fn repaired(repair: &CopyRepair, manifest_digest: ContentDigest) -> SendPlan {
     }
 }
 
-/// The present copy of each of `names`, asked 4,096 names a call. A lookup that fails, or that
-/// answers another number of names than it was asked, counts each of its names as having none:
-/// a new copy is always correct, so a lookup never fails the publication and only its
-/// deduplication is given up.
+/// What the cell says of the copies of `names`, asked 4,096 names a call. A lookup that fails, or
+/// that answers another number of names than it was asked, says nothing of its names and never
+/// fails the publication here: a new copy of an object the store holds is always correct, and
+/// only its deduplication is given up.
 async fn present<O: PublicationOrigin, R: CopyRegistry>(
     ctx: &SendContext<'_, O, R>,
     names: &[ObjectName],
-) -> Result<BTreeMap<ObjectName, Option<CopyId>>> {
+) -> Result<BTreeMap<ObjectName, Copies>> {
     let mut out = BTreeMap::new();
     for batch in names.chunks(PRESENT_BATCH) {
         ctx.stop.check()?;
         let answers = match ctx.registry.present(ctx.origin.id(), batch).await {
-            Ok(answers) if answers.len() == batch.len() => answers,
+            Ok(answers) if answers.len() == batch.len() => (answers.into_iter())
+                .map(|copy| copy.map_or(Copies::Absent, Copies::Present))
+                .collect(),
             Ok(answers) => {
                 METRICS.present_lookups_failed_total.inc();
                 tracing::warn!(
                     answered = answers.len(),
                     asked = batch.len(),
-                    "the cell answered another number of names: each is stored as a new copy"
+                    "the cell answered another number of names: each object the node holds is stored as a new copy"
                 );
-                vec![None; batch.len()]
+                vec![Copies::Unanswered; batch.len()]
             }
             Err(error) => {
                 METRICS.present_lookups_failed_total.inc();
                 tracing::warn!(
                     %error,
                     names = batch.len(),
-                    "the cell could not say which copies are present: each is stored as a new copy"
+                    "the cell could not say which copies are present: each object the node holds is stored as a new copy"
                 );
-                vec![None; batch.len()]
+                vec![Copies::Unanswered; batch.len()]
             }
         };
         out.extend(batch.iter().copied().zip(answers));

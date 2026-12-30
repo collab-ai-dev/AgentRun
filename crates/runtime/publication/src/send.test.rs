@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentrun_artifact_format::MAX_ROOT_BYTES;
 use agentrun_origin::{DirectoryOrigin, Origin};
@@ -7,12 +7,14 @@ use agentrun_origin::{DirectoryOrigin, Origin};
 use super::*;
 use crate::FailureClass;
 use crate::encode::encode;
-use crate::record::{Compression, DiskPlan, GrantedCopy};
+use crate::record::{
+    Compression, DiskBase, DiskPlan, EncodeOrder, GrantedCopy, LocalDisk, RegisteredBase,
+};
 use crate::target::OriginTarget;
 use crate::testkit::{Checkpoint, Registry};
 
 struct Bed {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     checkpoint: Checkpoint,
     store: PublicationStore,
     journal: StepJournal,
@@ -20,6 +22,7 @@ struct Bed {
     origin: Arc<OriginTarget>,
     registry: Registry,
     encoded: EncodedPublication,
+    encode: EncodeOrder,
 }
 
 fn bed(adjust: impl FnOnce(&mut Checkpoint)) -> Bed {
@@ -32,6 +35,63 @@ fn handoff_bed() -> Bed {
 }
 
 fn bed_named(adjust: impl FnOnce(&mut Checkpoint), content_names: bool) -> Bed {
+    bed_of(adjust, |_, _, local| local.content_names = content_names)
+}
+
+/// A publication whose disk stands on a registered template: the store holds none of its layers,
+/// and its image is gone, so a read of it fails. With the template's layer.
+fn registered_bed() -> (Bed, ObjectName) {
+    let mut layer = None;
+    let bed = bed_of(
+        |_| {},
+        |root, checkpoint, local| {
+            let (document, name) = template_of(root, checkpoint);
+            let told = GrantedCopy {
+                name,
+                copy: CopyId::new_v7(),
+            };
+            local.content_names = true;
+            local.base = DiskBase::Registered(RegisteredBase {
+                document: document.clone(),
+                copies: vec![told],
+                otherwise: Box::new(local.base.clone()),
+            });
+            local.derived_from = Some(document);
+            fs::rename(&checkpoint.base, checkpoint.base.with_extension("away")).unwrap();
+            layer = Some(name);
+        },
+    );
+    fs::rename(
+        bed.checkpoint.base.with_extension("away"),
+        &bed.checkpoint.base,
+    )
+    .unwrap();
+    (bed, layer.unwrap())
+}
+
+/// The chain that registers the image under `checkpoint`'s disk, encoded in a store of its own:
+/// its document's file and its one layer.
+fn template_of(root: &Path, checkpoint: &Checkpoint) -> (PathBuf, ObjectName) {
+    let store = PublicationStore::open(&root.join("registrar")).unwrap();
+    let stop = Stop::new();
+    let template = crate::disk::DiskEncoder {
+        store: &store,
+        compression: Compression::Lz4,
+        tenant: checkpoint.artifact.tenant(),
+        producer: "agentrun-test 1",
+        stop: &stop,
+    }
+    .flat(&checkpoint.base, None)
+    .unwrap();
+    let document = root.join("template.json");
+    fs::write(&document, template.document.bytes()).unwrap();
+    (document, template.document.lowers[0].name)
+}
+
+fn bed_of(
+    adjust: impl FnOnce(&mut Checkpoint),
+    plan: impl FnOnce(&Path, &Checkpoint, &mut LocalDisk),
+) -> Bed {
     let root = tempfile::tempdir().unwrap();
     let mut checkpoint = Checkpoint::new(root.path());
     adjust(&mut checkpoint);
@@ -43,11 +103,11 @@ fn bed_named(adjust: impl FnOnce(&mut Checkpoint), content_names: bool) -> Bed {
     )));
     let mut order = checkpoint.encode_order(Compression::Lz4);
     if let Some(DiskPlan::Local(local)) = &mut order.disk {
-        local.content_names = content_names;
+        plan(root.path(), &checkpoint, local);
     }
     let encoded = encode(&store, &order, "agentrun-test 1", &Stop::new()).unwrap();
     Bed {
-        _root: root,
+        root,
         checkpoint,
         store,
         journal,
@@ -55,10 +115,15 @@ fn bed_named(adjust: impl FnOnce(&mut Checkpoint), content_names: bool) -> Bed {
         origin,
         registry: Registry::default(),
         encoded,
+        encode: order,
     }
 }
 
 impl Bed {
+    fn root(&self) -> &Path {
+        self.root.path()
+    }
+
     fn order(&self) -> SendOrder {
         SendOrder {
             artifact_id: self.checkpoint.artifact,
@@ -495,4 +560,166 @@ fn a_handoffs_root_names_the_origins_copy_of_an_object_another_publication_store
     for copy in &copies {
         assert_eq!(copy.new, copy.name != stored.name, "{}", copy.name);
     }
+}
+
+#[tokio::test]
+async fn a_registered_layer_is_bound_at_the_copy_the_cell_names_and_never_read_or_sent() {
+    let (bed, layer) = registered_bed();
+    let present = CopyId::new_v7();
+    bed.registry.insert(layer, present);
+    assert_eq!(
+        bed.encoded
+            .objects()
+            .iter()
+            .filter(|object| object.name == layer)
+            .count(),
+        0,
+        "the closure does not carry it"
+    );
+    let sent = bed.send(&bed.order()).await.unwrap();
+    assert_eq!(bed.copies_of(&layer), Vec::<String>::new());
+    let bound = sent.objects.iter().find(|copy| copy.name == layer).unwrap();
+    assert_eq!((bound.copy, bound.new), (present, false));
+    assert_eq!(bed.encoded.content().objects, sent.objects.len() as u64);
+    // A reader finds the layer's copy by the root alone, and its document names the layer lowest.
+    let stored = bed.stored_root(&sent);
+    let root = PublicationRoot::decode(&stored).unwrap().into_root();
+    assert_eq!(root.copy_of(&layer), Some(present));
+    let chain = root.rootfs_chain.as_ref().unwrap();
+    assert!(chain.objects.iter().all(|object| object.name != layer));
+    let document = ObjectName::Content(agentrun_identity::ObjectDigest::from_bytes(
+        *chain.document.as_bytes(),
+    ));
+    let document = agentrun_artifact_format::DiskChainDocument::decode(
+        &fs::read(bed.store.object_path(&document)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(document.lowers[0].name, layer);
+    assert!(document.lowers.len() > 1);
+}
+
+#[tokio::test]
+async fn a_send_over_a_registered_layer_waits_for_the_cells_answer() {
+    let (bed, layer) = registered_bed();
+    bed.registry.insert(layer, CopyId::new_v7());
+    let unreachable = |to| {
+        (bed.registry.unreachable).store(to, std::sync::atomic::Ordering::SeqCst);
+    };
+    unreachable(true);
+    let failed = bed.send(&bed.order()).await.unwrap_err();
+    assert_eq!(failed.error.class(), FailureClass::Retryable);
+    assert!(
+        matches!(failed.error, PublicationError::Unanswered { names: 1, .. }),
+        "{}",
+        failed.error
+    );
+    assert!(!bed.origin_dir.join("roots").exists());
+    unreachable(false);
+    bed.send(&bed.order()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_registered_layer_that_no_origin_holds_has_the_closure_encoded_with_its_base() {
+    let (bed, layer) = registered_bed();
+    let failed = bed.send(&bed.order()).await.unwrap_err();
+    let PublicationError::Unreferenced { names, .. } = &failed.error else {
+        panic!("{}", failed.error);
+    };
+    assert_eq!(names, &[layer]);
+
+    let mut order = bed.encode.clone();
+    let Some(DiskPlan::Local(local)) = &mut order.disk else {
+        panic!("no local plan");
+    };
+    assert!(local.carry_base());
+    assert!(!local.carry_base(), "it carries its base already");
+    // The same operation's earlier encode is not what this order asks for.
+    let encoded = encode(&bed.store, &order, "agentrun-test 1", &Stop::new()).unwrap();
+    assert_eq!(encoded.referenced(), Vec::new());
+    let again = SendOrder {
+        manifest_digest: encoded.manifest_digest,
+        ..bed.order()
+    };
+    let sent = bed.send(&again).await.unwrap();
+    assert!(sent.objects.iter().all(|copy| copy.new));
+    let chain = encoded.rootfs_chain.as_ref().unwrap();
+    assert!(chain.objects.len() > 1, "the base is a layer of its own");
+}
+
+#[tokio::test]
+async fn a_layer_the_node_holds_after_all_is_stored_as_a_new_copy() {
+    let (bed, layer) = registered_bed();
+    let held = PublicationStore::open(&bed.root().join("registrar"))
+        .unwrap()
+        .object_path(&layer);
+    let size = fs::metadata(&held).unwrap().len();
+    bed.store.link_object(&layer, &held, size).unwrap();
+    let sent = bed.send(&bed.order()).await.unwrap();
+    let bound = sent.objects.iter().find(|copy| copy.name == layer).unwrap();
+    assert!(bound.new);
+    let key = PhysicalCopy::new(layer, bound.copy).key();
+    assert_eq!(bed.origin_holds(&key), Some(size));
+}
+
+/// A commit was refused for the copy of a registered layer: the send binds another one that the
+/// origin has, and never the refused one again, however long the cell names it.
+#[tokio::test]
+async fn a_refused_copy_of_a_registered_layer_is_replaced_by_the_cells_newer_one() {
+    let (bed, layer) = registered_bed();
+    let (old, newer) = (CopyId::new_v7(), CopyId::new_v7());
+    bed.registry.insert(layer, old);
+    let first = bed.send(&bed.order()).await.unwrap();
+    let mut order = bed.order();
+    order.repair = Some(CopyRepair {
+        location: first.location.to_string(),
+        copies: first.objects.clone(),
+        stale: vec![layer],
+    });
+    bed.registry.insert(layer, newer);
+    let second = bed.send(&order).await.unwrap();
+    let bound = second
+        .objects
+        .iter()
+        .find(|copy| copy.name == layer)
+        .unwrap();
+    assert_eq!((bound.copy, bound.new), (newer, false));
+    // Its tenant may not name this one either: the closure is encoded again.
+    order.repair = Some(CopyRepair {
+        location: second.location.to_string(),
+        copies: second.objects.clone(),
+        stale: vec![layer],
+    });
+    let failed = bed.send(&order).await.unwrap_err();
+    assert!(
+        matches!(failed.error, PublicationError::Unreferenced { .. }),
+        "{}",
+        failed.error
+    );
+}
+
+#[test]
+fn a_handoff_over_a_registered_layer_names_its_copy_or_is_encoded_again() {
+    let (bed, layer) = registered_bed();
+    let order = SendOrder {
+        peers_only: true,
+        ..bed.order()
+    };
+    let error = hold_for_peers(&bed.store, &bed.journal, &order).unwrap_err();
+    assert!(
+        matches!(&error, PublicationError::Unreferenced { names, .. } if names == &[layer]),
+        "{error}"
+    );
+    let granted = GrantedCopy {
+        name: layer,
+        copy: CopyId::new_v7(),
+    };
+    let order = SendOrder {
+        granted: vec![granted],
+        ..order
+    };
+    let (root, copies) = hold_for_peers(&bed.store, &bed.journal, &order).unwrap();
+    let kept = fs::read(bed.store.roots().join(root.to_string())).unwrap();
+    let decoded = PublicationRoot::decode(&kept).unwrap();
+    assert_eq!(decoded.root().copy_of(&layer), Some(granted.copy));
+    assert_eq!(copies.len() as u64, bed.encoded.content().objects);
 }

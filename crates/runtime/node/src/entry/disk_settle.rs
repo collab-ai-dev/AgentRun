@@ -45,7 +45,7 @@ use crate::entry::hydration::DistributionLevel;
 use crate::entry::remote::{RemoteCheckpoint, RemoteDisk, decoded_image};
 use crate::error::{EngineError, Result};
 use crate::ledger::Need;
-use crate::subsystems::{PublishedDisk, ServedClosure};
+use crate::subsystems::{PublishedDisk, ServedClosure, chain_documents};
 
 /// The file of a fetched closure that keeps the served entries of the disks a settle laid out of
 /// it: the disk guard serves them again from it. Not JSON by name, so a closure's files never
@@ -403,9 +403,9 @@ impl<D: Driver + 'static> Engine<D> {
             pins: wanted
                 .iter()
                 .flat_map(|disk| {
-                    disk.document
-                        .lowers
-                        .iter()
+                    let below = disk.base.as_ref().map_or(0, |(_, count)| *count);
+                    (disk.document.lowers.iter())
+                        .skip(below)
                         .map(|layer| (layer.name.to_string(), layer.encoded_size))
                 })
                 .collect(),
@@ -473,26 +473,34 @@ impl<D: Driver + 'static> Engine<D> {
         })
     }
 
-    /// The disk `told` names, its chain `document`, where every layer is whole in `dirs`: each
-    /// layer's file, and its base image where the decoded store holds it.
+    /// The disk `told` names, its chain `document`, where every layer above its base image is whole
+    /// in `dirs`: each layer's file, and the base image where the decoded store holds one, the one
+    /// the disk's root names or the template's whose layers the chain begins with.
     fn held_disk(
         &self,
         dirs: &[PathBuf],
         told: &RemoteDisk,
         document: &DiskChainDocument,
     ) -> Option<HeldDisk> {
-        let layers = document
-            .lowers
-            .iter()
-            .map(|layer| whole_in(dirs, &layer.name.to_string(), layer.encoded_size))
-            .collect::<Option<Vec<_>>>()?;
-        let base = told.base.as_ref().and_then(|(count, image)| {
-            let path = decoded_image(&self.core.settings.data_dir, &image.digest);
+        let data_dir = &self.core.settings.data_dir;
+        let named = told.base.as_ref().and_then(|(count, image)| {
+            let path = decoded_image(data_dir, &image.digest);
             crate::entry::image_uses::uses(&path);
             std::fs::metadata(&path)
                 .is_ok_and(|meta| meta.len() == image.size)
                 .then_some((path, *count))
         });
+        let base = named.or_else(|| chain_documents::template_base(data_dir, document));
+        let below = base.as_ref().map_or(0, |(_, count)| *count);
+        let layers = (document.lowers.iter().enumerate())
+            .map(|(index, layer)| {
+                let name = layer.name.to_string();
+                if index < below {
+                    return dirs.first().map(|dir| dir.join(name));
+                }
+                whole_in(dirs, &name, layer.encoded_size)
+            })
+            .collect::<Option<Vec<_>>>()?;
         Some(HeldDisk {
             drive: told.drive,
             document: document.clone(),

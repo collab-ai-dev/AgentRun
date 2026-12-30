@@ -19,7 +19,7 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{BodyCodec, NodeTxn, NodeView, PublicationIntentRow, WriterUse};
 use agentrun_publication::retry::{Jitter, RetryPolicy};
 use agentrun_publication::{
-    ArtifactRow, CopyRepair, EncodeOrder, EncodedContent, FailureClass, LayoutEntry,
+    ArtifactRow, CopyRepair, DiskPlan, EncodeOrder, EncodedContent, FailureClass, LayoutEntry,
     PublicationOutcome, PublicationStep, SendOrder, SentCopy, StepClass, StepKind,
 };
 use agentrun_vmm_driver::Driver;
@@ -32,7 +32,7 @@ use crate::engine::{Core, Engine, Wake};
 use crate::entry::create::load_checkpoint;
 use crate::error::{EngineError, RecordSnafu, Result, StoreSnafu};
 use crate::kp;
-use crate::metrics::{HandoffPhase, METRICS};
+use crate::metrics::{HandoffPhase, METRICS, PublishedBase};
 
 /// The table a job's record is encoded for.
 const TABLE: &str = "publication_intents";
@@ -268,6 +268,23 @@ impl PublicationStatus {
 }
 
 impl JobRecord {
+    /// The registered layers that the job's disk stands on and its closure does not carry, each at
+    /// the copy the origin holds.
+    fn referenced(&self) -> &[agentrun_publication::GrantedCopy] {
+        match &self.encode.disk {
+            Some(DiskPlan::Local(local)) => local.referenced(),
+            _ => &[],
+        }
+    }
+
+    /// Has the closure carry its disk's base from the next encode on; false where it does already.
+    fn carry_base(&mut self) -> bool {
+        match &mut self.encode.disk {
+            Some(DiskPlan::Local(local)) => local.carry_base(),
+            _ => false,
+        }
+    }
+
     /// The image of each toolkit the checkpoint's guest mounts, at the copy its start named. One
     /// with no copy is in no origin: only the nodes that hold it serve it.
     fn toolkit_copies(&self) -> Vec<SentCopy> {
@@ -1495,7 +1512,10 @@ impl<D: Driver + 'static> Engine<D> {
                     uploads: job.record.uploads.clone(),
                     peers_only,
                     granted: if peers_only {
-                        crate::entry::served_hold::granted_copies::<D>(&job.record.directory)?
+                        let mut granted =
+                            crate::entry::served_hold::granted_copies::<D>(&job.record.directory)?;
+                        granted.extend_from_slice(job.record.referenced());
+                        granted
                     } else {
                         Vec::new()
                     },
@@ -1646,6 +1666,27 @@ impl<D: Driver + 'static> Engine<D> {
                 record.reason = None;
                 learn_held(core, record);
             }
+            // The origin no longer holds a registered layer that the disk stands on: the closure
+            // carries its base from now on.
+            Next::Outcome(PublicationOutcome::Unreferenced { names })
+                if moved.phase == JobPhase::Sending && moved.record.carry_base() =>
+            {
+                METRICS
+                    .publication_bases_total
+                    .with(PublishedBase::Lost)
+                    .inc();
+                tracing::warn!(artifact = %moved.artifact_id, layers = names.len(), first = ?names.first(), "the origin does not hold a registered layer that a publication named: the base is encoded");
+                moved.phase = JobPhase::Encoding;
+                let record = &mut moved.record;
+                record.step = StepKind::Encode;
+                record.encoded = None;
+                record.repair = None;
+                record.copies.clear();
+                record.uploads.clear();
+                record.attempt = 0;
+                record.next_at_ms = 0;
+                record.reason = None;
+            }
             Next::Outcome(PublicationOutcome::Gone) => fail(
                 &mut moved,
                 FailureClass::Terminal,
@@ -1687,9 +1728,12 @@ fn held_of(
     }
     let encoded = record.encoded.as_ref()?;
     let manifest = agentrun_identity::ObjectDigest::from_bytes(*encoded.manifest_digest.as_bytes());
+    // A registered layer the closure references is at the origin, not here.
+    let referenced = record.referenced();
     let objects = record
         .copies
         .iter()
+        .filter(|copy| copy.new || !referenced.iter().any(|layer| layer.name == copy.name))
         .filter_map(|copy| match copy.name {
             agentrun_artifact_format::ObjectName::Content(digest) => Some(digest),
             agentrun_artifact_format::ObjectName::Assigned(_) => None,
@@ -2130,7 +2174,7 @@ fn owed_paths(
     job: &Job,
 ) -> Result<std::collections::BTreeSet<String>> {
     use crate::entry::owners::{chain_paths, object_path, unreadable};
-    use agentrun_publication::{DiskBase, DiskPlan, MemoryPlan};
+    use agentrun_publication::{DiskBase, MemoryPlan};
     let who = || format!("the publication of {}", job.artifact_id);
     let mut paths = std::collections::BTreeSet::new();
     let mut documents = std::collections::BTreeSet::new();
@@ -2150,6 +2194,7 @@ fn owed_paths(
     let base = match &order.disk {
         Some(DiskPlan::Local(local)) => match &local.base {
             DiskBase::Chain(document) => Some(document),
+            DiskBase::Registered(base) => Some(&base.document),
             DiskBase::Image(_) => None,
         },
         Some(DiskPlan::Cut(cut)) => Some(&cut.referenced),

@@ -5461,6 +5461,24 @@ impl FakeNode {
         (disk, shown)
     }
 
+    /// Has the node hold decoded, as a pull of its template would leave it, the image that the
+    /// lowest layer of `disk` is, which `disk` names no more; answers the image's file. `disk` is
+    /// one of [`FakeNode::publish_chain`] with its base.
+    pub fn hold_template_of(&self, disk: &mut crate::RemoteDisk) -> PathBuf {
+        let (count, image) = disk.base.take().unwrap();
+        let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+        let mut lowest = document.document().clone();
+        lowest.lowers.truncate(count);
+        let path = crate::subsystems::chain_documents::decoded_image(
+            &self.settings.data_dir,
+            lowest.assembly_digest().as_bytes(),
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let published = self.remote.objects.lock().remove(&image.digest).unwrap();
+        fs::rename(published, &path).unwrap();
+        path
+    }
+
     /// The pull of a template the node does not hold, `reference`, published to `origin` with
     /// its disk as `disk`.
     pub fn template_pull(

@@ -16,7 +16,7 @@ use std::time::Duration;
 use agentrun_artifact_format::{
     DiskChainDocument, Manifest, MemoryChainDocument, ObjectName, PublicationRoot,
 };
-use agentrun_identity::ObjectDigest;
+use agentrun_identity::{CopyId, ObjectDigest};
 use agentrun_origin::{DirectoryOrigin, DurableLocation, Origin, PhysicalCopy, ReadBounds};
 use agentrun_publication::runner::Publisher;
 use agentrun_publication::target::OriginTarget;
@@ -260,6 +260,17 @@ async fn a_cut_over_a_registered_chain_references_its_layers() {
     .flat(&checkpoint.base, None)
     .unwrap();
     let registered = template.document.lowers[0].name;
+    // The registration stored it in the origin under a copy, which the cell knows.
+    let copy = CopyId::new_v7();
+    let object = bed
+        .root
+        .path()
+        .join("origin")
+        .join(PhysicalCopy::new(registered, copy).key());
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    let held = bed.publisher.store().object_path(&registered);
+    fs::rename(&held, &object).unwrap();
+    bed.registry.insert(registered, copy);
     let referenced = bed.root.path().join("template-chain.json");
     fs::write(&referenced, template.document.bytes()).unwrap();
     let mut order = checkpoint.encode_order(Compression::Lz4);
@@ -276,14 +287,16 @@ async fn a_cut_over_a_registered_chain_references_its_layers() {
     else {
         panic!("{sent:?}");
     };
-    assert!(objects.iter().all(|c| c.name != registered));
+    let bound = objects.iter().find(|c| c.name == registered).unwrap();
+    assert_eq!((bound.copy, bound.new), (copy, false));
 
     let location = DurableLocation::parse(location).unwrap();
     let stored = fetch(&bed.origin, &location.root().key()).await;
     let root = PublicationRoot::decode(&stored).unwrap().into_root();
     let chain = root.rootfs_chain.as_ref().unwrap();
     assert_eq!(chain.objects.len(), 2);
-    assert!(root.copy_of(&registered).is_none());
+    // The root alone says which copy a reader asks for.
+    assert_eq!(root.copy_of(&registered), Some(copy));
     let mut objects: BTreeMap<ObjectName, Vec<u8>> = BTreeMap::new();
     for entry in &root.copies {
         objects.insert(
@@ -291,11 +304,6 @@ async fn a_cut_over_a_registered_chain_references_its_layers() {
             fetch(&bed.origin, &PhysicalCopy::from(*entry).key()).await,
         );
     }
-    // The registered layer comes from the template's own store.
-    objects.insert(
-        registered,
-        fs::read(bed.publisher.store().object_path(&registered)).unwrap(),
-    );
     let get = |name: &ObjectName| objects.get(name).cloned().unwrap();
     let document = DiskChainDocument::decode(&get(&ObjectName::Content(ObjectDigest::from_bytes(
         *chain.document.as_bytes(),

@@ -125,7 +125,8 @@ pub struct PublishedDisk {
     pub drive: u32,
     /// The chain's document.
     pub document: DiskChainDocument,
-    /// Each layer's object as a local file, base first.
+    /// Each layer's object as a local file, base first. Those that the base image stands for are
+    /// not read and need not be there.
     pub layers: Vec<PathBuf>,
     /// The flat image the chain's lowest layers assemble to, and how many layers it stands for;
     /// none where the chain has no base of the disk's size (the image is then holes).

@@ -104,7 +104,8 @@ show it its base without the layers above.
 
 A layout of a published disk (by a restore, or by the settle of a served disk once its layers are held) takes the steps
 image, imported delta, hold, index, name. A hold that has the delta but no index naming it, or a disk file that is still the
-file of holes standing for a served disk (no blocks where the plan has a base image of the disk's size), is no layout. The
+file of holes standing for a served disk, is no layout: a finished one names an image that has blocks, or the shard's shared
+image of holes. Whether this node has a base image for the disk now says nothing of the delta that an earlier attempt left. The
 next attempt removes the delta and index an earlier one left in the hold, links its own, writes the index, and names the
 image last by one rename over what stood there, so the closure never lacks the name.
 
@@ -130,6 +131,13 @@ the disk's size is cloned or written, and every disk over one image shares the i
 1. **The image.** The node takes, in this order: the image of that digest in a decoded store; an image it assembled this
 boot (`materialized/bases/`); an image it assembles now from the base layers and keeps; or an image of holes where the
 chain has no base of the disk's size.
+
+    A root names no base: the document is enough. A chain over a registered template begins with exactly the template's
+    layers, so the assembly digest of its lowest *n* layers is the name of the template's decoded image. The node tries each *n*
+    from the whole chain down and takes the first whose image it holds at the disk's size. It then reads none of those layers,
+    from the origin or from its stores, and a settle does not wait for them. Every checkpoint of the template laid out here
+    shares the one image and its page cache, and a capture of a guest over it knows the template again (test
+    `a_disk_over_a_template_that_the_node_holds_stands_on_the_template_s_image`).
 
 2. **The delta.** The node writes the layers above the image into one new delta, staged as
 `merging/.import.<pid>.<n>.cow` of the delta root, with the image (`drive-<i>.base`, raw) as its parent and default

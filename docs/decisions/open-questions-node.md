@@ -773,7 +773,8 @@ that digest to a chain document. **Reading taken**:
   that assembly). It is written where the node is told a chain whose layers the durable origin holds: a pull that decodes a
   chain into the decoded store, and a restore that stands a disk on a device the remote process serves. A template registered
   from a local directory is not recorded, since the origin does not hold its layers. A lost entry costs a capture its
-  reference, never its correctness. A served restore's descriptor names the assembly digest of the chain, as the design says;
+  reference, never its correctness. A pull also records, by origin, the copy of each layer (`<assembly>.copies`), without which no
+  other node could read a layer that a publication only names. A served restore's descriptor names the assembly digest of the chain, as the design says;
   the code named the document's digest before.
 - **The capture.** The root's base is resolved before the guest is touched. A file base is told where its canonical path is a
   decoded-store realization (`decoded/sha256-<hex>.img`) whose assembly the map holds at the chain's size. A device base is

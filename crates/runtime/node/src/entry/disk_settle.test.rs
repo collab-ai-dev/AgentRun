@@ -496,3 +496,64 @@ fn a_closure_the_node_built_is_never_laid_out_or_taken_back() {
     assert_eq!(before, after);
     assert_eq!(ServedClosure::read(&directory).unwrap().unwrap(), served);
 }
+
+/// The files of the disk that a settle laid out in the closure of `remote`: the held delta and the
+/// disk's name.
+fn laid_files(node: &FakeNode, remote: &RemoteCheckpoint, drive: u32) -> (PathBuf, PathBuf) {
+    let directory = closure_dir(node, remote.artifact_id);
+    let name = directory
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let hold = node.engine().core.hold_root(&name).holds().join(&name);
+    (
+        hold.join(agentrun_chains::names::sealed_name(&name, drive, None)),
+        directory.join(image_name(drive)),
+    )
+}
+
+#[test]
+fn a_served_disk_over_a_held_template_waits_for_no_layer_of_the_template() {
+    let (node, remote, _, _, _) = served_checkpoint(false);
+    let (_, size) = node.template_drive();
+    let (mut disk, shown) = node.publish_chain(size, node.template_drive().0, true);
+    let drive = disk.drive;
+    let image = node.hold_template_of(&mut disk);
+    let engine = node.engine();
+    restore(&node, &remote, &disk);
+    assert_eq!(engine.settle_disks(&|| false).waiting, 1);
+    // Only the layer above the template comes.
+    hold_layers(&node, &disk);
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let store = node.settings.data_dir.join("published").join("objects");
+    let lowest = store.join(document.document().lowers[0].name.to_string());
+    let away = node.dir.path().join("template-layer");
+    std::fs::rename(&lowest, &away).unwrap();
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    let id = restore(&node, &remote, &disk);
+    assert!(read_disk(&node, id, drive, shown.len()) == shown);
+
+    // A settle that stopped before it gave the disk its name leaves a delta over the template
+    // beside the file of holes. The template's image goes meanwhile: the next settle lays the disk
+    // out of all its layers, and never takes the delta for a whole one.
+    let (delta, named) = laid_files(&node, &remote, drive);
+    let kept = node.dir.path().join("kept-delta");
+    std::fs::hard_link(&delta, &kept).unwrap();
+    let index = delta.with_file_name(agentrun_chains::names::index_name(
+        &delta.file_name().unwrap().to_string_lossy(),
+    ));
+    let kept_index = node.dir.path().join("kept-index");
+    std::fs::hard_link(&index, &kept_index).unwrap();
+    *node.disk.0.lock() = pressed();
+    assert_eq!(engine.guard_disk().laid_evicted, 1);
+    *node.disk.0.lock() = None;
+    std::fs::hard_link(&kept, &delta).unwrap();
+    std::fs::hard_link(&kept_index, &index).unwrap();
+    assert_eq!(std::fs::metadata(&named).unwrap().len(), size);
+    std::fs::remove_file(&image).unwrap();
+    std::fs::rename(&away, &lowest).unwrap();
+    assert_eq!(engine.settle_disks(&|| false).laid, 1);
+    let id = restore(&node, &remote, &disk);
+    assert!(read_disk(&node, id, drive, shown.len()) == shown);
+}

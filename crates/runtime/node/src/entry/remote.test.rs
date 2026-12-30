@@ -1850,3 +1850,59 @@ fn a_held_served_closure_that_opens_no_backing_restores_while_backings_are_withd
     assert_eq!(refusal.code(), agentrun_launch::RefusalCode::NodeFault);
     assert!(error.to_string().contains("withdrawn"), "{error}");
 }
+
+/// A chain names no base image: a node that holds its template decoded finds it by the layers the
+/// chain begins with, reads none of them, and shares the image.
+#[test]
+fn a_disk_over_a_template_that_the_node_holds_stands_on_the_template_s_image() {
+    use std::os::unix::fs::MetadataExt as _;
+    let node = FakeNode::local();
+    let (remote, mut disk, shown, drive) = published_chain(&node, true);
+    let image = node.hold_template_of(&mut disk);
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    // The template's layer is nowhere: a read of it would fail the restore.
+    let lowest = document.document().lowers[0].name.to_string();
+    node.remote.objects.lock().remove(&lowest).unwrap();
+    let id = sandbox();
+    node.engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert!(read_disk(&node, id, drive, shown.len()) == shown);
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    let laid = std::fs::metadata(PathBuf::from(&record.directory).join(image_name(drive))).unwrap();
+    let image = std::fs::metadata(&image).unwrap();
+    assert_eq!((laid.dev(), laid.ino()), (image.dev(), image.ino()));
+    // The delta holds what the layers above the template hold: two blocks of 4 KiB.
+    let hold = hold_of(&node, remote.artifact_id);
+    let head = sealed_name(&format!("remote-{}", remote.artifact_id), drive, None);
+    let chain = hold.chain(&head).unwrap();
+    let delta = std::fs::metadata(hold.dir().join(&chain.sealed()[0].name)).unwrap();
+    assert!(delta.blocks() * 512 < 1 << 20, "{} blocks", delta.blocks());
+
+    // What the guest seals from here still says which template it stands on.
+    let captured = node
+        .engine()
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap();
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &captured.artifact_id).unwrap();
+    let held: crate::subsystems::HeldChains =
+        serde_json::from_value(record.disk_chain.unwrap()).unwrap();
+    let mut template = document.document().clone();
+    template.lowers.truncate(1);
+    assert_eq!(
+        held.drives[0].base.as_deref(),
+        Some(template.assembly_digest().to_string().as_str())
+    );
+}

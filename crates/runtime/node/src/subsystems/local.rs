@@ -953,6 +953,11 @@ fn remove_stale_run(path: &Path) -> Result<(), BoxError> {
     }
 }
 
+/// Where the base of holes of `size` bytes is in the data directory `data_dir`.
+fn holes_path(data_dir: &Path, size: u64) -> PathBuf {
+    data_dir.join("decoded").join(format!("holes-{size}.img"))
+}
+
 /// A base of holes of `size` bytes in the decoded store of the data directory `data_dir`: the
 /// shard of what lays out over it. Every disk of that size laid out in the shard shares it.
 /// Each attempt stages a file of its own and links it into place, so starts that race to make
@@ -961,7 +966,7 @@ fn remove_stale_run(path: &Path) -> Result<(), BoxError> {
 fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
     let dir = data_dir.join("decoded");
     fs::create_dir_all(&dir).map_err(io_error("create the decoded store", &dir))?;
-    let path = dir.join(format!("holes-{size}.img"));
+    let path = holes_path(data_dir, size);
     if fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
         return Ok(path);
     }
@@ -991,11 +996,12 @@ fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
     }
 }
 
-/// The name of a checkpoint directory: the hold's.
 /// Whether `named`, the name of a published disk in its closure, is the disk's image and not the
-/// file of holes that stands in its place while the disk is served: a link of its base image, or
-/// a copy of one, which has blocks. A disk with no base image of its size stands on holes anyway.
-fn laid_image(named: &Path, disk: &PublishedDisk) -> bool {
+/// file of holes that stands in its place while the disk is served: a base image or a copy of one,
+/// which has blocks, or a link of the base of holes in the data directory `shard`. The name comes
+/// last, so the delta that is held then is of that image, whatever base this node has for the disk
+/// now; and a delta beside the file of holes is of a base that nothing here names.
+fn laid_image(named: &Path, disk: &PublishedDisk, shard: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = fs::metadata(named) else {
         return false;
@@ -1003,19 +1009,28 @@ fn laid_image(named: &Path, disk: &PublishedDisk) -> bool {
     if !meta.is_file() {
         return false;
     }
-    let size = disk.document.virtual_size;
-    match &disk.base {
-        Some((image, layers)) if *layers <= disk.document.lowers.len() => match fs::metadata(image)
-        {
-            Ok(base) if base.len() == size => {
-                (base.dev(), base.ino()) == (meta.dev(), meta.ino()) || meta.blocks() > 0
-            }
-            _ => true,
-        },
-        _ => true,
-    }
+    let is_link_of = |image: &Path| {
+        fs::metadata(image)
+            .is_ok_and(|image| (image.dev(), image.ino()) == (meta.dev(), meta.ino()))
+    };
+    meta.blocks() > 0
+        || (disk.base.as_ref()).is_some_and(|(image, _)| is_link_of(image))
+        || is_link_of(&holes_path(shard, disk.document.virtual_size))
 }
 
+/// Stands a file of holes of `size` bytes of its own at `named`, by one rename.
+fn stand_hole(named: &Path, size: u64) -> Result<(), BoxError> {
+    let staged = named.with_file_name(temporary_name("disk", "hole"));
+    fs::File::create_new(&staged)
+        .and_then(|file| file.set_len(size))
+        .and_then(|()| fs::rename(&staged, named))
+        .map_err(|error| {
+            let _ = fs::remove_file(&staged);
+            io_error("stand a hole for a published disk", named)(error)
+        })
+}
+
+/// The name of a checkpoint directory: the hold's.
 fn hold_name(checkpoint: &Path) -> Result<String, BoxError> {
     checkpoint
         .file_name()
@@ -3187,10 +3202,19 @@ impl LocalAssembly {
         let drive = disk.drive;
         let head = sealed_name(&name, drive, None);
         let named = checkpoint.join(image_name(drive));
+        // The import is held in the shard of the closure's directory, staged beside its hold.
+        let root = self
+            .shards
+            .of_hold(&name)
+            .unwrap_or_else(|| self.root_of_path(checkpoint));
+        let shard = self
+            .shards
+            .data_dir_of(root)
+            .unwrap_or_else(|| self.data.path());
         if let Ok(hold) = self.open_hold(&name)
             && let Ok(chain) = hold.chain(&head)
             && index_fits(&chain)
-            && laid_image(&named, disk)
+            && laid_image(&named, disk, shard)
         {
             return Ok(());
         }
@@ -3203,15 +3227,6 @@ impl LocalAssembly {
             )));
         }
         let size = document.virtual_size;
-        // The import is held in the shard of the closure's directory, staged beside its hold.
-        let root = self
-            .shards
-            .of_hold(&name)
-            .unwrap_or_else(|| self.root_of_path(checkpoint));
-        let shard = self
-            .shards
-            .data_dir_of(root)
-            .unwrap_or_else(|| self.data.path());
         // 1. The image: the flat image of the lowest layers where it is of the disk's size,
         //    otherwise holes of the disk's size under every layer, in the import's shard.
         let (image, below) = match &disk.base {
@@ -3249,6 +3264,11 @@ impl LocalAssembly {
                 Err(_) => Hold::create(root, &name, checkpoint)
                     .map_err(chain_error("create a closure's hold"))?,
             };
+            // A name that a finished lay-out left, whose delta has gone, would vouch for the delta
+            // that comes now before its own image is named.
+            if laid_image(&named, disk, shard) {
+                stand_hole(&named, size)?;
+            }
             // The delta and index an earlier attempt left would stand in the way of this one's.
             for left in [head.clone(), index_name(&head)] {
                 let path = hold.dir().join(left);

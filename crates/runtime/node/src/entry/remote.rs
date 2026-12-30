@@ -34,6 +34,7 @@ use crate::kp;
 use crate::restore::describe;
 use crate::subsystems::{
     CancelFlag, PublishedDisk, RemoteFile, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk,
+    chain_documents,
 };
 
 /// A served memory chain a node that serves no memory device decodes into the closure's file.
@@ -993,10 +994,21 @@ impl<D: Driver + 'static> Engine<D> {
         ));
         prepare_staging(&fetched)?;
         let laid = (|| -> Result<()> {
+            // A chain over a template that this node holds decoded stands on that image: the
+            // template's layers are not read again, and its pages are shared.
+            let template = match &disk.base {
+                Some(_) => None,
+                None => chain_documents::template_base(data, &document),
+            };
+            let below = template.as_ref().map_or(0, |(_, count)| *count);
             let mut layers = Vec::with_capacity(document.lowers.len());
             let mut wanted = Vec::new();
             for (index, layer) in document.lowers.iter().enumerate() {
                 let name = layer.name.to_string();
+                if index < below {
+                    layers.push(fetched.join(name));
+                    continue;
+                }
                 match held_object(data, &name, layer.encoded_size) {
                     Some(path) => layers.push(path),
                     None => {
@@ -1024,7 +1036,7 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                     Some((*count, path, held))
                 }
-                None => None,
+                None => template.map(|(path, count)| (count, path, true)),
             };
             if !wanted.is_empty() {
                 core.remote

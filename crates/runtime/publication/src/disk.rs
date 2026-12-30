@@ -930,6 +930,23 @@ pub struct EncodedDisk {
     /// The layers the closure carries, base first: a held base's too; a referenced registered
     /// layer is left out.
     pub layers: Vec<StoredObject>,
+    /// The layers the document names that the closure does not carry, base first.
+    pub referenced: Vec<StoredObject>,
+}
+
+/// Whether a chain over `document` may reference every one of its layers, however many are added
+/// above: one near its depth ceiling folds its tail, which takes in layers of the base and needs
+/// their bytes.
+pub fn stays_whole_below(document: &DiskChainDocument) -> bool {
+    document.lowers.len() + 2 <= depth_ceiling(document.max_layer_depth)
+}
+
+fn layer_object(layer: &DiskLayer) -> StoredObject {
+    StoredObject {
+        name: layer.name,
+        size: layer.encoded_size,
+        media_type: layer.media_type.clone(),
+    }
 }
 
 /// The base of a local chain.
@@ -1285,14 +1302,7 @@ impl DiskEncoder<'_> {
                 layer.name
             ));
         }
-        Ok(lowers
-            .iter()
-            .map(|layer| StoredObject {
-                name: layer.name,
-                size: layer.encoded_size,
-                media_type: layer.media_type.clone(),
-            })
-            .collect())
+        Ok(lowers.iter().map(layer_object).collect())
     }
 
     /// Folds the tail of a chain that would pass `ceiling`: the layers from position
@@ -1466,13 +1476,19 @@ impl DiskEncoder<'_> {
             size: document.bytes().len() as u64,
             media_type: DISK_CHAIN_MEDIA_TYPE.to_owned(),
         };
+        let layers: Vec<StoredObject> = below
+            .into_iter()
+            .chain(layers.iter().map(EncodedLayer::object))
+            .collect();
+        let referenced = (document.lowers.iter())
+            .filter(|lower| !layers.iter().any(|carried| carried.name == lower.name))
+            .map(layer_object)
+            .collect();
         Ok(EncodedDisk {
             document,
             document_object,
-            layers: below
-                .into_iter()
-                .chain(layers.iter().map(EncodedLayer::object))
-                .collect(),
+            layers,
+            referenced,
         })
     }
 }

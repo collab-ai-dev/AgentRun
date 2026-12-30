@@ -438,6 +438,51 @@ pub enum DiskBase {
     Chain(PathBuf),
     /// A raw image file, encoded as the chain's first layer.
     Image(PathBuf),
+    /// A chain whose layers the durable origin holds: the publication references them, so it
+    /// reads no byte of the base and sends none.
+    Registered(RegisteredBase),
+}
+
+impl DiskPlan {
+    /// Whether the plan leaves layers of the disk's chain out of the closure.
+    pub fn references(&self) -> bool {
+        match self {
+            DiskPlan::Local(local) => matches!(local.base, DiskBase::Registered(_)),
+            DiskPlan::Cut(_) => true,
+            DiskPlan::Blob | DiskPlan::Flat(_) => false,
+        }
+    }
+}
+
+/// The chain of a registered template under a disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredBase {
+    /// The chain's document.
+    pub document: PathBuf,
+    /// The copy the origin holds of each of its layers, as the node was told it.
+    pub copies: Vec<GrantedCopy>,
+    /// The base to encode or to carry once the origin holds no copy of one of them.
+    pub otherwise: Box<DiskBase>,
+}
+
+impl LocalDisk {
+    /// The copies of the layers that the disk's chain references; none where it carries its base.
+    pub fn referenced(&self) -> &[GrantedCopy] {
+        match &self.base {
+            DiskBase::Registered(base) => &base.copies,
+            DiskBase::Chain(_) | DiskBase::Image(_) => &[],
+        }
+    }
+
+    /// Has the disk carry its base from now on; answers whether it referenced one until now.
+    pub fn carry_base(&mut self) -> bool {
+        let DiskBase::Registered(base) = &self.base else {
+            return false;
+        };
+        self.base = (*base.otherwise).clone();
+        true
+    }
 }
 
 /// How a layer or a generation's data is stored, spelled `lz4`, `zstd:N` or `none`.
@@ -646,6 +691,13 @@ pub enum PublicationOutcome {
     },
     /// The inputs left the node: a fact, not a retry.
     Gone,
+    /// The origin holds no copy of these layers that the closure references, and neither does
+    /// the publication store: the closure is encoded again with its base in it.
+    Unreferenced {
+        /// The layers.
+        #[serde(with = "object_names_text")]
+        names: Vec<ObjectName>,
+    },
     /// The step failed.
     Failed {
         /// What the failure means for the job.
@@ -691,9 +743,10 @@ pub struct EncodedContent {
     /// The disk chain the root names.
     #[serde(default)]
     pub rootfs_chain: Option<ChainIdentity>,
-    /// The objects the publication stores.
+    /// The objects the root binds a copy of: those the publication stores, and the registered
+    /// layers it references.
     pub objects: u64,
-    /// Their bytes.
+    /// The bytes of those it stores.
     pub bytes: u64,
 }
 

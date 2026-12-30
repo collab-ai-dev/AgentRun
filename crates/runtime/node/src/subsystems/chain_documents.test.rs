@@ -1,14 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use agentrun_artifact_format::{
     BootstrapExtent, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, ObjectName, RootRole,
 };
-use agentrun_identity::ObjectDigest;
+use agentrun_identity::{CopyId, ObjectDigest};
 
-use super::{assembly_text, decoded_assembly, entry_path, record, told};
+use super::{
+    HeldAt, LayerCopies, assembly_text, decoded_assembly, decoded_image, entry_path, layer_copies,
+    record, tell, template_base, told,
+};
 
 /// A document of one layer named `layer`, produced by `producer`.
 fn document(layer: &[u8], producer: &str) -> Vec<u8> {
@@ -137,4 +141,95 @@ fn a_decoded_image_names_its_assembly() {
         decoded_assembly(&data.join("decoded").join("sha256-00.img")),
         None
     );
+}
+
+#[test]
+fn each_origin_s_copies_of_a_chain_s_layers_are_kept_and_the_newest_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = document(b"layer", "agentrun 1");
+    let chain = told(dir.path(), &record(dir.path(), &bytes).unwrap()).unwrap();
+    let assembly = assembly_of(&bytes);
+    let layer = chain.lowers[0].name;
+    let of = |origin: &str| layer_copies(dir.path(), &assembly, &chain, origin);
+    assert_eq!(of("o1"), LayerCopies::Unknown);
+
+    // A template whose layers have no known copy tells its document alone.
+    let none = BTreeMap::new();
+    let teller = |copies| HeldAt {
+        origin: "o1",
+        copies,
+    };
+    assert_eq!(tell(dir.path(), &bytes, teller(&none)).unwrap(), assembly);
+    assert_eq!(of("o1"), LayerCopies::Unknown);
+
+    let tell_copy = |origin: &str, copy: CopyId| {
+        let copies = BTreeMap::from([(layer.to_string(), copy.to_string())]);
+        let held = HeldAt {
+            origin,
+            copies: &copies,
+        };
+        tell(dir.path(), &bytes, held).unwrap();
+    };
+    let known = |origin: &str| match of(origin) {
+        LayerCopies::Known(copies) => {
+            assert_eq!(copies.len(), 1);
+            assert_eq!(copies[0].name, layer);
+            copies[0].copy
+        }
+        other => panic!("{other:?}"),
+    };
+    let (first, second, elsewhere) = (CopyId::new_v7(), CopyId::new_v7(), CopyId::new_v7());
+    tell_copy("o1", first);
+    assert_eq!(known("o1"), first);
+    assert_eq!(of("o2"), LayerCopies::Elsewhere);
+    tell_copy("o2", elsewhere);
+    tell_copy("o1", second);
+    assert_eq!((known("o1"), known("o2")), (second, elsewhere));
+    // The copies are no chain: the map tells its one chain as before.
+    assert_eq!(
+        super::told_identity(dir.path(), &chain.identity())
+            .unwrap()
+            .bytes(),
+        bytes.as_slice()
+    );
+    // A record that does not read is no record.
+    fs::write(super::copies_path(dir.path(), &assembly), b"[]").unwrap();
+    assert_eq!(of("o1"), LayerCopies::Unknown);
+}
+
+#[test]
+fn the_image_of_the_most_layers_a_chain_begins_with_is_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut chain = DiskChainDocument::decode(&document(b"one", "agentrun 1"))
+        .unwrap()
+        .into_parts()
+        .0;
+    for layer in [&b"two"[..], b"three"] {
+        let mut next = chain.lowers[0].clone();
+        next.name = ObjectName::Content(ObjectDigest::of_bytes(layer));
+        chain.lowers.push(next);
+    }
+    let image_of = |count: usize| {
+        let mut lowest = chain.clone();
+        lowest.lowers.truncate(count);
+        decoded_image(dir.path(), lowest.assembly_digest().as_bytes())
+    };
+    assert_eq!(template_base(dir.path(), &chain), None);
+    fs::create_dir_all(image_of(1).parent().unwrap()).unwrap();
+    let place = |count: usize, size: u64| {
+        fs::File::create(image_of(count))
+            .and_then(|file| file.set_len(size))
+            .unwrap();
+    };
+    place(1, chain.virtual_size);
+    assert_eq!(template_base(dir.path(), &chain), Some((image_of(1), 1)));
+    // One of another length is not whole.
+    place(2, chain.virtual_size - 4096);
+    assert_eq!(template_base(dir.path(), &chain), Some((image_of(1), 1)));
+    place(2, chain.virtual_size);
+    assert_eq!(template_base(dir.path(), &chain), Some((image_of(2), 2)));
+    // A disk of another size is not laid out over the template, whatever its layers are.
+    let mut grown = chain.clone();
+    grown.virtual_size *= 2;
+    assert_eq!(template_base(dir.path(), &grown), None);
 }

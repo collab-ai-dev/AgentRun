@@ -42,11 +42,21 @@ order whose written drive has no plan.
 | The checkpoint's disks | What is sent |
 |---|---|
 | No drive is written | The first drive that can be a chain as one, every other as its file |
-| One drive is written, over an image whose chain the node was told | The image and the deltas as a chain. It keeps the filesystem, the role and the block size of the told document: nothing is probed, so a guest that owns its whole disk (Windows, Android, macOS) and one that made another filesystem are published too |
+| One drive is written, over a registered template's image: a chain the node was told, with the copy its origin holds of every layer | The template's own layers by name and the deltas as layers above them. Nothing of the image is read, encoded or sent. The rest is as in the next row |
+| One drive is written, over an image whose chain the node was told, and it cannot name those copies | The image as one layer and the deltas as a chain. It keeps the filesystem, the role and the block size of the told document: nothing is probed, so a guest that owns its whole disk (Windows, Android, macOS) and one that made another filesystem are published too |
 | One drive is written, over any other image | The same chain, its filesystem read from the ext4 superblock through the deltas; refused as unsupported where there is none |
 | Two or more drives are written | Refused as unsupported: a publication carries one disk |
 | The checkpoint keeps its scratch disks | Refused as unsupported: the guest's memory has them mounted, and they restore on this node alone |
 | A held chain or its record does not read, or its size is not its file's | Refused: the node no longer holds the artifact whole |
+
+**A template's layers are named, not sent again.** Beside a told chain document the node keeps, for each origin it was told the
+chain from, the copy of each of its layers (`chain-documents/<assembly>.copies`). A publication to that origin references the
+layers at those copies; the document it writes begins with exactly the template's layers. The template is in the origin once, no
+node encodes it again, and a node that holds it finds that the disk stands on it
+([node/disks/roots.md](../node/disks/roots.md#laying-out-a-published-disk)). The image is encoded instead where the disk has another
+size than the template, where its origin is not the node's, where no copies are known, and where its chain is within two layers of
+its depth ceiling, since a fold would then take in template layers that the node does not have.
+`agentrun_publication_bases_total` counts each by its reason.
 
 A refusal is a job that is `failed` from its first row, with the drive and the reason, and with no step
 run: its owner ends what the job was for, as with any `terminal` failure, instead of asking again. A
@@ -112,6 +122,23 @@ credential: every node configures the origin under the same ID with its own endp
 Before `send`, the node asks which of its object names have a `present` copy on its origin: the node-to-cell call
 `POST /internal/v1/origins/{origin_id}/copies:present` (at most 4,096 names a call; the API server reads the store's copy rows and answers each
 name's present copy or none) ([contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls)). It uploads each name that has none as a new copy, and reuses the present copies of the rest.
+A lookup that is not answered costs an upload, not the publication.
+
+A layer that the closure references and the node does not hold has no such way out. A root that named it without a copy would be
+accepted, and no other node could read the disk. So its copy is the store's answer and nothing else:
+
+| The store says of a referenced layer | The `send` |
+|---|---|
+| A `present` copy | Binds it, whatever copy the node was told |
+| None, and the node holds the object whole after all | Stores it as a new copy |
+| None, or only a copy that a commit was refused for | Ends as `unreferenced`: the job goes back to `encoding`, and from then on carries the base in its closure |
+| Nothing: the lookup failed | Is tried again later |
+
+(tests `a_registered_layer_is_bound_at_the_copy_the_cell_names_and_never_read_or_sent`,
+`a_send_over_a_registered_layer_waits_for_the_cells_answer`,
+`a_registered_layer_that_no_origin_holds_has_the_closure_encoded_with_its_base`).
+A handoff's closure goes to no origin and asks nobody: it binds the copies the node was told.
+The commit's list of copies names the referenced layers with the rest, so the artifact keeps them from the collector.
 Copies from two concurrent publications of one name are both valid; the ready transition binds one,
 and the other, unreferenced, is collected ([artifacts/collection.md](collection.md#physical-copies)).
 An answered copy is neither uploaded nor looked at, so a row whose bytes are gone would give every later artifact the same hole: what the origin
@@ -205,7 +232,7 @@ copy whose row is not `present`), records the content digest, and moves the arti
 
 - A copy that a collector took between the lookup and the ready transition undoes the transaction, and the answer is `stale_copies` with
 the objects concerned: a decision of the store, not an error, so the same request is never sent again. The node uploads a new copy of
-each and asks again. For a publication the admin worker drives, the worker starts the node's publication again with those names.
+each and asks again; a referenced layer it does not hold is bound at another present copy, or carried by a new encode. For a publication the admin worker drives, the worker starts the node's publication again with those names.
 - A reused copy of an object that only artifacts of other tenants hold is answered the same way, whether it is there or not. The copy
 the node then stores of its own proves that it has the bytes, and nobody learns who else does. A name that comes without any copy is
 refused with `403`.

@@ -14,6 +14,7 @@ use super::{Disks, plan};
 use crate::entry::pause::tests::guest_writes;
 use crate::entry::publish::tests::{local_node_over, order};
 use crate::error::EngineError;
+use crate::metrics::{METRICS, PublishedBase};
 use crate::subsystems::{HeldChains, chain_documents};
 use crate::testing::{FakeNode, image_chain, mutation};
 use crate::{CheckpointRecord, JobPhase, SnapshotRequest};
@@ -104,6 +105,160 @@ fn a_hold_that_lost_a_delta_or_does_not_read_is_refused() {
     // A checkpoint that never held a chain has whole disks as its files.
     damaged.disk_chain = None;
     assert_eq!(planned(&node, &damaged).unwrap(), Disks::default());
+}
+
+/// A node whose template's disk stands on a decoded image that is a registered template's, which
+/// reads the origin `origin`: the node and the template's chain.
+fn node_over_a_template(
+    origin: Option<&str>,
+) -> (
+    FakeNode,
+    agentrun_artifact_format::Frozen<DiskChainDocument>,
+) {
+    let node = FakeNode::local_with(|settings| {
+        settings.durable_origin = origin.map(str::to_owned);
+    });
+    let document = DiskChainDocument::decode(image_chain(b"template").as_bytes()).unwrap();
+    let image = chain_documents::decoded_image(
+        &node.settings.data_dir,
+        document.assembly_digest().as_bytes(),
+    );
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(document.virtual_size)
+        .unwrap();
+    let local = node.local.as_ref().unwrap();
+    let mut template = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
+    template.disk_base = Some(image);
+    local.install_template(template).unwrap();
+    (node, document)
+}
+
+/// The base of the one disk that `record` is published with, and how many publications of bases of
+/// the kind `how` its plan counted.
+fn base_of(node: &FakeNode, record: &CheckpointRecord, how: PublishedBase) -> (DiskBase, u64) {
+    let counted = || METRICS.publication_bases_total.get(how);
+    let before = counted();
+    let Some(DiskPlan::Local(disk)) = planned(node, record).unwrap().plan else {
+        panic!("no local plan");
+    };
+    (disk.base, counted() - before)
+}
+
+#[test]
+fn a_disk_over_a_registered_image_names_its_layers_where_their_copies_are_known() {
+    let (node, document) = node_over_a_template(Some("o1"));
+    let data_dir = node.settings.data_dir.clone();
+    let checkpoint = record(&node, checkpoint(&node, true));
+    let copy = agentrun_identity::CopyId::new_v7();
+    let layer = document.lowers[0].name;
+    let copies = std::collections::BTreeMap::from([(layer.to_string(), copy.to_string())]);
+    let tell = |origin: &str| {
+        let held = chain_documents::HeldAt {
+            origin,
+            copies: &copies,
+        };
+        chain_documents::tell(&data_dir, document.bytes(), held).unwrap()
+    };
+
+    // The template is of another origin than the one the publication goes to.
+    let assembly = tell("o2");
+    let (base, counted) = base_of(&node, &checkpoint, PublishedBase::OtherOrigin);
+    assert!(matches!(base, DiskBase::Image(_)), "{base:?}");
+    assert!(counted > 0);
+    tell("o1");
+    let (base, counted) = base_of(&node, &checkpoint, PublishedBase::Referenced);
+    assert!(counted > 0);
+    let DiskBase::Registered(registered) = base else {
+        panic!("{base:?}");
+    };
+    assert_eq!(
+        registered.document,
+        chain_documents::entry_path(&data_dir, &assembly)
+    );
+    assert_eq!(registered.copies.len(), 1);
+    assert_eq!(registered.copies[0].name, layer);
+    assert_eq!(registered.copies[0].copy, copy);
+    // What it falls back to is the image that the checkpoint keeps.
+    assert!(
+        matches!(&*registered.otherwise, DiskBase::Image(image) if image.starts_with(&checkpoint.directory))
+    );
+
+    // A node with no origin names no copy.
+    let (node, document) = node_over_a_template(None);
+    let checkpoint = record(&node, self::checkpoint(&node, true));
+    let held = chain_documents::HeldAt {
+        origin: "o1",
+        copies: &copies,
+    };
+    chain_documents::tell(&node.settings.data_dir, document.bytes(), held).unwrap();
+    let (base, _) = base_of(&node, &checkpoint, PublishedBase::OtherOrigin);
+    assert!(matches!(base, DiskBase::Image(_)), "{base:?}");
+}
+
+/// The origin lost a layer that the publication named: the job encodes again, with the image.
+#[test]
+fn a_job_whose_registered_layer_the_origin_lost_is_encoded_again_with_its_base() {
+    let (node, document) = node_over_a_template(Some("o1"));
+    let artifact = checkpoint(&node, true);
+    let copy = agentrun_identity::CopyId::new_v7();
+    let layer = document.lowers[0].name;
+    let copies = std::collections::BTreeMap::from([(layer.to_string(), copy.to_string())]);
+    let held = chain_documents::HeldAt {
+        origin: "o1",
+        copies: &copies,
+    };
+    chain_documents::tell(&node.settings.data_dir, document.bytes(), held).unwrap();
+    let encoded = || agentrun_publication::PublicationOutcome::Encoded {
+        content: agentrun_publication::EncodedContent {
+            manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+            manifest: "{}".to_owned(),
+            memory_chain: None,
+            rootfs_chain: None,
+            objects: 1,
+            bytes: 1,
+        },
+    };
+    let sent = agentrun_publication::PublicationOutcome::Sent {
+        location: "origin://o1/roots/x".to_owned(),
+        objects: vec![agentrun_publication::SentCopy {
+            name: layer,
+            copy,
+            size: 1,
+            new: false,
+        }],
+        sent_bytes: 0,
+        present_bytes: 1,
+    };
+    node.publisher.state.lock().outcomes = vec![
+        encoded(),
+        agentrun_publication::PublicationOutcome::Unreferenced { names: vec![layer] },
+        encoded(),
+        sent.clone(),
+    ];
+    let engine = node.engine();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let done = engine.turn_publication(artifact).unwrap();
+    assert_eq!(done.phase, JobPhase::Published, "{done:?}");
+    let bases: Vec<bool> = (node.publisher.state.lock().steps.iter())
+        .filter(|step| step["step"] == "encode")
+        .map(|step| step["disk"]["local"]["base"].clone())
+        .map(|base| base.get("registered").is_some())
+        .collect();
+    assert_eq!(bases, [true, false], "the second encode carries the image");
+
+    // A layer that only the origin has is not said to be held here.
+    let second = checkpoint(&node, true);
+    node.publisher.state.lock().outcomes = vec![encoded(), sent];
+    engine
+        .ensure_publication(order(second, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(second).unwrap();
+    let job = crate::entry::publish::tests::held_objects(&node, second);
+    assert_eq!(job, Some(Vec::new()));
 }
 
 /// The document of a chain whose disk belongs to the guest whole: no filesystem is stated.

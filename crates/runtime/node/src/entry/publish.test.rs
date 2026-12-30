@@ -44,6 +44,17 @@ pub(crate) fn order(artifact: ArtifactId, operation: OperationId) -> Publication
     }
 }
 
+/// The objects that the job of `artifact` says this node holds.
+pub(crate) fn held_objects(
+    node: &FakeNode,
+    artifact: ArtifactId,
+) -> Option<Vec<agentrun_identity::ObjectDigest>> {
+    let job = super::read_job(&node.engine().core, &artifact)
+        .unwrap()
+        .unwrap();
+    super::held_of(&job.record).map(|(_, objects, _)| objects)
+}
+
 /// A publication encoded over the disk chain `document`, whose send failed: its artifact.
 pub(crate) fn encoded_over(node: &FakeNode, document: &[u8]) -> ArtifactId {
     use agentrun_identity::{ChainIdentity, ObjectDigest};

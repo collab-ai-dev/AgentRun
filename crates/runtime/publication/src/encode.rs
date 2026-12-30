@@ -36,6 +36,9 @@ pub struct EncodedChain {
     pub document: StoredObject,
     /// The chain's objects; a referenced registered layer is left out.
     pub objects: Vec<StoredObject>,
+    /// The registered layers the chain references, which the origin holds already.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced: Vec<StoredObject>,
     /// The objects a restore reads before its guest runs: bitmaps and frame indexes.
     #[serde(default)]
     pub bundled: Vec<StoredObject>,
@@ -54,6 +57,7 @@ impl EncodedChain {
         EncodedChain {
             document: disk.document_object.clone(),
             objects: disk.layers.clone(),
+            referenced: disk.referenced.clone(),
             bundled: Vec::new(),
         }
     }
@@ -62,6 +66,7 @@ impl EncodedChain {
         EncodedChain {
             document: memory.document_object.clone(),
             objects: memory.objects.clone(),
+            referenced: Vec::new(),
             bundled: memory.bitmaps_and_indexes(),
         }
     }
@@ -174,6 +179,19 @@ impl EncodedPublication {
         out
     }
 
+    /// The objects the root binds a copy of and the publication does not store, each once: the
+    /// registered layers that its disk stands on.
+    pub fn referenced(&self) -> Vec<StoredObject> {
+        let mut seen: std::collections::BTreeSet<ObjectName> =
+            self.objects().iter().map(|object| object.name).collect();
+        let chains = [&self.memory_chain, &self.rootfs_chain];
+        (chains.into_iter().flatten())
+            .flat_map(|chain| &chain.referenced)
+            .filter(|object| seen.insert(object.name))
+            .cloned()
+            .collect()
+    }
+
     /// The content `encode` answers.
     pub fn content(&self) -> EncodedContent {
         let objects = self.objects();
@@ -182,7 +200,7 @@ impl EncodedPublication {
             manifest: self.manifest.clone(),
             memory_chain: self.memory_chain.as_ref().and_then(EncodedChain::identity),
             rootfs_chain: self.rootfs_chain.as_ref().and_then(EncodedChain::identity),
-            objects: objects.len() as u64,
+            objects: (objects.len() + self.referenced().len()) as u64,
             bytes: objects.iter().map(|o| o.size).sum(),
         }
     }
@@ -301,6 +319,9 @@ fn encode_within(
     if let Some(done) = EncodedPublication::read(store, &artifact)?
         && done.operation_id == order.operation_id
         && done.objects().iter().all(|o| store.holds(&o.name, o.size))
+        // One that references layers is not what an order that carries them asks for.
+        && (done.referenced().is_empty()
+            || order.disk.as_ref().is_some_and(DiskPlan::references))
     {
         return Ok(done);
     }
@@ -349,6 +370,15 @@ fn encode_within(
                     let base = read_document(path)?;
                     encoder.local_recorded(
                         LocalBase::Held(&base),
+                        &local.deltas,
+                        local.content_names,
+                        recorded.as_deref(),
+                    )?
+                }
+                DiskBase::Registered(registered) => {
+                    let base = read_document(&registered.document)?;
+                    encoder.local_recorded(
+                        LocalBase::Chain(&base),
                         &local.deltas,
                         local.content_names,
                         recorded.as_deref(),

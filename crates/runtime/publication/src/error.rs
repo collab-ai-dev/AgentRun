@@ -81,6 +81,24 @@ pub enum PublicationError {
         location: Location,
     },
 
+    #[snafu(display(
+        "neither the origin nor this node holds {} layers that the closure references, {} among them",
+        names.len(),
+        names.first().map(ToString::to_string).unwrap_or_default()
+    ))]
+    Unreferenced {
+        names: Vec<agentrun_artifact_format::ObjectName>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the cell did not say which copies it holds of {names} referenced layers"))]
+    Unanswered {
+        names: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the order is refused: {reason}"))]
     Refused {
         reason: String,
@@ -220,6 +238,7 @@ impl PublicationError {
             | PublicationError::Gone { .. }
             | PublicationError::TooLarge { .. } => FailureClass::Terminal,
             PublicationError::Refused { .. }
+            | PublicationError::Unreferenced { .. }
             | PublicationError::Format { .. }
             | PublicationError::Layer { .. }
             | PublicationError::Verify { .. }
@@ -247,6 +266,7 @@ impl PublicationError {
             }
             PublicationError::Io { .. }
             | PublicationError::Reclaiming { .. }
+            | PublicationError::Unanswered { .. }
             | PublicationError::Delta { .. }
             | PublicationError::Copy { .. }
             | PublicationError::Extents { .. }

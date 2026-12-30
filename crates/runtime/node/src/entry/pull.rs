@@ -360,7 +360,7 @@ impl<D: Driver + 'static> Engine<D> {
         // The node is told each image's chain, whose layers the origin holds: a capture over an
         // image references them, as it does once the pull decodes it.
         for document in &pull.images {
-            chain_documents::record_or_warn(&core.settings.data_dir, document);
+            chain_documents::tell_or_warn(&core.settings.data_dir, document, held_at(pull));
         }
         served.images = images;
         Ok(true)
@@ -426,7 +426,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let mut images = Vec::with_capacity(pull.images.len() + 1);
         for document in disk.into_iter().chain(&pull.images) {
-            let assembly = chain_documents::record(&core.settings.data_dir, document)?;
+            let assembly = chain_documents::tell(&core.settings.data_dir, document, held_at(pull))?;
             images.push(chain_documents::assembly_text(&assembly));
         }
         hold_pool(
@@ -639,16 +639,9 @@ fn hold_files(
                 })?;
                 Ok(Some(path))
             }
-            TemplateDisk::Chain { document } => decode_fetched(
-                document,
-                files.copies,
-                data,
-                &staging,
-                "root",
-                &fetch,
-                until,
-            )
-            .map(Some),
+            TemplateDisk::Chain { document } => {
+                decode_fetched(document, files, data, &staging, "root", &fetch, until).map(Some)
+            }
         }
     })();
     // Each image the VM names, then each pinned file of the tools pool.
@@ -656,7 +649,7 @@ fn hold_files(
         for (index, document) in files.images.iter().enumerate() {
             decode_fetched(
                 document,
-                files.copies,
+                files,
                 data,
                 &staging,
                 &format!("image-{index}"),
@@ -710,6 +703,14 @@ pub fn hold_registered_files(
         Instant::now() + left,
     )
     .map(drop)
+}
+
+/// Where the origin of `pull` holds what the template names.
+fn held_at(pull: &TemplatePull) -> chain_documents::HeldAt<'_> {
+    chain_documents::HeldAt {
+        origin: &pull.origin,
+        copies: &pull.copies,
+    }
 }
 
 /// The image whose chain document is `document`, served by its layers' copies in `copies`;
@@ -778,7 +779,7 @@ fn key_of(name: &str, copies: &BTreeMap<String, String>) -> String {
 /// references them.
 fn decode_fetched(
     document: &[u8],
-    copies: &BTreeMap<String, String>,
+    files: &PulledFiles<'_>,
     data: &Path,
     staging: &Path,
     label: &str,
@@ -792,7 +793,11 @@ fn decode_fetched(
             what: format!("the template's chain does not decode: {error}"),
             location: snafu::location!(),
         })?;
-    chain_documents::record_or_warn(data, bytes);
+    let held = chain_documents::HeldAt {
+        origin: files.origin,
+        copies: files.copies,
+    };
+    chain_documents::tell_or_warn(data, bytes, held);
     let path = decoded_path(data, &document);
     decoded::hold(&path, document.virtual_size, Some(until), || {
         let files: Vec<RemoteFile> = document
@@ -800,7 +805,7 @@ fn decode_fetched(
             .iter()
             .enumerate()
             .map(|(index, layer)| RemoteFile {
-                digest: key_of(&layer.name.to_string(), copies),
+                digest: key_of(&layer.name.to_string(), held.copies),
                 size: layer.encoded_size,
                 name: format!("{label}-layer-{index}"),
             })

@@ -459,6 +459,26 @@ pub enum ArchiveWake {
     Missed,
 }
 
+/// How a publication sends the registered image that a disk stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "how")]
+pub enum PublishedBase {
+    /// Its layers are named, at the copies the origin holds, and not sent.
+    Referenced,
+    /// Encoded: the node was not told the image's chain.
+    Untold,
+    /// Encoded: the disk has another size than the image.
+    Resized,
+    /// Encoded: the node knows no copy of its layers.
+    NoCopies,
+    /// Encoded: its layers are at another origin than the node's, or the node has none.
+    OtherOrigin,
+    /// Encoded: its chain is so deep that a layer above it would be folded into it.
+    Deep,
+    /// Encoded after all: the origin no longer held a layer that the publication named.
+    Lost,
+}
+
 /// A phase of a handoff at its source, while the guest is stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "phase")]
@@ -752,6 +772,8 @@ pub struct EngineMetrics {
     pub publication_stale_copies_total: Counter,
     /// Checkpoints not published since a disk's writes could not go with them.
     pub publication_disks_refused_total: Counter,
+    /// Registered images under the disks of publications, by how each is sent.
+    pub publication_bases_total: Counter<PublishedBase, { PublishedBase::CARDINALITY }>,
     /// The phases of a handoff at its source, each while the guest is stopped.
     #[metric(buckets = HANDOFF_PHASE_EDGES)]
     pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,

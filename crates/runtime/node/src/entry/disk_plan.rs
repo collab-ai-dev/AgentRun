@@ -3,17 +3,26 @@
 //! of the checkpoint's hold, and only a plan sends those. A checkpoint whose guest wrote to a
 //! disk is therefore published through the disk's chain or refused, never as its base: whoever
 //! restored that would run the guest's memory over a disk without the guest's files.
+//!
+//! A disk that stands on a registered image is published as that image's own layers, named at the
+//! copies that the durable origin holds, and the guest's deltas above them: nothing of the image is
+//! read or sent, and a node that holds the image finds that the disk stands on it. Where the node
+//! cannot name those copies, the image is encoded as one more layer.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use agentrun_chains::{ChainError, DiskChain};
-use agentrun_publication::{ArtifactRow, DiskBase, DiskPlan, LocalDisk};
+use agentrun_publication::{
+    ArtifactRow, DiskBase, DiskPlan, GrantedCopy, LocalDisk, RegisteredBase,
+};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{CheckpointRecord, Core};
 use crate::entry::served_hold::HeldServed;
 use crate::error::{EngineError, Result};
+use crate::metrics::PublishedBase;
+use crate::subsystems::chain_documents::LayerCopies;
 use crate::subsystems::{HeldChains, HeldDrive, chain_documents, drive_reads_name};
 
 /// What a publication sends of a checkpoint's disks.
@@ -187,7 +196,12 @@ fn plan_drive<D: Driver + 'static>(
         Some(document) => (DiskBase::Chain(document.clone()), None),
         None => {
             let image = Path::new(&checkpoint.directory).join(&file);
-            let derived_from = told_document(core, held.drive, size);
+            let (registered, how) = registered_base(core, held.drive, size);
+            if let Some(how) = how {
+                crate::METRICS.publication_bases_total.with(how).inc();
+                tracing::debug!(checkpoint = %checkpoint.directory, drive, ?how, "the registered image of a published disk");
+            }
+            let derived_from = registered.as_ref().map(|image| image.document.clone());
             if derived_from.is_none() {
                 agentrun_publication::disk::chain_ext4_profile(&image, &deltas).map_err(
                     |error| {
@@ -197,7 +211,19 @@ fn plan_drive<D: Driver + 'static>(
                     },
                 )?;
             }
-            (DiskBase::Image(image), derived_from)
+            let image = DiskBase::Image(image);
+            let base = match registered {
+                Some(RegisteredImage {
+                    document,
+                    copies: Some(copies),
+                }) => DiskBase::Registered(RegisteredBase {
+                    document,
+                    copies,
+                    otherwise: Box::new(image),
+                }),
+                _ => image,
+            };
+            (base, derived_from)
         }
     };
     // The first reads the run recorded of a served disk, which the seal kept in the hold: the
@@ -218,17 +244,47 @@ fn plan_drive<D: Driver + 'static>(
     }))
 }
 
-/// Where the document is of the chain that the base of `drive` is the realization of, as the
-/// seal saw it: none for a base that the node was told no chain of `size` bytes for.
-fn told_document<D: Driver + 'static>(
+/// The registered image that a drive's base is.
+struct RegisteredImage {
+    /// Where the document of its chain is.
+    document: PathBuf,
+    /// The copy that the node's durable origin holds of each of its layers, where a publication may
+    /// name them.
+    copies: Option<Vec<GrantedCopy>>,
+}
+
+/// The registered image that the base of `drive` is, as the seal saw it, and how it is sent. None
+/// for a base that the node was told no chain of `size` bytes for.
+fn registered_base<D: Driver + 'static>(
     core: &Core<D>,
     drive: &HeldDrive,
     size: u64,
-) -> Option<PathBuf> {
-    let assembly = chain_documents::assembly_bytes(drive.base.as_deref()?)?;
+) -> (Option<RegisteredImage>, Option<PublishedBase>) {
+    let Some(assembly) = (drive.base.as_deref()).and_then(chain_documents::assembly_bytes) else {
+        return (None, None);
+    };
     let data_dir = &core.settings.data_dir;
-    let document = chain_documents::told(data_dir, &assembly)?;
-    (document.virtual_size == size).then(|| chain_documents::entry_path(data_dir, &assembly))
+    let Some(document) = chain_documents::told(data_dir, &assembly) else {
+        return (None, Some(PublishedBase::Untold));
+    };
+    if document.virtual_size != size {
+        return (None, Some(PublishedBase::Resized));
+    }
+    let path = chain_documents::entry_path(data_dir, &assembly);
+    let origin = core.settings.durable_origin.as_deref();
+    let (copies, how) = if !agentrun_publication::disk::stays_whole_below(&document) {
+        (None, PublishedBase::Deep)
+    } else {
+        let known = origin
+            .map(|origin| chain_documents::layer_copies(data_dir, &assembly, &document, origin));
+        match known {
+            Some(LayerCopies::Known(copies)) => (Some(copies), PublishedBase::Referenced),
+            Some(LayerCopies::Unknown) => (None, PublishedBase::NoCopies),
+            Some(LayerCopies::Elsewhere) | None => (None, PublishedBase::OtherOrigin),
+        }
+    };
+    let document = path;
+    (Some(RegisteredImage { document, copies }), Some(how))
 }
 
 /// The first reads a seal kept at `path`, as `[offset, length]` byte extents of the disk; none
