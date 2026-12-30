@@ -8,7 +8,7 @@ use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 
-use super::{DurableOrigin, FetchInto, StoreSource, check_root, parse_object};
+use super::{DurableOrigin, FILES_AT_ONCE, FetchInto, StoreSource, check_root, parse_object};
 use crate::documents::DocumentFetches;
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
 use crate::testkit::{artifact, content, copy};
@@ -102,7 +102,7 @@ async fn objects_are_stored_once_and_found_present_after() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn files_are_fetched_whole_and_a_failed_fetch_leaves_none() {
+async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
     let dir = tempfile::tempdir().unwrap();
     let durable = durable(dir.path());
     let body: Vec<u8> = (0..(5 << 20)).map(|i| (i % 251) as u8).collect();
@@ -153,7 +153,32 @@ async fn files_are_fetched_whole_and_a_failed_fetch_leaves_none() {
     assert_eq!(
         leftovers.len(),
         1,
-        "every file a failed fetch began is gone: {leftovers:?}"
+        "every file a failed fetch did not finish is gone: {leftovers:?}"
+    );
+    // What it finished stays whole, for its caller to keep.
+    let first = dir.path().join("restore").join("first");
+    let file = |object, path: &std::path::Path| FetchInto {
+        object,
+        size: body.len() as u64,
+        path: path.to_owned(),
+    };
+    let missing = PhysicalCopy::new(content(b"nothing"), copy()).key();
+    let mut files = vec![file(key.clone(), &first)];
+    // More than are fetched at once, so that the first ends before the missing one is asked for.
+    for n in 0..FILES_AT_ONCE {
+        let path = dir.path().join("restore").join(format!("more-{n}"));
+        files.push(file(key.clone(), &path));
+    }
+    files.push(file(missing, &absent));
+    assert!(durable.fetch_files(files, soon()).await.is_err());
+    let whole = std::fs::read_dir(dir.path().join("restore")).unwrap();
+    let sizes: Vec<u64> = (whole.flatten())
+        .map(|entry| entry.metadata().unwrap().len())
+        .collect();
+    assert!(sizes.len() > 1, "{sizes:?}");
+    assert!(
+        sizes.iter().all(|size| *size == body.len() as u64),
+        "{sizes:?}"
     );
 }
 

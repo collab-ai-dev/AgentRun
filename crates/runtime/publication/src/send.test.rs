@@ -54,7 +54,7 @@ fn registered_bed() -> (Bed, ObjectName) {
             local.base = DiskBase::Registered(RegisteredBase {
                 document: document.clone(),
                 copies: vec![told],
-                otherwise: Box::new(local.base.clone()),
+                image: Some(checkpoint.base.clone()),
             });
             local.derived_from = Some(document);
             fs::rename(&checkpoint.base, checkpoint.base.with_extension("away")).unwrap();

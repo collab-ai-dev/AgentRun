@@ -1403,6 +1403,89 @@ fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
     );
 }
 
+/// A served guest's publication fetches nothing of what its memory lies over: it names it. What
+/// the origin turns out to lack is fetched then, and the same closure is sent again.
+#[test]
+fn a_publication_over_a_served_closure_names_what_the_origin_holds() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let node = FakeNode::layered_with(|settings| {
+        settings.durable_origin = Some("o1".to_owned());
+    });
+    let engine = node.engine();
+    let (artifact, served) = served_layers(&node, None);
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let path = std::path::Path::new(&record.directory).join(crate::subsystems::SERVED_CLOSURE);
+    let mut closure: crate::subsystems::ServedClosure =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let data = agentrun_publication::memory::data_objects(&served);
+    let origin = tempfile::tempdir().unwrap();
+    for object in &data {
+        closure
+            .grants
+            .push(agentrun_node_channel::records::backing::Grant {
+                blob: object.name.to_string(),
+                copy: agentrun_identity::CopyId::new_v7(),
+            });
+        let at = origin.path().join(object.name.to_string());
+        std::fs::rename(store.object_path(&object.name), &at).unwrap();
+        let key = crate::entry::remote::granted_key(&closure.grants, object.name);
+        node.remote.objects.lock().insert(key, at);
+    }
+    assert!(!data.is_empty());
+    std::fs::write(&path, serde_json::to_vec(&closure).unwrap()).unwrap();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(SeqCst), 0);
+
+    let names: Vec<_> = data.iter().map(|object| object.name).collect();
+    let sent = |new| PublicationOutcome::Sent {
+        location: "origin://o1/roots/x".to_owned(),
+        objects: (data.iter())
+            .map(|object| agentrun_publication::SentCopy {
+                name: object.name,
+                copy: agentrun_identity::CopyId::new_v7(),
+                size: object.size,
+                new,
+            })
+            .collect(),
+        sent_bytes: 0,
+        present_bytes: 0,
+    };
+    let encoded = PublicationOutcome::Encoded {
+        content: agentrun_publication::EncodedContent {
+            manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+            manifest: "{}".to_owned(),
+            memory_chain: None,
+            rootfs_chain: None,
+            objects: 1,
+            bytes: 1,
+        },
+    };
+    node.publisher.state.lock().outcomes = vec![
+        encoded,
+        PublicationOutcome::Unreferenced {
+            names: names.clone(),
+        },
+        sent(true),
+    ];
+    let done = engine.turn_publication(artifact).unwrap();
+    assert_eq!(done.phase, JobPhase::Published, "{done:?}");
+    let steps = node.publisher.state.lock().steps.clone();
+    let kinds: Vec<_> = steps.iter().map(|step| step["step"].clone()).collect();
+    assert_eq!(kinds, ["encode", "send", "send"]);
+    let named = &steps[0]["memory"]["sealed"]["referenced"];
+    assert_eq!(named.as_array().unwrap().len(), data.len(), "{named}");
+    assert_eq!(node.remote.fetches.load(SeqCst), 1);
+    for object in &data {
+        assert!(store.holds(&object.name, object.size), "{}", object.name);
+    }
+    // Stored by this node, it is held here.
+    let held = held_objects(&node, artifact).unwrap();
+    assert_eq!(held.len(), data.len());
+}
+
 #[test]
 fn a_handoff_over_a_served_closure_names_the_copies_that_closure_grants() {
     let node = FakeNode::layered();

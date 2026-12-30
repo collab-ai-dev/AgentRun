@@ -30,6 +30,7 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine, Wake};
 use crate::entry::create::load_checkpoint;
+use crate::entry::served_hold::{Beneath, HeldMemory, HeldServed, hold_served};
 use crate::error::{EngineError, RecordSnafu, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{HandoffPhase, METRICS, PublishedBase};
@@ -231,6 +232,10 @@ struct JobRecord {
     /// What the last commit of the sent root was refused for: the send owed stores new copies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repair: Option<CopyRepair>,
+    /// The objects that the last send named and the origin holds no copy of: the next one stores
+    /// them, once the node holds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lost: Vec<agentrun_publication::GrantedCopy>,
     /// How many commits of this attempt were refused so.
     #[serde(default, skip_serializing_if = "is_zero")]
     repairs: u32,
@@ -268,16 +273,26 @@ impl PublicationStatus {
 }
 
 impl JobRecord {
-    /// The registered layers that the job's disk stands on and its closure does not carry, each at
-    /// the copy the origin holds.
-    fn referenced(&self) -> &[agentrun_publication::GrantedCopy] {
-        match &self.encode.disk {
+    /// The objects that the job's disk stands on and its memory lies over and its closure does not
+    /// carry, each at the copy the origin holds.
+    fn referenced(&self) -> impl Iterator<Item = &agentrun_publication::GrantedCopy> {
+        let disk: &[_] = match &self.encode.disk {
             Some(DiskPlan::Local(local)) => local.referenced(),
             _ => &[],
-        }
+        };
+        let memory = self.encode.memory.as_ref();
+        disk.iter()
+            .chain(memory.map_or(&[][..], |memory| memory.referenced()))
     }
 
-    /// Has the closure carry its disk's base from the next encode on; false where it does already.
+    /// Whether the job hands its closure to the node's peers, who import it from this node, and
+    /// sends the origin nothing.
+    fn is_for_peers<D: Driver + 'static>(&self, core: &Core<D>) -> bool {
+        is_for_peers(core, self.kind, self.encode.class)
+    }
+
+    /// Has the closure carry the image of its disk's base from the next encode on; false where it
+    /// does already, or has no such image.
     fn carry_base(&mut self) -> bool {
         match &mut self.encode.disk {
             Some(DiskPlan::Local(local)) => local.carry_base(),
@@ -338,6 +353,7 @@ impl Job {
                 blocked_at_ms: None,
                 reclaimed: false,
                 repair: None,
+                lost: Vec::new(),
                 repairs: 0,
             },
         }
@@ -713,6 +729,7 @@ fn memory_plan<D: Driver + 'static>(
         return Ok(Some(agentrun_publication::MemoryPlan::Sealed {
             file: layout.image,
             chain,
+            referenced: Vec::new(),
         }));
     }
     Ok(Some(agentrun_publication::MemoryPlan::Encode {
@@ -788,25 +805,29 @@ fn image_reads_of<D: Driver + 'static>(
     })
 }
 
-/// How long a publication waits for the objects a served closure stands on.
-const SERVED_HOLD_BOUND_MS: i64 = 60_000;
+/// Whether a publication of `kind` in `class` hands its closure to the node's peers.
+fn is_for_peers<D: Driver + 'static>(
+    core: &Core<D>,
+    kind: PublicationKind,
+    class: StepClass,
+) -> bool {
+    kind == PublicationKind::Archive
+        && class == StepClass::Handoff
+        && core.archives.handoffs_to_peers()
+}
 
-/// The served closure a checkpoint's layers lie over, held whole in the publication store: none
-/// for a checkpoint over no served device.
+/// The served closure a checkpoint's layers lie over, with what `beneath` asks of it held in the
+/// publication store: none for a checkpoint over no served device.
 fn served_closure<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
     artifact: ArtifactId,
-) -> Result<Option<crate::entry::served_hold::HeldServed>> {
-    let directory = std::path::Path::new(&checkpoint.directory);
-    let closure = crate::subsystems::ServedClosure::read(directory).map_err(|error| {
-        Core::<D>::subsystem("assembly", "read a checkpoint's served record", error)
-    })?;
-    let Some(closure) = closure else {
-        return Ok(None);
-    };
-    let deadline = u64::try_from(core.now_ms().saturating_add(SERVED_HOLD_BOUND_MS)).unwrap_or(0);
-    crate::entry::served_hold::hold_served(core, &closure, artifact.tenant(), deadline).map(Some)
+    beneath: Beneath,
+) -> Result<Option<HeldServed>> {
+    let closure = crate::entry::served_hold::served_by::<D>(&checkpoint.directory)?;
+    closure
+        .map(|closure| hold_served(core, &closure, beneath, artifact.tenant(), u64::MAX))
+        .transpose()
 }
 
 /// The memory's encode plan of a checkpoint whose hold keeps memory layers over a served memory
@@ -817,13 +838,17 @@ fn served_memory_plan<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
     artifact: ArtifactId,
-    parent: agentrun_identity::ChainIdentity,
+    served: HeldMemory,
 ) -> Result<
     Option<(
         agentrun_publication::MemoryPlan,
         agentrun_identity::ChainIdentity,
     )>,
 > {
+    let HeldMemory {
+        chain: parent,
+        referenced,
+    } = served;
     let unavailable = |what: String| EngineError::ArtifactUnavailable {
         what,
         location: snafu::location!(),
@@ -896,6 +921,7 @@ fn served_memory_plan<D: Driver + 'static>(
         agentrun_publication::MemoryPlan::Sealed {
             file: crate::subsystems::MEMORY_BASE.to_owned(),
             chain,
+            referenced,
         },
         chain,
     )))
@@ -1022,7 +1048,11 @@ fn lineage_plan<D: Driver + 'static>(
     let chain = encoded.identity();
     tracing::info!(%artifact, %chain, "a checkpoint's memory layers are encoded as one generation");
     Ok(Some((
-        agentrun_publication::MemoryPlan::Sealed { file, chain },
+        agentrun_publication::MemoryPlan::Sealed {
+            file,
+            chain,
+            referenced: Vec::new(),
+        },
         chain,
     )))
 }
@@ -1083,6 +1113,7 @@ impl<D: Driver + 'static> Engine<D> {
             agentrun_publication::MemoryPlan::Sealed {
                 file: layout.image,
                 chain,
+                referenced: Vec::new(),
             },
             chain,
         )))
@@ -1114,9 +1145,17 @@ impl<D: Driver + 'static> Engine<D> {
             row.image_reads = image_reads_of(core, order.artifact_id);
         }
         // A checkpoint whose layers lie over a served closure is sent as extensions of the
-        // closure's chains, which the node holds whole first: never as the holes the seal stood
-        // in their place, which no plan over a local base may take.
-        let served = served_closure(core, &checkpoint, order.artifact_id)?;
+        // closure's chains, never as the holes the seal stood in their place, which no plan over a
+        // local base may take. A peer reads those chains from this node, which holds them first;
+        // a closure at the origin names there what the origin holds.
+        let beneath = if is_for_peers(core, order.kind, order.encode.class)
+            || core.settings.durable_origin.is_none()
+        {
+            Beneath::Carried
+        } else {
+            Beneath::Named
+        };
+        let served = served_closure(core, &checkpoint, order.artifact_id, beneath)?;
         if order.encode.disk.is_none()
             && let Some(row) = order.encode.artifact.as_ref()
         {
@@ -1167,7 +1206,8 @@ impl<D: Driver + 'static> Engine<D> {
             let flight = core.encodes.enter(order.artifact_id);
             let running = flight.lock();
             let found = read_job(core, &order.artifact_id);
-            let lineage = match (&found, served.as_ref().and_then(|held| held.memory)) {
+            let memory = served.as_ref().and_then(|held| held.memory.clone());
+            let lineage = match (&found, memory) {
                 (Ok(Some(_)) | Err(_), _) => Ok(None),
                 (Ok(None), Some(parent)) => {
                     served_memory_plan(core, &checkpoint, order.artifact_id, parent)
@@ -1362,6 +1402,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.blocked_at_ms = None;
         record.repair = None;
         record.repairs = 0;
+        record.lost.clear();
         swap(core, from, &job)
     }
 
@@ -1487,8 +1528,22 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Orders the job's owed step and records its outcome. Answers false where the row moved
     /// on before the outcome was recorded.
-    fn run_step(&self, job: Job) -> Result<bool> {
+    fn run_step(&self, mut job: Job) -> Result<bool> {
         let core = &self.core;
+        if !job.record.lost.is_empty() {
+            let (tenant, record) = (job.artifact_id.tenant(), &job.record);
+            let held =
+                crate::entry::served_hold::hold_lost(core, &record.directory, &record.lost, tenant);
+            if let Err(error) = held {
+                let from = job.phase;
+                let next = Next::Unanswered {
+                    retryable: agentrun_error::ErrorExt::is_retryable(&error),
+                    reason: error.to_string(),
+                };
+                return swap(core, from, &self.settle_step(job, next));
+            }
+            job.record.lost.clear();
+        }
         let artifact = job.artifact_id;
         let operation = job.record.operation_id;
         let step = match job.phase {
@@ -1503,9 +1558,7 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 // A handoff moves no byte through the origin where its target imports the closure
                 // from this node.
-                let peers_only = job.record.kind == PublicationKind::Archive
-                    && job.record.encode.class == StepClass::Handoff
-                    && core.archives.handoffs_to_peers();
+                let peers_only = job.record.is_for_peers(core);
                 PublicationStep::Send(SendOrder {
                     artifact_id: artifact,
                     manifest_digest: content.manifest_digest,
@@ -1514,7 +1567,7 @@ impl<D: Driver + 'static> Engine<D> {
                     granted: if peers_only {
                         let mut granted =
                             crate::entry::served_hold::granted_copies::<D>(&job.record.directory)?;
-                        granted.extend_from_slice(job.record.referenced());
+                        granted.extend(job.record.referenced().copied());
                         granted
                     } else {
                         Vec::new()
@@ -1666,8 +1719,9 @@ impl<D: Driver + 'static> Engine<D> {
                 record.reason = None;
                 learn_held(core, record);
             }
-            // The origin no longer holds a registered layer that the disk stands on: the closure
-            // carries its base from now on.
+            // The origin holds no copy of an object that the closure names. The image of a
+            // registered layer is encoded, and the closure carries it from now on; what a served
+            // closure lies over is held here first, and the next send stores it.
             Next::Outcome(PublicationOutcome::Unreferenced { names })
                 if moved.phase == JobPhase::Sending && moved.record.carry_base() =>
             {
@@ -1683,6 +1737,22 @@ impl<D: Driver + 'static> Engine<D> {
                 record.repair = None;
                 record.copies.clear();
                 record.uploads.clear();
+                record.attempt = 0;
+                record.next_at_ms = 0;
+                record.reason = None;
+            }
+            Next::Outcome(PublicationOutcome::Unreferenced { names })
+                if moved.phase == JobPhase::Sending
+                    && (names.iter())
+                        .all(|name| moved.record.referenced().any(|copy| copy.name == *name)) =>
+            {
+                tracing::warn!(artifact = %moved.artifact_id, objects = names.len(), first = ?names.first(), "the origin does not hold what a checkpoint over a served closure named: the node gets it and stores it");
+                let record = &mut moved.record;
+                record.lost = (record.referenced())
+                    .filter(|copy| names.contains(&copy.name))
+                    .copied()
+                    .collect();
+                // A repair stays owed: a copy it was refused for is never bound again.
                 record.attempt = 0;
                 record.next_at_ms = 0;
                 record.reason = None;
@@ -1728,12 +1798,11 @@ fn held_of(
     }
     let encoded = record.encoded.as_ref()?;
     let manifest = agentrun_identity::ObjectDigest::from_bytes(*encoded.manifest_digest.as_bytes());
-    // A registered layer the closure references is at the origin, not here.
-    let referenced = record.referenced();
+    // An object that the closure references is at the origin, not here.
     let objects = record
         .copies
         .iter()
-        .filter(|copy| copy.new || !referenced.iter().any(|layer| layer.name == copy.name))
+        .filter(|copy| copy.new || !record.referenced().any(|of| of.name == copy.name))
         .filter_map(|copy| match copy.name {
             agentrun_artifact_format::ObjectName::Content(digest) => Some(digest),
             agentrun_artifact_format::ObjectName::Assigned(_) => None,
@@ -2340,7 +2409,7 @@ pub(crate) fn published_memory_chain<D: Driver + 'static>(
 }
 
 /// The memory chain of a checkpoint whose hold keeps memory layers over the served chain
-/// `parent`: the layers encoded here as one generation over it, as the checkpoint's publication
+/// `parent`, which the store holds whole: the layers encoded here as one generation over it, as the checkpoint's publication
 /// encodes them. None where the hold keeps no memory layers.
 pub(crate) fn layers_over_served<D: Driver + 'static>(
     core: &Core<D>,
@@ -2350,7 +2419,11 @@ pub(crate) fn layers_over_served<D: Driver + 'static>(
 ) -> Result<Option<agentrun_identity::ChainIdentity>> {
     let flight = core.encodes.enter(artifact);
     let running = flight.lock();
-    let encoded = served_memory_plan(core, checkpoint, artifact, parent);
+    let served = HeldMemory {
+        chain: parent,
+        referenced: Vec::new(),
+    };
+    let encoded = served_memory_plan(core, checkpoint, artifact, served);
     drop(running);
     core.encodes.leave(artifact, &flight);
     Ok(encoded?.map(|(_, chain)| chain))
@@ -2404,7 +2477,7 @@ fn own_image<D: Driver + 'static>(
             let chain = job.record.encoded.as_ref()?.memory_chain?;
             Some((chain, directory.join(&image.image)))
         }
-        Some(agentrun_publication::MemoryPlan::Sealed { file, chain })
+        Some(agentrun_publication::MemoryPlan::Sealed { file, chain, .. })
             if recorded_of(core, job.artifact_id) == Some(*chain) =>
         {
             Some((*chain, directory.join(file)))

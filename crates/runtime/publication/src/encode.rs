@@ -20,7 +20,7 @@ use snafu::ResultExt;
 use crate::canonical::canonical_manifest;
 use crate::disk::{DiskEncoder, EncodedDisk, LocalBase, hash_file, read_document};
 use crate::error::{ArtifactGoneSnafu, FormatSnafu, IoSnafu, Result, refused};
-use crate::memory::{EncodedMemory, SeedInput, encode_seed, sealed_chain};
+use crate::memory::{EncodedMemory, SeedInput, encode_seed, extended_chain};
 use crate::metrics::METRICS;
 use crate::record::{
     ArtifactRow, DiskBase, DiskPlan, EncodeOrder, EncodedContent, MemoryPlan, ToolsDrive,
@@ -66,7 +66,7 @@ impl EncodedChain {
         EncodedChain {
             document: memory.document_object.clone(),
             objects: memory.objects.clone(),
-            referenced: Vec::new(),
+            referenced: memory.referenced.clone(),
             bundled: memory.bitmaps_and_indexes(),
         }
     }
@@ -180,7 +180,8 @@ impl EncodedPublication {
     }
 
     /// The objects the root binds a copy of and the publication does not store, each once: the
-    /// registered layers that its disk stands on.
+    /// layers that its disk stands on and the data that its memory lies over, where the durable
+    /// origin holds them.
     pub fn referenced(&self) -> Vec<StoredObject> {
         let mut seen: std::collections::BTreeSet<ObjectName> =
             self.objects().iter().map(|object| object.name).collect();
@@ -261,7 +262,7 @@ fn check_plans<'a>(order: &'a EncodeOrder, row: &'a ArtifactRow) -> Result<Chain
             }
             Some(file.as_str())
         }
-        Some(MemoryPlan::Sealed { file, chain }) => {
+        Some(MemoryPlan::Sealed { file, chain, .. }) => {
             if row.memory_chain != Some(*chain) {
                 return refused(format!("a sealed plan of {chain}, not the row's chain"));
             }
@@ -320,8 +321,7 @@ fn encode_within(
         && done.operation_id == order.operation_id
         && done.objects().iter().all(|o| store.holds(&o.name, o.size))
         // One that references layers is not what an order that carries them asks for.
-        && (done.referenced().is_empty()
-            || order.disk.as_ref().is_some_and(DiskPlan::references))
+        && (done.referenced().is_empty() || order.references())
     {
         return Ok(done);
     }
@@ -442,7 +442,9 @@ fn encode_within(
             },
             stop,
         )?),
-        Some(MemoryPlan::Sealed { chain, .. }) => Some(sealed_chain(store, *chain, artifact)?),
+        Some(MemoryPlan::Sealed {
+            chain, referenced, ..
+        }) => Some(extended_chain(store, *chain, artifact, referenced)?),
     };
     if let (Some(memory), Some(file)) = (&memory, chained.memory)
         && memory.document.total_pages() * agentrun_artifact_format::PAGE_SIZE != entry_size(file)

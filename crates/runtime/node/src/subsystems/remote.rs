@@ -119,8 +119,8 @@ pub struct RootRead<'a> {
 /// durable origin.
 pub trait RemoteStore: Send + Sync {
     /// Fetches `files` into the directory `into` before `deadline_unix_ms`, reading for
-    /// `reader`; answers the bytes fetched. At the deadline the fetch stops, removes what it
-    /// began and is refused retryably.
+    /// `reader`; answers the bytes fetched. At the deadline the fetch stops and is refused
+    /// retryably. A fetch that is refused leaves in `into` only whole files.
     fn fetch(
         &self,
         files: &[RemoteFile],

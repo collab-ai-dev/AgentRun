@@ -147,6 +147,12 @@ impl EncodeOrder {
         }
         Ok(())
     }
+
+    /// Whether the closure leaves out objects that it names and the durable origin holds.
+    pub fn references(&self) -> bool {
+        self.disk.as_ref().is_some_and(DiskPlan::references)
+            || (self.memory.as_ref()).is_some_and(|memory| !memory.referenced().is_empty())
+    }
 }
 
 fn refused_error(what: &str) -> PublicationError {
@@ -312,7 +318,22 @@ pub enum MemoryPlan {
         file: String,
         /// The chain.
         chain: ChainIdentity,
+        /// The data objects of the generations beneath the newest that the durable origin holds:
+        /// the publication references them, so the store need not hold them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        referenced: Vec<GrantedCopy>,
     },
+}
+
+impl MemoryPlan {
+    /// The copies of the objects that the memory's chain references; none where the closure
+    /// carries it whole.
+    pub fn referenced(&self) -> &[GrantedCopy] {
+        match self {
+            MemoryPlan::Sealed { referenced, .. } => referenced,
+            MemoryPlan::Blob | MemoryPlan::Encode { .. } => &[],
+        }
+    }
 }
 
 /// A full memory image and what its chain document says of it.
@@ -454,7 +475,7 @@ impl DiskPlan {
     }
 }
 
-/// The chain of a registered template under a disk.
+/// A chain under a disk that the publication references.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisteredBase {
@@ -462,8 +483,9 @@ pub struct RegisteredBase {
     pub document: PathBuf,
     /// The copy the origin holds of each of its layers, as the node was told it.
     pub copies: Vec<GrantedCopy>,
-    /// The base to encode or to carry once the origin holds no copy of one of them.
-    pub otherwise: Box<DiskBase>,
+    /// The chain's image, to encode once the origin holds no copy of one of them. None where the
+    /// node gets a layer that the origin lost elsewhere, and stores it.
+    pub image: Option<PathBuf>,
 }
 
 impl LocalDisk {
@@ -475,12 +497,16 @@ impl LocalDisk {
         }
     }
 
-    /// Has the disk carry its base from now on; answers whether it referenced one until now.
+    /// Has the disk carry the image of its base from now on; false where it does already, or has
+    /// no image to carry.
     pub fn carry_base(&mut self) -> bool {
-        let DiskBase::Registered(base) = &self.base else {
+        let DiskBase::Registered(RegisteredBase {
+            image: Some(image), ..
+        }) = &self.base
+        else {
             return false;
         };
-        self.base = (*base.otherwise).clone();
+        self.base = DiskBase::Image(image.clone());
         true
     }
 }

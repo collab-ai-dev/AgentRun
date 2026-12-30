@@ -188,6 +188,42 @@ fn a_sealed_chain_is_checked_against_its_identity_subject_and_objects() {
     );
 }
 
+/// A chain that references its data at the origin is sealed without it, and without nothing else:
+/// what a restore reads before its guest runs is held.
+#[test]
+fn a_chain_over_the_origin_s_data_is_sealed_without_that_data() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let memory = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let chain = memory.identity();
+    let data = data_objects(&memory.document);
+    assert_eq!(data.len(), 1);
+    let named: Vec<GrantedCopy> = (memory.objects.iter())
+        .map(|object| GrantedCopy {
+            name: object.name,
+            copy: agentrun_identity::CopyId::new_v7(),
+        })
+        .collect();
+    let sealed = || extended_chain(&store, chain, checkpoint.artifact, &named);
+    // The store's own copy makes no difference to what the chain references.
+    let whole = sealed().unwrap();
+    fs::remove_file(store.object_path(&data[0].name)).unwrap();
+    let encoded = sealed().unwrap();
+    assert_eq!(encoded.referenced, data);
+    assert_eq!(encoded.referenced, whole.referenced);
+    assert_eq!(encoded.objects, whole.objects);
+    assert_eq!(encoded.objects.len(), memory.objects.len() - 1);
+    assert!(sealed_chain(&store, chain, checkpoint.artifact).is_err());
+    let index = memory.bitmaps_and_indexes().pop().unwrap();
+    fs::remove_file(store.object_path(&index.name)).unwrap();
+    let error = sealed().unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Gone { .. }),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_recorded_order_is_a_document_of_its_own_over_the_same_objects() {
     let root = tempfile::tempdir().unwrap();

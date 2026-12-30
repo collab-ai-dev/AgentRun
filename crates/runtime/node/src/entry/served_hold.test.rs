@@ -156,22 +156,22 @@ fn a_served_closure_s_chains_are_fetched_whole_by_their_grants_and_held_after() 
     let origin = tempfile::tempdir().unwrap();
     let (closure, store) = served(&node, origin.path());
     let core = &node.engine().core;
-    let held = hold_served(core, &closure, tenant(), u64::MAX).unwrap();
-    let chain = held.memory.unwrap();
+    let held = hold_served(core, &closure, Beneath::Carried, tenant(), u64::MAX).unwrap();
+    let chain = held.memory.as_ref().unwrap().chain;
     assert_eq!(
         *chain.as_bytes(),
         *closure.memory.as_ref().unwrap().document.as_bytes()
     );
     assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
     // The disk's document is in the store, and the layer it names beside it.
-    let document = held.disk(1).unwrap();
+    let document = &held.disk(1).unwrap().document;
     let decoded = DiskChainDocument::decode(&std::fs::read(document).unwrap()).unwrap();
     let layer = &decoded.document().lowers[0];
     assert!(store.holds(&layer.name, layer.encoded_size));
     assert!(held.disk(2).is_none());
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
     // Held, it fetches nothing again, and leaves no fetch directory behind.
-    hold_served(core, &closure, tenant(), u64::MAX).unwrap();
+    hold_served(core, &closure, Beneath::Carried, tenant(), u64::MAX).unwrap();
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
     let fetching = store.root().join(FETCHING);
     assert!(
@@ -191,7 +191,7 @@ fn a_closure_whose_objects_cannot_be_fetched_or_whose_record_lies_is_not_held() 
     if let Some(memory) = lying.memory.as_mut() {
         memory.document = ObjectDigest::of_bytes(b"another chain");
     }
-    let error = hold_served(core, &lying, tenant(), u64::MAX).unwrap_err();
+    let error = hold_served(core, &lying, Beneath::Carried, tenant(), u64::MAX).unwrap_err();
     assert!(
         matches!(error, EngineError::ArtifactUnavailable { .. }),
         "{error:?}"
@@ -203,7 +203,7 @@ fn a_closure_whose_objects_cannot_be_fetched_or_whose_record_lies_is_not_held() 
             .manifest
             .contains(key.strip_prefix("sha256:").unwrap_or(key.as_str()))
     });
-    let error = hold_served(core, &closure, tenant(), u64::MAX).unwrap_err();
+    let error = hold_served(core, &closure, Beneath::Carried, tenant(), u64::MAX).unwrap_err();
     assert!(matches!(error, EngineError::Subsystem { .. }), "{error:?}");
 }
 
@@ -256,8 +256,8 @@ fn a_closure_imported_from_a_peer_is_held_from_the_node_s_own_stores_and_asks_no
         hold_only_in(&node, &closure, *name, dir);
     }
     assert!(node.remote.objects.lock().is_empty());
-    let held = hold_served(core, &closure, tenant(), u64::MAX).unwrap();
-    assert!(agentrun_publication::memory::holds_whole(&store, held.memory.unwrap()).unwrap());
+    let held = hold_served(core, &closure, Beneath::Carried, tenant(), u64::MAX).unwrap();
+    assert!(agentrun_publication::memory::holds_whole(&store, held.memory.unwrap().chain).unwrap());
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
     // What the store holds stands without the store it was linked from.
     std::fs::remove_dir_all(&installed).unwrap();
@@ -280,9 +280,151 @@ fn only_what_no_store_of_the_node_holds_whole_is_fetched_from_the_origin() {
     }
     // A file of another length is not the object: the origin gives it.
     std::fs::write(installed.join(torn.to_string()), b"torn").unwrap();
-    hold_served(core, &closure, tenant(), u64::MAX).unwrap();
+    hold_served(core, &closure, Beneath::Carried, tenant(), u64::MAX).unwrap();
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
     for (name, size) in &objects {
         assert!(store.holds(name, *size), "{name}");
     }
+}
+
+/// Grants a copy of its own of every object `closure` names, held at the fake origin under it.
+fn grant_all(node: &FakeNode, closure: &mut ServedClosure) {
+    let mut origin = node.remote.objects.lock();
+    for (name, _) in named(closure) {
+        let key = crate::entry::remote::granted_key(&closure.grants, name);
+        let from = origin.remove(&key).unwrap();
+        closure
+            .grants
+            .retain(|grant| grant.blob != name.to_string());
+        closure.grants.push(Grant {
+            blob: name.to_string(),
+            copy: agentrun_identity::CopyId::new_v7(),
+        });
+        origin.insert(
+            crate::entry::remote::granted_key(&closure.grants, name),
+            from,
+        );
+    }
+}
+
+#[test]
+fn what_the_origin_holds_is_named_and_only_what_a_root_bundles_is_fetched() {
+    let node = FakeNode::new();
+    let origin = tempfile::tempdir().unwrap();
+    let (mut closure, store) = served(&node, origin.path());
+    let core = &node.engine().core;
+    grant_all(&node, &mut closure);
+    let held = hold_served(core, &closure, Beneath::Named, tenant(), u64::MAX).unwrap();
+    let memory = held.memory.as_ref().unwrap();
+    let text = &closure.memory.as_ref().unwrap().manifest;
+    let document = MemoryChainDocument::decode(text.as_bytes()).unwrap();
+    assert_eq!(memory.chain, document.identity());
+    let data = agentrun_publication::memory::data_objects(&document);
+    let names = |copies: &[GrantedCopy]| copies.iter().map(|copy| copy.name).collect::<Vec<_>>();
+    assert_eq!(
+        names(&memory.referenced),
+        data.iter().map(|object| object.name).collect::<Vec<_>>()
+    );
+    let disk = held.disk(1).unwrap();
+    let chain = DiskChainDocument::decode(&std::fs::read(&disk.document).unwrap()).unwrap();
+    assert_eq!(names(&disk.referenced), [chain.lowers[0].name]);
+    // Each copy is the one the closure grants.
+    for copy in memory.referenced.iter().chain(&disk.referenced) {
+        let grant = (closure.grants.iter()).find(|grant| grant.blob == copy.name.to_string());
+        assert_eq!(copy.copy, grant.unwrap().copy);
+    }
+    for object in agentrun_publication::memory::bitmaps_and_indexes(&document) {
+        assert!(store.holds(&object.name, object.size), "{}", object.name);
+    }
+    for object in data.iter().chain(&layers_of(&chain)) {
+        assert!(!store.holds(&object.name, object.size), "{}", object.name);
+    }
+
+    // A chain with a layer that the closure grants no copy of goes with the checkpoint.
+    let layer = chain.lowers[0].name;
+    let key = crate::entry::remote::granted_key(&closure.grants, layer);
+    let from = node.remote.objects.lock().remove(&key).unwrap();
+    (node.remote.objects.lock()).insert(layer.to_string(), from);
+    (closure.grants).retain(|grant| grant.blob != layer.to_string());
+    let held = hold_served(core, &closure, Beneath::Named, tenant(), u64::MAX).unwrap();
+    assert!(held.disk(1).unwrap().referenced.is_empty());
+    assert_eq!(held.memory.unwrap().referenced.len(), data.len());
+    assert!(store.holds(&layer, chain.lowers[0].encoded_size));
+}
+
+#[test]
+fn what_arrived_before_a_fetch_failed_is_kept_for_the_next() {
+    let node = FakeNode::new();
+    let origin = tempfile::tempdir().unwrap();
+    let (closure, store) = served(&node, origin.path());
+    let core = &node.engine().core;
+    let text = &closure.disks[0].chain.manifest;
+    let layer = DiskChainDocument::decode(text.as_bytes()).unwrap().lowers[0].name;
+    let lost = node.remote.objects.lock().remove(&layer.to_string());
+    let hold = || hold_served(core, &closure, Beneath::Carried, tenant(), u64::MAX);
+    hold().unwrap_err();
+    let rest: Vec<(ObjectName, u64)> = (named(&closure).into_iter())
+        .filter(|(name, _)| *name != layer)
+        .collect();
+    for (name, size) in &rest {
+        assert!(store.holds(name, *size), "{name}");
+    }
+    // Nothing but the layer is asked for again: the origin has nothing else any more.
+    let mut objects = node.remote.objects.lock();
+    objects.clear();
+    objects.insert(layer.to_string(), lost.unwrap());
+    drop(objects);
+    hold().unwrap();
+    assert!(store.holds(&layer, LAYER));
+    let fetching = store.root().join(FETCHING);
+    assert_eq!(std::fs::read_dir(&fetching).unwrap().count(), 0);
+}
+
+#[test]
+fn what_the_origin_lost_of_a_named_chain_is_held_by_name() {
+    let node = FakeNode::new();
+    let origin = tempfile::tempdir().unwrap();
+    let (mut closure, store) = served(&node, origin.path());
+    let core = &node.engine().core;
+    grant_all(&node, &mut closure);
+    let directory = tempfile::tempdir().unwrap();
+    let of = directory.path().to_string_lossy().into_owned();
+    let copy = |name| GrantedCopy {
+        name,
+        copy: agentrun_identity::CopyId::new_v7(),
+    };
+    // A checkpoint that says nothing of what it lies over has nothing to give.
+    let layer = named(&closure).into_iter().find(|(_, size)| *size == LAYER);
+    let (layer, size) = layer.unwrap();
+    hold_lost(core, &of, &[copy(layer)], tenant()).unwrap_err();
+    std::fs::write(
+        directory.path().join(crate::subsystems::SERVED_CLOSURE),
+        serde_json::to_vec(&closure).unwrap(),
+    )
+    .unwrap();
+    hold_lost(core, &of, &[copy(layer)], tenant()).unwrap();
+    assert!(store.holds(&layer, size));
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    let stranger = ObjectName::Content(ObjectDigest::of_bytes(b"no layer"));
+    let error = hold_lost(core, &of, &[copy(stranger)], tenant()).unwrap_err();
+    assert!(
+        matches!(error, EngineError::ArtifactUnavailable { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_hold_waits_as_long_as_its_bytes_take() {
+    let object = |size| StoredObject {
+        name: ObjectName::Content(ObjectDigest::of_bytes(b"object")),
+        size,
+        media_type: String::new(),
+    };
+    assert_eq!(hold_bound_ms(&[]), 10_000);
+    assert_eq!(hold_bound_ms(&[object(4 << 10)]), 10_000);
+    assert_eq!(
+        hold_bound_ms(&[object(3_000_000_000), object(2_000_000_000)]),
+        60_000
+    );
+    assert!(hold_bound_ms(&[object(u64::MAX), object(u64::MAX)]) > 60_000);
 }

@@ -35,7 +35,7 @@ use crate::error::{
     Result, TooLargeSnafu, VerifySnafu, refused,
 };
 use crate::fold::{FOLDED, Tail};
-use crate::record::{AnyCompressor, Compression};
+use crate::record::{AnyCompressor, Compression, GrantedCopy};
 use crate::stop::Stop;
 use crate::store::{PublicationStore, StoredObject};
 
@@ -59,8 +59,11 @@ pub struct EncodedMemory {
     pub document: Frozen<MemoryChainDocument>,
     /// The document as an object, named by the chain's identity.
     pub document_object: StoredObject,
-    /// Every object the document names: bitmaps, data, frame indexes and the VMM state.
+    /// Every object the document names and the store holds: bitmaps, data, frame indexes and the
+    /// VMM state.
     pub objects: Vec<StoredObject>,
+    /// The data objects it names that only the durable origin is asked for.
+    pub referenced: Vec<StoredObject>,
 }
 
 impl EncodedMemory {
@@ -72,22 +75,50 @@ impl EncodedMemory {
     /// Every bitmap and frame index of the chain, newest generation last: what a restore reads
     /// before its guest runs.
     pub fn bitmaps_and_indexes(&self) -> Vec<StoredObject> {
-        let mut out: Vec<StoredObject> = Vec::new();
-        // Each once: the empty generation's one bitmap serves as both of its bitmaps.
-        let mut push = |object: &ChainObject| {
-            if !out.iter().any(|o| o.name == object.name) {
-                out.push(stored(object));
-            }
-        };
-        for generation in &self.document.generations {
-            push(&generation.owned);
-            push(&generation.zero);
-            if let GenerationData::Zfile { index, .. } = &generation.data {
-                push(index);
-            }
-        }
-        out
+        bitmaps_and_indexes(&self.document)
     }
+}
+
+/// Every bitmap and frame index `document` names, each once, newest generation last.
+pub fn bitmaps_and_indexes(document: &MemoryChainDocument) -> Vec<StoredObject> {
+    let mut out: Vec<StoredObject> = Vec::new();
+    // Each once: the empty generation's one bitmap serves as both of its bitmaps.
+    let mut push = |object: &ChainObject| {
+        if !out.iter().any(|o| o.name == object.name) {
+            out.push(stored(object));
+        }
+    };
+    for generation in &document.generations {
+        push(&generation.owned);
+        push(&generation.zero);
+        if let GenerationData::Zfile { index, .. } = &generation.data {
+            push(index);
+        }
+    }
+    out
+}
+
+/// The data objects of `document`'s generations, each once.
+pub fn data_objects(document: &MemoryChainDocument) -> Vec<StoredObject> {
+    let mut out: Vec<StoredObject> = Vec::new();
+    for generation in &document.generations {
+        let (GenerationData::Raw { object } | GenerationData::Zfile { object, .. }) =
+            &generation.data
+        else {
+            continue;
+        };
+        if !out.iter().any(|o| o.name == object.name) {
+            out.push(stored(object));
+        }
+    }
+    out
+}
+
+/// Whether one more generation over the chain of `document` leaves it as it is, and so reads none
+/// of its data: a chain at its deepest has its newest generation taken in.
+pub fn stays_whole_below(document: &MemoryChainDocument) -> bool {
+    let depth = document.generations.len();
+    kept_beneath(depth, 0).is_ok_and(|kept| kept == depth)
 }
 
 fn stored(object: &ChainObject) -> StoredObject {
@@ -1076,6 +1107,7 @@ fn finish(
         document,
         document_object,
         objects,
+        referenced: Vec::new(),
     })
 }
 
@@ -1238,6 +1270,17 @@ pub fn sealed_chain(
     chain: ChainIdentity,
     subject: ArtifactId,
 ) -> Result<EncodedMemory> {
+    extended_chain(store, chain, subject, &[])
+}
+
+/// [`sealed_chain`] of a chain that references the data objects of `referenced`, which the store
+/// need not hold. What a restore reads before its guest runs is held whatever the list says.
+pub fn extended_chain(
+    store: &PublicationStore,
+    chain: ChainIdentity,
+    subject: ArtifactId,
+    referenced: &[GrantedCopy],
+) -> Result<EncodedMemory> {
     let document = stored_document(store, chain)?;
     if document.subject != subject {
         return refused(format!(
@@ -1245,7 +1288,12 @@ pub fn sealed_chain(
             document.subject
         ));
     }
-    let encoded = finish(store, document)?;
+    let mut encoded = finish(store, document)?;
+    let mut data = data_objects(&encoded.document);
+    data.retain(|object| referenced.iter().any(|copy| copy.name == object.name));
+    let is_data = |object: &StoredObject| data.iter().any(|of| of.name == object.name);
+    encoded.objects.retain(|object| !is_data(object));
+    encoded.referenced = data;
     if let Some(missing) = encoded
         .objects
         .iter()

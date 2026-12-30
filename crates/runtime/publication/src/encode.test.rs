@@ -138,6 +138,7 @@ fn a_plan_that_disagrees_with_the_row_is_refused() {
     sealed_elsewhere.memory = Some(MemoryPlan::Sealed {
         file: "memory.bin".to_owned(),
         chain,
+        referenced: Vec::new(),
     });
     let mut encode_over_chain = checkpoint.encode_order(Compression::Lz4);
     if let Some(row) = &mut encode_over_chain.artifact {
@@ -250,6 +251,7 @@ fn a_sealed_plan_names_the_chain_the_control_process_encoded() {
     order.memory = Some(MemoryPlan::Sealed {
         file: "memory.bin".to_owned(),
         chain,
+        referenced: Vec::new(),
     });
     if let Some(row) = &mut order.artifact {
         row.memory_chain = Some(chain);

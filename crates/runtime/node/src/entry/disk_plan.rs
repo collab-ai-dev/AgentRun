@@ -19,7 +19,7 @@ use agentrun_publication::{
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{CheckpointRecord, Core};
-use crate::entry::served_hold::HeldServed;
+use crate::entry::served_hold::{HeldDisk, HeldServed};
 use crate::error::{EngineError, Result};
 use crate::metrics::PublishedBase;
 use crate::subsystems::chain_documents::LayerCopies;
@@ -38,8 +38,8 @@ pub(super) struct Disks {
 struct Held<'a> {
     drive: &'a HeldDrive,
     chain: DiskChain,
-    /// The document of the served disk it lies over, for which the seal stood a hole.
-    served: Option<&'a PathBuf>,
+    /// The chain of the served disk it lies over, for which the seal stood a hole.
+    served: Option<&'a HeldDisk>,
 }
 
 /// The disks of `checkpoint`, whose closure is `row` and which lies over the served closure
@@ -193,7 +193,17 @@ fn plan_drive<D: Driver + 'static>(
         .map(|sealed| hold.join(&sealed.name))
         .collect();
     let (base, derived_from) = match held.served {
-        Some(document) => (DiskBase::Chain(document.clone()), None),
+        Some(served) if served.referenced.is_empty() => {
+            (DiskBase::Chain(served.document.clone()), None)
+        }
+        Some(served) => {
+            let base = RegisteredBase {
+                document: served.document.clone(),
+                copies: served.referenced.clone(),
+                image: None,
+            };
+            (DiskBase::Registered(base), None)
+        }
         None => {
             let image = Path::new(&checkpoint.directory).join(&file);
             let (registered, how) = registered_base(core, held.drive, size);
@@ -211,7 +221,6 @@ fn plan_drive<D: Driver + 'static>(
                     },
                 )?;
             }
-            let image = DiskBase::Image(image);
             let base = match registered {
                 Some(RegisteredImage {
                     document,
@@ -219,9 +228,9 @@ fn plan_drive<D: Driver + 'static>(
                 }) => DiskBase::Registered(RegisteredBase {
                     document,
                     copies,
-                    otherwise: Box::new(image),
+                    image: Some(image),
                 }),
-                _ => image,
+                _ => DiskBase::Image(image),
             };
             (base, derived_from)
         }

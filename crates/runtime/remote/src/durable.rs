@@ -373,7 +373,8 @@ impl DurableOrigin {
     }
 
     /// Fetches `files` from the origin, 4 objects at once, before `deadline`; answers the
-    /// bytes fetched. At the deadline every file it began is removed.
+    /// bytes fetched. A fetch that fails, or that its deadline ends, removes every file it had
+    /// not finished: the ones in place are whole, and are its caller's to keep or to remove.
     pub async fn fetch_files(&self, files: Vec<FetchInto>, deadline: Instant) -> Result<u64> {
         let broker = self.fills.broker(RequestClass::Startup)?;
         let fetch = self.fetches.fetch_add(1, Ordering::Relaxed);
@@ -410,18 +411,14 @@ impl DurableOrigin {
                             .await
                             .map_err(|e| RemoteError::refused(e.to_string(), true))?
                             .map_err(|e| RemoteError::refused(e.to_string(), true))?;
-                        Ok::<(u64, PathBuf), RemoteError>((file.size, file.path))
+                        Ok::<u64, RemoteError>(file.size)
                     });
                 }
                 let Some(joined) = tasks.join_next().await else {
                     return Ok::<(), RemoteError>(());
                 };
                 match joined {
-                    Ok(Ok((size, path))) => {
-                        // A file this fetch put in place goes too if the fetch fails.
-                        bytes += size;
-                        begun.push(path);
-                    }
+                    Ok(Ok(size)) => bytes += size,
                     Ok(Err(error)) => return Err(error),
                     Err(error) => return Err(RemoteError::refused(error.to_string(), true)),
                 }

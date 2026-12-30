@@ -44,6 +44,7 @@ order whose written drive has no plan.
 | No drive is written | The first drive that can be a chain as one, every other as its file |
 | One drive is written, over a registered template's image: a chain the node was told, with the copy its origin holds of every layer | The template's own layers by name and the deltas as layers above them. Nothing of the image is read, encoded or sent. The rest is as in the next row |
 | One drive is written, over an image whose chain the node was told, and it cannot name those copies | The image as one layer and the deltas as a chain. It keeps the filesystem, the role and the block size of the told document: nothing is probed, so a guest that owns its whole disk (Windows, Android, macOS) and one that made another filesystem are published too |
+| The drive stands on a served disk | The layers of the served chain by name, where the closure's grants give a copy of each, and the deltas above them. The rest is as in the row above |
 | One drive is written, over any other image | The same chain, its filesystem read from the ext4 superblock through the deltas; refused as unsupported where there is none |
 | Two or more drives are written | Refused as unsupported: a publication carries one disk |
 | The checkpoint keeps its scratch disks | Refused as unsupported: the guest's memory has them mounted, and they restore on this node alone |
@@ -57,6 +58,17 @@ node encodes it again, and a node that holds it finds that the disk stands on it
 size than the template, where its origin is not the node's, where no copies are known, and where its chain is within two layers of
 its depth ceiling, since a fold would then take in template layers that the node does not have.
 `agentrun_publication_bases_total` counts each by its reason.
+
+**What a served guest lies over is named too.** A guest over served chains runs without their bytes, and its publication does not
+fetch them. The node writes each chain's document from the closure's record, encodes the guest's layers over it, and references the
+disk's layers and the data of the memory's generations. It fetches only the memory's bitmaps and frame indexes, some hundred KiB for
+each generation of a guest of 4 GiB, which the root bundles for the next restore. A chain at its deepest is held whole, since the new
+generation takes in its newest ones.
+A handoff is the other case: its target imports everything from this node, so every object the chains name is held here before the
+stop. A hold waits 10 s and as long as its bytes take at 100 MB/s (a design goal, not measured), at most 20 s while a handoff's guest
+still runs. What arrived before a hold failed is kept, so the next one fetches the rest alone
+(tests `what_the_origin_holds_is_named_and_only_what_a_root_bundles_is_fetched`,
+`what_arrived_before_a_fetch_failed_is_kept_for_the_next`).
 
 A refusal is a job that is `failed` from its first row, with the drive and the reason, and with no step
 run: its owner ends what the job was for, as with any `terminal` failure, instead of asking again. A
@@ -131,7 +143,7 @@ accepted, and no other node could read the disk. So its copy is the store's answ
 |---|---|
 | A `present` copy | Binds it, whatever copy the node was told |
 | None, and the node holds the object whole after all | Stores it as a new copy |
-| None, or only a copy that a commit was refused for | Ends as `unreferenced`: the job goes back to `encoding`, and from then on carries the base in its closure |
+| None, or only a copy that a commit was refused for | Ends as `unreferenced`. Over a registered template's image the job goes back to `encoding`, and from then on carries the image. Over a served chain the node fetches the objects by the closure's grants and sends the same closure again, which stores them as new copies (test `a_publication_over_a_served_closure_names_what_the_origin_holds`) |
 | Nothing: the lookup failed | Is tried again later |
 
 (tests `a_registered_layer_is_bound_at_the_copy_the_cell_names_and_never_read_or_sent`,

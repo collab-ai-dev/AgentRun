@@ -4985,7 +4985,12 @@ impl FakeNode {
     /// only at a booted guest's first capture, layers after; the assembly stands each guest's
     /// memory writer.
     pub fn layered() -> FakeNode {
-        FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, false, true)
+        FakeNode::layered_with(|_| {})
+    }
+
+    /// [`FakeNode::layered`] with its settings changed by `tune`.
+    pub fn layered_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), tune, true, None, false, true)
     }
 
     /// [`FakeNode::local`] whose template's guest holds `hooks`.

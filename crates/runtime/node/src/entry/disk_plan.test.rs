@@ -181,9 +181,8 @@ fn a_disk_over_a_registered_image_names_its_layers_where_their_copies_are_known(
     assert_eq!(registered.copies[0].name, layer);
     assert_eq!(registered.copies[0].copy, copy);
     // What it falls back to is the image that the checkpoint keeps.
-    assert!(
-        matches!(&*registered.otherwise, DiskBase::Image(image) if image.starts_with(&checkpoint.directory))
-    );
+    let image = registered.image.as_ref().unwrap();
+    assert!(image.starts_with(&checkpoint.directory), "{image:?}");
 
     // A node with no origin names no copy.
     let (node, document) = node_over_a_template(None);
