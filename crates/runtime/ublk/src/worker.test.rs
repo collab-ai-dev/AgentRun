@@ -598,6 +598,25 @@ fn a_ring_that_cannot_be_entered_fails_every_device_and_closes_before_a_queue_en
 }
 
 #[test]
+fn a_queue_whose_fetches_are_refused_keeps_neither_its_device_nor_its_place() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    let other = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.wait_for("every fetch", |d| (d.held.len() == 4).then_some(()));
+    fake.with(|d| d.faults.push_back(rustix::io::Errno::BADF.raw_os_error()));
+    assert!(thread.serve(spec(&device, 1, &backend)).is_err());
+    assert_eq!(other.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
+    // The device can be deleted: its removal waits for every descriptor of it.
+    let deadline = Instant::now() + WAIT;
+    while thread.queues() > 0 || Arc::strong_count(&device) > 1 {
+        assert!(Instant::now() < deadline, "the queue keeps its device");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
 fn a_ring_thread_that_panics_fails_its_devices() {
     let fake = Fake::default();
     let thread = ring_thread(&fake);

@@ -454,19 +454,30 @@ impl Layer<'_> {
 }
 
 /// Whether an EROFS image can hold the extended attribute: a name under `user.`, `trusted.` or
-/// `security.` (or a POSIX ACL's name) whose suffix fits a byte, and a value that fits 16 bits.
+/// `security.` (or a POSIX ACL's name) whose suffix fits a byte, and a value that fits 16 bits. An
+/// ACL is one in the form that the kernel's calls show: it answers every permission check of a
+/// file whose ACL has another form with an I/O error.
 pub fn representable_xattr(name: &[u8], value: &[u8]) -> bool {
     if value.len() > usize::from(u16::MAX) {
         return false;
     }
     if name == b"system.posix_acl_access" || name == b"system.posix_acl_default" {
-        return true;
+        return is_shown_acl(value);
     }
     [&b"user."[..], b"trusted.", b"security."]
         .iter()
         .any(|prefix| {
             name.strip_prefix(*prefix)
                 .is_some_and(|suffix| !suffix.is_empty() && suffix.len() <= 255)
+        })
+}
+
+/// Whether `value` is an ACL of version 2: the version, then 8 bytes for each entry.
+fn is_shown_acl(value: &[u8]) -> bool {
+    value
+        .split_first_chunk::<4>()
+        .is_some_and(|(version, entries)| {
+            u32::from_le_bytes(*version) == 2 && entries.len() % 8 == 0
         })
 }
 
