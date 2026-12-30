@@ -146,7 +146,8 @@ fn check_copy(copy: &File, size: u64, records: &[ChunkRecord]) -> io::Result<Who
             let index = at / CHUNK + n as u64;
             match records.get(index as usize) {
                 Some(ChunkRecord::FormatChecked) => {}
-                Some(ChunkRecord::Checked { crc }) if crc32c::crc32c(chunk) == *crc => {}
+                Some(ChunkRecord::Checked { crc })
+                    if agentrun_artifact_format::crc32c(chunk) == *crc => {}
                 _ => failed.push(index),
             }
         }
@@ -177,7 +178,7 @@ pub fn run_records(object: &ObjectRef, run: &[Bytes]) -> Vec<u8> {
         let mut rest: &[u8] = segment;
         while !rest.is_empty() {
             let take = (chunk - in_chunk).min(rest.len());
-            crc = crc32c::crc32c_append(crc, &rest[..take]);
+            crc = agentrun_artifact_format::crc32c_append(crc, &rest[..take]);
             in_chunk += take;
             rest = &rest[take..];
             if in_chunk == chunk {

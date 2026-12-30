@@ -165,8 +165,10 @@ ring = "0.17"
 
 # ---- compression and checksums: the portable formats
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+# The bench's comparison, and the engine that both VMMs link; everything else computes CRC32C with crc-fast.
 crc32c = "0.6"
-crc-fast = "1.10"
+# CRC32C folded with carry-less multiplication. No default features: they export a C interface and a panic handler.
+crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 # The node store's shard bodies: zstd at level 1 against a dictionary shipped with the binary.
 # No default features: a test adds `zdict_builder` to train the dictionary.
 zstd = { version = "0.14", default-features = false }

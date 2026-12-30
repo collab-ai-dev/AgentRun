@@ -17,7 +17,6 @@ agentrun-origin.workspace = true
 agentrun-singleflight.workspace = true
 ahash.workspace = true
 bytes.workspace = true
-crc32c.workspace = true
 http.workspace = true
 parking_lot.workspace = true
 snafu.workspace = true

@@ -33,7 +33,7 @@ fn a_bitmap_of_whole_rank_blocks_ranks_its_end() {
 fn a_bit_past_the_end_a_bad_crc_or_length_is_refused() {
     let mut bytes = GenerationBitmap::new(70).encode();
     bytes[8] = 0x80;
-    let crc = crc32c::crc32c(&bytes[..16]);
+    let crc = crate::crc32c(&bytes[..16]);
     bytes[16..].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(
         GenerationBitmap::decode(&bytes, 70).unwrap_err().refusal(),

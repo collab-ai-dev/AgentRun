@@ -38,9 +38,11 @@ fn a_tiny_population_runs_every_cell() {
         labels,
         vec![
             "crc32c 4 KiB",
+            "crc32c by instruction 4 KiB",
             "lz4 compress 4 KiB",
             "lz4 decompress 4 KiB",
             "crc32c 64 KiB",
+            "crc32c by instruction 64 KiB",
             "lz4 compress 64 KiB",
             "lz4 decompress 64 KiB",
         ]
@@ -48,7 +50,7 @@ fn a_tiny_population_runs_every_cell() {
     for cell in &outcome.cells {
         assert!(cell.nanos_per_op.p50 > 0.0, "{cell:?}");
         assert!(cell.mib_per_sec_p50 > 0.0, "{cell:?}");
-        assert_eq!(cell.ratio.is_some(), cell.operation != "crc32c");
+        assert_eq!(cell.ratio.is_some(), !cell.operation.starts_with("crc32c"));
     }
     assert!(outcome.facts.contains_key("cpu_crc32c_instructions"));
 }

@@ -17,12 +17,14 @@ agentrun-error.workspace = true
 base64.workspace = true
 # A manifest a JSON body carries is rebuilt into its one encoding.
 serde_json.workspace = true
-crc32c.workspace = true
+crc-fast.workspace = true
 hex.workspace = true
 sha2.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
+# Another implementation of the checksum, to compare with.
+crc32c.workspace = true
 
 [lints]
 workspace = true

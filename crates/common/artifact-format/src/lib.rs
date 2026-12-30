@@ -10,6 +10,7 @@
 
 mod bitmap;
 mod chunk;
+mod crc;
 mod disk_chain;
 mod error;
 mod frozen;
@@ -29,6 +30,7 @@ mod version;
 
 pub use bitmap::GenerationBitmap;
 pub use chunk::{CHUNK_RECORD_BYTES, ChunkRecord, PUBLICATION_CHUNK_BYTES};
+pub use crc::{crc32c, crc32c_append, crc32c_raw};
 pub use disk_chain::{
     AssemblyDigest, BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, INDEX_ENTRY_BYTES,
     MAX_BOOTSTRAP_BYTES, MAX_CHAIN_DOCUMENT_BYTES, MAX_DISK_PREFETCH, MAX_INDEX_ENTRIES,

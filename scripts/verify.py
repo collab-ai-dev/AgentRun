@@ -354,6 +354,11 @@ def gate_dependency_policy():
             bad.append(f"{name} depends on a Kubernetes crate")
         if dep_names & SQL_DRIVERS and name not in SQL_HOMES:
             bad.append(f"{name} depends on a SQL driver")
+        # One checksum function for the platform: the slower crate stays where both VMMs link it
+        # and where the bench compares it.
+        slow = any(d["name"] == "crc32c" and d.get("kind") is None for d in crate.deps)
+        if slow and name not in ("agentrun-cow", "agentrun-bench"):
+            bad.append(f"{name} computes CRC32C with the crc32c crate (use agentrun_artifact_format)")
 
     # The allocator: every binary but the exempt ones links it; no library does.
     for name, crate in ws.items():

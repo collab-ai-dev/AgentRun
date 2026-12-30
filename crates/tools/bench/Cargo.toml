@@ -92,6 +92,7 @@ path = "src/public_path/desktop.rs"
 virtual-time = ["tokio/test-util"]
 
 [dependencies]
+agentrun-artifact-format.workspace = true
 # The scheduling bench's maps of a mock node, on the path of every create.
 ahash.workspace = true
 agentrun-allocator.workspace = true
@@ -145,6 +146,7 @@ agentrun-tls.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
+# The checksum by instruction, beside the folded one that the platform uses.
 crc32c.workspace = true
 futures-util.workspace = true
 hex.workspace = true

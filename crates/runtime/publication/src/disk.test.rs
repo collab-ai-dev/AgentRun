@@ -482,7 +482,7 @@ fn a_layer_that_owns_more_or_less_than_its_source_fails_its_check() {
         let run = |first: u64, blocks: u64, data: Option<u8>| Checked {
             offset: first * BLOCK,
             length: blocks * BLOCK,
-            data: data.map(|seed| crc32c::crc32c(&block(seed))),
+            data: data.map(|seed| agentrun_artifact_format::crc32c(&block(seed))),
         };
         let fails = |checks: &[Checked], what: &str| {
             let error = verify_layer(&path, layer.payload.into(), size, checks).unwrap_err();

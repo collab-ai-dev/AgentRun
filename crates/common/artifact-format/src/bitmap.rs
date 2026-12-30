@@ -134,7 +134,7 @@ impl GenerationBitmap {
         for word in &self.words {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        let crc = crc32c::crc32c(&out);
+        let crc = crate::crc32c(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
     }
@@ -153,7 +153,7 @@ impl GenerationBitmap {
         }
         let (data, crc) = bytes.split_at(bytes.len() - 4);
         let stored = u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]);
-        if crc32c::crc32c(data) != stored {
+        if crate::crc32c(data) != stored {
             return CrcSnafu {
                 what: "a generation bitmap",
             }

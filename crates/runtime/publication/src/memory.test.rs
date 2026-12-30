@@ -120,7 +120,7 @@ fn an_object_named_while_it_was_written_has_the_name_of_its_bytes() {
 #[test]
 fn a_generation_of_other_pages_than_it_was_given_is_refused() {
     let page = vec![7u8; PAGE_SIZE as usize];
-    let crc = crc32c::crc32c(&page.repeat(3));
+    let crc = agentrun_artifact_format::crc32c(&page.repeat(3));
     let mut reads = |_: u64, out: &mut [u8]| {
         out.fill(7);
         Ok(())

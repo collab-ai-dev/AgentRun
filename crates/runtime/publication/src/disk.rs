@@ -163,7 +163,7 @@ impl<W: Write> RunSink for Recorder<'_, W> {
         self.checks.push(Checked {
             offset,
             length: bytes.len() as u64,
-            data: Some(crc32c::crc32c(bytes)),
+            data: Some(agentrun_artifact_format::crc32c(bytes)),
         });
         Ok(())
     }
@@ -470,7 +470,7 @@ fn verify_layer(path: &Path, payload: Extent, virtual_size: u64, checks: &[Check
         reader
             .read(offset, &mut buf, &mut scratch)
             .context(LayerSnafu { what })?;
-        if !mapped || crc32c::crc32c(&buf) != crc {
+        if !mapped || agentrun_artifact_format::crc32c(&buf) != crc {
             return differs("data", offset);
         }
     }

@@ -994,7 +994,7 @@ fn encode_generation(
                     set(&mut zero_words, at);
                 } else {
                     sink.push(bytes, staged)?;
-                    packed = crc32c::crc32c_append(packed, bytes);
+                    packed = agentrun_artifact_format::crc32c_append(packed, bytes);
                     data_pages += 1;
                 }
             }
@@ -1103,7 +1103,7 @@ fn put_bitmap(store: &PublicationStore, words: &[u64], pages: u64) -> Result<Sto
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&bytes);
+    let crc = agentrun_artifact_format::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     GenerationBitmap::decode(&bytes, pages).context(FormatSnafu {
         what: "a generation bitmap",
@@ -1216,7 +1216,7 @@ fn verify_packed(
     while at < size {
         let n = (size - at).min(buf.len() as u64) as usize;
         read(at, &mut buf[..n])?;
-        back = crc32c::crc32c_append(back, &buf[..n]);
+        back = agentrun_artifact_format::crc32c_append(back, &buf[..n]);
         at += n as u64;
     }
     if back != packed {

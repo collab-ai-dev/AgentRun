@@ -388,7 +388,9 @@ decoder checks it.
 | Sparse chunk record, generation bitmap, local delta metadata, run table, dirty set | CRC32C, standard | — |
 
 CRC32C uses the Castagnoli polynomial; an implementation folds with carry-less multiplication where
-the CPU offers it. Unit vectors pin both the raw and the standard forms.
+the CPU offers it. Unit vectors pin both the raw and the standard forms. `agentrun-artifact-format` has the one function of
+both forms, chosen by the CPU when the program runs; the local COW engine, which both VMMs link, computes its page and
+header checksums with the `crc32` instruction.
 
 ## Interoperability
 

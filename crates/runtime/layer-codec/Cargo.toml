@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 agentrun-artifact-format.workspace = true
 agentrun-error.workspace = true
-crc32c.workspace = true
 lz4_flex.workspace = true
 parking_lot.workspace = true
 snafu.workspace = true

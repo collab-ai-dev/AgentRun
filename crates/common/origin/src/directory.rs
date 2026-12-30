@@ -433,7 +433,7 @@ fn meta_of(meta: &fs::Metadata) -> ObjectMeta {
 }
 
 fn crc32c_of(bytes: &[u8]) -> u32 {
-    crc32c::crc32c(bytes)
+    agentrun_artifact_format::crc32c(bytes)
 }
 
 fn io_error(

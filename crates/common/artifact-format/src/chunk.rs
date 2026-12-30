@@ -27,7 +27,7 @@ impl ChunkRecord {
     /// The record of a present chunk checked by its CRC32C.
     pub fn of_chunk(chunk: &[u8]) -> Self {
         ChunkRecord::Checked {
-            crc: crc32c::crc32c(chunk),
+            crc: crate::crc32c(chunk),
         }
     }
 
@@ -69,7 +69,7 @@ impl ChunkRecord {
     /// it; an absent chunk has no bytes to check.
     pub fn check(&self, chunk: &[u8]) -> Result<()> {
         if let ChunkRecord::Checked { crc } = self
-            && crc32c::crc32c(chunk) != *crc
+            && crate::crc32c(chunk) != *crc
         {
             return CrcSnafu { what: "a chunk" }.fail();
         }
