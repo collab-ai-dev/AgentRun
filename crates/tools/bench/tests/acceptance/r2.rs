@@ -1848,6 +1848,12 @@ fn archived_resume_replay() -> Outcome {
 
 /// Kills the remote process of `node` and starts another: the new one takes the devices back.
 fn kill_remote(node: &mut crate::node::Node) -> Outcome {
+    end_remote(node)?;
+    node.start_remote()
+}
+
+/// Kills the remote process of `node`, which then has none.
+pub(crate) fn end_remote(node: &mut crate::node::Node) -> Outcome {
     let pid = node
         .remote_pid()
         .ok_or("the node runs no remote process of its own")?;
@@ -1864,7 +1870,7 @@ fn kill_remote(node: &mut crate::node::Node) -> Outcome {
     )?;
     node.forget_remote();
     node.stop_remote();
-    node.start_remote()
+    Ok(())
 }
 
 /// Runs `command` every 500 ms until it answers `want`, up to `bound`.

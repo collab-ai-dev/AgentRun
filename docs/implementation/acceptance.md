@@ -507,6 +507,11 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
 
    - With two nodes the other node is chosen, and the stopped node is used again within 20 s of `SIGCONT` (3 half-lives plus a beat).
 
+   - Guests that share a memory device and the device under their disks write and read with direct I/O while the process is
+     killed, then stopped in order, and started again each time. A read of a block that only the process has waits until it is
+     back; no request fails, none reads other bytes, each guest keeps its VMM, its open files and devices and its boot, and
+     holds its last round after a pause and a resume.
+
 15. **The virtio-fs lifecycle without DAX.** The no-DAX vhost-user-fs lifecycle.
 
 16. **Closure export and import between peers.** Closure export and import between peers with a local restore.

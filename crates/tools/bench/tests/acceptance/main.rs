@@ -37,6 +37,7 @@ mod link;
 mod livemounts;
 mod mountruns;
 mod node;
+mod outage;
 mod overlays;
 mod paged;
 mod partial;

@@ -415,6 +415,13 @@ fn further() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(900)),
         Scenario::run(
+            "further.22-writes-through-a-remote-outage",
+            "R2",
+            "Guests write and read with direct I/O while the remote process is killed, then stopped",
+            crate::outage::writes_through_an_outage,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.09-startup-hinting",
             "R2",
             "Startup hinting run",
