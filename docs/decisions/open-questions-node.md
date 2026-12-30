@@ -665,8 +665,8 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   again, and a laid-out disk serves the node's next restores locally. Only a fetched closure is laid out: one the node
   built keeps its disks as its capture laid them out, a served one with its hold above the device. **Reading taken** on
   the lock: the design names the disk output's own lock; the settle takes the closure's lock instead. A restore's fetch of
-  the same closure takes that lock too, so a fetch and a lay-out of one closure never overlap. A restore that waits for
-  the lock past its budget is refused as retryable; a settle that finds it taken tries again at the next pass. A start that
+  the same closure takes that lock too, so a fetch and a lay-out of one closure never overlap. A restore waits for
+  it until the closure is held, not until its disks are laid out, and past its budget is refused as retryable; a settle that finds it taken tries again at the next pass. A start that
   read `served.json` before a settle rewrote it opens the device bare: a held chain is laid out over a device only where it
   stands on a device descriptor, which a settle's chain, over the image, never does. A held checkpoint whose disk is laid
   out is ready once its memory form is, reports `flat_disk`, and makes no disk hydration job. The API asks `flat_disk` by

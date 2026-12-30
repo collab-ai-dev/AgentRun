@@ -28,6 +28,7 @@ use crate::engine::ObjectRead;
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
 use crate::entry::create::load_checkpoint;
+use crate::entry::disk_settle::ClosureWait;
 use crate::entry::round_disk;
 use crate::entry::{CreateOutcome, CreateRequest, RootSet, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
@@ -443,7 +444,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Fetches the closure of `remote`'s checkpoint where the node does not hold it, under the
     /// closure's lock, which a create waits for within its budget: a settle that fetches the
-    /// closure meanwhile leaves it held, and nothing is fetched again. The closure stays while
+    /// closure meanwhile leaves it held, and nothing is fetched again; the create goes on as soon
+    /// as it is held, while the settle lays its disks out. The closure stays while
     /// the answered guard does, which the caller keeps until its create ran. The fetch is given
     /// up once `cancel` is set.
     pub fn fetch_unheld(
@@ -455,16 +457,18 @@ impl<D: Driver + 'static> Engine<D> {
         cancel: &CancelFlag,
     ) -> Result<Option<agentrun_node_store::SealGuard>> {
         let core = &self.core;
-        let Some(_closure) = core
-            .disk_settling
-            .lock(remote.artifact_id, Instant::now() + request.budget)
-        else {
-            return Err(EngineError::RemoteRefused {
-                what: format!("the closure of {}", remote.artifact_id),
-                reason: "another fetch or lay-out of it ran past the create's budget".to_owned(),
-                retryable: true,
-                location: snafu::location!(),
-            });
+        let deadline = Instant::now() + request.budget;
+        let _closure = match core.disk_settling.wait(remote.artifact_id, deadline) {
+            ClosureWait::Locked(closure) => closure,
+            ClosureWait::Held => return Ok(None),
+            ClosureWait::Late => {
+                return Err(EngineError::RemoteRefused {
+                    what: format!("the closure of {}", remote.artifact_id),
+                    reason: "another fetch of it ran past the create's budget".to_owned(),
+                    retryable: true,
+                    location: snafu::location!(),
+                });
+            }
         };
         if self.holds_checkpoint(&remote.artifact_id) {
             return Ok(None);

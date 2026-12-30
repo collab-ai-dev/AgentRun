@@ -7,7 +7,7 @@ use agentrun_chains::names::{image_name, writer_name};
 use agentrun_cow::{CowEngine, EngineOptions};
 use agentrun_identity::{ArtifactId, SandboxId};
 
-use super::DiskSettleReport;
+use super::{ClosureWait, DiskSettleReport};
 use crate::entry::hydration::{DistributionLevel, FlatAsk};
 use crate::subsystems::ServedClosure;
 use crate::testing::FakeNode;
@@ -210,17 +210,46 @@ fn a_closure_s_lock_is_taken_once_and_waited_for_until_its_deadline() {
     let held = settling.try_lock(artifact).unwrap();
     assert!(settling.try_lock(artifact).is_none());
     let began = Instant::now();
-    assert!(
-        settling
-            .lock(artifact, began + Duration::from_millis(50))
-            .is_none()
-    );
+    assert!(matches!(
+        settling.wait(artifact, began + Duration::from_millis(50)),
+        ClosureWait::Late
+    ));
     assert!(began.elapsed() >= Duration::from_millis(50));
     // Another closure's lock is free.
     let other = ArtifactId::new_v7(false, sandbox().tenant());
     assert!(settling.try_lock(other).is_some());
     drop(held);
-    assert!(settling.lock(artifact, Instant::now()).is_some());
+    assert!(matches!(
+        settling.wait(artifact, Instant::now()),
+        ClosureWait::Locked(_)
+    ));
+}
+
+#[test]
+fn a_restore_waits_for_a_settle_s_fetch_and_not_for_its_lay_out() {
+    let (node, remote, disk, _, _) = served_checkpoint(false);
+    let engine = node.engine();
+    let settling = &engine.core.disk_settling;
+    let artifact = remote.artifact_id;
+    // A settle fetches the closure, then lays its disks out, all under its lock.
+    let fetching = settling.try_lock(artifact).unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            matches!(settling.wait(artifact, deadline), ClosureWait::Held)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!waiting.is_finished(), "the closure is not here yet");
+        fetching.is_held();
+        assert!(waiting.join().unwrap());
+    });
+    drop(fetching);
+    restore(&node, &remote, &disk);
+    // Another restore of it, while its disks are laid out.
+    let laying = settling.try_lock(artifact).unwrap();
+    laying.is_held();
+    restore(&node, &remote, &disk);
+    drop(laying);
 }
 
 /// A reading of a filesystem 90% full, with 15,000 bytes over `capacity.disk.evict_to`.

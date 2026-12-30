@@ -72,8 +72,8 @@ pub struct KnownClosure {
 /// laid out.
 #[derive(Debug, Default)]
 pub(crate) struct DiskSettling {
-    /// The closures whose fetch or lay-out runs.
-    busy: Mutex<AHashSet<ArtifactId>>,
+    /// The closures whose fetch or lay-out runs, each with whether the node holds it by now.
+    busy: Mutex<AHashMap<ArtifactId, bool>>,
     freed: Condvar,
     /// The closures restores fetched with served disks, in the order they were noted.
     noted: Mutex<Vec<Arc<KnownClosure>>>,
@@ -91,6 +91,28 @@ pub(crate) struct ClosureLock<'a> {
     artifact: ArtifactId,
 }
 
+impl ClosureLock<'_> {
+    /// The node holds the closure from here on, and only its disks are laid out under this lock:
+    /// a restore that waits for the closure waits no longer.
+    fn is_held(&self) {
+        if let Some(held) = self.settling.busy.lock().get_mut(&self.artifact) {
+            *held = true;
+        }
+        self.settling.freed.notify_all();
+    }
+}
+
+/// How a wait for a closure ended.
+#[derive(Debug)]
+pub(crate) enum ClosureWait<'a> {
+    /// Its lock is the caller's.
+    Locked(ClosureLock<'a>),
+    /// The node holds the closure; whoever has its lock lays its disks out.
+    Held,
+    /// The deadline passed.
+    Late,
+}
+
 impl Drop for ClosureLock<'_> {
     fn drop(&mut self) {
         self.settling.busy.lock().remove(&self.artifact);
@@ -99,16 +121,23 @@ impl Drop for ClosureLock<'_> {
 }
 
 impl DiskSettling {
-    /// Takes the lock of `artifact`'s closure, waiting for it until `deadline`; none past it.
-    pub(crate) fn lock(&self, artifact: ArtifactId, deadline: Instant) -> Option<ClosureLock<'_>> {
+    /// Takes the lock of `artifact`'s closure, waiting until `deadline` for it, or until its
+    /// holder has the closure on the node: a restore needs the closure, and not its disks laid
+    /// out, which takes as long as the decode of their layers.
+    pub(crate) fn wait(&self, artifact: ArtifactId, deadline: Instant) -> ClosureWait<'_> {
         let mut busy = self.busy.lock();
-        while busy.contains(&artifact) {
-            if self.freed.wait_until(&mut busy, deadline).timed_out() && busy.contains(&artifact) {
-                return None;
+        while let Some(held) = busy.get(&artifact) {
+            if *held {
+                return ClosureWait::Held;
+            }
+            if self.freed.wait_until(&mut busy, deadline).timed_out()
+                && busy.get(&artifact) == Some(&false)
+            {
+                return ClosureWait::Late;
             }
         }
-        busy.insert(artifact);
-        Some(ClosureLock {
+        busy.insert(artifact, false);
+        ClosureWait::Locked(ClosureLock {
             settling: self,
             artifact,
         })
@@ -116,9 +145,12 @@ impl DiskSettling {
 
     /// Takes the lock of `artifact`'s closure where it is free.
     pub(crate) fn try_lock(&self, artifact: ArtifactId) -> Option<ClosureLock<'_>> {
-        // The guard is made only once the set's lock is let go: its drop takes that lock.
-        let taken = self.busy.lock().insert(artifact);
-        taken.then(|| ClosureLock {
+        let mut busy = self.busy.lock();
+        if busy.contains_key(&artifact) {
+            return None;
+        }
+        busy.insert(artifact, false);
+        Some(ClosureLock {
             settling: self,
             artifact,
         })
@@ -306,7 +338,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let artifact = candidate.artifact;
         let dirs = core.chain_object_dirs();
-        let Some(_closure) = core.disk_settling.try_lock(artifact) else {
+        let Some(closure) = core.disk_settling.try_lock(artifact) else {
             return Ok(Settled::Busy);
         };
         let held = self.holds_checkpoint(&artifact);
@@ -358,6 +390,7 @@ impl<D: Driver + 'static> Engine<D> {
             fetched = true;
             PathBuf::from(load_checkpoint(core, &artifact)?.directory)
         };
+        closure.is_held();
         if !crate::entry::remote::is_fetched_closure(&directory) {
             // A closure the node built keeps its disks as its capture laid them out: a served
             // one keeps its hold above the device. A settle leaves it alone.
