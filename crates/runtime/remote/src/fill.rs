@@ -41,7 +41,7 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_identity::ObjectDigest;
 use agentrun_remote_reads::{
     BrokerConfig, BrokerKind, BrokerSettings, CHUNK, ChunkStore, Engine, ObjectRef, PeerSources,
-    RangeBroker, ReadKind, RemoteSource, RequestClass, SETTLE_WAIT_LIMIT, WholeCopy,
+    RangeBroker, ReadKind, ReadTerms, RemoteSource, RequestClass, SETTLE_WAIT_LIMIT, WholeCopy,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -192,9 +192,8 @@ pub struct FillSources {
 pub struct FillSettings {
     /// Check each whole object against its digest.
     pub verify_digest: bool,
-    /// A fill's read of an object a peer is known to hold leads with the peer
-    /// (`remote_read.background_peer_first`).
-    pub background_peer_first: bool,
+    /// How every fill's broker reads (`remote_read`).
+    pub reads: ReadTerms,
 }
 
 struct Running {
@@ -303,8 +302,7 @@ impl Fills {
             holder_source,
             tenant,
             artifact,
-            background_peer_first: self.settings.background_peer_first,
-            ..BrokerSettings::default()
+            ..BrokerSettings::under(&self.settings.reads)
         };
         RangeBroker::new(
             Arc::clone(&self.sources.engine),
@@ -334,7 +332,7 @@ impl Fills {
             kind: BrokerKind::Fill,
             background_class: class,
             readahead: false,
-            ..BrokerSettings::default()
+            ..BrokerSettings::under(&self.settings.reads)
         };
         RangeBroker::new(
             Arc::clone(&self.sources.engine),

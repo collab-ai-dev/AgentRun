@@ -1304,6 +1304,33 @@ async fn an_open_past_the_shared_image_device_bound_is_refused_before_it_joins_a
     assert!(kernel.devices.lock().is_empty());
 }
 
+#[tokio::test]
+async fn a_backing_s_broker_reads_under_the_driver_s_terms() {
+    let dir = tempfile::tempdir().unwrap();
+    let reads = agentrun_remote_reads::ReadTerms {
+        hedge: false,
+        background_peer_first: true,
+        max_window_bytes: 1 << 20,
+        readahead: false,
+        readahead_percent: 40,
+        guest_deadline: std::time::Duration::from_secs(60),
+    };
+    let settings = DriverSettings {
+        reads,
+        ..DriverSettings::default()
+    };
+    let (driver, _) = driver_with(dir.path(), Arc::new(Kernel::default()), settings);
+    let broker = driver
+        .broker_for(agentrun_remote_reads::BrokerKind::Memory, None, None, None)
+        .unwrap();
+    let settings = broker.settings();
+    assert_eq!((settings.hedge, settings.readahead), (false, false));
+    assert!(settings.background_peer_first);
+    assert_eq!(settings.max_window_bytes, reads.max_window_bytes);
+    assert_eq!(settings.readahead_percent, reads.readahead_percent);
+    assert_eq!(settings.guest_deadline, reads.guest_deadline);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_open_that_founds_an_image_device_has_what_plays_it_back() {
     let dir = tempfile::tempdir().unwrap();

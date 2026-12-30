@@ -34,7 +34,7 @@ fn durable_over(root: &std::path::Path, engine: Arc<Engine>) -> DurableOrigin {
         },
         FillSettings {
             verify_digest: false,
-            background_peer_first: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
         },
         Handle::current(),
     );

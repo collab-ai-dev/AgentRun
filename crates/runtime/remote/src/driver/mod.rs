@@ -52,7 +52,7 @@ use agentrun_layer_codec::ByteSource;
 use agentrun_pager::{DeviceKind, DeviceSource, PlaybackFetch, ReadRecord};
 use agentrun_remote_reads::{
     BrokerConfig, BrokerKind, BrokerObject, BrokerSettings, CompleteDirectory, CompleteObjects,
-    Naming, ObjectRef, RangeBroker, ReadKind, RequestClass, SettlingHold,
+    Naming, ObjectRef, RangeBroker, ReadKind, ReadTerms, RequestClass, SettlingHold,
 };
 use agentrun_ublk::{BlockBacking, BlockFile, DeviceShape};
 use parking_lot::Mutex;
@@ -285,9 +285,8 @@ pub const MAX_IMAGE_DEVICES: usize = 256;
 pub struct DriverSettings {
     /// A root backing's device (`remote_block.device`), and each of its images'.
     pub disk: DeviceShape,
-    /// A background read of an object a peer is known to hold leads with the peer
-    /// (`remote_read.background_peer_first`).
-    pub background_peer_first: bool,
+    /// How every backing's broker reads (`remote_read`).
+    pub reads: ReadTerms,
     /// The shared image devices the node serves at once
     /// (`remote_block.lower_device.max_devices`).
     pub max_image_devices: usize,
@@ -301,7 +300,7 @@ impl Default for DriverSettings {
     fn default() -> Self {
         DriverSettings {
             disk: DeviceShape::DEFAULT,
-            background_peer_first: false,
+            reads: ReadTerms::default(),
             max_image_devices: MAX_IMAGE_DEVICES,
             memory_read_ahead_kib: agentrun_ublk::MEMORY_READ_AHEAD_KIB,
             image_read_ahead_kib: agentrun_ublk::IMAGE_READ_AHEAD_KIB,
@@ -518,8 +517,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     holder_source,
                     tenant: tenant.copied(),
                     artifact,
-                    background_peer_first: self.settings.background_peer_first,
-                    ..BrokerSettings::default()
+                    ..BrokerSettings::under(&self.settings.reads)
                 },
                 complete,
                 cache: self.sources.cache.clone(),

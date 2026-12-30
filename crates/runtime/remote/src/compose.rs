@@ -166,10 +166,14 @@ pub fn load_or_mint_identity(path: &Path) -> Result<RangeIdentity> {
     RangeIdentity::load(path)
 }
 
-/// Opens the durable origin `config` names.
-pub fn open_origin(config: &OriginConfig) -> Result<Origin> {
-    let client =
-        OriginClient::new(agentrun_origin::ClientSettings::default()).context(OriginSnafu)?;
+/// Opens the durable origin `config` names, a body that stays silent for `body_stall_percent` of
+/// its request's timeout given up (`remote_read.body_stall_percent`).
+pub fn open_origin(config: &OriginConfig, body_stall_percent: u32) -> Result<Origin> {
+    let client = OriginClient::new(agentrun_origin::ClientSettings {
+        body_stall_percent,
+        ..agentrun_origin::ClientSettings::default()
+    })
+    .context(OriginSnafu)?;
     Origin::open(config, &client).context(OriginSnafu)
 }
 
@@ -212,7 +216,11 @@ pub async fn compose<P: DevicePlane + 'static>(
         composition.hydration_dirs.clone(),
         settings.refuse_above_percent,
     ));
-    let origin = composition.origin.as_ref().map(open_origin).transpose()?;
+    let origin = composition
+        .origin
+        .as_ref()
+        .map(|config| open_origin(config, settings.body_stall_percent))
+        .transpose()?;
     // The cell of a managed node learns which copies its origin does not hold.
     let report = origin
         .as_ref()
@@ -259,7 +267,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         fill_sources.clone(),
         FillSettings {
             verify_digest: settings.verify_digest,
-            background_peer_first: settings.driver.background_peer_first,
+            reads: settings.driver.reads,
         },
         runtime.clone(),
     );

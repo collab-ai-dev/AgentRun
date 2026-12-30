@@ -135,7 +135,7 @@ fn stalling(dir: &std::path::Path, stalled: &Arc<Stalled>) -> (Arc<ChannelServer
         },
         FillSettings {
             verify_digest: false,
-            background_peer_first: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
         },
         Handle::current(),
     );

@@ -35,7 +35,7 @@ fn data(len: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_slow_head_within_the_timeout_answers_and_is_recorded() {
+async fn a_slow_head_within_the_timeout_answers() {
     let server = Server::start(|_| {
         Response::new(200)
             .body("ok")
@@ -49,6 +49,36 @@ async fn a_slow_head_within_the_timeout_answers_and_is_recorded() {
         .unwrap();
     assert_eq!(response.status.as_u16(), 200);
     assert_eq!(&response.body.collect().await.unwrap()[..], b"ok");
+}
+
+/// What a node publishes beside its reads, and what the origin refuses, say nothing of how long
+/// a read waits for its first byte.
+#[tokio::test]
+async fn only_a_served_ranged_read_counts_in_the_first_byte_times() {
+    let body = data(4096);
+    let server = Server::start(move |r| match r.method.as_str() {
+        "GET" if r.path() == "/k" => ranged(&body, 0, 4096).delay(Duration::from_millis(5)),
+        "GET" => Response::new(404),
+        _ => Response::new(200).delay(Duration::from_millis(150)),
+    })
+    .await;
+    let client = client();
+    let ask = |method: Method, path: &str| {
+        let mut request = get(&server.url(path), Duration::from_secs(2));
+        request.method = method;
+        request
+    };
+    for method in [Method::PUT, Method::HEAD, Method::DELETE] {
+        client.send(ask(method, "/k"), None).await.unwrap();
+    }
+    let missing = client.get_range(ask(Method::GET, "/no"), 0, 4096, None);
+    missing.await.unwrap_err();
+    assert_eq!(client.first_byte_times().recorded(), 0);
+    let mut read = client
+        .get_range(ask(Method::GET, "/k"), 0, 4096, None)
+        .await
+        .unwrap();
+    read.collect().await.unwrap();
     assert_eq!(client.first_byte_times().recorded(), 1);
 }
 

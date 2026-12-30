@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use agentrun_node_config::NodeConfiguration;
+use agentrun_remote_reads::ReadTerms;
 use agentrun_ublk::DeviceShape;
 
 use super::ProcessSettings;
@@ -15,7 +16,11 @@ fn the_defaults_of_the_node_file_give_the_design_defaults() {
     assert_eq!(settings.bounds.peer_serves, 32);
     assert_eq!(settings.keeper.worker_stall, Duration::from_secs(120));
     assert_eq!(settings.driver.disk, DeviceShape::DEFAULT);
-    assert!(!settings.driver.background_peer_first);
+    assert_eq!(settings.driver.reads, ReadTerms::default());
+    assert_eq!(
+        settings.body_stall_percent,
+        agentrun_origin::ClientSettings::default().body_stall_percent
+    );
     assert_eq!(settings.admission.max_requests, 32);
     assert_eq!(settings.admission.concurrency_limit, 8);
     assert_eq!(settings.admission.background_percent, 50);
@@ -54,7 +59,7 @@ fn the_threads_the_peer_limits_and_the_identity_come_from_the_node_file() {
     configuration.remote_block.range_identity_path = Some("/etc/agentrun/range.key".into());
     configuration.remote_read.background_peer_first = true;
     let settings = ProcessSettings::from_section(&configuration.remote(), 32);
-    assert!(settings.driver.background_peer_first);
+    assert!(settings.driver.reads.background_peer_first);
     assert_eq!(
         (
             settings.bounds.serving_threads,
@@ -125,6 +130,34 @@ fn the_remote_keys_reach_the_read_engine() {
     assert_eq!(rules.window, Duration::from_millis(2_500));
     assert_eq!(rules.hold, Duration::from_secs(1));
     assert_eq!((rules.raise_percent, rules.cut_percent), (150, 25));
+}
+
+/// Every value of `[remote_read]` that is not the default is what the process's brokers and its
+/// origin's client get.
+#[test]
+fn the_remote_read_keys_reach_the_brokers_and_the_client() {
+    let mut configuration = NodeConfiguration::default();
+    let read = &mut configuration.remote_read;
+    read.hedge.enabled = false;
+    read.background_peer_first = true;
+    read.stream.max_window_bytes = 1 << 20;
+    read.stream.readahead = false;
+    read.stream.readahead_percent = 40;
+    read.body_stall_percent = 80;
+    read.guest_read_deadline_secs = 60;
+    let settings = ProcessSettings::from_section(&configuration.remote(), 32);
+    let terms = ReadTerms {
+        hedge: false,
+        background_peer_first: true,
+        max_window_bytes: 1 << 20,
+        readahead: false,
+        readahead_percent: 40,
+        guest_deadline: Duration::from_secs(60),
+    };
+    assert_eq!(settings.driver.reads, terms);
+    assert_eq!(settings.body_stall_percent, 80);
+    // The keeper calls a memory backing hung by the same deadline.
+    assert_eq!(settings.keeper.guest_read_deadline, terms.guest_deadline);
 }
 
 #[test]

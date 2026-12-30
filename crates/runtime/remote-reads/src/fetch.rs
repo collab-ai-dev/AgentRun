@@ -17,6 +17,7 @@
 //!   all; a background run is written before its fetch lets its place go.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
@@ -84,7 +85,7 @@ fn class_of(job: &FetchJob) -> (RequestClass, bool) {
 /// outside the ceiling, and a fill's that a start comes to join a place of the startup class.
 async fn acquire(job: &FetchJob) -> Permit {
     let scheduler = &job.broker.engine.scheduler;
-    let key = job.broker.settings.requester;
+    let key = job.broker.id;
     loop {
         let (class, urgent) = class_of(job);
         if class == RequestClass::Demand {
@@ -111,6 +112,24 @@ struct Attempts {
     set: JoinSet<(usize, Result<(), SourceFailure>)>,
     /// The source of each running attempt, by its task ID.
     running: Vec<usize>,
+    /// Every attempt of the pass, in the order they started.
+    started: Vec<Silence>,
+}
+
+/// An attempt that waits for its answer.
+#[derive(Clone, Debug)]
+struct Silence {
+    /// Its source.
+    index: usize,
+    since: Instant,
+    /// The source answered, and counted the time itself, or the attempt ended without an answer.
+    over: Arc<AtomicBool>,
+}
+
+impl Silence {
+    fn is_over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
 }
 
 /// Fetches until the flight is complete; answers the place still held, or why it failed.
@@ -167,7 +186,10 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
         let mut attempts = Attempts {
             set: JoinSet::new(),
             running: Vec::new(),
+            started: Vec::new(),
         };
+        // The silent request that a hedge was sent beside.
+        let mut hedged_against: Option<Silence> = None;
         let mut last_progress = Instant::now();
         let mut delivered = flight.delivered();
         loop {
@@ -229,6 +251,11 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
                     {
                         hedged = true;
                         broker.stats.count(Read::Hedges, 1);
+                        hedged_against = attempts
+                            .started
+                            .iter()
+                            .rfind(|one| one.index == index && !one.is_over())
+                            .cloned();
                         start_attempt(job, &mut attempts, &slots, index, deadline, demand, false);
                         started += 1;
                     } else {
@@ -248,6 +275,13 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
             }
             if flight.end() == Some(FlightEnd::Complete) {
                 attempts.set.abort_all();
+                // A request that its hedge overtook took at least this long. Left out, the slowest
+                // requests would be missing from the times that say when to hedge.
+                if let Some(silent) = hedged_against.filter(|silent| !silent.is_over())
+                    && let Some(times) = slots[silent.index].source.first_byte_times()
+                {
+                    times.record(silent.since.elapsed());
+                }
                 return Ok(permit);
             }
             if matches!(flight.end(), Some(FlightEnd::Withdrawn)) {
@@ -362,14 +396,33 @@ fn start_attempt(
     let attempt_end = deadline.min(Instant::now() + job.broker.settings.attempt_timeout);
     let stats = Arc::clone(&job.broker);
     attempts.running.push(index);
+    let over = Arc::new(AtomicBool::new(false));
+    attempts.started.push(Silence {
+        index,
+        since: Instant::now(),
+        over: Arc::clone(&over),
+    });
     attempts.set.spawn(async move {
-        let result = attempt(&slot, &flight, object, attempt_end, demand, wait, &stats).await;
+        let result = attempt(
+            &slot,
+            &flight,
+            object,
+            attempt_end,
+            demand,
+            wait,
+            &stats,
+            &over,
+        )
+        .await;
+        over.store(true, Ordering::Relaxed);
         (index, result)
     });
 }
 
 /// One request to one source, its bytes delivered into the flight as they arrive. With `wait` a
-/// provider with no place left is waited for, and not answered busy at once.
+/// provider with no place left is waited for, and not answered busy at once. `answered` is set
+/// once the source answered.
+#[allow(clippy::too_many_arguments)]
 async fn attempt(
     slot: &SourceSlot,
     flight: &Arc<Flight>,
@@ -378,6 +431,7 @@ async fn attempt(
     demand: bool,
     wait: bool,
     broker: &BrokerInner,
+    answered: &AtomicBool,
 ) -> Result<(), SourceFailure> {
     let end = flight.start() + flight.len();
     let in_flight = match &slot.provider {
@@ -417,6 +471,7 @@ async fn attempt(
     }
     let outcome = tokio::time::timeout_at(attempt_end, async {
         let mut body = slot.source.fetch(request).await?;
+        answered.store(true, Ordering::Relaxed);
         let mut offset = from;
         while let Some(frame) = body.next().await? {
             let len = frame.len() as u64;

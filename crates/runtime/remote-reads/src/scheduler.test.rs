@@ -239,6 +239,32 @@ async fn inside_a_class_slots_go_round_robin_and_urgent_first() {
     assert_eq!(rest, vec!["a1", "b1", "c1", "a2", "b2", "a3"], "{got:?}");
 }
 
+/// A requester whose only waiter gave up and that asks again has one turn, not two.
+#[tokio::test(start_paused = true)]
+async fn a_requester_that_gave_up_and_asks_again_keeps_one_turn() {
+    let scheduler = small(1, 4, [1, 0, 0, 0]);
+    let class = RequestClass::Startup;
+    let running = scheduler.acquire(class, 9, false, false).await;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (gone, _held) = waiter(&scheduler, class, 1, false, "gone", &order);
+    settle().await;
+    gone.abort();
+    settle().await;
+    let mut tasks = Vec::new();
+    for (key, label) in [(1, "a1"), (1, "a2"), (2, "b1"), (1, "a3")] {
+        let (task, done) = waiter(&scheduler, class, key, false, label, &order);
+        // Each gives its place back as soon as it has it.
+        drop(done);
+        tasks.push(task);
+        settle().await;
+    }
+    drop(running);
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(*order.lock(), ["a1", "b1", "a2", "a3"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_promotion_frees_its_background_place() {
     let scheduler = small(1, 16, [1, 0, 1, 1]);

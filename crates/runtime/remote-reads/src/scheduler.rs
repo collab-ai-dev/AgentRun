@@ -19,8 +19,9 @@
 //!    floor keeps.
 //! 6. The floors together fit the budget: the startup floor rises no further than the others leave
 //!    it, so each class gets its floor while guests read and every class waits.
-//! 7. Inside a class a freed slot goes to the next requester, round robin; a request a start waits
-//!    on goes first, in arrival order.
+//! 7. Inside a class a freed slot goes to the next requester, round robin: each broker is one, so a
+//!    long playback of one restore makes no other restore wait for all of it. A request a start
+//!    waits on goes first, in arrival order.
 //!
 //! A waiter wakes on the release that makes room, not on a timer. No request is cancelled to make
 //! room.
@@ -237,14 +238,21 @@ impl ClassQueue {
             self.len -= 1;
             return true;
         }
-        for queue in self.by_key.values_mut() {
-            if let Some(at) = queue.iter().position(|w| w.id == id) {
-                queue.remove(at);
-                self.len -= 1;
-                return true;
-            }
+        let held = self.by_key.iter_mut().find_map(|(key, queue)| {
+            let at = queue.iter().position(|w| w.id == id)?;
+            queue.remove(at);
+            Some((*key, queue.is_empty()))
+        });
+        let Some((key, emptied)) = held else {
+            return false;
+        };
+        if emptied {
+            // Its turn goes with it: a turn left behind would be a second one once it asks again.
+            self.by_key.remove(&key);
+            self.ring.retain(|one| *one != key);
         }
-        false
+        self.len -= 1;
+        true
     }
 
     fn is_empty(&self) -> bool {

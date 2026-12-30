@@ -428,6 +428,49 @@ async fn every_broker_of_an_engine_counts_into_its_families_which_outlive_the_br
     }
 }
 
+/// The playback of one restore has many requests waiting: the first request of another restore
+/// starts after at most one more of them.
+#[tokio::test(start_paused = true)]
+async fn the_brokers_of_an_engine_take_turns_inside_a_class() {
+    let (long, short) = (object(44, 1024 * K), object(45, 16 * K));
+    let (data, other) = (pattern(1024 * K as usize, 44), pattern(16 * K as usize, 45));
+    let fake = Arc::new(Fake::new(&[(long, &data), (short, &other)]));
+    fake.behavior.lock().latency = Duration::from_millis(20);
+    let mut engine = EngineSettings::default();
+    engine.scheduler.background_budget = 1;
+    engine.scheduler.startup_floor = 1;
+    engine.scheduler.memory_fill_floor = 0;
+    engine.scheduler.disk_fill_floor = 0;
+    engine.scheduler.publish_floor = 0;
+    let rig = rig_with(
+        BrokerSettings {
+            kind: BrokerKind::Memory,
+            ..BrokerSettings::default()
+        },
+        engine,
+        vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+        None,
+        Vec::new(),
+    );
+    let second = beside(&rig, BrokerKind::Memory, &fake);
+    let mut warms = Vec::new();
+    for i in 0..12u64 {
+        let broker = rig.broker.clone();
+        warms.push(tokio::spawn(async move {
+            broker.warm(&long, i * 64 * K, 4 * K).await.unwrap();
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    second.warm(&short, 0, 4 * K).await.unwrap();
+    for warm in warms {
+        warm.await.unwrap();
+    }
+    let log = fake.log.lock();
+    let at = log.iter().position(|(name, ..)| *name == short.name);
+    assert!(at.unwrap() <= 2, "{at:?} of {}", log.len());
+    assert_eq!(log.len(), 13);
+}
+
 #[tokio::test(start_paused = true)]
 async fn readers_of_one_window_join_one_flight() {
     let o = object(3, 64 * K);
@@ -637,6 +680,9 @@ async fn a_silent_origin_is_hedged_at_its_p95() {
     assert!(elapsed < Duration::from_millis(20), "{elapsed:?}");
     assert_eq!(rig.broker.stats().hedges, 1);
     assert_eq!(fake.requests(), vec![(0, K), (0, K)]);
+    // The overtaken request counts with the time it had waited, as the one that overtook it does.
+    let times = fake.times.as_ref().unwrap();
+    assert_eq!(times.recorded(), 102);
     // With no hedge held, the read waits for its silent request.
     assert!(rig.engine.hedges().held() < 100);
     let other = object(11, 16 * K);
@@ -658,6 +704,77 @@ async fn a_silent_origin_is_hedged_at_its_p95() {
         .unwrap();
     assert!(started.elapsed() >= Duration::from_secs(4));
     assert_eq!(second.broker.stats().hedges, 0);
+}
+
+/// Where the node file turns hedges off, a silent origin gets one request.
+#[tokio::test(start_paused = true)]
+async fn an_origin_that_may_not_be_hedged_is_waited_for() {
+    let o = object(13, 16 * K);
+    let data = pattern(16 * K as usize, 13);
+    let mut fake = Fake::new(&[(o, &data)]);
+    fake.times = Some(FirstByteTimes::new());
+    let fake = Arc::new(fake);
+    let times = fake.times.as_ref().unwrap();
+    for _ in 0..100 {
+        times.record(Duration::from_millis(2));
+    }
+    fake.script(&[Step::Slow(Duration::from_secs(4))]);
+    let terms = ReadTerms {
+        hedge: false,
+        ..ReadTerms::default()
+    };
+    let rig = rig_with(
+        BrokerSettings {
+            kind: BrokerKind::Memory,
+            ..BrokerSettings::under(&terms)
+        },
+        EngineSettings::default(),
+        vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+        None,
+        Vec::new(),
+    );
+    for _ in 0..20 {
+        rig.engine.hedges().earn();
+    }
+    let started = Instant::now();
+    read(&rig.broker, &o, 0, 100, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert_eq!(rig.broker.stats().hedges, 0);
+    assert_eq!(fake.requests(), vec![(0, K)]);
+}
+
+/// Every tenth request is late and overtaken by its hedge: the times keep the late ones.
+#[tokio::test(start_paused = true)]
+async fn overtaken_requests_stay_in_the_tail_of_the_first_byte_times() {
+    let o = object(12, 1024 * K);
+    let data = pattern(1024 * K as usize, 12);
+    let mut fake = Fake::new(&[(o, &data)]);
+    fake.times = Some(FirstByteTimes::new());
+    let fake = Arc::new(fake);
+    let times = fake.times.as_ref().unwrap();
+    // The p95 of a slow time before: a hedge goes out after one second of silence.
+    for _ in 0..100 {
+        times.record(Duration::from_secs(1));
+    }
+    let rig = single(BrokerKind::Memory, &fake);
+    for i in 0..60u64 {
+        rig.engine.hedges().earn();
+        if i % 10 == 9 {
+            for _ in 0..20 {
+                rig.engine.hedges().earn();
+            }
+            fake.script(&[Step::Slow(Duration::from_secs(4))]);
+        }
+        read(&rig.broker, &o, i * 16 * K, 100, ReadKind::Guest)
+            .await
+            .unwrap();
+    }
+    assert_eq!(rig.broker.stats().hedges, 6);
+    // 60 reads, and the 6 requests that never answered.
+    assert_eq!(times.recorded(), 100 + 60 + 6);
+    assert!(times.quantile(0.97).unwrap() >= Duration::from_secs(1));
 }
 
 #[derive(Debug)]

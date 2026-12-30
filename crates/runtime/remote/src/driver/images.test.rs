@@ -172,7 +172,7 @@ async fn an_image_whose_layer_is_lost_or_whose_device_stops_leaves_the_others_to
         },
         FillSettings {
             verify_digest: false,
-            background_peer_first: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
         },
         tokio::runtime::Handle::current(),
     );

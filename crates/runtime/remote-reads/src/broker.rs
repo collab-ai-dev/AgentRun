@@ -60,6 +60,38 @@ const MAX_LOOKS: usize = 64;
 /// Looks again a fill's warm makes where a run it waited for was not written to the cache.
 const UNSTORED_LOOKS: usize = 2;
 
+/// What the node file says of every broker of a process (`remote_read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadTerms {
+    /// Whether a silent guest read with one origin hedges (`remote_read.hedge.enabled`).
+    pub hedge: bool,
+    /// Whether background reads of an object a peer holds lead with the peer
+    /// (`remote_read.background_peer_first`).
+    pub background_peer_first: bool,
+    /// The longest stream window (`remote_read.stream.max_window_bytes`).
+    pub max_window_bytes: u64,
+    /// Whether a doubled window asks the window after it (`remote_read.stream.readahead`).
+    pub readahead: bool,
+    /// The share of a doubled window that arrives before the window after it is asked; 0 at once
+    /// (`remote_read.stream.readahead_percent`).
+    pub readahead_percent: u8,
+    /// A guest's read deadline (`remote_read.guest_read_deadline_secs`).
+    pub guest_deadline: Duration,
+}
+
+impl Default for ReadTerms {
+    fn default() -> Self {
+        ReadTerms {
+            hedge: true,
+            background_peer_first: false,
+            max_window_bytes: 4 << 20,
+            readahead: true,
+            readahead_percent: 0,
+            guest_deadline: Duration::from_secs(30),
+        }
+    }
+}
+
 /// A broker's settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrokerSettings {
@@ -94,8 +126,6 @@ pub struct BrokerSettings {
     /// The backoff between passes: the first and the longest.
     pub first_backoff: Duration,
     pub max_backoff: Duration,
-    /// The requester this broker's requests are scheduled as (round robin inside a class).
-    pub requester: u64,
     /// The class of this broker's background requests.
     pub background_class: RequestClass,
     /// How long past its deadline a read waits for a fetch's reason.
@@ -111,34 +141,38 @@ pub struct BrokerSettings {
 
 impl Default for BrokerSettings {
     fn default() -> Self {
+        BrokerSettings::under(&ReadTerms::default())
+    }
+}
+
+impl BrokerSettings {
+    /// The settings of a disk's broker under the node file's `terms`.
+    pub fn under(terms: &ReadTerms) -> Self {
         BrokerSettings {
             holder_source: None,
             tenant: None,
             artifact: None,
             kind: BrokerKind::Disk,
             first_window_bytes: 256 << 10,
-            max_window_bytes: 4 << 20,
+            max_window_bytes: terms.max_window_bytes,
             streams: 8,
             stream_slack_chunks: 4,
-            readahead: true,
-            readahead_percent: 0,
-            guest_deadline: Duration::from_secs(30),
+            readahead: terms.readahead,
+            readahead_percent: terms.readahead_percent,
+            guest_deadline: terms.guest_deadline,
             background_deadline: Duration::from_secs(120),
             attempt_timeout: Duration::from_secs(5),
             max_request_bytes: 4 << 20,
-            hedge: true,
+            hedge: terms.hedge,
             hedge_min_requests: 64,
-            background_peer_first: false,
+            background_peer_first: terms.background_peer_first,
             first_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_secs(1),
-            requester: 0,
             background_class: RequestClass::Startup,
             late_grace: Duration::from_millis(250),
         }
     }
-}
 
-impl BrokerSettings {
     /// Checks the settings' rules.
     pub fn validate(&self) -> Result<()> {
         let chunk_multiple = |v: u64| v > 0 && v.is_multiple_of(CHUNK);
@@ -381,8 +415,9 @@ pub(crate) struct SourceSlot {
 }
 
 pub(crate) struct BrokerInner {
-    /// Tells its flights from those of the other brokers of the engine.
-    id: u64,
+    /// Tells its flights from those of the other brokers of the engine, and its requests from
+    /// theirs in the scheduler: inside a class the brokers take turns.
+    pub(crate) id: u64,
     pub(crate) engine: Arc<Engine>,
     pub(crate) settings: BrokerSettings,
     complete: Vec<Arc<dyn CompleteObjects>>,
@@ -505,6 +540,11 @@ impl RangeBroker {
     /// The engine the broker draws from.
     pub fn engine(&self) -> &Arc<Engine> {
         &self.inner.engine
+    }
+
+    /// The settings it reads under.
+    pub fn settings(&self) -> &BrokerSettings {
+        &self.inner.settings
     }
 
     /// A guest's read deadline.

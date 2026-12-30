@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_node_config::RemoteSection;
-use agentrun_remote_reads::{EngineSettings, FloorRules, SchedulerSettings};
+use agentrun_remote_reads::{EngineSettings, FloorRules, ReadTerms, SchedulerSettings};
 use agentrun_ublk::DeviceShape;
 
 use crate::bound::BoundSettings;
@@ -46,6 +46,9 @@ pub struct ProcessSettings {
     pub metrics_listen: SocketAddr,
     /// The read engine's settings: the `[remote]` floors, ceiling and budgets.
     pub engine: EngineSettings,
+    /// The share of a request's timeout after which the origin's silent body is given up
+    /// (`remote_read.body_stall_percent`).
+    pub body_stall_percent: u32,
     /// Whether the startup floor follows the origin (`remote.startup_floor_follows`).
     pub floor_follows: bool,
 }
@@ -89,6 +92,18 @@ pub fn engine_settings(
         window_budget: remote.window_budget_mib.saturating_mul(1 << 20),
         hedge_quantile,
         ..EngineSettings::default()
+    }
+}
+
+/// How every broker of the process reads, from `remote_read`.
+pub fn read_terms(read: &agentrun_node_config::RemoteReadSettings) -> ReadTerms {
+    ReadTerms {
+        hedge: read.hedge.enabled,
+        background_peer_first: read.background_peer_first,
+        max_window_bytes: read.stream.max_window_bytes,
+        readahead: read.stream.readahead,
+        readahead_percent: narrow(u64::from(read.stream.readahead_percent), 100),
+        guest_deadline: Duration::from_secs(read.guest_read_deadline_secs),
     }
 }
 
@@ -146,7 +161,7 @@ impl ProcessSettings {
                     ),
                     max_io_bytes: narrow(device.max_io_bytes, DeviceShape::DEFAULT.max_io_bytes),
                 },
-                background_peer_first: section.remote_read.background_peer_first,
+                reads: read_terms(section.remote_read),
                 max_image_devices: narrow(
                     u64::from(block.lower_device.max_devices),
                     crate::driver::MAX_IMAGE_DEVICES,
@@ -178,6 +193,7 @@ impl ProcessSettings {
                 ),
                 ..engine_settings(remote, section.remote_read.hedge.quantile)
             },
+            body_stall_percent: section.remote_read.body_stall_percent,
             floor_follows: remote.startup_floor_follows,
             verify_digest: section.hydration.verify_digest,
             metrics_listen: remote.metrics_listen,

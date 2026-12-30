@@ -52,7 +52,7 @@ fn fills(root: &std::path::Path, source: Arc<MemorySource>, verify_digest: bool)
         },
         FillSettings {
             verify_digest,
-            background_peer_first: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
         },
         Handle::current(),
     )
@@ -318,7 +318,7 @@ async fn a_fill_s_first_read_of_a_manifest_no_peer_holds_is_an_interest() {
         },
         FillSettings {
             verify_digest: true,
-            background_peer_first: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
         },
         Handle::current(),
     );
@@ -364,7 +364,7 @@ async fn a_fill_waits_for_the_restores_settling_its_object_before_it_fetches() {
         },
         FillSettings {
             verify_digest: true,
-            background_peer_first: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
         },
         Handle::current(),
     );

@@ -47,7 +47,7 @@ mod source;
 mod stream;
 
 pub use broker::{
-    BrokerConfig, BrokerSettings, PeerSources, RangeBroker, ReadStats, ReadStatsSnapshot,
+    BrokerConfig, BrokerSettings, PeerSources, RangeBroker, ReadStats, ReadStatsSnapshot, ReadTerms,
 };
 pub use budget::{ByteRoom, RoomGuard};
 pub use byte_source::BrokerObject;

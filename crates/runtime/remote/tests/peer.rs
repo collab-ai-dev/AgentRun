@@ -552,7 +552,7 @@ async fn a_chain_document_is_asked_of_the_origin_and_of_a_hinted_holder_at_once(
         },
         FillSettings {
             verify_digest: true,
-            background_peer_first: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
         },
         tokio::runtime::Handle::current(),
     );

@@ -268,7 +268,7 @@ async fn the_engine_the_process_composes_counts_into_the_families_it_serves() {
     // The node's origin holds an object the process has never read.
     let bytes: Vec<u8> = (0..(1 << 20) + 77).map(|i| (i % 251) as u8).collect();
     let name = content(&bytes);
-    super::open_origin(composition.origin.as_ref().unwrap())
+    super::open_origin(composition.origin.as_ref().unwrap(), 50)
         .unwrap()
         .put(
             &agentrun_origin::PhysicalCopy::new(name, copy()).key(),

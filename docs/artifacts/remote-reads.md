@@ -243,9 +243,11 @@ request, or a backoff between two attempts), no class starts past its floor.
 
 6. A freed slot goes to the highest waiting class, except the slots a waiting lower class's floor keeps.
 
-7. Inside a class, a freed slot goes to the next guest, round robin by request. A background read a
-start waits on (a memory backing's bitmaps and frame indexes, a block device's bootstrap extents)
-goes first, in arrival order.
+7. Inside a class, a freed slot goes to the next broker, round robin: every backing and every fill
+job reads through a broker of its own, so a restore whose playback has hundreds of requests waiting
+delays another restore's first one by one request. Guests' requests go in arrival order. A background
+read a start waits on (a memory backing's bitmaps and frame indexes, a block device's bootstrap
+extents) goes first, in arrival order.
 
 8. A background request a guest comes to wait on is **promoted** to demand; a demand read joins a
 request in flight for the same range. A promotion restarts an attempt only where the foreground plan
@@ -320,7 +322,9 @@ Each HTTP origin keeps its recent times to the first byte, shared by every broke
 quarter of a power of two of microseconds wide (buckets 0 to 3 hold 0 to 3 µs; bucket `b` from 8 on holds
 `[(4 + b % 4) << (b / 4 − 2), (5 + b % 4) << (b / 4 − 2))` µs), up to 2^28 µs. Recording is one atomic add. Two halves of
 1,024 samples take turns, so a quantile reads the last 1,024 to 2,048 requests; a quantile needs at least 64 samples and
-answers the upper end of its bucket. Unless
+answers the upper end of its bucket. Only ranged reads that the origin served are in it: an upload's answer comes after its
+body, so a node that publishes would hedge later and cut the startup floor. A request that its hedge overtook before its
+first byte counts with the time it had waited, so the slow tail stays in. Unless
 `remote_read.hedge.enabled = false`, a guest-blocking read with one source asks the origin again once
 the request has been **silent** (no byte since its last byte, or since its start) for the origin's
 `remote_read.hedge.quantile` (0.95) of those times, at most half the attempt timeout. The hedge asks

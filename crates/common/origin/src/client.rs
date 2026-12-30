@@ -328,7 +328,9 @@ impl OriginClient {
         &self.inner.settings
     }
 
-    /// The origin's recent times to the first byte.
+    /// The recent times to the first byte of the ranged reads the origin served, and of no other
+    /// request: the head of an upload's answer comes after its body, and one of a HEAD or of a
+    /// refusal needs no object read.
     pub fn first_byte_times(&self) -> &FirstByteTimes {
         &self.inner.first_byte
     }
@@ -398,7 +400,6 @@ impl OriginClient {
                 auth.authorize(&mut parts, &body)?;
             }
             let wire = Request::from_parts(parts, Full::new(body.clone()));
-            let started = Instant::now();
             let head_wait = bounded(timeout, deadline);
             let response =
                 match tokio::time::timeout(head_wait, self.inner.http.request(wire)).await {
@@ -417,7 +418,6 @@ impl OriginClient {
                         .fail();
                     }
                 };
-            self.inner.first_byte.record(started.elapsed());
             let status = response.status();
             if is_redirect(status) {
                 redirects += 1;
@@ -494,9 +494,10 @@ impl OriginClient {
         })?;
         request.headers.insert(RANGE, range);
         let what = request.what;
+        let asked = Instant::now();
         let response = self.send(request, auth).await?;
         match response.status.as_u16() {
-            206 => {}
+            206 => self.inner.first_byte.record(asked.elapsed()),
             200 => return refused(what, "a 200 to a ranged read"),
             status => return response.fail(status).await,
         }
