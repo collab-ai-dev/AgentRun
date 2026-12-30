@@ -275,7 +275,7 @@ answers from the record. Survives: a process restart.
 | Table | Holds | Key | Writer use | Retention |
 |---|---|---|---|---|
 | `artifacts` | Local artifacts: snapshots, checkpoints with their recovery binding, layers | `artifact_id` | step records | Until released or evicted |
-| `templates` | Registered templates as the node holds them, with the document they carried; a registered template's name is its artifact ID | `name` | template pulls | Until evicted |
+| `templates` | Registered templates as the node holds them, with the document they carried; a registered template's name is its artifact ID | `name` | template pulls | Until the disk guard lets go of one that nothing wants |
 | `metadata` | `sequence_floor`, the write probe, `operator_drain` while held | `key` | — | Forever |
 | `node_identity` | The node tag for each node ID, and whether the control plane accepted it | `node_id` | registration | Forever |
 | `archives` | Each paused sandbox's archive: stage, attempt, `next_at`, and its class (0 a handoff, 1 any other), by which the due ones are read | `sandbox_id`; indexes on (`class`, `next_at`) and `artifact_id` | step records | Until the archive ends |

@@ -35,6 +35,8 @@ pub(crate) mod held;
 pub(crate) mod holding;
 pub(crate) mod home;
 pub(crate) mod hydration;
+mod image_evict;
+pub(crate) mod image_uses;
 mod kill;
 pub(crate) mod maintenance;
 pub(crate) mod memory_start;

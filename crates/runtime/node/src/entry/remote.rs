@@ -1013,6 +1013,7 @@ impl<D: Driver + 'static> Engine<D> {
             let base = match &disk.base {
                 Some((count, image)) => {
                     let path = decoded_image(data, &image.digest);
+                    crate::entry::image_uses::uses(&path);
                     let held = std::fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size);
                     if !held {
                         wanted.push(RemoteFile {

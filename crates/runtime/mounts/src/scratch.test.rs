@@ -211,12 +211,22 @@ fn eviction_spares_bases_in_use_or_handed_out_lately() {
     bases.base(shape(2)).unwrap();
     let now = Instant::now();
     assert!(
-        bases.evict_unused(&|_| false, now).unwrap().is_empty(),
+        bases
+            .evict_unused(&|_| false, now)
+            .unwrap()
+            .bases
+            .is_empty(),
         "within the grace"
     );
     let later = now + BASE_EVICTION_GRACE + Duration::from_secs(1);
+    // The versions of a disk stand on it by a link of their own.
+    let link = dir.path().join("versions-base");
+    fs::hard_link(bases.path(shape(1)).unwrap().as_path(), &link).unwrap();
+    let kept = bases.evict_unused(&|s| s == shape(2), later).unwrap();
+    assert_eq!(kept, EvictedBases::default());
+    fs::remove_file(link).unwrap();
     let evicted = bases.evict_unused(&|s| s == shape(2), later).unwrap();
-    assert_eq!(evicted, vec![shape(1)]);
+    assert_eq!(evicted.bases, vec![shape(1)]);
     assert!(!bases.path(shape(1)).unwrap().as_path().exists());
     assert!(bases.path(shape(2)).unwrap().as_path().exists());
     let empty = tempfile::tempdir().unwrap();
@@ -224,7 +234,8 @@ fn eviction_spares_bases_in_use_or_handed_out_lately() {
         HostPath::from_path(&empty.path().join("absent")).unwrap(),
         Arc::new(FakeFormatter::default()),
     );
-    assert!(none.evict_unused(&|_| false, later).unwrap().is_empty());
+    let none = none.evict_unused(&|_| false, later).unwrap();
+    assert_eq!(none, EvictedBases::default());
 }
 
 #[test]

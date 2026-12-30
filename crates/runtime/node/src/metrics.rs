@@ -691,6 +691,8 @@ pub struct EngineMetrics {
     pub envd_route_closed_oldest_seconds: Gauge,
     /// Flat images made of a template's layers: one for each image, however many starts wait.
     pub images_decoded_total: Counter,
+    /// Decoded images that nothing wanted, taken by the disk guard.
+    pub decoded_images_evicted_total: Counter,
     /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
     /// in time, or had no answer.
     pub capture_steps_unfinished_total: Counter,

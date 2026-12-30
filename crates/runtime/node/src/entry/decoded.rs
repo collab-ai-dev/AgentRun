@@ -71,6 +71,7 @@ pub(super) fn hold(
     until: Option<Instant>,
     make: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    super::image_uses::uses(path);
     if stands(path, size) {
         return Ok(());
     }

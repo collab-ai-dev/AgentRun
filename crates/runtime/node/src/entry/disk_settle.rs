@@ -488,6 +488,7 @@ impl<D: Driver + 'static> Engine<D> {
             .collect::<Option<Vec<_>>>()?;
         let base = told.base.as_ref().and_then(|(count, image)| {
             let path = decoded_image(&self.core.settings.data_dir, &image.digest);
+            crate::entry::image_uses::uses(&path);
             std::fs::metadata(&path)
                 .is_ok_and(|meta| meta.len() == image.size)
                 .then_some((path, *count))

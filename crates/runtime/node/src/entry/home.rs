@@ -148,7 +148,9 @@ pub(crate) fn held_in<'a>(dirs: &'a [PathBuf], name: &str, size: u64) -> Option<
 
 /// Whether the decoded store of `dir` holds the image `name` of `size` bytes.
 pub(crate) fn holds(dir: &Path, name: &str, size: u64) -> bool {
-    std::fs::metadata(dir.join(DECODED).join(name)).is_ok_and(|meta| meta.len() == size)
+    let image = dir.join(DECODED).join(name);
+    super::image_uses::uses(&image);
+    std::fs::metadata(image).is_ok_and(|meta| meta.len() == size)
 }
 
 /// The home among `shards`: of those with room, the lowest score (its snapshot bytes plus the

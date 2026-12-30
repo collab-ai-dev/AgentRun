@@ -301,6 +301,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) started_ms: i64,
     pub(crate) stock: WarmStock,
     pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
+    /// The templates that the cell's last push names; none until one was heard.
+    pub(crate) pushed_templates: Mutex<Option<ahash::AHashSet<String>>>,
     /// The templates whose startup build runs.
     pub(crate) startup_builds: Mutex<AHashSet<String>>,
     /// The node file's templates whose registration has not ended: the node serves before it.
@@ -581,6 +583,7 @@ impl<D: Driver + 'static> Engine<D> {
             stock: WarmStock::telling(moves.clone()),
             moves,
             warm_profiles: Mutex::new(Vec::new()),
+            pushed_templates: Mutex::new(None),
             startup_builds: Mutex::new(AHashSet::new()),
             registering: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
@@ -675,15 +678,17 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,
-    /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then idle flat
-    /// memory images, then idle filled parts, then the sparse chunk cache's entries no reader
+    /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then unused
+    /// scratch bases, then idle flat memory images, then idle filled parts, then the sparse chunk cache's entries no reader
     /// holds, least recently used first, then the store's other objects that nothing keeps,
-    /// then the disks settles laid out of served closures, those a distribution asked last.
+    /// then the disks settles laid out of served closures, those a distribution asked last, then
+    /// landed publications, then the decoded images and the templates that nothing wants.
     /// The lifecycle sweep runs it.
     pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
         let core = &self.core;
         // Redundant hydrated objects go first, other hydrated objects after the flat images.
         let redundant = self.guard_hydration(crate::hydrated::Standing::Redundant);
+        let scratch = self.guard_scratch_bases();
         let mut report = if core.flat.reconciled() {
             crate::flat::guard(
                 &core.flat,
@@ -702,6 +707,11 @@ impl<D: Driver + 'static> Engine<D> {
         report.laid_evicted = laid.closures;
         report.laid_evicted_bytes = laid.bytes;
         (report.landed_evicted, report.landed_evicted_bytes) = self.guard_landed();
+        (report.scratch_evicted, report.scratch_evicted_bytes) = scratch;
+        let images = self.guard_images();
+        report.images_evicted = images.images;
+        report.images_evicted_bytes = images.bytes;
+        report.templates_evicted = images.templates;
         let evicted = [
             report.evicted_bytes,
             report.parts_evicted_bytes,
@@ -709,6 +719,8 @@ impl<D: Driver + 'static> Engine<D> {
             report.hydrated_evicted_bytes,
             report.laid_evicted_bytes,
             report.landed_evicted_bytes,
+            report.scratch_evicted_bytes,
+            report.images_evicted_bytes,
         ]
         .into_iter()
         .fold(0u64, u64::saturating_add);

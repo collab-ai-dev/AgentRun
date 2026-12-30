@@ -265,6 +265,20 @@ pub struct ChainWrites {
     pub image: Option<String>,
 }
 
+/// A template that the node holds whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldTemplate {
+    /// The reference that a start names it by.
+    pub reference: String,
+    /// The file of its record: told of ([`crate::entry::image_uses`]) before the template is
+    /// looked up.
+    pub record: std::path::PathBuf,
+    /// When its record was written.
+    pub installed: std::time::SystemTime,
+    /// The files that its VM names: its root, its overlay images and the bases of its data disks.
+    pub images: Vec<std::path::PathBuf>,
+}
+
 /// The realization of starts.
 pub trait StartAssembly: Send + Sync {
     /// Resolves a template reference, from local state, before anything is admitted.
@@ -598,6 +612,18 @@ pub trait StartAssembly: Send + Sync {
             what: "a template held at its head on a node that holds no template".to_owned(),
             location: snafu::location!(),
         }))
+    }
+
+    /// The templates held whole, each once. An error where a record cannot be read, which may
+    /// name any image; one that does not decode is held by nobody.
+    fn held_templates(&self) -> Result<Vec<HeldTemplate>, BoxError> {
+        Ok(Vec::new())
+    }
+
+    /// Lets the record of the template `reference`, held whole, go: the next start that names it
+    /// finds no template. Its images stay. Answers whether there was one.
+    fn let_go_template(&self, _reference: &str) -> Result<bool, BoxError> {
+        Ok(false)
     }
 
     /// The templates held at their head.

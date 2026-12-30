@@ -451,6 +451,7 @@ impl<D: Driver + 'static> Engine<D> {
             let decoded = named
                 .file_name()
                 .map(|name| data_dir.join("decoded").join(name))
+                .inspect(|path| crate::entry::image_uses::uses(path))
                 .filter(|path| path.is_file())
                 .unwrap_or_else(|| named.to_path_buf());
             let chain = crate::subsystems::chain_documents::decoded_assembly(&decoded)

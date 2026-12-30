@@ -166,6 +166,16 @@ pub struct DiskGuardReport {
     pub landed_evicted: usize,
     /// The bytes that freed.
     pub landed_evicted_bytes: u64,
+    /// Scratch bases evicted, before the memory images.
+    pub scratch_evicted: usize,
+    /// Their bytes on disk.
+    pub scratch_evicted_bytes: u64,
+    /// Decoded images that nothing wants, evicted last.
+    pub images_evicted: usize,
+    /// Their bytes on disk.
+    pub images_evicted_bytes: u64,
+    /// The templates let go for them.
+    pub templates_evicted: usize,
 }
 
 /// What a filesystem read as `reading` gives up, by `marks`: none at or below `evict_above`,

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -99,6 +99,15 @@ impl ScratchShape {
         }
         ScratchShape::new(fs, gib.parse().ok()?).ok()
     }
+}
+
+/// What an eviction of the bases removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EvictedBases {
+    /// The shapes whose bases went.
+    pub bases: Vec<ScratchShape>,
+    /// Their bytes on disk.
+    pub bytes: u64,
 }
 
 impl fmt::Display for ScratchShape {
@@ -339,15 +348,18 @@ impl ScratchBases {
     }
 
     /// The disk guard's eviction: removes each base no sandbox or template uses (`in_use`) and
-    /// not handed out within [`BASE_EVICTION_GRACE`] of `now`. Answers the shapes removed.
+    /// not handed out within [`BASE_EVICTION_GRACE`] of `now`. One that a second hard link names
+    /// stays: a disk's versions stand on it, and its bytes would stay with them.
     pub fn evict_unused(
         &self,
         in_use: &dyn Fn(ScratchShape) -> bool,
         now: Instant,
-    ) -> Result<Vec<ScratchShape>> {
+    ) -> Result<EvictedBases> {
         let entries = match fs::read_dir(self.dir.as_path()) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(EvictedBases::default());
+            }
             Err(error) => {
                 return Err(error).context(IoSnafu {
                     what: "list the scratch bases",
@@ -359,7 +371,7 @@ impl ScratchBases {
             .filter_map(|entry| ScratchShape::from_base_name(entry.file_name().to_str()?))
             .collect();
         shapes.sort();
-        let mut evicted = Vec::new();
+        let mut evicted = EvictedBases::default();
         for shape in shapes {
             if in_use(shape) {
                 continue;
@@ -374,11 +386,21 @@ impl ScratchBases {
             if recent {
                 continue;
             }
-            remove_if_present(self.path(shape)?.as_path()).context(IoSnafu {
+            let path = self.path(shape)?;
+            let Ok(meta) = fs::symlink_metadata(path.as_path()) else {
+                continue;
+            };
+            if meta.nlink() > 1 {
+                continue;
+            }
+            remove_if_present(path.as_path()).context(IoSnafu {
                 what: format!("evict the scratch base {shape}"),
             })?;
             self.handed_out.lock().remove(&shape);
-            evicted.push(shape);
+            evicted.bases.push(shape);
+            evicted.bytes = evicted
+                .bytes
+                .saturating_add(meta.blocks().saturating_mul(512));
         }
         Ok(evicted)
     }

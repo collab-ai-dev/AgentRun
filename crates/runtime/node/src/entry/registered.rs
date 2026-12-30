@@ -398,6 +398,7 @@ pub(crate) fn localize_overlay(
     let mut left = Vec::new();
     for (index, image) in overlay.images.iter_mut().enumerate() {
         let path = image.path.as_path();
+        crate::entry::image_uses::uses(path);
         if path.is_file() && dirs.iter().any(|dir| path.starts_with(dir.join("decoded"))) {
             continue;
         }
@@ -406,6 +407,7 @@ pub(crate) fn localize_overlay(
         let local = path.file_name().and_then(|name| {
             dirs.iter()
                 .map(|dir| dir.join("decoded").join(name))
+                .inspect(|local| crate::entry::image_uses::uses(local))
                 .find(|local| local.is_file())
         });
         match local.as_deref().map(HostPath::from_path) {

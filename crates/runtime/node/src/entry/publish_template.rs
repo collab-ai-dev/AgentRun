@@ -364,6 +364,7 @@ fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
     for bytes in &source.images {
         let document = decode_document(bytes)?;
         let path = decoded_path(data_dir, &document);
+        crate::entry::image_uses::uses(&path);
         if !path.is_file() {
             return Err(unavailable(format!(
                 "the source's image {} is not decoded on this node",
@@ -716,6 +717,7 @@ impl<D: Driver + 'static> Engine<D> {
                 let descriptor = read_descriptor(&dir.join(&base))?;
                 let image =
                     chain_documents::decoded_image(&core.settings.data_dir, &descriptor.content);
+                crate::entry::image_uses::uses(&image);
                 std::fs::metadata(&image)
                     .is_ok_and(|meta| meta.is_file() && meta.len() == descriptor.size)
                     .then_some(image)

@@ -187,7 +187,9 @@ pub(crate) fn images_to_serve(
         let Some(name) = image.path.as_path().file_name() else {
             continue;
         };
-        if decoded.join(name).is_file() {
+        let held = decoded.join(name);
+        crate::entry::image_uses::uses(&held);
+        if held.is_file() {
             continue;
         }
         let Some((_, served)) = named.iter().find(|(held, _)| held.as_os_str() == name) else {

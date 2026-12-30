@@ -5008,6 +5008,11 @@ impl FakeNode {
         FakeNode::build(TemplateHooks::default(), |_| {}, true, Some(mounts))
     }
 
+    /// [`FakeNode::local`] with its settings changed by `tune`.
+    pub fn local_tuned(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), tune, true, None)
+    }
+
     /// [`FakeNode::local_with_mounts`] with its settings changed by `tune`.
     pub fn local_with_mounts_tuned(
         mounts: Arc<dyn crate::subsystems::MountPlane>,

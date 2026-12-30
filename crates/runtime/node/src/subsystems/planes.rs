@@ -573,6 +573,15 @@ pub trait MountPlane: Send + Sync {
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
+    /// Removes each scratch base that no mount session holds, that was not handed out lately and
+    /// whose file name `is_named` does not know; answers how many went and their bytes on disk.
+    fn evict_scratch_bases(
+        &self,
+        _is_named: &dyn Fn(&str) -> bool,
+    ) -> Result<(usize, u64), BoxError> {
+        Ok((0, 0))
+    }
+
     /// Releases the live mounts' servers of a sandbox whose pause capture stopped its VM: each
     /// server uploads what it holds and stops. The sandbox keeps its count, so a resume here
     /// still finds room.

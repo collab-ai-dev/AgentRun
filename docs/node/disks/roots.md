@@ -440,18 +440,35 @@ it, as `root_full`. Eviction and paused relief act on each filesystem by its own
 **Data kinds:**
 
 - **Refetchable:** scratch base images, flat memory images, sparse chunks, hydrated objects,
-laid-out closures, landed publications, checkpoints an origin holds, and registered templates the
-control plane no longer pushes, with their decoded disks.
+laid-out closures, landed publications, checkpoints an origin holds, decoded images, and registered
+templates the control plane no longer pushes.
 
 - **Authoritative:** a paused sandbox's checkpoint, an unpublished fork source, a live disk, and the
 published directory of a node without an origin.
 
 The guard evicts refetchable bytes only, in this order: redundant hydrated objects; scratch bases no
-sandbox or template uses and not handed out in the last 5 minutes; flat memory images; sparse
-chunks; other hydrated objects; laid-out closures; landed publications; refetchable checkpoints;
-then pulled templates that no target names and no living sandbox runs, least recently started
-first. No template goes while a publication runs. A template the node imported or was configured
-with is never evicted.
+mount session holds, no VM or checkpoint names and not handed out in the last 5 minutes; flat memory
+images; sparse chunks; other hydrated objects; laid-out closures; landed publications; then decoded
+images and templates that nothing wants. Only after all of these does the relief below touch what a
+paused sandbox holds.
+
+**Decoded images.** The images that no template names go first, least recently used first; then the
+templates, least recently used first, each with the images that no template left names. An image
+stays while any of these holds it:
+
+| Holder | How the guard knows |
+|---|---|
+| A living sandbox | the description of its VM, and the template of its start record |
+| A checkpoint, a snapshot, a paused sandbox | its template, its VM description and its served closure |
+| A disk, a hold, a pin | a link in the node's directories that leads to the image, or a second hard link |
+| A template the node was configured with, or that the last push names | the template's record |
+| A start, a pull or a publication under way | the image or the record was looked up in the last 15 minutes |
+
+A publication under way does not stop the step: what it reads is held by the rows above. A managed
+node that has heard no push since its process started keeps every template. Where a row, a record or
+a directory cannot be read, the pass takes no image, since what it names is not known. A look-up is
+noted before the file is looked for, and the guard takes a file only under the lock of those notes,
+so a start either finds the image and keeps it or finds none and pulls it again.
 
 ### Paused relief
 

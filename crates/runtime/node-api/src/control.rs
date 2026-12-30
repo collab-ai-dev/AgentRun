@@ -2612,6 +2612,10 @@ async fn template_targets<D: Driver + 'static>(
             )
         };
         shared.engine.distribute_flat(&chains);
+        let named = templates
+            .iter()
+            .map(|template| template.artifact_id.clone());
+        shared.engine.keep_templates(named);
         shared.startups.push(
             &shared.engine,
             shared.settings.resolver.as_ref(),

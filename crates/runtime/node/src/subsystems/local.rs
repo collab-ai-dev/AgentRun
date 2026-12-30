@@ -68,11 +68,12 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::entry::image_uses::uses;
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    BootVersions, ChainWrites, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage,
-    ResolvedTemplate, RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly,
-    TemplateHooks,
+    BootVersions, ChainWrites, HeldTemplate, LaidOutRestore, LayeredMemory, PublishedDisk,
+    RecordingImage, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure,
+    StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
@@ -183,6 +184,13 @@ pub struct TemplateRecord {
 }
 
 impl TemplateRecord {
+    /// The files of the node's stores that the template's root and its overlay stand on.
+    fn images(&self) -> impl Iterator<Item = &Path> {
+        crate::entry::register::images_of(&self.spec)
+            .map(HostPath::as_path)
+            .chain(self.disk_base.as_deref())
+    }
+
     fn resolved(&self) -> ResolvedTemplate {
         ResolvedTemplate {
             reference: self.reference.clone(),
@@ -1207,13 +1215,24 @@ impl LocalAssembly {
 
     /// The template `reference` holds: kept, else read from its record.
     pub fn template(&self, reference: &str) -> Result<Arc<TemplateRecord>, BoxError> {
+        let path = self.settings.templates_dir.join(record_name(reference));
+        // The record first: while it stands, no image that it names goes.
+        uses(&path);
+        let record = self.read_template(reference, &path)?;
+        for image in record.images() {
+            uses(image);
+        }
+        Ok(record)
+    }
+
+    /// The template `reference`, whose record is the file `path`.
+    fn read_template(&self, reference: &str, path: &Path) -> Result<Arc<TemplateRecord>, BoxError> {
         if let Ok(templates) = self.templates.read()
             && let Some(record) = templates.get(reference)
         {
             return Ok(Arc::clone(record));
         }
-        let path = self.settings.templates_dir.join(record_name(reference));
-        let bytes = match fs::read(&path) {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(boxed(EngineError::ArtifactUnavailable {
@@ -1221,7 +1240,7 @@ impl LocalAssembly {
                     location: snafu::location!(),
                 }));
             }
-            Err(error) => return Err(io_error("read a template record", &path)(error)),
+            Err(error) => return Err(io_error("read a template record", path)(error)),
         };
         let not_held = || {
             boxed(EngineError::ArtifactUnavailable {
@@ -1235,7 +1254,7 @@ impl LocalAssembly {
             Ok(record) => record,
             Err(error) => {
                 tracing::warn!(template = %reference, %error, "a template's record does not read: it is removed");
-                fs::remove_file(&path).map_err(io_error("remove a template record", &path))?;
+                fs::remove_file(path).map_err(io_error("remove a template record", path))?;
                 return Err(not_held());
             }
         };
@@ -1256,16 +1275,12 @@ impl LocalAssembly {
 
     /// The first image of `record` that is named in a decoded store of the node and is not there.
     fn gone_image<'a>(&self, record: &'a TemplateRecord) -> Option<&'a Path> {
-        crate::entry::register::images_of(&record.spec)
-            .map(HostPath::as_path)
-            .chain(record.disk_base.as_deref())
-            .find(|path| {
-                self.shards
-                    .dirs()
-                    .any(|(dir, _)| path.starts_with(dir.join("decoded")))
-                    && fs::metadata(path)
-                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-            })
+        record.images().find(|path| {
+            self.shards
+                .dirs()
+                .any(|(dir, _)| path.starts_with(dir.join("decoded")))
+                && fs::metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
     }
 
     /// The base a run's drive `index` stands on for a checkpoint's image `image`: the store's
@@ -1290,6 +1305,7 @@ impl LocalAssembly {
                     && found.is_file()
                     && (found.dev(), found.ino()) == (meta.dev(), meta.ino())
                 {
+                    uses(&path);
                     return Ok(path);
                 }
             }
@@ -4130,6 +4146,58 @@ impl StartAssembly for LocalAssembly {
     ) -> Result<(), BoxError> {
         let holes = holes(self.data_dir_holding(dir), size_bytes)?;
         write_disk(dir, name, &holes, content, self.settings.writer, room)
+    }
+
+    fn held_templates(&self) -> Result<Vec<HeldTemplate>, BoxError> {
+        let dir = &self.settings.templates_dir;
+        let entries = fs::read_dir(dir).map_err(io_error("list the template records", dir))?;
+        let mut held = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(io_error("list the template records", dir))?;
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let (bytes, written) = match fs::read(&path)
+                .and_then(|bytes| Ok((bytes, fs::metadata(&path)?.modified()?)))
+            {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("read a template record", &path)(error)),
+            };
+            // One that does not decode is no template: its next start removes it.
+            let Ok(record) = serde_json::from_slice::<TemplateRecord>(&bytes) else {
+                continue;
+            };
+            let bases = record
+                .spec
+                .data_disks
+                .iter()
+                .map(|disk| disk.path.as_path());
+            let images = record.images().chain(bases);
+            held.push(HeldTemplate {
+                images: images.map(Path::to_path_buf).collect(),
+                installed: written,
+                reference: record.reference,
+                record: path,
+            });
+        }
+        Ok(held)
+    }
+
+    fn let_go_template(&self, reference: &str) -> Result<bool, BoxError> {
+        let path = self.settings.templates_dir.join(record_name(reference));
+        // The file first: a look between the two finds the template whole.
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(io_error("let a template go", &path)(error)),
+        };
+        let kept = self
+            .templates
+            .write()
+            .is_ok_and(|mut templates| templates.remove(reference).is_some());
+        Ok(removed || kept)
     }
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {
