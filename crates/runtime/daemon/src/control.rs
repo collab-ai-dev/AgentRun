@@ -1454,6 +1454,7 @@ impl<B: Backend> ControlProcess<B> {
         apply_disk_settings(&mut local, &configuration)
             .map_err(|error| DaemonError::component("read [local_cow]", BoxError::new(error)))?;
         local.served_memory = memory_open(&configuration);
+        local.probe_file_systems = real;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)
                 .map_err(|error| DaemonError::component("open the local assembly", error))?

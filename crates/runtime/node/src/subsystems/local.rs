@@ -116,6 +116,9 @@ pub struct LocalSettings {
     /// hold decoded from the remote process's device of it. Off, such a restore is refused
     /// until the decode lands; drive images need no such proof.
     pub served_pmem_images: bool,
+    /// The file system of each shard's delta root is tried when the assembly opens, and one that
+    /// cannot hold deltas refuses it. Off where no VMM opens a disk.
+    pub probe_file_systems: bool,
 }
 
 impl LocalSettings {
@@ -136,6 +139,7 @@ impl LocalSettings {
             served_memory: MemoryOpen::default(),
             layered_memory: false,
             served_pmem_images: false,
+            probe_file_systems: false,
         }
     }
 
@@ -1043,12 +1047,19 @@ fn hold_name(checkpoint: &Path) -> Result<String, BoxError> {
 
 impl LocalAssembly {
     /// The assembly over `settings`: its data directory's delta root and its template directory
-    /// are created where absent.
+    /// are created where absent. A delta root whose file system cannot hold deltas refuses it,
+    /// where the settings ask for the probe: a guest would read wrong bytes from such a disk.
     pub fn open(settings: LocalSettings) -> Result<Self, BoxError> {
         let data = DataDirectory::open(&settings.data_dir)
             .map_err(chain_error("open the data directory"))?;
         let shards = Shards::open(&settings.shard_dirs())
             .map_err(chain_error("open the data directories' delta roots"))?;
+        if settings.probe_file_systems {
+            for root in shards.roots() {
+                agentrun_cow::probe(root.path(), settings.writer.allocate_ahead > 0)
+                    .map_err(BoxError::new)?;
+            }
+        }
         fs::create_dir_all(&settings.templates_dir).map_err(io_error(
             "create the template directory",
             &settings.templates_dir,

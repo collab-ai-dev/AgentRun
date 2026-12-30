@@ -72,6 +72,13 @@ pub enum EngineError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("the file system of {dir:?} cannot hold deltas: {reason}"))]
+    FileSystem {
+        dir: PathBuf,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("the chain index is refused: {reason}"))]
     Index {
         reason: &'static str,
@@ -139,6 +146,7 @@ impl ErrorExt for EngineError {
             | EngineError::Sealed { .. }
             | EngineError::Update { .. } => StatusCode::Internal(InternalCode::Conflict),
             EngineError::Request { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
+            EngineError::FileSystem { .. } => StatusCode::Internal(InternalCode::Unsupported),
             EngineError::Fatal { .. } => StatusCode::Internal(InternalCode::VmmFailed),
             EngineError::ChainFull { .. } => StatusCode::Internal(InternalCode::ChainFull),
         }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use agentrun_chains::names::{base_name, image_name, index_name, sealed_name, writer_name};
 use agentrun_chains::writer::is_sealed;
-use agentrun_chains::{DiskChain, HOLD_MOST, Hold};
+use agentrun_chains::{DiskChain, HOLD_MOST, Hold, Shards};
 use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, SandboxId};
 use agentrun_vmm_driver::{Capture, CaptureForm, MemoryForm};
 use agentrun_vmm_ir::test_support::linux_spec;
@@ -115,6 +115,28 @@ impl Fixture {
             drops_scratch: false,
         }
     }
+}
+
+#[test]
+fn a_node_opens_no_delta_root_that_its_file_system_s_probe_refuses() {
+    let dir = crate::testing::extent_dir("probed");
+    let mut settings = LocalSettings::new(
+        dir.path().join("data"),
+        dir.path().join("templates"),
+        "memory.img",
+    );
+    settings.probe_file_systems = true;
+    let opened = LocalAssembly::open(settings.clone());
+    // What the file system of a test's directory can do is its host's: the probe says it.
+    let root = Shards::open(&settings.shard_dirs()).unwrap();
+    let root = root.first().path();
+    match (opened, agentrun_cow::probe(root, true)) {
+        (Ok(_), Ok(())) => {}
+        (Err(refused), Err(probed)) => assert_eq!(refused.to_string(), probed.to_string()),
+        (opened, probed) => panic!("{:?} {probed:?}", opened.map(|_| ())),
+    }
+    let mut names = fs::read_dir(root).unwrap().map(|name| name.unwrap());
+    assert!(names.all(|name| !name.file_name().to_string_lossy().starts_with(".probe")));
 }
 
 #[test]

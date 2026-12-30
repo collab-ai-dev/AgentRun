@@ -135,9 +135,9 @@ pub enum UpdateOutcome {
 
 /// Direct I/O alignment of the writer's payload.
 #[derive(Clone, Copy, Debug)]
-struct Align {
-    memory: u64,
-    offset: u64,
+pub(crate) struct Align {
+    pub(crate) memory: u64,
+    pub(crate) offset: u64,
 }
 
 /// The writer an image serves.
@@ -801,7 +801,7 @@ fn open_writer(
 }
 
 #[cfg(target_os = "linux")]
-mod direct {
+pub(crate) mod direct {
     //! The writer's second descriptor, with `O_DIRECT`, and its alignment (`STATX_DIOALIGN`).
 
     use std::fs::File;
@@ -816,7 +816,7 @@ mod direct {
     /// The direct descriptor of the writer at `path`, or none where the filesystem takes no
     /// direct I/O: every request then goes through the page cache. The alignment is `inherit`
     /// where given, and otherwise the one `statx` reports.
-    pub(super) fn open(path: &Path, inherit: Option<Align>) -> Result<Option<(File, Align)>> {
+    pub(crate) fn open(path: &Path, inherit: Option<Align>) -> Result<Option<(File, Align)>> {
         let fd = match rustix::fs::open(
             path,
             OFlags::RDWR | OFlags::DIRECT | OFlags::CLOEXEC,
@@ -856,7 +856,7 @@ mod direct {
 }
 
 #[cfg(not(target_os = "linux"))]
-mod direct {
+pub(crate) mod direct {
     //! No `O_DIRECT` here: the payload goes through the page cache.
 
     use std::fs::File;
@@ -865,7 +865,7 @@ mod direct {
     use super::Align;
     use super::error::Result;
 
-    pub(super) fn open(_path: &Path, _inherit: Option<Align>) -> Result<Option<(File, Align)>> {
+    pub(crate) fn open(_path: &Path, _inherit: Option<Align>) -> Result<Option<(File, Align)>> {
         Ok(None)
     }
 }
