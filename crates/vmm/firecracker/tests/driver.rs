@@ -1172,6 +1172,96 @@ fn a_held_checkpoint_stays_paused_and_runs_again() {
     assert!(!dir.join(STATE_FILE).exists());
 }
 
+/// A node whose VMMs write their captures through the page cache.
+fn node_buffered() -> Node {
+    node_configured(features(), |settings, _| {
+        settings.capture_writes = CaptureWrites::Buffered;
+    })
+}
+
+/// The limit of the VMM's memory that the node wrote at its start, and forgets what it was asked.
+fn limit_of_the_start(node: &Node) -> u64 {
+    let calls = std::mem::take(&mut *node.host.calls.lock());
+    let mut limits = calls.iter().filter_map(|call| match call {
+        HostCall::MemoryMax(bytes) => Some(*bytes),
+        _ => None,
+    });
+    limits.next_back().unwrap()
+}
+
+/// The kernel ends a VMM whose limit comes down over pages it cannot take back, and a page that a
+/// capture left dirty is one.
+#[test]
+fn a_capture_through_the_page_cache_is_on_the_disk_before_its_limit_comes_down() {
+    let node = node_buffered();
+    let vm = node.create(&node.description()).unwrap();
+    let limit = limit_of_the_start(&node);
+    let raised = limit + node.description().memory_bytes();
+    let dir = node.checkpoint_dir("buffered");
+    let taken = |dir: &Path| {
+        node.driver
+            .snapshot(op(), &vm, capture(dir, MemoryForm::Diff))
+            .unwrap();
+        fs::metadata(dir.join(MEMORY_FILE)).unwrap().ino()
+    };
+    let inode = taken(&dir);
+    let written = |inode| HostCall::WriteBack {
+        inode,
+        running: true,
+    };
+    let limits = |bytes| HostCall::MemoryMax(bytes);
+    assert_eq!(
+        node.host.calls(),
+        [limits(raised), written(inode), limits(limit)]
+    );
+    // A disk that refuses the write leaves the limit up: the next capture takes both files down.
+    node.host.calls.lock().clear();
+    node.host.fail_write_back.store(true, Ordering::Relaxed);
+    let refused = taken(&node.checkpoint_dir("refused"));
+    assert_eq!(node.host.calls(), [limits(raised), written(refused)]);
+    node.host.calls.lock().clear();
+    node.host.fail_write_back.store(false, Ordering::Relaxed);
+    let next = taken(&node.checkpoint_dir("next"));
+    assert_eq!(
+        node.host.calls(),
+        [
+            limits(raised),
+            written(refused),
+            written(next),
+            limits(limit)
+        ]
+    );
+}
+
+#[test]
+fn a_guest_held_by_a_buffered_capture_waits_for_no_disk_until_it_runs_again() {
+    let node = node_buffered();
+    let vm = node.create(&node.description()).unwrap();
+    let limit = limit_of_the_start(&node);
+    let raised = limit + node.description().memory_bytes();
+    let staged = node.checkpoint_dir(".placed.tmp");
+    let mut held = node
+        .driver
+        .checkpoint_held(op(), &vm, capture(&staged, MemoryForm::Diff))
+        .unwrap();
+    assert_eq!(node.host.calls(), [HostCall::MemoryMax(raised)]);
+    let inode = fs::metadata(staged.join(MEMORY_FILE)).unwrap().ino();
+    // The node places a held capture under its final name before the guest runs again.
+    let placed = staged.with_file_name("placed");
+    fs::rename(&staged, &placed).unwrap();
+    held.dir = placed;
+    node.driver.resume_held(op(), &vm, &held).unwrap();
+    let calls = node.host.calls();
+    let given_back = [
+        HostCall::WriteBack {
+            inode,
+            running: true,
+        },
+        HostCall::MemoryMax(limit),
+    ];
+    assert_eq!(calls.last_chunk(), Some(&given_back), "{calls:?}");
+}
+
 /// A booted guest's first capture is an image of every page it wrote, and the guest run again
 /// after it has them all as written pages once more: its next capture is an image again, not a
 /// refusal that leaves the sandbox unable to be captured for the rest of its run.

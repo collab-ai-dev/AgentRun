@@ -1,4 +1,4 @@
-//! The start of a file's write-back, with nothing waited for.
+//! A file's write-back: its start, with nothing waited for, and the whole of it.
 
 use std::os::fd::AsFd;
 
@@ -16,9 +16,16 @@ pub fn begin_write_back(file: &impl AsFd) -> Result<bool> {
     platform::begin_write_back(file)
 }
 
+/// Writes every page of `file` that is dirty in the page cache to the disk and waits for them, so
+/// that the kernel can take the pages back. It is no sync: neither the file's length and extents
+/// nor the disk's own cache are made durable. Elsewhere than on Linux it does nothing.
+pub fn write_back(file: &impl AsFd) -> Result<()> {
+    platform::write_back(file)
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
 
     use rustix::io::Errno;
     use rustix::ioctl::{NoArg, Opcode, opcode};
@@ -43,6 +50,22 @@ mod platform {
             }),
         }
     }
+
+    #[allow(unsafe_code)]
+    pub(super) fn write_back(file: &impl AsFd) -> Result<()> {
+        const WHOLE: libc::c_uint = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+            | libc::SYNC_FILE_RANGE_WRITE
+            | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        // SAFETY: the call takes a descriptor that is open for as long as `file` is borrowed, and
+        // no pointer.
+        let done = unsafe { libc::sync_file_range(file.as_fd().as_raw_fd(), 0, 0, WHOLE) };
+        match done {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()).context(IoSnafu {
+                op: "sync_file_range",
+            }),
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -53,6 +76,10 @@ mod platform {
 
     pub(super) fn begin_write_back(_file: &impl AsFd) -> Result<bool> {
         Ok(false)
+    }
+
+    pub(super) fn write_back(_file: &impl AsFd) -> Result<()> {
+        Ok(())
     }
 }
 

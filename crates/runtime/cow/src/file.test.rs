@@ -60,6 +60,34 @@ fn a_new_delta_has_its_header_and_exact_sparse_length() {
 }
 
 #[test]
+fn a_delta_made_uncached_is_the_same_file_with_nothing_of_it_in_the_page_cache() {
+    let dir = crate::testkit::extent_dir();
+    let header = header(1 << 20);
+    let (cached, uncached) = (dir.path().join("a.cow"), dir.path().join("b.cow"));
+    create_delta(&cached, &header).unwrap();
+    let file = create_uncached_delta(&uncached, &header).unwrap();
+    // Linux only: a read that may not wait for the disk finds no page. It comes first, since any
+    // other read leaves one.
+    #[cfg(target_os = "linux")]
+    {
+        let mut bytes = [0u8; 512];
+        let read = rustix::io::preadv2(
+            &file,
+            &mut [std::io::IoSliceMut::new(&mut bytes)],
+            0,
+            rustix::io::ReadWriteFlags::NOWAIT,
+        );
+        assert_eq!(read, Err(rustix::io::Errno::AGAIN));
+    }
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read(&uncached).unwrap(),
+        std::fs::read(&cached).unwrap()
+    );
+    assert!(create_uncached_delta(&uncached, &header).is_err());
+}
+
+#[test]
 fn a_writer_map_rebuilds_from_its_allocation_and_recorded_zeros() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("w.cow");

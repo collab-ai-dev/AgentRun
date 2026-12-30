@@ -85,6 +85,9 @@ pub(crate) struct VmState {
     pub phase: Phase,
     /// The leaf's `memory.max` as last written.
     pub memory_max_bytes: u64,
+    /// The limit stands above that, raised for captures that wrote these files through the page
+    /// cache.
+    pub raised_for: Option<Vec<Arc<File>>>,
     pub rounds: Rounds,
     pub held: Option<HeldCapture>,
     /// Whether a capture ran since the guest booted or was restored.

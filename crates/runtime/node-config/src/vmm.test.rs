@@ -50,6 +50,22 @@ fn the_backend_is_required() {
 }
 
 #[test]
+fn a_capture_through_the_page_cache_is_refused_where_the_vmm_writes_none() {
+    let buffered = |backend| VmmSettings {
+        backend: Some(backend),
+        capture_writes: CaptureWrites::Buffered,
+        ..VmmSettings::default()
+    };
+    let refused = |backend| {
+        let keys = keys(&buffered(backend));
+        keys.iter().any(|key| key == "vmm.capture_writes")
+    };
+    assert!(refused(Backend::CloudHv));
+    assert!(!refused(Backend::Firecracker));
+    assert!(!refused(Backend::Simulated));
+}
+
+#[test]
 fn a_real_backend_names_its_binary_and_kernel() {
     let firecracker = VmmSettings {
         backend: Some(Backend::Firecracker),

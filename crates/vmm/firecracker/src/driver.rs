@@ -612,6 +612,7 @@ impl FirecrackerDriver {
                 manifest,
                 phase: Phase::Restored,
                 memory_max_bytes,
+                raised_for: None,
                 rounds: Rounds::default(),
                 held: None,
                 captured: false,
@@ -2074,6 +2075,7 @@ impl Driver for FirecrackerDriver {
                 manifest,
                 phase: Phase::Running,
                 memory_max_bytes,
+                raised_for: None,
                 rounds: Rounds {
                     taken: u32::try_from(journal.len()).unwrap_or(u32::MAX),
                     journal,

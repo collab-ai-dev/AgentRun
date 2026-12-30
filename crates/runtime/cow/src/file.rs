@@ -278,6 +278,45 @@ pub fn load_sealed_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Re
 /// Creates a new delta at `path` (mode 0600; the call fails if the name exists): its header,
 /// then its exact length, sparse.
 pub fn create_delta(path: &Path, header: &DeltaHeader) -> Result<File> {
+    create_with(path, header, |file, bytes| {
+        let io = PositionalIo::new(file.try_clone().context(IoSnafu {
+            op: "dup the delta",
+        })?);
+        write_full(&io, bytes, 0, "write the delta header")
+    })
+}
+
+/// [`create_delta`] that leaves no page of the file in the page cache, where the filesystem takes
+/// direct I/O: the kernel has the cgroup that first makes a page of a file dirty write the whole
+/// file back, and that is to be the one of whoever writes the payload.
+pub fn create_uncached_delta(path: &Path, header: &DeltaHeader) -> Result<File> {
+    create_with(path, header, |file, bytes| {
+        let direct = crate::engine::direct::open(path, None)?;
+        let io = PositionalIo::new(match direct {
+            Some((direct, _)) => direct,
+            None => file.try_clone().context(IoSnafu {
+                op: "dup the delta",
+            })?,
+        });
+        let mut room = vec![0u8; 2 * BLOCK as usize];
+        let from = room.as_ptr().align_offset(BLOCK as usize);
+        let aligned = room.get_mut(from..from.saturating_add(bytes.len()));
+        let bytes = match aligned {
+            Some(aligned) => {
+                aligned.copy_from_slice(bytes);
+                &*aligned
+            }
+            None => bytes,
+        };
+        write_full(&io, bytes, 0, "write the delta header past the page cache")
+    })
+}
+
+fn create_with(
+    path: &Path,
+    header: &DeltaHeader,
+    write: impl FnOnce(&File, &[u8]) -> Result<()>,
+) -> Result<File> {
     let bytes = header.encode().context(FormatSnafu)?;
     let file = File::options()
         .read(true)
@@ -290,10 +329,7 @@ pub fn create_delta(path: &Path, header: &DeltaHeader) -> Result<File> {
             path,
         })?;
     let result = (|| {
-        let io = PositionalIo::new(file.try_clone().context(IoSnafu {
-            op: "dup the delta",
-        })?);
-        write_full(&io, &bytes[..], 0, "write the delta header")?;
+        write(&file, &bytes[..])?;
         file.set_len(header.file_length()).context(IoSnafu {
             op: "set the delta's length",
         })

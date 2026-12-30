@@ -470,6 +470,20 @@ impl FirecrackerDriver {
                         "the memory writer is sealed or smaller than the guest's memory",
                     ));
                 }
+                if self.config.capture_writes == CaptureWrites::Buffered
+                    && let (Some(dir), Some(name)) = (writer.parent(), writer.file_name())
+                {
+                    agentrun_chains::make_uncached(dir, &name.to_string_lossy()).map_err(
+                        |error| {
+                            chain_error(
+                                operation,
+                                Disposition::NotApplied,
+                                "make the memory writer anew",
+                                error,
+                            )
+                        },
+                    )?;
+                }
                 Ok(MemoryTarget {
                     vmm_path: writer.to_string_lossy().into_owned(),
                     file: writer,
@@ -535,8 +549,54 @@ impl FirecrackerDriver {
         request: &CaptureRequest<'_>,
         form: CaptureForm,
     ) -> Result<Capture> {
-        let operation = form.operation();
+        let captured = self.capture_as(op, inner, &mut inner.state.lock(), request, form);
+        // A guest that stays stopped waits for no write-back: its limit comes down once it runs
+        // again, or goes with its VMM.
+        if form == CaptureForm::Resumes || captured.is_err() {
+            self.give_back_limit(inner);
+        }
+        captured
+    }
+
+    /// Gives the VMM's memory limit back after a capture that wrote through the page cache. The
+    /// file goes to the disk first: the kernel takes no dirty page back, and a limit that comes
+    /// down over them ends the VMM. One that cannot be written back leaves the limit where it is,
+    /// for the end of the next capture. The disk is waited for with the VM's lock let go.
+    fn give_back_limit(&self, inner: &VmInner) {
+        let Some(files) = inner.state.lock().raised_for.clone() else {
+            return;
+        };
+        let written = files.iter().try_for_each(|file| self.host.write_back(file));
         let mut state = inner.state.lock();
+        // Each capture that raises the limit adds its file: one that came since gives it back.
+        let raised_again = |now: &Vec<Arc<File>>| now.len() != files.len();
+        if state.raised_for.as_ref().is_none_or(raised_again) {
+            return;
+        }
+        let lowered = written.and_then(|()| {
+            self.host.set_memory_max(
+                &inner.leaf,
+                inner.memory_max.as_ref(),
+                state.memory_max_bytes,
+            )
+        });
+        match lowered {
+            Ok(()) => state.raised_for = None,
+            Err(error) => {
+                tracing::warn!(backend_id = %inner.backend_id, %error, "memory.max was not given back after a capture");
+            }
+        }
+    }
+
+    fn capture_as(
+        &self,
+        op: OperationId,
+        inner: &Arc<VmInner>,
+        state: &mut VmState,
+        request: &CaptureRequest<'_>,
+        form: CaptureForm,
+    ) -> Result<Capture> {
+        let operation = form.operation();
         if inner.process.exit().status().is_some() {
             return Err(DriverError::failed(
                 operation,
@@ -560,7 +620,7 @@ impl FirecrackerDriver {
         let staging = staging_dir(inner.delta_dir.as_deref(), request.dir, operation)?;
         self.settle_drives(inner, &state.manifest.spec, operation)?;
         if state.rounds.unsettled {
-            self.settle_rounds(inner, &mut state, operation)?;
+            self.settle_rounds(inner, state, operation)?;
         }
         let description = state.manifest.spec.clone();
         self.ready_chains(inner, &description, form, operation)?;
@@ -574,7 +634,7 @@ impl FirecrackerDriver {
         } else {
             request.memory
         };
-        let target = self.memory_target(&state, request, memory, &staging, image, operation)?;
+        let target = self.memory_target(state, request, memory, &staging, image, operation)?;
         // The rounds the capture stands on: the stop's own harvest is not one of them.
         let rounds_taken = state.rounds.taken;
         // The files the VMM writes: made empty in the checkpoint for its account, and linked
@@ -630,11 +690,20 @@ impl FirecrackerDriver {
             error
         };
         if form != CaptureForm::Held && !state.rounds.journal.is_empty() {
-            self.give_back_journal(inner, &mut state, operation)
+            self.give_back_journal(inner, state, operation)
                 .map_err(fail_before_pause)?;
         }
         let buffered = self.config.capture_writes == CaptureWrites::Buffered;
         if buffered {
+            // Kept open: the node may move a held capture before its guest runs again.
+            let written = File::open(&target.file).map_err(|error| {
+                fail_before_pause(host_error(
+                    operation,
+                    Disposition::NotApplied,
+                    "open the memory file",
+                    error,
+                ))
+            })?;
             let raised = state
                 .memory_max_bytes
                 .saturating_add(description.memory_bytes());
@@ -648,20 +717,10 @@ impl FirecrackerDriver {
                         error,
                     ))
                 })?;
+            let raised_for = state.raised_for.get_or_insert_default();
+            raised_for.push(Arc::new(written));
         }
-        let restore_limit = |driver: &FirecrackerDriver, state: &VmState| {
-            if buffered
-                && let Err(error) = driver.host.set_memory_max(
-                    &inner.leaf,
-                    inner.memory_max.as_ref(),
-                    state.memory_max_bytes,
-                )
-            {
-                tracing::warn!(backend_id = %inner.backend_id, %error, "memory.max was not given back after a capture");
-            }
-        };
         if was_running && let Err(error) = self.pause(inner, operation) {
-            restore_limit(self, &state);
             cleanup();
             let _ = delete_checkpoint(request.dir);
             return Err(error);
@@ -669,9 +728,8 @@ impl FirecrackerDriver {
         // Past the pause: every failure resumes the guest where it ran.
         if form == CaptureForm::Held
             && state.rounds.taken > 0
-            && let Err(error) = self.harvest_into(inner, &mut state, &target)
+            && let Err(error) = self.harvest_into(inner, state, &target)
         {
-            restore_limit(self, &state);
             cleanup();
             let _ = delete_checkpoint(request.dir);
             return Err(self.after_failed_capture(
@@ -714,17 +772,9 @@ impl FirecrackerDriver {
                     .api()
                     .call(&ApiCall::GetInstanceInfo, &[], DRIVE_SERVED_BOUND)
                     .is_ok();
-            restore_limit(self, &state);
             cleanup();
             if ended {
-                return Err(self.undo_failed(
-                    inner,
-                    &mut state,
-                    &taken,
-                    was_running,
-                    operation,
-                    error,
-                ));
+                return Err(self.undo_failed(inner, state, &taken, was_running, operation, error));
             }
             if lost {
                 let disposition = if inner.process.exit().status().is_some() {
@@ -746,7 +796,7 @@ impl FirecrackerDriver {
         cleanup();
         let _ = self.host.give(&state_file, None);
         let _ = self.host.give(&target.file, None);
-        let discarded = self.given_back(inner, &state, &target, image);
+        let discarded = self.given_back(inner, state, &target, image);
         // The disks, inside the same pause.
         let drives = delta_drives(inner, &description);
         let mut disks = Vec::new();
@@ -792,7 +842,6 @@ impl FirecrackerDriver {
             let sealed_name = match result {
                 Ok(name) => name,
                 Err(error) => {
-                    restore_limit(self, &state);
                     let error = snafu::IntoError::into_error(
                         crate::error::ChainSnafu {
                             what: format!("seal drive {}", drive.slot.index),
@@ -801,7 +850,7 @@ impl FirecrackerDriver {
                     );
                     return Err(self.undo_failed(
                         inner,
-                        &mut state,
+                        state,
                         &taken,
                         was_running,
                         operation,
@@ -849,7 +898,7 @@ impl FirecrackerDriver {
         if form == CaptureForm::Resumes
             && state.manifest.written_pages == Some(WrittenPages::Pagemap)
             && self
-                .update_manifest(inner, &mut state, |m| {
+                .update_manifest(inner, state, |m| {
                     m.written_pages = Some(WrittenPages::DirtyLog)
                 })
                 .is_ok()
@@ -860,7 +909,7 @@ impl FirecrackerDriver {
             if let Err(error) = inner.api().call(&switch, &[], self.config.timeouts.control) {
                 tracing::warn!(backend_id = %inner.backend_id, %error, "the dirty log did not start; the VM stays on pagemap");
                 if error.answered() {
-                    let _ = self.update_manifest(inner, &mut state, |m| {
+                    let _ = self.update_manifest(inner, state, |m| {
                         m.written_pages = Some(WrittenPages::Pagemap)
                     });
                 }
@@ -875,7 +924,6 @@ impl FirecrackerDriver {
                 )
             })?;
         }
-        restore_limit(self, &state);
         let scratch = description
             .layout()
             .drives()
@@ -889,7 +937,7 @@ impl FirecrackerDriver {
             Err(error) => {
                 return Err(self.undo_failed(
                     inner,
-                    &mut state,
+                    state,
                     &taken,
                     was_running && !form.guest_runs_after(),
                     operation,
@@ -936,7 +984,7 @@ impl FirecrackerDriver {
         if let Err(error) = manifest.write(request.dir) {
             return Err(self.undo_failed(
                 inner,
-                &mut state,
+                state,
                 &taken,
                 was_running && !form.guest_runs_after(),
                 operation,
@@ -952,7 +1000,7 @@ impl FirecrackerDriver {
         }
         if target.form == ManifestForm::Image {
             let base = HostPath::from_path(&target.file).ok();
-            let _ = self.update_manifest(inner, &mut state, |m| {
+            let _ = self.update_manifest(inner, state, |m| {
                 m.memory = MemoryState::Booted { base, top: None }
             });
         }
@@ -1296,6 +1344,8 @@ impl FirecrackerDriver {
         self.resume(inner, operation)?;
         state.phase = Phase::Running;
         state.held = None;
+        drop(state);
+        self.give_back_limit(inner);
         if let Err(error) = delete_checkpoint(&held.dir) {
             tracing::warn!(dir = %held.dir.display(), %error, "a held capture's files were not removed");
         }
@@ -1317,14 +1367,6 @@ impl FirecrackerDriver {
         }
         let description = state.manifest.spec.clone();
         self.settle_drives(inner, &description, operation)?;
-        // The capture may have raised the limit for its buffered writes.
-        if let Err(error) = self.host.set_memory_max(
-            &inner.leaf,
-            inner.memory_max.as_ref(),
-            state.memory_max_bytes,
-        ) {
-            tracing::warn!(backend_id = %inner.backend_id, %error, "memory.max was not given back after a capture");
-        }
         let (memory, memory_offset) = stopped_memory(&description, dir).map_err(|error| {
             chain_error(
                 operation,
@@ -1334,6 +1376,9 @@ impl FirecrackerDriver {
             )
         })?;
         self.take_back_lent(inner, memory.as_deref());
+        // The capture may have raised the limit for its buffered writes.
+        let written = memory.as_deref().and_then(|file| File::open(file).ok());
+        state.raised_for = Some(written.into_iter().map(Arc::new).collect());
         // A first capture records its image as what the guest's memory stands on.
         let stood_on = match &state.manifest.memory {
             MemoryState::Booted {
@@ -1353,6 +1398,8 @@ impl FirecrackerDriver {
             self.resume(inner, operation)?;
             state.phase = Phase::Running;
         }
+        drop(state);
+        self.give_back_limit(inner);
         if let Err(error) = delete_checkpoint(dir) {
             tracing::warn!(dir = %dir.display(), %error, "the files of a capture that was cut short were not removed");
         }

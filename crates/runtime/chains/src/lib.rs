@@ -66,7 +66,7 @@ pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};
 pub use root::{DataDirectory, DeltaRoot, VmDir};
 pub use shards::{Shards, Tie, Unplaced};
-pub use writer::{Writer, WriterOptions};
+pub use writer::{Writer, WriterOptions, make_uncached};
 
 #[cfg(test)]
 #[path = "testing.test.rs"]

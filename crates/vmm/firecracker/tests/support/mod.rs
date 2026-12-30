@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{IoSliceMut, Write};
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -645,8 +645,17 @@ impl VmmProcess for FakeProcess {
 /// One thing the fake host was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCall {
-    Launch { taps: usize, resizable: bool },
+    Launch {
+        taps: usize,
+        resizable: bool,
+    },
     MemoryMax(u64),
+    /// A file, by its inode, whose dirty pages were written to the disk, and whether every guest
+    /// ran then.
+    WriteBack {
+        inode: u64,
+        running: bool,
+    },
     VcpuCap(u32),
     Share(CpuShare),
     Retire,
@@ -664,6 +673,7 @@ pub struct FakeHost {
     pub survive_kill: Arc<AtomicBool>,
     pub fail_launch: AtomicBool,
     pub fail_memory_max: AtomicBool,
+    pub fail_write_back: AtomicBool,
     pub fail_vcpu_cap: AtomicBool,
     /// Faults each next launched VMM starts with.
     pub armed: Mutex<Vec<(String, Behavior, usize)>>,
@@ -720,6 +730,7 @@ impl FakeHost {
             survive_kill: Arc::new(AtomicBool::new(false)),
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
+            fail_write_back: AtomicBool::new(false),
             fail_vcpu_cap: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
@@ -762,6 +773,7 @@ impl FakeHost {
             survive_kill: Arc::clone(&other.survive_kill),
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
+            fail_write_back: AtomicBool::new(false),
             fail_vcpu_cap: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
@@ -857,6 +869,21 @@ impl VmmHost for FakeHost {
             return Err(std::io::Error::other("memory.max refused"));
         }
         self.calls.lock().push(HostCall::MemoryMax(bytes));
+        Ok(())
+    }
+
+    fn write_back(&self, file: &File) -> std::io::Result<()> {
+        let inode = file.metadata()?.ino();
+        let vmms: Vec<_> = self.processes.lock().values().cloned().collect();
+        let running = vmms
+            .iter()
+            .all(|process| process.vmm.vm_state() == "Running");
+        self.calls
+            .lock()
+            .push(HostCall::WriteBack { inode, running });
+        if self.fail_write_back.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("the disk refused a write"));
+        }
         Ok(())
     }
 

@@ -122,6 +122,11 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// Writes the leaf's `memory.max`, through `file` where the host opened one.
     fn set_memory_max(&self, leaf: &CgroupLeaf, file: Option<&File>, bytes: u64) -> io::Result<()>;
 
+    /// Puts what the page cache holds of `file` alone on the disk, and waits for it.
+    fn write_back(&self, file: &File) -> io::Result<()> {
+        agentrun_block_sys::write_back(file).map_err(io::Error::other)
+    }
+
     /// The leaf's `memory.current`.
     fn memory_current(&self, leaf: &CgroupLeaf) -> io::Result<u64>;
 

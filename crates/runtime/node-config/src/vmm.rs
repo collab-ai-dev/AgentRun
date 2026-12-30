@@ -581,6 +581,12 @@ impl VmmSettings {
         self.cloud_hv.account().check("cloud_hv", check);
         let firecracker = matches!(backend, Backend::Firecracker);
         let cloud_hv = matches!(backend, Backend::CloudHv);
+        if cloud_hv && self.capture_writes == CaptureWrites::Buffered {
+            check.fail(
+                "vmm.capture_writes",
+                "the Cloud Hypervisor adapter writes its captures by direct I/O alone",
+            );
+        }
         // A UEFI runtime boots firmware, not the node's kernel.
         let uefi = self.cloud_hv.runtime.is_uefi();
         for (needed, key, path) in [

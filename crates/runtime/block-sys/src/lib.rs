@@ -7,6 +7,7 @@
 //! - [`FileMapping`]: the extents of a file (`FS_IOC_FIEMAP`), which tell a written extent from
 //!   an allocated one that was never written.
 //! - [`begin_write_back`]: the start of a file's write-back, which waits for nothing.
+//! - [`write_back`]: a file's write-back to its end, so that the kernel can take its pages back.
 //! - [`ExtentCopy`]: the copy of a file by its data extents through a buffer, never by sharing
 //!   extents.
 //!
@@ -31,4 +32,4 @@ pub use device::{BlockIdentity, DeviceSize, ExpectedDevice};
 pub use error::{BlockError, Result};
 pub use extents::DataExtents;
 pub use mapping::{Extent, FileMapping};
-pub use write_back::begin_write_back;
+pub use write_back::{begin_write_back, write_back};

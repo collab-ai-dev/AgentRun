@@ -6,13 +6,16 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agentrun_block_sys::DataExtents;
 use agentrun_cow::PositionalIo;
-use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
-use agentrun_cow::file::{create_delta, lock_exclusive, seal_file, unseal_file};
+use agentrun_cow::delta::{DeltaHeader, FlushPolicy, HEADER, ParentKind, PartKind, PayloadCache};
+use agentrun_cow::file::{
+    create_delta, create_uncached_delta, lock_exclusive, seal_file, unseal_file,
+};
 use snafu::{ResultExt, ensure};
 
 use crate::chain::header_of;
-use crate::error::{DeltaSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::error::{CopySnafu, DeltaSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::names::check_name;
 
 /// How long the node waits for a writer's lock before it seals or folds a writer no engine
@@ -144,6 +147,33 @@ impl Writer {
             },
         )
     }
+}
+
+/// Makes the empty writer `name` of `dir` anew with no page of it in the page cache, in its place.
+/// A process of another cgroup is to write it through the page cache, and its cgroup is to write
+/// the file back too: the kernel gives that to the one that first makes a page dirty. Nobody has
+/// the writer open. Answers whether it was made anew; one that is sealed or holds data stays.
+pub fn make_uncached(dir: &Path, name: &str) -> Result<bool> {
+    check_name(name)?;
+    let path = dir.join(name);
+    let header = header_of(&path)?;
+    let file = File::open(&path).context(IoSnafu {
+        op: "open a writer",
+        path: &path,
+    })?;
+    let mut data = DataExtents::new(&file, HEADER..header.file_length());
+    if header.sealed || data.next().transpose().context(CopySnafu)?.is_some() {
+        return Ok(false);
+    }
+    let anew = dir.join(format!("{name}.anew"));
+    // One that a crash left.
+    let _ = std::fs::remove_file(&anew);
+    create_uncached_delta(&anew, &header).context(DeltaSnafu)?;
+    std::fs::rename(&anew, &path).context(IoSnafu {
+        op: "put a writer in its place",
+        path: &path,
+    })?;
+    Ok(true)
 }
 
 /// Stands an empty writer over the parent of the sealed writer `name` in `dir`, in its place:
