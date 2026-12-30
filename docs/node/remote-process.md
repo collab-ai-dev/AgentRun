@@ -258,7 +258,10 @@ process measures every hydration directory and every device-base directory each
 the same way, and a new device base goes to the delta root its key ranks first by the same rule.
 
 5. It checks each 16 KiB chunk it reads back from the sparse cache against its CRC32C; the whole
-object against its digest only where `hydration.verify_digest` is set.
+object against its digest only where `hydration.verify_digest` is set. The cache keeps no checksum for an object whose format
+checks itself, and after a power loss a record can stand over a chunk of zeros. So a copy of such an object is checked before
+it goes in place, each frame once against its own checksum and decoding none; what fails is withdrawn, fetched again and
+written over, at most 3 times. A copy that stays damaged is cut and the pass fails. A restore's fetch of whole files does the same.
 **A pass's protocol**: it gathers the object's missing chunks into its sparse entry (at most 3 rounds) and copies the
 entry's data file to staging. The staging name is held under an exclusive lock, which is the cross-process "busy"
 answer, and a busy pass fetches nothing. The root is claimed for the host's incarnation, so a file of the right size

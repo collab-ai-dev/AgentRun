@@ -108,6 +108,8 @@ pub struct Flight {
     guests: AtomicUsize,
     /// A window asked ahead of a stream, by the stream's window size in chunks.
     ahead: Option<u64>,
+    /// The broker whose sources fetch it.
+    owner: u64,
     /// The window budget this flight holds while on the wire.
     budget: Mutex<Option<RoomGuard>>,
 }
@@ -147,8 +149,20 @@ impl Flight {
             demand: AtomicBool::new(demand),
             guests: AtomicUsize::new(0),
             ahead,
+            owner: 0,
             budget: Mutex::new(None),
         }
+    }
+
+    /// The same flight, fetched by the broker `owner`.
+    pub(crate) fn owned_by(mut self, owner: u64) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    /// The broker whose sources fetch it.
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner
     }
 
     /// The same flight, its response buffers counted in `metrics` rather than the process's
@@ -159,7 +173,7 @@ impl Flight {
         self
     }
 
-    /// The flight's ID, unique in its broker.
+    /// The flight's ID, unique in its engine.
     pub fn id(&self) -> u64 {
         self.id
     }

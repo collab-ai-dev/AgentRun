@@ -86,6 +86,15 @@ A read that the node answers by itself reads the extent as asked, not whole chun
 | The sparse cache, for a self-checked format | One read of the extent, after the span's records unless the process knows every chunk is present (one bit per chunk per open entry: 8 KiB per GiB of an open object) |
 | The sparse cache, any other object | One read of the records and one per run of present chunks, each checked against its CRC32C |
 
+**Which objects check themselves** the process finds by itself, when it opens a layer: a ZFile that is its whole object, whose
+two records and jump table carry a CRC32C, whose every block carries one, and which has no byte between them. The opener marks
+the object for every backing, fill and playback of the process, for as long as any of them reads it; what they fetch from then
+on is recorded as `FMTC`, with no checksum computed. The mark never comes from a request. Records written before it stay `CHNK`
+and are read like the others. Records or a jump table that the opener refuses are withdrawn and read again once.
+
+**A layer reader** asks for the touching frames of a read's blocks as one extent of at most 4 MiB, without the blocks that the
+decoded cache keeps. A frame that fails its checksum is withdrawn and fetched again alone.
+
 A local read runs on the asking thread with `RWF_NOWAIT`. Where the kernel would wait (a dropped page,
 a write on a filesystem that serializes them), the read moves to a blocking thread, at most
 `remote.waiting_read_threads` (64) at once; the rest queue as tasks and hold no thread. Every broker
@@ -133,7 +142,10 @@ bandwidth uses the second.
 ## A chunk crosses once
 
 1. A read joins a fetch already in flight for its chunks: each object keeps one table of its flights,
-one entry per run, found from any chunk of it.
+one entry per run, found from any chunk of it. The table is the remote process's, by the object's name and size: every backing,
+fill and playback that reads the object shares it, with the object's streams and its readahead triggers (as many of each as its
+readers need, up to 16 readers). What belongs to one backing stays with it: its sources, credentials and peers, its counts, its
+place in the scheduler and its first window. A fetch outlives the backing that began it, so whoever joined it gets its bytes.
 
 2. A fetch stays in flight until its run is in the sparse cache; a read that arrives meanwhile takes the
 delivered bytes from the flight. A run's bytes are published in order and only grow (a retry extends only past what earlier
@@ -144,12 +156,18 @@ distinct checkpoints p50 663/648 against 821/1,024 ms; handing parts to backgrou
 (M-343). A guest's run whose write found the write-behind room full is not
 written, and its flight goes at once.
 
-3. A read takes the object's count of released flights before it looks in the cache; when the count
-changed before it claims a run, it looks again before it fetches.
+3. A read takes the object's count of released flights before it looks in the cache; when a flight that met its run
+left the table before it claims the run, it looks again before it fetches. The table remembers the runs of the last 64 flights
+that left; past them the read looks again.
 
 4. A read whose bytes failed their format's check **withdraws** the span: a flight whose write has not
 begun leaves the table and its run is never written; one whose write runs is waited for; the chunks
 are withdrawn from the cache before and after that wait.
+
+5. **A read never fails with another backing's sources.** Where a flight of another backing fails (a refused credential, a
+missing copy), the read looks again and claims what it still lacks from its own sources, inside its own deadline. Where such a
+flight brings no byte for the 5 s of one attempt, a guest that waits on it withdraws it and fetches the run itself;
+the other backing's readers then join that fetch.
 
 **Response pieces.** The HTTP transport copies each response frame into fixed pieces of
 `remote.response_piece_mib` (1, 2 or 4; 2), made as the body reaches them, taken from a piece pool and

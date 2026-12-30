@@ -647,3 +647,105 @@ async fn a_fill_takes_the_extents_the_sparse_cache_holds_and_fetches_the_rest() 
     );
     assert_eq!(broker.stats().cache_hit_chunks, object.chunks());
 }
+
+/// A compressed layer whose every byte carries a checksum of its format.
+fn compressed_layer() -> Vec<u8> {
+    use agentrun_layer_codec::{LayerEncoder, ZFileEncoder};
+    let mut layer = LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let noise: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    layer.data(0, &noise).unwrap();
+    let mut packed = ZFileEncoder::new(Vec::new(), 16_384).unwrap();
+    packed.push(&layer.finish().unwrap().0).unwrap();
+    packed.finish().unwrap().0
+}
+
+/// Writes zeros over each of `chunks` in `bytes`' cache entry, as a power loss leaves a chunk
+/// whose record was written and whose bytes were not.
+fn lose_chunks(root: &std::path::Path, bytes: &[u8], chunks: &[u64]) {
+    let entry = SparseCache::new(&root.join("sparse"))
+        .unwrap()
+        .entry_dir(&content(bytes));
+    let data = std::fs::OpenOptions::new()
+        .write(true)
+        .open(entry.join("data"))
+        .unwrap();
+    for &chunk in chunks {
+        let length = (bytes.len() as u64 - chunk * CHUNK).min(CHUNK) as usize;
+        std::os::unix::fs::FileExt::write_all_at(&data, &vec![0u8; length], chunk * CHUNK).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_finds_the_lost_chunks_that_only_the_object_s_format_can_tell() {
+    use agentrun_artifact_format::ChunkRecord;
+    use agentrun_remote_reads::ReadKind;
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = compressed_layer();
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let filling = fills(dir.path(), Arc::clone(&source), false);
+    let (cache, broker) = cache_and_broker(&filling);
+    let object = ObjectRef::new(content(&bytes), bytes.len() as u64);
+    // Its opener finds that it checks itself: what is fetched of it has no checksum of its own.
+    let opened = broker.byte_source(object, ReadKind::Guest);
+    let layer =
+        tokio::task::spawn_blocking(move || agentrun_layer_codec::OpenLayer::open(opened)).await;
+    assert!(layer.unwrap().unwrap().zfile().unwrap().checks_itself());
+    let (chunks, size) = (object.chunks(), bytes.len() as u64);
+    // The first read of a chunk came before its opener could tell.
+    broker.withdraw(&object, 0, size).await.unwrap();
+    broker
+        .warm_as(&object, 0, size, ReadKind::Fill)
+        .await
+        .unwrap();
+    let records = cache.records(&object, 0..chunks).unwrap();
+    assert!(
+        records
+            .iter()
+            .all(|record| *record == ChunkRecord::FormatChecked)
+    );
+
+    // The records' chunk, some of the blocks and the end with the jump table and the trailer,
+    // in the process that opened it and in one that starts after it.
+    let lost = [0, 5, 6, 90, chunks - 1];
+    for restarted in [false, true] {
+        lose_chunks(dir.path(), &bytes, &lost);
+        let filling = if restarted {
+            fills(dir.path(), Arc::clone(&source), false)
+        } else {
+            Arc::clone(&filling)
+        };
+        let key = format!("rootfs-lost-{restarted}");
+        let job = job(&key, JobKind::Rootfs, vec![object_of(&bytes, Vec::new())]);
+        let outcome = filling.fill(job, FillTarget::Hydration).await.unwrap();
+        assert_eq!(outcome.objects[0].fate, Fate::Filled);
+        let stored = (dir.path().join("hydrated")).join(content(&bytes).to_string());
+        assert!(std::fs::read(&stored).unwrap() == bytes, "{restarted}");
+        std::fs::remove_file(&stored).unwrap();
+        // The entry has them again too.
+        broker
+            .warm_as(&object, 0, size, ReadKind::Fill)
+            .await
+            .unwrap();
+    }
+
+    // Where the source is away nothing is published, and nothing stays staged as whole.
+    lose_chunks(dir.path(), &bytes, &lost);
+    let away = fills(dir.path(), MemorySource::with([]), false);
+    let job = job(
+        "rootfs-lost-away",
+        JobKind::Rootfs,
+        vec![object_of(&bytes, Vec::new())],
+    );
+    let outcome = away.fill(job, FillTarget::Hydration).await.unwrap();
+    assert!(matches!(outcome.objects[0].fate, Fate::Failed { .. }));
+    let staged = (dir.path().join("hydrated").join(STAGING_DIR)).join(content(&bytes).to_string());
+    assert_eq!(std::fs::metadata(staged).unwrap().len(), 0);
+}

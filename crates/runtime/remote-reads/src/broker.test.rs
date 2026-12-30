@@ -222,6 +222,25 @@ fn rig_with(
     }
 }
 
+/// Another backing of the process of `rig`: a broker of its own over the same engine and cache.
+fn beside(rig: &Rig, kind: BrokerKind, source: &Arc<Fake>) -> RangeBroker {
+    RangeBroker::new(
+        Arc::clone(&rig.engine),
+        BrokerConfig {
+            settings: BrokerSettings {
+                kind,
+                ..BrokerSettings::default()
+            },
+            complete: Vec::new(),
+            cache: Some(Arc::clone(&rig.cache) as Arc<dyn ChunkStore>),
+            sources: vec![Arc::clone(source) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        Handle::current(),
+    )
+    .unwrap()
+}
+
 fn single(kind: BrokerKind, fake: &Arc<Fake>) -> Rig {
     rig_with(
         BrokerSettings {
@@ -1209,6 +1228,152 @@ async fn reads_outside_the_object_and_with_no_source_are_refused() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn two_backings_that_miss_the_same_chunk_ask_for_it_once() {
+    let o = object(70, 64 * K);
+    let data = pattern(64 * K as usize, 70);
+    let (one, two) = (
+        Arc::new(Fake::new(&[(o, &data)])),
+        Arc::new(Fake::new(&[(o, &data)])),
+    );
+    let rig = single(BrokerKind::Disk, &one);
+    let other = beside(&rig, BrokerKind::Disk, &two);
+    let (a, b) = tokio::join!(
+        read(&rig.broker, &o, 0, 4096, ReadKind::Guest),
+        read(&other, &o, 8192, 4096, ReadKind::Guest),
+    );
+    assert_eq!(a.unwrap(), &data[..4096]);
+    assert_eq!(b.unwrap(), &data[8192..8192 + 4096]);
+    assert_eq!(one.requests().len() + two.requests().len(), 1);
+    // Either may look first: one of them made the fetch and the other waited for it.
+    let (first, second) = (rig.broker.stats(), other.stats());
+    assert_eq!(first.fetched_bytes + second.fetched_bytes, 16 * K);
+    assert_eq!(first.flights + second.flights, 1);
+    assert_eq!(first.single_flight_waits + second.single_flight_waits, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guest_joins_and_promotes_a_fetch_of_a_fill_of_the_process() {
+    let o = object(71, 64 * K);
+    let data = pattern(64 * K as usize, 71);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.behavior.lock().frame_delay = Duration::from_millis(10);
+    let rig = single(BrokerKind::Disk, &fake);
+    let filling = beside(&rig, BrokerKind::Fill, &fake);
+    let fill = {
+        let filling = filling.clone();
+        tokio::spawn(async move { read(&filling, &o, 0, 64 * K as usize, ReadKind::Fill).await })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let flights = rig.broker.flights_of(&o);
+    assert_eq!(flights.len(), 1);
+    assert!(!flights[0].is_demand());
+    let got = read(&rig.broker, &o, 4 * K, 4096, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[4 * K as usize..4 * K as usize + 4096]);
+    assert!(flights[0].is_demand());
+    assert!(flights[0].end().is_none(), "it waited for its bytes alone");
+    fill.await.unwrap().unwrap();
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_outlives_the_backing_that_began_it() {
+    let o = object(72, 16 * K);
+    let data = pattern(16 * K as usize, 72);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.behavior.lock().frame_delay = Duration::from_millis(10);
+    let rig = single(BrokerKind::Disk, &fake);
+    let owner = beside(&rig, BrokerKind::Disk, &fake);
+    let begun = tokio::spawn(async move { read(&owner, &o, 0, 4096, ReadKind::Guest).await });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    begun.abort();
+    assert!(begun.await.unwrap_err().is_cancelled());
+    let got = read(&rig.broker, &o, 0, 16 * K as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[..]);
+    assert_eq!(fake.requests().len(), 1);
+    settle(&rig.broker, &o).await;
+    assert!(rig.broker.holds(&o, 0, 16 * K), "its run was written");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_reaches_the_fetches_of_every_backing() {
+    let o = object(73, 16 * K);
+    let data = pattern(16 * K as usize, 73);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.script(&[Step::StallAfter(K)]);
+    let rig = single(BrokerKind::Disk, &fake);
+    let other = beside(&rig, BrokerKind::Disk, &fake);
+    let got = read(&other, &o, 0, 4096, ReadKind::Guest).await.unwrap();
+    assert_eq!(got, &data[..4096]);
+    let flight = Arc::clone(&rig.broker.flights_of(&o)[0]);
+    rig.broker.withdraw(&o, 0, 4096).await.unwrap();
+    assert!(flight.is_withdrawn());
+    assert!(other.flights_of(&o).is_empty());
+    let again = read(&other, &o, 0, 4096, ReadKind::Guest).await.unwrap();
+    assert_eq!(again, &data[..4096]);
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_does_not_fail_with_the_sources_of_another_backing() {
+    let o = object(74, 16 * K);
+    let data = pattern(16 * K as usize, 74);
+    for kind in [ReadKind::Guest, ReadKind::Startup { urgent: false }] {
+        let (refused, good) = (
+            Arc::new(Fake::new(&[(o, &data)])),
+            Arc::new(Fake::new(&[(o, &data)])),
+        );
+        refused.behavior.lock().then = Step::Fail(SourceFault::Refused);
+        refused.behavior.lock().latency = Duration::from_millis(20);
+        let rig = single(BrokerKind::Disk, &refused);
+        let other = beside(&rig, BrokerKind::Disk, &good);
+        let first = {
+            let broker = rig.broker.clone();
+            tokio::spawn(async move { read(&broker, &o, 0, 4096, ReadKind::Guest).await })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let got = read(&other, &o, 0, 4096, kind).await.unwrap();
+        assert_eq!(got, &data[..4096], "{kind:?}");
+        assert_eq!(other.stats().single_flight_waits, 1);
+        // Its own backing's read fails, as it does alone.
+        assert!(first.await.unwrap().is_err());
+        assert_eq!((refused.requests().len(), good.requests().len()), (1, 1));
+        // A warm looks past the failure too.
+        assert!(other.warm(&o, 0, 4096).await.is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guest_does_not_wait_on_a_silent_source_of_another_backing() {
+    let o = object(75, 16 * K);
+    let data = pattern(16 * K as usize, 75);
+    let (silent, good) = (
+        Arc::new(Fake::new(&[(o, &data)])),
+        Arc::new(Fake::new(&[(o, &data)])),
+    );
+    silent.behavior.lock().then = Step::StallAfter(1);
+    let rig = single(BrokerKind::Disk, &silent);
+    let other = beside(&rig, BrokerKind::Disk, &good);
+    let first = {
+        let broker = rig.broker.clone();
+        tokio::spawn(async move { read(&broker, &o, 0, 4096, ReadKind::Guest).await })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let asked = Instant::now();
+    let got = read(&other, &o, 0, 4096, ReadKind::Guest).await.unwrap();
+    assert_eq!(got, &data[..4096]);
+    let took = asked.elapsed();
+    let attempt = BrokerSettings::default().attempt_timeout;
+    assert!(took >= attempt && took < attempt * 2, "{took:?}");
+    // The other backing's read takes the bytes that came for this one.
+    assert_eq!(first.await.unwrap().unwrap(), &data[..4096]);
+    assert_eq!(good.requests().len(), 1);
+}
+
 /// Many guests and background readers over several objects, no fault: each chunk crosses once.
 #[tokio::test(start_paused = true)]
 async fn under_many_readers_a_chunk_crosses_once() {
@@ -1228,6 +1393,11 @@ async fn under_many_readers_a_chunk_crosses_once() {
         behavior.frame_delay = Duration::from_micros(300);
     }
     let rig = single(BrokerKind::Disk, &fake);
+    // The backings of one process: the rule holds over all their readers.
+    let mut brokers = vec![rig.broker.clone()];
+    for _ in 0..5 {
+        brokers.push(beside(&rig, BrokerKind::Disk, &fake));
+    }
     let mut rng = crate::provider::SplitMix64::new(42);
     let mut tasks = Vec::new();
     for i in 0..300u64 {
@@ -1240,7 +1410,7 @@ async fn under_many_readers_a_chunk_crosses_once() {
         } else {
             ReadKind::Guest
         };
-        let broker = rig.broker.clone();
+        let broker = brokers[rng.below(6) as usize].clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let got = read(&broker, &o, offset, len, kind).await.unwrap();
@@ -1588,6 +1758,56 @@ async fn a_self_checked_read_of_chunks_known_present_reads_no_record() {
     assert_eq!(reads_after, reads + 2, "one read of each extent");
     assert!(broker.holds(&o, 0, 3 * K));
     assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mark_of_one_backing_spares_every_backing_the_second_checksum() {
+    let o = object(57, 64 * K);
+    let data = pattern(64 * K as usize, 57);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = single(BrokerKind::Fill, &fake);
+    let other = beside(&rig, BrokerKind::Fill, &fake);
+    let kinds = |range: Range<u64>| rig.cache.records(&o, range).unwrap();
+    // Before the mark each chunk's checksum is recorded.
+    rig.broker
+        .warm_as(&o, 0, 2 * K, ReadKind::Fill)
+        .await
+        .unwrap();
+    assert!(!rig.broker.answers_unchecked(&o));
+    assert!(matches!(
+        kinds(0..2)[..],
+        [ChunkRecord::Checked { .. }, ChunkRecord::Checked { .. }]
+    ));
+    // After it, whoever fetches records that the format checks the chunk; a broker that never
+    // read the object learns it with its first fetch.
+    rig.broker.mark_format_checked(&o);
+    other
+        .warm_as(&o, 2 * K, 2 * K, ReadKind::Fill)
+        .await
+        .unwrap();
+    rig.broker
+        .warm_as(&o, 4 * K, K, ReadKind::Fill)
+        .await
+        .unwrap();
+    assert_eq!(kinds(2..5), [ChunkRecord::FormatChecked; 3]);
+    assert!(other.answers_unchecked(&o));
+    // Both kinds of record are read as one extent.
+    let mut held = vec![0u8; 5 * K as usize];
+    assert!(rig.broker.holds(&o, 0, 5 * K));
+    assert!(
+        rig.broker
+            .read_held(&o, 0, &mut held, ReadKind::Guest)
+            .unwrap()
+    );
+    assert_eq!(held, &data[..5 * K as usize]);
+    // A process that starts again finds it in the records.
+    let restarted = Rig {
+        _dir: tempfile::tempdir().unwrap(),
+        engine: Engine::new(EngineSettings::default()),
+        broker: rig.broker.clone(),
+        cache: Arc::clone(&rig.cache),
+    };
+    assert!(beside(&restarted, BrokerKind::Fill, &fake).answers_unchecked(&o));
 }
 
 #[tokio::test(start_paused = true)]

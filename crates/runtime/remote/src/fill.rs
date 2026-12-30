@@ -49,6 +49,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::checked::check_copy;
 use crate::error::{RemoteError, Result};
 use crate::metrics::METRICS;
 use crate::records::RecordVersion;
@@ -640,6 +641,14 @@ impl Fills {
                     Err(reason) => return Fate::Failed { reason },
                 }
             }
+        }
+        // Bytes that only the object's format can find damaged are checked before the file is one
+        // that every later read trusts; the digest, where it is asked for, covers them.
+        if !verify
+            && let Err(reason) = check_copy(broker, &reference, ReadKind::Fill, &staging.file).await
+        {
+            let _ = staging.cut();
+            return Fate::Failed { reason };
         }
         METRICS
             .fill_bytes_total

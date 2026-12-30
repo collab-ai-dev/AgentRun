@@ -22,7 +22,8 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::broker::{BrokerInner, ObjectEntry, SourceSlot};
+use crate::broker::{BrokerInner, SourceSlot};
+use crate::contents::ObjectEntry;
 use crate::flight::{Flight, FlightEnd};
 use crate::metrics::Read;
 use crate::object::{ObjectRef, ReadKind};
@@ -51,8 +52,9 @@ pub(crate) async fn run(job: FetchJob) {
         Ok(permit) => settle(&job, permit).await,
         Err(reason) => {
             job.broker.stats.count(Read::SourceFailures, 1);
+            // It leaves the table first: who looks past its failure finds it there no more.
+            job.entry.release(&job.flight);
             job.flight.finish(FlightEnd::Failed(reason.into()));
-            job.broker.remove_flight(&job.entry, &job.flight);
             job.flight.end_write(false);
         }
     }
@@ -460,7 +462,7 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
     }
     let Some(cache) = broker.cache.clone() else {
         drop(permit);
-        broker.remove_flight(&job.entry, flight);
+        job.entry.release(flight);
         flight.end_write(false);
         return;
     };
@@ -471,7 +473,7 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
             Some(room) => (Some(room), None),
             None => {
                 broker.stats.count(Read::CacheWritesSkipped, 1);
-                broker.remove_flight(&job.entry, flight);
+                job.entry.release(flight);
                 flight.end_write(false);
                 return;
             }
@@ -508,7 +510,7 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
         None
     };
     drop(held);
-    broker.remove_flight(&job.entry, flight);
+    job.entry.release(flight);
     if let Some(stored) = stored {
         flight.end_write(stored);
     }

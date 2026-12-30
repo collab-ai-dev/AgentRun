@@ -10,6 +10,7 @@ use agentrun_singleflight::FlightGroup;
 use parking_lot::Mutex;
 
 use crate::budget::ByteRoom;
+use crate::contents::Contents;
 use crate::discovery::Discovery;
 use crate::lane::{
     BACKGROUND_CACHE_WRITES, BlockingLane, CACHE_LOOKS, GUEST_CACHE_WRITES, WAITING_READ_THREADS,
@@ -116,6 +117,9 @@ pub struct Engine {
     pub(crate) providers: Providers,
     pub(crate) discovery: Mutex<Discovery>,
     pub(crate) next_flight: AtomicU64,
+    pub(crate) next_broker: AtomicU64,
+    /// The entry of every object that a broker reads: its flights are every broker's.
+    pub(crate) contents: Contents,
     pub(crate) settling: Arc<Settling>,
     /// Reads the kernel would make wait, on the brokers' runtime's blocking threads.
     pub(crate) waiting_reads: BlockingLane,
@@ -165,6 +169,8 @@ impl Engine {
             providers: Providers::new(),
             discovery: Mutex::new(Discovery::new()),
             next_flight: AtomicU64::new(1),
+            next_broker: AtomicU64::new(1),
+            contents: Contents::default(),
             settling: Settling::new(),
             waiting_reads: BlockingLane::new(settings.waiting_read_threads),
             looks: BlockingLane::new(settings.cache_looks),

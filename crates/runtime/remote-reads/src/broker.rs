@@ -5,12 +5,17 @@
 //! 1. A complete local object: one read of the extent; no chunk, flight or cache write.
 //! 2. The sparse cache: one read of the records and one per run of present chunks, each chunk
 //!    checked against its CRC32C; a chunk that fails is cleared and fetched again alone.
-//! 3. A flight already fetching the chunks: the read joins it.
+//! 3. A flight already fetching the chunks, of this broker or of another one of the engine: the
+//!    read joins it.
 //! 4. A new flight it claims, which a fetch task fills from the plan's remote sources.
 //!
-//! A read takes the object's count of released flights before it looks in the cache; when the
-//! count changed before it claims a run, it looks again before it fetches, so a chunk in flight or
-//! in the cache is never fetched twice unless a reader withdrew it.
+//! A read takes the object's count of released flights before it looks in the cache; when one that
+//! met its run left before it claims the run, it looks again before it fetches, so a chunk in
+//! flight or in the cache is never fetched twice unless a reader withdrew it.
+//!
+//! A read depends on its own broker's sources alone: where a flight of another broker fails, the
+//! read looks again and claims what it still lacks, and a guest takes over from one that is
+//! silent.
 //!
 //! No async worker waits on the disk. A read answers what is held where it runs, without waiting;
 //! the local read that may wait runs on a blocking thread of the broker's runtime under one of the
@@ -18,22 +23,21 @@
 //! answers from what the process knows without waiting, and otherwise waits for the one look for
 //! its object, which runs under a look permit of its own.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use agentrun_artifact_format::{ChunkRecord, ObjectName};
 use agentrun_layer_codec::Encoded;
 use ahash::AHashMap;
-use parking_lot::Mutex;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::time::Instant;
 
 use crate::cache::ChunkStore;
+use crate::contents::{ObjectEntry, Trigger};
 use crate::delivered::{self, Delivered};
 use crate::discovery::Holder;
 use crate::engine::Engine;
@@ -49,7 +53,7 @@ use crate::object::{BrokerKind, CHUNK, ObjectRef, ReadKind};
 use crate::provider::{ProviderChoice, ProviderRecord};
 use crate::scheduler::RequestClass;
 use crate::source::RemoteSource;
-use crate::stream::{Streams, WindowRules};
+use crate::stream::WindowRules;
 
 /// Reads a withdrawn span is looked at again before the read gives up.
 const MAX_LOOKS: usize = 64;
@@ -367,38 +371,6 @@ impl ReadStats {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Trigger {
-    at: u64,
-    from: u64,
-    window: u64,
-}
-
-/// One object's flights, streams and readahead trigger.
-#[derive(Debug, Default)]
-pub(crate) struct ObjectEntry {
-    flights: Mutex<BTreeMap<u64, Arc<Flight>>>,
-    released: AtomicU64,
-    streams: Mutex<Streams>,
-    trigger_armed: AtomicBool,
-    trigger: Mutex<Option<Trigger>>,
-}
-
-impl ObjectEntry {
-    fn covering(flights: &BTreeMap<u64, Arc<Flight>>, chunk: u64) -> Option<&Arc<Flight>> {
-        flights
-            .range(..=chunk)
-            .next_back()
-            .map(|(_, f)| f)
-            .filter(|f| f.run().contains(&chunk))
-    }
-
-    /// The flights in the table now (tests and diagnostics).
-    pub(crate) fn flights(&self) -> Vec<Arc<Flight>> {
-        self.flights.lock().values().cloned().collect()
-    }
-}
-
 /// A remote source as one fetch sees it, with its provider record for a peer.
 #[derive(Clone, Debug)]
 pub(crate) struct SourceSlot {
@@ -409,13 +381,16 @@ pub(crate) struct SourceSlot {
 }
 
 pub(crate) struct BrokerInner {
+    /// Tells its flights from those of the other brokers of the engine.
+    id: u64,
     pub(crate) engine: Arc<Engine>,
     pub(crate) settings: BrokerSettings,
     complete: Vec<Arc<dyn CompleteObjects>>,
     pub(crate) cache: Option<Arc<dyn ChunkStore>>,
     sources: Vec<Arc<dyn RemoteSource>>,
     peers: Option<Arc<dyn PeerSources>>,
-    /// Every read takes it shared; only the first read of an object writes.
+    /// The entries of the objects it reads, each shared with every broker that reads the object.
+    /// Every read takes the map shared; only the first read of an object writes.
     objects: RwLock<AHashMap<ObjectName, Arc<ObjectEntry>>>,
     pub(crate) stats: ReadStats,
     pub(crate) runtime: Handle,
@@ -479,7 +454,7 @@ struct Lacks {
     missing: Vec<u64>,
     /// Chunks whose cached copy failed its check: fetched again alone.
     repair: Vec<u64>,
-    /// The object's count of released flights, taken before the look that found them missing.
+    /// The object's count of released flights, taken before the look that found the chunks missing.
     released: u64,
 }
 
@@ -499,6 +474,7 @@ impl RangeBroker {
         config.settings.validate()?;
         Ok(RangeBroker {
             inner: Arc::new(BrokerInner {
+                id: engine.next_broker.fetch_add(1, Ordering::Relaxed),
                 engine,
                 settings: config.settings,
                 complete: config.complete,
@@ -538,7 +514,7 @@ impl RangeBroker {
 
     /// The flights of `object` in the table now.
     pub fn flights_of(&self, object: &ObjectRef) -> Vec<Arc<Flight>> {
-        self.inner.entry(&object.name).flights()
+        self.inner.entry(object).flights()
     }
 
     /// Fills `buf` with the bytes at `offset` of `object`. What is held answers where the read
@@ -552,6 +528,7 @@ impl RangeBroker {
         buf: &mut [u8],
         kind: ReadKind,
     ) -> Result<()> {
+        let object = &self.inner.marked(object);
         if self.inner.read_held(object, offset, buf, kind)? {
             return Ok(());
         }
@@ -576,7 +553,12 @@ impl RangeBroker {
     /// warms nothing but a guest's.
     pub async fn warm(&self, object: &ObjectRef, offset: u64, length: u64) -> Result<()> {
         self.inner
-            .warm(object, offset, length, ReadKind::Startup { urgent: false })
+            .warm(
+                &self.inner.marked(object),
+                offset,
+                length,
+                ReadKind::Startup { urgent: false },
+            )
             .await
             .map(drop)
     }
@@ -595,7 +577,7 @@ impl RangeBroker {
         kind: ReadKind,
     ) -> Result<()> {
         self.inner
-            .warm(object, offset, length, kind)
+            .warm(&self.inner.marked(object), offset, length, kind)
             .await
             .map(drop)
     }
@@ -613,7 +595,7 @@ impl RangeBroker {
         length: u64,
     ) -> Result<Delivered> {
         self.inner
-            .warm(object, offset, length, ReadKind::Guest)
+            .warm(&self.inner.marked(object), offset, length, ReadKind::Guest)
             .await
     }
 
@@ -628,6 +610,7 @@ impl RangeBroker {
         buf: &mut [u8],
         kind: ReadKind,
     ) -> Result<()> {
+        let object = &self.inner.marked(object);
         let Some(mut lacks) = self.inner.read_local(object, offset, buf, kind)? else {
             return Ok(());
         };
@@ -730,14 +713,15 @@ impl RangeBroker {
     /// complete local object holds it, or every chunk of it is known present or recorded in the
     /// sparse cache. Reads no byte and counts nothing.
     pub fn holds(&self, object: &ObjectRef, offset: u64, length: u64) -> bool {
-        self.inner.holds(object, offset, length)
+        self.inner.holds(&self.inner.marked(object), offset, length)
     }
 
     /// [`RangeBroker::holds`] from a thread that may not wait: a complete object's file open
     /// now, chunks known present, or records read without waiting from an entry open now; it
     /// opens nothing. `false` where it cannot tell without waiting.
     pub fn holds_now(&self, object: &ObjectRef, offset: u64, length: u64) -> bool {
-        self.inner.holds_now(object, offset, length)
+        self.inner
+            .holds_now(&self.inner.marked(object), offset, length)
     }
 
     /// Fills `buf` only from local classes, probing each once, in order: a complete object, a
@@ -754,7 +738,31 @@ impl RangeBroker {
         buf: &mut [u8],
         kind: ReadKind,
     ) -> Result<bool> {
-        self.inner.read_held(object, offset, buf, kind)
+        self.inner
+            .read_held(&self.inner.marked(object), offset, buf, kind)
+    }
+
+    /// Marks `object`, for every broker of the engine, as one whose format checks every byte of
+    /// it: its opener found checksums over its records, its tables and each of its blocks. From
+    /// then on what is fetched of it is recorded without a second checksum, and a local read of
+    /// it is one read of the bytes asked for. The mark follows from the object's own bytes; it
+    /// is never taken from a request.
+    pub fn mark_format_checked(&self, object: &ObjectRef) {
+        self.inner.entry(object).mark_format_checked();
+    }
+
+    /// Whether a read of `object` may answer bytes that only its format's own check can find
+    /// damaged: it is marked ([`RangeBroker::mark_format_checked`]), or the sparse cache holds
+    /// chunks of it recorded so. Reads the object's records where the mark does not tell; may
+    /// wait on the disk.
+    pub fn answers_unchecked(&self, object: &ObjectRef) -> bool {
+        object.self_checked
+            || self.inner.entry(object).is_format_checked()
+            || self.inner.cache.as_ref().is_some_and(|cache| {
+                cache
+                    .records(object, 0..object.chunks())
+                    .is_ok_and(|records| records.contains(&ChunkRecord::FormatChecked))
+            })
     }
 
     /// [`RangeBroker::withdraw`] from a thread that may block: the cache is cleared on this
@@ -865,7 +873,8 @@ impl BrokerInner {
 
     /// The object's entry: the first makes the broker a holder of the object's cache entry, which
     /// it lets go when it is dropped.
-    pub(crate) fn entry(&self, name: &ObjectName) -> Arc<ObjectEntry> {
+    pub(crate) fn entry(&self, object: &ObjectRef) -> Arc<ObjectEntry> {
+        let name = &object.name;
         if let Some(entry) = self
             .objects
             .read()
@@ -881,7 +890,25 @@ impl BrokerInner {
         if let Some(cache) = &self.cache {
             cache.hold(name);
         }
-        Arc::clone(objects.entry(*name).or_default())
+        let entry = self.engine.contents.join(object);
+        objects.insert(*name, Arc::clone(&entry));
+        entry
+    }
+
+    /// `object`, with the mark that an opener of the process gave it. Looks only among the
+    /// objects this broker reads already: before that the cache's own records tell.
+    fn marked(&self, object: &ObjectRef) -> ObjectRef {
+        let marked = || {
+            self.objects
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&object.name)
+                .is_some_and(|entry| entry.is_format_checked())
+        };
+        ObjectRef {
+            self_checked: object.self_checked || marked(),
+            ..*object
+        }
     }
 
     fn clear_cache(&self, object: &ObjectRef, span: Range<u64>) {
@@ -908,23 +935,7 @@ impl BrokerInner {
     /// Takes the flights whose runs meet chunks `span` out of `object`'s table, each withdrawn so
     /// its run is never written; answers those whose write already runs, to be waited for.
     fn withdraw_flights(&self, object: &ObjectRef, span: &Range<u64>) -> Vec<Arc<Flight>> {
-        let entry = self.entry(&object.name);
-        let mut writing = Vec::new();
-        let mut flights = entry.flights.lock();
-        let overlapping: Vec<u64> = flights
-            .iter()
-            .filter(|(_, f)| f.run().start < span.end && span.start < f.run().end)
-            .map(|(start, _)| *start)
-            .collect();
-        for start in overlapping {
-            if let Some(flight) = flights.remove(&start) {
-                if flight.withdraw() {
-                    writing.push(flight);
-                }
-                entry.released.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-        writing
+        self.entry(object).withdraw(span)
     }
 
     /// Answers from local classes; `None` when every byte was answered.
@@ -973,11 +984,11 @@ impl BrokerInner {
             }
             return Ok(None);
         }
-        let entry = self.entry(&object.name);
+        let entry = self.entry(object);
         let mut lacks = Lacks {
             missing: span.collect(),
             repair: Vec::new(),
-            released: entry.released.load(Ordering::Acquire),
+            released: entry.released(),
         };
         self.look(object, offset, buf, &mut lacks);
         if lacks.missing.is_empty() {
@@ -1176,15 +1187,7 @@ impl BrokerInner {
         let Some(entry) = entry else {
             return Vec::new();
         };
-        let flights = entry.flights.lock();
-        // Keyed by their first chunk, disjoint: walked back from the span's end.
-        flights
-            .range(..span.end)
-            .rev()
-            .map(|(_, flight)| flight)
-            .take_while(|flight| flight.run().end > span.start)
-            .cloned()
-            .collect()
+        entry.lock().meeting(span)
     }
 
     /// Answers a read from the sparse cache without waiting on the disk: a self-checked
@@ -1421,23 +1424,8 @@ impl BrokerInner {
 
     /// A guest's cache hit at or past an armed trigger asks the window after it.
     fn check_trigger(self: &Arc<Self>, object: &ObjectRef, offset: u64) {
-        let entry = self.entry(&object.name);
-        if !entry.trigger_armed.load(Ordering::Relaxed) {
-            return;
-        }
-        let chunk = offset / CHUNK;
-        let fired = {
-            let mut trigger = entry.trigger.lock();
-            match *trigger {
-                Some(t) if chunk >= t.at && chunk < t.from => {
-                    *trigger = None;
-                    entry.trigger_armed.store(false, Ordering::Relaxed);
-                    Some(t)
-                }
-                _ => None,
-            }
-        };
-        if let Some(t) = fired {
+        let entry = self.entry(object);
+        if let Some(t) = entry.fire(offset / CHUNK) {
             self.stats.count(Read::ReadaheadsReached, 1);
             self.ask_ahead(object, &entry, t.from, t.window);
         }
@@ -1453,7 +1441,7 @@ impl BrokerInner {
         lacks: &mut Lacks,
         looks: &Looks,
     ) -> Result<()> {
-        let entry = self.entry(&object.name);
+        let entry = self.entry(object);
         let deadline = Instant::now()
             + if kind.is_guest() {
                 self.settings.guest_deadline
@@ -1468,7 +1456,7 @@ impl BrokerInner {
         let mut first_look = true;
         for _ in 0..MAX_LOOKS {
             if !first_look {
-                lacks.released = entry.released.load(Ordering::Acquire);
+                lacks.released = entry.released();
                 self.look_again(object, offset, buf, lacks, looks).await?;
             }
             first_look = false;
@@ -1507,17 +1495,11 @@ impl BrokerInner {
                 let start = flight.start().max(offset);
                 let end = (flight.start() + flight.len()).min(read_end);
                 let waited = if kind.is_guest() {
-                    tokio::time::timeout_at(deadline, flight.wait_for(end)).await
+                    self.guest_bytes(&entry, &flight, end, deadline).await
                 } else {
-                    tokio::time::timeout_at(deadline, async {
-                        match flight.wait_end().await {
-                            FlightEnd::Complete => None,
-                            other => Some(other),
-                        }
-                    })
-                    .await
+                    run_end(&flight, deadline).await
                 };
-                let Ok(end_state) = waited else {
+                let Some(end_state) = waited else {
                     return DeadlineExceededSnafu {
                         object: object.name.to_string(),
                         after: deadline.saturating_duration_since(Instant::now()),
@@ -1528,6 +1510,11 @@ impl BrokerInner {
                 let copied = flight.copy_out(start, target) as u64;
                 match end_state {
                     Some(FlightEnd::Withdrawn) => continue,
+                    Some(FlightEnd::Failed(_))
+                        if copied < end - start && self.looks_past(&flight) =>
+                    {
+                        continue;
+                    }
                     Some(FlightEnd::Failed(reason)) if copied < end - start => {
                         return UnavailableSnafu {
                             object: object.name.to_string(),
@@ -1583,7 +1570,7 @@ impl BrokerInner {
         let span = object.chunk_span(offset, length);
         let (span_start, span_len) = object.byte_span(&span);
         let span_end = (span_start + span_len).max(end);
-        let entry = self.entry(&object.name);
+        let entry = self.entry(object);
         let deadline = Instant::now()
             + if guest {
                 self.settings.guest_deadline
@@ -1599,7 +1586,7 @@ impl BrokerInner {
         let stores = matches!(kind, ReadKind::Fill);
         let mut unstored_looks = 0;
         for _ in 0..MAX_LOOKS {
-            let released = entry.released.load(Ordering::Acquire);
+            let released = entry.released();
             let mut missing = match self.absent_for_warm(object, span.clone()).await {
                 Missing::Held => return Ok(delivered),
                 Missing::Chunks(missing) => missing,
@@ -1645,24 +1632,22 @@ impl BrokerInner {
                 // A guest waits only for the bytes it lacks; background work for the whole run.
                 let waited = if guest {
                     let until = end.min(flight.start() + flight.len());
-                    tokio::time::timeout_at(deadline, flight.wait_for(until)).await
+                    self.guest_bytes(&entry, &flight, until, deadline).await
                 } else {
-                    tokio::time::timeout_at(deadline, async {
-                        match flight.wait_end().await {
-                            FlightEnd::Complete => None,
-                            other => Some(other),
-                        }
-                    })
-                    .await
+                    run_end(&flight, deadline).await
                 };
                 match waited {
-                    Err(_) => return Err(past_deadline()),
-                    Ok(None | Some(FlightEnd::Complete)) => {}
-                    Ok(Some(FlightEnd::Withdrawn)) => {
+                    None => return Err(past_deadline()),
+                    Some(None | Some(FlightEnd::Complete)) => {}
+                    Some(Some(FlightEnd::Withdrawn)) => {
                         withdrawn = true;
                         continue;
                     }
-                    Ok(Some(FlightEnd::Failed(reason))) => {
+                    Some(Some(FlightEnd::Failed(_))) if self.looks_past(&flight) => {
+                        withdrawn = true;
+                        continue;
+                    }
+                    Some(Some(FlightEnd::Failed(reason))) => {
                         return UnavailableSnafu {
                             object: object.name.to_string(),
                             reason: reason.to_string(),
@@ -1883,11 +1868,11 @@ impl BrokerInner {
             widening = Some(plan);
         }
         let max_chunks = (self.settings.max_request_bytes / CHUNK).max(1);
-        let mut flights = entry.flights.lock();
+        let mut flights = entry.lock();
         let mut joins: Vec<Arc<Flight>> = Vec::new();
         let mut uncovered: Vec<Range<u64>> = Vec::new();
         for &chunk in &lacks.missing {
-            match ObjectEntry::covering(&flights, chunk) {
+            match flights.covering(chunk) {
                 Some(flight) => {
                     if !joins.iter().any(|f| f.id() == flight.id()) {
                         joins.push(Arc::clone(flight));
@@ -1899,7 +1884,7 @@ impl BrokerInner {
                 },
             }
         }
-        if !uncovered.is_empty() && entry.released.load(Ordering::Acquire) != lacks.released {
+        if (uncovered.iter()).any(|run| flights.left_since(lacks.released, run)) {
             return Claimed::Retry;
         }
         let mut claims = Vec::new();
@@ -1917,7 +1902,8 @@ impl BrokerInner {
                         .get((end - last - 1) as usize)
                         .copied()
                         .unwrap_or(true)
-                    && ObjectEntry::covering(&flights, end).is_none()
+                    && flights.covering(end).is_none()
+                    && !flights.left_since(lacks.released, &(end..end + 1))
                 {
                     end += 1;
                 }
@@ -1929,14 +1915,15 @@ impl BrokerInner {
                 let piece = piece_start..piece_end;
                 let (start, len) = object.byte_span(&piece);
                 let id = self.engine.next_flight.fetch_add(1, Ordering::Relaxed);
-                let flight = Arc::new(Flight::new(id, piece, start, len, kind.is_guest(), None));
-                flights.insert(piece_start, Arc::clone(&flight));
+                let flight = Flight::new(id, piece, start, len, kind.is_guest(), None);
+                let flight = Arc::new(flight.owned_by(self.id));
+                flights.insert(&flight);
                 self.stats.count(Read::Flights, 1);
                 claims.push((flight, read_end.min(start + len), None));
                 piece_start = piece_end;
             }
             if let Some(plan) = widened {
-                entry.streams.lock().record(&plan, miss, end, rules);
+                (entry.streams.lock()).record(&plan, miss, end, entry.rules(rules));
                 if plan.doubled && self.settings.readahead {
                     if self.settings.readahead_percent == 0 {
                         ahead = Some((end, end - miss));
@@ -1978,7 +1965,7 @@ impl BrokerInner {
         let most = (self.settings.max_request_bytes / CHUNK).max(1);
         let first = rules.first.clamp(1, most);
         let reach = (last_window * 2).min(rules.max.max(first)).min(most);
-        let released = entry.released.load(Ordering::Acquire);
+        let released = entry.released();
         let mut end = (from + reach).min(chunks);
         if let Some(cache) = &self.cache {
             // The look that never waits: a window it cannot tell of is not asked.
@@ -1998,9 +1985,9 @@ impl BrokerInner {
             end = end.min(from + first);
         }
         let flight = {
-            let mut flights = entry.flights.lock();
-            if entry.released.load(Ordering::Acquire) != released {
-                // A flight was released since the records were read: not asked.
+            let mut flights = entry.lock();
+            if flights.left_since(released, &(from..end)) {
+                // One of its chunks may have come since the records were read: not asked.
                 return;
             }
             // Locked after the flights, as a claim does.
@@ -2014,7 +2001,7 @@ impl BrokerInner {
             };
             end = end.min(from + window);
             let mut stop = from;
-            while stop < end && ObjectEntry::covering(&flights, stop).is_none() {
+            while stop < end && flights.covering(stop).is_none() {
                 stop += 1;
             }
             if stop == from {
@@ -2023,8 +2010,8 @@ impl BrokerInner {
             let (start, len) = object.byte_span(&(from..stop));
             let id = self.engine.next_flight.fetch_add(1, Ordering::Relaxed);
             let flight = Flight::new(id, from..stop, start, len, false, Some(window));
-            let flight = Arc::new(flight);
-            flights.insert(from, Arc::clone(&flight));
+            let flight = Arc::new(flight.owned_by(self.id));
+            flights.insert(&flight);
             // Before anyone can join it: who joins it asks the window after the stream's end.
             streams.record_ahead(stream, stop, window);
             flight
@@ -2053,7 +2040,10 @@ impl BrokerInner {
         let job = FetchJob {
             broker: Arc::clone(self),
             entry: Arc::clone(entry),
-            object: *object,
+            object: ObjectRef {
+                self_checked: object.self_checked || entry.is_format_checked(),
+                ..*object
+            },
             flight: Arc::clone(flight),
             kind,
             lacks_end,
@@ -2124,45 +2114,83 @@ impl BrokerInner {
         slots
     }
 
-    /// Takes a flight out of the table and counts its release.
-    pub(crate) fn remove_flight(&self, entry: &ObjectEntry, flight: &Arc<Flight>) {
-        let mut flights = entry.flights.lock();
-        let start = flight.run().start;
-        if flights.get(&start).is_some_and(|f| Arc::ptr_eq(f, flight)) {
-            flights.remove(&start);
-        }
-        entry.released.fetch_add(1, Ordering::AcqRel);
-    }
-
     /// Arms the trigger of a window ahead that closed with no guest joined.
     pub(crate) fn arm_trigger(&self, entry: &ObjectEntry, flight: &Flight) {
         let Some(window) = flight.ahead() else {
             return;
         };
-        *entry.trigger.lock() = Some(Trigger {
-            at: flight.run().start,
-            from: flight.run().end,
+        let run = flight.run();
+        let trigger = Trigger {
+            at: run.start,
+            from: run.end,
             window,
-        });
-        entry.trigger_armed.store(true, Ordering::Relaxed);
+        };
+        entry.arm(trigger, entry.rules(self.settings.rules()).streams);
+    }
+
+    /// Waits until the bytes of `flight` up to object offset `until` arrived, or it ended without
+    /// them; the outer `None` where `deadline` came first. A guest does not depend on the sources
+    /// of another backing: where a flight of another broker brings no byte for the time of one
+    /// attempt, the guest withdraws it, and whoever lacks its run looks again.
+    async fn guest_bytes(
+        &self,
+        entry: &ObjectEntry,
+        flight: &Arc<Flight>,
+        until: u64,
+        deadline: Instant,
+    ) -> Option<Option<FlightEnd>> {
+        if flight.owner() == self.id {
+            return (tokio::time::timeout_at(deadline, flight.wait_for(until)).await).ok();
+        }
+        loop {
+            let delivered = flight.delivered();
+            let silent = Instant::now() + self.settings.attempt_timeout;
+            let waited =
+                tokio::time::timeout_at(deadline.min(silent), flight.wait_for(until)).await;
+            if let Ok(end) = waited {
+                return Some(end);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if flight.delivered() == delivered && entry.release(flight) {
+                flight.withdraw();
+            }
+        }
+    }
+
+    /// Whether a read that `flight` failed looks again, and does not fail with it: the flight is
+    /// another broker's, whose sources and credentials are not the read's own.
+    fn looks_past(&self, flight: &Flight) -> bool {
+        flight.owner() != self.id
     }
 }
 
 impl Drop for BrokerInner {
-    /// The broker's reads end: it lets go of every cache entry it held, so the node's eviction
-    /// may take those no other broker reads.
+    /// The broker's reads end: it lets go of every entry it held, so the node's eviction may take
+    /// the cache entries no other broker reads.
     fn drop(&mut self) {
-        let Some(cache) = &self.cache else {
-            return;
-        };
         let objects = self
             .objects
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        for name in objects.keys() {
-            cache.let_go(name);
+        for (name, entry) in objects.iter() {
+            entry.leave();
+            if let Some(cache) = &self.cache {
+                cache.let_go(name);
+            }
         }
     }
+}
+
+/// How `flight` ended, `None` for a run that came whole; the outer `None` where `deadline` came
+/// first.
+async fn run_end(flight: &Flight, deadline: Instant) -> Option<Option<FlightEnd>> {
+    let ended = tokio::time::timeout_at(deadline, flight.wait_end()).await;
+    ended.ok().map(|end| match end {
+        FlightEnd::Complete => None,
+        other => Some(other),
+    })
 }
 
 fn copy_into(buf: &mut [u8], offset: u64, chunk_start: u64, bytes: &[u8]) {

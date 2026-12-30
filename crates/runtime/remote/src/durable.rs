@@ -30,6 +30,7 @@ use snafu::ResultExt;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::checked::check_copy;
 use crate::documents::{DocumentFetches, DocumentKind, HeldDocument};
 use crate::error::{OriginSnafu, RemoteError, Result};
 use crate::fill::{Fills, assemble};
@@ -406,6 +407,10 @@ impl DurableOrigin {
                         )
                         .await
                         .map_err(|reason| RemoteError::refused(reason, true))?;
+                        let kind = ReadKind::Startup { urgent: true };
+                        check_copy(&broker, &object, kind, &target)
+                            .await
+                            .map_err(|reason| RemoteError::refused(reason, true))?;
                         let path = file.path.clone();
                         tokio::task::spawn_blocking(move || std::fs::rename(&staging, &path))
                             .await

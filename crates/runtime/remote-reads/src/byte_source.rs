@@ -61,4 +61,8 @@ impl ByteSource for BrokerObject {
     fn withdraw(&self, offset: u64, length: u64) -> Result<(), ReadError> {
         self.broker.withdraw_blocking(&self.object, offset, length)
     }
+
+    fn format_checked(&self) {
+        self.broker.mark_format_checked(&self.object);
+    }
 }

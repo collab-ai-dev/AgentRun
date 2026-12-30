@@ -310,6 +310,17 @@ impl HeldBootstrap {
         false
     }
 
+    /// Lets go of the extents of `object` that meet `length` bytes at `offset`: bytes that
+    /// failed their format's check are read from the source again.
+    fn withdraw(&self, object: &ObjectName, offset: u64, length: u64) {
+        let end = offset.saturating_add(length);
+        if let Ok(mut extents) = self.extents.write()
+            && let Some(held) = extents.get_mut(object)
+        {
+            held.retain(|(start, bytes)| end <= *start || offset >= start + bytes.len() as u64);
+        }
+    }
+
     fn holds(&self, object: &ObjectName, offset: u64, length: u64) -> bool {
         if self.let_go.load(Ordering::Acquire) {
             return false;
@@ -364,7 +375,12 @@ impl<S: ByteSource> ByteSource for Bootstrapped<S> {
     }
 
     fn withdraw(&self, offset: u64, length: u64) -> std::result::Result<(), Self::Error> {
+        self.bootstrap.withdraw(&self.object, offset, length);
         self.source.withdraw(offset, length)
+    }
+
+    fn format_checked(&self) {
+        self.source.format_checked();
     }
 }
 

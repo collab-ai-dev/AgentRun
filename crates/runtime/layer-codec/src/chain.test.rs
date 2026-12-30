@@ -1,7 +1,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+use agentrun_artifact_format::Extent;
 
 use super::{ChainReader, OpenLayer, overlay};
 use crate::lsmt::{LayerEncoder, SegmentMapping};
@@ -116,6 +118,72 @@ impl ByteSource for Noted {
             .push(offset..offset + buf.len() as u64);
         self.bytes.as_slice().read_exact_at(offset, buf)
     }
+}
+
+/// An object whose first byte reads damaged until it is let go, and that notes what its opener
+/// says of its format.
+struct Told {
+    bytes: Vec<u8>,
+    damaged: Cell<bool>,
+    checked: Cell<bool>,
+}
+
+impl ByteSource for Told {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        self.bytes.as_slice().read_exact_at(offset, buf)?;
+        if offset == 0 && self.damaged.get() {
+            buf[0] ^= 0xff;
+        }
+        Ok(())
+    }
+
+    fn withdraw(&self, offset: u64, _length: u64) -> Result<(), SliceError> {
+        if offset == 0 {
+            self.damaged.set(false);
+        }
+        Ok(())
+    }
+
+    fn format_checked(&self) {
+        self.checked.set(true);
+    }
+}
+
+#[test]
+fn an_opener_tells_the_source_of_a_layer_that_checks_every_byte() {
+    let raw = layer(&[(0, Some(1), 1 << 20)]);
+    let packed = zfile(&raw, 16_384);
+    let told = |bytes: Vec<u8>, damaged: bool| Told {
+        bytes,
+        damaged: Cell::new(damaged),
+        checked: Cell::new(false),
+    };
+    for (bytes, checks) in [(raw, false), (packed.clone(), true)] {
+        for damaged in [false, true] {
+            // A damaged start, which makes a ZFile look like none, is let go and read again.
+            let source = told(bytes.clone(), damaged);
+            let layer = OpenLayer::open(&source).unwrap();
+            assert_eq!(layer.zfile().is_some(), checks);
+            assert_eq!(source.checked.get(), checks);
+            assert!(!source.damaged.get());
+        }
+    }
+    // A layer file inside its object leaves bytes around it that it does not check.
+    let mut archive = vec![7u8; 512];
+    archive.extend_from_slice(&packed);
+    let source = told(archive, false);
+    let payload = Extent {
+        offset: 512,
+        length: packed.len() as u64,
+    };
+    assert!(OpenLayer::open_payload(&source, payload).is_ok());
+    assert!(!source.checked.get());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::{
-    BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_HEADER_AUTHORITATIVE, ReadScratch,
+    BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_DIGEST, FLAG_HEADER_AUTHORITATIVE, ReadScratch,
     ZFILE_RECORD_BYTES, ZFile, ZFileEncoder, ZFileRecord, ZstdCompressor, lz4_literals,
 };
 use crate::error::{Refusal, Result};
@@ -124,6 +124,44 @@ fn a_frame_index_opens_apart_from_its_blocks() {
     for encoded in [0, 511, 512, 1_023, table_at as u64] {
         assert!(ZFile::from_frame_index(&index, encoded).is_err());
     }
+}
+
+#[test]
+fn a_file_checks_itself_where_no_byte_of_it_lacks_a_checksum() {
+    let data = content(10_000);
+    let file = encode(&data, 4096);
+    let trailer_at = file.len() - ZFILE_RECORD_BYTES as usize;
+    let checks = |file: &[u8]| ZFile::open(file).unwrap().checks_itself();
+    assert!(checks(&file));
+
+    // A header with no CRC32C of its own: its flags lack the digest's.
+    let mut header = file.clone();
+    let mut record = ZFileRecord::decode(&header).unwrap();
+    record.flags &= !FLAG_DIGEST;
+    header[..ZFILE_RECORD_BYTES as usize].copy_from_slice(&record.encode());
+    assert!(!checks(&header));
+
+    // A trailer without one covers neither itself nor the jump table.
+    let mut trailer = file.clone();
+    let mut record = ZFileRecord::decode(&trailer[trailer_at..]).unwrap();
+    record.flags &= !FLAG_DIGEST;
+    trailer[trailer_at..].copy_from_slice(&record.encode());
+    assert!(!checks(&trailer));
+
+    // Bytes between the jump table and the trailer are covered by nothing.
+    let mut gap = file[..trailer_at].to_vec();
+    gap.extend_from_slice(&[0; 16]);
+    gap.extend_from_slice(&file[trailer_at..]);
+    assert!(!checks(&gap));
+
+    // A trailer that is not read, because the header holds the geometry, is not checked.
+    let mut spare = file.clone();
+    let mut record = ZFileRecord::decode(&file[trailer_at..]).unwrap();
+    record.flags |= FLAG_HEADER_AUTHORITATIVE | 1;
+    spare[..ZFILE_RECORD_BYTES as usize].copy_from_slice(&record.encode());
+    assert!(checks(&spare));
+    spare[trailer_at..].fill(0);
+    assert!(!checks(&spare));
 }
 
 struct Literals;
@@ -494,6 +532,116 @@ mod pooled {
                 assert!(!zfile.holds_kept(&second, offset, n as u64, Some(&other)));
                 assert!(!zfile.holds_kept(&second, offset, n as u64, Some(&moved)));
             }
+        }
+    }
+
+    #[test]
+    fn the_touching_frames_of_a_read_are_one_read_of_the_source() {
+        let data = data();
+        for zstd in [false, true] {
+            let file = encode_with(&data, 4096, zstd);
+            let zfile = ZFile::open(file.as_slice()).unwrap();
+            let kept = KeptBlocks::new(Arc::new(Kept::default()), object(4), 0);
+            let source = Flaky::new(file.clone());
+            let mut scratch = ReadScratch::new();
+            let mut buf = vec![0u8; 100_000];
+            let reads = || source.reads.swap(0, Ordering::Relaxed);
+            assert!(
+                zfile
+                    .read_held_kept(&source, 5_000, &mut buf, &mut scratch, None)
+                    .unwrap()
+            );
+            assert_eq!((&buf[..], reads()), (&data[5_000..105_000], 1));
+
+            // Blocks kept in the middle part the run in two, and are read by nobody.
+            zfile
+                .read_at_kept(&source, 40_960, &mut buf[..8_192], &mut scratch, &kept)
+                .unwrap();
+            assert_eq!((&buf[..8_192], reads()), (&data[40_960..49_152], 1));
+            for held in [true, false] {
+                let kept = KeptBlocks::new(Arc::new(Kept::default()), object(5), 0);
+                let mut middle = vec![0u8; 8_192];
+                zfile
+                    .read_at_kept(&source, 40_960, &mut middle, &mut scratch, &kept)
+                    .unwrap();
+                reads();
+                buf.fill(0);
+                if held {
+                    assert!(
+                        zfile
+                            .read_held_kept(&source, 5_000, &mut buf, &mut scratch, Some(&kept))
+                            .unwrap()
+                    );
+                } else {
+                    zfile
+                        .read_at_kept(&source, 5_000, &mut buf, &mut scratch, &kept)
+                        .unwrap();
+                }
+                assert_eq!((&buf[..], reads()), (&data[5_000..105_000], 2), "{held}");
+            }
+            // An empty read reads nothing.
+            assert!(
+                zfile
+                    .read_held_kept(&source, 7, &mut [], &mut scratch, None)
+                    .unwrap()
+            );
+            assert_eq!(reads(), 0);
+        }
+    }
+
+    #[test]
+    fn a_damaged_frame_of_a_run_is_let_go_and_fetched_again_alone() {
+        let data = data();
+        let file = encode_with(&data, 4096, false);
+        let zfile = ZFile::open(file.as_slice()).unwrap();
+        let kept = KeptBlocks::new(Arc::new(Kept::default()), object(6), 0);
+        let source = Flaky::new(file.clone());
+        let (at, len) = zfile.frame_extent(3).unwrap();
+        *source.corrupt.lock() = Some(at + 2..at + 3);
+        let mut buf = vec![0u8; 40_000];
+        zfile
+            .read_at_kept(&source, 100, &mut buf, &mut ReadScratch::new(), &kept)
+            .unwrap();
+        assert_eq!(buf, data[100..40_100]);
+        let frame = at..at + u64::from(len);
+        assert_eq!(*source.withdrawals.lock(), vec![frame]);
+        assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn records_and_a_table_that_are_refused_are_let_go_and_read_again() {
+        let data = data();
+        let file = encode_with(&data, 4096, false);
+        let sound = ZFile::open(file.as_slice()).unwrap();
+        let end = file.len() as u64;
+        let table = sound.record().index_offset;
+        for bad in [10, table + 5, end - 500] {
+            let source = Flaky::new(file.clone());
+            *source.corrupt.lock() = Some(bad..bad + 1);
+            assert_eq!(ZFile::open(&source).unwrap(), sound, "{bad}");
+            let withdrawn = source.withdrawals.lock().clone();
+            assert!(withdrawn.iter().any(|range| range.contains(&bad)));
+        }
+    }
+
+    #[test]
+    fn a_check_of_a_file_lets_go_of_each_damaged_frame() {
+        let data = noise(3 << 20);
+        for zstd in [false, true] {
+            let mut file = encode_with(&data, 16_384, zstd);
+            let zfile = ZFile::open(file.as_slice()).unwrap();
+            assert_eq!(zfile.check_frames(&Flaky::new(file.clone())).unwrap(), 0);
+            let mut damaged = Vec::new();
+            for block in [0, 7, 130, zfile.blocks() - 1] {
+                let (at, len) = zfile.frame_extent(block).unwrap();
+                file[at as usize..at as usize + 9].fill(0);
+                damaged.push(at..at + u64::from(len));
+            }
+            let source = Flaky::new(file);
+            assert_eq!(zfile.check_frames(&source).unwrap(), 4);
+            assert_eq!(*source.withdrawals.lock(), damaged);
+            // A MiB at a time, and no frame alone.
+            assert!(source.reads.load(Ordering::Relaxed) <= 5);
         }
     }
 

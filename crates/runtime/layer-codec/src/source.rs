@@ -59,6 +59,11 @@ pub trait ByteSource {
         let _ = (offset, length);
         Ok(())
     }
+
+    /// Told by the opener of a layer that is the whole of the source: its format checks every
+    /// byte a reader uses (its records, its jump table and each of its blocks carry a checksum),
+    /// so a source that keeps bytes need not check them a second time.
+    fn format_checked(&self) {}
 }
 
 impl<T: ByteSource + ?Sized> ByteSource for &T {
@@ -86,6 +91,10 @@ impl<T: ByteSource + ?Sized> ByteSource for &T {
 
     fn withdraw(&self, offset: u64, length: u64) -> Result<(), Self::Error> {
         (**self).withdraw(offset, length)
+    }
+
+    fn format_checked(&self) {
+        (**self).format_checked();
     }
 }
 
@@ -324,6 +333,20 @@ pub(crate) fn read_held_at<S: ByteSource + ?Sized>(
         .read_held(offset, buf)
         .map_err(BoxError::new)
         .context(SourceSnafu)
+}
+
+/// `attempt`, and where the format refuses what it read, once more after `withdraw`.
+pub(crate) fn again<T>(
+    mut attempt: impl FnMut() -> Result<T>,
+    withdraw: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    match attempt() {
+        Err(error) if error.refusal().is_some() => {
+            withdraw()?;
+            attempt()
+        }
+        other => other,
+    }
 }
 
 /// Withdraws `length` bytes at `offset` of `source`.

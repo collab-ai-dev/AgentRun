@@ -27,6 +27,7 @@ mod broker;
 mod budget;
 mod byte_source;
 mod cache;
+mod contents;
 mod delivered;
 mod discovery;
 mod engine;

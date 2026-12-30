@@ -7,7 +7,7 @@ use agentrun_artifact_format::{DiskChainDocument, Extent, ObjectName};
 use crate::decoded::{DecodedBlocks, KeptBlocks};
 use crate::error::{Refusal, Result, refuse};
 use crate::lsmt::{LSMT_SLOT, LsmtLayer, MAPPING_BYTES, SECTOR, SegmentMapping};
-use crate::source::{ByteSource, Window, read_at, read_held_at};
+use crate::source::{ByteSource, Window, again, read_at, read_held_at, withdraw_at};
 use crate::zfile::{ReadScratch, ZFile};
 
 const ZFILE_MAGIC: &[u8; 8] = b"ZFile\0\x01\0";
@@ -36,12 +36,37 @@ impl<S: ByteSource> OpenLayer<S> {
 
     /// Opens a layer whose layer file is `payload` of its object (a tar archive's member):
     /// parses the ZFile's records and jump table where it is one, then the LSMT header,
-    /// trailer and index.
+    /// trailer and index. A layer file refused is parsed once more after the source let go of
+    /// its first and last bytes, which decide what it is. A layer file that is its whole object
+    /// and checks every byte itself is told to the source ([`ByteSource::format_checked`]).
     pub fn open_payload(source: S, payload: Extent) -> Result<Self> {
         if payload.end().is_none_or(|end| end > source.len()) {
             return refuse("a layer", Refusal::Layout, "a payload past its object");
         }
-        let window = Window::new(&source, payload.offset, payload.length);
+        let (zfile, lsmt) = again(
+            || OpenLayer::parse(&source, payload),
+            || {
+                let ends = LSMT_SLOT.min(payload.length);
+                withdraw_at(&source, payload.offset, ends)?;
+                withdraw_at(&source, payload.offset + payload.length - ends, ends)
+            },
+        )?;
+        let whole = payload.offset == 0 && payload.length == source.len();
+        if whole && zfile.as_ref().is_some_and(ZFile::checks_itself) {
+            source.format_checked();
+        }
+        Ok(OpenLayer {
+            source,
+            payload,
+            zfile,
+            lsmt,
+            kept: None,
+        })
+    }
+
+    /// The ZFile that `payload` of `source` is, if it is one, and its LSMT index.
+    fn parse(source: &S, payload: Extent) -> Result<(Option<ZFile>, LsmtLayer)> {
+        let window = Window::new(source, payload.offset, payload.length);
         let mut magic = [0u8; 8];
         if payload.length >= 8 {
             read_at(&window, 0, &mut magic)?;
@@ -61,7 +86,7 @@ impl<S: ByteSource> OpenLayer<S> {
         }
         let mut scratch = ReadScratch::new();
         let mut read = |offset: u64, buf: &mut [u8]| {
-            read_decoded(&source, payload, zfile.as_ref(), offset, buf, &mut scratch)
+            read_decoded(source, payload, zfile.as_ref(), offset, buf, &mut scratch)
         };
         let mut header = vec![0u8; LSMT_SLOT as usize];
         read(0, &mut header)?;
@@ -71,13 +96,7 @@ impl<S: ByteSource> OpenLayer<S> {
         let mut index = vec![0u8; (record.index_entries * MAPPING_BYTES) as usize];
         read(record.index_offset, &mut index)?;
         let lsmt = LsmtLayer::from_index(&record, &index)?;
-        Ok(OpenLayer {
-            source,
-            payload,
-            zfile,
-            lsmt,
-            kept: None,
-        })
+        Ok((zfile, lsmt))
     }
 
     /// The layer reading through `cache`, its blocks keyed by `object`, the object its chain

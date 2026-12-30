@@ -20,7 +20,8 @@ pub struct ObjectRef {
     /// read only from local classes and peers.
     pub copy: Option<CopyId>,
     /// Whether its format checks every byte itself (a ZFile with block checksums): its cached
-    /// chunks carry no CRC.
+    /// chunks carry no CRC. A broker sets it for the objects that an opener of the process marked
+    /// ([`crate::RangeBroker::mark_format_checked`]).
     pub self_checked: bool,
 }
 

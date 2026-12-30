@@ -27,6 +27,7 @@ pub mod backing;
 pub mod bound;
 pub mod chains;
 pub mod channel;
+mod checked;
 pub mod clock;
 pub mod compose;
 pub mod copies;

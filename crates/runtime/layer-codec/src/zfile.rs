@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use crate::buffers::{Decoded, Encoded};
 use crate::crc::{BLOCK_SALT, crc32c_raw};
-use crate::decoded::{CHECKSUMMED, KeptBlocks};
+use crate::decoded::{BlockKey, CHECKSUMMED, KeptBlocks};
 use crate::error::{Refusal, Result, SinkFullSnafu, SinkSnafu, bad_input, refuse};
 use crate::frames::{FramePool, Frames};
 use crate::lsmt::{le_u32, le_u64};
-use crate::source::{ByteSource, read_at, read_held_at, withdraw_at};
+use crate::source::{ByteSource, again, read_at, read_held_at, withdraw_at};
 use snafu::ResultExt;
 
 /// The bytes of a ZFile record.
@@ -265,24 +265,128 @@ pub struct ZFile {
     data_start: u64,
     encoded_len: u64,
     jump: JumpTable,
+    /// Whether both of its records carry a CRC32C.
+    records_checked: bool,
+}
+
+/// The encoded bytes of touching frames that one read asks for at most.
+const RUN_BYTES: u64 = 4 << 20;
+
+/// The bytes a check of a whole file reads at once, where one frame is not longer.
+const CHECK_BYTES: u64 = 1 << 20;
+
+/// Touching frames that one read of the source brings: the blocks, the frames' range, and where
+/// the first block starts in what is read.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    first: u64,
+    last: u64,
+    from: u64,
+    to: u64,
 }
 
 impl ZFile {
     /// Opens the ZFile `source` holds: its header, its trailer (unless the header says it holds
-    /// the geometry) and its jump table.
+    /// the geometry) and its jump table. Records or a table that are refused are withdrawn from
+    /// the source and read again, once: the source may keep damaged bytes that nothing else
+    /// checks.
     pub fn open<S: ByteSource + ?Sized>(source: &S) -> Result<Self> {
         let len = source.len();
         if len < 2 * ZFILE_RECORD_BYTES {
             return refuse("a ZFile", Refusal::Layout, "shorter than its two records");
         }
-        let mut header = [0u8; ZFILE_RECORD_BYTES as usize];
-        read_at(source, 0, &mut header)?;
-        let mut trailer = [0u8; ZFILE_RECORD_BYTES as usize];
-        read_at(source, len - ZFILE_RECORD_BYTES, &mut trailer)?;
-        let record = ZFile::geometry(&header, &trailer, len)?;
+        let records = || {
+            let mut header = [0u8; ZFILE_RECORD_BYTES as usize];
+            read_at(source, 0, &mut header)?;
+            let mut trailer = [0u8; ZFILE_RECORD_BYTES as usize];
+            read_at(source, len - ZFILE_RECORD_BYTES, &mut trailer)?;
+            Ok((
+                ZFile::geometry(&header, &trailer, len)?,
+                ZFile::records_checked(&header, &trailer),
+            ))
+        };
+        let (record, checked) = again(records, || {
+            withdraw_at(source, 0, ZFILE_RECORD_BYTES)?;
+            withdraw_at(source, len - ZFILE_RECORD_BYTES, ZFILE_RECORD_BYTES)
+        })?;
         let mut table = vec![0u8; (record.index_entries * 4) as usize];
-        read_at(source, record.index_offset, &mut table)?;
-        ZFile::with_table(record, &table, len)
+        again(
+            || {
+                read_at(source, record.index_offset, &mut table)?;
+                ZFile::with_table(record, checked, &table, len)
+            },
+            || withdraw_at(source, record.index_offset, record.index_entries * 4),
+        )
+    }
+
+    /// Whether both records carry a CRC32C that holds.
+    fn records_checked(header: &[u8], trailer: &[u8]) -> bool {
+        [header, trailer].iter().all(|bytes| {
+            ZFileRecord::decode(bytes).is_ok_and(|record| record.flags & FLAG_DIGEST != 0)
+        })
+    }
+
+    /// Whether every byte of the file carries a checksum that this reader checks: both records,
+    /// the jump table and each block, with nothing between them.
+    pub fn checks_itself(&self) -> bool {
+        self.records_checked
+            && self.record.flags & FLAG_DIGEST != 0
+            && self.record.block_checksums
+            && self.record.index_offset + self.record.index_entries * 4 + ZFILE_RECORD_BYTES
+                == self.encoded_len
+    }
+
+    /// Checks the CRC32C of every frame of `source`, decoding none, and withdraws each that does
+    /// not hold; answers how many those were. Refused where the frames carry none.
+    pub fn check_frames<S: ByteSource + ?Sized>(&self, source: &S) -> Result<u64> {
+        if !self.record.block_checksums {
+            return refuse("a ZFile", Refusal::Flags, "frames without a CRC32C");
+        }
+        let mut frames = Vec::new();
+        let mut damaged = 0;
+        let mut first = 0;
+        while let Some((from, length)) = self.frame_extent(first) {
+            let mut run = Run {
+                first,
+                last: first,
+                from,
+                to: from + u64::from(length),
+            };
+            while let Some((at, length)) = self.frame_extent(run.last + 1)
+                && at + u64::from(length) - from <= CHECK_BYTES
+            {
+                run.last += 1;
+                run.to = at + u64::from(length);
+            }
+            let read = room_for(&mut frames, run.to - run.from);
+            read_at(source, run.from, read)?;
+            for block in run.first..=run.last {
+                let (at, length, frame) = self.frame_of(&run, read, block)?;
+                match self.payload(block, frame) {
+                    Ok(_) => {}
+                    Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
+                        withdraw_at(source, at, u64::from(length))?;
+                        damaged += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            first = run.last + 1;
+        }
+        Ok(damaged)
+    }
+
+    /// The extent and the bytes of block `block`'s frame, in `read`, the bytes of `run`.
+    fn frame_of<'a>(&self, run: &Run, read: &'a [u8], block: u64) -> Result<(u64, u32, &'a [u8])> {
+        let extent = self.frame_extent(block).and_then(|(at, length)| {
+            let start = usize::try_from(at.checked_sub(run.from)?).ok()?;
+            let frame = read.get(start..start.checked_add(length as usize)?)?;
+            Some((at, length, frame))
+        });
+        match extent {
+            Some(extent) => Ok(extent),
+            None => refuse("a ZFile", Refusal::Range, "a frame outside its run"),
+        }
     }
 
     /// Opens a ZFile from its header, trailer and jump table, held apart from its blocks (a
@@ -307,7 +411,8 @@ impl ZFile {
                 "not 1,024 bytes and 4 per frame",
             );
         }
-        ZFile::with_table(record, table, encoded_len)
+        let checked = ZFile::records_checked(header, trailer);
+        ZFile::with_table(record, checked, table, encoded_len)
     }
 
     /// Decodes a whole ZFile in memory.
@@ -389,7 +494,7 @@ impl ZFile {
         Ok(record)
     }
 
-    fn with_table(record: ZFileRecord, table: &[u8], len: u64) -> Result<Self> {
+    fn with_table(record: ZFileRecord, checked: bool, table: &[u8], len: u64) -> Result<Self> {
         if record.flags & FLAG_DIGEST != 0 && crc32c_raw(0, table) != record.index_crc {
             return refuse(
                 "a ZFile",
@@ -412,6 +517,7 @@ impl ZFile {
             data_start,
             encoded_len: len,
             jump,
+            records_checked: checked,
         })
     }
 
@@ -705,7 +811,8 @@ impl ZFile {
         self.read_held_kept(source, offset, buf, scratch, None)
     }
 
-    /// [`ZFile::read_held`], copying the blocks `kept` keeps and keeping those it decodes.
+    /// [`ZFile::read_held`], copying the blocks `kept` keeps and keeping those it decodes. The
+    /// frames of the other blocks that touch are one read of the source.
     pub fn read_held_kept<S: ByteSource + ?Sized>(
         &self,
         source: &S,
@@ -714,54 +821,28 @@ impl ZFile {
         scratch: &mut ReadScratch,
         kept: Option<&KeptBlocks>,
     ) -> Result<bool> {
-        self.check_range(offset, buf.len())?;
-        let size = u64::from(self.block_size());
-        let mut pos = offset;
-        let mut done = 0usize;
-        while done < buf.len() {
-            let block = pos / size;
-            let within = (pos - block * size) as usize;
-            let block_len = self.block_len(block) as usize;
-            let n = (block_len - within).min(buf.len() - done);
-            let Some(out) = buf.get_mut(done..done + n) else {
-                return refuse("a ZFile", Refusal::Range, "a read past its buffer");
-            };
-            let Some((at, length)) = self.frame_extent(block) else {
-                return refuse("a ZFile", Refusal::Range, format!("no block {block}"));
-            };
-            let key = kept.map(|k| {
-                (
-                    k,
-                    k.key(at, length, block_len as u32, self.representation()),
-                )
-            });
-            if let Some(kept_block) = key.as_ref().and_then(|(k, key)| k.cache().get(key)) {
-                copy_block(&kept_block, within, out)?;
-            } else {
-                let frame = &mut scratch.frame;
-                frame.resize(length as usize, 0);
-                if !read_held_at(source, at, frame)? {
-                    return Ok(false);
-                }
+        self.read_runs(offset, buf, kept, |run, buf| {
+            let read = room_for(&mut scratch.frame, run.to - run.from);
+            if !read_held_at(source, run.from, read)? {
+                return Ok(false);
+            }
+            for block in run.first..=run.last {
+                let (_, _, frame) = self.frame_of(run, read, block)?;
                 let decoded = match self.decode_block(block, frame) {
                     Ok(decoded) => decoded,
                     Err(error) if error.refusal() == Some(Refusal::BlockCrc) => return Ok(false),
                     Err(error) => return Err(error),
                 };
-                copy_block(&decoded, within, out)?;
-                if let Some((kept, key)) = &key {
-                    kept.cache().insert(key, &Arc::new(decoded));
-                }
+                self.answer_block(offset, buf, block, decoded, kept)?;
             }
-            done += n;
-            pos += n as u64;
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
 
-    /// [`ZFile::read_at`] through `kept`: each block it keeps is copied out with no fetch, and
-    /// each block decoded is kept, in a buffer of the block's length. A block that fails its
-    /// CRC32C is never kept.
+    /// [`ZFile::read_at`] through `kept`: each block it keeps is copied out with no fetch, the
+    /// frames of the others that touch are one read of the source, and each block decoded is
+    /// kept, in a buffer of the block's length. A block that fails its CRC32C is never kept: the
+    /// source lets go of its frame, and it is fetched again alone, once.
     pub fn read_at_kept<S: ByteSource + ?Sized>(
         &self,
         source: &S,
@@ -770,35 +851,121 @@ impl ZFile {
         scratch: &mut ReadScratch,
         kept: &KeptBlocks,
     ) -> Result<()> {
+        self.read_runs(offset, buf, Some(kept), |run, buf| {
+            let read = room_for(&mut scratch.frame, run.to - run.from);
+            read_at(source, run.from, read)?;
+            for block in run.first..=run.last {
+                let (at, length, frame) = self.frame_of(run, read, block)?;
+                let decoded = match self.decode_block(block, frame) {
+                    Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
+                        withdraw_at(source, at, u64::from(length))?;
+                        let mut frame = vec![0u8; length as usize];
+                        read_at(source, at, &mut frame)?;
+                        self.decode_block(block, &frame)
+                    }
+                    other => other,
+                }?;
+                self.answer_block(offset, buf, block, decoded, Some(kept))?;
+            }
+            Ok(true)
+        })
+        .map(drop)
+    }
+
+    /// Walks the blocks behind `buf`, the decoded bytes at `offset`: copies each that `kept`
+    /// keeps, and hands `read` the others as runs of touching frames, each to be copied into
+    /// `buf`. Ends at the first run that `read` declines, and answers whether none was.
+    fn read_runs(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        kept: Option<&KeptBlocks>,
+        mut read: impl FnMut(&Run, &mut [u8]) -> Result<bool>,
+    ) -> Result<bool> {
         self.check_range(offset, buf.len())?;
+        if buf.is_empty() {
+            return Ok(true);
+        }
         let size = u64::from(self.block_size());
-        let mut pos = offset;
-        let mut done = 0usize;
-        while done < buf.len() {
-            let block = pos / size;
-            let within = (pos - block * size) as usize;
-            let block_len = self.block_len(block) as usize;
-            let n = (block_len - within).min(buf.len() - done);
-            let Some(out) = buf.get_mut(done..done + n) else {
-                return refuse("a ZFile", Refusal::Range, "a read past its buffer");
-            };
+        let last = (offset + buf.len() as u64 - 1) / size;
+        let mut run: Option<Run> = None;
+        for block in offset / size..=last {
             let Some((at, length)) = self.frame_extent(block) else {
                 return refuse("a ZFile", Refusal::Range, format!("no block {block}"));
             };
-            let key = kept.key(at, length, block_len as u32, self.representation());
-            if let Some(kept_block) = kept.cache().get(&key) {
-                copy_block(&kept_block, within, out)?;
-            } else {
-                let mut decoded = Decoded::buffer(block_len);
-                self.read_block(source, block, &mut scratch.frame, &mut decoded)?;
-                let decoded = Decoded::from(decoded);
-                copy_block(&decoded, within, out)?;
-                kept.cache().insert(&key, &Arc::new(decoded));
+            let kept_block =
+                kept.and_then(|kept| kept.cache().get(&self.kept_key(kept, block, at, length)));
+            if let Some(kept_block) = kept_block {
+                if let Some(run) = run.take()
+                    && !read(&run, buf)?
+                {
+                    return Ok(false);
+                }
+                self.copy_out(offset, buf, block, &kept_block)?;
+                continue;
             }
-            done += n;
-            pos += n as u64;
+            let to = at + u64::from(length);
+            match &mut run {
+                Some(run) if run.to == at && to - run.from <= RUN_BYTES => {
+                    run.last = block;
+                    run.to = to;
+                }
+                other => {
+                    let next = Run {
+                        first: block,
+                        last: block,
+                        from: at,
+                        to,
+                    };
+                    if let Some(run) = other.replace(next)
+                        && !read(&run, buf)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        match run {
+            Some(run) => read(&run, buf),
+            None => Ok(true),
+        }
+    }
+
+    /// Copies `decoded`, block `block`, into `buf`, the decoded bytes at `offset`, and keeps it.
+    fn answer_block(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        block: u64,
+        decoded: Decoded,
+        kept: Option<&KeptBlocks>,
+    ) -> Result<()> {
+        self.copy_out(offset, buf, block, &decoded)?;
+        if let Some(kept) = kept
+            && let Some((at, length)) = self.frame_extent(block)
+        {
+            let key = self.kept_key(kept, block, at, length);
+            kept.cache().insert(&key, &Arc::new(decoded));
         }
         Ok(())
+    }
+
+    /// Copies what `buf`, the decoded bytes at `offset`, has of block `block`.
+    fn copy_out(&self, offset: u64, buf: &mut [u8], block: u64, decoded: &[u8]) -> Result<()> {
+        let start = block * u64::from(self.block_size());
+        let end = (start + self.block_len(block)).min(offset + buf.len() as u64);
+        let from = start.max(offset);
+        let out = (from - offset) as usize..(end.max(from) - offset) as usize;
+        let Some(out) = buf.get_mut(out) else {
+            return refuse("a ZFile", Refusal::Range, "a read past its buffer");
+        };
+        copy_block(decoded, (from - start) as usize, out)
+    }
+
+    /// The key of block `block`, whose frame is `length` bytes at `at`, among `kept`'s.
+    fn kept_key(&self, kept: &KeptBlocks, block: u64, at: u64, length: u32) -> BlockKey {
+        let block_len = self.block_len(block) as u32;
+        kept.key(at, length, block_len, self.representation())
     }
 
     /// Fetches the frames of blocks `first..=last` as one run of `source` into a buffer of the
@@ -899,6 +1066,15 @@ impl ZFile {
         }
         Ok(())
     }
+}
+
+/// The first `length` bytes of `buf`, grown where it is shorter; their content is unspecified.
+fn room_for(buf: &mut Vec<u8>, length: u64) -> &mut [u8] {
+    let length = length as usize;
+    if buf.len() < length {
+        buf.resize(length, 0);
+    }
+    &mut buf[..length]
 }
 
 /// Copies the bytes of a decoded `block` from `within` into `out`; a block shorter than that
