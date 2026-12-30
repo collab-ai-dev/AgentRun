@@ -1,15 +1,16 @@
 //! Starting a process: one launcher turns a request into a command before anything starts.
 //!
 //! - Every child is born on one of four birth threads that live as long as the agent: a child
-//!   belongs to the thread that forked it.
+//!   belongs to the thread that forked it, so the orphan collector, on another thread, never
+//!   sees one. Births run beside each other; at most [`BIRTHS_QUEUED`] wait for a thread, and
+//!   one more is refused as busy before anything is written for it.
 //! - Pipes put the child in a process group of its own; a PTY puts it in a session of its own
-//!   with the PTY as its terminal. A kill reaches the group or session.
+//!   with the PTY as its terminal. A kill reaches the group, or every process of the session.
 //! - The hook between fork and exec makes a fixed list of system calls and allocates nothing:
 //!   the session or group, the terminal, the OOM score, the groups and the IDs.
 //! - On Linux, each child's pidfd tells when the leader ended, with a wait that does not consume
 //!   the status: the leader stays unreaped until its output drains.
 
-use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::pin::Pin;
@@ -29,18 +30,44 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
+use crate::oom::OomRecord;
 use crate::users::{Identity, environment, resolve};
 
 /// The birth threads.
 const BIRTH_THREADS: usize = 4;
+/// The births that wait for a thread at most.
+pub const BIRTHS_QUEUED: usize = 256;
 
 type Job = Box<dyn FnOnce() + Send>;
 
 /// The threads every child is born on. Cloning it shares them.
 #[derive(Clone, Debug)]
 pub struct Births {
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::SyncSender<Job>,
     gate: Arc<Gate>,
+}
+
+/// Why a birth gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoBirth {
+    /// Too many births wait: nothing was begun.
+    Busy,
+    /// The birth ended without an answer, so a child may exist.
+    Broken,
+}
+
+impl From<NoBirth> for SpawnError {
+    fn from(reason: NoBirth) -> Self {
+        match reason {
+            NoBirth::Busy => SpawnError::refused(agentrun_agent_core::exhausted(
+                "too many processes wait for their start",
+            )),
+            NoBirth::Broken => SpawnError {
+                error: agentrun_agent_core::internal("the start of the process broke off"),
+                indeterminate: true,
+            },
+        }
+    }
 }
 
 /// Whether births may begin, and how many run.
@@ -79,7 +106,7 @@ impl Drop for Birth<'_> {
 impl Births {
     /// Starts the birth threads.
     pub fn start() -> std::io::Result<Births> {
-        let (jobs, queue) = mpsc::channel::<Job>();
+        let (jobs, queue) = mpsc::sync_channel::<Job>(BIRTHS_QUEUED);
         let queue = Arc::new(Mutex::new(queue));
         let gate = Arc::new(Gate::default());
         for index in 0..BIRTH_THREADS {
@@ -93,7 +120,12 @@ impl Births {
                         match job {
                             Ok(job) => {
                                 let _birth = gate.begin();
-                                job();
+                                // The thread outlives a job that panics: a child that asked for a
+                                // signal at its parent's end would get it with the thread's.
+                                let job = std::panic::AssertUnwindSafe(job);
+                                if std::panic::catch_unwind(job).is_err() {
+                                    crate::log::line("the start of a process panicked");
+                                }
                             }
                             Err(_) => return,
                         }
@@ -132,23 +164,25 @@ impl Births {
         self.gate.changed.notify_all();
     }
 
-    /// Runs `work` on a birth thread; the answer borrows nothing.
+    /// Runs `work` on a birth thread; the answer borrows nothing. Refused at once where too many
+    /// wait.
     pub fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> impl std::future::Future<Output = Option<T>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<T, NoBirth>> + Send + 'static {
         let (done, result) = oneshot::channel();
         let sent = self
             .jobs
-            .send(Box::new(move || {
+            .try_send(Box::new(move || {
                 let _ = done.send(work());
             }))
-            .is_ok();
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => NoBirth::Busy,
+                mpsc::TrySendError::Disconnected(_) => NoBirth::Broken,
+            });
         async move {
-            if !sent {
-                return None;
-            }
-            result.await.ok()
+            sent?;
+            result.await.map_err(|_| NoBirth::Broken)
         }
     }
 }
@@ -255,22 +289,15 @@ impl AsyncWrite for FdStream {
     }
 }
 
-/// The children the agent tracks: the orphan collector leaves them to their owners.
-pub type Children = Arc<Mutex<HashSet<u32>>>;
-
 /// Everything a spawn needs that the request does not carry.
 #[derive(Clone, Debug)]
 pub struct Launcher {
-    /// The image's `/etc/passwd`, read at each start.
-    pub passwd_path: String,
-    /// The image's `/etc/group`.
-    pub group_path: String,
-    /// The tracked children.
-    pub children: Children,
+    /// The image's users and groups.
+    pub users: Arc<crate::users::UserFiles>,
     /// Whether the agent may change a child's IDs (it runs as root).
     pub privileged: bool,
-    /// Told after each reap, so the orphan collector looks again.
-    pub reaped: Arc<tokio::sync::Notify>,
+    /// The guest's OOM kills, which the end of a child asks for its own.
+    pub oom: Arc<OomRecord>,
 }
 
 /// The refusal of a start that failed before a child existed.
@@ -349,29 +376,33 @@ pub fn start(
     sentry: Option<&crate::sentry::AgentSentry>,
     spec: LaunchSpec,
 ) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
-    let stopped =
-        || SpawnError::refused(agentrun_agent_core::internal("the birth threads stopped"));
     if let Some(sentry) = sentry {
         let sentry = sentry.clone();
         let asked = births.run(move || sentry.ask_start(&spec));
-        return Box::pin(async move {
-            match asked.await {
-                Some(Ok(asked)) => asked.started().await,
-                Some(Err(error)) => Err(error),
-                None => Err(stopped()),
-            }
-        });
+        return Box::pin(async move { asked.await??.started().await });
     }
     let launcher = launcher.clone();
-    let on_birth = launcher.clone();
-    let started = births.run(move || start_blocking(&on_birth, spec));
-    Box::pin(async move {
-        match started.await {
-            Some(Ok(started)) => drive(&launcher, started),
-            Some(Err(error)) => Err(error),
-            None => Err(stopped()),
+    let started = births.run(move || start_blocking(&launcher, spec));
+    Box::pin(async move { drive(started.await??) })
+}
+
+/// The file that a look for `program` in the directories of `path` finds first, as `execvp` would.
+/// None for a name with a slash, where none is found, and past a directory that is not absolute:
+/// that one is the child's to look in, from its own directory.
+fn on_path(program: &str, path: &str) -> Option<std::path::PathBuf> {
+    if program.is_empty() || program.contains('/') {
+        return None;
+    }
+    for dir in path.split(':') {
+        if !dir.starts_with('/') {
+            return None;
         }
-    })
+        let file = std::path::Path::new(dir).join(program);
+        if file.is_file() && rustix::fs::access(&file, rustix::fs::Access::EXEC_OK).is_ok() {
+            return Some(file);
+        }
+    }
+    None
 }
 
 /// Builds and starts a process, on a birth thread.
@@ -389,8 +420,7 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             )));
         }
     }
-    let passwd = std::fs::read_to_string(&launcher.passwd_path).unwrap_or_default();
-    let group = std::fs::read_to_string(&launcher.group_path).unwrap_or_default();
+    let (passwd, group) = launcher.users.read();
     let identity: Identity =
         resolve(spec.run_as.as_ref(), &passwd, &group).map_err(SpawnError::refused)?;
     if !identity.is_root() && !launcher.privileged {
@@ -399,10 +429,25 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         )));
     }
     let program = spec.argv[0].clone();
-    let mut command = Command::new(&program);
+    let environment = environment(std::env::vars(), &spec.env, &identity);
+    // Root's program is found here, by its path: the standard library starts a child of its own
+    // environment without a copy of the agent's page tables only where it has no name to look
+    // up. Another user's is looked up by the child, as that user.
+    let found = (identity.is_root())
+        .then(|| environment.iter().find(|(name, _)| name == "PATH"))
+        .flatten()
+        .and_then(|(_, path)| on_path(&program, path));
+    let mut command = match &found {
+        Some(path) => {
+            let mut command = Command::new(path);
+            command.arg0(&program);
+            command
+        }
+        None => Command::new(&program),
+    };
     command.args(&spec.argv[1..]);
     command.env_clear();
-    command.envs(environment(std::env::vars(), &spec.env, &identity));
+    command.envs(environment);
     // The home where the agent can enter it (the child changes directory before it takes the
     // identity's IDs), else the root.
     let cwd = spec.cwd.clone().unwrap_or_else(|| {
@@ -454,14 +499,11 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
     if needs_hook {
         install_hook(&mut command, hook);
     }
-    // The tracked set is held across the fork, so the orphan collector never takes this child.
-    let mut children = launcher.children.lock();
+    let born = Instant::now();
     let mut child = command
         .spawn()
         .map_err(|error| spawn_refusal(&error, &program))?;
     let pid = child.id();
-    children.insert(pid);
-    drop(children);
     let streams = match master {
         None => Streams::Pipes {
             stdin: child.stdin.take().map(OwnedFd::from),
@@ -475,6 +517,8 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         streams,
         child,
         watch: ExitWatch::new(pid),
+        born,
+        oom: Arc::clone(&launcher.oom),
     })
 }
 
@@ -496,6 +540,8 @@ pub struct Started {
     streams: Streams,
     child: std::process::Child,
     watch: ExitWatch,
+    born: Instant,
+    oom: Arc<OomRecord>,
 }
 
 impl std::fmt::Debug for Started {
@@ -512,12 +558,14 @@ fn undriven(error: std::io::Error) -> SpawnError {
 }
 
 /// Drives a started child on the runtime: its descriptors become streams.
-pub fn drive(launcher: &Launcher, started: Started) -> Result<SpawnedProcess, SpawnError> {
+pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
     let Started {
         pid,
         streams,
         child,
         watch,
+        born,
+        oom,
     } = started;
     let mut pty = None;
     let (input, outputs): (Option<ProcessInput>, Vec<(OutputStream, ProcessOutput)>) = match streams
@@ -565,8 +613,9 @@ pub fn drive(launcher: &Launcher, started: Started) -> Result<SpawnedProcess, Sp
             child: Mutex::new(Some(child)),
             watch: Mutex::new(Some(watch)),
             pty,
-            children: Arc::clone(&launcher.children),
-            reaped: Arc::clone(&launcher.reaped),
+            reaped: Mutex::new(false),
+            born,
+            oom,
         }),
     })
 }
@@ -649,19 +698,34 @@ struct LinuxProcess {
     child: Mutex<Option<std::process::Child>>,
     watch: Mutex<Option<ExitWatch>>,
     pty: Option<OwnedFd>,
-    children: Children,
-    reaped: Arc<tokio::sync::Notify>,
+    /// Whether the leader was reaped. Held over each signal: once the leader is reaped, its PID
+    /// may be another process's.
+    reaped: Mutex<bool>,
+    /// Before the leader was forked.
+    born: Instant,
+    oom: Arc<OomRecord>,
 }
 
 impl ProcessControl for LinuxProcess {
     fn signal(&self, signal: Signal) -> std::io::Result<()> {
         let pid = rustix::process::Pid::from_raw(self.pid as i32)
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let signal = match signal {
-            Signal::Terminate => rustix::process::Signal::TERM,
-            Signal::Kill => rustix::process::Signal::KILL,
-        };
-        rustix::process::kill_process_group(pid, signal).map_err(Into::into)
+        let reaped = self.reaped.lock();
+        if *reaped {
+            return Err(rustix::io::Errno::SRCH.into());
+        }
+        let sent = rustix::process::kill_process_group(
+            pid,
+            match signal {
+                Signal::Terminate => rustix::process::Signal::TERM,
+                Signal::Kill => rustix::process::Signal::KILL,
+            },
+        );
+        // A PTY's leader leads a session, whose jobs have groups of their own.
+        if signal == Signal::Kill && self.pty.is_some() && crate::session::kill(pid) > 0 {
+            return Ok(());
+        }
+        sent.map_err(Into::into)
     }
 
     fn resize(&self, rows: u16, columns: u16) -> std::io::Result<()> {
@@ -682,7 +746,17 @@ impl ProcessControl for LinuxProcess {
         })
     }
 
+    fn oom_killed(&self, ended: &ExitInfo) -> bool {
+        // An end of its own, or by another signal, was not for memory.
+        if ended.code != exit_code(None, Some(libc::SIGKILL)) {
+            return false;
+        }
+        self.oom.catch_up();
+        self.oom.killed_since(self.pid, self.born)
+    }
+
     fn reap(&self) {
+        *self.reaped.lock() = true;
         #[cfg(target_os = "linux")]
         if let Some(pid) = rustix::process::Pid::from_raw(self.pid as i32) {
             let _ = rustix::process::waitid(
@@ -690,9 +764,6 @@ impl ProcessControl for LinuxProcess {
                 rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOHANG,
             );
         }
-        self.children.lock().remove(&self.pid);
-        // A zombie of ours may have hidden an orphan from the collector: it looks again.
-        self.reaped.notify_one();
     }
 }
 

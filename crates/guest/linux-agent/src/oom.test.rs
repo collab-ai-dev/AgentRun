@@ -100,3 +100,31 @@ fn one_process_ended_twice_is_one_kill() {
     let scopes: Vec<OomScope> = kept.iter().map(|kill| kill.scope).collect();
     assert_eq!(scopes, [OomScope::Cgroup, OomScope::Early]);
 }
+
+/// The kernel's log as a test writes it: one record to a read, and no wait at its end.
+fn log() -> (std::os::unix::net::UnixDatagram, OomRecord) {
+    let (kernel, log) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    log.set_nonblocking(true).unwrap();
+    let log = std::fs::File::from(std::os::fd::OwnedFd::from(log));
+    (kernel, OomRecord::reading(log))
+}
+
+#[test]
+fn an_end_reads_what_the_log_has_and_nothing_older_than_the_process() {
+    let (kernel, record) = log();
+    let before = Instant::now();
+    assert!(record.catch_up());
+    assert!(!record.killed_since(4242, before));
+    kernel.send(b"6,1,1,-;eth0: link up").unwrap();
+    kernel
+        .send(b"3,2,2,-;Out of memory: Killed process 4242 (hog) total-vm:9kB, anon-rss:8kB")
+        .unwrap();
+    assert!(record.catch_up());
+    assert!(record.killed_since(4242, before));
+    assert!(!record.killed_since(4243, before));
+    // A process that got the PID afterwards was not killed.
+    assert!(!record.killed_since(4242, Instant::now()));
+    assert_eq!(record.snapshot().0, 1);
+    // Without a log there is nothing to wait for.
+    assert!(OomRecord::default().catch_up());
+}

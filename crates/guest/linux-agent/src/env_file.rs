@@ -26,7 +26,7 @@ pub const MAX_TOTAL_BYTES: usize = 131_072;
 /// The largest file a reader parses: every byte escaped, the quotes and the header.
 pub const MAX_FILE_BYTES: usize = 2 * MAX_TOTAL_BYTES + MAX_ENTRIES * 4 + 256;
 /// Names no file holds: the node's own.
-pub const RESERVED_PREFIX: &str = "AGENTRUN_INTERNAL_";
+pub use agentrun_agent_core::RESERVED_ENV_PREFIX as RESERVED_PREFIX;
 
 /// A published environment: its epoch, its revision and its entries by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

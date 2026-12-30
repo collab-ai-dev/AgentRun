@@ -39,6 +39,7 @@ sentry guest instead of refusing them, and any other guest keeps them as written
 | `agentrun_reclaim_min_age_ms` | The age after which the agent's DAMON context pages out untouched file pages (a guest whose memory grows) | The agent |
 | `agentrun_android` | `1` for the Android runtime | The agent |
 | `aspace`, `ia32_emulation`, `oops`, `mitigations` | `on`, `off`, `panic`, and `off` unless the start keeps mitigations: a sentry guest | The guest kernel |
+| `transparent_hugepage`, `transparent_hugepage_shmem`, `transparent_hugepage_tmpfs` | `never`: a sentry guest makes no huge pages of its own | The guest kernel |
 | `randomize_kstack_offset`, `init_on_alloc` | `on` and `1`, each where a sentry guest's start asks for it: each system call at a random offset of the kernel's stack, and each allocation zeroed | The guest kernel |
 | `agentrun_sentry_branch_barrier` | `on` where the start asks the indirect branch barrier | The agent and the OCI runtime, which start the sentry with the barrier |
 | `agentrun_sentry_userns` | `on` where the start asks the sentry in a user namespace of the tenant's own; the boot fails without `aspace=on` | The init, which leaves the overlay to the tenant init; the tenant init, which mounts it over layers that carry the tenant's range; the network init, which sets the two sysctls of a tenant's range ([guest/boot-contract.md](../guest/boot-contract.md#boot-steps)); the agent, which starts each sentry in such a namespace |

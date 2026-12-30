@@ -36,6 +36,7 @@ mod transfer;
 mod writer;
 
 pub use agent::{Agent, ConnectionSlot, KEEPALIVE_AFTER};
+pub use connection::RESERVED_ENV_PREFIX;
 pub use error::{
     Error, conflict, exhausted, indeterminate, internal, invalid, not_found, refusal, unsupported,
 };

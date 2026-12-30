@@ -309,6 +309,11 @@ async fn start<P: GuestPlatform>(
     name: &str,
     request: &ExecRequest,
 ) -> Started {
+    let platform = shared.platform.as_ref();
+    let env = match crate::connection::environment_of(platform, Some(name), &request.env) {
+        Ok(env) => env,
+        Err(error) => return Started::Failed(error),
+    };
     let reserved = shared
         .processes
         .lock()
@@ -321,14 +326,16 @@ async fn start<P: GuestPlatform>(
     let spec = LaunchSpec {
         kind: LaunchKind::Pipes,
         argv: request.argv.clone(),
-        env: crate::connection::env_pairs(&request.env),
+        env,
         cwd: request.cwd.clone(),
         run_as: request.run_as.clone(),
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
     };
     shared.rest.starting(Some(name));
-    match crate::connection::launch(shared, reference, Some(name.to_string()), spec).await {
+    let drain = crate::process::Drain::Bounded;
+    let name = Some(name.to_string());
+    match crate::connection::launch(shared, reference, name, spec, drain).await {
         Ok(process) => Started::Process(process),
         Err(failure) => Started::Failed(failure.error),
     }

@@ -50,7 +50,7 @@ pub const MAX_COMMAND_LINE_BYTES: usize = 2048;
 
 /// The arguments the sentry owns, which the template's start decides: an entry that ends with
 /// `=` matches each value; any other matches itself and itself with `=` and a value.
-pub const SENTRY_OWNED: [&str; 29] = [
+pub const SENTRY_OWNED: [&str; 32] = [
     "aspace=",
     "randomize_kstack_offset=",
     "init_on_alloc=",
@@ -60,6 +60,9 @@ pub const SENTRY_OWNED: [&str; 29] = [
     "agentrun_sentry_tenant_root=",
     "ia32_emulation=",
     "oops=",
+    "transparent_hugepage=",
+    "transparent_hugepage_shmem=",
+    "transparent_hugepage_tmpfs=",
     "mitigations=",
     "nospectre_v1",
     "nospectre_v2",
@@ -80,6 +83,15 @@ pub const SENTRY_OWNED: [&str; 29] = [
     "reg_file_data_sampling=",
     "spec_rstack_overflow=",
     "nosmt",
+];
+
+/// No transparent huge pages in a sentry guest: their collapse and split is kernel code that a
+/// tenant reaches by plain memory use, and that kernel is the guest's second wall. `never` and not
+/// `deny` for shared memory: Linux 6.18 replaces a boot-time `deny` as it sets shared memory up.
+const NO_HUGE_PAGES: [&str; 3] = [
+    "transparent_hugepage=never",
+    "transparent_hugepage_shmem=never",
+    "transparent_hugepage_tmpfs=never",
 ];
 
 /// Arguments the driver renders or decides, which a base command line must not name.
@@ -177,10 +189,11 @@ pub struct SentryArguments {
 
 impl SentryArguments {
     /// The kernel arguments of a sentry guest, in the node's order: `aspace=on`,
-    /// `ia32_emulation=off`, `oops=panic`, `mitigations=off` unless the start keeps mitigations,
-    /// then each option the start asks for.
+    /// `ia32_emulation=off`, `oops=panic`, no transparent huge pages, `mitigations=off` unless the
+    /// start keeps mitigations, then each option the start asks for.
     pub fn words(&self) -> Vec<&'static str> {
         let mut out = vec!["aspace=on", "ia32_emulation=off", "oops=panic"];
+        out.extend(NO_HUGE_PAGES);
         if !self.cpu_mitigations {
             out.push("mitigations=off");
         }

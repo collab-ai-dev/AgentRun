@@ -572,6 +572,20 @@ pub struct ApplicationStatus {
         skip_serializing_if = "Option::is_none"
     )]
     pub failure: Option<String>,
+    /// The code the application's process ended with, where its end is why the phase is failed.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exit_code: Option<i64>,
+    /// The last of what that process wrote to its standard error, for who asked for the start. It is the workload's own text: the host logs none of it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_output: Option<String>,
     #[serde(
         default,
         deserialize_with = "present",

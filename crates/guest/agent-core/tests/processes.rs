@@ -5,17 +5,20 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agentrun_agent_core::{LaunchKind, Signal};
+use agentrun_agent_core::{Agent, LaunchKind, Signal};
 use agentrun_agent_state::{AgentBounds, ProcessKind, ProcessRef};
 use agentrun_guest_wire::AgentErrorCode;
+use agentrun_guest_wire::boot::ENVD_NAME;
 use agentrun_guest_wire::operations::{
     AttachResponse, CloseSessionResponse, CreateSessionResponse, ExecAccepted, ExecutionInputFrame,
     GuestFrame, HostFrame, KillExecutionFrame, OutputStreamName,
 };
 use serde_json::{Value, json};
-use support::{Answer, Client, Event, agent};
+use support::{Answer, Client, Event, FakePlatform, agent};
 
 fn exec(argv: &[&str]) -> Option<Value> {
     Some(json!({ "argv": argv }))
@@ -398,6 +401,65 @@ async fn a_kill_signals_the_group_and_a_grace_sends_sigterm_first() {
     }
 }
 
+/// A client of an agent whose clock is the test's: it moves on while everything waits.
+#[tokio::test(start_paused = true)]
+async fn an_exit_waits_for_what_the_leader_left_running() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request("a", "execute", exec(&["leave", "10000"]))
+        .await;
+    accepted(&client.answer(id).await);
+    let started = tokio::time::Instant::now();
+    let (out, _, exit) = client.until_exit().await;
+    assert_eq!(out, b"now\nlate\n");
+    assert_eq!(exit_code(&exit), 0);
+    assert!(started.elapsed() >= Duration::from_secs(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kill_after_the_leader_gives_its_streams_two_seconds() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request("a", "execute", exec(&["leave", "60000"]))
+        .await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let killed = tokio::time::Instant::now();
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: None,
+        }))
+        .await;
+    let (out, _, exit) = client.until_exit().await;
+    assert_eq!(out, b"now\n");
+    assert_eq!(exit_code(&exit), 0, "the leader ended by itself");
+    let waited = killed.elapsed();
+    assert!(waited >= Duration::from_secs(2) && waited < Duration::from_secs(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_supervised_execution_ends_within_two_seconds_of_its_leader() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let request = json!({
+        "argv": ["leave", "60000"],
+        "name": "service",
+        "supervision": {"restart": "never"},
+    });
+    let id = client.request("a", "execute", Some(request)).await;
+    accepted(&client.answer(id).await);
+    let started = tokio::time::Instant::now();
+    let (out, _, _) = client.until_exit().await;
+    assert_eq!(out, b"now\n");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 #[tokio::test]
 async fn a_name_runs_once_and_a_second_start_answers_the_running_one() {
     let (agent, record) = agent(AgentBounds::DEFAULT);
@@ -702,4 +764,99 @@ async fn a_detached_process_never_blocks_and_keeps_its_last_bytes() {
         }
     }
     assert_eq!(bytes, 1024);
+}
+
+#[tokio::test]
+async fn a_process_takes_the_sandbox_s_defaults_under_what_its_request_names() {
+    let platform = Arc::new(FakePlatform::new());
+    let record = Arc::clone(&platform.record);
+    let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        (pairs.iter())
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect()
+    };
+    *platform.environment.lock() = pairs(&[("LEVEL", "sandbox"), ("REGION", "north")]);
+    let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let env = json!({"LEVEL": "own", "OTHER": "o"});
+    let merged = pairs(&[("LEVEL", "own"), ("OTHER", "o"), ("REGION", "north")]);
+    let last = || record.spawns.lock().last().unwrap().env.clone();
+
+    let request = json!({"argv": ["exit", "0"], "env": env});
+    let id = client.request("a", "execute", Some(request)).await;
+    accepted(&client.answer(id).await);
+    assert_eq!(last(), merged);
+    client.until_exit().await;
+
+    let request = json!({"kind": "shell", "argv": ["sleep"], "env": env});
+    let id = client.request("b", "create_session", Some(request)).await;
+    client.answer(id).await;
+    assert_eq!(last(), merged);
+
+    // The SDK daemon is told the map by its own messages, and keeps no default of its birth.
+    let request = json!({"argv": ["sleep"], "name": ENVD_NAME, "env": {"OWN": "1"}});
+    let id = client.request("c", "execute", Some(request)).await;
+    accepted(&client.answer(id).await);
+    assert_eq!(last(), pairs(&[("OWN", "1")]));
+
+    let births = record.spawns.lock().len();
+    for (key, env) in [
+        ("d", json!({"": "x"})),
+        ("e", json!({"A=B": "x"})),
+        ("f", json!({"A\u{0}": "x"})),
+        ("g", json!({"A": "x\u{0}"})),
+        ("h", json!({"AGENTRUN_INTERNAL_X": "x"})),
+    ] {
+        for (operation, request) in [
+            ("execute", json!({"argv": ["sleep"], "env": env})),
+            (
+                "create_session",
+                json!({"kind": "shell", "argv": ["sleep"], "env": env}),
+            ),
+        ] {
+            let id = client
+                .request(&format!("{key}-{operation}"), operation, Some(request))
+                .await;
+            let refused = client.refusal(id).await;
+            assert_eq!(refused.code, AgentErrorCode::InvalidRequest, "{env}");
+        }
+    }
+    assert_eq!(record.spawns.lock().len(), births, "a refused start began");
+}
+
+/// The group is ended while the leader is unreaped: afterwards its PID may be another process's.
+#[tokio::test]
+async fn what_a_graceful_kill_leaves_is_ended_before_the_leader_is_reaped() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("s", "execute", exec(&["sleep"])).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: Some(60_000),
+        }))
+        .await;
+    client.until_exit().await;
+    for _ in 0..200 {
+        if !record.reaped.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(record.reaped.lock().len(), 1);
+    let sent = || -> Vec<Signal> { record.signals.lock().iter().map(|(_, s)| *s).collect() };
+    assert_eq!(sent(), [Signal::Terminate, Signal::Kill]);
+    assert_eq!(record.after_reap.load(Ordering::Acquire), 0);
+    // A kill of a process that is gone signals nobody.
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: None,
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sent().len(), 2);
 }

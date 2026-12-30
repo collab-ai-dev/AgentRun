@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -19,11 +18,12 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
     std::fs::write(dir.join("group"), "root:x:0:\n").unwrap();
     let births = Births::start().unwrap();
     let launcher = Launcher {
-        passwd_path: dir.join("passwd").to_str().unwrap().to_string(),
-        group_path: dir.join("group").to_str().unwrap().to_string(),
-        children: Arc::new(Mutex::new(HashSet::new())),
+        users: Arc::new(crate::users::UserFiles::at(
+            dir.join("passwd"),
+            dir.join("group"),
+        )),
         privileged: false,
-        reaped: Arc::new(tokio::sync::Notify::new()),
+        oom: Arc::default(),
     };
     let application = Arc::new(crate::application::Application::new(Arc::new(
         crate::application::LinuxAppHost {
@@ -80,10 +80,10 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         oom: Arc::new(OomRecord::default()),
         metadata: Arc::new(Metadata::default()),
         started: Instant::now(),
-        environment: crate::application::HeldEnvironment::new(
+        environment: Arc::new(crate::application::HeldEnvironment::new(
             crate::application::Environment::new(EPOCH.to_owned()),
             dir.join("environment.env"),
-        ),
+        )),
         application,
         places: crate::within::Places::root(),
         storage: crate::storage::Storage::new(crate::within::Places::root(), None),
@@ -413,6 +413,11 @@ async fn a_hook_runs_as_a_process_of_the_guest_with_the_sandbox_environment() {
         .environment
         .set(&serde_json::from_value(request).unwrap())
         .unwrap();
+    // Every process takes it, under what its request names.
+    assert_eq!(
+        platform.sandbox_environment(),
+        [("FROM_SANDBOX".to_string(), "s".to_string())]
+    );
     let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
     let mut host = Host::connect(&agent);
     host.hello(None).await;

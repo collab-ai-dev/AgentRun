@@ -93,14 +93,17 @@ An idle agent (512 MiB guest) holds 3,456 KiB of resident memory and 9 threads (
 
 | Thread | Count | Runs |
 |---|---|---|
-| Original thread | 1 | The orphan collector on `SIGCHLD` (as PID 1) |
+| Original thread | 1 | The orphan collector on `SIGCHLD` (as PID 1), and the two accept loops |
 | Runtime workers | One per vCPU, 2 to 8, nice -10 | Every connection, stream, watch and forward, as tasks |
 | Blocking pool | Up to 16 | Transfers' file work (one job a transfer at a time), stats, metrics, workspaces |
-| Birth threads | 4, for the agent's life | Every `fork` and `exec` of a child |
+| Birth threads | 4, for the agent's life | Every `fork` and `exec` of a child, side by side; 256 starts wait for one, and one more is refused as `resource_exhausted` before anything is begun |
 | Dedicated threads | One per lifecycle request | Mounts, reclaim, quiesce, thaw, resize |
 | Sentry threads | 2 while a sentry runs, in a sentry guest only | The drain of the sentry's log (64 KiB stack) and the reader of its control connection (256 KiB stack) ([sentry/integration.md](../sentry/integration.md#start)) |
 
-1. A child belongs to the thread that forked it, so every child is born on a birth thread that never exits.
+1. A child belongs to the thread that forked it, so every child is born on a birth thread that never exits, not even when
+a start panics. An orphan belongs to the original thread, whose collector waits for that thread's children alone
+(`__WNOTHREAD`): it needs no list of the agent's own children and no lock across a launch, so a program that loads slowly
+delays no other launch, and an own child that ended and still drains hides no orphan.
 
 2. Each child's pidfd is registered with the reactor; only when it is readable is the child looked at, with a wait that
 does not consume the status. **A leader stays a zombie until its output drains**, so its pid (its group ID) names no other
@@ -142,14 +145,23 @@ that exited first. A stream is read whether or not a client is attached, so a de
 Short reads share the 32 KiB blocks they are read into, so a process that writes short lines makes the agent hold little more than
 its rings count.
 
-3. An attached client more than its ring's window behind stops the stream's reader: a slow client slows its process as a
-pipe would, and loses no byte.
+3. An attached client that has not read what its ring can hold stops the stream's reader: a slow client slows its process as
+a pipe would, and loses no byte. What a ring can hold is its floor, what it holds of the shared budget and what is left of that,
+up to 256 KiB: **with the budget empty, a client 64 KiB behind stops its stream, and no unread byte is dropped for room.**
 
-4. Input carries its offset; the agent skips bytes it already accepted and refuses a gap. Past the input bounds, an
+4. Input carries its offset; the agent skips bytes it already accepted and refuses a gap. The room of a frame is held before
+its bytes are accepted, so an accepted byte is always queued. Past the input bounds, an
 execution answers `InputRefused` with the offset where room ended; a session a retryable `resource_exhausted` naming it.
 
-5. `KillExecution` and `CloseSession` signal the whole group or session; a kill with `grace_ms` sends SIGTERM first and kills
-once the leader ends or the grace (at most 60 s) passes; after the leader, its streams get 2 s to end.
+5. `KillExecution` signals the whole process group. `CloseSession` ends every process of a PTY's session, also the background jobs
+to which an interactive shell gave groups of their own; a program that began a session of its own runs on. Nothing is signalled
+once the leader is reaped, for its PID may be another process's by then. A kill with `grace_ms` sends SIGTERM first and kills
+once the leader ends or the grace (at most 60 s) passes; from the later of the leader's end and the kill, its streams get 2 s to end.
+**An execution that nobody killed exits once every stream has ended.** In `sh -c "worker & echo started"` the leader ends at once and
+`worker` holds the pipe: its later output arrives, it is never cut off by a closed pipe, and the exit comes after it. A client that
+wants the exit at once redirects the background program's output; one that gives the execution a timeout has the whole group killed
+at it. A session and a supervised execution get the 2 s after their leader without a kill: a terminal ends with its shell, and a
+restart waits for no program that the leader left running.
 
 6. An exited process keeps its record, output and status until 64 later exits push it out, or the output budget needs its
 bytes. A process that has not exited is never evicted.
@@ -157,11 +169,14 @@ bytes. A process that has not exited is never evicted.
 7. A start under a name while a process of that name runs starts nothing and answers that process with `started: false`.
 Names live in the process registry, which a snapshot carries.
 
-8. A process's environment is the agent's own, the defaults over it, the request's over them, and its user's home as `HOME`
-where none names one.
+8. A process's environment is the agent's own, the sandbox's defaults over it, the request's over them, and its user's home as `HOME`
+where none names one. That holds for executions, sessions, supervised restarts (with the defaults of that moment) and hooks. The
+SDK daemon takes no defaults: its initialization carries the whole map, and a later map takes its place. A request that
+names an empty name, a name with `=` or a zero byte, or an `AGENTRUN_INTERNAL_*` name is refused before anything starts.
 
-9. A leader the kernel's OOM killer ended carries `oom_killed` on its exit: the agent reads each kill from `/dev/kmsg` and
-marks the leader of its pid while the leader is unreaped (an exit by SIGKILL reads the log before the reap). In a sentry
+9. A leader the kernel's OOM killer ended carries `oom_killed` on its exit: the agent reads each kill from `/dev/kmsg`, and an
+exit by SIGKILL reads the log to its end and asks for its own PID before it is told, while the leader is unreaped. The memory
+guard marks a leader before it signals it. In a sentry
 guest a leader whose process the sentry ended for memory carries it too ([Memory guard](#memory-guard)). The metrics
 count every kill and keep the latest 32, which the sandbox's usage carries.
 
@@ -177,7 +192,7 @@ starts, and a combination the kernel or bubblewrap would refuse cannot be built.
 
 | `confinement` | What the process holds | Launch |
 |---|---|---|
-| Absent or `none` | What its user holds | Root with pipes: `posix_spawn`, no hook; otherwise `fork` and the hook |
+| Absent or `none` | What its user holds | Root with pipes and no OOM adjustment: `posix_spawn`, no hook, a bare name looked up in the child's `PATH` first; otherwise `fork` and the hook |
 | `hardened` | No capability in any set, `no_new_privs`, the filter | `fork`; the hook drops the bounding set, clears ambient and inheritable, changes the IDs, sets `no_new_privs`, installs the filter |
 | `sandbox` | bubblewrap's sandbox, as its user; the filter | `fork`; the hook changes the IDs and sets `no_new_privs`, then bubblewrap runs |
 | `kernel` | What its identity gives it inside the sentry | The sentry's control channel ([sentry/README.md](../sentry/README.md)) |
@@ -234,11 +249,21 @@ readiness, supervision and optional stop declaration, under the reserved name `t
 it); a memory snapshot carries the declaration. No restart accepts a command, user, directory or readiness override.
 
 A replacement (create or resume with `restart_application`, or the explicit restart route) is serialized with automatic launches
-of the name: it invalidates old supervision, runs the optional stop command, terminates the managed group with a grace, waits for
-the exit, then starts the fixed command with the selected defaults. A stop failure leaves the replacement failed and starts no
-other application; a readiness failure stops the new execution and its supervision and attempts the declared stop. The last
+of the name. It runs the optional stop command, terminates the managed group (SIGTERM, SIGKILL after 10 s) and waits for the exit;
+then it invalidates the old supervision and starts the fixed command with the selected defaults. Every step works within the
+replacement's one deadline. **The old process is the application until it has ended**: a stop command that fails or runs too long, or a process that
+outlives SIGKILL, leaves the replacement failed and starts nothing, and the old process keeps its supervision, its generation and
+its environment, so the next replacement ends it. A readiness failure attempts the declared stop for at most 3 s and ends the new
+execution and its supervision. A readiness command runs as the application's user and in its directory, for the node's check of
+a first start too. The last
 operation is kept: an identical retry within the same environment epoch and revision returns its outcome; an older generation
 cannot ask another replacement. Changing the environment alone never replaces the application.
+
+**An application that ends.** A command that ended and is not started again leaves the application `failed`, with its
+`exit_code` and `last_output`, the last 1 KiB of its standard error. The node looks at this between two readiness
+checks, so a start whose application ended fails within a second, not at the readiness timeout. A command that
+ended with 0 and declares a stop only launched what runs: nothing failed, and the readiness check decides. Who asked for
+the start is told the code and the text; the host logs the code only, since the text is the tenant's.
 
 ## Supervision
 

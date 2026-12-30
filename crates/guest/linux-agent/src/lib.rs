@@ -31,6 +31,7 @@ pub mod reclaim;
 pub mod sdk_group;
 pub mod seed;
 pub mod sentry;
+pub mod session;
 pub mod spawn;
 pub mod start;
 pub mod storage;

@@ -30,8 +30,6 @@ mod linux {
     use agentrun_agent_core::{Agent, ForwardTimings, Forwarder, GuestPlatform};
     use agentrun_agent_state::AgentBounds;
     use parking_lot::Mutex;
-    use tokio::io::AsyncReadExt;
-    use tokio::sync::Notify;
 
     use agentrun_guest_wire::BootArguments;
     use agentrun_guest_wire::operations::validate;
@@ -40,7 +38,7 @@ mod linux {
     use crate::guard::{Guard, GuardShared, workload_limit};
     use crate::metrics::mem_info;
     use crate::mounts::{held_by_kernel, parse_mountinfo, rootfs};
-    use crate::oom::{OomRecord, parse_kill};
+    use crate::oom::OomRecord;
     use crate::platform::{LinuxGuest, Metadata, uptime_us, vm_generation_device};
     use crate::seed::{MACHINE_ID_FILE, SeedTaker, machine_id_of_uuid, write_machine_id};
     use crate::spawn::{Births, FdStream, Launcher};
@@ -147,17 +145,15 @@ mod linux {
         pid1: bool,
         epoch: String,
     ) -> Result<(), Error> {
-        let children = Arc::new(Mutex::new(std::collections::HashSet::new()));
-        let reaped = Arc::new(Notify::new());
-        let oom = Arc::new(OomRecord::default());
+        let kernel_log = open_kernel_log();
+        let log_ready = kernel_log.as_ref().and_then(|log| log.try_clone().ok());
+        let oom = Arc::new(kernel_log.map_or_else(OomRecord::default, OomRecord::reading));
         let guard_shared = Arc::new(GuardShared::default());
         let births = Births::start().map_err(system("start the birth threads"))?;
         let launcher = Launcher {
-            passwd_path: "/etc/passwd".to_string(),
-            group_path: "/etc/group".to_string(),
-            children: Arc::clone(&children),
+            users: Arc::new(crate::users::UserFiles::of_guest()),
             privileged: rustix::process::geteuid().is_root(),
-            reaped: Arc::clone(&reaped),
+            oom: Arc::clone(&oom),
         };
         // In a sentry guest, the agent's own sentry: every execution and session runs in it.
         let sentry_binary = boot.sentry.as_ref().map(|_| {
@@ -172,8 +168,6 @@ mod linux {
                 let host = crate::sentry::system::KernelHost {
                     binary,
                     tree: crate::tenant::TENANT_TREE.into(),
-                    children: Arc::clone(&children),
-                    reaped: Arc::clone(&reaped),
                 };
                 let ended = Arc::clone(&oom);
                 crate::sentry::AgentSentry::new(
@@ -214,12 +208,12 @@ mod linux {
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
             agent_start_uptime_us,
             ready_uptime_us: AtomicU64::new(0),
-            births,
+            births: births.clone(),
             launcher,
-            environment: crate::application::HeldEnvironment::new(
+            environment: Arc::new(crate::application::HeldEnvironment::new(
                 crate::application::Environment::new(epoch),
                 crate::env_file::ENVIRONMENT_FILE.into(),
-            ),
+            )),
             storage: crate::storage::Storage::new(
                 places.clone(),
                 sentry
@@ -267,7 +261,9 @@ mod linux {
         }
         let agent = Agent::new(Arc::clone(&guest), AgentBounds::DEFAULT);
         guest.application.attach_checks(Arc::new(agent.clone()));
-        tokio::spawn(read_kernel_log(agent.clone(), Arc::clone(&oom)));
+        if let Some(log) = log_ready {
+            tokio::spawn(read_kernel_log(log, Arc::clone(&oom)));
+        }
         let wire = VsockListener::bind(AGENT_PORT).map_err(system("bind the agent's port"))?;
         let forwards =
             VsockListener::bind(FORWARD_PORT).map_err(system("bind the forward port"))?;
@@ -311,14 +307,13 @@ mod linux {
             if boot.android {
                 start_android();
             }
-            tokio::spawn(reaper::collect_orphans(children, reaped));
         }
         // After the move into the workload's cgroup and before the listeners accept, so no
         // tenant code runs before the sentry.
         if let Some(sentry) = sentry
-            && let Err(error) = tokio::task::spawn_blocking(move || sentry.boot_start()).await
+            && let Err(reason) = births.run(move || sentry.boot_start()).await
         {
-            log::line(&format!("the sentry's boot start did not run: {error}"));
+            log::line(&format!("the sentry's boot start did not run: {reason:?}"));
         }
         log::line(&format!(
             "ready: {} listening on vsock {AGENT_PORT} and {FORWARD_PORT}",
@@ -353,7 +348,13 @@ mod linux {
             let forwarder = forwarder.clone();
             async move { forwarder.serve(stream).await }
         });
-        tokio::join!(wire_loop, forward_loop);
+        // This future runs on the original thread, whose children the orphans are.
+        let orphans = async {
+            if pid1 {
+                reaper::collect_orphans().await;
+            }
+        };
+        tokio::join!(wire_loop, forward_loop, orphans);
         Ok(())
     }
 
@@ -436,40 +437,32 @@ mod linux {
         }
     }
 
-    /// Reads the kernel's log for OOM kills, from its end.
-    async fn read_kernel_log<P: agentrun_agent_core::GuestPlatform>(
-        agent: Agent<P>,
-        oom: Arc<OomRecord>,
-    ) {
+    /// The kernel's log from its end on, where it can be opened.
+    fn open_kernel_log() -> Option<std::fs::File> {
         use rustix::fs::{Mode, OFlags, SeekFrom, open, seek};
-        let Ok(fd) = open(
+        let Ok(log) = open(
             "/dev/kmsg",
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) else {
             log::line("cannot open the kernel log: OOM kills go unread");
+            return None;
+        };
+        let _ = seek(&log, SeekFrom::End(0));
+        Some(log.into())
+    }
+
+    /// Records the OOM kills that the kernel's log tells, whenever `log` has something to read.
+    async fn read_kernel_log(log: std::fs::File, oom: Arc<OomRecord>) {
+        let Ok(log) = crate::spawn::register(log.into(), tokio::io::Interest::READABLE) else {
+            log::line("cannot watch the kernel log: an OOM kill is read once its process ended");
             return;
         };
-        let _ = seek(&fd, SeekFrom::End(0));
-        let Ok(mut log) = FdStream::new(fd, false) else {
-            return;
-        };
-        let mut record = vec![0u8; 8192];
-        loop {
-            match log.read(&mut record).await {
-                Ok(0) => return,
-                Ok(read) => {
-                    let text = String::from_utf8_lossy(&record[..read]);
-                    if let Some(kill) = parse_kill(&text, crate::unix_ms()) {
-                        if let Ok(pid) = u32::try_from(kill.pid) {
-                            agent.mark_oom_killed(pid);
-                        }
-                        oom.record(kill);
-                    }
-                }
-                // Records overwritten before they were read.
-                Err(error) if error.raw_os_error() == Some(libc::EPIPE) => {}
-                Err(_) => return,
+        while let Ok(mut ready) = log.readable().await {
+            if oom.catch_up() {
+                ready.clear_ready();
+            } else {
+                tokio::task::yield_now().await;
             }
         }
     }

@@ -379,7 +379,7 @@ mod linux {
     use crate::oom::{OomKill, OomRecord, OomScope};
 
     /// Starts the guard's thread over the cgroup at `dir`. `mark` marks a leader the guard
-    /// ended.
+    /// is about to end.
     pub fn spawn(
         dir: &str,
         guard: Guard,
@@ -474,12 +474,14 @@ mod linux {
                                 wait_for_memory(&files, &mut guard, &now, &mut events, &mut stat);
                                 continue;
                             }
+                            // The mark comes before the signal: the end of a leader may be told
+                            // before this thread runs again.
+                            mark(victim.pid);
                             let pid = rustix::process::Pid::from_raw(victim.pid as i32);
                             if let Some(pid) = pid
                                 && rustix::process::kill_process(pid, rustix::process::Signal::KILL)
                                     .is_ok()
                             {
-                                mark(victim.pid);
                                 let first = record.record(OomKill {
                                     pid: u64::from(victim.pid),
                                     process: command(&proc_dir, victim.pid),

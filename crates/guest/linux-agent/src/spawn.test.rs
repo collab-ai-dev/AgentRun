@@ -16,11 +16,9 @@ fn launcher(dir: &std::path::Path) -> Launcher {
     let group = dir.join("group");
     std::fs::write(&group, "root:x:0:\n").unwrap();
     Launcher {
-        passwd_path: passwd.to_str().unwrap().to_string(),
-        group_path: group.to_str().unwrap().to_string(),
-        children: Arc::new(Mutex::new(HashSet::new())),
+        users: Arc::new(crate::users::UserFiles::at(passwd, group)),
         privileged: false,
-        reaped: Arc::new(tokio::sync::Notify::new()),
+        oom: Arc::default(),
     }
 }
 
@@ -44,7 +42,7 @@ async fn start(launcher: &Launcher, spec: LaunchSpec) -> Result<SpawnedProcess, 
         .await
         .unwrap()
     {
-        Ok(started) => drive(launcher, started),
+        Ok(started) => drive(started),
         Err(error) => Err(error),
     }
 }
@@ -75,7 +73,6 @@ async fn a_process_with_pipes_runs_its_command_with_its_environment() {
     )
     .await
     .unwrap();
-    assert!(launcher.children.lock().contains(&process.pid));
     let mut input = process.input.take().unwrap();
     input.write_all(b"there\n").await.unwrap();
     input.shutdown().await.unwrap();
@@ -89,7 +86,6 @@ async fn a_process_with_pipes_runs_its_command_with_its_environment() {
         .unwrap();
     assert_eq!(exit.code, 3);
     process.control.reap();
-    assert!(!launcher.children.lock().contains(&process.pid));
 }
 
 #[tokio::test]
@@ -154,7 +150,6 @@ async fn a_missing_program_is_refused_before_any_child_exists() {
         error.error.message
     );
     assert!(!error.indeterminate);
-    assert!(launcher.children.lock().is_empty());
 }
 
 #[tokio::test]
@@ -212,4 +207,191 @@ fn an_exit_code_is_the_status_or_128_plus_the_signal() {
     assert_eq!(exit_code(None, Some(9)), 137);
     assert_eq!(exit_code(None, Some(15)), 143);
     assert_eq!(exit_code(None, None), -1);
+}
+
+#[tokio::test]
+async fn births_run_beside_each_other_and_one_too_many_is_refused() {
+    let births = Births::start().unwrap();
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let (begun, begins) = std::sync::mpsc::channel();
+    // Each thread is in a birth of its own at the same time.
+    let held: Vec<_> = (0..BIRTH_THREADS)
+        .map(|_| {
+            let (gate, begun) = (Arc::clone(&gate), begun.clone());
+            births.run(move || {
+                begun.send(()).unwrap();
+                let _ = gate.lock().recv();
+            })
+        })
+        .collect();
+    for _ in 0..BIRTH_THREADS {
+        begins.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    let queued: Vec<_> = (0..BIRTHS_QUEUED).map(|n| births.run(move || n)).collect();
+    let refused = births.run(|| ()).await.unwrap_err();
+    assert_eq!(refused, NoBirth::Busy);
+    let error = SpawnError::from(refused);
+    assert_eq!(error.error.code, AgentErrorCode::ResourceExhausted);
+    assert!(!error.indeterminate, "nothing was begun");
+    drop(open);
+    for birth in held {
+        birth.await.unwrap();
+    }
+    for (n, birth) in queued.into_iter().enumerate() {
+        assert_eq!(birth.await, Ok(n));
+    }
+}
+
+#[tokio::test]
+async fn a_birth_that_panics_leaves_every_thread() {
+    let births = Births::start().unwrap();
+    for _ in 0..=BIRTH_THREADS {
+        let answer: Result<(), NoBirth> = births.run(|| panic!("a birth breaks off")).await;
+        assert_eq!(answer, Err(NoBirth::Broken));
+        assert!(SpawnError::from(NoBirth::Broken).indeterminate);
+    }
+    let all = Arc::new(std::sync::Barrier::new(BIRTH_THREADS));
+    let meets: Vec<_> = (0..BIRTH_THREADS)
+        .map(|_| {
+            let all = Arc::clone(&all);
+            births.run(move || {
+                all.wait();
+            })
+        })
+        .collect();
+    for meet in meets {
+        let met = tokio::time::timeout(Duration::from_secs(10), meet).await;
+        assert_eq!(met.unwrap(), Ok(()));
+    }
+}
+
+#[test]
+fn a_program_is_found_where_the_child_would_find_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let place = |name: &str, mode: u32| {
+        let at = dir.path().join(name);
+        std::fs::create_dir(&at).unwrap();
+        let file = at.join("tool");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        (at.to_str().unwrap().to_owned(), file)
+    };
+    let (plain, _) = place("plain", 0o644);
+    let (first, tool) = place("first", 0o755);
+    let (second, _) = place("second", 0o755);
+    let path = format!("/no/such/place:{plain}:{first}:{second}");
+    assert_eq!(on_path("tool", &path), Some(tool));
+    assert_eq!(on_path("other", &path), None);
+    assert_eq!(on_path("./tool", &path), None, "a path is no name");
+    // What stands before it may hold another one, in the child's directory.
+    assert_eq!(on_path("tool", &format!(".:{first}")), None);
+    assert_eq!(on_path("tool", &format!(":{first}")), None);
+}
+
+#[tokio::test]
+async fn a_program_named_without_its_path_sees_the_name_it_was_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = launcher(dir.path());
+    let mut named = spec(&["sh", "-c", "echo $0"], LaunchKind::Pipes);
+    named
+        .env
+        .push(("PATH".to_owned(), "/usr/bin:/bin".to_owned()));
+    let mut process = start(&launcher, named).await.unwrap();
+    let mut outputs = std::mem::take(&mut process.outputs);
+    assert_eq!(read_all(&mut outputs[0].1).await, b"sh\n");
+    process.control.exited().await;
+    process.control.reap();
+}
+
+/// Linux: a pidfd ends each process, and `/proc` lists them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_kill_of_a_pty_ends_the_jobs_its_shell_left_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = launcher(dir.path());
+    // With job control each job has a process group of its own.
+    let script = "set -m; sleep 300 & echo job=$!; wait";
+    let kind = LaunchKind::Pty {
+        rows: 24,
+        columns: 80,
+    };
+    let mut process = start(&launcher, spec(&["/bin/sh", "-c", script], kind))
+        .await
+        .unwrap();
+    let mut output = process.outputs.pop().unwrap().1;
+    let mut text = String::new();
+    let job: i32 = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut piece = [0u8; 256];
+        loop {
+            let read = output.read(&mut piece).await.unwrap();
+            text.push_str(&String::from_utf8_lossy(&piece[..read]));
+            if let Some((_, after)) = text.split_once("job=")
+                && let Some((job, _)) = after.split_once(['\r', '\n'])
+            {
+                return job.parse().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let runs = || {
+        std::fs::read_to_string(format!("/proc/{job}/stat"))
+            .is_ok_and(|stat| !stat.rsplit_once(')').unwrap().1.starts_with(" Z"))
+    };
+    assert!(runs());
+    assert_ne!(
+        std::fs::read_to_string(format!("/proc/{job}/stat"))
+            .unwrap()
+            .split_ascii_whitespace()
+            .nth(4)
+            .unwrap(),
+        process.pid.to_string(),
+        "the job is in the group of its shell: nothing is proven"
+    );
+    process.control.signal(Signal::Kill).unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(10), process.control.exited())
+        .await
+        .unwrap();
+    assert_eq!(exit.code, 137);
+    process.control.reap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runs() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_end_by_sigkill_asks_the_kernel_s_log_whether_it_was_for_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, log) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    log.set_nonblocking(true).unwrap();
+    let mut launcher = launcher(dir.path());
+    launcher.oom = Arc::new(OomRecord::reading(std::os::fd::OwnedFd::from(log).into()));
+    let process = start(&launcher, spec(&["/bin/sleep", "300"], LaunchKind::Pipes))
+        .await
+        .unwrap();
+    process.control.signal(Signal::Kill).unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(10), process.control.exited())
+        .await
+        .unwrap();
+    assert_eq!(exit.code, 137);
+    // Its caller's kill: the log says nothing.
+    assert!(!process.control.oom_killed(&exit));
+    let line = format!(
+        "3,1,1,-;Out of memory: Killed process {} (sleep)",
+        process.pid
+    );
+    kernel.send(line.as_bytes()).unwrap();
+    let own = ExitInfo {
+        code: 1,
+        setup_error: None,
+    };
+    assert!(!process.control.oom_killed(&own));
+    assert!(process.control.oom_killed(&exit));
+    process.control.reap();
 }

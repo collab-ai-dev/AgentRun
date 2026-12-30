@@ -1,8 +1,13 @@
-//! OOM kills: the kernel logs each one to `/dev/kmsg`; the agent reads the log, marks the leader
-//! of the killed PID while it is unreaped, and keeps a count and the latest 32 for the guest's
-//! usage. Its memory guard's own kills join the same record.
+//! OOM kills: the kernel logs each one to `/dev/kmsg`; the agent reads the log, and keeps a count
+//! and the latest 32 for the guest's usage. Its memory guard's own kills join the same record.
+//!
+//! The log is read when it has something, and by the end of every leader that SIGKILL ended: the
+//! kernel sends the signal before it writes the line, and the line may be read after the end is
+//! seen. An end asks the record before it is told, while the leader is unreaped and its PID is no
+//! other process's.
 
 use std::collections::VecDeque;
+use std::io::{ErrorKind, Read as _};
 use std::time::{Duration, Instant};
 
 pub use agentrun_guest_wire::operations::{OomKill, OomScope};
@@ -10,6 +15,11 @@ use parking_lot::Mutex;
 
 /// The kills a record keeps.
 pub const KEPT: usize = 32;
+/// The log records one catch-up reads at most: a log that is written without an end holds no
+/// process's end.
+const CATCH_UP_MOST: usize = 4096;
+/// The longest record of the kernel's log.
+const LOG_RECORD_MAX: usize = 8192;
 /// The longest command name kept, in characters.
 pub const COMMAND_MAX: usize = 64;
 
@@ -57,9 +67,53 @@ pub fn parse_kill(record: &str, at_unix_ms: u64) -> Option<OomKill> {
 #[derive(Debug, Default)]
 pub struct OomRecord {
     inner: Mutex<(u64, VecDeque<(OomKill, Instant)>)>,
+    log: Option<Mutex<std::fs::File>>,
 }
 
 impl OomRecord {
+    /// A record of what `log` tells: a descriptor that does not block and gives one log record to
+    /// a read.
+    pub fn reading(log: std::fs::File) -> OomRecord {
+        OomRecord {
+            log: Some(Mutex::new(log)),
+            ..OomRecord::default()
+        }
+    }
+
+    /// Records the kills that the kernel's log told since it was last read. Answers whether the
+    /// log was read to its end.
+    pub fn catch_up(&self) -> bool {
+        let Some(log) = &self.log else {
+            return true;
+        };
+        // Who comes second waits for the first: what that one read is recorded by then.
+        let mut log = log.lock();
+        let mut record = [0u8; LOG_RECORD_MAX];
+        for _ in 0..CATCH_UP_MOST {
+            match log.read(&mut record) {
+                Ok(0) => return true,
+                Ok(read) => {
+                    let text = String::from_utf8_lossy(&record[..read]);
+                    if let Some(kill) = parse_kill(&text, crate::unix_ms()) {
+                        self.record(kill);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                // Records overwritten before they were read: the next read gives the oldest left.
+                Err(error) if error.raw_os_error() == Some(libc::EPIPE) => {}
+                // Its end, or a log that cannot be read.
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Whether a kill of `pid` was recorded since `born`, the start of the process that has it.
+    pub fn killed_since(&self, pid: u32, born: Instant) -> bool {
+        let inner = self.inner.lock();
+        (inner.1.iter()).any(|(kill, at)| kill.pid == u64::from(pid) && *at >= born)
+    }
+
     /// Records a kill; answers whether it is one of its own. The kernel and the guard may end the
     /// same process at the same moment: that is one kill, the one recorded first.
     pub fn record(&self, kill: OomKill) -> bool {

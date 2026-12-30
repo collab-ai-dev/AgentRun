@@ -1,8 +1,79 @@
 //! Who a process is: root, or a user the image's `/etc/passwd` lists, with its primary group,
-//! the groups `/etc/group` gives it and its home. A user the image does not list is refused.
+//! the groups `/etc/group` gives it and its home. A user the image does not list is refused. The
+//! two files are read again only once they changed: each start of a process looks at them.
+
+use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::RunAs;
+use parking_lot::Mutex;
+
+/// The image's users and groups as text, kept while their files stay the same.
+#[derive(Debug)]
+pub struct UserFiles {
+    passwd: UserFile,
+    group: UserFile,
+}
+
+impl UserFiles {
+    /// The guest's own.
+    pub fn of_guest() -> UserFiles {
+        UserFiles::at("/etc/passwd".into(), "/etc/group".into())
+    }
+
+    /// The files at `passwd` and `group`.
+    pub fn at(passwd: PathBuf, group: PathBuf) -> UserFiles {
+        let file = |path| UserFile {
+            path,
+            kept: Mutex::default(),
+        };
+        UserFiles {
+            passwd: file(passwd),
+            group: file(group),
+        }
+    }
+
+    /// The users' text and the groups', as they stand; one that cannot be read is empty.
+    pub fn read(&self) -> (Arc<str>, Arc<str>) {
+        (self.passwd.read(), self.group.read())
+    }
+}
+
+/// Which content a file held: its device, inode and size, and when it last changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Version {
+    file: (u64, u64, u64),
+    changed: (i64, i64),
+}
+
+#[derive(Debug)]
+struct UserFile {
+    path: PathBuf,
+    kept: Mutex<Option<(Version, Arc<str>)>>,
+}
+
+impl UserFile {
+    fn read(&self) -> Arc<str> {
+        // The version comes first: a change between the two is read again the next time.
+        let version = std::fs::metadata(&self.path).ok().map(|meta| Version {
+            file: (meta.dev(), meta.ino(), meta.size()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        });
+        let mut kept = self.kept.lock();
+        if let (Some(version), Some((held, text))) = (version, kept.as_ref())
+            && version == *held
+        {
+            return Arc::clone(text);
+        }
+        let text: Arc<str> = std::fs::read_to_string(&self.path)
+            .unwrap_or_default()
+            .into();
+        *kept = version.map(|version| (version, Arc::clone(&text)));
+        text
+    }
+}
 
 /// A process's identity.
 #[derive(Clone, Debug, PartialEq, Eq)]

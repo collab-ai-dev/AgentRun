@@ -6,7 +6,7 @@
 //! class's jobs or refuses it at once. An admitted request runs to its end whatever happens to
 //! its connection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use agentrun_agent_state::{
     Claim, Outcome, ProcessKind, ProcessRef, Refusal, RememberedAnswer, Resolution, UploadLookup,
 };
 use agentrun_guest_wire::agent::v1::{FileCredit, FileInput, SessionInput};
+use agentrun_guest_wire::boot::ENVD_NAME;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, AttachRequest, AttachResponse, CloseSessionResponse,
     CreateSessionRequest, CreateSessionResponse, DownloadOpened, ErrorFrame, ExchangeMarks,
@@ -42,7 +43,7 @@ use crate::operations::check;
 use crate::platform::{
     DownloadSource, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen,
 };
-use crate::process::{InputResult, Process, feed, forward, pump, wait_exit};
+use crate::process::{Drain, InputResult, Process, feed, forward, pump, wait_exit};
 use crate::transfer::{Download, InputStep, Upload, UploadEnd, send_download, write_job};
 use crate::writer::{self, ControlLane, LaneSizes, Outbox};
 
@@ -963,13 +964,37 @@ async fn handle<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, Failure> {
     }
 }
 
-pub(crate) fn env_pairs(
-    env: &Option<std::collections::BTreeMap<String, String>>,
-) -> Vec<(String, String)> {
-    env.iter()
-        .flatten()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+/// The start of the names that no request may set in a process's environment: the node's own.
+pub const RESERVED_ENV_PREFIX: &str = "AGENTRUN_INTERNAL_";
+
+/// What the process of a request finds in its environment over the agent's own: the sandbox's
+/// defaults, and what the request names over them.
+///
+/// The SDK daemon, known by its `name`, takes no defaults: its first message carries the whole
+/// map, and a later one takes the place of that. A default it was born with would stay.
+pub(crate) fn environment_of<P: GuestPlatform>(
+    platform: &P,
+    name: Option<&str>,
+    env: &Option<BTreeMap<String, String>>,
+) -> Result<Vec<(String, String)>, AgentError> {
+    let mut entries = if name == Some(ENVD_NAME) {
+        BTreeMap::new()
+    } else {
+        platform.sandbox_environment().into_iter().collect()
+    };
+    for (name, value) in env.iter().flatten() {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(invalid(format!("{name:?} is not an environment name")));
+        }
+        if name.starts_with(RESERVED_ENV_PREFIX) {
+            return Err(invalid(format!("{name} is a name the node keeps")));
+        }
+        if value.contains('\0') {
+            return Err(invalid(format!("the value of {name} holds a zero byte")));
+        }
+        entries.insert(name.clone(), value.clone());
+    }
+    Ok(entries.into_iter().collect())
 }
 
 async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result<Handled, Failure> {
@@ -979,6 +1004,11 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
     {
         shared.supervisor.room(name)?;
     }
+    let env = environment_of(
+        shared.platform.as_ref(),
+        request.name.as_deref(),
+        &request.env,
+    )?;
     let reserved = shared
         .processes
         .lock()
@@ -1005,14 +1035,19 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
     let spec = LaunchSpec {
         kind: LaunchKind::Pipes,
         argv: request.argv.clone(),
-        env: env_pairs(&request.env),
+        env,
         cwd: request.cwd.clone(),
         run_as: request.run_as.clone(),
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
     };
     shared.rest.starting(request.name.as_deref());
-    let process = launch(shared, reference, request.name.clone(), spec).await?;
+    // The restart of a supervised execution waits for no program that its leader left running.
+    let drain = match request.supervision {
+        Some(_) => Drain::Bounded,
+        None => Drain::Whole,
+    };
+    let process = launch(shared, reference, request.name.clone(), spec, drain).await?;
     match (&request.name, request.supervision.is_some()) {
         (Some(_), true) => crate::supervise::adopt(shared, request, Arc::clone(&process)),
         (Some(name), false) => shared.supervisor.release(name),
@@ -1034,6 +1069,7 @@ async fn create_session<P: GuestPlatform>(
     request: CreateSessionRequest,
 ) -> Result<Handled, Failure> {
     let shared = &job.context.shared;
+    let env = environment_of(shared.platform.as_ref(), None, &request.env)?;
     let reference = match shared.processes.lock().reserve(ProcessKind::Session, None) {
         Ok(reference) => reference,
         Err(_) => return Err(exhausted("live processes are full").into()),
@@ -1054,13 +1090,13 @@ async fn create_session<P: GuestPlatform>(
     let spec = LaunchSpec {
         kind,
         argv: request.argv,
-        env: env_pairs(&request.env),
+        env,
         cwd: request.cwd,
         run_as: request.run_as,
         confinement: request.confinement,
         oom_score_adj: None,
     };
-    let process = launch(shared, reference, None, spec).await?;
+    let process = launch(shared, reference, None, spec, Drain::Bounded).await?;
     let (_, _, _, generation) = process.attach(&[]);
     Ok(Handled {
         answer: AgentResponse::SessionCreated(CreateSessionResponse {
@@ -1073,12 +1109,13 @@ async fn create_session<P: GuestPlatform>(
 }
 
 /// Starts a reserved process and its tasks: a reader for each stream, a feeder for its input,
-/// and a waiter for its end.
+/// and a waiter for its end, which waits for its streams as `drain` says.
 pub(crate) async fn launch<P: GuestPlatform>(
     shared: &Arc<Shared<P>>,
     reference: ProcessRef,
     name: Option<String>,
     spec: LaunchSpec,
+    drain: Drain,
 ) -> Result<Arc<Process>, Failure> {
     let spawned = match shared.platform.spawn(spec).await {
         Ok(spawned) => spawned,
@@ -1129,7 +1166,8 @@ pub(crate) async fn launch<P: GuestPlatform>(
     let waiter_shared = Arc::clone(shared);
     let waited = Arc::clone(&process);
     tokio::spawn(async move {
-        wait_exit(Arc::clone(&waited), Arc::clone(&waiter_shared.budgets)).await;
+        let budgets = Arc::clone(&waiter_shared.budgets);
+        wait_exit(Arc::clone(&waited), budgets, drain).await;
         {
             let mut leaders = waiter_shared.leaders.lock();
             if leaders

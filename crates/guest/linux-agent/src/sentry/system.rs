@@ -21,7 +21,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
@@ -31,7 +30,6 @@ use rustix::process::{Pid, Signal, WaitOptions};
 use super::args::{Launch, control_name, sentry_args};
 use super::view::BindFlags;
 use super::{Booted, SentryHost, StartPlan, Unbound};
-use crate::spawn::Children;
 
 /// Where every control directory of the agent's sentries lives.
 pub const RUN_DIR: &str = "/run/agentrun-sentry";
@@ -49,10 +47,6 @@ pub struct KernelHost {
     pub binary: PathBuf,
     /// The tenant's tree, the view's `/`.
     pub tree: PathBuf,
-    /// The agent's tracked children: the sentry is one, so the orphan collector leaves it.
-    pub children: Children,
-    /// Told after the sentry's reap, so the orphan collector looks again.
-    pub reaped: Arc<tokio::sync::Notify>,
 }
 
 fn failed(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
@@ -218,12 +212,9 @@ impl KernelHost {
                 .stderr(Stdio::from(errors))
                 .process_group(0);
             inherit_in_child(&mut command, inherited);
-            // The tracked set is held across the fork, so the orphan collector never takes it.
-            let mut children = self.children.lock();
             let child = command
                 .spawn()
                 .map_err(failed(&format!("start {}", self.binary.display())))?;
-            children.insert(child.id());
             child.id()
         };
         let pid = i32::try_from(pid).map_err(|_| "the sentry's PID is out of range".to_string())?;
@@ -265,15 +256,11 @@ impl SentryHost for KernelHost {
             return;
         };
         let _ = rustix::process::kill_process_group(group, Signal::KILL);
-        // The sentry is the agent's child, reaped here; its own children are the orphan
+        // The sentry is a birth thread's child, reaped here; its own children are the orphan
         // collector's.
         while let Err(rustix::io::Errno::INTR) =
             rustix::process::waitpid(Some(group), WaitOptions::empty())
         {}
-        if let Ok(tracked) = u32::try_from(pid) {
-            self.children.lock().remove(&tracked);
-        }
-        self.reaped.notify_one();
         let mut pause = Duration::from_millis(1);
         while rustix::process::test_kill_process_group(group).is_ok() {
             let _ = rustix::process::kill_process_group(group, Signal::KILL);

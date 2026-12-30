@@ -80,16 +80,31 @@ impl OutputRing {
         want.saturating_sub(self.borrowed)
     }
 
+    /// The bytes kept that a client at `client` has not read.
+    fn unread(&self, client: u64) -> u64 {
+        self.end().saturating_sub(client.max(self.start))
+    }
+
     /// How many more bytes the stream may produce before it would drop a byte a client at
-    /// `client` has not read: a client more than the ring's window behind stops the stream.
-    pub fn room_for(&self, client: u64, limits: RingLimits) -> u64 {
-        let unread = self.end().saturating_sub(client);
-        limits.max.saturating_sub(unread)
+    /// `client` has not read: a client further behind than what the ring holds, and what `budget`
+    /// has left for it up to its most, stops the stream.
+    pub fn room_for(&self, client: u64, limits: RingLimits, budget: &ByteBudget) -> u64 {
+        let holds = limits.floor.min(limits.max) + self.borrowed;
+        let may_hold = holds.saturating_add(budget.available()).min(limits.max);
+        may_hold.saturating_sub(self.unread(client))
     }
 
     /// Appends `data`. Bytes past the floor are taken from `budget` as far as it has room; past
-    /// what the ring may then keep, its oldest bytes are dropped.
-    pub fn push(&mut self, data: Bytes, limits: RingLimits, budget: &ByteBudget) {
+    /// what the ring may then keep, its oldest bytes are dropped, but none that an attached
+    /// `client` has not read. Its reader asked for the room before it read, so what another stream
+    /// took of the budget meanwhile puts a ring over by one read at most.
+    pub fn push(
+        &mut self,
+        data: Bytes,
+        client: Option<u64>,
+        limits: RingLimits,
+        budget: &ByteBudget,
+    ) {
         if data.is_empty() {
             return;
         }
@@ -100,7 +115,8 @@ impl OutputRing {
             self.borrowed += budget.take_up_to(need);
         }
         let keep = limits.floor.min(limits.max) + self.borrowed;
-        self.drop_front(self.len.saturating_sub(keep));
+        let unread = client.map_or(0, |client| self.unread(client));
+        self.drop_front(self.len.saturating_sub(keep.max(unread)));
         self.settle(limits, budget);
     }
 

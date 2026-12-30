@@ -538,6 +538,8 @@ impl HostGuest {
             environment_revision: environment.1,
             execution_id: None,
             failure: None,
+            exit_code: None,
+            last_output: None,
             operation_id: None,
         }
     }

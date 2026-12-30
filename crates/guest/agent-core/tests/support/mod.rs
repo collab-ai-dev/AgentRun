@@ -62,6 +62,8 @@ pub struct Record {
     pub signals: Mutex<Vec<(u32, Signal)>>,
     pub resizes: Mutex<Vec<(u32, u16, u16)>>,
     pub reaped: Mutex<Vec<u32>>,
+    /// Signals sent to a process that was reaped.
+    pub after_reap: AtomicU32,
     pub blocking: Mutex<Vec<(String, String)>>,
 }
 
@@ -73,6 +75,8 @@ pub struct FakePlatform {
     /// While set, a write-back of a disk does not end.
     pub write_backs_hang: Mutex<bool>,
     pub write_backs_go: parking_lot::Condvar,
+    /// The sandbox's environment.
+    pub environment: Mutex<Vec<(String, String)>>,
     next_pid: AtomicU32,
 }
 
@@ -84,6 +88,7 @@ impl FakePlatform {
             gate: Arc::new(Notify::new()),
             write_backs_hang: Mutex::new(false),
             write_backs_go: parking_lot::Condvar::new(),
+            environment: Mutex::default(),
             next_pid: AtomicU32::new(100),
         }
     }
@@ -99,6 +104,9 @@ struct FakeControl {
 impl ProcessControl for FakeControl {
     fn signal(&self, signal: Signal) -> std::io::Result<()> {
         self.record.signals.lock().push((self.pid, signal));
+        if self.record.reaped.lock().contains(&self.pid) {
+            self.record.after_reap.fetch_add(1, Ordering::AcqRel);
+        }
         let _ = self.signals.send(signal);
         Ok(())
     }
@@ -131,7 +139,8 @@ fn signal_code(signal: Signal) -> i64 {
 }
 
 /// One scripted process: `echo WORDS`, `cat`, `sleep`, `exit CODE`, `spew BYTES`, `stderr
-/// WORDS`, `ignore-term`.
+/// WORDS`, `ignore-term`, `leave MS`: a leader that says `now` and ends, and leaves a program
+/// that says `late` on the same stream after `MS`.
 async fn run_program(
     argv: Vec<String>,
     mut stdin: DuplexStream,
@@ -154,6 +163,14 @@ async fn run_program(
             3
         }
         "exit" => argv[1].parse().unwrap(),
+        "leave" => {
+            let wait = std::time::Duration::from_millis(argv[1].parse().unwrap());
+            let _ = stdout.write_all(b"now\n").await;
+            let _ = exit.send(ExitInfo::default());
+            tokio::time::sleep(wait).await;
+            let _ = stdout.write_all(b"late\n").await;
+            return;
+        }
         "spew" => {
             let bytes: usize = argv[1].parse().unwrap();
             let chunk = vec![b'x'; 4096];
@@ -230,6 +247,10 @@ impl GuestPlatform for FakePlatform {
         }
         self.record.seeds.lock().push(plan.clone());
         Ok(())
+    }
+
+    fn sandbox_environment(&self) -> Vec<(String, String)> {
+        self.environment.lock().clone()
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
@@ -349,6 +370,8 @@ impl GuestPlatform for FakePlatform {
                         environment_revision: 0,
                         execution_id: None,
                         failure: None,
+                        exit_code: None,
+                        last_output: None,
                         operation_id: None,
                     }))
                 }

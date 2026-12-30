@@ -111,3 +111,26 @@ fn the_environment_is_the_agents_then_the_requests_then_the_users_home() {
     let bare = environment(std::iter::empty(), &[], &identity);
     assert_eq!(bare, vec![("HOME".to_string(), "/home/user".to_string())]);
 }
+
+#[test]
+fn the_user_files_are_read_again_only_once_they_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (passwd, group) = (dir.path().join("passwd"), dir.path().join("group"));
+    let files = UserFiles::at(passwd.clone(), group);
+    let (users, groups) = files.read();
+    assert_eq!((&*users, &*groups), ("", ""), "a file that is not there");
+    std::fs::write(&passwd, "root:x:0:0::/root:/bin/sh\n").unwrap();
+    let (first, _) = files.read();
+    assert!(first.starts_with("root"));
+    let (second, _) = files.read();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "the same text, not read again"
+    );
+    // A tool that adds a user puts another file in its place.
+    let next = dir.path().join("passwd-");
+    std::fs::write(&next, "root:x:0:0::/home:/bin/sh\n").unwrap();
+    std::fs::rename(&next, &passwd).unwrap();
+    let (third, _) = files.read();
+    assert!(third.contains("/home"));
+}

@@ -301,13 +301,15 @@ backend without the sentry (logged). A drive's attestation with a sentry digest 
 4. Options default as the table above says; a barrier without mitigations is invalid. A start without the sentry that names options is
 invalid.
 
-**The boot line** of a sentry guest: the node drops the 29 arguments the sentry owns from its base line (`aspace=`,
+**The boot line** of a sentry guest: the node drops the 32 arguments the sentry owns from its base line (`aspace=`,
 `randomize_kstack_offset=`, `init_on_alloc=`, `agentrun_sentry_branch_barrier=`, `agentrun_sentry_userns=`,
-`agentrun_sentry_file_rules=`, `agentrun_sentry_tenant_root=`, `ia32_emulation=`, `oops=`, `mitigations=`, `nospectre_v1`,
+`agentrun_sentry_file_rules=`, `agentrun_sentry_tenant_root=`, `ia32_emulation=`, `oops=`, `transparent_hugepage=`,
+`transparent_hugepage_shmem=`, `transparent_hugepage_tmpfs=`, `mitigations=`, `nospectre_v1`,
 `nospectre_v2`, `spectre_v2=`, `spectre_v2_user=`, `spectre_bhi=`, `nopti`, `pti=`, `mds=`, `tsx_async_abort=`, `mmio_stale_data=`,
 `retbleed=`, `spec_store_bypass_disable=`, `nospec_store_bypass_disable`, `l1tf=`, `srbds=`, `gather_data_sampling=`,
 `reg_file_data_sampling=`, `spec_rstack_overflow=`, `nosmt`; an entry ending in `=` is a prefix, another matches itself or itself with
-`=value`), then adds, in this order, `aspace=on`, `ia32_emulation=off`, `oops=panic`, `mitigations=off` unless `cpu_mitigations`,
+`=value`), then adds, in this order, `aspace=on`, `ia32_emulation=off`, `oops=panic`, `transparent_hugepage=never`,
+`transparent_hugepage_shmem=never`, `transparent_hugepage_tmpfs=never`, `mitigations=off` unless `cpu_mitigations`,
 then `agentrun_sentry_branch_barrier=on`, `agentrun_sentry_userns=on`, `agentrun_sentry_file_rules=off`,
 `agentrun_sentry_tenant_root=off`, `randomize_kstack_offset=on` and `init_on_alloc=1` as the options ask
 ([guest/boot-contract.md](../guest/boot-contract.md#kernel-command-line)). The node's own `kernel_features.cpu_mitigations` does not

@@ -72,7 +72,7 @@ pub struct LinuxGuest {
     /// The clock `uptime_us` falls back to off Linux.
     pub started: Instant,
     /// The sandbox environment the agent holds and publishes.
-    pub environment: crate::application::HeldEnvironment,
+    pub environment: Arc<crate::application::HeldEnvironment>,
     /// The template's application.
     pub application: Arc<crate::application::Application<crate::application::LinuxAppHost>>,
     /// Where a request's paths land: in a sentry guest, the tenant tree.
@@ -286,10 +286,21 @@ impl GuestPlatform for LinuxGuest {
             AgentRequest::GetMetrics => {
                 Ok(AgentResponse::Metrics(collect(self.uptime_us(), &self.oom)))
             }
-            AgentRequest::SetEnvironment(request) => self
-                .environment
-                .set(&request)
-                .map(AgentResponse::EnvironmentSet),
+            AgentRequest::SetEnvironment(request) => {
+                // Its file is written, on a thread that may wait for the disk; an update that was
+                // begun runs to its end.
+                let environment = Arc::clone(&self.environment);
+                return Box::pin(async move {
+                    tokio::task::spawn_blocking(move || environment.set(&request))
+                        .await
+                        .map_err(|error| {
+                            agentrun_agent_core::internal(format!(
+                                "the update of the environment broke off: {error}"
+                            ))
+                        })?
+                        .map(AgentResponse::EnvironmentSet)
+                });
+            }
             AgentRequest::GetApplication => {
                 let environment = self.environment.get();
                 Ok(AgentResponse::Application(

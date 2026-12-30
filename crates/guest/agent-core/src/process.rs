@@ -4,8 +4,11 @@
 //!   offset, so a detached process never blocks; an attached client more than its ring's window
 //!   behind stops the stream's reader, so a slow client slows its process as a pipe would.
 //! - Input carries its offset: bytes already accepted are skipped and a gap is refused.
-//! - A leader stays unreaped until its output drains: after the leader ends, its streams get 2 s
-//!   to end, counted only while no attached client holds them back.
+//! - A leader stays unreaped until its output drains. What an execution leaves running may write on
+//!   through the streams it inherited, so its exit waits until each has ended, as a shell's pipe
+//!   does. Streams get 2 s to end once the process is killed, and after the leader of a session or
+//!   of a supervised execution, whose end is what others wait for; the time counts only while no
+//!   attached client holds them back.
 //! - One connection is attached at a time; it receives each stream from the offset it named,
 //!   then live output, then the exit frame after every byte.
 
@@ -39,7 +42,7 @@ const READ_CHUNK: u64 = 32 * 1024;
 const BLOCK_REST: u64 = READ_CHUNK / 4;
 /// The most bytes of one output frame.
 const FRAME_DATA: usize = 64 * 1024;
-/// The time a stream gets to end after its leader.
+/// The time a stream gets to end after its leader, where it is given one.
 const STREAM_GRACE: Duration = Duration::from_secs(2);
 /// The longest grace of a kill.
 const KILL_GRACE_MAX: Duration = Duration::from_secs(60);
@@ -87,6 +90,9 @@ struct State {
     attachment: Option<Attachment>,
     generations: u64,
     killed: bool,
+    /// A kill gave the leader time: its group gets SIGKILL when that is over, or once the leader
+    /// ended, before it is reaped.
+    kill_due: bool,
 }
 
 /// What an input frame came to.
@@ -161,6 +167,7 @@ impl Process {
                 attachment: None,
                 generations: 0,
                 killed: false,
+                kill_due: false,
             }),
             changes: watch::channel(0).0,
             oom_killed: AtomicBool::new(false),
@@ -196,6 +203,13 @@ impl Process {
         true
     }
 
+    /// Marks the leader, which ended as `ended`, where the platform knows it ended for memory.
+    fn look_for_memory_end(&self, ended: &ExitInfo) {
+        if !self.oom_killed() && self.control.oom_killed(ended) {
+            self.mark_oom_killed();
+        }
+    }
+
     /// The process's end, once its output drained.
     pub(crate) fn finished(&self) -> Option<ExitInfo> {
         self.state.lock().finished.clone()
@@ -220,17 +234,22 @@ impl Process {
                 accepted: state.input.accepted(),
             };
         }
+        // The room is held before the ledger accepts a byte: what another process takes meanwhile
+        // is not promised twice.
         let own_room = budgets.process_input.saturating_sub(state.queued);
-        let room = own_room.min(budgets.input.available());
-        let offer = state.input.offer(offset, data.len(), eof, room);
+        let held = (budgets.input).take_up_to(own_room.min(data.len() as u64));
+        let offer = state.input.offer(offset, data.len(), eof, held);
+        let taken = match &offer {
+            InputOffer::Take(take) => take.take as u64,
+            InputOffer::Gap { .. } | InputOffer::Closed { .. } => 0,
+        };
+        budgets.input.give(held.saturating_sub(taken));
         let result = match offer {
             InputOffer::Gap { accepted } => return InputResult::Gap { accepted },
             InputOffer::Closed { accepted } => return InputResult::Closed { accepted },
             InputOffer::Take(take) => {
                 if take.take > 0 {
-                    let taken = budgets.input.take_up_to(take.take as u64);
-                    let taken_len = usize::try_from(taken).unwrap_or(0);
-                    let chunk = data.slice(take.skip..take.skip + taken_len);
+                    let chunk = data.slice(take.skip..take.skip + take.take);
                     state.queued += taken;
                     state.queue.push_back(chunk);
                 }
@@ -288,7 +307,10 @@ impl Process {
                 return;
             }
             state.killed = true;
+            state.kill_due = grace.is_some();
         }
+        // A leader that ended already waits for its streams: they have their time from now.
+        self.bump();
         match grace {
             None => {
                 let _ = self.control.signal(Signal::Kill);
@@ -299,18 +321,27 @@ impl Process {
                 let deadline = Instant::now() + grace.min(KILL_GRACE_MAX);
                 tokio::spawn(async move {
                     let mut changes = process.subscribe();
-                    loop {
-                        if process.state.lock().leader.is_some() {
-                            break;
-                        }
+                    let waits = || {
+                        let state = process.state.lock();
+                        state.kill_due && state.leader.is_none()
+                    };
+                    while waits() {
                         tokio::select! {
                             changed = changes.changed() => if changed.is_err() { break },
                             () = sleep_until(deadline) => break,
                         }
                     }
-                    let _ = process.control.signal(Signal::Kill);
+                    process.kill_what_is_left();
                 });
             }
+        }
+    }
+
+    /// Ends what a kill with a grace left of the group, once.
+    fn kill_what_is_left(&self) {
+        let due = std::mem::take(&mut self.state.lock().kill_due);
+        if due {
+            let _ = self.control.signal(Signal::Kill);
         }
     }
 
@@ -380,7 +411,7 @@ impl Process {
 
     /// The bytes stream `index` may read now: unbounded with no client attached, else what the
     /// client's ring window leaves.
-    fn room(&self, index: usize, limits: RingLimits) -> u64 {
+    fn room(&self, index: usize, budgets: &Budgets) -> u64 {
         let state = self.state.lock();
         let Some(stream) = state.streams.get(index) else {
             return 0;
@@ -388,23 +419,21 @@ impl Process {
         match &state.attachment {
             Some(attachment) => {
                 let client = attachment.offsets.get(index).copied().unwrap_or(0);
-                stream.ring.room_for(client, limits)
+                (stream.ring).room_for(client, budgets.rings, &budgets.output)
             }
             None => READ_CHUNK,
         }
     }
 
-    fn held_back(&self, limits: RingLimits) -> bool {
+    fn held_back(&self, budgets: &Budgets) -> bool {
         let state = self.state.lock();
         let Some(attachment) = &state.attachment else {
             return false;
         };
         state.streams.iter().enumerate().any(|(index, stream)| {
+            let client = attachment.offsets.get(index).copied().unwrap_or(0);
             !stream.ring.is_closed()
-                && stream
-                    .ring
-                    .room_for(attachment.offsets.get(index).copied().unwrap_or(0), limits)
-                    == 0
+                && (stream.ring).room_for(client, budgets.rings, &budgets.output) == 0
         })
     }
 
@@ -418,8 +447,10 @@ impl Process {
 
     fn push(&self, index: usize, data: Bytes, budgets: &Budgets) {
         let mut state = self.state.lock();
+        let client = (state.attachment.as_ref())
+            .map(|attachment| attachment.offsets.get(index).copied().unwrap_or(0));
         if let Some(stream) = state.streams.get_mut(index) {
-            stream.ring.push(data, budgets.rings, &budgets.output);
+            (stream.ring).push(data, client, budgets.rings, &budgets.output);
         }
         drop(state);
         self.bump();
@@ -542,7 +573,15 @@ pub(crate) async fn pump(
     let mut buffer = BytesMut::new();
     loop {
         let room = loop {
-            let room = process.room(index, budgets.rings);
+            let mut room = process.room(index, &budgets);
+            if room < READ_CHUNK {
+                // What exited processes keep goes before a running one waits for its client.
+                let need = process.budget_need(index, READ_CHUNK, budgets.rings);
+                if need > budgets.output.available() {
+                    reclaim(need);
+                    room = process.room(index, &budgets);
+                }
+            }
             if room > 0 {
                 break room;
             }
@@ -599,30 +638,46 @@ pub(crate) async fn feed(process: Arc<Process>, mut input: ProcessInput, budgets
     }
 }
 
-/// Waits for the leader's end, gives its streams their time to end, then publishes the end and
+/// What a process's exit waits for beyond the end of its leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drain {
+    /// The end of every stream, however long what the leader left running holds it; once the
+    /// process is killed, no longer than [`STREAM_GRACE`].
+    Whole,
+    /// The streams' end within [`STREAM_GRACE`].
+    Bounded,
+}
+
+/// Waits for the leader's end and its streams' as `drain` says, then publishes the end and
 /// releases the leader. Answers the end.
-pub(crate) async fn wait_exit(process: Arc<Process>, budgets: Arc<Budgets>) -> ExitInfo {
+pub(crate) async fn wait_exit(
+    process: Arc<Process>,
+    budgets: Arc<Budgets>,
+    drain: Drain,
+) -> ExitInfo {
     let info = process.control.exited().await;
-    if process.control.oom_killed() {
-        process.mark_oom_killed();
-    }
+    process.look_for_memory_end(&info);
     {
         let mut state = process.state.lock();
         state.leader = Some(info.clone());
     }
+    process.kill_what_is_left();
     process.bump();
     let mut changes = process.subscribe();
-    let mut deadline = Instant::now() + STREAM_GRACE;
+    let mut deadline = None;
     loop {
         if process.all_closed() {
             break;
         }
-        if process.held_back(budgets.rings) {
-            deadline = Instant::now() + STREAM_GRACE;
+        if process.held_back(&budgets) {
+            deadline = None;
+        }
+        if deadline.is_none() && (drain == Drain::Bounded || process.killed()) {
+            deadline = Some(Instant::now() + STREAM_GRACE);
         }
         tokio::select! {
             changed = changes.changed() => if changed.is_err() { break },
-            () = sleep_until(deadline) => break,
+            () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => break,
         }
     }
     // Streams that did not end are cut: their readers stop and their rings close.
@@ -633,6 +688,8 @@ pub(crate) async fn wait_exit(process: Arc<Process>, budgets: Arc<Budgets>) -> E
     for index in 0..index_count {
         process.close_stream(index);
     }
+    // Asked again: what tells of the kill may have come after the first look.
+    process.look_for_memory_end(&info);
     {
         let mut state = process.state.lock();
         state.finished = Some(info.clone());

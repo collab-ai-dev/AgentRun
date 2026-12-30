@@ -46,6 +46,12 @@ tokio.workspace = true
 prost.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+# Its main runs on the process's original thread, as the collector must.
+[[test]]
+name = "orphans"
+harness = false
 
 [lints]
 workspace = true

@@ -109,7 +109,8 @@ pub struct ExitInfo {
 
 /// The handle of a started process.
 pub trait ProcessControl: Send + Sync + 'static {
-    /// Signals the process's group or session.
+    /// Signals the process's group, and the whole session of one that leads a session. A leader
+    /// that was reaped names nobody any more: nothing is signalled.
     fn signal(&self, signal: Signal) -> io::Result<()>;
 
     /// Sets a PTY's size.
@@ -122,9 +123,11 @@ pub trait ProcessControl: Send + Sync + 'static {
     /// Releases the leader once its output drained.
     fn reap(&self);
 
-    /// Whether the platform saw its own OOM end of the leader, which the kernel's log does not
-    /// name: a process the sentry ended for memory. Asked once the leader ended.
-    fn oom_killed(&self) -> bool {
+    /// Whether the leader ended for memory as `ended`: by the kernel, whose log may tell it after
+    /// the end is seen, or by the platform itself (a process the sentry ended for memory). Asked
+    /// once the leader ended, before its end is told and before it is reaped.
+    fn oom_killed(&self, ended: &ExitInfo) -> bool {
+        let _ = ended;
         false
     }
 }
@@ -257,7 +260,8 @@ pub trait GuestPlatform: Send + Sync + 'static {
         )))
     }
 
-    /// The sandbox environment a hook's process takes under the hooks' own.
+    /// The sandbox environment that every process takes under its request's own, and a hook's
+    /// under the hooks'.
     fn sandbox_environment(&self) -> Vec<(String, String)> {
         Vec::new()
     }

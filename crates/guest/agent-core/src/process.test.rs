@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicU64;
+
 use agentrun_agent_state::{ByteBudget, ProcessKind, ProcessRef, RingLimits};
 use agentrun_guest_wire::operations::OutputStreamName;
 
@@ -74,6 +76,67 @@ fn input_is_bounded_by_the_process_and_by_every_process() {
 }
 
 #[test]
+fn processes_that_ask_at_once_are_never_promised_the_same_room() {
+    const PROCESSES: usize = 4;
+    const ROOM: u64 = 10;
+    // Room for one frame and a half: whoever comes second finds less than it saw.
+    let frame = Bytes::from_static(b"seven b");
+    let rounds: Vec<(Budgets, AtomicU64)> = (0..2_000)
+        .map(|_| (budgets(1 << 20, ROOM), AtomicU64::new(0)))
+        .collect();
+    let together = std::sync::Barrier::new(PROCESSES);
+    std::thread::scope(|scope| {
+        for _ in 0..PROCESSES {
+            scope.spawn(|| {
+                for (budgets, promised) in &rounds {
+                    let process = process(&[OutputStream::Stdout]);
+                    together.wait();
+                    let result = process.offer_input(0, frame.clone(), false, budgets);
+                    let (InputResult::Taken { accepted } | InputResult::Short { accepted }) =
+                        result
+                    else {
+                        panic!("{result:?}");
+                    };
+                    // Every byte that was acknowledged is in the queue.
+                    let state = process.state.lock();
+                    let queued: usize = state.queue.iter().map(Bytes::len).sum();
+                    assert_eq!((state.queued, queued as u64), (accepted, accepted));
+                    promised.fetch_add(accepted, Ordering::AcqRel);
+                }
+            });
+        }
+    });
+    for (budgets, promised) in &rounds {
+        assert_eq!(promised.load(Ordering::Acquire), ROOM);
+        assert_eq!(budgets.input.used(), ROOM);
+    }
+}
+
+#[test]
+fn a_frame_that_is_refused_holds_no_room() {
+    let process = process(&[OutputStream::Stdout]);
+    let budgets = budgets(8, 8);
+    assert_eq!(
+        process.offer_input(3, Bytes::from_static(b"gap"), false, &budgets),
+        InputResult::Gap { accepted: 0 }
+    );
+    assert_eq!(
+        process.offer_input(0, Bytes::from_static(b"ab"), true, &budgets),
+        InputResult::Taken { accepted: 2 }
+    );
+    assert_eq!(
+        process.offer_input(2, Bytes::from_static(b"cd"), false, &budgets),
+        InputResult::Closed { accepted: 2 }
+    );
+    // Sent again, its bytes are known: no room is held for them.
+    assert_eq!(
+        process.offer_input(0, Bytes::from_static(b"ab"), true, &budgets),
+        InputResult::Taken { accepted: 2 }
+    );
+    assert_eq!(budgets.input.used(), 2);
+}
+
+#[test]
 fn an_attach_replays_from_the_offset_held_or_the_first_byte_kept() {
     let process = process(&[OutputStream::Stdout, OutputStream::Stderr]);
     let budgets = budgets(8, 8);
@@ -113,17 +176,17 @@ fn an_attach_replays_from_the_offset_held_or_the_first_byte_kept() {
 fn an_attached_client_behind_its_window_stops_the_stream() {
     let process = process(&[OutputStream::Stdout]);
     let budgets = budgets(8, 8);
-    assert_eq!(process.room(0, budgets.rings), READ_CHUNK);
+    assert_eq!(process.room(0, &budgets), READ_CHUNK);
     let (_, _, _, generation) = process.attach(&[]);
-    assert_eq!(process.room(0, budgets.rings), 16);
+    assert_eq!(process.room(0, &budgets), 16);
     process.push(0, Bytes::from(vec![1u8; 16]), &budgets);
-    assert_eq!(process.room(0, budgets.rings), 0);
-    assert!(process.held_back(budgets.rings));
+    assert_eq!(process.room(0, &budgets), 0);
+    assert!(process.held_back(&budgets));
     process.advance(generation, 0, 10);
-    assert_eq!(process.room(0, budgets.rings), 10);
+    assert_eq!(process.room(0, &budgets), 10);
     process.detach(generation);
-    assert_eq!(process.room(0, budgets.rings), READ_CHUNK);
-    assert!(!process.held_back(budgets.rings));
+    assert_eq!(process.room(0, &budgets), READ_CHUNK);
+    assert!(!process.held_back(&budgets));
 }
 
 /// A leader that ended at once, which the platform saw ended for memory.
@@ -149,8 +212,8 @@ impl ProcessControl for EndedForMemory {
 
     fn reap(&self) {}
 
-    fn oom_killed(&self) -> bool {
-        true
+    fn oom_killed(&self, ended: &ExitInfo) -> bool {
+        ended.code == 137
     }
 }
 
@@ -166,13 +229,13 @@ async fn a_leader_the_platform_saw_ended_for_memory_ends_oom_killed() {
         &[],
         Box::new(EndedForMemory),
     ));
-    let info = wait_exit(Arc::clone(&process), Arc::new(budgets(8, 8))).await;
+    let info = wait_exit(Arc::clone(&process), Arc::new(budgets(8, 8)), Drain::Whole).await;
     assert_eq!(info.code, 137);
     let GuestFrame::Exit(frame) = process.exit_frame(&info) else {
         panic!("not an execution's exit");
     };
     assert_eq!(frame.result.oom_killed, Some(true));
-    assert!(!Inert.oom_killed());
+    assert!(!Inert.oom_killed(&info));
 }
 
 #[test]
@@ -183,6 +246,54 @@ fn an_oom_mark_holds_only_until_the_end_is_published() {
     assert!(!process.mark_oom_killed());
     assert!(process.all_closed());
     assert!(format!("{process:?}").contains("pid: 10"));
+}
+
+/// With nothing left of the shared budget a ring holds its floor, and the client that has not read
+/// it stops the stream.
+#[tokio::test]
+async fn an_empty_budget_stops_the_stream_and_drops_nothing_unread() {
+    let process = Arc::new(process(&[OutputStream::Stdout]));
+    let budgets = Arc::new(Budgets {
+        output: ByteBudget::new(0),
+        ..budgets(8, 8)
+    });
+    let (_, _, _, generation) = process.attach(&[]);
+    let output = Box::new(Pieces { piece: 3, left: 50 });
+    let asked = Arc::new(AtomicU64::new(0));
+    let reclaimed = Arc::clone(&asked);
+    let reader = tokio::spawn(pump(
+        Arc::clone(&process),
+        0,
+        output,
+        Arc::clone(&budgets),
+        move |need| {
+            reclaimed.fetch_max(need, Ordering::AcqRel);
+        },
+    ));
+    let mut read = 0;
+    while read < 50 {
+        let next = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match process.next_for(generation) {
+                    Next::Output { offset, data, .. } => break (offset, data.len() as u64),
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        });
+        let (offset, len) = next.await.unwrap();
+        assert_eq!(offset, read, "a byte was dropped");
+        // The reader goes on as far as it may while the client is slow.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(process.state.lock().streams[0].ring.len() <= budgets.rings.floor);
+        read += len;
+        process.advance(generation, 0, read);
+    }
+    reader.await.unwrap();
+    assert_eq!(budgets.output.used(), 0);
+    // It asked for what exited processes keep before it waited.
+    assert!(asked.load(Ordering::Acquire) > 0);
 }
 
 /// An output of `left` bytes that gives at most `piece` of them to a read.

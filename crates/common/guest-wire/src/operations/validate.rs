@@ -4472,6 +4472,17 @@ fn check_application_status(v: &Value, at: &At<'_>) -> R {
             "failure" => {
                 refuse(!(x278.is_string()), at279, "not string")?;
             }
+            "exit_code" => {
+                refuse(!(is_integer(x278)), at279, "not integer")?;
+            }
+            "last_output" => {
+                refuse(!(x278.is_string()), at279, "not string")?;
+                refuse(
+                    chars_above(x278, 1024),
+                    at279,
+                    "longer than 1024 characters",
+                )?;
+            }
             "operation_id" => {
                 refuse(!(x278.is_string()), at279, "not string")?;
             }
