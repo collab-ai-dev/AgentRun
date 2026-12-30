@@ -44,7 +44,9 @@ impl ChainMetrics {
         self.drive_moves_unsettled_total.inc();
     }
 
-    /// Counts a cut whose engine did not take the files that the chain's names give.
+    /// Counts a cut whose engine did not take the files that the chain's names give. Only Linux
+    /// shows which files a VMM has open.
+    #[cfg(target_os = "linux")]
     pub(crate) fn rebase_missed(&self) {
         self.drive_rebases_missed_total.inc();
     }
