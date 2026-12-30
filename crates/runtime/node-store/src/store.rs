@@ -449,7 +449,6 @@ impl NodeStore {
         let writer = StoreWriter::new(
             Arc::clone(&opened.name),
             DatabaseKind::Node,
-            &opened.path,
             opened.conn,
             Arc::clone(degraded),
             Arc::clone(signal),
@@ -482,7 +481,6 @@ impl NodeStore {
         let writer = StoreWriter::new(
             Arc::clone(&opened.name),
             DatabaseKind::Shard,
-            &opened.path,
             opened.conn,
             Arc::clone(degraded),
             Arc::clone(signal),
@@ -618,6 +616,17 @@ impl NodeStore {
     /// drop the guard after the shard commit.
     pub fn begin_sealing(&self, step: SealingStep) -> SealGuard {
         self.shared.sealing.begin(step)
+    }
+
+    /// Has the store refuse writes as one on a full disk does, or take them again. A write probe
+    /// that lands has it take them too.
+    #[cfg(feature = "test-support")]
+    pub fn refuse_writes(&self, refuse: bool) {
+        if refuse {
+            self.shared.degraded.degrade(DegradedReason::Full);
+        } else {
+            self.shared.degraded.clear();
+        }
     }
 
     /// Why the store refuses writes, if it does.

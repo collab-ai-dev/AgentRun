@@ -36,8 +36,8 @@ fn background_permits_serve_in_the_order_asked() {
             order.lock().push(waiter);
             drop(permit);
         }));
-        // The next waiter asks only once this one holds its ticket.
-        while permits.state.lock().next_ticket < waiter + 2 {
+        // The next waiter asks only once this one waits.
+        while permits.state.lock().waiting < usize::try_from(waiter).unwrap() + 1 {
             std::thread::yield_now();
         }
     }
@@ -77,4 +77,38 @@ fn background_permits_bound_their_holders() {
     assert!(peak.load(Ordering::SeqCst) <= 2);
     assert!(peak.load(Ordering::SeqCst) >= 1);
     assert_eq!(permits.available(), 2);
+}
+
+#[test]
+fn a_permit_given_back_is_handed_to_a_waiter_and_not_to_a_newcomer() {
+    let permits = Arc::new(BackgroundPermits::new(1));
+    let held = permits.acquire();
+    let waiter = {
+        let permits = Arc::clone(&permits);
+        std::thread::spawn(move || drop(permits.acquire()))
+    };
+    while permits.state.lock().waiting < 1 {
+        std::thread::yield_now();
+    }
+    // Before the waiter runs, the permit is its own: none is free for one that asks now.
+    {
+        let state = permits.state.lock();
+        assert_eq!((state.free, state.handed), (0, 0));
+    }
+    drop(held);
+    waiter.join().unwrap();
+    let state = permits.state.lock();
+    assert_eq!((state.free, state.waiting, state.handed), (1, 0, 0));
+}
+
+#[test]
+fn a_holder_that_panics_gives_its_permit_back() {
+    let permits = Arc::new(BackgroundPermits::new(1));
+    let of_holder = Arc::clone(&permits);
+    let holder = std::thread::spawn(move || {
+        let _permit = of_holder.acquire();
+        std::panic::resume_unwind(Box::new("the step failed"));
+    });
+    assert!(holder.join().is_err());
+    assert_eq!(permits.available(), 1);
 }

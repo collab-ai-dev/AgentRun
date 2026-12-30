@@ -79,6 +79,25 @@ pub(crate) fn put_row(conn: &Connection, row: &RowColumns<'_>) -> SqlResult<()> 
     Ok(())
 }
 
+/// Writes a step of a row that the table holds with the same creating and taking operation;
+/// whether it held one. No index of a live row names what this sets.
+pub(crate) fn step_row(conn: &Connection, row: &RowColumns<'_>) -> SqlResult<bool> {
+    let stepped = conn
+        .prepare_cached(
+            "UPDATE sandboxes SET state = ?2, updated_at = ?3, seq = ?4, body = ?5, owed_at = ?6
+             WHERE sandbox_id = ?1",
+        )?
+        .execute(params![
+            row.sandbox_id.to_string(),
+            row.state.as_str(),
+            row.updated_at_ms,
+            seq_text(row.seq),
+            row.body,
+            row.owed_at_ms,
+        ])?;
+    Ok(stepped > 0)
+}
+
 /// Up to `limit` ended runs that the control plane is told of by `now_ms`, longest due first.
 pub(crate) fn owed_ends(
     conn: &Connection,
@@ -250,6 +269,24 @@ pub(crate) fn put_operation(conn: &Connection, op: &OperationColumns<'_>) -> Sql
         op.body,
     ])?;
     Ok(())
+}
+
+/// Rewrites an operation that the table holds with the same request and the same completion, or
+/// none; whether it held one. No index names what this sets.
+pub(crate) fn step_operation(conn: &Connection, op: &OperationColumns<'_>) -> SqlResult<bool> {
+    let stepped = conn
+        .prepare_cached(
+            "UPDATE operations SET seq = ?4, body = ?5
+             WHERE operation_id = ?1 AND request_operation_id IS ?2 AND completed_at IS ?3",
+        )?
+        .execute(params![
+            op.operation_id.to_string(),
+            op.request_operation_id.map(ToString::to_string),
+            op.completed_at_ms,
+            op.seq.map(|seq| seq_text(Some(seq))),
+            op.body,
+        ])?;
+    Ok(stepped > 0)
 }
 
 /// An operation by its ID.

@@ -257,6 +257,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         application: draw.chance(30).then(|| json!({"argv": ["python3", "-m", "server"], "port": 8080})).and_then(section),
         environment: section(json!({"epoch": draw.below(4), "revision": draw.below(20), "acknowledged": draw.below(20)})),
         runs_again: false,
+        display: false,
         backend_id: (!ended && !paused).then(|| {
             BackendId::parse(&format!("fc-{:016x}-{}", draw.next(), 1 + draw.below(10_000)))
                 .ok()

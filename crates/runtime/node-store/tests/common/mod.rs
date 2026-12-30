@@ -109,6 +109,7 @@ pub fn record() -> SandboxRecord {
         environment: None,
         runs_again: false,
         backend_id: None,
+        display: false,
         end_reason: None,
         ended_here: None,
         commit_may_land: false,

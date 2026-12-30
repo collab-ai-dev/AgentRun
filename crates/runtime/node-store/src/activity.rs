@@ -55,9 +55,11 @@ impl Drop for ActiveStart {
 
 #[derive(Debug)]
 struct PermitState {
-    available: usize,
-    next_ticket: u64,
-    serving: u64,
+    free: usize,
+    /// The askers that wait, those a permit was handed to included.
+    waiting: usize,
+    /// The permits given back that a waiting asker takes: one each, in the order they asked.
+    handed: usize,
 }
 
 /// The permits of the steps no start waits on (a seal, an archive's step, a kept copy), handed
@@ -73,9 +75,9 @@ impl BackgroundPermits {
     pub fn new(count: usize) -> Self {
         BackgroundPermits {
             state: Mutex::new(PermitState {
-                available: count.max(1),
-                next_ticket: 0,
-                serving: 0,
+                free: count.max(1),
+                waiting: 0,
+                handed: 0,
             }),
             cond: Condvar::new(),
         }
@@ -84,16 +86,18 @@ impl BackgroundPermits {
     /// Waits for a permit, after every earlier asker.
     pub fn acquire(self: &Arc<Self>) -> BackgroundPermit {
         let mut state = self.state.lock();
-        let ticket = state.next_ticket;
-        state.next_ticket += 1;
-        while !(state.serving == ticket && state.available > 0) {
-            self.cond.wait(&mut state);
+        // None is free while anyone waits: a permit given back then goes to the longest waiter.
+        if state.free > 0 {
+            state.free -= 1;
+        } else {
+            state.waiting += 1;
+            while state.handed == 0 {
+                self.cond.wait(&mut state);
+            }
+            state.waiting -= 1;
+            state.handed -= 1;
         }
-        state.serving += 1;
-        state.available -= 1;
         drop(state);
-        // The next ticket may proceed if a permit is left.
-        self.cond.notify_all();
         BackgroundPermit {
             permits: Arc::clone(self),
         }
@@ -101,7 +105,7 @@ impl BackgroundPermits {
 
     /// The permits free now.
     pub fn available(&self) -> usize {
-        self.state.lock().available
+        self.state.lock().free
     }
 }
 
@@ -113,8 +117,14 @@ pub struct BackgroundPermit {
 
 impl Drop for BackgroundPermit {
     fn drop(&mut self) {
-        self.permits.state.lock().available += 1;
-        self.permits.cond.notify_all();
+        let mut state = self.permits.state.lock();
+        if state.waiting > state.handed {
+            state.handed += 1;
+            // The one that waits the longest; the others sleep on.
+            self.permits.cond.notify_one();
+        } else {
+            state.free += 1;
+        }
     }
 }
 

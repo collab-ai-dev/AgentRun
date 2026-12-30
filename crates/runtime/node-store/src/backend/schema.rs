@@ -5,7 +5,10 @@
 ///
 /// A sandbox row is indexed only by its key, its creating and its taking operation, and an
 /// ended row by age and by the time its end is reported (partial indexes), so a step of a live
-/// row writes its row's page and no index page.
+/// row writes its row's page and no index page. The statement has its part in that: a column a
+/// statement sets is written to its indexes, whether or not its value changed, so a step sets
+/// only what a step may change (`step_row`), and so does a rewrite of an operation
+/// (`step_operation`).
 pub(crate) const SHARD_SCHEMA: &str = "
 CREATE TABLE sandboxes (
     sandbox_id TEXT PRIMARY KEY NOT NULL,

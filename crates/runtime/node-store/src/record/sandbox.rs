@@ -206,6 +206,10 @@ pub struct SandboxRecord {
     /// The VMM's ID while a VM may exist; kept on a quarantined row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_id: Option<BackendId>,
+    /// That VMM shows a display: its run directory names the framebuffer and the pointer's
+    /// devices. Read once, when the run starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display: bool,
     /// Why the run ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,
