@@ -372,8 +372,10 @@ pub struct HydrationSettings {
     /// How long the disk of a running guest waits before its fill starts, in seconds: a burst's
     /// link goes to the guests' memory first.
     pub disk_delay_secs: u64,
-    /// The most bytes one hot fill warms of its chain's plan.
-    pub hot_cap_bytes: u64,
+    /// The most bytes one hot fill warms of a memory chain's plan.
+    pub hot_memory_cap_bytes: u64,
+    /// The most bytes one hot fill warms of a disk chain's read record.
+    pub hot_disk_cap_bytes: u64,
     /// The most bytes one hot fill warms of an overlay image's recorded first reads.
     pub hot_image_cap_bytes: u64,
     /// The bytes the ledger of hot entries may hold in the sparse cache.
@@ -393,7 +395,8 @@ impl Default for HydrationSettings {
             automatic: true,
             max_fills: 8,
             disk_delay_secs: 30,
-            hot_cap_bytes: 32 << 20,
+            hot_memory_cap_bytes: 128 << 20,
+            hot_disk_cap_bytes: 128 << 20,
             hot_image_cap_bytes: 256 << 20,
             hot_budget_bytes: 10 << 30,
             hot_idle_days: 10,
@@ -408,7 +411,16 @@ impl HydrationSettings {
             check.absolute("hydration.dirs", dir);
         }
         check.at_least("hydration.max_fills", self.max_fills, 1);
-        check.at_least("hydration.hot_cap_bytes", self.hot_cap_bytes, 4096);
+        check.at_least(
+            "hydration.hot_memory_cap_bytes",
+            self.hot_memory_cap_bytes,
+            4096,
+        );
+        check.at_least(
+            "hydration.hot_disk_cap_bytes",
+            self.hot_disk_cap_bytes,
+            4096,
+        );
         check.at_least(
             "hydration.hot_image_cap_bytes",
             self.hot_image_cap_bytes,

@@ -97,7 +97,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `hydration.automatic` | true | Fill each running guest's chains; off, they are left to their origins | same |
 | `hydration.max_fills` | 8 | Fills of memory chains at once, and as many of disks and images | same |
 | `hydration.disk_delay_secs` | 30 | How long the disk of a running guest waits before its fill | same |
-| `hydration.hot_cap_bytes` | 32 MiB | The most bytes one hot fill warms of a chain's plan | same |
+| `hydration.hot_memory_cap_bytes`, `hot_disk_cap_bytes` | 128 MiB, 128 MiB | The most bytes one hot fill warms of a memory chain's plan, and of a disk chain's read record | same |
 | `hydration.hot_image_cap_bytes` | 256 MiB | The most bytes one hot fill warms of an overlay image's recorded first reads | [node/remote-process.md](../node/remote-process.md#hot-data) |
 | `hydration.hot_budget_bytes` | 10 GiB | The bytes the hot entries may hold in the sparse cache | same |
 | `hydration.hot_idle_days` | 10 | Days a hot entry stays while its template does not start | same |

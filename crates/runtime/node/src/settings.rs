@@ -125,8 +125,12 @@ pub struct EngineSettings {
     /// `hydration.max_bytes`: what the hydration store may hold beyond the objects running
     /// guests read; 0 is a quarter of its filesystems, at most 1 TiB.
     pub hydration_max_bytes: u64,
-    /// The most bytes one hot fill warms of its chain's plan (`hydration.hot_cap_bytes`).
-    pub hydration_hot_cap_bytes: u64,
+    /// The most bytes one hot fill warms of a memory chain's plan
+    /// (`hydration.hot_memory_cap_bytes`).
+    pub hydration_hot_memory_cap_bytes: u64,
+    /// The most bytes one hot fill warms of a disk chain's read record
+    /// (`hydration.hot_disk_cap_bytes`).
+    pub hydration_hot_disk_cap_bytes: u64,
     /// The most bytes one hot fill warms of an overlay image's recorded first reads
     /// (`hydration.hot_image_cap_bytes`).
     pub hydration_hot_image_cap_bytes: u64,
@@ -352,7 +356,8 @@ impl EngineSettings {
             hydration_max_fills: 8,
             hydration_disk_delay: Duration::from_secs(30),
             hydration_max_bytes: 0,
-            hydration_hot_cap_bytes: 32 << 20,
+            hydration_hot_memory_cap_bytes: 128 << 20,
+            hydration_hot_disk_cap_bytes: 128 << 20,
             hydration_hot_image_cap_bytes: 256 << 20,
             hydration_hot_budget_bytes: 10 << 30,
             hydration_hot_idle: Duration::from_secs(10 * 24 * 60 * 60),

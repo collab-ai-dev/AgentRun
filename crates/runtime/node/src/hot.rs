@@ -42,6 +42,8 @@ pub struct HotEntry {
     pub ranges: Vec<HotRange>,
     /// The bytes of those ranges.
     pub bytes: u64,
+    /// The bytes of its plan that its cap left out.
+    pub cut_bytes: u64,
     /// The references whose starts use it: its template's and its checkpoint's.
     pub starts: Vec<String>,
     /// The last pass that derived it.
@@ -112,6 +114,11 @@ impl HotLedger {
         bytes_of(&chunks(self.entries.iter().flat_map(|entry| &entry.ranges)))
     }
 
+    /// The bytes of the entries' plans that their caps left out.
+    pub fn cut_bytes(&self) -> u64 {
+        self.entries.iter().map(|entry| entry.cut_bytes).sum()
+    }
+
     /// Whether the hot job `key` may run at `now`, with `cap` bytes at most, under `budget`;
     /// `started_since(at)` answers whether its template or checkpoint started after `at`.
     pub fn admit(
@@ -172,6 +179,7 @@ impl HotLedger {
             key: key.to_owned(),
             ranges: outcome.ranges.clone(),
             bytes,
+            cut_bytes: outcome.cut_bytes,
             starts,
             derived: now,
             filled: now,

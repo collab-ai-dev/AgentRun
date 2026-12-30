@@ -301,11 +301,20 @@ fn hydration_dirs_are_absolute_and_publication_runs_jobs() {
     let hydration = HydrationSettings {
         dirs: vec!["/data/hydrated".into(), "relative".into()],
         max_fills: 0,
+        hot_memory_cap_bytes: 1,
+        hot_disk_cap_bytes: 1,
+        hot_image_cap_bytes: 1,
         ..HydrationSettings::default()
     };
     assert_eq!(
         keys(|c| hydration.check(c)),
-        ["hydration.dirs", "hydration.max_fills"]
+        [
+            "hydration.dirs",
+            "hydration.max_fills",
+            "hydration.hot_memory_cap_bytes",
+            "hydration.hot_disk_cap_bytes",
+            "hydration.hot_image_cap_bytes"
+        ]
     );
     // Each running guest's chains are filled, eight fills at once, unless the node file says.
     let default = HydrationSettings::default();

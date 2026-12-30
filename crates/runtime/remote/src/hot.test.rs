@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use agentrun_artifact_format::{MemoryChainDocument, ObjectName, PAGE_SIZE, PageRun};
 use agentrun_remote_reads::{
-    CHUNK, ChunkStore, Engine, EngineSettings, ObjectRef, RemoteSource, SparseCache,
+    CHUNK, ChunkStore, Engine, EngineSettings, ObjectRef, RemoteSource, RequestClass, SparseCache,
 };
 use tokio::runtime::Handle;
 
@@ -179,8 +181,10 @@ async fn a_memory_chain_s_playback_plan_is_warmed_within_its_cap() {
     let second = fill_hot(&fills, JobKind::Memory, hot(1 << 20)).await;
     assert_eq!(second.fetched_bytes, 0);
     assert_eq!(second.held_bytes, bytes_of(&second));
-    // Cut at one page, only the top's page 1 is warmed.
+    assert_eq!((first.cut_bytes, second.cut_bytes), (0, 0));
+    // Cut at one page, only the top's page 1 is warmed, and the outcome says what was left out.
     let cut = fill_hot(&fills, JobKind::Memory, hot(PAGE_SIZE)).await;
+    assert_eq!(cut.cut_bytes, 2 * PAGE_SIZE);
     let named: Vec<_> = cut.ranges.iter().map(|range| range.blob.clone()).collect();
     assert_eq!(named, vec![top.to_string()]);
 }
@@ -239,6 +243,7 @@ async fn a_disk_chain_s_record_or_hint_is_warmed_within_its_cap() {
         .map(|range| range.blob.clone())
         .collect();
     assert_eq!(named, vec![lower.to_string()]);
+    assert_eq!(hinted.cut_bytes, 60 << 10);
     // A chain that does not decode fails the hot fill alone.
     let broken = fill_hot(
         &fills,
@@ -253,4 +258,76 @@ async fn a_disk_chain_s_record_or_hint_is_warmed_within_its_cap() {
     )
     .await;
     assert!(broken.failure.is_some() && broken.ranges.is_empty());
+}
+
+/// `count` requests of one chunk each, of one object of the source, none touching another.
+fn scattered(count: u64) -> (Arc<MemorySource>, Vec<Piece>) {
+    let bytes: Vec<u8> = (0..2 * count * CHUNK).map(|i| (i % 249) as u8).collect();
+    let name = content(&bytes);
+    let object = ObjectRef::new(name, bytes.len() as u64);
+    let pieces: Vec<Piece> = (0..count)
+        .map(|i| (object, 2 * i * CHUNK..(2 * i + 1) * CHUNK))
+        .collect();
+    (MemorySource::with([(name, bytes)]), pieces)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ranges_of_a_plan_are_warmed_all_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, pieces) = scattered(200);
+    source.delay_ms.store(30, Ordering::SeqCst);
+    let fills = fills(dir.path(), Arc::clone(&source));
+    let broker = fills.broker(RequestClass::DiskFill).unwrap();
+    let stop = CancellationToken::new();
+    let began = std::time::Instant::now();
+    let (warmed, failure) = warm_all(&broker, requests(&pieces), &stop).await;
+    let took = began.elapsed();
+    assert_eq!(failure, None);
+    assert_eq!(warmed, pieces, "each named, in plan order");
+    assert_eq!(source.fetches.load(Ordering::Relaxed), 200);
+    assert_eq!(source.waiting.lock().1, WARMS_AT_ONCE);
+    // One after another they take 6 s at the least; at once, four rounds of 30 ms.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    // The cache holds them: no request, and no byte fetched.
+    let before = broker.stats().fetched_bytes;
+    let (again, failure) = warm_all(&broker, requests(&pieces), &stop).await;
+    assert_eq!((again.len(), failure), (200, None));
+    assert_eq!(source.fetches.load(Ordering::Relaxed), 200);
+    assert_eq!(broker.stats().fetched_bytes, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_cut_short_names_what_the_cache_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, pieces) = scattered(8);
+    let fills = fills(dir.path(), Arc::clone(&source));
+    let broker = fills.broker(RequestClass::DiskFill).unwrap();
+    let stop = CancellationToken::new();
+    let held = [pieces[1].clone(), pieces[6].clone()];
+    let (warmed, failure) = warm_all(&broker, held.to_vec(), &stop).await;
+    assert_eq!((warmed.as_slice(), failure), (&held[..], None));
+    // The origin lost the object: the requests it has the chunks of are named, the others not.
+    let bytes = source.take_away(&pieces[0].0.name).unwrap();
+    let mut ordered = held.to_vec();
+    ordered.extend([pieces[0].clone(), pieces[2].clone()]);
+    let (warmed, failure) = warm_all(&broker, ordered, &stop).await;
+    assert_eq!(warmed, held);
+    assert!(failure.is_some());
+    source.give_back(pieces[0].0.name, bytes);
+    // Cancelled while the origin hangs: it ends at once and names the same two.
+    source.stalled.store(true, Ordering::SeqCst);
+    let stopping = stop.clone();
+    let cancel = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stopping.cancel();
+    });
+    let (warmed, failure) = tokio::time::timeout(
+        Duration::from_secs(5),
+        warm_all(&broker, requests(&pieces), &stop),
+    )
+    .await
+    .unwrap();
+    assert_eq!(warmed, held);
+    assert_eq!(failure.as_deref(), Some("the fill was cancelled"));
+    cancel.await.unwrap();
 }

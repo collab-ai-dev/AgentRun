@@ -376,7 +376,7 @@ longer names. The node reports a template held at its head from that record
 under its own manifest digest), every layer's bootstrap extents the document does not carry inline; an `overlay_metadata` image
 is held **whole**, since every lookup of a layered root reads it. A running chain's hydration job holds the chain's layers in
 chain order, skipping those a held flat base stands for, then each underlying image's layers under its own content address. A
-hot disk job reads the chain's own prefetch list, cut at `hydration.hot_cap_bytes`.
+hot disk job reads the chain's own prefetch list, cut at `hydration.hot_disk_cap_bytes`.
 
 ### Pushed startup checkpoints
 
@@ -403,7 +403,7 @@ A held checkpoint's jobs follow its template's level, all memory jobs first, the
 | Level | Memory | Disk | Hot |
 |---|---|---|---|
 | `head` | The head job (`memory-head-<chain>`: every generation's bitmaps and frame indexes) | The head job | — |
-| `hot` | The head job | The head job | The disk record's blocks and the memory playback plan, each cut at `hydration.hot_cap_bytes`; the memory one dropped where the memory is decoded. Then each image the build recorded and the node does not hold decoded: its record, cut at `hydration.hot_image_cap_bytes` |
+| `hot` | The head job | The head job | The disk record's blocks, cut at `hydration.hot_disk_cap_bytes`, and the memory playback plan, cut at `hydration.hot_memory_cap_bytes`; the memory one dropped where the memory is decoded. Then each image the build recorded and the node does not hold decoded: its record, cut at `hydration.hot_image_cap_bytes` |
 | `disk` | The head job | The whole disk chain | — |
 | `full` | The head job and the whole chain from generation 0 | The whole disk chain | — |
 
@@ -430,7 +430,14 @@ checkpoint's writable disk carries no recorded order
 ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)): its disk job warms
 only what its chain's prefetch list names, nothing where it names none. The remote
 process opens the chain with no guest, resolves the hint through it, cuts the plan at
-`hydration.hot_cap_bytes`, and warms the extents at background priority. A warm fetches only the chunks the
+its cap (`hydration.hot_memory_cap_bytes` for a memory chain and `hydration.hot_disk_cap_bytes` for a disk chain, 128 MiB
+each), and warms the extents at background priority, each in the class of its kind. An application's memory record is
+larger than 32 MiB, and a guest waits for what a cap leaves out. Evidence (sandbox-lab): in a burst of 1,000 creates over 20
+templates, the origin 30 ms away, 128 MiB against 32 MiB took agent ready from 1,399 to 942 ms at the median, and 256 MiB
+held the same bytes.
+The outcome says how many bytes the cap left out. **All requests of a plan are asked for at once**, 64 at most, and the
+scheduler decides how many are on the wire: one after another, 200 ranges of an origin 30 ms away take 6 s. A warm
+holds no bytes and reads none back: each request ends once its chunks are in the cache. A warm fetches only the chunks the
 object's sparse entry lacks, also where no broker holds the entry open; the plan's extents are joined only where
 they touch, up to 4 MiB a request, in the order of their earliest read. Measured (M-302): a burst of creates of a
 snapshot held hot fetched 9 to 11 ranges, about 7.8 MB, against 4 ranges covering the whole chain's 15.0 MB. The control process keeps a

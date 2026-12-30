@@ -445,7 +445,7 @@ fn startup_distributed() -> Outcome {
 /// A template distributed `hot` on a cell of two nodes: on real hardware the node that did not
 /// build its startup checkpoint holds the template at its head, decoding nothing, lays the
 /// checkpoint out and warms its memory chain's playback plan into the sparse cache, cut at
-/// `hydration.hot_cap_bytes`; its metrics count the hot entries; with the builder drained, a
+/// `hydration.hot_memory_cap_bytes`; its metrics count the hot entries; with the builder drained, a
 /// startup restore lands there, maps the template's images from served devices and pulls the
 /// template in the background.
 fn startup_hot() -> Outcome {

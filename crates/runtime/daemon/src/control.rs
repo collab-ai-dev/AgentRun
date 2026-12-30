@@ -1193,7 +1193,8 @@ impl<B: Backend> ControlProcess<B> {
         settings.hydration_disk_delay =
             std::time::Duration::from_secs(configuration.hydration.disk_delay_secs);
         settings.hydration_max_bytes = configuration.hydration.max_bytes;
-        settings.hydration_hot_cap_bytes = configuration.hydration.hot_cap_bytes;
+        settings.hydration_hot_memory_cap_bytes = configuration.hydration.hot_memory_cap_bytes;
+        settings.hydration_hot_disk_cap_bytes = configuration.hydration.hot_disk_cap_bytes;
         settings.hydration_hot_image_cap_bytes = configuration.hydration.hot_image_cap_bytes;
         settings.hydration_hot_budget_bytes = configuration.hydration.hot_budget_bytes;
         settings.hydration_hot_idle = std::time::Duration::from_secs(

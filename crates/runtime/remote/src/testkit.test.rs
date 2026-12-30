@@ -291,6 +291,10 @@ pub(crate) struct MemorySource {
     pub copies: Mutex<Vec<Option<CopyId>>>,
     /// While set, a fetch never answers, as an origin that hangs.
     pub stalled: std::sync::atomic::AtomicBool,
+    /// How long each fetch takes to its first byte, in milliseconds.
+    pub delay_ms: std::sync::atomic::AtomicU64,
+    /// The fetches that wait for their first byte now, and the most at once.
+    pub waiting: Mutex<(usize, usize)>,
 }
 
 impl MemorySource {
@@ -357,6 +361,16 @@ impl RemoteSource for MemorySource {
             self.copies.lock().push(request.object.copy);
             if self.stalled.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
+            }
+            let delay = self.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                {
+                    let mut waiting = self.waiting.lock();
+                    waiting.0 += 1;
+                    waiting.1 = waiting.1.max(waiting.0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                self.waiting.lock().0 -= 1;
             }
             if let Some(copy) = self.copy
                 && request.object.copy != Some(copy)

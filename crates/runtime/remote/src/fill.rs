@@ -682,24 +682,17 @@ impl Fills {
             };
         }
         let before = broker.stats().fetched_bytes;
-        for extent in &object.extents {
-            let end = extent.offset.saturating_add(extent.length).min(object.size);
-            let mut at = extent.offset;
-            while at < end {
-                if stop.is_cancelled() {
-                    return Fate::Failed {
-                        reason: "the fill was cancelled".into(),
-                    };
-                }
-                let len = (end - at).min(EXTENT_BYTES);
-                let mut buf = vec![0u8; len as usize];
-                if let Err(error) = broker.read(reference, at, &mut buf, ReadKind::Fill).await {
-                    return Fate::Failed {
-                        reason: error.to_string(),
-                    };
-                }
-                at += len;
-            }
+        let pieces: Vec<crate::hot::Piece> = object
+            .extents
+            .iter()
+            .map(|extent| {
+                let end = extent.offset.saturating_add(extent.length);
+                (*reference, extent.offset..end)
+            })
+            .collect();
+        let requests = crate::hot::requests(&pieces);
+        if let (_, Some(reason)) = crate::hot::warm_all(broker, requests, stop).await {
+            return Fate::Failed { reason };
         }
         Fate::Warmed {
             fetched_bytes: broker.stats().fetched_bytes.saturating_sub(before),

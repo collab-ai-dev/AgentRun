@@ -4869,6 +4869,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                 }],
                 held_bytes: held,
                 fetched_bytes: (64 << 10) - held.min(64 << 10),
+                cut_bytes: 4 << 10,
                 failure: None,
             }
         });

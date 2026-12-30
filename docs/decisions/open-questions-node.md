@@ -1138,15 +1138,15 @@ decoded on every node whatever its level asked.
 ### What a hot fill warms, and how the ledger measures its entries
 
 [node/remote-process.md](../node/remote-process.md#hot-data) has a hot fill warm "the blocks of its disk chain that its read
-record names, and the pages a restore of its memory chain plays back", cut at `hydration.hot_cap_bytes`, and the ledger lose an
+record names, and the pages a restore of its memory chain plays back", each cut at its cap, and the ledger lose an
 entry "that holds less than half of what it brought in". **Readings taken**:
 
 - **The plan.** A memory job's plan is a restore's `recorded_or_newest` plan: the manifest's prefetch list, else the newest
   generation's data runs. A disk job's plan is the job's hint, else the chain's own prefetch list. The cap counts the plan's
   own bytes (pages or blocks), not the object bytes that hold them, and truncates the last piece.
 - **The outcome.** `held_bytes` counts the bytes of the warmed ranges the cache held before the warm, and `fetched_bytes`
-  counts the bytes the warm fetched. A warm ends only once each run it fetched is written to the cache, waiting at most 30 s
-  for each, so the outcome never names a range that is still in flight.
+  counts the bytes the warm fetched. A request of a warm ends only once each run it fetched is written to the cache, so the
+  outcome never names a range that is still in flight, also where the warm was cancelled or a request of it failed.
 - **Loss.** What an entry "brought in" is the bytes of its ranges after its last fill. A finished hot job counts as held for an
   hour, so the next fill measures what the cache still holds: when that fill finds less than half held, the entry is lost. A
   lost entry leaves the ledger without a withdrawal: the cache's own eviction already took most of it.

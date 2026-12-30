@@ -11,10 +11,10 @@
 //! Its disk jobs follow its memory jobs: at every level each disk chain's head job
 //! (`rootfs-head-<document>`: the bootstrap extents its document does not carry, warmed into the
 //! sparse cache), at `disk` and `full` also the whole chain, keyed as a running disk's job is. At
-//! `hot` its hot jobs follow every disk job: its memory chain's playback plan (`hot-memory-<chain>`)
-//! and each disk chain's read record (`hot-rootfs-<document>`), each cut at
-//! `hydration.hot_cap_bytes`, and each overlay image's recorded first reads
-//! (`hot-image-<chain>`, the image's chain identity), cut at `hydration.hot_image_cap_bytes`,
+//! `hot` its hot jobs follow every disk job: its memory chain's playback plan (`hot-memory-<chain>`),
+//! each disk chain's read record (`hot-rootfs-<document>`) and each overlay image's recorded first
+//! reads (`hot-image-<chain>`, the image's chain identity), cut at `hydration.hot_memory_cap_bytes`,
+//! `hydration.hot_disk_cap_bytes` and `hydration.hot_image_cap_bytes`,
 //! warmed into the sparse cache, held in the ledger of hot entries (`hot`). Between the disk and
 //! the hot jobs, each image of a template held at its head whose chain the node was told makes
 //! its head job (`image-head-<assembly>`), read under the template's manifest digest by the
@@ -357,8 +357,8 @@ struct HydrationState {
     standings: Arc<Standings>,
     /// The hot entries.
     hot: HotLedger,
-    /// What this engine last added to the process's hot entries, held bytes and budget.
-    hot_reported: (i64, i64, i64),
+    /// What this engine last added to the process's hot entries, held bytes, budget and cut bytes.
+    hot_reported: (i64, i64, i64, i64),
     /// When the first pass ran: an idle entry's span counts from it where nothing started since.
     epoch: Option<Instant>,
     /// The held checkpoints whose asked flat forms are settled.
@@ -1097,11 +1097,13 @@ impl<D: Driver + 'static> Engine<D> {
             i64::try_from(state.hot.entries().len()).unwrap_or(i64::MAX),
             i64::try_from(state.hot.held_bytes()).unwrap_or(i64::MAX),
             budget,
+            i64::try_from(state.hot.cut_bytes()).unwrap_or(i64::MAX),
         );
         let was = state.hot_reported;
         METRICS.hot_entries.add(now.0 - was.0);
         METRICS.hot_held_bytes.add(now.1 - was.1);
         METRICS.hot_budget_bytes.add(now.2 - was.2);
+        METRICS.hot_cut_bytes.add(now.3 - was.3);
         state.hot_reported = now;
     }
 
@@ -1184,6 +1186,7 @@ impl<D: Driver + 'static> Engine<D> {
                 ranges,
                 held_bytes = outcome.held_bytes,
                 fetched_bytes = outcome.fetched_bytes,
+                cut_bytes = outcome.cut_bytes,
                 lost = filled == Some(crate::hot::Filled::Lost),
                 "a hot fill ended"
             ),
@@ -1674,8 +1677,10 @@ fn derive<D: Driver + 'static>(
                 HotJob::Disk { cap_bytes, .. } | HotJob::Memory { cap_bytes, .. } => {
                     *cap_bytes = if chain.image.is_some() {
                         core.settings.hydration_hot_image_cap_bytes
+                    } else if chain.kind == JobKind::Memory {
+                        core.settings.hydration_hot_memory_cap_bytes
                     } else {
-                        core.settings.hydration_hot_cap_bytes
+                        core.settings.hydration_hot_disk_cap_bytes
                     };
                 }
             }

@@ -127,6 +127,9 @@ pub struct HotOutcome {
     pub ranges: Vec<HotRange>,
     pub held_bytes: u64,
     pub fetched_bytes: u64,
+    /// The bytes of the job's plan that its cap left out.
+    #[serde(default)]
+    pub cut_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
 }

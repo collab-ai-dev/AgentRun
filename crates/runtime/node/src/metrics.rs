@@ -926,6 +926,8 @@ pub struct EngineMetrics {
     pub hot_entries: Gauge,
     /// The bytes the hot entries hold, each chunk once.
     pub hot_held_bytes: Gauge,
+    /// The bytes of the hot entries' records that their caps left out: a start waits for these.
+    pub hot_cut_bytes: Gauge,
     /// The bytes of the hot entries let go: not derived, idle, or beyond the budget.
     pub hot_let_go_bytes_total: Counter,
     /// The bytes withdrawing let-go hot entries handed back to the sparse cache.

@@ -964,7 +964,8 @@ fn a_running_guest_s_chain_fills_beyond_the_budget_its_reads_are_not_counted_in(
 fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger() {
     let mut pushed = pushed();
     let (node, _) = hydrating_with(&pushed.objects, |settings| {
-        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_memory_cap_bytes = 1 << 20;
+        settings.hydration_hot_disk_cap_bytes = 3 << 20;
         settings.hydration_hot_budget_bytes = 1 << 30;
     });
     let engine = node.engine();
@@ -993,7 +994,7 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
         settled(engine);
     }
     let fills = node.remote.fills.lock().clone();
-    for key in [&memory_key, &disk_key] {
+    for (key, want) in [(&memory_key, 1 << 20), (&disk_key, 3 << 20)] {
         let fill = fills.iter().find(|fill| &fill.key == key).unwrap();
         assert!(fill.objects.is_empty());
         let cap = match fill.hot.as_ref().unwrap() {
@@ -1005,12 +1006,13 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
             }
             HotJob::Memory { cap_bytes, .. } => *cap_bytes,
         };
-        assert_eq!(cap, 1 << 20);
+        assert_eq!(cap, want);
     }
     assert_eq!(holding_of(engine), holding(true, false, false));
     {
         let state = engine.core.hydration.state.lock();
         assert_eq!(state.hot.held_bytes(), 2 * (64 << 10));
+        assert_eq!(state.hot.cut_bytes(), 2 * (4 << 10));
         let entry = &state.hot.entries()[0];
         assert!(entry.starts.contains(&"base".to_owned()));
     }
@@ -1057,7 +1059,8 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
 fn a_hot_job_waits_while_the_ledger_has_no_room_and_a_decoded_memory_makes_none() {
     let mut pushed = pushed();
     let (node, _) = hydrating_with(&pushed.objects, |settings| {
-        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_memory_cap_bytes = 1 << 20;
+        settings.hydration_hot_disk_cap_bytes = 1 << 20;
         settings.hydration_hot_budget_bytes = 1 << 19;
     });
     let engine = node.engine();
@@ -1304,7 +1307,8 @@ fn a_flat_disk_asked_of_a_checkpoint_with_a_disk_chain_is_not_settled() {
 fn a_hot_checkpoint_s_recorded_images_are_warmed_unless_decoded_here() {
     let pushed = pushed();
     let (node, _) = hydrating_with(&pushed.objects, |settings| {
-        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_memory_cap_bytes = 1 << 20;
+        settings.hydration_hot_disk_cap_bytes = 1 << 20;
         settings.hydration_hot_image_cap_bytes = 2 << 20;
         settings.hydration_hot_budget_bytes = 1 << 30;
     });

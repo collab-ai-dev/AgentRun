@@ -25,6 +25,7 @@ fn outcome(ranges: Vec<HotRange>, held_bytes: u64) -> HotOutcome {
     HotOutcome {
         ranges,
         held_bytes,
+        cut_bytes: 0,
         fetched_bytes: 0,
         failure: None,
     }

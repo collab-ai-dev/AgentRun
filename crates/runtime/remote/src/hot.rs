@@ -5,15 +5,17 @@
 //!   indexes and layer indexes are read as any read is.
 //! - **The plan** is a disk job's hint, else the chain's own prefetch list; a memory job's
 //!   recorded order, else its newest generation's data runs. It is cut at the job's cap, in the
-//!   plan's own bytes, its last piece truncated.
+//!   plan's own bytes, its last piece truncated; the outcome says how much of it was left out.
 //! - **The requests**: each page is resolved to its generation's packed data (whole frames of a
 //!   ZFile) and each block to its layer's object (whole frames of a ZFile layer). Each piece is
 //!   widened to whole chunks; the pieces of one object are sorted by offset and joined only
 //!   where they touch or overlap, up to 4 MiB, no gap joined. Each request is placed where its
 //!   earliest piece stood in the plan.
-//! - **The warm** reads each request through the broker, which fetches only the chunks the cache
-//!   lacks, and ends once each run it brought in is written. The outcome names the ranges it
-//!   warmed, the bytes the cache held of them already and the bytes it fetched.
+//! - **The warm** asks for every request at once, [`WARMS_AT_ONCE`] at most: the scheduler's
+//!   floor and budget decide how many of them are on the wire. The broker fetches only the
+//!   chunks the cache lacks and hands no bytes over: a request ends once its chunks are in the
+//!   cache. The outcome names the ranges warmed, the bytes the cache held of them already and
+//!   the bytes fetched.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -21,12 +23,12 @@ use std::ops::Range;
 use agentrun_artifact_format::{ObjectName, PAGE_SIZE};
 use agentrun_pager::{Playback, plan_extents, playback_plan};
 use agentrun_remote_reads::{CHUNK, ObjectRef, RangeBroker, ReadKind};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::chains::{open_disk, open_memory};
 use crate::driver::{copies, granted};
 use crate::error::{RemoteError, Result};
-use crate::fill::EXTENT_BYTES;
 use crate::records::backing::LogicalExtent;
 use crate::records::jobs::{HotJob, HotOutcome, HotRange, JobKind};
 
@@ -39,14 +41,20 @@ pub type Piece = (ObjectRef, Range<u64>);
 /// A range of an object and the plan position of its earliest piece.
 type Placed = (Range<u64>, usize);
 
-/// The longest a warm waits for one run's cache write.
-const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The requests of one warm that wait or run at once. None holds bytes; the bound is on tasks.
+pub const WARMS_AT_ONCE: usize = 64;
 
-/// The pages of one MiB.
-const PAGES_PER_MIB: u64 = (1 << 20) / PAGE_SIZE;
+/// A job's plan, resolved.
+#[derive(Clone, Debug, Default)]
+pub struct Resolved {
+    /// The pieces within the cap, in plan order.
+    pub pieces: Vec<Piece>,
+    /// The bytes of the plan past the cap.
+    pub cut_bytes: u64,
+}
 
-/// The pieces of `job`'s plan, in plan order, read through `broker`. Blocking.
-pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Vec<Piece>> {
+/// `job`'s plan, read through `broker`. Blocking.
+pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Resolved> {
     match job {
         HotJob::Memory {
             manifest,
@@ -59,34 +67,40 @@ pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Vec<Piece>> {
                 broker.byte_source(granted(object, &copies), ReadKind::Fill)
             })?;
             let mut left = cap_bytes / PAGE_SIZE;
-            let budget_mib = left.div_ceil(PAGES_PER_MIB).max(1);
+            let mut cut = 0u64;
             let mut plan = Vec::new();
             for run in playback_plan(
                 Playback::RecordedOrNewest,
                 &opened.chain,
                 &opened.document.prefetch,
-                budget_mib,
+                // The whole plan: what the cap leaves out is counted here.
+                u64::MAX,
                 true,
             ) {
-                if left == 0 {
-                    break;
+                let pages = run.end - run.start;
+                let take = pages.min(left);
+                if take > 0 {
+                    plan.push(run.start..run.start + take);
                 }
-                let take = (run.end - run.start).min(left);
-                plan.push(run.start..run.start + take);
                 left -= take;
+                cut += pages - take;
             }
             let extents = plan_extents(
                 &opened.chain,
                 |generation| opened.readers.get(generation).map(|(fetch, _)| fetch),
                 &plan,
             );
-            Ok(extents
+            let pieces = extents
                 .into_iter()
                 .filter_map(|(generation, range)| {
                     let (fetch, _) = opened.readers.get(generation)?;
                     Some((granted(*fetch.object()?, &copies), range))
                 })
-                .collect())
+                .collect();
+            Ok(Resolved {
+                pieces,
+                cut_bytes: cut * PAGE_SIZE,
+            })
         }
         HotJob::Disk {
             manifest,
@@ -111,13 +125,12 @@ pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Vec<Piece>> {
                     .collect()
             };
             let mut left = *cap_bytes;
-            let mut pieces = Vec::new();
+            let mut resolved = Resolved::default();
             for (offset, length) in plan {
-                if left == 0 {
-                    break;
-                }
                 let end = offset.saturating_add(length).min(reader.virtual_size());
-                let length = end.saturating_sub(offset).min(left);
+                let named = end.saturating_sub(offset);
+                let length = named.min(left);
+                resolved.cut_bytes += named - length;
                 if length == 0 {
                     continue;
                 }
@@ -134,10 +147,10 @@ pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Vec<Piece>> {
                         continue;
                     };
                     let object = ObjectRef::new(layer.name, layer.encoded_size);
-                    pieces.push((granted(object, &copies), range));
+                    resolved.pieces.push((granted(object, &copies), range));
                 }
             }
-            Ok(pieces)
+            Ok(resolved)
         }
     }
 }
@@ -225,6 +238,58 @@ fn ranges_of(kind: JobKind, source: &str, warmed: &[Piece]) -> Vec<HotRange> {
     out
 }
 
+/// Warms `requests` into the sparse cache through `broker`, [`WARMS_AT_ONCE`] at once; the
+/// requests now in it, in their order, and why the others are not. After a failure it starts no
+/// other and waits for those that run; a cancel waits for none.
+pub(crate) async fn warm_all(
+    broker: &RangeBroker,
+    requests: Vec<Piece>,
+    stop: &CancellationToken,
+) -> (Vec<Piece>, Option<String>) {
+    let mut left = requests.into_iter().enumerate();
+    let mut running = JoinSet::new();
+    let mut warmed: Vec<(usize, Piece)> = Vec::new();
+    let mut failure = None;
+    loop {
+        while failure.is_none() && running.len() < WARMS_AT_ONCE {
+            let Some((at, (object, range))) = left.next() else {
+                break;
+            };
+            let broker = broker.clone();
+            running.spawn(async move {
+                let length = range.end - range.start;
+                let ended = broker
+                    .warm_as(&object, range.start, length, ReadKind::Fill)
+                    .await;
+                (at, (object, range), ended)
+            });
+        }
+        let ended = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                failure = Some("the fill was cancelled".to_owned());
+                break;
+            }
+            ended = running.join_next() => ended,
+        };
+        match ended {
+            None => break,
+            Some(Ok((at, piece, Ok(())))) => warmed.push((at, piece)),
+            Some(Ok((_, _, Err(error)))) => {
+                failure.get_or_insert_with(|| error.to_string());
+            }
+            Some(Err(error)) => {
+                failure.get_or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    warmed.sort_by_key(|(at, _)| *at);
+    (
+        warmed.into_iter().map(|(_, piece)| piece).collect(),
+        failure,
+    )
+}
+
 /// Warms `job`'s plan into the sparse cache through `broker`; a fill of `kind`.
 pub async fn warm(
     broker: &RangeBroker,
@@ -237,57 +302,23 @@ pub async fn warm(
     };
     let resolving = broker.clone();
     let owned = job.clone();
-    let pieces = match tokio::task::spawn_blocking(move || resolve(&owned, &resolving)).await {
-        Ok(Ok(pieces)) => pieces,
+    let resolved = match tokio::task::spawn_blocking(move || resolve(&owned, &resolving)).await {
+        Ok(Ok(resolved)) => resolved,
         Ok(Err(error)) => return failed(error.to_string()),
         Err(error) => return failed(error.to_string()),
     };
-    let requests = requests(&pieces);
     let before = broker.stats().fetched_bytes;
-    let mut warmed = Vec::with_capacity(requests.len());
-    let mut bytes = 0u64;
-    let mut failure = None;
-    'requests: for (object, range) in requests {
-        let mut at = range.start;
-        while at < range.end {
-            if stop.is_cancelled() {
-                failure = Some("the fill was cancelled".to_owned());
-                break 'requests;
-            }
-            let len = (range.end - at).min(EXTENT_BYTES);
-            let mut buf = vec![0u8; len as usize];
-            if let Err(error) = broker.read(&object, at, &mut buf, ReadKind::Fill).await {
-                failure = Some(error.to_string());
-                break 'requests;
-            }
-            at += len;
-        }
-        bytes += range.end - range.start;
-        warmed.push((object, range));
-    }
-    // A fetch hands its bytes over before its run is written: the warm ends once every run it
-    // brought in is in the cache, or will not be.
-    let mut objects: Vec<ObjectRef> = Vec::new();
-    for (object, _) in &warmed {
-        if !objects.contains(object) {
-            objects.push(*object);
-        }
-    }
-    for object in &objects {
-        for flight in broker.flights_of(object) {
-            if tokio::time::timeout(WRITE_WAIT, flight.written())
-                .await
-                .is_err()
-            {
-                failure.get_or_insert_with(|| format!("a cache write of {object} did not end"));
-            }
-        }
-    }
+    let (warmed, failure) = warm_all(broker, requests(&resolved.pieces), stop).await;
+    let bytes: u64 = warmed
+        .iter()
+        .map(|(_, range)| range.end - range.start)
+        .sum();
     let fetched = broker.stats().fetched_bytes.saturating_sub(before);
     HotOutcome {
         ranges: ranges_of(kind, &source, &warmed),
         held_bytes: bytes.saturating_sub(fetched),
         fetched_bytes: fetched,
+        cut_bytes: resolved.cut_bytes,
         failure,
     }
 }

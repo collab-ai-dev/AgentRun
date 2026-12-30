@@ -83,7 +83,7 @@ The burst
   --predistribute-wait-secs N
   --flat-disk / --no-flat-disk the consumer holds each archive's disk laid out [on with full]
   --flat-memory                the consumer holds each archive's memory as a flat image [off]
-  --hot-memory-cap-mib N  --hot-disk-cap-mib N   the hot level's cap (one node setting: they agree)
+  --hot-memory-cap-mib N  --hot-disk-cap-mib N   the hot level's caps, of a memory chain's plan and of a disk's record
   --hot-budget-gib N           the hot level's budget [node default]
   --hydration-max-gib N        [node default]
   --skip-burst-read-back       a burst ends when its last restore answers
@@ -539,11 +539,6 @@ op_number --checkpoints "${checkpoints}" 1
 (( checkpoints <= concurrency )) || op_usage_error "--checkpoints must be between one and the burst's width"
 [[ ${producer_start} == boot || ${predistribute} == none ]] \
   || op_usage_error "--producer-start startup restores layers over one published base, which needs --predistribute none"
-# AgentRun caps the hot level of a chain with one setting, so the two caps must agree.
-if [[ -n ${hot_memory_cap_mib} && -n ${hot_disk_cap_mib} && ${hot_memory_cap_mib} != "${hot_disk_cap_mib}" ]]; then
-  op_usage_error "--hot-memory-cap-mib and --hot-disk-cap-mib are one node setting (hydration.hot_cap_bytes): given together they must agree"
-fi
-hot_cap_mib=${hot_memory_cap_mib:-${hot_disk_cap_mib}}
 restores_bound=${max_concurrent_restores:-1024}
 (( concurrency <= restores_bound )) \
   || op_usage_error "--concurrency ${concurrency} is wider than the consumer's ${restores_bound} concurrent restores: give --max-concurrent-restores, or the restores past it are refused"
@@ -866,7 +861,8 @@ node_config() { # <node> <rootfs source>: the node's file, from the example by e
       [[ ${playback_install} == source ]] || acc_toml_set "${file}" remote_memory playback_install "${playback_install}"
       acc_toml_set "${file}" remote_memory prefetch_pages "${prefetch_pages}"
       [[ -z ${hydration_max_gib} ]] || acc_toml_set "${file}" hydration max_bytes "$(( hydration_max_gib << 30 ))"
-      [[ -z ${hot_cap_mib} ]] || acc_toml_set "${file}" hydration hot_cap_bytes "$(( hot_cap_mib << 20 ))"
+      [[ -z ${hot_memory_cap_mib} ]] || acc_toml_set "${file}" hydration hot_memory_cap_bytes "$(( hot_memory_cap_mib << 20 ))"
+      [[ -z ${hot_disk_cap_mib} ]] || acc_toml_set "${file}" hydration hot_disk_cap_bytes "$(( hot_disk_cap_mib << 20 ))"
       [[ -z ${hot_budget_gib} ]] || acc_toml_set "${file}" hydration hot_budget_bytes "$(( hot_budget_gib << 30 ))"
       ;;
     cycler)
@@ -1377,7 +1373,8 @@ op_cell_label() { # <source> <realization> <memory> <guest MiB> <rtt> <loss>: ev
   [[ ${predistribute} == none ]] || label+=" predistribute=${predistribute}"
   if [[ ${flat_disk} == on ]]; then label+=" flat-disk=on"; elif [[ ${predistribute} == full ]]; then label+=" flat-disk=off"; fi
   (( ! flat_memory )) || label+=" flat-memory=on"
-  [[ -z ${hot_cap_mib} ]] || label+=" hot-cap=${hot_cap_mib}MiB"
+  [[ -z ${hot_memory_cap_mib} ]] || label+=" hot-memory-cap=${hot_memory_cap_mib}MiB"
+  [[ -z ${hot_disk_cap_mib} ]] || label+=" hot-disk-cap=${hot_disk_cap_mib}MiB"
   [[ -z ${hot_budget_gib} ]] || label+=" hot-budget=${hot_budget_gib}GiB"
   [[ -z ${hydration_max_gib} ]] || label+=" hydration-max=${hydration_max_gib}GiB"
   [[ -z ${max_concurrent_restores} ]] || label+=" max-restores=${max_concurrent_restores}"
