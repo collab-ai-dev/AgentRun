@@ -801,9 +801,7 @@ that digest to a chain document. **Reading taken**:
 - The chain's room is not checked before the freeze when the node cannot walk the root's current writer. The driver's cut
   then refuses before it changes the disk, and the guest is resumed and thawed. A frozen guest is the cost, not a broken
   chain.
-- The guest is not trimmed before the lock: the frozen cut owns no trim step yet.
-- A capture whose sandbox left the captured execution before its export can never install its head. It is released and
-  recorded `abandoned` with that reason, rather than retried forever as a capacity miss.
+- A capture whose sandbox left the captured execution before its export is still encoded and stored; it becomes no head.
 - `rootfs_heads` revision 1 replaces a head of a lower execution by comparing execution IDs (UUIDv7, so time-ordered).
 - The backing's read record does not become the manifest's prefetch yet: the parent's hint stays (an image base has none).
 - Exports and compactions are background jobs of the maintenance ledger, and run one at a time on the maintenance thread. An

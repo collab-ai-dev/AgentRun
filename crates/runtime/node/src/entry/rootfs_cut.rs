@@ -20,8 +20,9 @@
 //!    count of the newest sealed delta and the head revision it reserved: the node owns the
 //!    capture and has recovered the guest; the encode and the upload come later.
 //!
-//! What runs later (the encode, the head's install, the hold's release) is the maintenance
-//! loop's. Recovery thaws an attempt that was not accepted, removes its partial hold and
+//! What runs later (the encode, the head's install, the hold's release, the upload) is the
+//! maintenance loop's, and it runs whatever becomes of the sandbox: the capture was answered with
+//! success. Recovery thaws an attempt that was not accepted, removes its partial hold and
 //! records it `abandoned`; it never infers acceptance from files, and a replay never repeats a
 //! cut whose outcome was not accepted.
 
@@ -43,6 +44,7 @@ use snafu::ResultExt;
 
 use crate::engine::{Access, Core, Engine};
 use crate::entry::publish_template::{CUTS, frozen_switch, index_cut, thaw};
+use crate::entry::rootfs_result::CutResult;
 use crate::entry::{Command, Mutation, check_accepts, live_row};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
 use crate::ledger::Need;
@@ -57,14 +59,22 @@ pub(crate) mod phase {
     pub const PLANNED: &str = "planned";
     /// The capture is complete and held: the node owes its export.
     pub const CAPTURED: &str = "captured";
-    /// The head is installed: the node owes the release of the hold.
+    /// The result is in the row: the node owes the release of the hold.
     pub const RELEASING: &str = "releasing";
-    /// Released: the row keeps the replay's answer.
+    /// The hold is released: the node owes the origin the result.
+    pub const ENCODED: &str = "encoded";
+    /// The origin has the result: the row keeps where, and the replay's answer.
     pub const SEALED: &str = "sealed";
-    /// Not accepted, or never installable: the row keeps the refusal of a replay.
+    /// Not accepted: the row keeps the refusal of a replay.
     pub const ABANDONED: &str = "abandoned";
-    /// The phases of a cut not finished.
+    /// Accepted, and what was held of it is gone before the origin had it.
+    pub const LOST: &str = "lost";
+    /// The phases of a cut whose hold may stand: they bound a sandbox's backlog.
     pub const PENDING: [&str; 3] = [PLANNED, CAPTURED, RELEASING];
+    /// The phases of a cut that owns objects of the publication store.
+    pub const OWNING: [&str; 4] = [PLANNED, CAPTURED, RELEASING, ENCODED];
+    /// The phases of a cut that nothing is owed for.
+    pub const ENDED: [&str; 3] = [SEALED, ABANDONED, LOST];
 }
 
 /// The built-in bound of one sandbox's unfinished captures.
@@ -139,7 +149,7 @@ pub struct RootfsAccepted {
 }
 
 /// Where a root-disk checkpoint's operation stands, as its disposition names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootfsDisposition {
     /// The sandbox captured.
     pub sandbox: SandboxId,
@@ -147,6 +157,10 @@ pub struct RootfsDisposition {
     pub phase: OperationPhase,
     /// What is known of its effect.
     pub disposition: agentrun_error::Disposition,
+    /// Why it failed.
+    pub reason: Option<String>,
+    /// When it came to where it stands, Unix milliseconds.
+    pub changed_at_ms: i64,
 }
 
 /// The base a capture's hold keeps.
@@ -279,9 +293,15 @@ pub(crate) struct RootfsCapture {
     /// The answer's block count.
     #[serde(default)]
     pub blocks: u64,
-    /// Why the capture was abandoned.
+    /// Why the capture was abandoned, or lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What the capture came to, from its export on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<CutResult>,
+    /// When the row came to its phase, Unix milliseconds.
+    #[serde(default)]
+    pub changed_at_ms: i64,
 }
 
 /// A row of a root-disk checkpoint, decoded.
@@ -333,7 +353,13 @@ impl RootfsRow {
     }
 
     fn accepted(&self) -> bool {
-        [phase::CAPTURED, phase::RELEASING, phase::SEALED].contains(&self.phase.as_str())
+        ![phase::PLANNED, phase::ABANDONED].contains(&self.phase.as_str())
+    }
+
+    /// Moves the row to `phase` at `now_ms`; it is not written.
+    pub(crate) fn moves_to(&mut self, phase: &str, now_ms: i64) {
+        self.phase = phase.to_owned();
+        self.capture.changed_at_ms = now_ms;
     }
 }
 
@@ -396,24 +422,30 @@ fn unsupported(what: impl Into<String>) -> EngineError {
     }
 }
 
-/// The owned bytes of the sealed delta at `path` over 4,096: its data and explicit zeros.
-fn owned_blocks(path: &Path) -> Result<u64> {
-    let io_error = |error: std::io::Error| EngineError::Io {
-        what: "open a sealed delta",
+/// The checked map of the sealed delta at `path`.
+pub(crate) fn sealed_map(
+    path: &Path,
+) -> std::result::Result<agentrun_cow::delta::OwnershipMap, agentrun_cow::EngineError> {
+    let opened = std::fs::File::open(path).and_then(|file| Ok((file.try_clone()?, file)));
+    let (file, second) = opened.map_err(|error| agentrun_cow::EngineError::PathIo {
+        op: "open",
         path: path.to_path_buf(),
         error,
         location: snafu::location!(),
-    };
-    let file = std::fs::File::open(path).map_err(io_error)?;
-    let io = agentrun_cow::PositionalIo::new(file.try_clone().map_err(io_error)?);
-    let unreadable = |error: agentrun_cow::EngineError| {
+    })?;
+    let io = agentrun_cow::PositionalIo::new(second);
+    let header = agentrun_cow::file::read_header(&io)?;
+    agentrun_cow::file::load_sealed_map(&file, &io, &header)
+}
+
+/// The owned bytes of the sealed delta at `path` over 4,096: its data and explicit zeros.
+fn owned_blocks(path: &Path) -> Result<u64> {
+    let map = sealed_map(path).map_err(|error| {
         EngineError::invalid(format!(
             "the sealed delta {} does not read: {error}",
             path.display()
         ))
-    };
-    let header = agentrun_cow::file::read_header(&io).map_err(unreadable)?;
-    let map = agentrun_cow::file::load_sealed_map(&file, &io, &header).map_err(unreadable)?;
+    })?;
     Ok(map.owned().count() as u64 * BLOCK / 4_096)
 }
 
@@ -555,7 +587,7 @@ impl<D: Driver + 'static> Engine<D> {
         let settings = core.settings.rootfs;
         let compression = settings.compression.as_str();
         let _lock = core.lock(sandbox, Access::Mutate)?;
-        let entry = live_row(core, sandbox)?;
+        // The answer stands whatever became of the sandbox since.
         let stored = core
             .store
             .node()
@@ -569,6 +601,7 @@ impl<D: Driver + 'static> Engine<D> {
             };
             return replay(&row, sandbox, &mutation, mutation.run, &compression);
         }
+        let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Snapshot)?;
         crate::entry::check_run(&entry, mutation.run)?;
         let matrix = core.driver.capabilities();
@@ -660,6 +693,8 @@ impl<D: Driver + 'static> Engine<D> {
                 base: None,
                 blocks: 0,
                 reason: None,
+                result: None,
+                changed_at_ms: core.now_ms(),
             },
         };
         put_row(core, &row)?;
@@ -694,7 +729,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         }
-        row.phase = phase::CAPTURED.to_owned();
+        row.moves_to(phase::CAPTURED, core.now_ms());
         put_row(core, &row)?;
         tracing::info!(%sandbox, %operation, installs_revision, blocks = row.capture.blocks, "a root-disk checkpoint is captured");
         Ok(RootfsAccepted {
@@ -884,14 +919,22 @@ impl<D: Driver + 'static> Engine<D> {
         use agentrun_error::Disposition;
         let (phase, disposition) = match row.phase.as_str() {
             phase::PLANNED => (OperationPhase::Checkpointing, Disposition::Indeterminate),
-            phase::CAPTURED | phase::RELEASING => (OperationPhase::Sealed, Disposition::Applied),
+            phase::CAPTURED | phase::RELEASING | phase::ENCODED => {
+                (OperationPhase::Sealed, Disposition::Applied)
+            }
             phase::SEALED => (OperationPhase::Applied, Disposition::Applied),
+            // It was accepted, and its caller was told so.
+            phase::LOST => (OperationPhase::Failed, Disposition::Applied),
             _ => (OperationPhase::Failed, Disposition::NotApplied),
         };
+        let is_reset = row.phase == phase::LOST && row.capture.reason.is_none();
+        let reset = || "the host was started again before the origin had the checkpoint".to_owned();
         Ok(Some(RootfsDisposition {
             sandbox: row.sandbox,
             phase,
             disposition,
+            reason: row.capture.reason.or_else(|| is_reset.then(reset)),
+            changed_at_ms: row.capture.changed_at_ms,
         }))
     }
 }
@@ -899,7 +942,7 @@ impl<D: Driver + 'static> Engine<D> {
 /// Records a capture abandoned for `reason`; a row that is not written stays planned and the
 /// next mend abandons it.
 pub(crate) fn abandon<D: Driver + 'static>(core: &Core<D>, row: &mut RootfsRow, reason: &str) {
-    row.phase = phase::ABANDONED.to_owned();
+    row.moves_to(phase::ABANDONED, core.now_ms());
     row.capture.reason = Some(reason.to_owned());
     if let Err(error) = put_row(core, row) {
         tracing::warn!(operation = %row.operation, %error, "an abandoned root-disk checkpoint was not recorded; mended later");

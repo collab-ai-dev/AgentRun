@@ -60,6 +60,8 @@ pub(crate) fn captured_over(node: &FakeNode, document: &[u8]) {
             }),
             blocks: 0,
             reason: None,
+            result: None,
+            changed_at_ms: 0,
         },
     };
     put_row(&node.engine().core, &captured).unwrap();
@@ -218,6 +220,8 @@ fn a_capture_cut_short_is_mended_and_abandoned() {
             base: None,
             blocks: 0,
             reason: None,
+            result: None,
+            changed_at_ms: 0,
         },
     };
     put_row(&node.engine().core, &planned).unwrap();

@@ -203,13 +203,28 @@ are linked too, on the stores' filesystem.
 5. Record the complete capture (`captured`) and answer `202` with the operation, the owned block count and the reserved head
 revision. The answer means the node owns the capture and has recovered the guest, not that the encode or upload ended.
 
-6. On a maintenance pass, encode the held chain and publish its canonical manifest document. Encoding and upload hold no
-sandbox lock, so a kill waits for neither.
+6. On a maintenance pass, encode the held chain and its canonical manifest document. Encoding and upload hold no
+sandbox lock, so a kill waits for neither. **The answer of step 5 is a promise**: the hold has all that the encode needs, so a
+sandbox that was paused, resumed or removed since loses no checkpoint. The cuts of one sandbox go in their order, and one that
+waits ends the sandbox's turn, not another's.
 
-7. In one transaction, install the publication head and record the obligation to release the hold (`releasing`). Heads
-install in reserved-revision order by compare-and-set: an older execution never replaces a newer execution's head.
+7. In one transaction, write the result into the cut's row (its document, its objects) with the obligation to release the
+hold (`releasing`), and install the publication head where the sandbox is still at the captured execution. A head names the
+current disk of an execution, so a result of an execution that ended becomes none, and its row says why. An older execution
+never replaces a newer execution's head.
 
-8. Remove the hold and its owner, then record the end (`sealed`). A failed removal stays retryable.
+8. Remove the hold and its owner (`encoded`). A failed removal stays retryable.
+
+9. Store the result's objects in the origin, the document last, and record where it is (`sealed`). The copy of each object is
+chosen and on record before the first upload, and each upload's end is recorded, so a stop between two of them costs the one
+that ran. An object that the origin has from another checkpoint of the sandbox is not sent again. Until then the row owns the
+result's objects in the publication store; from then on they are reclamation candidates. An origin that does not answer holds
+no delta and refuses no further capture. A node with no origin keeps its results `encoded`.
+
+A capture that was accepted ends `lost`, with the reason, only where its files are gone: the hold does not read as what was
+captured, an object left the store, or the host was started again before step 9. A disk that does not answer proves no damage,
+and the export is tried again. Its disposition is then `failed` and `applied`: it never says that nothing happened. The row of
+a cut that ended is kept for `lifecycle.terminal_retention_secs`; the head of a sandbox that the node has no row of is dropped.
 
 Each capture includes every local delta above its base, so reconstruction needs no earlier export. Recovery thaws an
 attempt that was not accepted, removes its partial hold and records it `abandoned`; it never infers acceptance from files,
@@ -227,10 +242,14 @@ request digest or compression is invalid; guest recovery not complete is capacit
 needs a new operation identity"); otherwise the stored result. The answer's block count is the newest sealed delta's owned bytes
 (data and explicit zeros) over 4,096. The backing's read record becomes the manifest's prefetch, normalized to the manifest's
 bound in its logical blocks; with no record the parent's hint stays. **The head** is installed in one transaction with the cut's
-move to `releasing`, only while the sandbox is still at the cut's execution: revision 1 inserts the row or replaces one of a lower
-execution; revision r above 1 updates only where (sandbox, execution, r − 1) matches; the cut row must still be `captured` at
-that execution; any miss is a capacity error, tried again. The head's objects are the lowers whose digest is not in the capture's
-referenced (template) set; the origin document and the produced objects are recorded in `rootfs_objects` first.
+move to `releasing`, only while the sandbox is still at the cut's execution, and only over a head of a lower execution or of a
+lower revision of the same one: no earlier cut is unfinished then, and one that was lost leaves a gap that stops nobody. The
+cut row must still be `captured`; a miss is tried again. The result's objects are the lowers whose digest is not in the capture's
+referenced (template) set, and the row keeps the copies that the origin has of those it references. The document and the produced
+objects are recorded in `rootfs_objects` first, and so are those of a head that is replaced.
+
+**Who reads a result.** No caller of the verb exists yet, and no record of the control plane names its copies, so the
+origin's collection takes them after its guard. The record, and a verb that deletes a checkpoint, come with the first caller.
 
 ## Holds
 

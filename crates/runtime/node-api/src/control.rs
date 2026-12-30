@@ -1854,8 +1854,14 @@ async fn disposition_inner<D: Driver + 'static>(
                     pause_sealed: None,
                     fork_source_sealed: None,
                     checkpoint_failure: None,
-                    error: None,
-                    updated_at: view.as_ref().map_or(0, |view| view.entry().updated_at_ms),
+                    error: cut.reason.map(|message| internal::InternalError {
+                        code: internal::InternalErrorCode::PublicationFailed,
+                        message,
+                        public_detail: None,
+                        retryable: false,
+                        request_id,
+                    }),
+                    updated_at: cut.changed_at_ms,
                     template_published: None,
                 });
             }

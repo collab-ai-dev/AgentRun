@@ -19,17 +19,21 @@ use crate::testing::{FakeNode, mutation, sandbox};
 const PULLED: &str = "t0a1b2c3/pulled:1";
 
 /// An origin in a directory.
-struct Origin {
-    dir: PathBuf,
-    keys: Mutex<Vec<String>>,
+pub(crate) struct Origin {
+    pub(crate) dir: PathBuf,
+    /// The key of each upload that ended, in their order.
+    pub(crate) keys: Mutex<Vec<String>>,
+    /// The uploads that it takes before it goes down; none where it stays up.
+    pub(crate) takes: Mutex<Option<usize>>,
 }
 
 impl Origin {
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         fs::create_dir_all(dir.join("objects")).unwrap();
         Origin {
             dir: dir.to_path_buf(),
             keys: Mutex::new(Vec::new()),
+            takes: Mutex::new(None),
         }
     }
 }
@@ -37,6 +41,10 @@ impl Origin {
 impl HeadStore for Origin {
     fn store(&self, key: &str, path: &Path, size: u64, _bound: Duration) -> Result<(), BoxError> {
         assert_eq!(fs::metadata(path).unwrap().len(), size);
+        if let Some(takes) = self.takes.lock().as_mut() {
+            *takes = (takes.checked_sub(1))
+                .ok_or_else(|| BoxError::new(crate::EngineError::invalid("the origin is down")))?;
+        }
         fs::copy(path, self.dir.join(key)).unwrap();
         self.keys.lock().push(key.to_owned());
         Ok(())
@@ -45,7 +53,7 @@ impl HeadStore for Origin {
 
 /// Lays the sandbox's root base out as an ext4 image of 1 GiB with a little data, before its
 /// first cut.
-fn ext4_base(node: &FakeNode, sandbox: SandboxId) {
+pub(crate) fn ext4_base(node: &FakeNode, sandbox: SandboxId) {
     let (backend, _) = node.engine().core.live.filed(&sandbox).unwrap();
     let dir = node
         .settings
@@ -64,7 +72,7 @@ fn ext4_base(node: &FakeNode, sandbox: SandboxId) {
 
 /// Writes a block of `byte` at block `block` of the sandbox's root, as its guest would: the drive
 /// over the base is laid out first where no cut laid it out yet.
-fn write_root(node: &FakeNode, sandbox: SandboxId, block: u64, byte: u8) {
+pub(crate) fn write_root(node: &FakeNode, sandbox: SandboxId, block: u64, byte: u8) {
     let (backend, _) = node.engine().core.live.filed(&sandbox).unwrap();
     let dir = node
         .settings
@@ -94,7 +102,7 @@ fn write_root(node: &FakeNode, sandbox: SandboxId, block: u64, byte: u8) {
     engine.flush().unwrap();
 }
 
-fn cut_phase(node: &FakeNode, operation: agentrun_identity::OperationId) -> String {
+pub(crate) fn cut_phase(node: &FakeNode, operation: agentrun_identity::OperationId) -> String {
     let stored = node
         .engine()
         .store()
@@ -125,7 +133,7 @@ pub(crate) fn install_head(node: &FakeNode, document: &[u8]) {
         .unwrap();
 }
 
-fn head(node: &FakeNode, sandbox: SandboxId) -> (u64, HeadRecord) {
+pub(crate) fn head(node: &FakeNode, sandbox: SandboxId) -> (u64, HeadRecord) {
     let row = node
         .engine()
         .store()
@@ -149,7 +157,7 @@ fn a_pass_exports_a_capture_installs_its_head_releases_its_hold_and_publishes() 
     let report = node.engine().maintain(Some(&origin));
     assert_eq!(report.exported, 1, "{report:?}");
     assert_eq!(report.released, 1, "{report:?}");
-    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(report.stored, 1, "{report:?}");
     assert_eq!(cut_phase(&node, first.operation_id), phase::SEALED);
     let hold = node
         .settings
@@ -180,7 +188,7 @@ fn a_pass_exports_a_capture_installs_its_head_releases_its_hold_and_publishes() 
 
     // A pass with nothing due stores nothing again.
     let report = node.engine().maintain(Some(&origin));
-    assert_eq!(report.published, 0);
+    assert_eq!((report.stored, report.published), (0, 0));
     assert_eq!(origin.keys.lock().len(), 3);
     // The replay of the capture still answers from its row.
     assert_eq!(
@@ -211,8 +219,8 @@ fn heads_install_in_reserved_revision_order() {
     assert_eq!(record.document().unwrap().lowers.len(), 3);
     assert!(record.published.is_none(), "no origin stores it");
     // Each capture is whole: the second names every local delta above the base.
-    assert_eq!(cut_phase(&node, first.operation_id), phase::SEALED);
-    assert_eq!(cut_phase(&node, second.operation_id), phase::SEALED);
+    assert_eq!(cut_phase(&node, first.operation_id), phase::ENCODED);
+    assert_eq!(cut_phase(&node, second.operation_id), phase::ENCODED);
 }
 
 #[test]
@@ -582,7 +590,7 @@ fn write_writer(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byt
     .unwrap();
 }
 
-fn captured(node: &FakeNode, operation: OperationId) -> RootfsRow {
+pub(crate) fn captured(node: &FakeNode, operation: OperationId) -> RootfsRow {
     let stored = node
         .engine()
         .store()
@@ -593,7 +601,7 @@ fn captured(node: &FakeNode, operation: OperationId) -> RootfsRow {
     RootfsRow::decode(&stored).unwrap()
 }
 
-fn held(node: &FakeNode, operation: OperationId) -> PathBuf {
+pub(crate) fn held(node: &FakeNode, operation: OperationId) -> PathBuf {
     node.settings
         .data_dir
         .join("deltas")
@@ -678,7 +686,7 @@ fn a_capture_over_a_pulled_template_references_its_layers_and_uploads_only_its_o
     let origin = Origin::new(&node.dir.path().join("origin"));
     let report = node.engine().maintain(Some(&origin));
     assert_eq!(report.exported, 1, "{report:?}");
-    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(report.stored, 1, "{report:?}");
     assert_head_over(&node, id, &disk.document, &origin);
     assert!(!hold.exists(), "the hold goes once the head is installed");
 }
@@ -720,7 +728,7 @@ fn a_root_served_from_a_device_is_captured_over_the_chain_it_serves() {
     let origin = Origin::new(&node.dir.path().join("origin"));
     let report = node.engine().maintain(Some(&origin));
     assert_eq!(report.exported, 1, "{report:?}");
-    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(report.stored, 1, "{report:?}");
     assert_head_over(&node, id, &document, &origin);
 }
 

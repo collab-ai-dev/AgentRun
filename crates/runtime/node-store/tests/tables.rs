@@ -648,6 +648,16 @@ fn another_instance_forgets_the_sandboxes_and_a_host_reboot_every_file_too() {
     let checkpoint = common::checkpoint(sandbox);
     let operation = common::operation_id();
     let published = |n: u8| ArtifactId::archive(sandbox, u64::from(n), operation);
+    let cuts = [
+        ("guest_pending", None),
+        ("planned", None),
+        ("captured", Some("lost")),
+        ("releasing", Some("lost")),
+        ("encoded", Some("lost")),
+        ("sealed", Some("sealed")),
+        ("abandoned", None),
+    ];
+    let cuts = cuts.map(|(was, is)| (common::operation_id(), was, is));
     {
         let store = common::open(dir.path(), 2, &common::identity("boot-1"));
         let mut record = common::record();
@@ -708,6 +718,14 @@ fn another_instance_forgets_the_sandboxes_and_a_host_reboot_every_file_too() {
                     recorded_at_ms: 1,
                     body: JsonBody::empty(),
                 })?;
+                for (operation_id, phase, _) in cuts {
+                    txn.put_rootfs_cut(&RootfsCutRow {
+                        operation_id,
+                        sandbox_id: sandbox,
+                        phase: phase.to_owned(),
+                        body: JsonBody::empty(),
+                    })?;
+                }
                 for (n, phase, held) in PUBLICATIONS {
                     txn.insert_publication_intent(&PublicationIntentRow {
                         artifact_id: published(n),
@@ -754,6 +772,11 @@ fn another_instance_forgets_the_sandboxes_and_a_host_reboot_every_file_too() {
             assert!(view.mount_sessions()?.is_empty());
             assert!(view.replica(&sandbox)?.is_none());
             assert!(view.rootfs_object("d")?.is_none());
+            // What the origin has stays, and what was accepted is known to be lost.
+            for (operation, was, is) in cuts {
+                let phase = view.rootfs_cut(&operation)?.map(|row| row.phase);
+                assert_eq!(phase.as_deref(), is, "{was}");
+            }
             Ok(())
         })
         .unwrap();

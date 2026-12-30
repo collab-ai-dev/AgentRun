@@ -177,6 +177,7 @@ impl<D: Driver + 'static> Engine<D> {
             i64::try_from(core.store.config().terminal_retention.as_millis()).unwrap_or(i64::MAX);
         let half = now.saturating_sub(retention_ms / 2);
         crate::entry::publish::end_untold(core, half);
+        self.forget_ended_cuts(now.saturating_sub(retention_ms));
         report.ended_reclaimed = crate::entry::publish::reclaim_ended(core, half);
         match core.store.history_pass(now) {
             Ok(history) => report.history = Some(history),

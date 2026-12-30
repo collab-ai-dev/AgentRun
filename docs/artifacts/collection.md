@@ -145,7 +145,7 @@ claims and every reclaim of the node's own stores ([Node-side collection](#node-
 |---|---|
 | `run` | The closure a VM's devices are served from: every copy its root grants, and what each chain document of its memory, its disks and its images names. The VM's directory keeps it, so a guest keeps its claim when its checkpoint is released and when the daemon restarts |
 | `checkpoint` | The same closure of every checkpoint the node keeps |
-| `cut` | The chain a root-disk cut's hold stands on, until its head is installed |
+| `cut` | The chain a root-disk cut's hold stands on, and its result until the origin has it |
 | `head` | A rootfs head's objects and the layers below them |
 | `image` | The layers of the chain a decoded image is the realization of, which a capture over it references by name |
 | `toolkit` | The toolkit images of the node's sandboxes and checkpoints, and those a start, an export or a move used in the last hour ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#captures-restores-and-moves)) |

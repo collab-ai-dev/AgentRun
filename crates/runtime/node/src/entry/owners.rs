@@ -8,7 +8,8 @@
 //! - every publication record not evicted: the copies its root binds and the root the store
 //!   keeps for it (a handoff's included, whose record names what its export holds), and, while
 //!   it owes work, the chains its encode reads and every object that encode committed;
-//! - every root-disk cut not finished: the chain its hold stands on;
+//! - every root-disk cut not finished: the chain its hold stands on, and its result until the
+//!   origin has it;
 //! - every rootfs head: its own objects and the lower layers its document references;
 //! - the served closure of every checkpoint, and the one the directory of every VM keeps of what
 //!   its devices serve: each object the grants name, and each chain document with the layers,
@@ -401,13 +402,14 @@ impl<D: Driver + 'static> Core<D> {
         Ok(paths)
     }
 
-    /// The chain each unfinished root-disk cut's hold stands on.
+    /// The chain each unfinished root-disk cut's hold stands on, and the result of each cut that
+    /// the origin does not have.
     fn cut_paths(&self) -> Result<BTreeSet<String>> {
         use crate::entry::rootfs_cut::{HeldBase, RootfsRow, phase};
         let rows = self.store.node().read(|view| {
             let mut rows = Vec::new();
-            for pending in phase::PENDING {
-                rows.extend(view.rootfs_cuts_in(pending)?);
+            for owning in phase::OWNING {
+                rows.extend(view.rootfs_cuts_in(owning)?);
             }
             Ok(rows)
         });
@@ -421,6 +423,13 @@ impl<D: Driver + 'static> Core<D> {
             let Some(row) = read else {
                 continue;
             };
+            let who = || format!("the disk cut {}", row.operation);
+            let result = crate::entry::rootfs_result::result_paths(&row);
+            paths.extend(result.map_err(|error| unreadable(who(), &error))?);
+            // A result names the chain itself, and its cut's hold may be gone.
+            if row.capture.result.is_some() {
+                continue;
+            }
             let (Some(hold), Some(HeldBase::Chain { document, .. })) =
                 (&row.capture.hold, &row.capture.base)
             else {
@@ -429,7 +438,6 @@ impl<D: Driver + 'static> Core<D> {
             let path = self.hold_root(hold).holds().join(hold).join(document);
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    let who = || format!("the disk cut {}", row.operation);
                     let digest = ObjectDigest::of_bytes(text.as_bytes());
                     let named = chain_paths(&text, &digest);
                     paths.extend(
@@ -438,14 +446,10 @@ impl<D: Driver + 'static> Core<D> {
                         })?,
                     );
                 }
-                // Its hold went since the row was read: the head it installed names the chain.
+                // The hold of a cut that is planned may not stand yet, and one that is captured
+                // loses it only with its end.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(unreadable(
-                        format!("the disk cut {}", row.operation),
-                        &error,
-                    ));
-                }
+                Err(error) => return Err(unreadable(who(), &error)),
             }
         }
         Ok(paths)

@@ -247,7 +247,9 @@ CREATE INDEX custody_checkpoints_attempt ON custody_checkpoints (attempt_id);
 ";
 
 /// The tables another incarnation forgets in the node database, in one transaction: every
-/// sandbox record.
+/// sandbox record. A root-disk checkpoint that the origin has stays, with where it is; one that
+/// was accepted and that the origin does not have is lost with the files that held it, and its row
+/// says so to who asks.
 pub(crate) const FORGET_SANDBOXES: &str = "
 DELETE FROM archives;
 DELETE FROM failure_reports;
@@ -255,7 +257,8 @@ DELETE FROM memory_encodes WHERE owner = 'pause';
 DELETE FROM mount_pins;
 DELETE FROM mount_attachments;
 DELETE FROM mount_sessions;
-DELETE FROM rootfs_cuts;
+UPDATE rootfs_cuts SET phase = 'lost' WHERE phase IN ('captured', 'releasing', 'encoded');
+DELETE FROM rootfs_cuts WHERE phase NOT IN ('sealed', 'lost');
 DELETE FROM rootfs_heads;
 DELETE FROM rootfs_objects;
 DELETE FROM replicas;
