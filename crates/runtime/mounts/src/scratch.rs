@@ -511,18 +511,6 @@ pub fn charged_bytes(admitted_bytes: u64, running: bool, checkpoint_keeps: bool)
     }
 }
 
-/// Refuses to archive or move a checkpoint that keeps its scratch disks: they are not part of
-/// a checkpoint's portable state.
-pub fn check_portable(checkpoint_keeps_disks: bool) -> Result<()> {
-    if checkpoint_keeps_disks {
-        return unsupported(
-            "an archive or a move",
-            "the checkpoint keeps its scratch disks, which restore only on this node",
-        );
-    }
-    Ok(())
-}
-
 /// Refuses a template published from the memory of a sandbox with a scratch disk.
 pub fn check_template_from_memory(set: &MountSet) -> Result<()> {
     if set.scratch().next().is_some() {

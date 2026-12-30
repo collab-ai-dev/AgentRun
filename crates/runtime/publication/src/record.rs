@@ -124,6 +124,9 @@ pub struct EncodeOrder {
     /// The plan of the disk; none for a closure with no disk.
     #[serde(default)]
     pub disk: Option<DiskPlan>,
+    /// The drives whose guest wrote to them, by their index in the device layout: one at most,
+    /// and `disk` is its plan. The closure's file of a drive holds its base alone.
+    pub written_drives: Vec<u32>,
     /// The tools drive the guest booted from.
     #[serde(default)]
     pub tools: Option<ToolsDrive>,
@@ -405,6 +408,10 @@ pub struct LocalDisk {
     /// chain's prefetch list in place of its base's hint. None keeps the hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded: Option<Vec<[u64; 2]>>,
+    /// The chain document an image base is the realization of, whose filesystem, role and block
+    /// size the disk keeps. None reads an ext4 superblock through the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<PathBuf>,
 }
 
 /// The deltas a cut sealed.

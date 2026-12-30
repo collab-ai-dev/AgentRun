@@ -1,0 +1,270 @@
+//! What a publication sends of a checkpoint's disks. The closure's file of a drive
+//! (`drive-<i>.img`) is the base the disk stands on; what the guest wrote is in the sealed deltas
+//! of the checkpoint's hold, and only a plan sends those. A checkpoint whose guest wrote to a
+//! disk is therefore published through the disk's chain or refused, never as its base: whoever
+//! restored that would run the guest's memory over a disk without the guest's files.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use agentrun_chains::{ChainError, DiskChain};
+use agentrun_publication::{ArtifactRow, DiskBase, DiskPlan, LocalDisk};
+use agentrun_vmm_driver::Driver;
+
+use crate::engine::{CheckpointRecord, Core};
+use crate::entry::served_hold::HeldServed;
+use crate::error::{EngineError, Result};
+use crate::subsystems::{HeldChains, HeldDrive, chain_documents, drive_reads_name};
+
+/// What a publication sends of a checkpoint's disks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Disks {
+    /// The drives that hold a guest's writes.
+    pub written: Vec<u32>,
+    /// The plan of the one disk that is sent as a chain; none leaves each drive's file a blob.
+    pub plan: Option<DiskPlan>,
+}
+
+/// One drive of a hold.
+struct Held<'a> {
+    drive: &'a HeldDrive,
+    chain: DiskChain,
+    /// The document of the served disk it lies over, for which the seal stood a hole.
+    served: Option<&'a PathBuf>,
+}
+
+/// The disks of `checkpoint`, whose closure is `row` and which lies over the served closure
+/// `served`, as a publication sends them. A checkpoint that holds no chain has whole disks as its
+/// files. One whose chains do not open is refused, and so is one with writes on two drives, or on
+/// a disk of a kind that the node does not publish: for good, as `Unsupported` or
+/// `ArtifactUnavailable`. A delta that could not be read this time is a chain's error.
+pub(super) fn plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &CheckpointRecord,
+    row: &ArtifactRow,
+    served: Option<&HeldServed>,
+) -> Result<Disks> {
+    let planned = plan_held(core, checkpoint, row, served);
+    if let Err(error) = &planned {
+        crate::METRICS.publication_disks_refused_total.inc();
+        tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint is not published: its disk would go without the guest's writes");
+    }
+    planned
+}
+
+fn plan_held<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &CheckpointRecord,
+    row: &ArtifactRow,
+    served: Option<&HeldServed>,
+) -> Result<Disks> {
+    let Some(record) = checkpoint.disk_chain.clone() else {
+        return Ok(Disks::default());
+    };
+    let record: HeldChains = serde_json::from_value(record).map_err(|error| {
+        unavailable(format!(
+            "the chains of checkpoint {} do not read: {error}",
+            checkpoint.directory
+        ))
+    })?;
+    let hold = core.hold_root(&record.hold).holds().join(&record.hold);
+    if record.keeps_scratch() {
+        return Err(unsupported(format!(
+            "a publication of checkpoint {}, which keeps its scratch disks: they restore on this node alone",
+            checkpoint.directory
+        )));
+    }
+    let mut order: Vec<&HeldDrive> = record.drives.iter().collect();
+    order.sort_by_key(|drive| drive.drive);
+    let (mut written, mut unwritten) = (Vec::new(), Vec::new());
+    for drive in order {
+        let opened = DiskChain::from_head(&hold, &drive.head)
+            .and_then(|chain| chain.is_written().map(|is_written| (chain, is_written)));
+        let (chain, is_written) = opened.map_err(|error| match error {
+            ChainError::Io { error: ref io, .. } if io.kind() != ErrorKind::NotFound => {
+                EngineError::Chain {
+                    what: "open a held chain for its publication".to_owned(),
+                    source: error,
+                    location: snafu::location!(),
+                }
+            }
+            error => unavailable(format!("the held chain of drive {}: {error}", drive.drive)),
+        })?;
+        let served = served.and_then(|served| served.disk(drive.drive));
+        // The file of a drive over a served disk is a hole: it is sent through its chain, or the
+        // disk is lost whole.
+        let to = if is_written || served.is_some() {
+            &mut written
+        } else {
+            &mut unwritten
+        };
+        to.push(Held {
+            drive,
+            chain,
+            served,
+        });
+    }
+    let plan_of = |held: &Held<'_>| plan_drive(core, checkpoint, row, &hold, held);
+    match &written[..] {
+        // Every drive is its base. The first that can be a chain goes as one, which costs a
+        // reader less than a whole file.
+        [] => Ok(Disks {
+            written: Vec::new(),
+            plan: unwritten.iter().find_map(|held| {
+                plan_of(held)
+                    .inspect_err(|error| {
+                        tracing::debug!(checkpoint = %checkpoint.directory, drive = held.drive.drive, %error, "an unwritten drive is published as a blob");
+                    })
+                    .ok()
+            }),
+        }),
+        [held] => Ok(Disks {
+            written: vec![held.drive.drive],
+            plan: Some(plan_of(held)?),
+        }),
+        several => {
+            let drives: Vec<u32> = several.iter().map(|held| held.drive.drive).collect();
+            Err(unsupported(format!(
+                "a publication of checkpoint {}, whose guest wrote to drives {drives:?}: it carries one disk",
+                checkpoint.directory
+            )))
+        }
+    }
+}
+
+/// Refuses a restore of a checkpoint whose hold lost a chain that the seal retained (`record`). The
+/// checkpoint's file of the drive is the base alone, over which the guest would run without what
+/// it wrote.
+pub(crate) fn check_held<D: Driver + 'static>(
+    core: &Core<D>,
+    record: Option<&serde_json::Value>,
+) -> Result<()> {
+    let Some(held) = record.and_then(HeldChains::of) else {
+        return Ok(());
+    };
+    let hold = core.hold_root(&held.hold).holds().join(&held.hold);
+    for drive in &held.drives {
+        if let Err(error) = std::fs::symlink_metadata(hold.join(&drive.head)) {
+            return Err(unavailable(format!(
+                "the hold {} keeps no chain of drive {}: {error}",
+                held.hold, drive.drive
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The encode plan of the drive `held`, whose deltas are in `hold`.
+fn plan_drive<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &CheckpointRecord,
+    row: &ArtifactRow,
+    hold: &Path,
+    held: &Held<'_>,
+) -> Result<DiskPlan> {
+    let drive = held.drive.drive;
+    let file = agentrun_chains::names::image_name(drive);
+    let size = held.chain.size();
+    match row.entry(&file) {
+        Some(entry) if entry.size == size => {}
+        Some(entry) => {
+            return Err(unavailable(format!(
+                "the disk of drive {drive} has {size} bytes and its file in checkpoint {} {}",
+                checkpoint.directory, entry.size
+            )));
+        }
+        None => {
+            return Err(unavailable(format!(
+                "checkpoint {} stands no file for its disk {drive}",
+                checkpoint.directory
+            )));
+        }
+    }
+    let deltas: Vec<PathBuf> = (held.chain.sealed().iter())
+        .map(|sealed| hold.join(&sealed.name))
+        .collect();
+    let (base, derived_from) = match held.served {
+        Some(document) => (DiskBase::Chain(document.clone()), None),
+        None => {
+            let image = Path::new(&checkpoint.directory).join(&file);
+            let derived_from = told_document(core, held.drive, size);
+            if derived_from.is_none() {
+                agentrun_publication::disk::chain_ext4_profile(&image, &deltas).map_err(
+                    |error| {
+                        unsupported(format!(
+                            "a publication of drive {drive}, which stands on no registered image that the node knows and holds no ext4 filesystem ({error})"
+                        ))
+                    },
+                )?;
+            }
+            (DiskBase::Image(image), derived_from)
+        }
+    };
+    // The first reads the run recorded of a served disk, which the seal kept in the hold: the
+    // chain's prefetch list in place of its parent's hint. No other disk has a record.
+    let recorded = (held.served.is_some())
+        .then(|| kept_disk_reads(&hold.join(drive_reads_name(drive))))
+        .flatten();
+    Ok(DiskPlan::Local(LocalDisk {
+        file,
+        base,
+        deltas,
+        compression: core.settings.rootfs.compression,
+        // A handoff's target imports the closure from a peer, which serves an object only by its
+        // digest.
+        content_names: true,
+        recorded,
+        derived_from,
+    }))
+}
+
+/// Where the document is of the chain that the base of `drive` is the realization of, as the
+/// seal saw it: none for a base that the node was told no chain of `size` bytes for.
+fn told_document<D: Driver + 'static>(
+    core: &Core<D>,
+    drive: &HeldDrive,
+    size: u64,
+) -> Option<PathBuf> {
+    let assembly = chain_documents::assembly_bytes(drive.base.as_deref()?)?;
+    let data_dir = &core.settings.data_dir;
+    let document = chain_documents::told(data_dir, &assembly)?;
+    (document.virtual_size == size).then(|| chain_documents::entry_path(data_dir, &assembly))
+}
+
+/// The first reads a seal kept at `path`, as `[offset, length]` byte extents of the disk; none
+/// where the seal kept none, or its record does not read.
+fn kept_disk_reads(path: &Path) -> Option<Vec<[u64; 2]>> {
+    let bytes = std::fs::read(path).ok()?;
+    let record: agentrun_node_channel::records::backing::DiskReadRecord =
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "a kept read record does not read: the parent's hint stays");
+                return None;
+            }
+        };
+    let extents: Vec<[u64; 2]> = record
+        .extents()
+        .into_iter()
+        .map(|(offset, length)| [offset, length])
+        .collect();
+    (!extents.is_empty()).then_some(extents)
+}
+
+fn unavailable(what: String) -> EngineError {
+    EngineError::ArtifactUnavailable {
+        what,
+        location: snafu::location!(),
+    }
+}
+
+fn unsupported(what: String) -> EngineError {
+    EngineError::Unsupported {
+        what,
+        location: snafu::location!(),
+    }
+}
+
+#[cfg(test)]
+#[path = "disk_plan.test.rs"]
+mod tests;

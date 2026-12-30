@@ -282,7 +282,12 @@ impl<D: Driver + 'static> Engine<D> {
             core.replica_tasks.tasks.wake.notify(*sandbox);
             return Ok(());
         }
-        let round = row.round.saturating_add(1);
+        // A round that was begun is finished under its own number. One that failed is not taken
+        // again: its operation would answer as it did, and the run would never be replicated.
+        let round = match row.flight_artifact {
+            Some(_) if record.flight_round > row.round => record.flight_round,
+            _ => row.round.max(record.flight_round).saturating_add(1),
+        };
         let operation = OperationId::replica_round(row.sandbox_id, row.tenancy, round);
         let artifact = ArtifactId::archive(row.sandbox_id, row.tenancy, operation);
         // The round is counted in the row before its capture.
@@ -319,6 +324,7 @@ impl<D: Driver + 'static> Engine<D> {
                 artifact: None,
                 memory: None,
                 disk: None,
+                written_drives: Vec::new(),
                 tools: None,
                 class: StepClass::Background,
             },

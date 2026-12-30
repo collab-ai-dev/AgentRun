@@ -45,6 +45,30 @@ fn a_chain_walks_from_its_writer_by_the_names_its_headers_give() {
 }
 
 #[test]
+fn a_chain_is_written_once_a_sealed_delta_owns_a_block_as_data_or_as_zeros() {
+    let node = node(8);
+    for zeros in [false, true] {
+        let drive = node.drive(if zeros { "zeros" } else { "data" });
+        let mut updater = EngineUpdater::open(&drive);
+        // A cut of a guest that wrote nothing: the disk is its base.
+        Cut::run(&drive, "a.d0.cow", false, &mut updater).unwrap();
+        assert!(!drive.chain().unwrap().is_written().unwrap());
+        if zeros {
+            updater.engine.discard(2 * BLOCK, BLOCK).unwrap();
+        } else {
+            updater.engine.write(2 * BLOCK, &[9; 4096]).unwrap();
+        }
+        // The open writer is not of the sealed disk.
+        assert!(!drive.chain().unwrap().is_written().unwrap());
+        Cut::run(&drive, "b.d0.cow", false, &mut updater).unwrap();
+        Cut::run(&drive, "c.d0.cow", false, &mut updater).unwrap();
+        let chain = drive.chain().unwrap();
+        assert_eq!(chain.sealed().len(), 3);
+        assert!(chain.is_written().unwrap(), "zeros {zeros}");
+    }
+}
+
+#[test]
 fn the_room_for_a_cut_counts_the_sealed_writer_and_its_child() {
     let node = node(4);
     let drive = node.drive("vm");

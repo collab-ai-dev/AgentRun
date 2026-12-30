@@ -255,6 +255,7 @@ impl Checkpoint {
             compression,
             content_names: false,
             recorded: None,
+            derived_from: None,
         })
     }
 
@@ -266,6 +267,7 @@ impl Checkpoint {
             artifact: Some(self.row.clone()),
             memory: Some(self.memory_plan(compression)),
             disk: Some(self.disk_plan(compression)),
+            written_drives: vec![0],
             tools: None,
             class: StepClass::Background,
         }

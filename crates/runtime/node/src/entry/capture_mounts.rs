@@ -708,11 +708,12 @@ pub(crate) fn dropped_scratch(entry: &SandboxEntry, capture: &Capture) -> Option
 /// those the checkpoint's capture dropped (`dropped`; a fork's child, a create from the
 /// checkpoint), beside the start's live mounts. The checkpoint's drives carry each disk, fresh
 /// over its base: the disks named must be exactly its scratch drives, in name order and of
-/// their sizes, or the restore is refused before any side effect. Answers the mounts where they
-/// change.
+/// their sizes, or the restore is refused before any side effect. A checkpoint that `kept` its
+/// disks needs none named: its memory has them mounted. Answers the mounts where they change.
 pub(crate) fn restore_mounts(
     mounts: &LiveMounts,
     dropped: Option<&[Declaration]>,
+    kept: bool,
     saved: &VmDescription,
 ) -> Result<Option<LiveMounts>> {
     let named: Vec<&Declaration> = mounts
@@ -726,9 +727,6 @@ pub(crate) fn restore_mounts(
     } else {
         named
     };
-    if disks.is_empty() {
-        return Ok(None);
-    }
     disks.sort_by(|a, b| a.name().cmp(b.name()));
     let drives: Vec<u64> = saved
         .spec()
@@ -737,6 +735,9 @@ pub(crate) fn restore_mounts(
         .filter(|disk| disk.scratch)
         .map(|disk| disk.size_bytes)
         .collect();
+    if disks.is_empty() && (drives.is_empty() || kept) {
+        return Ok(None);
+    }
     let sizes: Vec<u64> = disks
         .iter()
         .map(|declaration| {

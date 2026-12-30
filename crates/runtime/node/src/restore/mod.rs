@@ -39,6 +39,8 @@ pub(crate) struct RestoreInput<'a> {
     pub tenancy: Tenancy,
     pub operation: OperationId,
     pub checkpoint: &'a Path,
+    /// What the seal retained of its disks, as its record says; none for a checkpoint of files.
+    pub disk_chain: Option<&'a serde_json::Value>,
     pub template: &'a str,
     pub generation: ExecutionGeneration,
     pub execution: ExecutionId,
@@ -124,6 +126,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             location: snafu::location!(),
         })
     })?;
+    crate::entry::disk_plan::check_held(core, input.disk_chain).map_err(not_started)?;
     if let Err(error) = core.driver.validate_snapshot(input.checkpoint) {
         return Err(not_started(EngineError::Driver {
             operation: "validate a checkpoint",

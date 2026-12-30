@@ -329,10 +329,12 @@ pub(crate) fn seal_snapshot<D: Driver + 'static>(
 ) -> Result<Arc<SandboxEntry>> {
     let sandbox = snapshotting.sandbox_id;
     let operation = run.operation.operation_id;
-    let disk_chain = match core.assembly.seal(sandbox, &captured.capture) {
-        Ok(chain) => chain,
+    let sealed = (core.assembly.seal(sandbox, &captured.capture))
+        .map_err(|error| Core::<D>::subsystem("start assembly", "retain a capture's disks", error))
+        .and_then(|chain| checkpoint_record(snapshotting, operation, captured, chain));
+    let mut record = match sealed {
+        Ok(record) => record,
         Err(error) => {
-            let error = Core::<D>::subsystem("start assembly", "retain a capture's disks", error);
             return Err(snapshot_seal_failed(
                 core,
                 snapshotting,
@@ -341,7 +343,6 @@ pub(crate) fn seal_snapshot<D: Driver + 'static>(
             )?);
         }
     };
-    let mut record = checkpoint_record(snapshotting, operation, captured, disk_chain);
     if snapshotting.record.role == Some(agentrun_node_store::SandboxRole::Build) {
         // What starts from it maps its memory.
         record.memory_base = Some(run.artifact_id);

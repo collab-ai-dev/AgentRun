@@ -4,12 +4,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use agentrun_identity::SandboxId;
 use agentrun_node_store::{NodeState, ReplicaRow};
+use agentrun_publication::{FailureClass, PublicationOutcome};
+use agentrun_vmm_driver::Disposition;
 
 use super::{ReplicaStage, outcome_of};
 use crate::kp::{Crash, Point, hook};
 use crate::metrics::{METRICS, ReplicaOutcome};
 use crate::subsystems::ReplicaAnswer;
-use crate::testing::{FakeNode, mutation};
+use crate::testing::{FakeFault, FakeNode, mutation};
 use crate::{Clock, KillOutcome};
 
 /// A protected sandbox: its start named a period of 30 s.
@@ -197,6 +199,43 @@ fn an_ended_run_releases_its_replica_after_its_sent_commit_is_settled() {
     assert_eq!(releases, vec![(id, 0)]);
     // The release came after the sent commit's decoded answer.
     assert!(node.archives.rounds.lock().len() >= 3);
+}
+
+#[test]
+fn a_round_that_failed_is_followed_by_one_of_another_number_that_commits() {
+    let node = FakeNode::new();
+    let id = protected(&node);
+    node.engine().run_replicas();
+    // The capture of the first round fails, and the publication of the second for good.
+    node.host
+        .inject(FakeFault::CaptureFails(Disposition::NotApplied));
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(PublicationOutcome::Failed {
+            class: FailureClass::Terminal,
+            reason: "an injected failure".to_owned(),
+            open: Default::default(),
+        });
+    for failed in 1..=2 {
+        node.clock.advance(30_000);
+        turn(&node);
+        let row = row(&node, id).unwrap();
+        assert_eq!((row.round, row.flight_artifact), (0, None), "{failed}");
+        assert_eq!(stage(&node, id), Some(ReplicaStage::Idle), "{failed}");
+        assert!(node.archives.rounds.lock().is_empty(), "{failed}");
+    }
+    // The second round's capture marked the guest's CPU: it is busy again.
+    node.host.burn_cpu(1_000_000);
+    node.clock.advance(30_000);
+    turn(&node);
+    let after = row(&node, id).unwrap();
+    assert_eq!(after.round, 3, "each round that was taken has its number");
+    assert!(after.committed_at_ms.is_some());
+    let rounds = node.archives.rounds.lock();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].round, 3);
 }
 
 #[test]

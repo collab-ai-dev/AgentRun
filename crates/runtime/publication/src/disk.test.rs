@@ -1,6 +1,8 @@
 use std::fs;
 
-use agentrun_artifact_format::DiskChainDocument;
+use agentrun_artifact_format::{
+    Architecture, Boot, DiskChainDocument, Firmware, Os, Platform, Runtime, SectorGeometry,
+};
 use agentrun_identity::TenantId;
 
 use super::*;
@@ -344,6 +346,81 @@ fn an_image_that_is_not_ext4_needs_a_base_document() {
     assert!(
         encoder(&store, Compression::Lz4, &stop)
             .flat(&image, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_disk_derived_from_a_known_chain_keeps_its_kind_and_reads_no_superblock() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let encoder = encoder(&store, Compression::Lz4, &stop);
+    let known = |change: &dyn Fn(&mut DiskChainDocument)| {
+        let flat = encoder.flat(&checkpoint.base, None).unwrap();
+        let mut document = flat.document.into_parts().0;
+        change(&mut document);
+        document.freeze().unwrap()
+    };
+    let whole_disk = known(&|document| {
+        document.logical_block_size = 512;
+        document.root = RootRole::WholeDisk {
+            runtime: Runtime {
+                platform: Platform {
+                    os: Os::Windows,
+                    architecture: Architecture::X86_64,
+                },
+                boot: Boot::Uefi {
+                    firmware: Firmware {
+                        sha256: ObjectDigest::of_bytes(b"firmware"),
+                        size_bytes: 4 << 20,
+                    },
+                    disk: SectorGeometry {
+                        logical_sector_bytes: 512,
+                        physical_sector_bytes: 512,
+                    },
+                    vm_shape: None,
+                },
+            },
+        };
+        document.filesystem = FilesystemProfile::WholeDisk {
+            logical_sector_bytes: 512,
+            physical_sector_bytes: 512,
+        };
+    });
+    // The guest's writes took the filesystem away: a probe has nothing to read.
+    let image = root.path().join("no-filesystem.img");
+    let len = fs::metadata(&checkpoint.base).unwrap().len();
+    fs::File::create(&image).unwrap().set_len(len).unwrap();
+    let head = std::slice::from_ref(&checkpoint.deltas[1]);
+    assert!(encoder.local(LocalBase::Image(&image), head).is_err());
+    let derived = encoder
+        .local(LocalBase::Realized(&image, &whole_disk), head)
+        .unwrap();
+    let document = derived.document.document();
+    assert_eq!(document.filesystem, whole_disk.filesystem);
+    assert_eq!(document.root, whole_disk.root);
+    assert_eq!(document.logical_block_size, 512);
+    assert_eq!(
+        document.subject.as_bytes(),
+        whole_disk.identity().as_bytes()
+    );
+    // The chain reads as the delta over the image, and names no layer of the known one.
+    let chain = agentrun_chains::DiskChain::from_head(&checkpoint.hold, "d0.cow").unwrap();
+    let reader = agentrun_chains::ChainReader::open(&chain, &image).unwrap();
+    let mut expected = vec![0u8; len as usize];
+    reader.read(0, &mut expected).unwrap();
+    assert_eq!(read_disk(document, &from_store(&store)), expected);
+    assert!(
+        (document.lowers.iter())
+            .all(|layer| whole_disk.lowers.iter().all(|l| l.name != layer.name))
+    );
+    // A document of another size is not of this disk.
+    let other = known(&|document| document.virtual_size *= 2);
+    assert!(
+        encoder
+            .local(LocalBase::Realized(&image, &other), head)
             .is_err()
     );
 }

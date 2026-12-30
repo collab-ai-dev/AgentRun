@@ -3691,7 +3691,14 @@ impl StartAssembly for FakeAssembly {
         _sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
-        Ok(Some(serde_json::json!({ "disks": capture.disks.len() })))
+        // It keeps no chain: the disks lie in the checkpoint as they are.
+        let hold = capture.dir.file_name().unwrap_or_default();
+        let held = crate::subsystems::HeldChains {
+            hold: hold.to_string_lossy().into_owned(),
+            drives: Vec::new(),
+            memory: None,
+        };
+        Ok(Some(serde_json::to_value(held).unwrap()))
     }
 
     fn ran_again(
@@ -5272,8 +5279,12 @@ impl FakeNode {
     /// A checkpoint published to the fake origin from a snapshot of a sandbox of this node,
     /// under an artifact the node has never held.
     pub fn publish_remote(&self) -> crate::RemoteCheckpoint {
+        self.publish_remote_of(self.create())
+    }
+
+    /// [`FakeNode::publish_remote`] of a checkpoint of the running sandbox `source`.
+    pub fn publish_remote_of(&self, source: SandboxId) -> crate::RemoteCheckpoint {
         let engine = self.engine();
-        let source = self.create();
         let artifact = engine
             .snapshot(
                 source,

@@ -498,6 +498,7 @@ fn order(archive: &Archive, operation: OperationId) -> PublicationOrder {
             artifact: None,
             memory: None,
             disk: None,
+            written_drives: Vec::new(),
             tools: None,
             class,
         },
@@ -1062,17 +1063,29 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// Starts the publication of a handoff's closure as `operation`: a fresh attempt where the
-    /// last one ended, and nothing where one stands.
+    /// Starts the publication of an archive's checkpoint as `operation`: a fresh attempt where
+    /// the last one ended, and nothing where one stands. Refuses for good a checkpoint that the
+    /// node cannot publish.
     fn start_publication(&self, archive: &Archive, operation: OperationId) -> Result<()> {
         match self.publication_status(archive.artifact)? {
             Some(status) if status.phase.is_ended() => {
-                self.restart_publication(archive.artifact, operation)?;
+                if self.restart_publication(archive.artifact, operation)? {
+                    return Ok(());
+                }
             }
-            Some(_) => {}
-            None => {
-                self.ensure_publication(order(archive, operation))?;
-            }
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        let status = self.ensure_publication(order(archive, operation))?;
+        if status.phase == JobPhase::Failed {
+            return Err(EngineError::Unsupported {
+                what: format!(
+                    "a publication of {}: {}",
+                    archive.artifact,
+                    status.reason.unwrap_or_default()
+                ),
+                location: snafu::location!(),
+            });
         }
         Ok(())
     }

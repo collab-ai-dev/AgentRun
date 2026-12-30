@@ -31,6 +31,30 @@ An `encode` order carries one plan for the memory and one for the disk, each nam
 the chain stands for, so an order cannot name a chain and no file. The step checks the plan against
 the artifact's row and refuses a plan that disagrees.
 
+**A disk's writes go with its publication, or nothing goes.** The closure's file of a drive is the base
+the disk stands on; what the guest wrote is only in the sealed deltas of the checkpoint's hold. Sent as
+a blob, a written disk would be the template's image under the memory of a guest that knows other
+files. The control process therefore opens each held chain when it takes the order. A drive of which a
+sealed delta owns a block, as data or as zeros, is **written**, and so is each drive that stands on a
+served disk, whose file is a hole. The order names the written drives, and the `encode` step refuses an
+order whose written drive has no plan.
+
+| The checkpoint's disks | What is sent |
+|---|---|
+| No drive is written | The first drive that can be a chain as one, every other as its file |
+| One drive is written, over an image whose chain the node was told | The image and the deltas as a chain. It keeps the filesystem, the role and the block size of the told document: nothing is probed, so a guest that owns its whole disk (Windows, Android, macOS) and one that made another filesystem are published too |
+| One drive is written, over any other image | The same chain, its filesystem read from the ext4 superblock through the deltas; refused as unsupported where there is none |
+| Two or more drives are written | Refused as unsupported: a publication carries one disk |
+| The checkpoint keeps its scratch disks | Refused as unsupported: the guest's memory has them mounted, and they restore on this node alone |
+| A held chain or its record does not read, or its size is not its file's | Refused: the node no longer holds the artifact whole |
+
+A refusal is a job that is `failed` from its first row, with the drive and the reason, and with no step
+run: its owner ends what the job was for, as with any `terminal` failure, instead of asking again. A
+handoff rolls back at once and the guest runs on. A fresh attempt of an archive is planned anew. The
+checkpoint stays as it was, so the sandbox resumes on its node. The refusal is logged, and
+`agentrun_publication_disks_refused_total` counts it. A chain that could not be read this time (an I/O
+error other than a missing file) is no refusal: the ask fails, and the next one opens it again.
+
 Each step runs under the job's **fence**: a request for the step already running attaches to it; a
 request below the fence is refused; a request above it stops the running step first. The remote
 process records each outcome under its state directory before it answers, and answers that outcome to

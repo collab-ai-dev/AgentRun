@@ -268,12 +268,15 @@ shared base ([node/disks/roots.md](disks/roots.md#scratch-disks)), so a teardown
 A checkpoint that keeps a disk seals its writer into the checkpoint's hold like the root's
 ([node/disks/chains.md](disks/chains.md#seal-of-a-paused-disk)). A checkpoint that drops a disk seals nothing of it: its hold links no delta of
 that drive, its directory names the drive's shared base alone (`drive-<i>.img`, a link that costs no bytes), and every restore
-lays a fresh writer over that base. The guest that runs on after a fork source keeps its own writer, unsealed.
+lays a fresh writer over that base. Beside the drives, `scratch.json` names each dropped disk as its
+start declared it. It is one of the checkpoint's files and is published with them, so a restore on another node (an archived
+resume, a move, a fork's child, a create from the snapshot) has the guest mount the disk where it was. A restore of a
+checkpoint whose VM has a scratch drive that nothing names is refused before a VM starts. The guest that runs on after a fork source keeps its own writer, unsealed.
 
 The unmount is strict: a filesystem a process holds refuses it, naming up to eight of the processes; the guest
 then flushes the device and mounts an empty read-only `tmpfs` over the path, so a write in the gap fails with
 `EROFS`. A refused unmount mounts again what it unmounted, and the capture fails with the guest running. The node
-refuses to archive or move a checkpoint that keeps its disks. No template is published from the memory of a sandbox
+refuses to archive, move or publish a checkpoint that keeps its disks. No template is published from the memory of a sandbox
 with a scratch disk. No capture trims a scratch disk. The tenant owns the consequences of its path: after a capture
 that drops the disk, the guest finds an empty disk with the declared root again; a process holding a file under the
 path fails such a capture (so `/tmp` is a bad path); the mount hides what the root holds at the path.
@@ -548,7 +551,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | A backend dies under a live device | The attachment becomes `degraded`; never remounted |
 | A busy mount at a checkpoint; a busy scratch disk at a capture that drops it | The capture fails as a conflict naming the holders; the guest runs on |
 | A scratch base cannot be built | The start fails before the VM starts, with `mkfs`'s reason |
-| A kept scratch file is missing at a local resume | The snapshot is refused |
+| A chain that a checkpoint's hold kept, of the root or a scratch disk, is missing at a resume | The resume is refused before a VM starts, and the sandbox stays paused |
 | A provider mount without `live_fs`, or `live_fs` without a provider mount | `invalid` |
 | A provider the node does not register | `node_infeasible` with the provider as its subject: placement asks another node, and sends this one no create with the provider for a while |
 | What a node lacks for this request alone: a scratch disk larger than it sells, a kind that its backend does not serve, no exporter | `node_infeasible` with no subject: placement asks another node, and other creates with the same provider still come here |

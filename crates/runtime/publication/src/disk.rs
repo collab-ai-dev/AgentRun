@@ -942,6 +942,41 @@ pub enum LocalBase<'a> {
     Held(&'a Frozen<DiskChainDocument>),
     /// A raw image, encoded as the chain's first layer.
     Image(&'a Path),
+    /// A raw image that is the realization of a known chain, encoded as [`LocalBase::Image`] is:
+    /// the disk keeps the filesystem, the role and the block size of the chain's document, and
+    /// no superblock is read. A guest that owns its whole disk has none to read.
+    Realized(&'a Path, &'a Frozen<DiskChainDocument>),
+}
+
+impl<'a> LocalBase<'a> {
+    /// The raw image to encode, where the base is one.
+    fn image(&self) -> Option<&'a Path> {
+        match *self {
+            LocalBase::Image(image) | LocalBase::Realized(image, _) => Some(image),
+            LocalBase::Chain(_) | LocalBase::Held(_) => None,
+        }
+    }
+}
+
+/// What a chain that references no other says of its disk.
+struct Kind {
+    filesystem: FilesystemProfile,
+    root: RootRole,
+    subject: ObjectDigest,
+    /// The logical block size; none takes the largest the disk's size allows.
+    block: Option<u32>,
+}
+
+impl Kind {
+    /// What `document` says, for a disk derived from its chain.
+    fn of(document: &Frozen<DiskChainDocument>) -> Kind {
+        Kind {
+            filesystem: document.filesystem,
+            root: document.root.clone(),
+            subject: ObjectDigest::from_bytes(*document.identity().as_bytes()),
+            block: Some(document.logical_block_size),
+        }
+    }
 }
 
 /// A backing's recorded first reads of a disk as `document`'s prefetch list: each extent widened
@@ -1050,15 +1085,16 @@ impl DiskEncoder<'_> {
         base: Option<&Frozen<DiskChainDocument>>,
     ) -> Result<EncodedDisk> {
         let layer = image_layer(self.store, image, self.compression, self.stop)?;
-        let (filesystem, root, subject) = match base {
-            Some(base) => (
-                base.filesystem,
-                base.root.clone(),
-                ObjectDigest::from_bytes(*base.identity().as_bytes()),
-            ),
-            None => (ext4_profile(image)?, RootRole::Disk, content_of(&layer)?),
+        let kind = match base {
+            Some(base) => Kind::of(base),
+            None => Kind {
+                filesystem: ext4_profile(image)?,
+                root: RootRole::Disk,
+                subject: content_of(&layer)?,
+                block: None,
+            },
         };
-        self.standalone(vec![layer], filesystem, root, subject, None)
+        self.standalone(vec![layer], kind, None)
     }
 
     /// The chain of the sealed `deltas` (newest first, each in the directory of the first) over
@@ -1096,7 +1132,7 @@ impl DiskEncoder<'_> {
         let size = check_chain(deltas, &base)?;
         let mut layers = Vec::with_capacity(deltas.len() + 1);
         let mut derived = None;
-        if let LocalBase::Image(image) = base {
+        if let Some(image) = base.image() {
             let layer = image_layer(self.store, image, self.compression, self.stop)?;
             if layer.virtual_size != size {
                 return refused("a base image of another size than its deltas");
@@ -1123,8 +1159,19 @@ impl DiskEncoder<'_> {
                 let Some(subject) = derived else {
                     return refused("a chain with no layer");
                 };
-                let profile = chain_ext4_profile(image, deltas)?;
-                self.standalone(layers, profile, RootRole::Disk, subject, recorded)
+                let kind = Kind {
+                    filesystem: chain_ext4_profile(image, deltas)?,
+                    root: RootRole::Disk,
+                    subject,
+                    block: None,
+                };
+                self.standalone(layers, kind, recorded)
+            }
+            LocalBase::Realized(_, document) => {
+                if document.virtual_size != size {
+                    return refused("a base of another size than the disk of its deltas");
+                }
+                self.standalone(layers, Kind::of(document), recorded)
             }
         }
     }
@@ -1132,19 +1179,24 @@ impl DiskEncoder<'_> {
     fn standalone(
         &self,
         layers: Vec<EncodedLayer>,
-        filesystem: FilesystemProfile,
-        root: RootRole,
-        subject: ObjectDigest,
+        kind: Kind,
         recorded: Option<&[Extent]>,
     ) -> Result<EncodedDisk> {
         let Some(virtual_size) = layers.first().map(|l| l.virtual_size) else {
             return refused("a chain with no layer");
         };
-        let block: u32 = if virtual_size.is_multiple_of(4096) {
+        let Kind {
+            filesystem,
+            root,
+            subject,
+            block,
+        } = kind;
+        let largest = if virtual_size.is_multiple_of(4096) {
             4096
         } else {
             512
         };
+        let block = block.unwrap_or(largest);
         let bootstrap = self.bootstrap(&[], &layers, inline_allowed(&root))?;
         let document = DiskChainDocument {
             minimum_reader_major: CHAIN_MAJOR,
@@ -1454,7 +1506,7 @@ fn check_chain(deltas: &[PathBuf], base: &LocalBase<'_>) -> Result<u64> {
         return refused("the plan's deltas are not the chain its head walks");
     }
     let (kind, _) = chain.base();
-    if matches!(base, LocalBase::Image(_)) && kind != ParentKind::RawFile {
+    if base.image().is_some() && kind != ParentKind::RawFile {
         return refused("an image base under deltas whose base is not a raw file");
     }
     Ok(chain.size())

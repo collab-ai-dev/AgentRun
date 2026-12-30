@@ -43,7 +43,9 @@ each period until the reclaim stopped ([M-376](../provenance.md)).
 children does ([snapshot-fork.md](snapshot-fork.md#snapshot-and-fork-source)), under an
 operation derived from the sandbox, its tenancy and the round ([contracts/identity.md](../contracts/identity.md#operations)). Its artifact ID is
 the recovery checkpoint's derivation over the sandbox, the tenancy and that operation, which the store recomputes at the replica commit.
-The capture runs no hook.
+The capture runs no hook. Each round that is begun has a number of its own: one that a crash cut off
+is finished under it, and one whose capture or publication failed is followed by the next number, since
+its operation would answer the same failure again. The store takes any round later than the anchor's.
 
 4. It marks the CPU time the VMM used when the capture ended, holds the new checkpoint, and drops
 the one the round before held. It asks for the checkpoint's publication.

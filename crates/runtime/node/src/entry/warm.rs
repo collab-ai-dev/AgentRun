@@ -1056,6 +1056,7 @@ impl<D: Driver + 'static> Engine<D> {
             tenancy: resuming.record.tenancy,
             operation,
             checkpoint: &directory,
+            disk_chain: crate::entry::resume::held_chains(&resuming.record),
             template: &template,
             generation,
             execution,

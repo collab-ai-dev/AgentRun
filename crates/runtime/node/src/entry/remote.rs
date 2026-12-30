@@ -757,6 +757,13 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         };
+        let scratch = match crate::entry::carried_scratch::read(&directory) {
+            Ok(scratch) => scratch,
+            Err(error) => {
+                let _ = remove_checkpoint(core, operation, &directory);
+                return Err(error);
+            }
+        };
         // The closure's own description is the truth of its shape and size; what the start
         // named stands only for what the closure does not say.
         let record = CheckpointRecord {
@@ -778,9 +785,9 @@ impl<D: Driver + 'static> Engine<D> {
             disk_chain: None,
             memory_chain: None,
             toolkits: remote.toolkits.clone(),
-            // A publication carries no scratch disk: a restore of it names its own.
-            scratch: None,
-            // Nor does it say what its memory holds of the SDK daemon.
+            // No scratch disk's data is published, but where the guest mounts each is.
+            scratch,
+            // A publication does not say what its memory holds of the SDK daemon.
             envd: None,
             layout: crate::entry::capture::sealed_layout(&directory),
         };

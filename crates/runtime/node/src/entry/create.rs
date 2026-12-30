@@ -1534,6 +1534,9 @@ impl<D: Driver + 'static> Engine<D> {
         let options = match crate::entry::capture_mounts::restore_mounts(
             &options.mounts,
             checkpoint.scratch.as_deref(),
+            (checkpoint.disk_chain.as_ref())
+                .and_then(crate::subsystems::HeldChains::of)
+                .is_some_and(|held| held.keeps_scratch()),
             &saved,
         )? {
             Some(mounts) => {
@@ -1671,6 +1674,7 @@ impl<D: Driver + 'static> Engine<D> {
             tenancy: entry.record.tenancy,
             operation,
             checkpoint: &directory,
+            disk_chain: checkpoint.disk_chain.as_ref(),
             template: &template,
             generation: entry.record.execution_generation,
             execution,

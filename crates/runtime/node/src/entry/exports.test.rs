@@ -680,6 +680,7 @@ fn a_snapshot_keeps_its_toolkits_for_a_create_from_it_and_for_its_publication() 
                 artifact: None,
                 memory: None,
                 disk: None,
+                written_drives: Vec::new(),
                 tools: None,
                 class: agentrun_publication::StepClass::Background,
             },

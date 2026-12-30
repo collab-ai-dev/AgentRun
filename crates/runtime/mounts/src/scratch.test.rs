@@ -310,8 +310,6 @@ fn each_capture_has_its_fate_for_the_disks() {
         ScratchCapture::ForkSource.fate().guest,
         ScratchGuestStep::UnmountAndRemount
     );
-    assert!(check_portable(true).is_err());
-    assert!(check_portable(false).is_ok());
     let with_scratch = MountSet::new(vec![scratch("tmp", "/scratch", 1)]).unwrap();
     assert!(check_template_from_memory(&with_scratch).is_err());
     assert!(check_template_from_memory(&MountSet::default()).is_ok());

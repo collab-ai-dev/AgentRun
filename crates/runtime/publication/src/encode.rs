@@ -258,6 +258,19 @@ fn check_plans<'a>(order: &'a EncodeOrder, row: &'a ArtifactRow) -> Result<Chain
             return refused("one file for the memory and the disk");
         }
     }
+    // The file of a written drive is its base: sent as it lies, the checkpoint would hold the
+    // guest's memory over a disk without its writes.
+    match order.written_drives[..] {
+        [] => {}
+        [drive] if disk == Some(agentrun_chains::names::image_name(drive).as_str()) => {}
+        [drive] => return refused(format!("drive {drive} holds writes and no plan sends them")),
+        _ => {
+            return refused(format!(
+                "drives {:?} hold writes and a publication carries one disk",
+                order.written_drives
+            ));
+        }
+    }
     Ok(Chained { memory, disk })
 }
 
@@ -336,12 +349,23 @@ fn encode_within(
                         recorded.as_deref(),
                     )?
                 }
-                DiskBase::Image(path) => encoder.local_recorded(
-                    LocalBase::Image(path),
-                    &local.deltas,
-                    local.content_names,
-                    recorded.as_deref(),
-                )?,
+                DiskBase::Image(path) => {
+                    let document = local
+                        .derived_from
+                        .as_deref()
+                        .map(read_document)
+                        .transpose()?;
+                    let base = match &document {
+                        Some(document) => LocalBase::Realized(path, document),
+                        None => LocalBase::Image(path),
+                    };
+                    encoder.local_recorded(
+                        base,
+                        &local.deltas,
+                        local.content_names,
+                        recorded.as_deref(),
+                    )?
+                }
             })
         }
         Some(DiskPlan::Cut(cut)) => {

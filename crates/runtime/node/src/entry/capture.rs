@@ -117,15 +117,20 @@ pub(crate) fn in_doubt_error(sandbox: SandboxId) -> ErrorRecord {
     )
 }
 
-/// The checkpoint record of a capture of `entry`.
+/// The checkpoint record of a capture of `entry`. The scratch disks that the capture dropped are
+/// named in the checkpoint first, so that its files say it too.
 pub(crate) fn checkpoint_record(
     entry: &SandboxEntry,
     operation: OperationId,
     captured: &Captured,
     disk_chain: Option<serde_json::Value>,
-) -> CheckpointRecord {
+) -> Result<CheckpointRecord> {
     let record = &entry.record;
-    CheckpointRecord {
+    let scratch = crate::entry::capture_mounts::dropped_scratch(entry, &captured.capture);
+    if let Some(disks) = &scratch {
+        crate::entry::carried_scratch::write(&captured.directory, disks)?;
+    }
+    Ok(CheckpointRecord {
         sandbox_id: entry.sandbox_id,
         operation_id: operation,
         directory: captured.directory.display().to_string(),
@@ -144,10 +149,10 @@ pub(crate) fn checkpoint_record(
         disk_chain,
         memory_chain: None,
         toolkits: crate::entry::toolkits::row_toolkits(entry),
-        scratch: crate::entry::capture_mounts::dropped_scratch(entry, &captured.capture),
+        scratch,
         envd: crate::envd::CapturedEnvd::of(record),
         layout: sealed_layout(&captured.directory),
-    }
+    })
 }
 
 /// The files of a sealed closure, as its record keeps them; none where the directory does not

@@ -953,7 +953,7 @@ pub(crate) fn record_pause<D: Driver + 'static>(
     } else {
         "image"
     };
-    let mut record = checkpoint_record(pausing, operation, captured, disk_chain.clone());
+    let mut record = checkpoint_record(pausing, operation, captured, disk_chain.clone())?;
     memory_form.clone_into(&mut record.memory_form);
     if run.filesystem_only() {
         record.memory_base = None;

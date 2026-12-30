@@ -3462,6 +3462,7 @@ fn v12() -> Outcome {
             chain: agentrun_identity::ChainIdentity::of_bytes(b"another chain"),
         }),
         disk: None,
+        written_drives: Vec::new(),
         tools: None,
         class: StepClass::Background,
     }));

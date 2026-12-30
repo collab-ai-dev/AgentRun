@@ -756,7 +756,9 @@ fn a_cold_boot_asked_to_restart_an_application_it_does_not_declare_is_invalid() 
 
 #[test]
 fn a_pause_of_the_disks_alone_is_archived_and_its_archived_resume_boots_it() {
-    let node = FakeNode::local();
+    // A disk the guest wrote to is published with what it wrote: a filesystem the node knows.
+    let base = tempfile::tempdir().unwrap();
+    let node = crate::entry::publish::tests::local_node_over_ext4(base.path());
     let id = create_with_env(&node);
     guest_writes(&node, id);
     let paused = node

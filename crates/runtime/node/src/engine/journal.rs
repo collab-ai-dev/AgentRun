@@ -210,7 +210,8 @@ pub struct CheckpointRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
     /// The scratch disks the capture dropped, which each restore of the checkpoint lays fresh
-    /// over their bases and its guest mounts again; none where it kept them or had none.
+    /// over their bases and its guest mounts again; none where it kept them, which the chains it
+    /// retained say, or had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch: Option<Vec<agentrun_mounts::Declaration>>,
     /// The SDK daemon that the captured memory holds. None where the template runs none, for a

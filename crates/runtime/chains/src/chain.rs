@@ -164,6 +164,18 @@ impl DiskChain {
         Ok(())
     }
 
+    /// Whether a sealed delta of the chain owns a block, as data or as zeros: the disk is not its
+    /// base alone. Reads the deltas' maps, newest first, up to the first that owns one.
+    pub fn is_written(&self) -> Result<bool> {
+        for sealed in &self.sealed {
+            let map = sealed_map(&self.dir.join(&sealed.name))?;
+            if map.owned().next().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The inode of each sealed delta, newest first: what the chain's index names.
     pub fn inodes(&self) -> Vec<u64> {
         self.sealed.iter().map(|s| s.inode).collect()

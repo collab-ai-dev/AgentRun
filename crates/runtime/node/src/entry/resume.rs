@@ -539,6 +539,14 @@ pub(crate) fn wait_release<D: Driver + 'static>(
     }
 }
 
+/// What the seal of the checkpoint a row stands on retained of its disks.
+pub(crate) fn held_chains(
+    record: &agentrun_node_store::SandboxRecord,
+) -> Option<&serde_json::Value> {
+    let snapshot = record.snapshot.as_ref()?;
+    snapshot.disk_chain.as_ref().map(|section| section.value())
+}
+
 /// Restores the row's checkpoint into its new run and commits `running`; settles a failure.
 pub(crate) fn restore_own<D: Driver + 'static>(
     core: &Arc<Core<D>>,
@@ -598,6 +606,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         tenancy: row.record.tenancy,
         operation: operation_id,
         checkpoint: &restore.directory,
+        disk_chain: held_chains(&row.record),
         template: &template,
         generation: row.record.execution_generation,
         execution: restore.execution,

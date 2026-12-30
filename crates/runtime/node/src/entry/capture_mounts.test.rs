@@ -437,6 +437,43 @@ fn a_restore_refuses_a_scratch_disk_its_checkpoint_does_not_hold() {
     assert!(node.host.live().is_empty());
 }
 
+/// A checkpoint fetched from its publication says where its guest mounts each scratch disk: a
+/// start on another node names none, and finds the disk in its place. One that does not say it is
+/// refused with no VM started, since its guest would find an empty read-only directory there.
+#[test]
+fn a_fetched_checkpoint_brings_its_scratch_disks_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let engine = node.engine();
+    let source = sandbox();
+    engine
+        .create_with_options(node.boot_request(source), mounted(vec![scratch("cache")]))
+        .unwrap();
+    let remote = node.publish_remote_of(source);
+    let named = crate::entry::carried_scratch::SCRATCH_DISKS;
+    assert!(remote.files.iter().any(|file| file.name == named));
+    let mut silent = remote.clone();
+    silent.artifact_id = agentrun_identity::ArtifactId::new_v7(false, crate::testing::tenant());
+    silent.files.retain(|file| file.name != named);
+
+    let id = sandbox();
+    engine
+        .create_from_remote(node.remote_request(id, &remote), remote)
+        .unwrap();
+    let mounted = (id, "cache".to_owned());
+    assert!(node.guest.script.lock().blocks.contains(&mounted));
+
+    let live = node.host.live().len();
+    let id = sandbox();
+    let error = engine
+        .create_from_remote(node.remote_request(id, &silent), silent)
+        .unwrap_err();
+    assert!(error.to_string().contains("scratch"), "{error}");
+    assert_eq!(node.host.live().len(), live);
+}
+
 /// A fork's child restores the source's checkpoint, which dropped the scratch disks: its
 /// guest mounts each fresh from the checkpoint's drive.
 #[test]

@@ -37,6 +37,7 @@ pub(crate) fn order(artifact: ArtifactId, operation: OperationId) -> Publication
             artifact: None,
             memory: None,
             disk: None,
+            written_drives: Vec::new(),
             tools: None,
             class: StepClass::Background,
         },
@@ -1217,7 +1218,7 @@ fn disk_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 /// A local node whose template's disk stands on `base`.
-fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
+pub(crate) fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
     let node = FakeNode::local();
     let local = node.local.as_ref().unwrap();
     let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
@@ -1226,18 +1227,23 @@ fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
     node
 }
 
-#[test]
-fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
-    // A sparse base of the disk's size holding an ext4 superblock (4 KiB blocks).
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("base.ext4");
+/// A node of local disks whose template disk stands on a sparse base in `dir` of the disk's
+/// size that holds an ext4 superblock (4 KiB blocks): a disk that the node may publish written.
+pub(crate) fn local_node_over_ext4(dir: &std::path::Path) -> FakeNode {
+    let base = dir.join("base.ext4");
     let file = std::fs::File::create(&base).unwrap();
     file.set_len(1_024 << 20).unwrap();
     let mut superblock = [0u8; 1024];
     superblock[0x18] = 2;
     superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
     std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024).unwrap();
-    let node = local_node_over(Some(&base));
+    local_node_over(Some(&base))
+}
+
+#[test]
+fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = local_node_over_ext4(dir.path());
     let engine = node.engine();
     let artifact = snapshot(&node);
     engine
@@ -1269,7 +1275,7 @@ fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
 }
 
 #[test]
-fn a_disk_over_holes_with_no_filesystem_stays_a_blob() {
+fn a_disk_that_no_guest_wrote_to_is_published_as_its_base() {
     let node = local_node_over(None);
     let engine = node.engine();
     let artifact = snapshot(&node);
@@ -1468,33 +1474,6 @@ fn memory_over_a_served_chain_no_plan_extends_is_refused_never_sent_as_its_hole(
         "{error:?}"
     );
     assert!(node.publisher.state.lock().steps.is_empty());
-}
-
-#[test]
-fn a_record_a_seal_kept_reads_as_its_byte_extents_and_a_record_of_nothing_as_none() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(crate::subsystems::drive_reads_name(0));
-    assert_eq!(super::kept_disk_reads(&path), None);
-    let record = agentrun_node_channel::records::backing::DiskReadRecord {
-        version: Default::default(),
-        reads: 3,
-        full: false,
-        block_bytes: 4096,
-        runs: vec![[2, 1], [0, 2]],
-    };
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    assert_eq!(
-        super::kept_disk_reads(&path),
-        Some(vec![[8192, 4096], [0, 8192]])
-    );
-    let empty = agentrun_node_channel::records::backing::DiskReadRecord {
-        runs: Vec::new(),
-        ..record
-    };
-    std::fs::write(&path, serde_json::to_vec(&empty).unwrap()).unwrap();
-    assert_eq!(super::kept_disk_reads(&path), None);
-    std::fs::write(&path, b"not a record").unwrap();
-    assert_eq!(super::kept_disk_reads(&path), None);
 }
 
 // ---- a handoff's export record

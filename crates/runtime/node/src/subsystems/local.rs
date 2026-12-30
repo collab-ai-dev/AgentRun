@@ -258,6 +258,14 @@ pub struct HeldDrive {
     pub head: String,
     /// The sealed deltas the hold keeps of it.
     pub layers: usize,
+    /// The assembly digest of the chain its base is the realization of, where the run stood on a
+    /// decoded image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// A scratch disk, which the captured memory has mounted: its checkpoint restores on this
+    /// node alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scratch: bool,
 }
 
 /// What a seal retained: the hold and each drive's chain, and the memory chain's head.
@@ -270,6 +278,18 @@ pub struct HeldChains {
     /// The memory chain's head, for a layered memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+}
+
+impl HeldChains {
+    /// What a checkpoint's record `value` says a seal retained; none where it does not read.
+    pub(crate) fn of(value: &serde_json::Value) -> Option<HeldChains> {
+        HeldChains::deserialize(value).ok()
+    }
+
+    /// Whether the checkpoint keeps a scratch disk of its guest.
+    pub(crate) fn keeps_scratch(&self) -> bool {
+        self.drives.iter().any(|drive| drive.scratch)
+    }
 }
 
 /// The name, in a checkpoint's hold, of the first reads the memory device of the run it was
@@ -2728,6 +2748,12 @@ impl LocalAssembly {
                 drive: slot.index,
                 head,
                 layers: chain.sealed().len(),
+                base: fs::canonicalize(&base)
+                    .ok()
+                    .as_deref()
+                    .and_then(super::chain_documents::decoded_assembly)
+                    .map(|assembly| super::chain_documents::assembly_text(&assembly)),
+                scratch,
             });
         }
         let memory = match memory_writer {
