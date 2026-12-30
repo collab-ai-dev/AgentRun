@@ -81,3 +81,25 @@ fn eight_streams_are_kept_the_least_recent_going() {
     assert!(streams.plan(16, 17, RULES).stream.is_none());
     assert!(streams.plan(80_016, 80_017, RULES).stream.is_some());
 }
+
+#[test]
+fn a_window_asked_ahead_is_its_stream_s_last() {
+    let mut streams = Streams::default();
+    assert_eq!(streams.next_window(0, RULES), None);
+    // The stream ends at chunk 64 with a window of 32.
+    sequential(&mut streams, 0, 3);
+    let mut end = 64;
+    let mut windows = Vec::new();
+    for _ in 0..4 {
+        let (index, window) = streams.next_window(end, RULES).unwrap();
+        end += window;
+        streams.record_ahead(index, end, window);
+        windows.push(window);
+    }
+    assert_eq!(windows, [64, 128, 256, 256]);
+    // Who asks again from where the stream was gets nothing.
+    assert_eq!(streams.next_window(64, RULES), None);
+    // A miss past the last window goes on as long as that was.
+    let plan = streams.plan(end, end + 1, RULES);
+    assert_eq!((plan.stream, plan.end - end), (Some(0), 256));
+}

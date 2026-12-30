@@ -183,8 +183,11 @@ When `remote_read.stream.readahead_percent` (0: at once) of a doubled window has
 asks for the window after it as a background flight (`remote_read.stream.readahead = false` asks none).
 The first guest that reaches it joins and promotes it. A window ahead asks for the next only after a
 guest joined it, so the readahead stays one window ahead of the reader and stops with it; it ends at
-the object's end and at the first chunk the cache holds or another flight fetches. A window ahead that
-closes with no guest joined arms a trigger at its end: a guest's cache hit at or past it asks for the
+the object's end and at the first chunk the cache holds or another flight fetches. A window ahead is
+twice as long as the last window of its stream, up to `remote_read.stream.max_window_bytes`, and is
+recorded as the stream's last window before anyone can join it: 256 KiB, 256 KiB, 512 KiB, then 1, 2,
+4 and 4 MiB ahead, although a reader that finds each window on its way never misses again. A window ahead that
+closes with no guest joined arms a trigger at its first chunk: a guest's cache hit in it asks for the
 next window, so a slow reader keeps one window ahead. A cache hit with no trigger pays one atomic
 load. Asking at once is measured: 64 MiB read in order in 927 ms against 1,739 ms with no read-ahead, 1,231 ms
 asking at half the window and 987 ms at a quarter, with the same bytes moved (M-73).
@@ -233,8 +236,7 @@ so the background fetches no faster than the disk takes runs.
 
 10. **Window budget**: what a doubled window adds past the first window, and each window ahead, share
 `remote.window_budget_mib` (512) while on the wire. A miss always fetches its first window, which
-takes none. A doubled window with no room is cut to the first window; a window ahead with no room is
-cut or not asked. Nothing waits for room.
+takes none. A doubled window and a window ahead with no room are cut to the first window. Nothing waits for room.
 
 11. **The startup floor follows the origin**: every 200 ms (`FLOOR_INTERVAL`) it reads the p10
 and p50 of the busiest origin's times to a first byte, and moves the floor only where it held a

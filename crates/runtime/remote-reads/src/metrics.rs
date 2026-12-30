@@ -120,6 +120,8 @@ pub(crate) enum Read {
     SourceFailures,
     Hedges,
     Readaheads,
+    ReadaheadsReached,
+    WindowsCut,
     Withdrawals,
 }
 
@@ -168,6 +170,11 @@ pub struct EngineMetrics {
     hedges_total: Family,
     /// Readahead flights.
     readaheads_total: Family,
+    /// Readahead flights whose window a guest reached; the others moved bytes that nobody read
+    /// in time.
+    readaheads_reached_total: Family,
+    /// Doubled windows and windows ahead cut to the first window: the window budget had no room.
+    windows_cut_total: Family,
     /// Chunks a reader withdrew.
     withdrawals_total: Family,
     /// Source requests in flight, by class; demand counts those outside the ceiling too.
@@ -247,6 +254,8 @@ impl EngineMetrics {
             Read::SourceFailures => &self.source_failures_total,
             Read::Hedges => &self.hedges_total,
             Read::Readaheads => &self.readaheads_total,
+            Read::ReadaheadsReached => &self.readaheads_reached_total,
+            Read::WindowsCut => &self.windows_cut_total,
             Read::Withdrawals => &self.withdrawals_total,
         }
     }
@@ -435,6 +444,8 @@ impl EngineMetrics {
             source_failures: get(Read::SourceFailures),
             hedges: get(Read::Hedges),
             readaheads: get(Read::Readaheads),
+            readaheads_reached: get(Read::ReadaheadsReached),
+            windows_cut: get(Read::WindowsCut),
             withdrawals: get(Read::Withdrawals),
         }
     }

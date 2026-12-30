@@ -233,6 +233,8 @@ pub struct ReadStats {
     pub source_failures: AtomicU64,
     pub hedges: AtomicU64,
     pub readaheads: AtomicU64,
+    pub readaheads_reached: AtomicU64,
+    pub windows_cut: AtomicU64,
     pub withdrawals: AtomicU64,
 }
 
@@ -257,6 +259,8 @@ pub struct ReadStatsSnapshot {
     pub source_failures: u64,
     pub hedges: u64,
     pub readaheads: u64,
+    pub readaheads_reached: u64,
+    pub windows_cut: u64,
     pub withdrawals: u64,
 }
 
@@ -282,6 +286,8 @@ impl ReadStatsSnapshot {
             source_failures: self.source_failures + other.source_failures,
             hedges: self.hedges + other.hedges,
             readaheads: self.readaheads + other.readaheads,
+            readaheads_reached: self.readaheads_reached + other.readaheads_reached,
+            windows_cut: self.windows_cut + other.windows_cut,
             withdrawals: self.withdrawals + other.withdrawals,
         }
     }
@@ -316,6 +322,8 @@ impl ReadStats {
             Read::SourceFailures => &self.source_failures,
             Read::Hedges => &self.hedges,
             Read::Readaheads => &self.readaheads,
+            Read::ReadaheadsReached => &self.readaheads_reached,
+            Read::WindowsCut => &self.windows_cut,
             Read::Withdrawals => &self.withdrawals,
         }
     }
@@ -352,6 +360,8 @@ impl ReadStats {
             source_failures: get(&self.source_failures),
             hedges: get(&self.hedges),
             readaheads: get(&self.readaheads),
+            readaheads_reached: get(&self.readaheads_reached),
+            windows_cut: get(&self.windows_cut),
             withdrawals: get(&self.withdrawals),
         }
     }
@@ -1428,6 +1438,7 @@ impl BrokerInner {
             }
         };
         if let Some(t) = fired {
+            self.stats.count(Read::ReadaheadsReached, 1);
             self.ask_ahead(object, &entry, t.from, t.window);
         }
     }
@@ -1490,6 +1501,7 @@ impl BrokerInner {
                     && let Some(window) = flight.ahead()
                 {
                     // A guest reached a window ahead: ask the next one.
+                    self.stats.count(Read::ReadaheadsReached, 1);
                     self.ask_ahead(object, &entry, flight.run().end, window);
                 }
                 let start = flight.start().max(offset);
@@ -1627,6 +1639,7 @@ impl BrokerInner {
                     && let Some(window) = flight.ahead()
                 {
                     // A guest reached a window ahead: ask the next one.
+                    self.stats.count(Read::ReadaheadsReached, 1);
                     self.ask_ahead(object, &entry, flight.run().end, window);
                 }
                 // A guest waits only for the bytes it lacks; background work for the whole run.
@@ -1851,8 +1864,9 @@ impl BrokerInner {
                     .window_budget
                     .try_take((plan.end - plan.base_end) * CHUNK);
                 if budget.is_none() {
+                    // The stream goes on in first windows, which take no room.
+                    self.stats.count(Read::WindowsCut, 1);
                     plan.end = plan.base_end;
-                    plan.doubled = false;
                 }
             }
             if plan.end > last + 1 {
@@ -1944,22 +1958,28 @@ impl BrokerInner {
         }
     }
 
-    /// Asks the window of `window` chunks from `from` as a background flight, if the budget has
-    /// room; it ends at the object's end and at the first chunk the cache holds or another flight
-    /// fetches.
+    /// Asks the window from `from`, which follows one of `last_window` chunks, as a background
+    /// flight: twice as long as the stream's last window, and no longer than the first window
+    /// where the budget has no room for that. It ends at the object's end and at the first chunk
+    /// the cache holds or another flight fetches. Asks nothing where no stream ends at `from`.
     pub(crate) fn ask_ahead(
         self: &Arc<Self>,
         object: &ObjectRef,
         entry: &Arc<ObjectEntry>,
         from: u64,
-        window: u64,
+        last_window: u64,
     ) {
         let chunks = object.chunks();
-        if from >= chunks || window == 0 {
+        if from >= chunks || last_window == 0 {
             return;
         }
+        let rules = self.settings.rules();
+        // A window is one request, and no longer than what is looked up and paid for here.
+        let most = (self.settings.max_request_bytes / CHUNK).max(1);
+        let first = rules.first.clamp(1, most);
+        let reach = (last_window * 2).min(rules.max.max(first)).min(most);
         let released = entry.released.load(Ordering::Acquire);
-        let mut end = (from + window).min(chunks);
+        let mut end = (from + reach).min(chunks);
         if let Some(cache) = &self.cache {
             // The look that never waits: a window it cannot tell of is not asked.
             let Ok(Some(records)) = cache.records_now(object, from..end) else {
@@ -1972,15 +1992,27 @@ impl BrokerInner {
         if end <= from {
             return;
         }
-        let Some(budget) = self.engine.window_budget.try_take((end - from) * CHUNK) else {
-            return;
-        };
+        let mut budget = self.engine.window_budget.try_take((end - from) * CHUNK);
+        if budget.is_none() {
+            // The first window takes no room.
+            end = end.min(from + first);
+        }
         let flight = {
             let mut flights = entry.flights.lock();
             if entry.released.load(Ordering::Acquire) != released {
                 // A flight was released since the records were read: not asked.
                 return;
             }
+            // Locked after the flights, as a claim does.
+            let mut streams = entry.streams.lock();
+            let Some((stream, next)) = streams.next_window(from, rules) else {
+                return;
+            };
+            let window = match budget {
+                Some(_) => next.min(reach),
+                None => first,
+            };
+            end = end.min(from + window);
             let mut stop = from;
             while stop < end && ObjectEntry::covering(&flights, stop).is_none() {
                 stop += 1;
@@ -1988,14 +2020,20 @@ impl BrokerInner {
             if stop == from {
                 return;
             }
-            let run = from..stop.min(from + (self.settings.max_request_bytes / CHUNK).max(1));
-            let (start, len) = object.byte_span(&run);
+            let (start, len) = object.byte_span(&(from..stop));
             let id = self.engine.next_flight.fetch_add(1, Ordering::Relaxed);
-            let flight = Arc::new(Flight::new(id, run, start, len, false, Some(window)));
+            let flight = Flight::new(id, from..stop, start, len, false, Some(window));
+            let flight = Arc::new(flight);
             flights.insert(from, Arc::clone(&flight));
+            // Before anyone can join it: who joins it asks the window after the stream's end.
+            streams.record_ahead(stream, stop, window);
             flight
         };
-        flight.hold_budget(Some(budget));
+        match &mut budget {
+            Some(budget) => budget.shrink_to(flight.len()),
+            None => self.stats.count(Read::WindowsCut, 1),
+        }
+        flight.hold_budget(budget);
         self.stats.count(Read::Flights, 1);
         self.stats.count(Read::Readaheads, 1);
         let kind = ReadKind::Startup { urgent: false };

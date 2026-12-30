@@ -6,6 +6,7 @@
 //! | Sequential streams kept per object | 8 |
 //! | A miss at a stream's end, or at most four chunks past it, continues the stream | — |
 //! | A continuing miss widens by the first window once, then by twice the stream's last window | Up to 4 MiB |
+//! | A window asked ahead of a stream is twice the stream's last window and becomes its last | Up to 4 MiB |
 //!
 //! A claim counts as a run of a stream only when the read goes on to fetch it.
 
@@ -114,6 +115,27 @@ impl Streams {
                     *oldest = fresh;
                 }
             }
+        }
+    }
+
+    /// The window after the last one of the stream that ends at `from`: the stream's place and the
+    /// window's length. None where no stream ends there: another reader asked it, or the stream
+    /// went past the limit.
+    pub fn next_window(&self, from: u64, rules: WindowRules) -> Option<(usize, u64)> {
+        let index = self.slots.iter().position(|s| s.end == from)?;
+        let longest = rules.max.max(rules.first.max(1));
+        Some((index, (self.slots[index].window * 2).min(longest)))
+    }
+
+    /// Records a window of `window` chunks that ends at `end`, asked ahead of the stream at
+    /// `index`, as the stream's last.
+    pub fn record_ahead(&mut self, index: usize, end: u64, window: u64) {
+        self.clock += 1;
+        if let Some(stream) = self.slots.get_mut(index) {
+            stream.end = end;
+            stream.window = window;
+            stream.runs = stream.runs.saturating_add(1);
+            stream.used = self.clock;
         }
     }
 

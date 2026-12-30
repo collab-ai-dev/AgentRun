@@ -977,12 +977,19 @@ async fn a_sequential_reader_doubles_its_windows_and_reads_ahead() {
         assert_eq!(got, &data[offset as usize..(offset + step) as usize]);
         offset += step;
     }
+    // A window asked ahead is a request once its task runs.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let requests = fake.requests();
-    // The windows: 256 KiB aligned, 256 KiB, then doubling; each doubled window asks the next.
+    // The windows: 256 KiB aligned, 256 KiB, then doubling, up to 4 MiB; from the first doubled
+    // window on each is asked while the reader is in the one before it.
     let sizes: Vec<u64> = requests.iter().map(|(_, len)| len / K).collect();
-    assert_eq!(&sizes[..3], &[16, 16, 32], "{requests:?}");
-    assert!(sizes.iter().all(|&s| s <= 256), "{sizes:?}");
-    assert!(rig.broker.stats().readaheads > 0);
+    assert_eq!(sizes, [16, 16, 32, 64, 128, 256, 256], "{requests:?}");
+    let stats = rig.broker.stats();
+    assert_eq!((stats.readaheads, stats.readaheads_reached), (4, 3));
+    assert_eq!(stats.windows_cut, 0);
+    // A reader that stopped leaves one window ahead of it, and nothing goes on asking.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(fake.requests().len(), requests.len());
     // No byte is fetched twice.
     let mut covered = vec![0u8; o.chunks() as usize];
     for (offset, len) in &requests {
@@ -993,6 +1000,66 @@ async fn a_sequential_reader_doubles_its_windows_and_reads_ahead() {
     assert!(covered.iter().all(|&n| n <= 1), "{requests:?}");
     // Far fewer requests than reads.
     assert!(requests.len() < 20, "{}", requests.len());
+}
+
+/// Reads `len` bytes of `o` from `from` in order, 64 KiB at a time.
+async fn read_in_order(rig: &Rig, o: &ObjectRef, data: &Bytes, from: u64, len: u64) {
+    let step = 64 << 10;
+    for offset in (from..from + len).step_by(step) {
+        let got = read(&rig.broker, o, offset, step, ReadKind::Guest)
+            .await
+            .unwrap();
+        assert_eq!(got, &data[offset as usize..offset as usize + step]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sequential_reader_with_no_window_budget_goes_on_in_first_windows() {
+    let o = object(18, 4 << 20);
+    let data = pattern(4 << 20, 18);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = single(BrokerKind::Disk, &fake);
+    let room = rig.engine.window_budget();
+    let held = room.try_take(room.capacity()).unwrap();
+    read_in_order(&rig, &o, &data, 0, 1 << 20).await;
+    // A window asked ahead is a request once its task runs.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sizes: Vec<u64> = fake.requests().iter().map(|(_, len)| len / K).collect();
+    // Four windows for the 1 MiB read, and the one ahead of its last.
+    assert_eq!(sizes, [16; 5]);
+    let cut = rig.broker.stats().windows_cut;
+    assert!(cut >= 3, "{cut}");
+    // The windows grow again once there is room.
+    drop(held);
+    read_in_order(&rig, &o, &data, 1 << 20, 2 << 20).await;
+    let sizes: Vec<u64> = fake.requests().iter().map(|(_, len)| len / K).collect();
+    assert_eq!(sizes, [16, 16, 16, 16, 16, 32, 64, 80], "{sizes:?}");
+    assert_eq!(rig.broker.stats().windows_cut, cut);
+    // What the windows held of the budget came back with them.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(room.free(), room.capacity());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_readers_of_one_object_keep_their_own_windows() {
+    let o = object(18, 16 << 20);
+    let data = pattern(16 << 20, 18);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = single(BrokerKind::Disk, &fake);
+    let half = 8 << 20;
+    read_in_order(&rig, &o, &data, 0, 1 << 20).await;
+    for at in (0..1 << 20).step_by(256 << 10) {
+        read_in_order(&rig, &o, &data, half + at, 256 << 10).await;
+        read_in_order(&rig, &o, &data, (1 << 20) + at, 256 << 10).await;
+    }
+    let of = |from: u64| -> Vec<u64> {
+        (fake.requests().iter())
+            .filter(|(offset, _)| (from..from + half).contains(offset))
+            .map(|(_, len)| len / K)
+            .collect()
+    };
+    assert_eq!(of(0), [16, 16, 32, 64, 128]);
+    assert_eq!(of(half), [16, 16, 32, 64]);
 }
 
 #[tokio::test(start_paused = true)]
