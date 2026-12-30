@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use agentrun_error::Disposition;
@@ -361,6 +362,32 @@ fn a_before_checkpoint_hook_that_aborts_fails_the_pause_and_the_guest_runs_on() 
 }
 
 // ---------------------------------------------------------------- kill, resume and resize
+
+#[test]
+fn a_kill_that_waits_for_a_capture_makes_it_hurry() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    for pauses in [false, true] {
+        let id = node.create();
+        let ends = &node.assembly.seals_until_hurried;
+        ends.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let capture = scope.spawn(|| match pauses {
+                true => engine.pause(id, pause()).map(|_| ()),
+                false => engine.snapshot(id, snapshot_request()).map(|_| ()),
+            });
+            while !engine.core.locks.is_held(&id) {
+                std::thread::yield_now();
+            }
+            let killed = engine.kill(id, mutation()).unwrap();
+            assert!(matches!(killed, KillOutcome::Ended(_)));
+            capture.join().unwrap().unwrap();
+        });
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+        assert!(node.assembly.hurries.lock().is_empty());
+        ends.store(false, Ordering::SeqCst);
+    }
+}
 
 #[test]
 fn a_kill_that_cannot_stop_the_vm_leaves_a_healthy_run_running() {

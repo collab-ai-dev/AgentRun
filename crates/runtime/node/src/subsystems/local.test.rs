@@ -446,6 +446,47 @@ fn a_snapshot_cuts_the_running_disk_and_a_rollback_restores_the_cut() {
 }
 
 #[test]
+fn a_seal_that_a_kill_waits_for_folds_nothing() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let sealed_of = |name: &str| {
+        let capture = fixture.capture(name, &spec, CaptureForm::Resumes);
+        fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+        let hold = Hold::open(fixture.assembly.delta_root(), name).unwrap();
+        let chain = hold.chain(&sealed_name(name, drive, None)).unwrap();
+        chain.sealed().len()
+    };
+    let assembly = &fixture.assembly;
+    assembly.hurry(crate::testing::sandbox());
+    let mut deepest = 0;
+    let folded = |deepest: usize, now: usize| now <= deepest;
+    let mut at = 0;
+    loop {
+        let now = sealed_of(&format!("snap-{at}"));
+        at += 1;
+        if folded(deepest, now) {
+            break;
+        }
+        deepest = now;
+        assert!(at < 32, "no capture ever folded");
+    }
+    // Two kills wait: the end of one leaves the other's wait.
+    assembly.hurry(sandbox);
+    assembly.hurry(sandbox);
+    assembly.hurried(sandbox);
+    let mut before = sealed_of("hurried-0");
+    for more in 1..=deepest {
+        let now = sealed_of(&format!("hurried-{more}"));
+        assert_eq!(now, before + 1);
+        before = now;
+    }
+    assembly.hurried(sandbox);
+    assert!(sealed_of("calm") <= before);
+}
+
+#[test]
 fn a_hold_stays_within_its_depth_over_many_pauses() {
     let fixture = fixture();
     let sandbox = sandbox();

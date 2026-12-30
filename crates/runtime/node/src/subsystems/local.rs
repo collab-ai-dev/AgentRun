@@ -51,8 +51,8 @@ use agentrun_chains::names::{
 };
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
-    ChainError, DataDirectory, DeltaRoot, DiskChain, FoldPolicy, FoldWindow, Hold, Shards, Taking,
-    Tie, Unplaced, VmDir, WriterOptions, fold::fold_window, fold_apart, lay_out, take_into,
+    ChainError, DataDirectory, DeltaRoot, DiskChain, FoldPolicy, FoldWindow, Folding, Hold, Shards,
+    Taking, Tie, Unplaced, VmDir, WriterOptions, fold::fold_window, fold_apart, lay_out, take_into,
 };
 use agentrun_cow::DriveUpdate;
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
@@ -336,6 +336,8 @@ pub struct LocalAssembly {
     base_data: BaseDataCache,
     /// The closures recorders restore over, by recorder.
     recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
+    /// The kills that wait for a sandbox's lock, by sandbox.
+    hurries: Mutex<AHashMap<SandboxId, usize>>,
     /// The images recorders map from recording devices, by recorder.
     recording_images: Mutex<AHashMap<SandboxId, Vec<RecordingImage>>>,
     /// The templates held at their head, by reference: read from their directory at first use.
@@ -1098,6 +1100,7 @@ impl LocalAssembly {
             folds: MemoryFolds::default(),
             served: None,
             base_data: BaseDataCache::default(),
+            hurries: Mutex::default(),
             recording: Mutex::new(AHashMap::new()),
             recording_images: Mutex::new(AHashMap::new()),
             heads: Mutex::new(None),
@@ -2236,7 +2239,11 @@ impl LocalAssembly {
         self.folds.settle();
     }
 
-    fn seal_in(&self, capture: &Capture) -> Result<Option<HeldChains>, BoxError> {
+    fn seal_in(
+        &self,
+        sandbox: SandboxId,
+        capture: &Capture,
+    ) -> Result<Option<HeldChains>, BoxError> {
         let name = hold_name(&capture.dir)?;
         let slots = delta_slots(&capture.description)?;
         let memory_writer = slots
@@ -2261,7 +2268,20 @@ impl LocalAssembly {
             Err(_) => Hold::create(root, &name, &capture.dir)
                 .map_err(chain_error("create a checkpoint's hold"))?,
         };
-        let result = self.seal_into(&hold, &name, capture, &slots, memory_writer.as_deref());
+        let result = {
+            let left = || self.hurries.lock().contains_key(&sandbox);
+            let folding = Folding {
+                // The stop of a move: its guest stands until the target runs it, and its rounds
+                // sent the deltas as they are.
+                policy: match capture.form {
+                    CaptureForm::Held => FoldPolicy::STOP,
+                    CaptureForm::Resumes | CaptureForm::Ends => self.settings.fold,
+                },
+                left: &left,
+            };
+            let writer = memory_writer.as_deref();
+            self.seal_into(&hold, capture, &slots, writer, folding)
+        };
         if result.is_err() {
             let _ = Hold::open(root, &name).map(Hold::release);
         }
@@ -2785,11 +2805,12 @@ impl LocalAssembly {
     fn seal_into(
         &self,
         hold: &Hold,
-        name: &str,
         capture: &Capture,
         slots: &[DeltaSlot],
         memory_writer: Option<&Path>,
+        folding: Folding<'_>,
     ) -> Result<HeldChains, BoxError> {
+        let name = hold.name();
         let mut drives = Vec::with_capacity(slots.len());
         let spec = capture.description.spec();
         for slot in slots {
@@ -2820,7 +2841,7 @@ impl LocalAssembly {
                 }
                 continue;
             }
-            let chain = self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?;
+            let chain = self.seal_drive(&drive, hold, &head, capture, &slot.path, folding)?;
             let base = agentrun_chains::base_link(&vm, slot.index);
             if !served_base
                 && fs::symlink_metadata(&base).is_ok()
@@ -2897,13 +2918,14 @@ impl LocalAssembly {
     /// `head`. A seal that a stop interrupted goes on.
     fn seal_drive(
         &self,
-        vm: &VmDir,
         drive: &Drive,
         hold: &Hold,
         head: &str,
         capture: &Capture,
         named: &Path,
+        folding: Folding<'_>,
     ) -> Result<DiskChain, BoxError> {
+        let vm = drive.vm();
         let mut writer = newest_writer_name(vm.path(), drive.index());
         if fs::symlink_metadata(vm.file(&writer)).is_err() {
             writer = named
@@ -2921,17 +2943,11 @@ impl LocalAssembly {
             DiskFate::SealedInPlace => Taking::Sealed,
             DiskFate::Cut => Taking::Cut,
         };
-        // The stop of a move: its guest stands until the target runs it, and its rounds sent the
-        // deltas as they are.
-        let policy = match capture.form {
-            CaptureForm::Held => FoldPolicy::STOP,
-            CaptureForm::Resumes | CaptureForm::Ends => self.settings.fold,
-        };
         let mut updater = NodeUpdater {
             writer: vm.file(&writer),
         };
         let root = self.root_of_path(hold.dir());
-        take_into(root, hold, head, drive, taking, &mut updater, policy)
+        take_into(root, hold, head, drive, taking, &mut updater, folding)
             .map_err(chain_error("hold a captured disk"))
     }
 
@@ -3023,7 +3039,8 @@ impl LocalAssembly {
     /// Folds a hold's memory chain once it is `MAX_LAYERS` deep, so the next restore's writer
     /// stands on it: the local layers above the newest remote part (or filled part), folded by
     /// the hold's tiers. Nothing a VMM maps changes: the folds replace names in the hold only.
-    /// Answers how many folds it made.
+    /// No restore stands without them, so a kill that waits does not end them. Answers how many
+    /// folds it made.
     fn fold_memory_at_the_limit(&self, hold: &Hold, head: &str) -> agentrun_chains::Result<usize> {
         let mut chain = hold.chain(head)?;
         if chain.sealed().len() < MAX_LAYERS {
@@ -3038,6 +3055,7 @@ impl LocalAssembly {
                 hold.dir(),
                 &chain,
                 window,
+                &|| false,
             )?;
             folds += 1;
             chain = hold.chain(head)?;
@@ -3715,13 +3733,27 @@ impl StartAssembly for LocalAssembly {
         laid
     }
 
+    fn hurry(&self, sandbox: SandboxId) {
+        *self.hurries.lock().entry(sandbox).or_default() += 1;
+    }
+
+    fn hurried(&self, sandbox: SandboxId) {
+        let mut hurries = self.hurries.lock();
+        if let Some(waiting) = hurries.get_mut(&sandbox) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                hurries.remove(&sandbox);
+            }
+        }
+    }
+
     fn seal(
         &self,
         sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
         carry_served(capture)?;
-        let Some(held) = self.seal_in(capture)? else {
+        let Some(held) = self.seal_in(sandbox, capture)? else {
             return Ok(None);
         };
         self.stand_served_holes(capture, &held)?;
@@ -3773,7 +3805,10 @@ impl StartAssembly for LocalAssembly {
                 root,
                 &drive,
                 &format!("room-{run}-d{}", drive.index()),
-                self.settings.fold,
+                Folding {
+                    policy: self.settings.fold,
+                    left: &|| self.hurries.lock().contains_key(&sandbox),
+                },
             )
             .map_err(chain_error("fold a running guest's disk before its move"))?;
             tracing::info!(%sandbox, drive = drive.index(), sealed = chain.sealed().len(), folds, "a guest's disk chain is folded before its move");

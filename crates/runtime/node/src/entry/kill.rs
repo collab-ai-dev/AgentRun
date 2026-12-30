@@ -43,6 +43,27 @@ pub(crate) enum KillCause {
     Superseded,
 }
 
+/// While it lives, what holds the sandbox's lock leaves out what a sandbox that is killed has no
+/// use for: a kill waits for no fold of a capture, whose time grows with what the guest wrote.
+struct Hurry<'a> {
+    assembly: &'a dyn crate::subsystems::StartAssembly,
+    sandbox: SandboxId,
+}
+
+impl<'a> Hurry<'a> {
+    fn of<D: Driver>(core: &'a Core<D>, sandbox: SandboxId) -> Self {
+        let assembly = core.assembly.as_ref();
+        assembly.hurry(sandbox);
+        Hurry { assembly, sandbox }
+    }
+}
+
+impl Drop for Hurry<'_> {
+    fn drop(&mut self) {
+        self.assembly.hurried(self.sandbox);
+    }
+}
+
 /// The end reason of a run whose sandbox runs elsewhere.
 pub(crate) const SUPERSEDED: &str = "superseded";
 
@@ -63,6 +84,7 @@ impl<D: Driver + 'static> Engine<D> {
         core.check_alive()?;
         let mut timeline = crate::metrics::timeline(OperationLabel::VmmKill);
         let cancelled = core.attempts.cancel(&sandbox);
+        let _hurry = Hurry::of(core, sandbox);
         let _lock = core.lock(sandbox, Access::Kill)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {

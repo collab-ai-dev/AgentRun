@@ -14,7 +14,7 @@ use agentrun_cow::file::{create_delta, write_map_pages, write_seal_tail};
 use snafu::{ResultExt, ensure};
 
 use crate::chain::{DiskChain, read_exact};
-use crate::error::{DeltaSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::error::{DeltaSnafu, FoldLeftSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::index::sealed_map;
 use crate::names::temporary_name;
 use crate::root::{make_read_only, remove_name, rename};
@@ -164,6 +164,34 @@ pub struct Fold {
     pub copied_blocks: u64,
 }
 
+/// How the folds of a capture are made: by what policy, and until when. A fold may take seconds,
+/// and it saves space for a chain that lives on; once `left` says that nobody has a use for that,
+/// it is given up and the chain stays as it is.
+#[derive(Clone, Copy)]
+pub struct Folding<'a> {
+    /// The deltas that are folded.
+    pub policy: FoldPolicy,
+    /// Whether the folds are to be left. It is asked before each piece of a copy.
+    pub left: &'a dyn Fn() -> bool,
+}
+
+impl From<FoldPolicy> for Folding<'_> {
+    fn from(policy: FoldPolicy) -> Self {
+        Folding {
+            policy,
+            left: &|| false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Folding<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Folding")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One folded delta, open for reads.
 struct Source {
     path: PathBuf,
@@ -174,14 +202,15 @@ struct Source {
 
 /// Folds the deltas of `window` of `chain` (walked in `dir`) into one: written in `merging`,
 /// renamed into `dir` under the newest folded delta's name; the other folded names in `dir` go.
-/// A fold that fails removes its output at once and leaves `dir` as it was.
+/// A fold that fails, or that `left` ends, removes its output at once and leaves `dir` as it was.
 pub fn fold_window(
     merging: &Path,
     dir: &Path,
     chain: &DiskChain,
     window: FoldWindow,
+    left: &dyn Fn() -> bool,
 ) -> Result<Fold> {
-    let staged = stage_fold(merging, dir, chain, window)?;
+    let staged = stage_fold(merging, dir, chain, window, left)?;
     let to = dir.join(&staged.fold.name);
     let fold = staged.place(&to)?;
     for name in &fold.folded[1..] {
@@ -203,7 +232,7 @@ pub fn fold_apart(
     window: FoldWindow,
     to: &Path,
 ) -> Result<Fold> {
-    let staged = stage_fold(merging, dir, chain, window)?;
+    let staged = stage_fold(merging, dir, chain, window, &|| false)?;
     // A help and no promise: without it the rename does the same.
     if let Ok(file) = File::open(&staged.path) {
         let _ = agentrun_block_sys::begin_write_back(&file);
@@ -234,6 +263,7 @@ fn stage_fold(
     dir: &Path,
     chain: &DiskChain,
     window: FoldWindow,
+    left: &dyn Fn() -> bool,
 ) -> Result<StagedFold> {
     let folded = chain
         .sealed()
@@ -281,7 +311,7 @@ fn stage_fold(
         remote: None,
     };
     let staged = merging.join(temporary_name(&newest.name, "fold"));
-    let result = write_fold(&staged, &header, &sources).and_then(|copied_blocks| {
+    let result = write_fold(&staged, &header, &sources, left).and_then(|copied_blocks| {
         let inode = std::fs::metadata(&staged)
             .context(IoSnafu {
                 op: "stat a fold",
@@ -354,7 +384,12 @@ pub fn place_kept_fold(dir: &Path, head: &str, kept: &Path) -> Result<bool> {
 
 /// Writes the fold of `sources` (newest first) at `path`: each map page after the runs it covers
 /// are copied, then the map CRC table, then the sealed header. Returns the blocks copied.
-fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u64> {
+fn write_fold(
+    path: &Path,
+    header: &DeltaHeader,
+    sources: &[Source],
+    left: &dyn Fn() -> bool,
+) -> Result<u64> {
     let file = create_delta(path, header).context(DeltaSnafu)?;
     let io = PositionalIo::new(file.try_clone().context(IoSnafu {
         op: "duplicate a descriptor",
@@ -420,6 +455,7 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
                 ahead += next.blocks;
                 announced += 1;
             }
+            ensure!(!left(), FoldLeftSnafu);
             copy_run(&sources[run.source], &io, path, &layout, run, &mut buffer)?;
             ahead -= run.blocks;
             copied += run.blocks;

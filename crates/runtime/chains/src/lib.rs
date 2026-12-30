@@ -60,7 +60,7 @@ pub use device::{
     identify_device,
 };
 pub use error::{ChainError, Result};
-pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, fold_apart, place_kept_fold};
+pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, Folding, fold_apart, place_kept_fold};
 pub use hold::{HOLD_MOST, Hold, LAY_OUT_MOST, Pin, lay_out};
 pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};

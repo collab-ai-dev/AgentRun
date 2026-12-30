@@ -3643,6 +3643,10 @@ pub struct FakeAssembly {
     pub released: Mutex<Vec<(SandboxId, BackendId)>>,
     /// Every run told that its held VM runs again.
     pub ran_again: Mutex<Vec<(SandboxId, ExecutionGeneration)>>,
+    /// The kills that wait for a sandbox's lock.
+    pub hurries: Mutex<Vec<SandboxId>>,
+    /// A seal goes on until a kill waits for it.
+    pub seals_until_hurried: std::sync::atomic::AtomicBool,
     /// Every published disk laid out: its closure and its drive.
     pub published: Mutex<Vec<(PathBuf, u32)>>,
     /// The templates pulled, held beside the test template.
@@ -3712,11 +3716,26 @@ impl StartAssembly for FakeAssembly {
         })
     }
 
+    fn hurry(&self, sandbox: SandboxId) {
+        self.hurries.lock().push(sandbox);
+    }
+
+    fn hurried(&self, sandbox: SandboxId) {
+        let mut hurries = self.hurries.lock();
+        let at = hurries.iter().position(|waits| *waits == sandbox);
+        hurries.remove(at.expect("a hurry began"));
+    }
+
     fn seal(
         &self,
-        _sandbox: SandboxId,
+        sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
+        while self.seals_until_hurried.load(Ordering::SeqCst)
+            && !self.hurries.lock().contains(&sandbox)
+        {
+            std::thread::yield_now();
+        }
         // It keeps no chain: the disks lie in the checkpoint as they are.
         let hold = capture.dir.file_name().unwrap_or_default();
         let held = crate::subsystems::HeldChains {
@@ -5176,6 +5195,8 @@ impl FakeNode {
                 hooks,
                 released: Mutex::new(Vec::new()),
                 ran_again: Mutex::new(Vec::new()),
+                hurries: Mutex::new(Vec::new()),
+                seals_until_hurried: std::sync::atomic::AtomicBool::new(false),
                 published: Mutex::new(Vec::new()),
                 pulled: Mutex::new(Vec::new()),
             }),

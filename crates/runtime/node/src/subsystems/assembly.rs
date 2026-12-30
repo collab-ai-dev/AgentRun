@@ -447,6 +447,14 @@ pub trait StartAssembly: Send + Sync {
         }))
     }
 
+    /// A kill waits for what runs under the lock of `sandbox`: its captures leave out what only
+    /// saves space for a sandbox that lives on, until [`StartAssembly::hurried`] says as often
+    /// that the kill is over.
+    fn hurry(&self, _sandbox: SandboxId) {}
+
+    /// The end of one [`StartAssembly::hurry`].
+    fn hurried(&self, _sandbox: SandboxId) {}
+
     /// Retains what a capture of `sandbox` cut or sealed, under the checkpoint's hold; answers
     /// the disk chain the row records.
     fn seal(

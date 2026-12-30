@@ -3,6 +3,7 @@ use std::fs;
 use super::*;
 use crate::chain::ChainReader;
 use crate::cut::Cut;
+use crate::error::ChainError;
 use crate::hold::Hold;
 use crate::testing::{BLOCK, EngineUpdater, node};
 
@@ -164,6 +165,7 @@ fn a_fold_reads_as_the_deltas_it_folds() {
             newest: 1,
             oldest: 2,
         },
+        &|| false,
     )
     .unwrap();
     assert_eq!(middle.name, "d2.d0.cow");
@@ -192,6 +194,7 @@ fn a_fold_reads_as_the_deltas_it_folds() {
             newest: 0,
             oldest: 2,
         },
+        &|| false,
     )
     .unwrap();
     assert_eq!(all.level, 2);
@@ -218,6 +221,7 @@ fn a_failed_fold_leaves_the_hold_as_it_was() {
             newest: 0,
             oldest: 3,
         },
+        &|| false,
     );
     assert!(error.is_err());
     assert_eq!(hold.chain("d3.d0.cow").unwrap(), chain);
@@ -231,6 +235,7 @@ fn a_failed_fold_leaves_the_hold_as_it_was() {
                 newest: 2,
                 oldest: 2,
             },
+            &|| false
         )
         .is_err()
     );
@@ -273,6 +278,7 @@ fn a_fold_keeps_a_data_block_of_zeros_a_hole_and_reads_it_zero() {
             newest: 0,
             oldest: 1,
         },
+        &|| false,
     )
     .unwrap();
     assert_eq!(read_hold(&node, &hold, "z1.d0.cow"), expected);
@@ -313,7 +319,7 @@ fn a_fold_interrupted_at_each_step_leaves_the_hold_reading_the_same() {
         .iter()
         .map(|name| fs::read(hold.dir().join(name)).unwrap())
         .collect();
-    fold_window(&node.root.merging(), hold.dir(), &chain, window).unwrap();
+    fold_window(&node.root.merging(), hold.dir(), &chain, window, &|| false).unwrap();
     for (name, bytes) in ["d1.d0.cow", "d0.d0.cow"].iter().zip(&kept) {
         fs::write(hold.dir().join(name), bytes).unwrap();
     }
@@ -334,6 +340,29 @@ fn a_fold_interrupted_at_each_step_leaves_the_hold_reading_the_same() {
     )
     .unwrap();
     assert_eq!(removed, ["h"]);
+}
+
+#[test]
+fn a_fold_that_is_left_leaves_nothing_of_itself() {
+    let node = node(16);
+    let (hold, expected) = four_deltas(&node);
+    let chain = hold.chain("d3.d0.cow").unwrap();
+    let window = FoldWindow {
+        newest: 0,
+        oldest: 3,
+    };
+    let asked = std::cell::Cell::new(0);
+    let left = || {
+        asked.set(asked.get() + 1);
+        asked.get() == 2
+    };
+    let error = fold_window(&node.root.merging(), hold.dir(), &chain, window, &left).unwrap_err();
+    assert!(matches!(error, ChainError::FoldLeft { .. }), "{error:?}");
+    assert_eq!(asked.get(), 2, "it copied one piece, and no other after");
+    assert_eq!(fs::read_dir(node.root.merging()).unwrap().count(), 0);
+    let stands = hold.chain("d3.d0.cow").unwrap();
+    assert_eq!(stands.inodes(), chain.inodes());
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
 }
 
 #[test]

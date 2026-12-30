@@ -302,6 +302,13 @@ Each chain has a bound that its creator checks; nothing merges in the background
 capture keeps the chain as it is, counts it (`agentrun_node_chain_folds_failed_total`) and logs it, and the next capture folds
 again. Only a chain deeper than `LAY_OUT_MOST` after a failed fold is refused `chain_full`, with the guest running on.
 
+**A kill waits for no fold.** A pause and a snapshot seal and fold under the sandbox's lock, which a kill needs too, and the
+time of a fold grows with what the guest wrote. So a kill that comes says so before it waits for the lock; the capture under way
+asks before each piece that a fold copies (1 MiB at most), gives up the fold it is making, and starts no other. The chain stays as it is, the
+capture succeeds, and the kill follows it. A checkpoint may outlive its sandbox, so a fold that its restore needs is made
+all the same: that of a disk's chain deeper than `LAY_OUT_MOST`, and that of a memory chain at `MAX_LAYERS`. A fold that is
+given up is no failed fold, and is not counted as one.
+
 A **fold** copies each block once from its newest owner and writes the map that the folded files'
 maps make. The capture folds window after window until no window is left, so one fold may cascade into the next level;
 a window is the whole first run of at least `fold_fanin` deltas of one level, not exactly `fold_fanin`. The fold's header is

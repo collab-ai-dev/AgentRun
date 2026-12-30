@@ -55,6 +55,11 @@ pub enum ChainError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("a fold was given up: nobody has a use for what it saves"))]
+    FoldLeft {
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display("{path:?} has as many hard links as its filesystem allows"))]
     LinkLimit {
         path: PathBuf,
@@ -151,6 +156,7 @@ impl ErrorExt for ChainError {
             ChainError::LinkLimit { .. } => StatusCode::Internal(InternalCode::CapacityUnavailable),
             ChainError::NotSealed { .. }
             | ChainError::Unsettled { .. }
+            | ChainError::FoldLeft { .. }
             | ChainError::Refused { .. }
             | ChainError::Record { .. } => StatusCode::Internal(InternalCode::Conflict),
             ChainError::Name { .. } => StatusCode::Internal(InternalCode::InvalidRequest),

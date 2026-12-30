@@ -511,8 +511,14 @@ impl Model {
             let chain = side.drive.chain().unwrap();
             let head = chain.head().unwrap().name.clone();
             let chain = DiskChain::from_head(vm.path(), &head).unwrap();
-            let fold =
-                fold_window(&merging, vm.path(), &chain, FoldWindow { newest, oldest }).unwrap();
+            let fold = fold_window(
+                &merging,
+                vm.path(),
+                &chain,
+                FoldWindow { newest, oldest },
+                &|| false,
+            )
+            .unwrap();
             for name in chain.sealed().iter().map(|delta| &delta.name) {
                 let _ = fs::remove_file(vm.file(&index_name(name)));
             }

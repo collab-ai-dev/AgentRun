@@ -8,8 +8,8 @@ use snafu::{ResultExt, ensure};
 use crate::chain::{DiskChain, SealedDelta};
 use crate::copy::{LinkOutcome, link_or_copy};
 use crate::cut::{Cut, Drive, DriveUpdater};
-use crate::error::{ChainFullSnafu, IoSnafu, Result};
-use crate::fold::{Fold, FoldPolicy, fold_window};
+use crate::error::{ChainError, ChainFullSnafu, IoSnafu, Result};
+use crate::fold::{Fold, Folding, fold_window};
 use crate::hold::{Hold, LAY_OUT_MOST};
 use crate::index::{Owners, build_owners, ensure_index, index_fits, stage_index, write_index};
 use crate::names::{fold_name, image_name, index_name};
@@ -170,20 +170,29 @@ fn parent_chain(drive: &Drive) -> Result<Option<DiskChain>> {
 /// Folds the hold's chain `head` heads by `policy`, keeping `owners` in step, and writes the
 /// hold's index once, after the last fold. A fold saves space and depth and holds nothing that the
 /// chain does not: where one fails (a full disk is the usual cause) the hold keeps the chain as
-/// it stands and the capture goes on. Only a hold too deep for a restore is refused.
-pub fn fold_and_index(
+/// it stands and the capture goes on, as it does where a fold is left. Only a hold too deep for a
+/// restore is refused.
+pub fn fold_and_index<'a>(
     root: &DeltaRoot,
     hold: &Hold,
     head: &str,
     mut owners: Owners,
-    policy: FoldPolicy,
+    folding: impl Into<Folding<'a>>,
 ) -> Result<(DiskChain, Vec<Fold>)> {
+    let Folding { policy, left } = folding.into();
     let mut chain = hold.chain(head)?;
     let levels: Vec<u8> = chain.sealed().iter().map(|s| s.level()).collect();
     let mut folds = Vec::new();
     for window in policy.plan(&levels) {
-        let fold = match fold_window(&root.merging(), hold.dir(), &chain, window) {
+        // A checkpoint may outlive its sandbox: a fold that its restore needs is made.
+        let restores = chain.sealed().len() <= LAY_OUT_MOST;
+        let left = || restores && left();
+        if left() {
+            break;
+        }
+        let fold = match fold_window(&root.merging(), hold.dir(), &chain, window, &left) {
             Ok(fold) => fold,
+            Err(ChainError::FoldLeft { .. }) => break,
             Err(error) => {
                 // The windows after this one are places in the chain that it would have left.
                 crate::METRICS.fold_failed();
@@ -215,25 +224,29 @@ pub fn fold_and_index(
 /// the VM's directory as those of a capture do. The engine keeps the files it has open; the next
 /// writer is made to rebase, so it stands on the folds. Answers how many folds it made. A failure
 /// leaves the chain, and a process that dies leaves a hold that the start's sweep releases.
-pub fn fold_running(
+pub fn fold_running<'a>(
     root: &DeltaRoot,
     drive: &Drive,
     hold_name: &str,
-    policy: FoldPolicy,
+    folding: impl Into<Folding<'a>>,
 ) -> Result<usize> {
+    let folding = folding.into();
     let vm = drive.vm();
     let Some(below) = parent_chain(drive)? else {
         return Ok(0);
     };
     let levels: Vec<u8> = below.sealed().iter().map(|s| s.level()).collect();
-    let Some(head) = below.head().filter(|_| !policy.plan(&levels).is_empty()) else {
+    let Some(head) = below
+        .head()
+        .filter(|_| !folding.policy.plan(&levels).is_empty())
+    else {
         return Ok(0);
     };
     let owners = build_owners(&below, vm.path())?;
     let hold = Hold::create(root, hold_name, vm.path())?;
     let folded = hold
         .link_chain(vm.path(), &head.name)
-        .and_then(|_| fold_and_index(root, &hold, &head.name, owners, policy))
+        .and_then(|_| fold_and_index(root, &hold, &head.name, owners, folding))
         .and_then(|(_, folds)| {
             if !folds.is_empty() {
                 Rebase::apply(vm, drive.index(), &hold, &head.name)?;
@@ -246,20 +259,20 @@ pub fn fold_running(
 }
 
 /// The node's part of a capture of `drive`, once the VMM did its own: the chain of the writer
-/// that it sealed, or cut under the name `head`, goes into `hold` as `head`, folded by `policy`
-/// and indexed. A guest that runs on stands on the folds from its next cut. What a VMM that ended
+/// that it sealed, or cut under the name `head`, goes into `hold` as `head`, folded as `folding`
+/// says and indexed. A guest that runs on stands on the folds from its next cut. What a VMM that ended
 /// left undone, `updater` does in its place.
 ///
 /// A stop of the node anywhere in it is made up for by the same call again: a head in the hold
 /// says that its whole chain is there, and what follows it is looked at once more.
-pub fn take_into(
+pub fn take_into<'a>(
     root: &DeltaRoot,
     hold: &Hold,
     head: &str,
     drive: &Drive,
     taking: Taking,
     updater: &mut dyn DriveUpdater,
-    policy: FoldPolicy,
+    folding: impl Into<Folding<'a>>,
 ) -> Result<DiskChain> {
     let vm = drive.vm();
     if is_there(&hold.dir().join(head)) {
@@ -301,7 +314,7 @@ pub fn take_into(
             owners
         }
     };
-    let (chain, _) = fold_and_index(root, hold, head, owners, policy)?;
+    let (chain, _) = fold_and_index(root, hold, head, owners, folding)?;
     if taking == Taking::Cut {
         Rebase::apply(vm, drive.index(), hold, head)?;
     }

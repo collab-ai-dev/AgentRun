@@ -4,6 +4,7 @@ use agentrun_cow::{CowEngine, EngineOptions};
 
 use super::*;
 use crate::chain::ChainReader;
+use crate::fold::FoldPolicy;
 use crate::testing::{BLOCK, EngineUpdater, node};
 
 fn read_chain(node: &crate::testing::Node, chain: &DiskChain) -> Vec<u8> {
@@ -160,6 +161,54 @@ fn names_in(dir: &Path) -> std::collections::BTreeSet<String> {
     entries
         .map(|entry| name(entry).to_string_lossy().into_owned())
         .collect()
+}
+
+#[test]
+fn a_capture_whose_folds_are_left_stands_on_the_chain_as_it_is() {
+    let node = node(16);
+    let drive = node.drive("one");
+    let mut updater = EngineUpdater::open(&drive);
+    for cut in 0..4u64 {
+        let bytes = [cut as u8 + 1; BLOCK as usize];
+        updater.engine.write(cut * BLOCK, &bytes).unwrap();
+        ensure_parent_index(&drive).unwrap();
+        Cut::run(&drive, &format!("c{cut}.d0.cow"), true, &mut updater).unwrap();
+    }
+    let expected = updater.read_all();
+    let hold = Hold::create(&node.root, "ck", &node.checkpoint("ck")).unwrap();
+    let folding = Folding {
+        policy: FoldPolicy::default(),
+        left: &|| true,
+    };
+    let (taking, head, by) = (Taking::Cut, "ck.d0.cow", &mut updater);
+    let chain = take_into(&node.root, &hold, head, &drive, taking, by, folding).unwrap();
+    assert_eq!(chain.sealed().len(), 5);
+    assert!(crate::index::index_matches(&chain));
+    assert_eq!(read_chain(&node, &chain), expected);
+    let below = DiskChain::from_head(drive.vm().path(), head).unwrap();
+    assert_eq!(below.inodes(), chain.inodes());
+}
+
+#[test]
+fn a_fold_that_a_restore_needs_is_never_left() {
+    let node = node(16);
+    let drive = node.drive("one");
+    let mut updater = EngineUpdater::open(&drive);
+    for cut in 0..LAY_OUT_MOST as u64 {
+        updater.engine.write((cut % 8) * BLOCK, &[7; 4096]).unwrap();
+        ensure_parent_index(&drive).unwrap();
+        Cut::run(&drive, &format!("c{cut}.d0.cow"), true, &mut updater).unwrap();
+    }
+    let expected = updater.read_all();
+    let hold = Hold::create(&node.root, "ck", &node.checkpoint("ck")).unwrap();
+    let folding = Folding {
+        policy: FoldPolicy::STOP,
+        left: &|| true,
+    };
+    let (taking, head, by) = (Taking::Cut, "ck.d0.cow", &mut updater);
+    let chain = take_into(&node.root, &hold, head, &drive, taking, by, folding).unwrap();
+    assert!(chain.sealed().len() <= LAY_OUT_MOST);
+    assert_eq!(read_chain(&node, &chain), expected);
 }
 
 #[test]
