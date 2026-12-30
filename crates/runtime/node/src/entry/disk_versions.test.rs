@@ -807,6 +807,76 @@ pub(crate) fn holds_and_runs(node: &FakeNode) -> (usize, usize) {
         .fold((0, 0), |sum, root| (sum.0 + root.0, sum.1 + root.1))
 }
 
+/// The inode of the index that the data disk of `id` opens the chain below its writer by.
+fn index_inode(node: &FakeNode, id: SandboxId) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let running = node.engine().core.running_disk_of(id, Disk::Data).unwrap();
+    let head = running.drive.chain().unwrap().head().unwrap().name.clone();
+    let index = agentrun_chains::names::index_name(&head);
+    std::fs::metadata(running.drive.vm().path().join(index))
+        .unwrap()
+        .ino()
+}
+
+/// Waits until the thread that a take started has built the index of the data disk of `id`.
+fn wait_for_index(node: &FakeNode, id: SandboxId) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while !index_is_there(node, id, Disk::Data) {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn the_newest_version_starts_with_the_index_of_the_disk_that_runs() {
+    let (_dir, node, source) = running();
+    guest_writes(&node, source, 3, 7);
+    let version = (node.engine().take_disk_version(source, take(mutation()))).unwrap();
+    wait_for_index(&node, source);
+    let clones = [clone_of(&node, version.id), clone_of(&node, version.id)];
+    for clone in clones {
+        assert_eq!(index_inode(&node, clone), index_inode(&node, source));
+        guest_writes(&node, clone, 4, 8);
+        let of_clone = (node.engine().take_disk_version(clone, take(mutation()))).unwrap();
+        assert_eq!(version_reads(&node, &of_clone, 3), 7);
+    }
+}
+
+#[test]
+fn starts_of_one_version_at_once_build_one_index() {
+    let (_dir, node, source) = running();
+    guest_writes(&node, source, 3, 7);
+    let older = (node.engine().take_disk_version(source, take(mutation()))).unwrap();
+    // The disk that runs stands on more files than the older version has.
+    guest_writes(&node, source, 3, 9);
+    node.engine()
+        .take_disk_version(source, take(mutation()))
+        .unwrap();
+    wait_for_index(&node, source);
+    let clones = [sandbox(), sandbox(), sandbox(), sandbox()];
+    let together = std::sync::Barrier::new(clones.len());
+    std::thread::scope(|scope| {
+        for clone in clones {
+            let (engine, request) = (node.engine().clone(), node.boot_request(clone));
+            let (together, older) = (&together, older.id);
+            scope.spawn(move || {
+                together.wait();
+                engine
+                    .create_with_options(request, mounted(vec![from_version(older, 1)]))
+                    .unwrap();
+            });
+        }
+    });
+    let first = index_inode(&node, clones[0]);
+    assert_ne!(first, index_inode(&node, source));
+    for clone in clones {
+        assert_eq!(index_inode(&node, clone), first);
+        guest_writes(&node, clone, 4, 8);
+        let of_clone = (node.engine().take_disk_version(clone, take(mutation()))).unwrap();
+        assert_eq!(version_reads(&node, &of_clone, 3), 7);
+    }
+}
+
 #[test]
 fn clones_of_a_version_write_for_themselves_and_read_on_when_the_source_is_gone() {
     let (_dir, node, source) = running();
@@ -963,6 +1033,47 @@ fn both_disks_of_a_running_guest_stand_on_the_folds_of_their_versions() {
     }
     let page = engine.disk_versions(id, None, 100).unwrap();
     assert_eq!(page.versions.len(), 40);
+}
+
+/// Whether the next cut of `disk` finds the index of the chain below its writer.
+fn index_is_there(node: &FakeNode, id: SandboxId, disk: Disk) -> bool {
+    let running = node.engine().core.running_disk_of(id, disk).unwrap();
+    let vm = running.drive.vm().path();
+    // A fold that is placed meanwhile takes files away under the reader.
+    (running.drive.chain())
+        .and_then(|chain| DiskChain::from_head(vm, &chain.head().unwrap().name))
+        .is_ok_and(|below| agentrun_chains::index::index_fits(&below))
+}
+
+#[test]
+fn a_compaction_leaves_the_next_cut_no_index_to_build() {
+    let (_dir, node, id) = node_with_root(true);
+    let until = Instant::now() + Duration::from_secs(60);
+    for n in 0..14 {
+        for disk in Disk::ALL {
+            guest_writes_to(&node, id, disk, n, 1);
+        }
+        let mut asked = take(mutation());
+        asked.root = true;
+        node.engine().take_disk_version(id, asked).unwrap();
+        // The thread that the take started folds, and builds what a fold took away.
+        for disk in Disk::ALL {
+            while !index_is_there(&node, id, disk) {
+                assert!(Instant::now() < until, "{disk:?} after take {n}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    for disk in Disk::ALL {
+        let folded = || {
+            let running = node.engine().core.running_disk_of(id, disk).unwrap();
+            (running.drive.chain()).is_ok_and(|chain| chain.sealed().len() <= 4)
+        };
+        while !folded() || !index_is_there(&node, id, disk) {
+            assert!(Instant::now() < until, "{disk:?} at the end");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 #[test]

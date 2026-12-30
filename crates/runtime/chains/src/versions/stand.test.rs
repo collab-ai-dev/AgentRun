@@ -1,5 +1,5 @@
 use super::*;
-use crate::capture::ensure_parent_index;
+use crate::capture::{ParentIndex, ensure_parent_index};
 use crate::cut::{BaseSource, Cut};
 use crate::testing::{BLOCK, EngineUpdater, Node, node};
 use crate::versions::counts::count_store;
@@ -104,6 +104,38 @@ fn the_vm_stands_on_the_fold_and_the_old_files_wait_for_the_next_cut() {
     assert!(gone[0].starts_with(node.root.merging()));
     assert_eq!(replaced_bytes(drive.vm()), 0);
     assert_eq!(updater.read_all(), after);
+}
+
+#[test]
+fn the_index_that_a_fold_took_away_is_built_before_the_next_cut_asks_for_it() {
+    let node = node(16);
+    let merging = node.root.merging();
+    let left = || std::fs::read_dir(&merging).unwrap().count();
+    let (drive, mut updater, store, names) = running(&node, 6);
+    ensure_parent_index(&drive).unwrap();
+    // One that fits is left alone.
+    assert!(ParentIndex::stage(&drive, &merging).unwrap().is_none());
+    let head = names[5].clone();
+    let before = updater.read_all();
+    fold(&node, &store, &names, &head, 0, 5);
+    stand_on_store(&drive, &store, &head, &head).unwrap();
+
+    let staged = ParentIndex::stage(&drive, &merging).unwrap().unwrap();
+    assert!(!drive.vm().file(&index_name(&head)).exists());
+    assert!(staged.place(&drive).unwrap());
+    assert_eq!(left(), 0);
+    // The cut finds it, and has nothing to build.
+    assert!(!ensure_parent_index(&drive).unwrap());
+    cut_again(&drive, &mut updater, "c6.d0.cow");
+    assert_eq!(updater.read_all(), before);
+
+    // A cut that comes between the two: the index is of a chain that was.
+    assert!(!drive.vm().file(&index_name("c6.d0.cow")).exists());
+    let staged = ParentIndex::stage(&drive, &merging).unwrap().unwrap();
+    cut_again(&drive, &mut updater, "c7.d0.cow");
+    assert!(!staged.place(&drive).unwrap());
+    assert_eq!(left(), 0);
+    assert_eq!(updater.read_all(), before);
 }
 
 #[test]

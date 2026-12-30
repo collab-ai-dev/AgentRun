@@ -6,6 +6,7 @@
 //! - [`DataExtents`]: the data runs of a file, found with `SEEK_DATA` and `SEEK_HOLE`.
 //! - [`FileMapping`]: the extents of a file (`FS_IOC_FIEMAP`), which tell a written extent from
 //!   an allocated one that was never written.
+//! - [`begin_write_back`]: the start of a file's write-back, which waits for nothing.
 //! - [`ExtentCopy`]: the copy of a file by its data extents through a buffer, never by sharing
 //!   extents.
 //!
@@ -23,9 +24,11 @@ mod extents;
 mod mapping;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod write_back;
 
 pub use copy::{CopyReport, ExtentCopy};
 pub use device::{BlockIdentity, DeviceSize, ExpectedDevice};
 pub use error::{BlockError, Result};
 pub use extents::DataExtents;
 pub use mapping::{Extent, FileMapping};
+pub use write_back::begin_write_back;

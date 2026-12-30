@@ -144,6 +144,15 @@ impl CheckedOut {
         Ok(())
     }
 
+    /// Takes the index of the chain that `head` heads in `dir` for the held one, where it names
+    /// just the held files; answers whether it did. It needs no lock: an index is renamed into
+    /// its place when it is whole, and it names its files by their inodes.
+    pub fn take_index(&mut self, dir: &Path, head: &str) -> bool {
+        self.indexed = self.indexed
+            || (self.hold.chain(&self.head)).is_ok_and(|chain| link_index(dir, head, &chain));
+        self.indexed
+    }
+
     /// Lets the hold go, after the VM has its links or the start failed.
     pub fn release(self) -> Result<()> {
         let released = self.hold.release().context(ChainSnafu {
@@ -198,6 +207,8 @@ pub struct VersionStore {
     /// down: a new process looks at each file once more and finds nothing.
     looked_at: AHashSet<u64>,
     looking_at: Option<(u64, u64)>,
+    /// The turn of the starts that build an index of a version.
+    index_builders: Arc<parking_lot::Mutex<()>>,
     /// Who is told of each change, where anybody is.
     reports: Option<Arc<Reports>>,
 }
@@ -240,6 +251,7 @@ impl VersionStore {
             gone: Vec::new(),
             looked_at: AHashSet::new(),
             looking_at: None,
+            index_builders: Arc::default(),
             reports: None,
         };
         store.rebuild()?;
@@ -860,7 +872,14 @@ impl VersionStore {
         )
     }
 
-    /// Takes the index that a start built in its hold over into the store, where the chain is
+    /// The turn of the starts that build an index of a version, one at a time: starts of one
+    /// version build one index together. It is a lock of its own, which no take waits for; take
+    /// it with the store's lock let go.
+    pub fn index_builders(&self) -> Arc<parking_lot::Mutex<()>> {
+        Arc::clone(&self.index_builders)
+    }
+
+    /// Takes the index that a start has in its hold over into the store, where the chain is
     /// still the files that the index was built for. A fold of any of them meanwhile leaves it
     /// out: the next start builds one.
     pub fn adopt_index(&mut self, held: &CheckedOut) -> Result<bool> {
@@ -1028,21 +1047,8 @@ pub(super) fn hold_chain(
     })?;
     let held = Hold::create(root, &format!("{name}-{operation}"), &owner)
         .and_then(|hold| {
-            let linked = hold.link_chain(dir, head).and_then(|chain| {
-                let index = agentrun_chains::names::index_name(head);
-                let from = dir.join(&index);
-                if !from.exists() {
-                    return Ok(false);
-                }
-                let to = hold.dir().join(&index);
-                agentrun_chains::link_or_copy(&from, &to)?;
-                // The VMM refuses a disk whose index names other files: better none.
-                let fits = agentrun_chains::index::index_fits(&chain);
-                if !fits {
-                    let _ = std::fs::remove_file(&to);
-                }
-                Ok(fits)
-            });
+            // The start makes an index where it finds none here.
+            let linked = (hold.link_chain(dir, head)).map(|chain| link_index(dir, head, &chain));
             match linked {
                 Ok(indexed) => Ok((hold, indexed)),
                 Err(error) => {
@@ -1068,6 +1074,25 @@ pub(super) fn hold_chain(
             Err(error)
         }
     }
+}
+
+/// Links the index of the chain that `head` heads in `from` beside the head of `chain`, where it
+/// names the files of `chain`; answers whether it did.
+fn link_index(from: &Path, head: &str, chain: &DiskChain) -> bool {
+    use agentrun_chains::names::index_name;
+    let Some(own) = chain.head() else {
+        return false;
+    };
+    let to = chain.dir().join(index_name(&own.name));
+    if agentrun_chains::link_or_copy(&from.join(index_name(head)), &to).is_err() {
+        return false;
+    }
+    // The VMM refuses a disk whose index names other files: better none.
+    let fits = agentrun_chains::index::index_fits(chain);
+    if !fits {
+        let _ = std::fs::remove_file(&to);
+    }
+    fits
 }
 
 /// Unlinks what left a store. Call it with no lock held: the last name of a large file takes

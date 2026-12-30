@@ -249,6 +249,24 @@ pub fn write_index(
     inodes: &[u64],
     owners: &Owners,
 ) -> Result<PathBuf> {
+    let staged = stage_index(dir, head, size, inodes, owners)?;
+    let to = dir.join(index_name(head));
+    rename(&staged, &to).inspect_err(|_| {
+        let _ = remove_name(&staged);
+    })?;
+    Ok(to)
+}
+
+/// Writes the index that [`write_index`] writes whole under a temporary name in `dir` and leaves
+/// it there: the caller renames it to its place, in another directory of the same filesystem
+/// where it likes.
+pub(crate) fn stage_index(
+    dir: &Path,
+    head: &str,
+    size: u64,
+    inodes: &[u64],
+    owners: &Owners,
+) -> Result<PathBuf> {
     ensure!(
         inodes.len() == usize::from(owners.count),
         RefusedSnafu {
@@ -256,8 +274,7 @@ pub fn write_index(
         }
     );
     let bytes = ChainIndex::encode(size, inodes, &owners.bytes).context(FormatSnafu)?;
-    let name = index_name(head);
-    let staged = dir.join(temporary_name(&name, "index"));
+    let staged = dir.join(temporary_name(&index_name(head), "index"));
     let result = (|| {
         let file = File::options()
             .write(true)
@@ -281,13 +298,12 @@ pub fn write_index(
         file.write_all_at(&bytes[..header], 0).context(IoSnafu {
             op: "write a chain index header",
             path: &staged,
-        })?;
-        rename(&staged, &dir.join(&name))
+        })
     })();
     if result.is_err() {
         let _ = remove_name(&staged);
     }
-    result.map(|()| dir.join(name))
+    result.map(|()| staged)
 }
 
 /// Writes the 4096-byte pages of `bytes` at `offset` that are not all zero; the others stay

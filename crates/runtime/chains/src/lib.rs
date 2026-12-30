@@ -44,7 +44,9 @@ pub mod versions;
 pub mod writer;
 
 pub use agentrun_block_sys::ExpectedDevice;
-pub use capture::{Capture, Rebase, capture_paused, capture_running, ensure_parent_index};
+pub use capture::{
+    Capture, ParentIndex, Rebase, capture_paused, capture_running, ensure_parent_index,
+};
 pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
 pub use claim::{BOOT_FILE, Claimed, claim_for_boot, remove_discarded};
 pub use content::{ChainContent, Owner, owned_blocks};

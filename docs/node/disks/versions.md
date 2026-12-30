@@ -193,9 +193,12 @@ after the largest record.
 **A start from a version** holds it first. Under the store's lock the version is there, is not over its time,
 has the disk and stands on the base of the start; under the same lock its chain, and its index where it has one,
 are linked into `holds/<version>-<disk>-<operation>/`, whose owner is a small file `merging/start-<operation>`
-of the operation. From there no rule, delete, end time, fold or end of the store takes a file away. An index that
-is missing is built in the hold with no lock and taken over by the store where every file of the chain is still
-the same. An index names the inode of each file of its chain, and a VMM refuses a disk whose index names another:
+of the operation. From there no rule, delete, end time, fold or end of the store takes a file away. A start that
+finds no index waits for its turn among the starts from that store, which is a lock of its own that no take waits
+for. It looks into the store again, since the start before it may have built the one it needs. Then it looks at the
+disk that runs: its writer stands on the files of the newest version, and the index of just these files is linked.
+Only where neither has one is it built in the hold, from the map of every file and with no lock of the store. The
+store takes it over at once where every file of the chain is still the same. An index names the inode of each file of its chain, and a VMM refuses a disk whose index names another:
 so a fold removes the index of every version that stands on its run, also of those whose newest file it leaves
 as it is, and does so before its file takes the name. The next start from such a version builds the index again.
 The hold goes when the new VM has its links; the hold of a process that died goes at the next start.
@@ -251,6 +254,11 @@ is removed at once, the compaction ends, and no version is dropped for room afte
 newest name of the run gets one more name in `merging/` before the rename, so that the rename frees nothing under
 the locks. The placement is refused where the sandbox does not run on the VM that the fold was made for.
 
+**Its write to the disk begins before the locks.** ext4 gives a file its blocks and submits its write inside a rename
+over a file that exists, which for a fold of some hundred MiB takes as long as a cut must not wait. So the writer of
+the fold asks for just that as soon as the file is whole (`EXT4_IOC_ALLOC_DA_BLKS`), while no lock is held. It waits
+for nothing and is no sync, and a filesystem whose renames do not do it is asked for nothing.
+
 **Room.** Before a fold is written its largest size, the data of the files that it joins, is asked of the node's
 maintenance ledger. A fold for depth or for the bound is admitted as every background job is. A fold for garbage
 gives back more than it takes, so it is admitted wherever the filesystem can hold it, also above the level at which
@@ -268,6 +276,9 @@ writer of the next cut looks the names below its parent up again
 touched: the tenant deleted the newest version, or a cut stood and was not recorded. Each file that a name gave
 up keeps one more name in `vms/<vm>/replaced/<head of the newest cut>/<inode>`, so that the node frees its
 blocks after the next cut and not the VMM on the thread that closes it; that space is the sandbox's until then.
+After each turn of a compaction the node builds the index of the writer's parent where the one in its place does not
+fit, in `merging/` and with no lock, and takes the lock of the sandbox for its rename alone. A chain that changed
+meanwhile leaves it out, and the next cut builds the index itself, from every map and under that lock.
 This is done for each disk that keeps versions, the root as the data disk: a disk that is left out goes on over the
 files that it was cut over, and is full after 31 cuts, however short its chain in the store is.
 
@@ -417,9 +428,9 @@ makes an import first ([below](#a-start-where-the-files-are-not)).
 | Before the sandbox has a row: the version is the same tenant's (read from the ID, before any store is opened), its sandbox has a living row, the version is in that store and not past its end time, and the disk has the version's size | `404 disk_version_not_found`; another size is `400` and names the right one |
 | For a root: the sandbox of the version booted the same template with the same identity. Two templates whose writable disk is empty at first stand on one base of holes, so the base alone does not tell them apart | `400` |
 | After the run's VMM process is taken: the checks again, and the base of the disk on this node is the one that the version was cut over | `409` where the base was made again since: the version reads another one |
-| The version is held: its chain and its index are linked into a hold named after the version and the start's operation | The start is unwound |
+| The version is held: its chain and its index are linked into a hold named after the version and the start's operation. A version without an index gets one, and its store keeps it | The start is unwound |
 | The run is placed in the shard of the hold, and has each file, the index and the base by links of its own, with a new writer over the newest file | The run's directory is removed |
-| The hold goes; an index that the start had to build is taken over by the store | Never fails the start |
+| The hold goes | Never fails the start |
 
 A root that begins as a version is held and laid out the same way, over the base that the template's own writable
 root stands on ([roots.md](roots.md)): the version must hold a root, and the base must be of the kind it was cut
@@ -651,12 +662,13 @@ no map for a change of a label, and a process that starts again has the same dig
 
 ## Locks
 
-The order is fixed: the tenant's share of takes, the lane of takes, the sandbox, the store of the source, the store of
-the clone, files. Nobody takes an earlier one while holding a later one.
+The order is fixed: the tenant's share of takes, the lane of takes, the sandbox, the turn for an index of the source,
+the store of the source, the store of the clone, files. Nobody takes an earlier one while holding a later one.
 
 | Held | For | Never for |
 |---|---|---|
 | The tenant's share and a place in the lane of takes | The whole take, also when its caller goes away | — |
-| The lock of the sandbox | The cut and the record; the placement of a fold (names and links) | The guest's write-back, a fold's data, an upload |
+| The lock of the sandbox | The cut and the record; the placement of a fold and of an index (names and links) | The guest's write-back, a fold's data and the start of its write, an upload |
+| The turn for an index | One start that makes the index of a version, from the maps of its files | A take: none asks for it |
 | The lock of the version store | Counts, links, small records | Reading a map of a file |
 | The stop of the vCPUs | Two cuts, where a version has both disks | Anything else |

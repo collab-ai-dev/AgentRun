@@ -1199,7 +1199,7 @@ impl<D: Driver + 'static> Engine<D> {
                 Ok(root) => Ok((root, data)),
                 Err(error) => {
                     if let Some(data) = data {
-                        data.done(false);
+                        data.done();
                     }
                     Err(error)
                 }
@@ -1229,10 +1229,10 @@ impl<D: Driver + 'static> Engine<D> {
                 .lay_out_boot(sandbox, generation, &template, spec, process.id())
         };
         if let Some(origin) = root_origin {
-            origin.done(laid_out.is_ok());
+            origin.done();
         }
         if let Some(origin) = origin {
-            origin.done(laid_out.is_ok());
+            origin.done();
         }
         let laid = match laid_out
             .map_err(|error| Core::<D>::subsystem("start assembly", "lay out a boot", error))

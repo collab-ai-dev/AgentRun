@@ -20,7 +20,7 @@ use agentrun_chains::versions::{
     BaseIdentity, SourceRules, VersionSource, base_identity, release_replaced, replaced_bytes,
     stand_on_store,
 };
-use agentrun_chains::{DeltaRoot, DiskChain, VmDir};
+use agentrun_chains::{DeltaRoot, DiskChain, ParentIndex, VmDir};
 use agentrun_domain::VersionRules;
 use agentrun_error::{BoxError, Disposition, InternalCode};
 use agentrun_identity::{DiskVersionId, OperationId, SandboxId, Uuid};
@@ -455,8 +455,6 @@ fn guest_refusal(disk: &str, error: &GuestError) -> EngineError {
 /// has its links.
 pub(crate) struct HeldOrigin {
     held: crate::versions::CheckedOut,
-    /// The store it is of; none for an import, which has its index already.
-    store: Option<Shared>,
     /// What the chain stands on, where it is not the base that the disk has of its own.
     base: Option<PathBuf>,
 }
@@ -471,15 +469,8 @@ impl HeldOrigin {
         }
     }
 
-    /// Lets the hold go: the run has its links, or the start failed. Where the start built the
-    /// chain's index, the store takes it over first, and the next start finds it.
-    pub(crate) fn done(self, laid: bool) {
-        if laid
-            && let Some(store) = &self.store
-            && let Err(error) = store.lock().adopt_index(&self.held)
-        {
-            tracing::debug!(%error, "the index a start built stays out of its store; the next start builds one");
-        }
+    /// Lets the hold go: the run has its links, or the start failed.
+    pub(crate) fn done(self) {
         if let Err(error) = self.held.release() {
             tracing::warn!(%error, "the hold of a start stays; the sweep of holds takes it");
         }
@@ -690,11 +681,7 @@ impl<D: Driver + 'static> Core<D> {
             bytes: disk.size_bytes,
         });
         match base_under(self, holes.as_ref(), disk.size_bytes, held.hold.dir()) {
-            Ok(base) => Ok(Some(HeldOrigin {
-                held,
-                store: None,
-                base,
-            })),
+            Ok(base) => Ok(Some(HeldOrigin { held, base })),
             Err(error) => {
                 let _ = held.release();
                 Err(error)
@@ -771,18 +758,47 @@ impl<D: Driver + 'static> Core<D> {
                 .check_out(version, disk, &base, &operation.to_string(), now)
                 .map_err(|error| store_error("hold a version for a start", error))?
         };
-        // The index is built with no lock of the store: it reads the maps of every file.
         if !held.indexed
-            && let Err(error) = held.ensure_index()
+            && let Err(error) = self.index_held(&store, version, &mut held)
         {
             let _ = held.release();
             return Err(store_error("build the index of a held version", error));
         }
-        Ok(HeldOrigin {
-            held,
-            store: Some(store),
-            base: None,
-        })
+        Ok(HeldOrigin { held, base: None })
+    }
+
+    /// Gives a held version the index that a VMM opens its chain by, and the store too, so that
+    /// the next start finds it. One start at a time does it, and no take waits for one: the
+    /// lock of the store is held for names alone.
+    fn index_held(
+        &self,
+        store: &Shared,
+        version: DiskVersionId,
+        held: &mut crate::versions::CheckedOut,
+    ) -> crate::versions::error::Result<()> {
+        let builders = store.lock().index_builders();
+        let _turn = builders.lock();
+        // Another start of the version may have built it while this one waited.
+        let dir = store.lock().dir().path().to_path_buf();
+        let head = held.head.clone();
+        if held.take_index(&dir, &head) {
+            return Ok(());
+        }
+        // The writer of the disk that runs stands on the files of the newest version, and their
+        // index is there already.
+        let running = self.running_disk_of(version.sandbox(), held.disk);
+        let taken = running.is_some_and(|running| {
+            let chain = running.drive.chain();
+            let head = chain.as_ref().ok().and_then(|chain| chain.head());
+            head.is_some_and(|head| held.take_index(running.drive.vm().path(), &head.name))
+        });
+        if !taken {
+            held.ensure_index()?;
+        }
+        if let Err(error) = store.lock().adopt_index(held) {
+            tracing::debug!(%version, %error, "the index of a version stays out of its store; the next start makes one");
+        }
+        Ok(())
     }
 }
 
@@ -1938,6 +1954,34 @@ impl<D: Driver + 'static> Placement for UnderVm<'_, D> {
             self.core.ledger.background(dir, &need)
         };
         Some(Box::new(charge.ok()?))
+    }
+
+    fn build_ahead(&self, merging: &Path) {
+        for disk in Disk::ALL {
+            let Some(running) = self.core.running_disk_of(self.sandbox, disk) else {
+                continue;
+            };
+            // It is a help for the next cut, which builds the index where there is none.
+            let index = match ParentIndex::stage(&running.drive, merging) {
+                Ok(Some(index)) => index,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::debug!(sandbox = %self.sandbox, %error, disk = disk.name(), "the index below a running disk is left to its next cut");
+                    continue;
+                }
+            };
+            let guard = self.lock_sandbox();
+            let now = (guard.iter().flat_map(|guard| &guard.disks))
+                .find(|(runs, now)| *runs == disk && now.dir == running.dir);
+            match now {
+                Some((_, now)) => {
+                    if let Err(error) = index.place(&now.drive) {
+                        tracing::debug!(sandbox = %self.sandbox, %error, disk = disk.name(), "the index below a running disk was not placed");
+                    }
+                }
+                None => index.remove(),
+            }
+        }
     }
 
     fn settled(&self, guard: &UnderVmGuard, store: &VersionStore) {

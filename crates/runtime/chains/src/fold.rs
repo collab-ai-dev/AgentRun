@@ -158,6 +158,9 @@ pub fn fold_window(
 /// Folds the deltas of `window` of `chain` (walked in `dir`) into one written apart, at `to`:
 /// nothing in `dir` changes, so a fold of the layers a running VMM maps leaves every name it
 /// was given. [`place_kept_fold`] later puts the fold in place of the deltas it folds.
+///
+/// The fold's write to the disk is begun here, where no lock is held. It is renamed over a file
+/// later, under the locks that a cut waits for, and that rename would begin it otherwise.
 pub fn fold_apart(
     merging: &Path,
     dir: &Path,
@@ -165,7 +168,12 @@ pub fn fold_apart(
     window: FoldWindow,
     to: &Path,
 ) -> Result<Fold> {
-    stage_fold(merging, dir, chain, window)?.place(to)
+    let staged = stage_fold(merging, dir, chain, window)?;
+    // A help and no promise: without it the rename does the same.
+    if let Ok(file) = File::open(&staged.path) {
+        let _ = agentrun_block_sys::begin_write_back(&file);
+    }
+    staged.place(to)
 }
 
 /// A fold written in `merging/`, read-only, not yet named.
@@ -323,25 +331,27 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
     let mut copied = 0;
     let mut runs: Vec<Run> = Vec::new();
     for page in 0..layout.map_pages() {
-        // A page every folded delta inherits whole owns nothing in the fold.
-        if sources.iter().all(|s| s.map.page_is_inherit(page)) {
-            continue;
-        }
         let first = page * MAP_PAGE;
         let end = (first + MAP_PAGE).min(layout.blocks);
+        // Most files of a run own nothing in most pages: only the others are asked for a block.
+        let owning: Vec<(usize, &OwnershipMap)> = (sources.iter().enumerate())
+            .filter(|(_, source)| !source.map.page_is_inherit(page))
+            .map(|(k, source)| (k, &source.map))
+            .collect();
+        // A page every folded delta inherits whole owns nothing in the fold.
+        if owning.is_empty() {
+            continue;
+        }
         // The newest owner of each block, and the runs of data to copy from one source.
         runs.clear();
         let mut run: Option<Run> = None;
         for block in first..=end {
             let owner = (block < end)
                 .then(|| {
-                    sources
-                        .iter()
-                        .enumerate()
-                        .find_map(|(k, s)| match s.map.get(block) {
-                            Some(Ownership::Inherit) | None => None,
-                            Some(ownership) => Some((k, ownership)),
-                        })
+                    owning.iter().find_map(|(k, map)| match map.get(block) {
+                        Some(Ownership::Inherit) | None => None,
+                        Some(ownership) => Some((*k, ownership)),
+                    })
                 })
                 .flatten();
             if let Some((_, ownership)) = owner {

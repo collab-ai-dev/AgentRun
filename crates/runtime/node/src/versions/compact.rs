@@ -57,6 +57,11 @@ pub trait Placement {
     /// of the files that the cut before the newest one replaced.
     fn settled(&self, _guard: &Self::Guard, _store: &VersionStore) {}
 
+    /// A turn is over, and no lock is held: builds what the next cut of the running disks would
+    /// have to build under the sandbox's lock, since a fold took it away. `merging` is the
+    /// directory for files that are not whole yet.
+    fn build_ahead(&self, _merging: &Path) {}
+
     /// The room for a fold of at most `bytes` that is written on the filesystem of `dir`, held
     /// until the answer is dropped. `None` where there is none now. `frees` says that the fold
     /// gives back more than it takes: a full node needs it most.
@@ -185,6 +190,8 @@ pub fn compact_turn<P: Placement>(
     if !done.more {
         settle(store, placement);
     }
+    let merging = store.lock().root().merging();
+    placement.build_ahead(&merging);
     Ok(done)
 }
 
