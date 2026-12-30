@@ -123,6 +123,14 @@ pub enum LayerError {
         location: Location,
     },
 
+    #[snafu(display("a compression thread did not start"))]
+    Threads {
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("an encoder was given {detail}"))]
     Input {
         detail: String,
@@ -153,7 +161,9 @@ impl ErrorExt for LayerError {
             LayerError::SinkFull { .. } => {
                 StatusCode::Public(PublicCode::PublicationFailed.answer())
             }
-            LayerError::Input { .. } => StatusCode::Public(PublicCode::Internal.answer()),
+            LayerError::Threads { .. } | LayerError::Input { .. } => {
+                StatusCode::Public(PublicCode::Internal.answer())
+            }
         }
     }
 

@@ -9,6 +9,7 @@ use crate::buffers::{Decoded, Encoded};
 use crate::crc::{BLOCK_SALT, crc32c_raw};
 use crate::decoded::{CHECKSUMMED, KeptBlocks};
 use crate::error::{Refusal, Result, SinkFullSnafu, SinkSnafu, bad_input, refuse};
+use crate::frames::{FramePool, Frames};
 use crate::lsmt::{le_u32, le_u64};
 use crate::source::{ByteSource, read_at, read_held_at, withdraw_at};
 use snafu::ResultExt;
@@ -931,6 +932,33 @@ pub trait BlockCompressor {
 
     /// Compresses `input` (at most one block) into `output`, replacing its contents.
     fn compress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()>;
+
+    /// Another compressor of the same codec and level, for another thread: it makes the same
+    /// bytes of a block.
+    fn another(&self) -> Result<Self>
+    where
+        Self: Sized;
+}
+
+/// Compresses `block` into `frame` as a file of `block_size` blocks has it, with its CRC32C.
+pub(crate) fn encode_frame<C: BlockCompressor + ?Sized>(
+    compressor: &mut C,
+    block_size: u32,
+    block: &[u8],
+    frame: &mut Vec<u8>,
+) -> Result<()> {
+    compressor.compress(block, frame)?;
+    if frame.len() as u64 + 4 > u64::from(max_frame(block_size)) {
+        if compressor.codec() != CODEC_LZ4 {
+            return bad_input("a block the codec grew past the reader's frame bound");
+        }
+        // A block the codec grew past the reader's bound is stored as LZ4 literals, which
+        // always fit.
+        lz4_literals(block, frame);
+    }
+    let crc = crc32c_raw(BLOCK_SALT, frame);
+    frame.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
 }
 
 /// LZ4 block compression.
@@ -954,6 +982,10 @@ impl BlockCompressor for Lz4Compressor {
         };
         output.truncate(n);
         Ok(())
+    }
+
+    fn another(&self) -> Result<Self> {
+        Ok(*self)
     }
 }
 
@@ -1027,6 +1059,10 @@ impl BlockCompressor for ZstdCompressor {
             Err(error) => bad_input(format!("a block zstd cannot compress: {error}")),
         }
     }
+
+    fn another(&self) -> Result<Self> {
+        ZstdCompressor::new(self.level)
+    }
 }
 
 /// What a finished ZFile is.
@@ -1044,7 +1080,8 @@ pub struct ZFileSummary {
 
 /// Writes a ZFile forward into a sink: header, each block compressed alone with its CRC32C,
 /// jump table, trailer. The bytes written to it are the decoded stream; [`ZFileEncoder::finish`]
-/// ends it.
+/// ends it. The writer's thread compresses, or the threads of a pool do
+/// ([`ZFileEncoder::on_pool`]).
 #[derive(Debug)]
 pub struct ZFileEncoder<W: Write, C: BlockCompressor = Lz4Compressor> {
     sink: W,
@@ -1056,6 +1093,10 @@ pub struct ZFileEncoder<W: Write, C: BlockCompressor = Lz4Compressor> {
     table: Vec<u8>,
     written: u64,
     original: u64,
+    /// The frames on their way through a pool, where one compresses them.
+    frames: Option<Box<Frames>>,
+    /// A frame of a pool failed: the file has a hole where it would be.
+    failed: bool,
 }
 
 impl<W: Write> ZFileEncoder<W, Lz4Compressor> {
@@ -1082,6 +1123,8 @@ impl<W: Write, C: BlockCompressor> ZFileEncoder<W, C> {
             table: Vec::new(),
             written: 0,
             original: 0,
+            frames: None,
+            failed: false,
         };
         let header = encoder.record(FLAG_HEADER | FLAG_DATA | FLAG_DIGEST, 0, 0, 0, 0);
         encoder.emit(&header)?;
@@ -1126,29 +1169,62 @@ impl<W: Write, C: BlockCompressor> ZFileEncoder<W, C> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        if self.table.len() as u64 / 4 >= MAX_BLOCKS {
+        let blocks = match &self.frames {
+            Some(frames) => frames.sent(),
+            None => self.table.len() as u64 / 4,
+        };
+        if blocks >= MAX_BLOCKS {
             return bad_input("a stream of more than 2^24 blocks");
         }
-        let mut frame = std::mem::take(&mut self.frame);
-        self.compressor.compress(&self.pending, &mut frame)?;
-        if frame.len() as u64 + 4 > u64::from(max_frame(self.block_size)) {
-            if self.compressor.codec() != CODEC_LZ4 {
-                self.frame = frame;
-                return bad_input("a block the codec grew past the reader's frame bound");
-            }
-            // A block the codec grew past the reader's bound is stored as LZ4 literals, which
-            // always fit.
-            lz4_literals(&self.pending, &mut frame);
+        if self.failed || self.frames.is_some() {
+            return self.pooled(|encoder, frames| {
+                if frames.is_full() {
+                    encoder.take_frame(frames)?;
+                }
+                frames.send(&mut encoder.pending)
+            });
         }
-        let crc = crc32c_raw(BLOCK_SALT, &frame);
-        frame.extend_from_slice(&crc.to_le_bytes());
-        let length = frame.len() as u32;
-        let outcome = self.emit(&frame);
+        let mut frame = std::mem::take(&mut self.frame);
+        let outcome = encode_frame(
+            &mut self.compressor,
+            self.block_size,
+            &self.pending,
+            &mut frame,
+        )
+        .and_then(|()| self.put_frame(&frame, self.pending.len()));
         self.frame = frame;
         outcome?;
-        self.table.extend_from_slice(&length.to_le_bytes());
-        self.original += self.pending.len() as u64;
         self.pending.clear();
+        Ok(())
+    }
+
+    /// Puts the next frame, of `decoded` bytes, into the file.
+    fn put_frame(&mut self, frame: &[u8], decoded: usize) -> Result<()> {
+        self.emit(frame)?;
+        let length = frame.len() as u32;
+        self.table.extend_from_slice(&length.to_le_bytes());
+        self.original += decoded as u64;
+        Ok(())
+    }
+
+    /// Runs `step` on the frames of the pool. After an error the file is given up: a later frame
+    /// would lie where the missing one belongs.
+    fn pooled(&mut self, step: impl FnOnce(&mut Self, &mut Frames) -> Result<()>) -> Result<()> {
+        let Some(mut frames) = self.frames.take() else {
+            return bad_input("more bytes for a file of which a frame failed");
+        };
+        self.failed = true;
+        step(self, &mut frames)?;
+        self.failed = false;
+        self.frames = Some(frames);
+        Ok(())
+    }
+
+    /// Takes the pool's next frame into the file.
+    fn take_frame(&mut self, frames: &mut Frames) -> Result<()> {
+        let slot = frames.take()?;
+        self.put_frame(&slot.frame, slot.block.len())?;
+        frames.put_back(slot);
         Ok(())
     }
 
@@ -1170,6 +1246,14 @@ impl<W: Write, C: BlockCompressor> ZFileEncoder<W, C> {
     /// file is.
     pub fn finish(mut self) -> Result<(W, ZFileSummary)> {
         self.flush_block()?;
+        if self.failed || self.frames.is_some() {
+            self.pooled(|encoder, frames| {
+                while !frames.is_empty() {
+                    encoder.take_frame(frames)?;
+                }
+                Ok(())
+            })?;
+        }
         if self.table.is_empty() {
             return bad_input("an empty stream: a ZFile holds at least one block");
         }
@@ -1194,6 +1278,22 @@ impl<W: Write, C: BlockCompressor> ZFileEncoder<W, C> {
             block_size: self.block_size,
         };
         Ok((self.sink, summary))
+    }
+}
+
+impl<W: Write, C: BlockCompressor + Send + 'static> ZFileEncoder<W, C> {
+    /// Has the threads of `pool` compress the frames, as many at once as it has threads. The file
+    /// is the same bytes. Of an encoder that was given nothing yet.
+    pub fn on_pool(mut self, pool: &Arc<FramePool>) -> Result<Self> {
+        if !self.table.is_empty() || !self.pending.is_empty() {
+            return bad_input("its compression threads after its first bytes");
+        }
+        self.frames = Some(Box::new(Frames::new(
+            pool,
+            self.block_size,
+            &self.compressor,
+        )?));
+        Ok(self)
     }
 }
 

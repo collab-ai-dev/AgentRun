@@ -44,7 +44,7 @@ its reservation for the measured peak, about 6 GiB at 1,000 guests.
 
 | Process | Bound |
 |---|---|
-| Control | Lanes: reads 16, mutations 64, background 8, and starts one for each CPU of the host, from 32 to 256; placement workers as many as the starts; a blocking budget per term; its thread bound (469 to 917 threads at the defaults) checked at start against the host's limits; 333 resident threads at 240 workers against 108 at 16 (M-287) |
+| Control | Lanes: reads 16, mutations 64, background 8, and starts one for each CPU of the host, from 32 to 256; placement workers as many as the starts; a blocking budget per term; its thread bound (465 to 913 threads at the defaults) checked at start against the host's limits; 333 resident threads at 240 workers against 108 at 16 (M-287) |
 | Control, caches of base files | Data runs: at most 4,096 files × 1,024 runs × 16 bytes, 64 MiB by construction, a few KiB a template in practice; base data pages: at most 1,024 files × 65,536 runs × 16 bytes, 1 GiB by construction (Rule; [node/memory/layers.md](../node/memory/layers.md#data-runs-of-the-base)) |
 | Remote | Its thread bound, checked at start against the host's limits |
 | Network | `network.serving_threads` (16) and its blocking threads |

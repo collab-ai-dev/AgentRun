@@ -23,7 +23,7 @@ use agentrun_origin::{
 };
 use agentrun_publication::journal::StepJournal;
 use agentrun_publication::retry::RetryPolicy;
-use agentrun_publication::runner::Publisher;
+use agentrun_publication::runner::{Publisher, StepLanes};
 use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::{OriginTarget, PublicationOrigin};
 use agentrun_publication::{
@@ -169,6 +169,7 @@ impl Node {
             origin,
             Registry::default(),
             "agentrun-test 1",
+            StepLanes::default(),
         )
     }
 

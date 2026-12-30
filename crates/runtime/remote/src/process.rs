@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backing::{BackingKind, Recovered};
-use crate::bound::{BoundSettings, ThreadBound};
+use crate::bound::{BACKGROUND_BLOCKING, BoundSettings, ThreadBound};
 use crate::channel::server::{ChannelServer, ChannelSettings};
 use crate::clock::{unix_millis, unix_secs};
 use crate::error::{IoSnafu, Result, StartSnafu};
@@ -254,6 +254,7 @@ impl Runtimes {
             })?;
         let background = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(usize::try_from(settings.background_threads.max(1)).unwrap_or(1))
+            .max_blocking_threads(usize::try_from(BACKGROUND_BLOCKING).unwrap_or(1))
             .thread_name("remote-background")
             .on_thread_start(lower_priority)
             .enable_all()

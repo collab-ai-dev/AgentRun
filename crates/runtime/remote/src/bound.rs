@@ -15,7 +15,10 @@ pub const BACKGROUND_CACHE_WRITES: u64 = agentrun_remote_reads::BACKGROUND_CACHE
 pub const BACKGROUND_CACHE_LOOKS: u64 = agentrun_remote_reads::CACHE_LOOKS as u64;
 pub const WHOLE_FILE_FETCHES: u64 = 32;
 pub const RECORD_JOBS: u64 = 32;
-pub const HANDOFF_STEPS: u64 = 4;
+pub const HANDOFF_STEPS: u64 = agentrun_publication::runner::HANDOFF_STEPS as u64;
+/// The background runtime's blocking threads: what the steps of its publications read, write and
+/// compress. Work past them queues.
+pub const BACKGROUND_BLOCKING: u64 = 16;
 /// Blocking threads beyond the sum of the classes.
 pub const BLOCKING_SPARE: u64 = 8;
 /// The block-file pool's threads: one for each of its places, and one for each founding that
@@ -159,7 +162,10 @@ impl ThreadBound {
                 "serving runtime blocking threads",
                 settings.blocking_threads()?,
             ),
-            ("background runtime", settings.background_threads),
+            (
+                "background runtime",
+                settings.background_threads + BACKGROUND_BLOCKING,
+            ),
             ("ring threads, two each", 2 * rings),
             ("device I/O pool", settings.device_io_threads),
             ("device reads' runtime", settings.device_read_threads),
@@ -298,7 +304,7 @@ impl MemoryBound {
             ),
             (
                 "frame pool for a handoff",
-                settings.encode_threads * 64 * KIB * 2,
+                HANDOFF_STEPS * settings.encode_threads * 64 * KIB * 2,
             ),
             ("thread stacks", threads * settings.stack_bytes),
         ];

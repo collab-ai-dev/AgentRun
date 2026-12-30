@@ -68,6 +68,16 @@ impl PublicationStep {
         }
     }
 
+    /// Where the step runs. A handoff's send is the one that goes to its peers alone.
+    pub fn class(&self) -> StepClass {
+        match self {
+            PublicationStep::Encode(order) => order.class,
+            PublicationStep::Send(order) if order.peers_only => StepClass::Handoff,
+            PublicationStep::Send(_) => StepClass::Background,
+            PublicationStep::Round(_) | PublicationStep::Stop(_) => StepClass::Handoff,
+        }
+    }
+
     /// Decodes a step's record and checks its plans.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let step: PublicationStep = serde_json::from_slice(bytes).map_err(|error| {
@@ -625,6 +635,13 @@ impl agentrun_layer_codec::BlockCompressor for AnyCompressor {
         match self {
             AnyCompressor::Lz4(c) => c.compress(input, output),
             AnyCompressor::Zstd(c) => c.compress(input, output),
+        }
+    }
+
+    fn another(&self) -> agentrun_layer_codec::Result<Self> {
+        match self {
+            AnyCompressor::Lz4(c) => c.another().map(AnyCompressor::Lz4),
+            AnyCompressor::Zstd(c) => c.another().map(AnyCompressor::Zstd),
         }
     }
 }

@@ -29,8 +29,13 @@ beneath a generation not held is stored). Each generation beneath is opened (its
 page first reaches it, newest first, and the first that cannot be opened ends the comparison for everything beneath it: opening
 them all at the start would read and hash 256 MiB of bitmaps per encode of a 64 GiB guest at a depth of 64 (computed, not
 measured). A stop never compares: it has no time for it. Measured (M-61): 43 % of the data
-pages an idle 1 GiB guest stored each minute equaled the page beneath, 78 % with DAMON off. An encode compresses on
-`snapshot.encode_threads` (4) threads, what a 512 MiB guest's frames need (a design goal).
+pages an idle 1 GiB guest stored each minute equaled the page beneath, 78 % with DAMON off.
+
+**A handoff's encode compresses on `snapshot.encode_threads` (4) threads**, what a 512 MiB guest's frames need (a design goal): a
+stopped guest waits for it. The process has one set of these threads for the memory frames and the disk layers of every round and
+stop. A writer has at most as many frames given out as there are threads and writes them in their order, so the object is byte for
+byte what one thread writes and has the same name. A frame that fails, or whose codec panics, fails its writer alone. Any other
+encode compresses on the thread it runs on.
 
 A capture whose memory is a Diff **answers before its memory is a chain**. Only a running handoff's held capture after rounds, and a
 pause or fork source of a guest a pager serves, is a Diff ([node/memory/layers.md](../node/memory/layers.md#takeover)); a pause or a

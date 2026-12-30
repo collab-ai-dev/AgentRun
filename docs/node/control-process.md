@@ -57,9 +57,9 @@ that takes a writer from an async body.
 budget, the placement workers (as many as the starts by default), the pool refill
 (`pool.refill_concurrency`, 16, at most 256), the hydration fill waiters (8), the template pulls'
 fan-out to their images (8 × 5), the diagnostics drain (4) and its writer (1), the watch thread, its chore threads (2 death threads, 4 daemon threads), the launch release workers
-(32), the settling workers, the memory frame pool (`snapshot.encode_threads`), the handoff
-publication threads (16), and the threads every process starts: 469 threads with up to 32 CPUs,
-885 with 240 and 917 with 256 or more at the defaults (design goal, not measured). None grows with
+(32), the settling workers, the handoff
+publication threads (16), and the threads every process starts: 465 threads with up to 32 CPUs,
+881 with 240 and 913 with 256 or more at the defaults (design goal, not measured). None grows with
 `max_sandboxes`.
 It refuses to start where `pids.max` of its cgroup or an ancestor, `kernel.pid_max` or
 `kernel.threads-max` allows fewer.

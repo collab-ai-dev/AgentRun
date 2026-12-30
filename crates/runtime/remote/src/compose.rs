@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_layer_codec::FramePool;
 use agentrun_origin::{Origin, OriginClient, OriginConfig};
 use agentrun_publication::journal::StepJournal;
-use agentrun_publication::runner::Publisher;
+use agentrun_publication::runner::{Publisher, StepLanes};
 use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::OriginTarget;
 use agentrun_remote_reads::{Engine, MissingReport, OriginSource, RemoteSource};
@@ -33,7 +34,7 @@ use crate::copies::{CellCalls, CellCopies};
 use crate::documents::DocumentFetches;
 use crate::driver::{DeviceDriver, DevicePlane};
 use crate::durable::{DurableOrigin, PublishPermits};
-use crate::error::{IoSnafu, OriginSnafu, PublicationSnafu, Result};
+use crate::error::{IoSnafu, LayerSnafu, OriginSnafu, PublicationSnafu, Result};
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
 use crate::missing::MissingCopies;
 use crate::peer::{
@@ -78,8 +79,9 @@ pub struct Composition {
     /// The device reads' runtime, where a memory device's reads that must fetch run; none
     /// leaves them on the runtime that composes the process.
     pub device_reads: Option<Handle>,
-    /// The background runtime, where the startup floor follows the origin; none leaves it on
-    /// the runtime that starts the process.
+    /// The background runtime, where the startup floor follows the origin and the publications
+    /// run that no stopped guest waits for; none leaves both on the runtime that starts the
+    /// process.
     pub background: Option<Handle>,
 }
 
@@ -273,6 +275,7 @@ pub async fn compose<P: DevicePlane + 'static>(
     let publications: Option<Arc<dyn PublicationSteps>> = match &origin {
         Some(origin) => {
             let journal = StepJournal::open(&settings.unit.system_dir).context(PublicationSnafu)?;
+            let encode_threads = usize::try_from(settings.bounds.encode_threads).unwrap_or(1);
             let target = OriginTarget::with_permits(
                 origin.clone(),
                 Arc::new(PublishPermits::new(engine.scheduler().clone())),
@@ -286,6 +289,10 @@ pub async fn compose<P: DevicePlane + 'static>(
                     .clone()
                     .map_or_else(CellCopies::none, CellCopies::over),
                 &composition.producer,
+                StepLanes {
+                    background: composition.background.clone(),
+                    frames: Some(FramePool::new(encode_threads).context(LayerSnafu)?),
+                },
             )))
         }
         None => None,

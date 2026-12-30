@@ -20,12 +20,13 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{ChainObject, ObjectName, SizedObject, root_name};
 use agentrun_block_sys::ExtentCopy;
 use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, Uuid};
-use agentrun_layer_codec::ByteSource;
+use agentrun_layer_codec::{ByteSource, FramePool, ZFileEncoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
@@ -35,7 +36,7 @@ use crate::error::{
     TornSnafu, changed,
 };
 use crate::metrics::METRICS;
-use crate::record::LayoutEntry;
+use crate::record::{AnyCompressor, LayoutEntry};
 use crate::stop::Stop;
 
 /// The directory of a store's objects.
@@ -103,6 +104,9 @@ pub struct LaidOut {
 #[derive(Clone, Debug)]
 pub struct PublicationStore {
     root: PathBuf,
+    /// The threads that compress the frames of what is encoded into the store; none leaves each
+    /// frame to who encodes.
+    frames: Option<Arc<FramePool>>,
 }
 
 /// The file name of the record of what `encode` made of `artifact`'s closure.
@@ -115,6 +119,7 @@ impl PublicationStore {
     pub fn open(root: &Path) -> Result<Self> {
         let store = PublicationStore {
             root: root.to_path_buf(),
+            frames: None,
         };
         for dir in [
             store.root.clone(),
@@ -128,6 +133,31 @@ impl PublicationStore {
             })?;
         }
         Ok(store)
+    }
+
+    /// The same store for encodes that a stopped guest waits for: the threads of `frames` compress
+    /// what they write. The objects are the same bytes.
+    #[must_use]
+    pub fn compressing_on(&self, frames: &Arc<FramePool>) -> Self {
+        PublicationStore {
+            root: self.root.clone(),
+            frames: Some(Arc::clone(frames)),
+        }
+    }
+
+    /// A ZFile of `block_size` blocks into `sink`, compressed by `compressor` or, where the store
+    /// has threads for it, by them.
+    pub(crate) fn zfile<W: Write>(
+        &self,
+        sink: W,
+        block_size: u32,
+        compressor: AnyCompressor,
+    ) -> agentrun_layer_codec::Result<ZFileEncoder<W, AnyCompressor>> {
+        let zfile = ZFileEncoder::with_compressor(sink, block_size, compressor, u64::MAX)?;
+        match &self.frames {
+            Some(frames) => zfile.on_pool(frames),
+            None => Ok(zfile),
+        }
     }
 
     /// The store's root.

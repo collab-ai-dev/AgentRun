@@ -25,7 +25,7 @@ use agentrun_cow::file::{check_length, load_sealed_map, read_header};
 use agentrun_identity::{AssignedName, ObjectDigest, TenantId};
 use agentrun_layer_codec::{
     ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, SECTOR, TAR_BLOCK,
-    Window, ZFile, ZFileEncoder, tar_headers, tar_trailer,
+    Window, ZFile, tar_headers, tar_trailer,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -224,7 +224,7 @@ pub(crate) fn write_layer(
     feed: &mut dyn FnMut(&mut dyn RunSink) -> Result<()>,
 ) -> Result<EncodedLayer> {
     let (staged, file) = store.create_staged("layer")?;
-    let outcome = write_staged(&staged, &file, virtual_size, compression, feed);
+    let outcome = write_staged(store, &staged, &file, virtual_size, compression, feed);
     drop(file);
     let written = match outcome {
         Ok(written) => written,
@@ -267,6 +267,7 @@ struct Written {
 }
 
 fn write_staged(
+    store: &PublicationStore,
     staged: &Path,
     file: &File,
     virtual_size: u64,
@@ -297,7 +298,8 @@ fn write_staged(
             let Some(compressor) = compression.compressor()? else {
                 return refused("a compressed layer of no compressor");
             };
-            let zfile = ZFileEncoder::with_compressor(sink, ZFILE_BLOCK, compressor, u64::MAX)
+            let zfile = store
+                .zfile(sink, ZFILE_BLOCK, compressor)
                 .context(LayerSnafu { what })?;
             let mut encoder =
                 LayerEncoder::new(zfile, virtual_size).context(LayerSnafu { what })?;

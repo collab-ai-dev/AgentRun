@@ -160,6 +160,10 @@ impl BlockCompressor for Literals {
         lz4_literals(input, output);
         Ok(())
     }
+
+    fn another(&self) -> agentrun_layer_codec::Result<Self> {
+        Ok(Literals)
+    }
 }
 
 #[test]

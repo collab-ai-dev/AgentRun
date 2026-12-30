@@ -318,6 +318,8 @@ pub struct Registry {
     pub calls: AtomicUsize,
     /// Whether the cell answers no lookup.
     pub unreachable: std::sync::atomic::AtomicBool,
+    /// The name of the thread that asked last.
+    pub asked_on: Mutex<String>,
 }
 
 impl Registry {
@@ -339,6 +341,7 @@ impl CopyRegistry for Registry {
         names: &[ObjectName],
     ) -> Result<Vec<Option<CopyId>>, BoxError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.asked_on.lock() = std::thread::current().name().unwrap_or("").to_owned();
         if self.unreachable.load(Ordering::SeqCst) {
             return Err(BoxError::new(agentrun_origin::OriginError::Timeout {
                 what: "a lookup of present copies",

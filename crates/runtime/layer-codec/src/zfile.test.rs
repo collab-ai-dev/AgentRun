@@ -141,6 +141,10 @@ impl BlockCompressor for Literals {
         lz4_literals(input, output);
         Ok(())
     }
+
+    fn another(&self) -> Result<Self> {
+        Ok(Literals)
+    }
 }
 
 #[test]

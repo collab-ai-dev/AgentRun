@@ -18,7 +18,7 @@ use agentrun_artifact_format::{
 };
 use agentrun_identity::{CopyId, ObjectDigest};
 use agentrun_origin::{DirectoryOrigin, DurableLocation, Origin, PhysicalCopy, ReadBounds};
-use agentrun_publication::runner::Publisher;
+use agentrun_publication::runner::{Publisher, StepLanes};
 use agentrun_publication::target::OriginTarget;
 use agentrun_publication::{
     Compression, CutDisk, DiskBase, DiskPlan, LocalDisk, PublicationOutcome, PublicationStep,
@@ -45,6 +45,7 @@ fn bed() -> Bed {
         Arc::new(OriginTarget::new(origin.clone())),
         Arc::clone(&registry),
         "agentrun-test 1",
+        StepLanes::default(),
     );
     Bed {
         root,

@@ -100,8 +100,8 @@ under a churn of restores (inferred, not reproduced: a later churn showed no sta
 | Record jobs (backings' and devices' records) | The serving runtime's blocking threads | 32 permits |
 | A memory device's page-cache prefault reads | Threads of their own that share the descriptor table and end when idle | `remote.prefault_threads_node` (32) plus 8 |
 | A peer's range, root or document serve | The serving runtime's blocking threads | `remote_block.range_provider.limits.max_requests` (32) |
-| Publication steps other than a handoff's | The background runtime | — |
-| A handoff's encode | The serving runtime | Its own permits, with the handoff frame pool (`snapshot.encode_threads`) |
+| Publication steps other than a handoff's | The background runtime, each compressing on its own thread | 16 blocking threads; a step past them queues |
+| A handoff's steps | The serving runtime's blocking threads, with the handoff frame pool (`snapshot.encode_threads`) | 4 permits of their own, at most 2 of them for rounds, whose guests run: a stop does not wait for the rounds of others |
 
 Past its permits, a read or a write queues as a task and holds no thread. No library starts a runtime
 of its own. No thread count of the process derives from the host's cores (the control ring's kernel workers above are
@@ -109,10 +109,10 @@ the kernel's own bound). **The serving runtime's blocking threads** default to t
 serve, `waiting_read_threads` + 32 guests' cache writes + 16 background cache writes + 4 background cache looks + 32
 whole-file fetches + the peer serves + 32 record jobs + 4 handoff steps, plus 8, and a lower setting is refused: a permit never waits for a thread.
 Peer imports run 2 at once, peer fetches 2. The process's thread bound is the sum of its terms: the serving runtime's
-workers and blocking threads, the background runtime, two threads per ring thread, the device I/O pool, the device reads'
+workers and blocking threads, the background runtime (its workers and 16 blocking threads), two threads per ring thread, the device I/O pool, the device reads'
 runtime, the control-ring thread, the closing thread, the control channel's thread and workers, the refill threads (2 + the
 fewer of the queues and `max_vcpus`), the threads that keep devices started ahead (one for each of the two kinds and one
-that sweeps what gone processes left: 3), the threads that take devices back (64), `snapshot.encode_threads`, and the prefault and block-file threads above: 782 threads at
+that sweeps what gone processes left: 3), the threads that take devices back (64), `snapshot.encode_threads`, and the prefault and block-file threads above: 798 threads at
 the defaults.
 
 **The ring loop.** A queue goes to the ring thread that holds the fewest queues; the first queue of a device builds every ring
@@ -660,7 +660,7 @@ of which a setting bounds:
 | Block device slots | 16,384 reserved descriptors; two for each presented memory device (its read-ahead open and its prefault open) |
 | Prefault buffers | 1 MiB per prefault thread, at most `prefault_threads_node` + 8 |
 | Decoded memory frames | 8 frames of 64 KiB per open compressed generation |
-| Frame pool for a handoff | `snapshot.encode_threads` × 64 KiB × 2 |
+| Frame pool for a handoff | 4 steps × `snapshot.encode_threads` × 64 KiB × 2 |
 | Thread stacks | The thread bound × the stack size |
 
 `operations/metrics.md` names the gauges that report each term, and

@@ -959,15 +959,15 @@ fn encode_generation(
     let mut sink = match input.compression.compressor()? {
         None => DataSink::Raw(BufWriter::with_capacity(1 << 20, file)),
         Some(compressor) => DataSink::Frames(
-            ZFileEncoder::with_compressor(
-                BufWriter::with_capacity(1 << 20, file),
-                FRAME_BYTES as u32,
-                compressor,
-                u64::MAX,
-            )
-            .context(LayerSnafu {
-                what: "a generation's frames",
-            })?,
+            store
+                .zfile(
+                    BufWriter::with_capacity(1 << 20, file),
+                    FRAME_BYTES as u32,
+                    compressor,
+                )
+                .context(LayerSnafu {
+                    what: "a generation's frames",
+                })?,
         ),
     };
     let mut packed = Sha256::new();
