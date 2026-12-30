@@ -91,7 +91,7 @@ written payload blocks. The engine writes the map bytes of a zero's blocks befor
 the file records every owned zero. So a writer's map is its written allocation plus its recorded zeros,
 whether the writer closed or died: **every recorded byte that is not `inherit` loads as `zero`, then every
 written block of the payload becomes `data`**. A reopen rebuilds the map so, and so does a seal of a
-writer no engine holds. A writer's map CRC table is zero; only a seal writes it.
+writer no engine holds; both read only the parts of the map that are no hole. A writer's map CRC table is zero; only a seal writes it.
 
 **Finding the written allocation.** The rebuild walks the payload with `SEEK_DATA` and `SEEK_HOLE`. For
 a writer that allocates ahead ([operations.md](operations.md#allocate-ahead)) it then reads each data

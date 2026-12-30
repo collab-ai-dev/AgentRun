@@ -142,54 +142,9 @@ impl OwnershipMap {
             }
         );
         let start = page as usize * PAGE;
-        self.check_page_bytes(start, bytes)?;
+        check_map_bytes(self.layout.blocks, start as u64, bytes)?;
         self.bytes[start..start + PAGE].copy_from_slice(bytes);
         Ok(())
-    }
-
-    /// Rebuilds a writer's map, whether the writer closed or died: every recorded byte that is
-    /// not `inherit` loads as `zero`, then every written block of the payload becomes `data`.
-    ///
-    /// `recorded` is the writer's map as it lies on disk (`map_len` bytes, holes read as zero);
-    /// `written` holds the block ranges of the payload's written allocation.
-    pub fn rebuild_writer(
-        size: u64,
-        recorded: &[u8],
-        written: impl IntoIterator<Item = Range<u64>>,
-    ) -> Result<Self> {
-        let mut map = Self::new(size)?;
-        ensure!(
-            recorded.len() == map.bytes.len(),
-            LengthSnafu {
-                format: FORMAT,
-                field: "map",
-                expected: map.layout.map_len,
-                actual: recorded.len() as u64,
-            }
-        );
-        for (start, page) in recorded.chunks_exact(PAGE).enumerate() {
-            map.check_page_bytes(start * PAGE, page)?;
-        }
-        for (byte, recorded) in map.bytes.iter_mut().zip(recorded) {
-            if *recorded != 0 {
-                *byte = Ownership::Zero.as_byte();
-            }
-        }
-        for range in written {
-            ensure!(
-                range.start <= range.end && range.end <= map.layout.blocks,
-                ValueSnafu {
-                    format: FORMAT,
-                    field: "payload",
-                    value: range.end,
-                    reason: "a written range ends past the last block",
-                }
-            );
-            // Bounded by `blocks`, which indexes `bytes`.
-            let range = range.start as usize..range.end as usize;
-            map.bytes[range].fill(Ownership::Data.as_byte());
-        }
-        Ok(map)
     }
 
     /// The logical size in bytes.
@@ -296,38 +251,36 @@ impl OwnershipMap {
         let used = layout.map_pages() as usize * 4;
         check_zero(FORMAT, "reserved", &crc_table[used..], used as u64)
     }
+}
 
-    /// Refuses a map byte above 2, and a byte past the last block that is not zero. `start` is
-    /// the page's offset in the map.
-    fn check_page_bytes(&self, start: usize, page: &[u8]) -> Result<()> {
-        let blocks = self.layout.blocks as usize;
-        let owned = blocks.saturating_sub(start).min(page.len());
-        if page[..owned].iter().all(|b| *b <= 2) && page[owned..].iter().all(|b| *b == 0) {
-            return Ok(());
-        }
-        for (i, byte) in page.iter().enumerate() {
-            let block = start + i;
-            let refused = if block < blocks {
-                *byte > 2
-            } else {
-                *byte != 0
-            };
-            ensure!(
-                !refused,
-                ValueSnafu {
-                    format: FORMAT,
-                    field: "map_byte",
-                    value: block as u64,
-                    reason: if block < blocks {
-                        "the map byte of this block is above 2"
-                    } else {
-                        "a map byte past the last block is not zero"
-                    },
-                }
-            );
-        }
-        Ok(())
+/// Refuses a map byte above 2, and a byte past the last of `blocks` blocks that is not zero.
+/// `first` is the block of the first of `bytes`.
+pub(crate) fn check_map_bytes(blocks: u64, first: u64, bytes: &[u8]) -> Result<()> {
+    let owned = blocks.saturating_sub(first).min(bytes.len() as u64) as usize;
+    if bytes[..owned].iter().all(|b| *b <= 2) && bytes[owned..].iter().all(|b| *b == 0) {
+        return Ok(());
     }
+    for (block, byte) in (first..).zip(bytes) {
+        let refused = if block < blocks {
+            *byte > 2
+        } else {
+            *byte != 0
+        };
+        ensure!(
+            !refused,
+            ValueSnafu {
+                format: FORMAT,
+                field: "map_byte",
+                value: block,
+                reason: if block < blocks {
+                    "the map byte of this block is above 2"
+                } else {
+                    "a map byte past the last block is not zero"
+                },
+            }
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

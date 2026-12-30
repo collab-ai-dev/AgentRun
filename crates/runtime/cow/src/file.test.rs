@@ -82,6 +82,91 @@ fn a_writer_map_rebuilds_from_its_allocation_and_recorded_zeros() {
     }
 }
 
+/// What a rebuild tells of the blocks, in the order it tells it.
+fn recovered(path: &Path, header: &DeltaHeader) -> Vec<(Range<u64>, Ownership)> {
+    let (file, io) = open(path);
+    let mut runs = Vec::new();
+    recover_writer(&file, &io, header, &mut |blocks, ownership| {
+        runs.push((blocks, ownership));
+        Ok(())
+    })
+    .unwrap();
+    runs
+}
+
+#[test]
+fn a_rebuild_tells_of_the_changed_blocks_only() {
+    let dir = crate::testkit::extent_dir();
+    let path = dir.path().join("w.cow");
+    let size = 12 * MAP_PAGE * BLOCK;
+    let header = header(size);
+    let file = create_delta(&path, &header).unwrap();
+    assert!(recovered(&path, &header).is_empty());
+    // Zeros in map pages 0 and 9, one run over the end of a page, and data in page 3.
+    file.write_all_at(&[2; 3], HEADER + 5).unwrap();
+    file.write_all_at(&[2; 8], HEADER + 9 * MAP_PAGE - 4)
+        .unwrap();
+    write_block(&file, &header, 3 * MAP_PAGE + 1, 7);
+    let mut runs = recovered(&path, &header);
+    runs.sort_by_key(|(blocks, _)| blocks.start);
+    // The filesystem may cut a run in two at a page of its own.
+    let mut joined: Vec<(Range<u64>, Ownership)> = Vec::new();
+    for (blocks, ownership) in runs {
+        match joined.last_mut() {
+            Some((last, same)) if last.end == blocks.start && *same == ownership => {
+                last.end = blocks.end;
+            }
+            _ => joined.push((blocks, ownership)),
+        }
+    }
+    let data = 3 * MAP_PAGE + 1;
+    assert_eq!(
+        joined,
+        vec![
+            (5..8, Ownership::Zero),
+            (data..data + 1, Ownership::Data),
+            (9 * MAP_PAGE - 4..9 * MAP_PAGE + 4, Ownership::Zero),
+        ]
+    );
+}
+
+#[test]
+fn a_rebuild_refuses_a_map_byte_that_is_no_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    let file = create_delta(&path, &header).unwrap();
+    for (at, byte) in [(4u64, 3u8), (256, 1)] {
+        file.write_all_at(&[byte], HEADER + at).unwrap();
+        let (file, io) = open(&path);
+        let error = rebuild_writer_map(&file, &io, &header).unwrap_err();
+        assert!(
+            matches!(error, crate::EngineError::Format { .. }),
+            "{error:?}"
+        );
+        file.write_all_at(&[0], HEADER + at).unwrap();
+        rebuild_writer_map(&file, &io, &header).unwrap();
+    }
+}
+
+/// Linux only: elsewhere a filesystem may report a hole as data.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_nobody_wrote_to_holds_only_its_header() {
+    let dir = crate::testkit::extent_dir();
+    for (name, write) in [
+        ("map", HEADER + 3),
+        ("payload", header(1 << 30).payload_offset()),
+    ] {
+        let path = dir.path().join(name);
+        let header = header(1 << 30);
+        let file = create_delta(&path, &header).unwrap();
+        assert!(holds_only_its_header(&file, &header).unwrap());
+        file.write_all_at(&[1], write).unwrap();
+        assert!(!holds_only_its_header(&file, &header).unwrap(), "{name}");
+    }
+}
+
 #[test]
 fn a_seal_of_a_writer_no_engine_holds_loads_back_as_its_rebuilt_map() {
     let dir = tempfile::tempdir().unwrap();

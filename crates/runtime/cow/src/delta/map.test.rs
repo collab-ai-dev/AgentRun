@@ -143,44 +143,25 @@ fn a_sparse_reader_loads_only_the_pages_that_hold_data() {
 }
 
 #[test]
-fn a_writer_rebuilds_allocation_first_then_its_recorded_zeros() {
-    let size = 1 << 20;
-    let mut recorded = vec![0u8; 4096];
-    // Blocks 0 and 1 hold recorded zeros; block 1 was written again after its zero.
-    recorded[0] = 2;
-    recorded[1] = 2;
-    // A recorded byte that is not `inherit` loads as `zero`.
-    recorded[9] = 1;
-    let map = OwnershipMap::rebuild_writer(size, &recorded, [1..3, 7..8]).unwrap();
+fn a_map_byte_is_an_ownership_and_zero_past_the_last_block() {
+    let mut bytes = [0u8, 1, 2, 0, 0, 0];
+    check_map_bytes(8, 5, &bytes).unwrap();
+    bytes[3] = 1;
+    // Block 8 is past the last one.
     assert_eq!(
-        map.owned().collect::<Vec<_>>(),
-        vec![
-            (0, Ownership::Zero),
-            (1, Ownership::Data),
-            (2, Ownership::Data),
-            (7, Ownership::Data),
-            (9, Ownership::Zero),
-        ]
-    );
-    assert_eq!(
-        OwnershipMap::rebuild_writer(size, &recorded, std::iter::once(255..257))
-            .unwrap_err()
-            .refused(),
-        "payload"
-    );
-    recorded[4] = 3;
-    assert_eq!(
-        OwnershipMap::rebuild_writer(size, &recorded, [])
-            .unwrap_err()
-            .refused(),
+        check_map_bytes(8, 5, &bytes).unwrap_err().refused(),
         "map_byte"
     );
+    check_map_bytes(9, 5, &bytes).unwrap();
+    bytes[0] = 3;
     assert_eq!(
-        OwnershipMap::rebuild_writer(size, &recorded[..10], [])
-            .unwrap_err()
-            .refused(),
-        "map"
+        check_map_bytes(99, 5, &bytes).unwrap_err().refused(),
+        "map_byte"
     );
+    check_map_bytes(8, 5, &[]).unwrap();
+    // Bytes that begin past the last block.
+    check_map_bytes(8, 80, &[0, 0]).unwrap();
+    assert!(check_map_bytes(8, 80, &[0, 1]).is_err());
 }
 
 #[test]

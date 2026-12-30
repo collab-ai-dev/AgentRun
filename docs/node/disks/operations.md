@@ -63,8 +63,9 @@ page cache; it is 24-40 % slower on mixed I/O at QD1 (M-85).
 
 1. Split the request at block boundaries.
 
-2. For each block, look up the owner: the writer's map, then the chain index of the writer's parent
-(mapped read-only), else the base.
+2. Look up the owner of each run of blocks: the writer's map, then the chain index of the writer's
+parent (mapped read-only), else the base. A map page of 16 MiB in which neither the writer nor a
+sealed delta owns a block is one step; elsewhere owners are compared eight blocks at a time.
 
 3. Read each run from its owner: `data` from the writer's payload; a sealed delta's block from its
 payload; a base's block from the base file or device; `zero` filled with zeros in the guest's
@@ -144,7 +145,9 @@ The worked example is in [format.md](format.md#a-zero-over-older-data).
 
 ## Range concurrency
 
-The engines of one drive's queues share one image and one in-memory map. Before a change starts it
+The engines of one drive's queues share one image and one in-memory map. The map takes 4 KiB for each
+16 MiB of the disk that a change has reached, so its memory, a reopen and a cut follow what the
+writer changed and not the size of its disk. Before a change starts it
 **holds** its blocks in the writer's map. The hold bits live in each block's byte of the live map, in
 memory only: bit 7 holds the block alone, bits 2 to 6 count shared holds, the low two bits are the
 ownership value. An engine orders its own overlapping changes, so a block has at most one shared hold
@@ -267,7 +270,10 @@ when every attached engine has joined; a lone engine that is not the drive's onl
 switch's child word starts as (engines attached, engines attached − 1). Ending an update that sealed clears mutated;
 one that failed keeps it, so the next seal writes again.
 The last engine to join applies the change; a switch seals again if any engine changed the writer
-after the seal.
+after the seal. It opens the child while the queues wait: a child that nobody wrote to is proven
+empty by one `SEEK_DATA` after its header, whatever its size (0.7 ms for the whole switch of a disk of
+1 GiB and 2.3 ms for one of 256 GiB, each with 200 blocks written since the last cut, M-392); one
+that holds anything there is read as a reopen reads it, and refused if it owns a block.
 
 3. The VMM resumes every worker; each leaves the update before its next request, and on Firecracker as it resumes. An
 engine that has not left holds every file of the chain that the drive left open: on a queue that stays idle, a fold of those

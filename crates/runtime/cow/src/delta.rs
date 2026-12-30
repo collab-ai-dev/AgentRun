@@ -17,6 +17,7 @@ mod packing;
 mod reader;
 
 pub use header::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache, RemotePart};
+pub(crate) use map::check_map_bytes;
 pub use map::{Ownership, OwnershipMap};
 pub use packing::{Packing, part_device_name};
 pub use reader::{

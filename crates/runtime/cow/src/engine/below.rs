@@ -130,12 +130,14 @@ impl LazyIndex {
         &self.header
     }
 
-    /// The owner of `block` in the index's chain.
-    pub(crate) fn owner(&self, block: u64) -> Result<Owner> {
+    /// The owner of `block` in the index's chain, and the end of the run of it from there within
+    /// the block's owner page, at most `limit`.
+    pub(crate) fn run(&self, block: u64, limit: u64) -> Result<(Owner, u64)> {
         self.header.check_block(block).context(FormatSnafu)?;
         let page = block / INDEX_PAGE;
+        let limit = limit.min((page + 1) * INDEX_PAGE);
         if !self.header.page_holds_owners(page) {
-            return Ok(Owner::Base);
+            return Ok((Owner::Base, limit));
         }
         let (word, bit) = (&self.checked[(page / 64) as usize], 1u64 << (page % 64));
         if word.load(Ordering::Relaxed) & bit == 0 {
@@ -151,10 +153,14 @@ impl LazyIndex {
             word.fetch_or(bit, Ordering::Relaxed);
         }
         let at = self.header.page_offset(page) + block % INDEX_PAGE;
-        let owner = self.mapping.byte(at).context(IndexSnafu {
-            reason: "an owner lies past the index",
-        })?;
-        self.header.owner_of(block, owner).context(FormatSnafu)
+        let (owner, end) = self
+            .mapping
+            .run(at, at + (limit - block))
+            .context(IndexSnafu {
+                reason: "an owner lies past the index",
+            })?;
+        let owner = self.header.owner_of(block, owner).context(FormatSnafu)?;
+        Ok((owner, block + (end - at)))
     }
 }
 
@@ -183,17 +189,22 @@ impl Below {
         &self.base
     }
 
-    /// Where `block` reads from.
-    pub(crate) fn source(&self, block: u64) -> Result<Source> {
-        let page = (block / INDEX_PAGE) as usize;
-        if let Some(Some(upper)) = self.upper.get(page) {
-            match upper[(block % INDEX_PAGE) as usize] {
+    /// Where `block` reads from, and the end of the run from there that reads from the same place,
+    /// at most `limit`. An owner page that no writer and no index holds is one step. The next block
+    /// may read from the same place at the end of an owner page.
+    pub(crate) fn run(&self, block: u64, limit: u64) -> Result<(Source, u64)> {
+        let mut limit = limit.min((block / INDEX_PAGE + 1) * INDEX_PAGE);
+        if let Some(Some(upper)) = self.upper.get((block / INDEX_PAGE) as usize) {
+            let first = (block % INDEX_PAGE) as usize;
+            let same = same_bytes(&upper[first..first + (limit - block) as usize]);
+            limit = block + same as u64;
+            match upper[first] {
                 0 => {}
-                OWNER_ZERO => return Ok(Source::Zero),
+                OWNER_ZERO => return Ok((Source::Zero, limit)),
                 j => {
                     let at = usize::from(self.shift).checked_sub(usize::from(j));
                     return match at {
-                        Some(at) if at < self.layers.len() => Ok(Source::Layer(at)),
+                        Some(at) if at < self.layers.len() => Ok((Source::Layer(at), limit)),
                         _ => IndexSnafu {
                             reason: "an owner above the index is past the chain",
                         }
@@ -202,23 +213,25 @@ impl Below {
                 }
             }
         }
-        match &self.index {
-            None => Ok(Source::Base),
-            Some(index) => match index.owner(block)? {
-                Owner::Base => Ok(Source::Base),
-                Owner::Zero => Ok(Source::Zero),
-                Owner::Layer(k) => {
-                    let at = usize::from(self.shift) + usize::from(k) - 1;
-                    ensure!(
-                        at < self.layers.len(),
-                        IndexSnafu {
-                            reason: "an owner of the index is past the chain",
-                        }
-                    );
-                    Ok(Source::Layer(at))
-                }
-            },
-        }
+        let Some(index) = &self.index else {
+            return Ok((Source::Base, limit));
+        };
+        let (owner, end) = index.run(block, limit)?;
+        let source = match owner {
+            Owner::Base => Source::Base,
+            Owner::Zero => Source::Zero,
+            Owner::Layer(k) => {
+                let at = usize::from(self.shift) + usize::from(k) - 1;
+                ensure!(
+                    at < self.layers.len(),
+                    IndexSnafu {
+                        reason: "an owner of the index is past the chain",
+                    }
+                );
+                Source::Layer(at)
+            }
+        };
+        Ok((source, end))
     }
 
     /// The view after a switch that seals the writer `sealed` with the live map `map` and
@@ -262,6 +275,24 @@ impl Below {
             base: self.base.clone(),
         })
     }
+}
+
+/// How many of `bytes`, from the first on, equal the first; eight are compared at a time.
+fn same_bytes(bytes: &[u8]) -> usize {
+    let Some(first) = bytes.first() else {
+        return 0;
+    };
+    let whole = [*first; 8];
+    let words = bytes
+        .chunks_exact(8)
+        .take_while(|chunk| **chunk == whole)
+        .count()
+        * 8;
+    words
+        + bytes[words..]
+            .iter()
+            .take_while(|byte| *byte == first)
+            .count()
 }
 
 /// Walks the chain below a writer whose parent is `kind` `name` in `dir`, by the names its

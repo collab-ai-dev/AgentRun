@@ -93,16 +93,87 @@ fn pages_and_their_crcs_follow_the_owned_blocks() {
 }
 
 #[test]
-fn a_map_loads_from_an_ownership_map() {
-    let mut map = OwnershipMap::new(100 * 4096).unwrap();
-    map.set(3, Ownership::Data).unwrap();
-    map.set(99, Ownership::Zero).unwrap();
-    let live = LiveMap::from_map(&map);
-    assert_eq!(live.get(3), Ownership::Data);
-    assert_eq!(live.get(99), Ownership::Zero);
-    assert_eq!(live.get(4), Ownership::Inherit);
-    assert_eq!(live.changed_pages().collect::<Vec<_>>(), vec![0]);
-    assert_eq!(live.to_map(100 * 4096).unwrap(), map);
+fn a_page_takes_memory_with_its_first_change_or_hold() {
+    let map = LiveMap::new(4 * MAP_PAGE);
+    let there = |map: &LiveMap| -> Vec<usize> {
+        (0..map.pages.len())
+            .filter(|page| map.pages[*page].get().is_some())
+            .collect()
+    };
+    assert_eq!(map.get(5), Ownership::Inherit);
+    assert!(map.all_are(0..4 * MAP_PAGE, Ownership::Inherit));
+    assert!(!map.any_is(0..4 * MAP_PAGE, Ownership::Data));
+    let mut page = vec![1u8; MAP_PAGE as usize];
+    map.page_bytes(1, &mut page);
+    assert!(page.iter().all(|b| *b == 0));
+    // A look at a map takes nothing.
+    assert!(there(&map).is_empty());
+    map.set(MAP_PAGE + 5..MAP_PAGE + 6, Ownership::Data);
+    assert_eq!(there(&map), vec![1]);
+    // A hold is no ownership.
+    assert!(map.try_hold(3 * MAP_PAGE - 1..3 * MAP_PAGE + 1, Hold::Alone));
+    assert_eq!(there(&map), vec![1, 2, 3]);
+    map.release(3 * MAP_PAGE - 1..3 * MAP_PAGE + 1, Hold::Alone);
+    assert_eq!(map.owned_pages().collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn a_run_ends_where_the_ownership_changes_or_the_page_ends() {
+    let map = LiveMap::new(3 * MAP_PAGE + 10);
+    // A page nothing owns is one step, whatever the limit within it.
+    assert_eq!(map.run(7, u64::MAX), (Ownership::Inherit, MAP_PAGE));
+    assert_eq!(map.run(7, 100), (Ownership::Inherit, 100));
+    let first = MAP_PAGE;
+    map.set(first + 5..first + 30, Ownership::Data);
+    map.set(first + 30..first + 31, Ownership::Zero);
+    let runs = |from: u64, limit: u64| {
+        let mut at = from;
+        std::iter::from_fn(|| {
+            (at < limit).then(|| {
+                let (ownership, end) = map.run(at, limit);
+                assert!(end > at && end <= limit);
+                at = end;
+                (ownership, end)
+            })
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        runs(0, 3 * MAP_PAGE),
+        vec![
+            (Ownership::Inherit, first),
+            (Ownership::Inherit, first + 5),
+            (Ownership::Data, first + 30),
+            (Ownership::Zero, first + 31),
+            (Ownership::Inherit, 2 * MAP_PAGE),
+            (Ownership::Inherit, 3 * MAP_PAGE),
+        ]
+    );
+    // Every start and every limit of the neighbourhood agree with a look at each block.
+    for start in first..first + 40 {
+        for limit in start + 1..first + 41 {
+            let (ownership, end) = map.run(start, limit);
+            let mut expected = start;
+            while expected < limit && map.get(expected) == map.get(start) {
+                expected += 1;
+            }
+            assert_eq!(
+                (ownership, end),
+                (map.get(start), expected),
+                "{start}..{limit}"
+            );
+        }
+    }
+    // Holds change no run.
+    assert!(map.try_hold(first..first + 12, Hold::Shared));
+    assert_eq!(
+        map.run(first, 2 * MAP_PAGE),
+        (Ownership::Inherit, first + 5)
+    );
+    assert_eq!(
+        map.run(first + 5, 2 * MAP_PAGE),
+        (Ownership::Data, first + 30)
+    );
 }
 
 #[test]
@@ -146,60 +217,4 @@ fn concurrent_alone_holds_never_overlap() {
     }
     // Every hold is released.
     assert!(map.try_hold(0..64, Hold::Alone));
-}
-
-/// The resident KiB of the pages `words` lies on. Linux only: it reads `/proc/self/pagemap`, a
-/// word a page. The mapping's own count in `smaps` would add its neighbours': the kernel joins
-/// adjacent anonymous mappings into one, whoever allocated them.
-#[cfg(target_os = "linux")]
-fn resident_kib_of(words: &[AtomicU64]) -> usize {
-    use std::os::unix::fs::FileExt;
-    const PRESENT: u64 = 1 << 63;
-    let page = rustix::param::page_size();
-    let range = words.as_ptr_range();
-    let (first, end) = (
-        range.start as usize / page,
-        (range.end as usize).div_ceil(page),
-    );
-    let mut entries = vec![0u8; (end - first) * 8];
-    std::fs::File::open("/proc/self/pagemap")
-        .unwrap()
-        .read_exact_at(&mut entries, first as u64 * 8)
-        .unwrap();
-    let present = entries
-        .chunks_exact(8)
-        .filter(|entry| u64::from_ne_bytes((*entry).try_into().unwrap()) & PRESENT != 0)
-        .count();
-    present * page / 1024
-}
-
-/// A drive costs no memory for blocks no one touched: the live map of a 256 GiB disk (64 MiB,
-/// one byte a block) stays unresident until its blocks change. Linux only: it reads the
-/// residency of the map's own pages.
-#[cfg(target_os = "linux")]
-#[test]
-fn an_untouched_live_map_costs_no_resident_memory() {
-    let blocks = (256u64 << 30) / 4096;
-    let map = LiveMap::new(blocks);
-    // Resident memory beside the maps is not theirs. An allocation this large is a mapping of its
-    // own, which the kernel often places beside the last one and joins with it.
-    let mut neighbour = vec![0u8; 40 << 20];
-    neighbour[..4 << 20].fill(1);
-    neighbour[36 << 20..].fill(1);
-    let empty = OwnershipMap::new(256 << 30).unwrap();
-    let opened = LiveMap::from_map(&empty);
-    for live in [&map, &opened] {
-        let resident = resident_kib_of(&live.words);
-        // At most one transparent huge page, which the allocator's own header faults in.
-        assert!(
-            resident <= 2048 + 64,
-            "a map of 64 MiB holds {resident} KiB resident"
-        );
-    }
-    drop(std::hint::black_box(neighbour));
-    // What the blocks changed is counted: a byte a block.
-    map.set(0..4 << 20, Ownership::Data);
-    assert!(resident_kib_of(&map.words) >= 4 << 10);
-    assert_eq!(map.get(5), Ownership::Data);
-    assert_eq!(opened.get(blocks - 1), Ownership::Inherit);
 }

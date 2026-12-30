@@ -460,13 +460,9 @@ impl Job {
     fn read(&mut self, generation: &Generation) -> Result<Step> {
         while !self.left.is_empty() {
             let at = self.left.start;
-            let mut block = at / B;
-            let from = generation.from(block)?;
-            block += 1;
-            while block * B < self.left.end && generation.from(block)? == from {
-                block += 1;
-            }
-            let len = ((block * B).min(self.left.end) - at).min(MAX_OPERATION);
+            let limit = self.left.end.min(at.saturating_add(MAX_OPERATION));
+            let (from, end) = generation.whole_run(at / B, limit.div_ceil(B))?;
+            let len = (end * B).min(limit) - at;
             if from == From::Below(Source::Zero) {
                 // SAFETY: the caller of `enqueue_read` keeps the memory of the segments valid until
                 // the request ended.

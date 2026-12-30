@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
@@ -53,6 +53,38 @@ impl Mapping {
         // so a file somebody wrote to all the same gives another byte and no undefined value.
         let byte = unsafe { &*self.base.as_ptr().add(at).cast::<AtomicU8>() };
         Some(byte.load(Ordering::Relaxed))
+    }
+}
+
+impl Mapping {
+    /// The byte at `at` and the end of the run of it from there, at most `limit`; none past the
+    /// mapping's end. Eight bytes are compared at a time.
+    pub(crate) fn run(&self, at: u64, limit: u64) -> Option<(u8, u64)> {
+        let byte = self.byte(at)?;
+        let whole = u64::from_ne_bytes([byte; 8]);
+        let mut end = at + 1;
+        while end < limit {
+            if end.is_multiple_of(8) && end + 8 <= limit && self.word(end) == Some(whole) {
+                end += 8;
+            } else if self.byte(end) == Some(byte) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        Some((byte, end))
+    }
+
+    /// The eight bytes at `at`, a multiple of 8, or none past the mapping's end.
+    #[allow(unsafe_code)]
+    fn word(&self, at: u64) -> Option<u64> {
+        let at = usize::try_from(at).ok().filter(|at| {
+            at.is_multiple_of(8) && at.checked_add(8).is_some_and(|e| e <= self.len)
+        })?;
+        // SAFETY: the eight bytes are inside the mapping, which starts at a page and so is aligned
+        // at every multiple of 8; it lives as long as `self`. The load is atomic, as in `byte`.
+        let word = unsafe { &*self.base.as_ptr().add(at).cast::<AtomicU64>() };
+        Some(word.load(Ordering::Relaxed))
     }
 }
 

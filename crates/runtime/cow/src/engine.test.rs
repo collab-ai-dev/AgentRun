@@ -548,10 +548,16 @@ fn a_switch_to_a_child_that_breaks_a_rule_is_refused_and_the_writer_stays() {
     bad.write_all_at(&[1; B_LEN], header.payload_offset())
         .unwrap();
     bad.write_all_at(&[1], HEADER).unwrap();
+    // A child whose map records one zero and that holds no payload.
+    create_delta(&fixture.path("bad-zero.cow"), &header)
+        .unwrap()
+        .write_all_at(&[2], HEADER + 5)
+        .unwrap();
     for name in [
         "bad-size.cow",
         "bad-parent.cow",
         "bad-data.cow",
+        "bad-zero.cow",
         "missing.cow",
     ] {
         let error = engine.switch_to(&fixture.path(name)).unwrap_err();
@@ -559,6 +565,23 @@ fn a_switch_to_a_child_that_breaks_a_rule_is_refused_and_the_writer_stays() {
         assert!(!header_of(&fixture.path("drive-0.cow")).sealed, "{name}");
         engine.write(B, &[2; B_LEN]).unwrap();
     }
+}
+
+/// A filesystem whose blocks are larger than the header gives a new file more than the header.
+#[test]
+fn a_switch_takes_a_child_whose_map_was_written_and_owns_nothing() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut engine = fixture.open();
+    engine.write(0, &[1; B_LEN]).unwrap();
+    let child = fixture.child("drive-0.cow", "c1.d0.cow", "drive-0.1.cow", false);
+    File::options()
+        .write(true)
+        .open(&child)
+        .unwrap()
+        .write_all_at(&[0; B_LEN], HEADER)
+        .unwrap();
+    engine.switch_to(&child).unwrap();
+    assert_eq!(read_all(&mut engine)[..B_LEN], [1; B_LEN]);
 }
 
 #[test]

@@ -2,10 +2,13 @@
 //! ownership in the low two bits, and the holds of the changes that run on it above them (bits 2
 //! to 6 count shared holds, bit 7 holds the block alone). It lives in memory only.
 //!
-//! Eight blocks share one atomic word, so a hold or an ownership change of a run of blocks is
-//! one compare-and-swap per eight blocks.
+//! The blocks of one map page (16 MiB of disk) take their 4 KiB when the first change reaches
+//! them, so a map costs what its writer changed and not what its disk could hold: a page that is
+//! not there inherits whole. Eight blocks share one atomic word, so a hold or an ownership change
+//! of a run of blocks is one compare-and-swap per eight blocks.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::delta::{DeltaLayout, MAP_PAGE, Ownership, OwnershipMap, ZERO_MAP_PAGE_CRC};
@@ -17,6 +20,8 @@ const ALONE: u8 = 0b1000_0000;
 /// The most shared holds of one block: one per engine.
 const MAX_SHARED: u8 = SHARED >> 2;
 const LANES: u64 = 8;
+/// The words of one map page.
+const PAGE_WORDS: usize = (MAP_PAGE / LANES) as usize;
 
 /// `byte` in every lane of a word.
 const fn rep(byte: u8) -> u64 {
@@ -36,39 +41,24 @@ pub(crate) enum Hold {
 #[derive(Debug)]
 pub(crate) struct PageBits(Box<[AtomicU64]>);
 
-/// `len` atomic words, zero, from zeroed memory: the allocator hands out pages the kernel fills
-/// on first touch, so a word costs no resident memory until it changes.
-#[allow(unsafe_code)]
-fn zeroed_words(len: usize) -> Box<[AtomicU64]> {
-    const _: () = assert!(
-        std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
-            && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
-    );
-    let words: Box<[u64]> = vec![0u64; len].into_boxed_slice();
-    // SAFETY: `AtomicU64` has the size and bit validity of `u64`, and the assertion above
-    // checks that its alignment is the same on this target, so the allocation of `len` zero
-    // `u64`s is a valid allocation of `len` zero `AtomicU64`s with the same layout, and the
-    // box frees it with that layout.
-    unsafe { Box::from_raw(Box::into_raw(words) as *mut [AtomicU64]) }
-}
-
 impl PageBits {
     fn new(pages: u64) -> Self {
-        PageBits(zeroed_words(pages.div_ceil(64) as usize))
+        PageBits((0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
     }
 
+    /// Whoever sees the bit sees what was stored before it.
     fn set(&self, page: u64) {
         let word = &self.0[(page / 64) as usize];
         let bit = 1u64 << (page % 64);
         if word.load(Ordering::Relaxed) & bit == 0 {
-            word.fetch_or(bit, Ordering::Relaxed);
+            word.fetch_or(bit, Ordering::Release);
         }
     }
 
     pub(crate) fn get(&self, page: u64) -> bool {
         self.0
             .get((page / 64) as usize)
-            .is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 == 1)
+            .is_some_and(|w| w.load(Ordering::Acquire) >> (page % 64) & 1 == 1)
     }
 
     fn clear_all(&self) {
@@ -80,7 +70,7 @@ impl PageBits {
     /// Every set page, in order.
     pub(crate) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
         self.0.iter().enumerate().flat_map(|(i, word)| {
-            let mut bits = word.load(Ordering::Relaxed);
+            let mut bits = word.load(Ordering::Acquire);
             std::iter::from_fn(move || {
                 if bits == 0 {
                     return None;
@@ -93,10 +83,14 @@ impl PageBits {
     }
 }
 
+/// The blocks of one map page.
+type Page = Box<[AtomicU64; PAGE_WORDS]>;
+
 /// The live map of a writer.
 #[derive(Debug)]
 pub(crate) struct LiveMap {
-    words: Box<[AtomicU64]>,
+    /// Per map page, its blocks: none before the first change or hold in it.
+    pages: Box<[OnceLock<Page>]>,
     blocks: u64,
     /// Map pages that hold a block that does not inherit.
     owned: PageBits,
@@ -109,31 +103,31 @@ impl LiveMap {
     pub(crate) fn new(blocks: u64) -> Self {
         let pages = blocks.div_ceil(MAP_PAGE);
         LiveMap {
-            words: zeroed_words(blocks.div_ceil(LANES) as usize),
+            pages: (0..pages).map(|_| OnceLock::new()).collect(),
             blocks,
             owned: PageBits::new(pages),
             changed: PageBits::new(pages),
         }
     }
 
-    /// The live map of a writer opened with `map`; every page that owns a block is marked
-    /// changed, so the next seal writes it from memory.
-    pub(crate) fn from_map(map: &OwnershipMap) -> Self {
-        let live = Self::new(map.blocks());
-        for (word, chunk) in live.words.iter().zip(map.as_bytes().chunks(LANES as usize)) {
-            let mut bytes = [0u8; 8];
-            bytes[..chunk.len()].copy_from_slice(chunk);
-            let value = u64::from_le_bytes(bytes) & rep(OWN);
-            // A word every block of which inherits stays untouched, so unresident.
-            if value != 0 {
-                word.store(value, Ordering::Relaxed);
-            }
-        }
-        for (block, _) in map.owned() {
-            live.owned.set(block / MAP_PAGE);
-            live.changed.set(block / MAP_PAGE);
-        }
-        live
+    /// Word `w` of the map: none where no change and no hold reached its page yet.
+    fn word(&self, w: usize) -> Option<&AtomicU64> {
+        self.pages
+            .get(w / PAGE_WORDS)?
+            .get()
+            .map(|page| &page[w % PAGE_WORDS])
+    }
+
+    /// What word `w` holds.
+    fn load(&self, w: usize) -> u64 {
+        self.word(w).map_or(0, |word| word.load(Ordering::Acquire))
+    }
+
+    /// Word `w` to change, its page there from now on. `w` lies in the map.
+    fn word_to_change(&self, w: usize) -> &AtomicU64 {
+        let page = self.pages[w / PAGE_WORDS]
+            .get_or_init(|| Box::new([const { AtomicU64::new(0) }; PAGE_WORDS]));
+        &page[w % PAGE_WORDS]
     }
 
     /// The number of blocks.
@@ -143,15 +137,37 @@ impl LiveMap {
 
     /// The ownership of `block`; a block past the end inherits.
     pub(crate) fn get(&self, block: u64) -> Ownership {
-        let Some(word) = self.words.get((block / LANES) as usize) else {
-            return Ownership::Inherit;
-        };
-        let byte = (word.load(Ordering::Acquire) >> (8 * (block % LANES))) as u8 & OWN;
-        match byte {
+        let word = self.load((block / LANES) as usize);
+        match (word >> (8 * (block % LANES))) as u8 & OWN {
             1 => Ownership::Data,
             2 => Ownership::Zero,
             _ => Ownership::Inherit,
         }
+    }
+
+    /// The ownership of `block` and the end of the run of it from there, at most `limit`: a page
+    /// that owns nothing is one step, a page that does is compared eight blocks at a time. The
+    /// next block may have the same ownership at the end of a page.
+    pub(crate) fn run(&self, block: u64, limit: u64) -> (Ownership, u64) {
+        let page = block / MAP_PAGE;
+        let limit = limit.min((page + 1) * MAP_PAGE);
+        if !self.page_owned(page) {
+            return (Ownership::Inherit, limit);
+        }
+        let ownership = self.get(block);
+        let whole = rep(ownership.as_byte());
+        let mut end = block + 1;
+        while end < limit {
+            let others = (self.load((end / LANES) as usize) & rep(OWN)) ^ whole;
+            // The lanes before `end` were compared.
+            let others = others >> (8 * (end % LANES));
+            if others != 0 {
+                end += u64::from(others.trailing_zeros()) / 8;
+                break;
+            }
+            end = (end / LANES + 1) * LANES;
+        }
+        (ownership, end.min(limit))
     }
 
     /// Each word of `blocks` with the mask of its lanes in the range.
@@ -177,18 +193,16 @@ impl LiveMap {
 
     /// Whether every block of `blocks` has `ownership`.
     pub(crate) fn all_are(&self, blocks: Range<u64>, ownership: Ownership) -> bool {
-        self.words(blocks).all(|(w, lanes)| {
-            let word = self.words[w].load(Ordering::Acquire);
-            word & rep(OWN) & lanes == rep(ownership.as_byte()) & lanes
-        })
+        self.words(blocks)
+            .all(|(w, lanes)| self.load(w) & rep(OWN) & lanes == rep(ownership.as_byte()) & lanes)
     }
 
     /// Whether any block of `blocks` has `ownership`.
     pub(crate) fn any_is(&self, blocks: Range<u64>, ownership: Ownership) -> bool {
         let want = ownership.as_byte();
         self.words(blocks).any(|(w, lanes)| {
-            let word = self.words[w].load(Ordering::Acquire) & lanes;
-            word.to_le_bytes()
+            (self.load(w) & lanes)
+                .to_le_bytes()
                 .iter()
                 .zip((lanes & rep(OWN)).to_le_bytes())
                 .any(|(byte, mask)| mask != 0 && byte & OWN == want)
@@ -202,7 +216,8 @@ impl LiveMap {
         let mut had_data = false;
         for (w, lanes) in self.words(blocks.clone()) {
             let own = rep(OWN) & lanes;
-            let previous = self.words[w]
+            let previous = self
+                .word_to_change(w)
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     Some((cur & !own) | (value & lanes))
                 })
@@ -230,8 +245,8 @@ impl LiveMap {
     pub(crate) fn try_hold(&self, blocks: Range<u64>, hold: Hold) -> bool {
         let mut taken: Option<Range<u64>> = None;
         for (w, lanes) in self.words(blocks.clone()) {
-            let word = &self.words[w];
-            let ok = word
+            let ok = self
+                .word_to_change(w)
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     let lane_bytes = cur.to_le_bytes();
                     let mask_bytes = lanes.to_le_bytes();
@@ -266,14 +281,12 @@ impl LiveMap {
     /// Releases a hold taken by [`LiveMap::try_hold`].
     pub(crate) fn release(&self, blocks: Range<u64>, hold: Hold) {
         for (w, lanes) in self.words(blocks) {
+            // What is held is there.
+            let Some(word) = self.word(w) else { continue };
             match hold {
-                Hold::Shared => {
-                    self.words[w].fetch_sub(rep(SHARED_ONE) & lanes, Ordering::AcqRel);
-                }
-                Hold::Alone => {
-                    self.words[w].fetch_and(!(rep(ALONE) & lanes), Ordering::AcqRel);
-                }
-            }
+                Hold::Shared => word.fetch_sub(rep(SHARED_ONE) & lanes, Ordering::AcqRel),
+                Hold::Alone => word.fetch_and(!(rep(ALONE) & lanes), Ordering::AcqRel),
+            };
         }
     }
 
@@ -281,12 +294,12 @@ impl LiveMap {
     /// `out`, 4096 bytes.
     pub(crate) fn page_bytes(&self, page: u64, out: &mut [u8]) {
         out.fill(0);
-        let first_word = page * MAP_PAGE / LANES;
-        for (i, chunk) in out.chunks_exact_mut(LANES as usize).enumerate() {
-            if let Some(word) = self.words.get((first_word + i as u64) as usize) {
-                let bytes = (word.load(Ordering::Acquire) & rep(OWN)).to_le_bytes();
-                chunk.copy_from_slice(&bytes);
-            }
+        let Some(words) = self.pages.get(page as usize).and_then(OnceLock::get) else {
+            return;
+        };
+        for (chunk, word) in out.chunks_exact_mut(LANES as usize).zip(words.iter()) {
+            let bytes = (word.load(Ordering::Acquire) & rep(OWN)).to_le_bytes();
+            chunk.copy_from_slice(&bytes);
         }
     }
 

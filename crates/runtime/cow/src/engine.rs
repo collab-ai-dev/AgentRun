@@ -50,8 +50,8 @@ use crate::delta::{
     BLOCK, DeltaHeader, DeltaLayout, FlushPolicy, MAX_LAYERS, Ownership, ParentKind, PayloadCache,
 };
 use crate::file::{
-    check_length, check_writer, clear_stray, lock_exclusive, rebuild_writer_map, unlock,
-    write_map_pages, write_seal_tail, write_unseal,
+    check_length, check_writer, clear_stray, holds_only_its_header, lock_exclusive, recover_writer,
+    unlock, write_map_pages, write_seal_tail, write_unseal,
 };
 
 /// Every request's offset and length are multiples of this.
@@ -175,12 +175,38 @@ enum From {
 }
 
 impl Generation {
+    /// Where `block` reads from.
     fn from(&self, block: u64) -> Result<From> {
-        Ok(match self.map.get(block) {
-            Ownership::Data => From::Writer,
-            Ownership::Zero => From::Below(Source::Zero),
-            Ownership::Inherit => From::Below(self.below.source(block)?),
+        Ok(self.run(block, block + 1)?.0)
+    }
+
+    /// Where `block` reads from, and the end of a run from there that reads from the same place,
+    /// at most `limit`: one step for the rest of a map page of 16 MiB in which nothing above the
+    /// base owns a block.
+    fn run(&self, block: u64, limit: u64) -> Result<(From, u64)> {
+        let (ownership, end) = self.map.run(block, limit);
+        Ok(match ownership {
+            Ownership::Data => (From::Writer, end),
+            Ownership::Zero => (From::Below(Source::Zero), end),
+            Ownership::Inherit => {
+                let (source, end) = self.below.run(block, end)?;
+                (From::Below(source), end)
+            }
         })
+    }
+
+    /// Where `block` reads from, and the end of the whole run from there that reads from the same
+    /// place, at most `limit`.
+    fn whole_run(&self, block: u64, limit: u64) -> Result<(From, u64)> {
+        let (from, mut end) = self.run(block, limit)?;
+        while end < limit {
+            let (next, next_end) = self.run(end, limit)?;
+            if next != from {
+                break;
+            }
+            end = next_end;
+        }
+        Ok((from, end))
     }
 }
 
@@ -237,7 +263,7 @@ impl CowEngine {
         } else {
             Box::new(Positional::default())
         };
-        let (writer, map) = open_writer(drive, &options, None)?;
+        let (writer, map) = open_writer(drive, &options, None, recovered_map)?;
         let header = &writer.header;
         let below = attach_below(
             &writer.dir,
@@ -249,7 +275,7 @@ impl CowEngine {
         let generation = Arc::new(Generation {
             number: 0,
             layout: header.layout(),
-            map: LiveMap::from_map(&map),
+            map,
             writer,
             below,
             sealed: AtomicBool::new(false),
@@ -566,6 +592,7 @@ impl CowEngine {
                 ..options.clone()
             },
             generation.writer.direct.as_ref().map(|(_, align)| *align),
+            new_child_map,
         )?;
         let header = &writer.header;
         ensure!(
@@ -578,12 +605,6 @@ impl CowEngine {
             header.parent_kind == ParentKind::SealedDelta,
             UpdateSnafu {
                 reason: "the child's parent is not a sealed delta",
-            }
-        );
-        ensure!(
-            map.owned().next().is_none(),
-            UpdateSnafu {
-                reason: "the child holds data",
             }
         );
         let parent = writer.dir.join(&header.parent_name);
@@ -636,7 +657,7 @@ impl CowEngine {
         Ok(Generation {
             number,
             layout: header.layout(),
-            map: LiveMap::new(header.layout().blocks),
+            map,
             writer,
             below,
             sealed: AtomicBool::new(false),
@@ -681,14 +702,42 @@ fn seal_generation(generation: &Generation) -> Result<()> {
     Ok(())
 }
 
-/// Opens the writer at `path` (or the symlink to it): its lock, its header, its rebuilt map,
-/// and its direct descriptor where its payload is direct, with the alignment `inherit` names or
-/// else the one the filesystem reports.
+/// What a writer's file says of its blocks, as the live map of its engines. Every page that owns
+/// a block counts as changed, so the next seal writes it from memory.
+fn recovered_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Result<LiveMap> {
+    let map = LiveMap::new(header.layout().blocks);
+    recover_writer(file, io, header, &mut |blocks, ownership| {
+        map.set(blocks, ownership);
+        Ok(())
+    })?;
+    Ok(map)
+}
+
+/// The live map of a child to switch to, which must own nothing. The queues of a guest wait
+/// meanwhile, so a file that nobody wrote to answers by one seek, whatever its size.
+fn new_child_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Result<LiveMap> {
+    if holds_only_its_header(file, header)? {
+        return Ok(LiveMap::new(header.layout().blocks));
+    }
+    let map = recovered_map(file, io, header)?;
+    ensure!(
+        map.owned_pages().next().is_none(),
+        UpdateSnafu {
+            reason: "the child holds data",
+        }
+    );
+    Ok(map)
+}
+
+/// Opens the writer at `path` (or the symlink to it): its lock, its header, its map as
+/// `load_map` makes it, and its direct descriptor where its payload is direct, with the alignment
+/// `inherit` names or else the one the filesystem reports.
 fn open_writer(
     path: &Path,
     options: &EngineOptions,
     inherit: Option<Align>,
-) -> Result<(WriterFile, crate::delta::OwnershipMap)> {
+    load_map: fn(&File, &dyn FileIo, &DeltaHeader) -> Result<LiveMap>,
+) -> Result<(WriterFile, LiveMap)> {
     let path = fs::canonicalize(path).context(PathIoSnafu {
         op: "resolve the drive",
         path,
@@ -722,7 +771,7 @@ fn open_writer(
     );
     check_writer(&header)?;
     check_length(&file, &header)?;
-    let map = rebuild_writer_map(&file, io.as_ref(), &header)?;
+    let map = load_map(&file, io.as_ref(), &header)?;
     let direct = if header.payload_cache == PayloadCache::Direct {
         direct::open(&path, inherit)?
             .map(|(file, align)| (options.factory.wrap(file, FileRole::WriterDirect), align))

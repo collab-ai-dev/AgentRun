@@ -27,3 +27,29 @@ fn a_file_replaced_by_name_stays_as_it_was_mapped() {
     std::fs::rename(&next, &path).unwrap();
     assert_eq!(mapping.byte(100), Some(7));
 }
+
+#[test]
+fn a_run_of_a_mapping_ends_at_another_byte_the_limit_or_the_end() {
+    let mut file = tempfile::tempfile().unwrap();
+    let mut bytes = vec![3u8; 100];
+    bytes[37] = 4;
+    file.write_all(&bytes).unwrap();
+    let mapping = Mapping::of(&file, 100).unwrap();
+    for start in 0..100u64 {
+        for limit in [start + 1, start + 9, 60, 100, 200] {
+            let expected = match start {
+                37 => 38,
+                0..37 => limit.min(37),
+                _ => limit.min(100),
+            };
+            let expected = expected.max(start + 1);
+            let byte = bytes[start as usize];
+            assert_eq!(
+                mapping.run(start, limit),
+                Some((byte, expected)),
+                "{start}..{limit}"
+            );
+        }
+    }
+    assert_eq!(mapping.run(100, 200), None);
+}

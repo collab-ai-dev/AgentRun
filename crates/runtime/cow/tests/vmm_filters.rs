@@ -16,6 +16,7 @@ const AFTER_THE_FILTER: &[(&str, &str)] = &[
     ("munmap", "the same, given back"),
     ("openat", "the child writer a cut opens"),
     ("flock", "the lock of that child"),
+    ("lseek", "the look whether that child holds anything"),
     ("fcntl", "a copy of the child's descriptor"),
     ("close", "the descriptors of the writer a cut leaves"),
     ("futex", "the engine's locks"),

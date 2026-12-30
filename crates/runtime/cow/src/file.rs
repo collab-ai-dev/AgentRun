@@ -9,10 +9,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agentrun_block_sys::{DataExtents, FileMapping};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{ResultExt, ensure};
 
 use crate::delta::{
-    BLOCK, DeltaHeader, DeltaLayout, HEADER, MAP_PAGE, OwnershipMap, PartKind, ZERO_MAP_PAGE_CRC,
+    BLOCK, DeltaHeader, DeltaLayout, HEADER, MAP_PAGE, Ownership, OwnershipMap, PartKind,
+    ZERO_MAP_PAGE_CRC, check_map_bytes,
 };
 use crate::engine::error::{
     BlockSnafu, FileSnafu, FormatSnafu, IoSnafu, LockedSnafu, PathIoSnafu, Result, ShortSnafu,
@@ -23,6 +24,8 @@ use crate::error::{ChecksumSnafu, Format};
 const PAGE: usize = MAP_PAGE as usize;
 /// A sealed map is read at most this many pages after each seek for data.
 const MAP_READ_PAGES: u64 = 16;
+/// A writer's recorded map is read in pieces of at most this many bytes.
+const RECORDED_PIECE: u64 = 256 << 10;
 /// A seal writes at most this many map pages in one write: 1 MiB.
 const SEAL_RUN_PAGES: u64 = 256;
 
@@ -77,25 +80,39 @@ pub fn check_length(file: &File, header: &DeltaHeader) -> Result<()> {
     header.check_file_length(length).context(FormatSnafu)
 }
 
-/// The writer map as it lies on disk: `map_len` bytes, holes read as zero.
-fn read_recorded_map(file: &File, io: &dyn FileIo, layout: &DeltaLayout) -> Result<Vec<u8>> {
-    let len = usize::try_from(layout.map_len).ok().context(FileSnafu {
-        reason: "the map does not fit in memory",
-    })?;
-    let mut recorded = vec![0u8; len];
+/// Gives `mark` every run of blocks whose byte in a writer's map, as it lies on disk, is not
+/// `inherit`, in order. Only the parts of the map that hold data are read: a hole reads as
+/// `inherit`.
+fn recorded_runs(
+    file: &File,
+    io: &dyn FileIo,
+    layout: &DeltaLayout,
+    mark: &mut dyn FnMut(Range<u64>, Ownership) -> Result<()>,
+) -> Result<()> {
     let start = layout.map_offset();
+    let mut bytes = Vec::new();
     for run in DataExtents::new(file, start..start + layout.map_len) {
         let run = run.context(BlockSnafu)?;
-        let from = (run.start - start) as usize;
-        let to = (run.end - start) as usize;
-        read_full(
-            io,
-            &mut recorded[from..to],
-            run.start,
-            "read the writer's map",
-        )?;
+        let mut at = run.start;
+        while at < run.end {
+            let end = run.end.min(at + RECORDED_PIECE);
+            bytes.resize((end - at) as usize, 0);
+            read_full(io, &mut bytes, at, "read the writer's map")?;
+            let mut block = at - start;
+            check_map_bytes(layout.blocks, block, &bytes).context(FormatSnafu)?;
+            for same in bytes.chunk_by(|a, b| a == b) {
+                let next = block + same.len() as u64;
+                if let Some(ownership @ (Ownership::Data | Ownership::Zero)) =
+                    same.first().copied().and_then(Ownership::from_byte)
+                {
+                    mark(block..next, ownership)?;
+                }
+                block = next;
+            }
+            at = end;
+        }
     }
-    Ok(recorded)
+    Ok(())
 }
 
 /// The block ranges of a writer's written allocation: each data run of its payload, less the
@@ -128,21 +145,41 @@ pub fn written_blocks(file: &File, header: &DeltaHeader) -> Result<Vec<Range<u64
 /// and a rebuild takes those bytes as the written allocation.
 pub const RECORDS_DATA: bool = !cfg!(target_os = "linux");
 
-/// Rebuilds a writer's map, whether the writer closed or died: every recorded byte that is not
-/// `inherit` loads as `zero`, then every written block of the payload becomes `data`.
+/// Gives `mark` what a writer's file says of its blocks, whether the writer closed or died:
+/// every recorded byte that is not `inherit` as `zero`, then every written block of the payload
+/// as `data`; what comes later wins. The work follows what the writer changed and not the size of
+/// its disk.
+pub(crate) fn recover_writer(
+    file: &File,
+    io: &dyn FileIo,
+    header: &DeltaHeader,
+    mark: &mut dyn FnMut(Range<u64>, Ownership) -> Result<()>,
+) -> Result<()> {
+    let layout = header.layout();
+    if RECORDS_DATA {
+        // The map's own `data` bytes are the written allocation.
+        return recorded_runs(file, io, &layout, mark);
+    }
+    recorded_runs(file, io, &layout, &mut |blocks, _| {
+        mark(blocks, Ownership::Zero)
+    })?;
+    for blocks in written_blocks(file, header)? {
+        mark(blocks, Ownership::Data)?;
+    }
+    Ok(())
+}
+
+/// Rebuilds a writer's map ([`recover_writer`]).
 pub fn rebuild_writer_map(
     file: &File,
     io: &dyn FileIo,
     header: &DeltaHeader,
 ) -> Result<OwnershipMap> {
-    let layout = header.layout();
-    let recorded = read_recorded_map(file, io, &layout)?;
-    let written = if RECORDS_DATA {
-        recorded_data(&recorded, layout.blocks)
-    } else {
-        written_blocks(file, header)?
-    };
-    OwnershipMap::rebuild_writer(header.size, &recorded, written).context(FormatSnafu)
+    let mut map = OwnershipMap::new(header.size).context(FormatSnafu)?;
+    recover_writer(file, io, header, &mut |blocks, ownership| {
+        map.set_range(blocks, ownership).context(FormatSnafu)
+    })?;
+    Ok(map)
 }
 
 /// Loads the map of a writer whose map its only writer wrote whole, page by page as a seal writes
@@ -160,26 +197,22 @@ pub fn load_written_map(
             reason: "a sealed delta's map loads with its CRCs",
         }
     );
-    let layout = header.layout();
-    let recorded = read_recorded_map(file, io, &layout)?;
-    let data = recorded_data(&recorded, layout.blocks);
-    OwnershipMap::rebuild_writer(header.size, &recorded, data).context(FormatSnafu)
+    let mut map = OwnershipMap::new(header.size).context(FormatSnafu)?;
+    recorded_runs(file, io, &header.layout(), &mut |blocks, ownership| {
+        map.set_range(blocks, ownership).context(FormatSnafu)
+    })?;
+    Ok(map)
 }
 
-/// The runs of blocks whose recorded map byte is `data`.
-fn recorded_data(recorded: &[u8], blocks: u64) -> Vec<Range<u64>> {
-    let mut runs: Vec<Range<u64>> = Vec::new();
-    for (block, byte) in recorded.iter().enumerate().take(blocks as usize) {
-        if *byte != crate::delta::Ownership::Data.as_byte() {
-            continue;
-        }
-        let block = block as u64;
-        match runs.last_mut() {
-            Some(run) if run.end == block => run.end += 1,
-            _ => runs.push(block..block + 1),
-        }
-    }
-    runs
+/// Whether nothing at all was written to the delta `file` after its header: one seek. A file that
+/// answers no may still own nothing, where the filesystem's own blocks are larger than the header
+/// or where it does not seek for data.
+pub(crate) fn holds_only_its_header(file: &File, header: &DeltaHeader) -> Result<bool> {
+    DataExtents::new(file, HEADER..header.file_length())
+        .next()
+        .transpose()
+        .context(BlockSnafu)
+        .map(|run| run.is_none())
 }
 
 /// Loads a sealed delta's complete map, after its exact length: one seek for data to the next
@@ -405,7 +438,7 @@ pub fn unseal_file(file: &File, io: &dyn FileIo) -> Result<DeltaHeader> {
     check_writer(&header)?;
     let map = load_sealed_map(file, io, &header)?;
     clear_stray(file, io, &header.layout(), |block| {
-        map.get(block) == Some(crate::delta::Ownership::Data)
+        map.get(block) == Some(Ownership::Data)
     })?;
     write_unseal(io, &header)
 }
