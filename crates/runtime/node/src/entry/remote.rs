@@ -518,7 +518,7 @@ impl<D: Driver + 'static> Engine<D> {
         // A served closure stands on the remote process's devices: a node that opens no
         // backing restores memory from a file, decoded from the chain into the file the chain
         // stands for, and lays every disk out.
-        let serves = core.assembly.serves_remote();
+        let serves = core.assembly.offers_remote();
         // A chained disk is served where the start allows it and the node serves, laid out
         // where the start allows assembly, and refused before any fetch otherwise.
         let serve_disks = serves && roots.served && remote.served.is_some();

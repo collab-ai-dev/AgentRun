@@ -38,7 +38,7 @@ goes on.
 | Install the sysctl file for the next boot, and a modules file that loads `nf_conntrack` before it is applied (where `/etc/modules-load.d` exists) | The same values after a reboot |
 | Install the modprobe file `options ublk_drv ublks_max=8192` | The ublk device limit ([node/README.md](../node/README.md)); takes effect the next time the module loads |
 | Install a networkd file that leaves the uplink's root end alone (where networkd is installed) | networkd would configure it |
-| Install the udev rule, reload udev, apply it to `/dev/userfaultfd` (the VMMs' group) | For the uplink's root end and each ublk disk, make udev's program list final (no device unit, no NetworkManager, no storage probe or watch) |
+| Install the udev rule, reload udev, apply it to `/dev/userfaultfd` (the VMMs' group) | For the uplink's root end and each ublk disk, make udev's program list final (no device unit, no NetworkManager), and keep each ublk disk from the storage rules' content probe and from the watch that starts it again at each close of a writer. The file sorts before the stock rules that it overrides; `scripts/doctor.sh` warns where the installed file is not this release's |
 | Set KVM's `nx_huge_pages=never` as a module option, **only where the CPU reports that iTLB multihit cannot occur** | Stops KVM building a recovery thread for each VM; on a CPU the erratum reaches it would let a guest take the host down, so it is never shipped as a file |
 
 **Clocks.** The hosts of a cell, nodes and control plane, keep their clocks within 1 s of each other (any NTP client does): a create's deadline is an instant, and `placement.clock_skew_allowance_ms` allows that

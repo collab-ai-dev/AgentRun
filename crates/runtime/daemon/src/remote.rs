@@ -497,8 +497,10 @@ pub fn run(
             let service = Arc::clone(process.service());
             let stop = watchdog.clone();
             tokio::spawn(async move {
-                let alive =
-                    move || u128::from(service.status().unanswered_ms) < SERVING_STALL.as_millis();
+                let alive = move || {
+                    let unanswered_ms = u128::from(service.status().unanswered_ms);
+                    !service.is_lost() && unanswered_ms < SERVING_STALL.as_millis()
+                };
                 manager.feed_watchdog(alive, stop).await;
             })
         };

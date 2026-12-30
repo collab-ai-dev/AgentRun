@@ -69,6 +69,7 @@ struct Beat {
     serving: bool,
     devices: bool,
     unanswered: Duration,
+    room_low: bool,
 }
 
 #[derive(Debug, Default)]
@@ -119,6 +120,7 @@ impl RemoteHealth {
             serving: status.phase == wire::Phase::Serving as i32,
             devices: status.devices.is_some(),
             unanswered: Duration::from_millis(status.unanswered_ms),
+            room_low: status.device_room_low,
         });
         seen.ended = false;
     }
@@ -180,6 +182,12 @@ impl RemoteHealth {
     /// The judgement now.
     pub fn judged(&self) -> (Health, String) {
         self.judge(Instant::now())
+    }
+
+    /// Whether the last beat said that the host holds nearly as many ublk devices as its driver
+    /// allows. A process that is not heard of is judged by its silence.
+    pub fn room_low(&self) -> bool {
+        self.seen.lock().beat.is_some_and(|beat| beat.room_low)
     }
 
     /// Ends the watch thread at its next read.

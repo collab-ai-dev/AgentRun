@@ -91,6 +91,23 @@ fn no_device_is_started_ahead_while_a_start_runs() {
 }
 
 #[test]
+fn starts_ahead_do_not_wait_for_each_other_s_quiet() {
+    const DEVICES: u32 = 48;
+    let node = Node::new();
+    let began = Instant::now();
+    let ahead = open(&node, DEVICES);
+    until("every device is started ahead", || {
+        ahead.ahead.kept(MEMORY) == DEVICES
+    });
+    // A wait after each one would take them 100 ms each.
+    let took = began.elapsed();
+    assert!(took < HOT_LOOK * DEVICES / 2, "{took:?}");
+    // None of them is a guest's start, which stops and refills make way for.
+    assert_eq!(node.turns.last_start(), None);
+    ahead.close();
+}
+
+#[test]
 fn a_take_resizes_a_kept_device_and_the_next_starts_at_that_size() {
     let node = Node::new();
     let ahead = open(&node, 1);
@@ -343,4 +360,20 @@ fn the_settings_keep_a_kind_for_each_count_and_nothing_of_none() {
     pool.memory.low_watermark = 0;
     let settings = AheadSettings::new(&pool, &stock, &caps);
     assert!(settings.kinds.is_empty());
+}
+
+#[test]
+fn no_device_is_started_ahead_out_of_the_room_that_starts_keep() {
+    let node = Node::new();
+    // The host's limit less the eighth of it that a refill leaves to starts.
+    node.kernel.others.store(8192 - 1024, Ordering::Relaxed);
+    let ahead = open(&node, 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ahead.ahead.kept(MEMORY), 0);
+    assert_eq!(node.kernel.count(), 0);
+    node.kernel.others.store(0, Ordering::Relaxed);
+    until("the device is started once the host has room", || {
+        ahead.ahead.kept(MEMORY) == 1
+    });
+    ahead.close();
 }

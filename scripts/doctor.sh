@@ -374,7 +374,11 @@ if [ "${os}" = Linux ]; then
         record PASS networkd "networkd is not installed"
     fi
     if [ -f /etc/udev/rules.d/59-agentrun.rules ]; then
-        record PASS udevd "the node's udev rules are installed"
+        if cmp -s /etc/udev/rules.d/59-agentrun.rules "${root}/deploy/systemd/59-agentrun.rules"; then
+            record PASS udevd "the node's udev rules are installed"
+        else
+            record WARN udevd "/etc/udev/rules.d/59-agentrun.rules is not this release's: udev may probe and watch every ublk disk (agentrund --setup-host)"
+        fi
     else
         record WARN udevd "no /etc/udev/rules.d/59-agentrun.rules: udev probes and watches every ublk disk and uplink (agentrund --setup-host)"
     fi

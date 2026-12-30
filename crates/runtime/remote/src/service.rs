@@ -199,6 +199,12 @@ impl RemoteService {
         self.phase() == Phase::Recovering
     }
 
+    /// Whether the process can do what it is for no longer, whatever it still answers: it starts
+    /// and stops no device any more. A new process can, and takes the devices back.
+    pub fn is_lost(&self) -> bool {
+        self.backings.driver().is_lost()
+    }
+
     /// The process's status, as `Hello` and each beat answer it.
     pub fn status(&self) -> wire::Status {
         let answered = self.answered_at.load(Ordering::Acquire);
@@ -223,7 +229,11 @@ impl RemoteService {
                 Phase::Serving => wire::Phase::Serving,
             } as i32,
             backings: serving as u64,
-            devices: self.backings.driver().device_recovery().map(|d| d as i32),
+            // One that is lost presents no further device.
+            devices: (!self.is_lost())
+                .then(|| self.backings.driver().device_recovery())
+                .flatten()
+                .map(|recovery| recovery as i32),
             unanswered_ms,
             device_room_low: self.backings.driver().device_room_low(),
         }

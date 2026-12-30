@@ -162,6 +162,16 @@ pub trait DevicePlane: Send + Sync + fmt::Debug {
     /// What a device does when its server dies.
     fn recovery(&self) -> DeviceRecovery;
 
+    /// Whether this process can start, stop and take back no device any more: the next one can.
+    fn is_lost(&self) -> bool {
+        false
+    }
+
+    /// Whether the host holds nearly as many devices as its driver allows.
+    fn room_low(&self) -> bool {
+        false
+    }
+
     /// The device stock the plane's starts take from, if it keeps one.
     fn stock(&self) -> Option<Arc<dyn crate::service::StockRelease>> {
         None

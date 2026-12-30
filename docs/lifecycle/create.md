@@ -252,9 +252,9 @@ build owes nothing.
 The failure rows of the boot's steps 11 to 20 apply. The guest's memory pages are fetched in none of these steps: the memory
 source the launch starts serves them.
 
-The answer carries `served_from: snapshot`. A restore plan leaves out the remote memory device while
-the remote process reports the host's ublk devices nearly all taken; a start that needs remote
-memory is then refused `infeasible`, to be placed on another node.
+The answer carries `served_from: snapshot`. While the remote process reports the host's ublk devices
+nearly all taken, a restore that would open one of its backings is refused as retryable (`node_fault`), to be
+placed on another node; one that stands on what the node holds, or may lay out, runs.
 
 ## Warm stock build
 

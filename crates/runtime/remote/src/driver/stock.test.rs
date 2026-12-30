@@ -581,3 +581,29 @@ fn nothing_is_swept_before_the_gone_process_s_devices_are_taken_in_hand() {
     until("the sweep deletes it", || !node.kernel.holds(dead));
     stock.close();
 }
+
+#[test]
+fn a_host_nearly_full_is_told_while_devices_start_and_an_idle_node_counts_nothing() {
+    let node = Node::new();
+    let stock = node.open(node.settings(0));
+    assert!(!stock.room_low());
+    // Nobody starts a device: what other nodes add is not looked at.
+    node.kernel.others.store(8192 - 64, Ordering::Relaxed);
+    let counts = || node.kernel.counts.load(Ordering::Relaxed);
+    let before = counts();
+    std::thread::sleep(ROOM_LOOK * 3 / 2);
+    assert_eq!(counts(), before);
+    drop(node.turns.begin_start());
+    until("a start has the host counted", || stock.room_low());
+    // It is counted on while it is nearly full, though nothing starts.
+    std::thread::sleep(ROOM_LOOK * 2);
+    let low = counts();
+    std::thread::sleep(ROOM_LOOK * 3 / 2);
+    assert!(counts() > low);
+    node.kernel.others.store(8192 - 65, Ordering::Relaxed);
+    until("the host has room again", || !stock.room_low());
+    let idle = counts();
+    std::thread::sleep(ROOM_LOOK * 3 / 2);
+    assert_eq!(counts(), idle);
+    stock.close();
+}

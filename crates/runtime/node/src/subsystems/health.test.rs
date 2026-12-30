@@ -219,3 +219,24 @@ fn the_watch_thread_judges_a_live_process_and_one_that_is_gone() {
     assert_eq!(health.judged().0, Health::Down);
     health.stop();
 }
+
+#[test]
+fn a_host_nearly_out_of_devices_is_told_by_the_last_beat() {
+    let health = RemoteHealth::new();
+    let start = Instant::now();
+    assert!(!health.room_low());
+    health.dialed(start);
+    let low = wire::Status {
+        device_room_low: true,
+        ..serving()
+    };
+    health.beat(start, &low);
+    assert!(health.room_low());
+    // The process is as well as before: what it serves goes on.
+    assert_eq!(health.judge(start).0, Health::Serving);
+    health.beat(start + BEAT, &serving());
+    assert!(!health.room_low());
+    health.beat(start + BEAT * 2, &low);
+    health.ended();
+    assert!(!health.room_low());
+}

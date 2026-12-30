@@ -444,8 +444,8 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         true
     }
 
-    /// Why backings are withdrawn now (the remote process is hung or down); none while they
-    /// are not.
+    /// Why no further backing is opened now: the remote process is hung or down, or the host has
+    /// next to no room for its devices. None while one may be opened.
     fn withdrawn(&self) -> Option<String> {
         None
     }
@@ -683,8 +683,14 @@ impl RemoteBackings {
 
 impl ServedBackings for RemoteBackings {
     fn withdrawn(&self) -> Option<String> {
-        let (judged, reason) = self.channel.health()?.judged();
-        judged.withdrawn().then_some(reason)
+        let health = self.channel.health()?;
+        let (judged, reason) = health.judged();
+        if judged.withdrawn() {
+            return Some(reason);
+        }
+        health
+            .room_low()
+            .then(|| "the host's ublk devices are nearly all taken".to_owned())
     }
 
     fn serves(&self) -> bool {

@@ -129,7 +129,32 @@ impl ServedDevice {
             Arc::new(KernelNodes),
             control,
             clock,
-            turns,
+            Some(turns),
+            rings,
+            caps,
+            info,
+            disk,
+            backend,
+        )
+    }
+
+    /// [`ServedDevice::bring_up_on`] the kernel's nodes, ahead of demand: nobody waits for the
+    /// device, so its start takes no turn, and no stop, refill or further start ahead makes way
+    /// for it.
+    pub fn bring_up_ahead(
+        control: &dyn ControlCommands,
+        clock: &dyn Clock,
+        rings: &RingThreads,
+        caps: &DeviceCapabilities,
+        info: UblkDeviceInfo,
+        disk: DiskShape,
+        backend: Arc<BackendSlot>,
+    ) -> Result<(Self, StartReport), Box<Unmade>> {
+        ServedDevice::bring_up_on(
+            Arc::new(KernelNodes),
+            control,
+            clock,
+            None,
             rings,
             caps,
             info,
@@ -165,14 +190,14 @@ impl ServedDevice {
 
     /// Brings an added device up: publishes its parameters, arms every queue on the ring
     /// threads that hold the fewest queues, then `START_DEV` (asked again after `ENOMEM`) under
-    /// a start's turn, and checks the node devtmpfs made. A failure answers at once, with the
-    /// device where it was opened.
+    /// a start's turn where `turns` are given, and checks the node devtmpfs made. A failure
+    /// answers at once, with the device where it was opened.
     #[allow(clippy::too_many_arguments)]
     pub fn bring_up_on(
         nodes: Arc<dyn DeviceNodes>,
         control: &dyn ControlCommands,
         clock: &dyn Clock,
-        turns: &Arc<DeviceTurns>,
+        turns: Option<&Arc<DeviceTurns>>,
         rings: &RingThreads,
         caps: &DeviceCapabilities,
         info: UblkDeviceInfo,
@@ -181,7 +206,7 @@ impl ServedDevice {
     ) -> Result<(Self, StartReport), Box<Unmade>> {
         disk.validate()?;
         caps.check_serves()?;
-        let _start = turns.begin_start();
+        let _start = turns.map(DeviceTurns::begin_start);
         let began = clock.now();
         control
             .set_params(info.dev_id, &disk.parameters())

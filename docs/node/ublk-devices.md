@@ -138,11 +138,12 @@ deleted and its record is gone. A start that is given an ID whose last owner sti
 
 ## The host's room
 
-A `device-room` thread counts the host's devices once at start, and every second while a device of this
-process starts or the room is low. The room is **low** when the host holds its limit less 64 devices or
-more. Each beat carries it. While it is low, the control process leaves the memory device out of the
-facts its placement offer reads: a restore that reads remote memory is refused as infeasible here and
-retried on another node. The driver's limit is read once, at start.
+A `device-room` thread counts the host's devices every second while a device of this process starts for a
+guest or the room is low; the stock counts them once at start and as its refills add. The room is **low** when the host holds its limit less 64 devices or
+more. Each beat carries it. While it is low, the node offers no served root and no memory device to
+placement, and a start that would open a backing of the remote process is refused at once as retryable
+(`node_fault`), to be placed on another node. One whose memory and disks the node holds, or may lay
+out, runs. A device that nobody waits for is started ahead only where a refill might add one.
 
 ## The driver's capabilities
 
@@ -167,6 +168,14 @@ driven by one `ublk-control` thread; a caller hands its command over and waits. 
 worker of the control thread's io-wq, at most `remote.device_control_workers` (four per CPU). A device
 holds no ring and no descriptor of its own to be commanded through. The control thread keeps the
 credentials of its creator; no ring thread issues a control command.
+
+A caller sees no trouble of the ring that passes. A command the ring has no room for waits in the thread, in order;
+an `io_uring_enter` that the kernel refuses for now (`EAGAIN`, `EBUSY`, `EINTR`) is asked again after the completions
+that are ready were taken, or after 1 ms where none was. Any other error is a **broken ring**: each command in it is
+answered `EPROTO`, since whether it ran is not known, and one new ring carries the commands that follow. Where that one
+breaks too, or none opens, the process can start, stop and take back no device any more. Its devices serve on; its beats
+then say that it presents no device, so no start comes to it, and it feeds its watchdog no longer, so the service manager
+restarts it and the next process takes the devices back.
 
 ## A device's start
 
@@ -338,8 +347,10 @@ when its last member leaves, and the thread starts another.
 
 4. A device is started at 1 GiB until a start of its shape names a size, then at the size its shape last had.
 
-5. One thread for each kind starts one device at a time, and only while no start runs, because a start ahead takes the
-`kernfs` lock a restore's `START_DEV` waits on. It records the device under the device's own mark before anything that
+5. One thread for each kind starts devices, one at a time over both kinds, and only while no guest's start runs or ended
+less than 100 ms ago, because a start ahead takes the `kernfs` lock a restore's `START_DEV` waits on. A start ahead is
+no guest's: the next one follows it at once, and no stop, deletion or refill makes way for it. One that took 100 ms or
+more says that the kernel's locks are taken, and the next rests for as long. The thread records the device under the device's own mark before anything that
 can wait, keeps it, and writes the served shapes when they change. With no shape short it looks again after 1 s; after
 a failed start ahead it waits 10 s.
 

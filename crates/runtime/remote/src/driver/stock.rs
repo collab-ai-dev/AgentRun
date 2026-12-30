@@ -29,9 +29,9 @@ use agentrun_node_config::UblkPoolSettings;
 use agentrun_ublk::{
     BlockFile, CLASS_DIR, ControlCommands, DeviceCapabilities, DeviceMark, DeviceShape,
     DeviceStock, DeviceTurns, DiskIdentity, HeldMarks, HostRoom, KernelNodes, LIMIT_PATH,
-    METRICS as UBLK_METRICS, MayDelete, ObservedDevice, RefillContext, RefillDecision, StockPolicy,
-    StockShape, add_device, count_devices, delete_device, disk_identity, list_devices,
-    quiesce_wait, read_limit,
+    METRICS as UBLK_METRICS, MayDelete, ObservedDevice, RECOUNT_EVERY, RefillContext,
+    RefillDecision, StockPolicy, StockShape, add_device, count_devices, delete_device,
+    disk_identity, list_devices, quiesce_wait, read_limit,
 };
 use agentrun_ublk_sys::UblkDeviceInfo;
 use parking_lot::{Condvar, Mutex};
@@ -47,6 +47,9 @@ pub const STOCK_DIR: &str = "device-stock";
 pub const STOP_WAIT: Duration = Duration::from_secs(1);
 /// How often an idle refill looks again (and falls quiet shapes back to their floors).
 const IDLE_LOOK: Duration = Duration::from_secs(1);
+/// How often the host's devices are counted for the beats while a device starts or the room is
+/// low.
+const ROOM_LOOK: Duration = Duration::from_secs(1);
 /// A refill's failures are logged at most this often.
 const FAILURE_LOG_EVERY: Duration = Duration::from_secs(60);
 /// How often a close looks at its refills ending.
@@ -280,6 +283,8 @@ pub struct PlaneStock {
     state: Mutex<State>,
     /// Wakes the refills (a take, a stop) and the sweep (a stop).
     wake: Condvar,
+    /// Whether the host was nearly full at its last count.
+    low: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -324,6 +329,7 @@ impl PlaneStock {
                 left: BTreeSet::new(),
             }),
             wake: Condvar::new(),
+            low: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         });
         this.take_over();
@@ -344,7 +350,49 @@ impl PlaneStock {
         for shape in shapes {
             this.spawn_refill(shape);
         }
+        this.spawn_room();
         this
+    }
+
+    /// Starts the thread that counts the host's devices while they may run out.
+    fn spawn_room(self: &Arc<Self>) {
+        let stock = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("device-room".to_owned())
+            .spawn(move || {
+                while let Some(stock) = stock.upgrade() {
+                    if stock.stopped_within(ROOM_LOOK) {
+                        return;
+                    }
+                    let turns = &stock.parts.turns;
+                    let last = turns.last_start().map(|at| at.elapsed());
+                    let hot = turns.starting() || last.is_some_and(|since| since < 2 * ROOM_LOOK);
+                    if hot || stock.room_low() {
+                        stock.recount();
+                    }
+                }
+            });
+        match spawned {
+            Ok(thread) => self.threads.lock().push(thread),
+            Err(error) => {
+                tracing::warn!(%error, "no thread counts the host's ublk devices for the beats");
+            }
+        }
+    }
+
+    /// Whether the host held nearly as many devices as its driver allows at its last count: a
+    /// start that adds one may be refused by the driver.
+    pub fn room_low(&self) -> bool {
+        self.low.load(Ordering::Relaxed)
+    }
+
+    /// Whether a device that nobody waits for may be added: the host keeps its reserve for
+    /// starts, as it does beside a refill.
+    pub(super) fn may_add_ahead(&self) -> bool {
+        let counted = self.state.lock().room;
+        let fresh = counted.filter(|(_, at)| at.elapsed() < RECOUNT_EVERY);
+        let room = fresh.map(|(room, _)| room).or_else(|| self.recount());
+        room.is_some_and(|room| room.refill_allowed())
     }
 
     /// A start's device of `shape`: a stocked one, or where none is stocked one added now under
@@ -845,6 +893,14 @@ impl PlaneStock {
             Ok(room) => {
                 UBLK_METRICS.host_room(room.count, room.limit);
                 state.room = Some((room, now));
+                if self.low.swap(room.is_low(), Ordering::Relaxed) != room.is_low() {
+                    tracing::warn!(
+                        count = room.count,
+                        limit = room.limit,
+                        low = room.is_low(),
+                        "the host's room for ublk devices changed"
+                    );
+                }
                 Some(room)
             }
             Err(error) => {

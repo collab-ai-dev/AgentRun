@@ -13,6 +13,10 @@ use crate::wake::eventfd;
 pub const CONTROL_RING_ENTRIES: u32 = 4096;
 
 impl ControlRingOps for ControlRing {
+    fn has_room(&mut self) -> bool {
+        ControlRing::has_room(self)
+    }
+
     fn push(
         &mut self,
         op: u32,
@@ -40,10 +44,11 @@ impl ControlClient<ThreadCall> {
     /// Opens the control ring and starts its thread. `max_workers` bounds the ring's io-wq
     /// workers (`remote.device_control_workers`; none leaves the kernel's bound).
     pub fn spawn(max_workers: Option<u32>) -> Result<Self> {
-        let ring = ControlRing::open(CONTROL_RING_ENTRIES, max_workers).context(IoSnafu {
+        let open = move || ControlRing::open(CONTROL_RING_ENTRIES, max_workers);
+        let ring = open().context(IoSnafu {
             op: "open the ublk control ring",
         })?;
         let wake = Arc::new(eventfd()?);
-        ControlClient::start(ring, Arc::clone(&wake), wake)
+        ControlClient::start(ring, Arc::clone(&wake), wake, open)
     }
 }

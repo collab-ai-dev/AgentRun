@@ -67,11 +67,16 @@ Unmanaged=yes
 /// The udev rules: for the uplink's root end of each node and every ublk disk, udev's program
 /// list is final (no device unit, no NetworkManager, no storage probe or watch, the
 /// device-mapper flag set); `/dev/userfaultfd` belongs to the VMMs' group.
+///
+/// The list's one entry is a built-in that finds nothing on such a device and starts no process:
+/// a list of an empty name has udev log an error for each event. The flag for the persistent
+/// storage rules keeps their content probe, a read of each new disk, from running, and the watch
+/// option is final because a later stock rule sets it again. The file sorts before those rules.
 pub const UDEV_RULES: &str = r#"# Installed by agentrund --setup-host.
 # The uplink's root end of each node on this host: no device unit, no NetworkManager, no program.
-SUBSYSTEM=="net", KERNEL=="av???0000000000", TAG-="systemd", ENV{NM_UNMANAGED}="1", RUN:="", OPTIONS+="nowatch"
+SUBSYSTEM=="net", KERNEL=="av???0000000000", TAG-="systemd", ENV{NM_UNMANAGED}="1", RUN{builtin}:="path_id"
 # Every ublk disk: no device unit, no storage probe or watch, no program.
-SUBSYSTEM=="block", KERNEL=="ublkb[0-9]*", TAG-="systemd", ENV{SYSTEMD_READY}="0", ENV{UDISKS_IGNORE}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1", RUN:="", OPTIONS+="nowatch"
+SUBSYSTEM=="block", KERNEL=="ublkb[0-9]*", TAG-="systemd", ENV{SYSTEMD_READY}="0", ENV{UDISKS_IGNORE}="1", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1", RUN{builtin}:="path_id", OPTIONS:="nowatch"
 # The VMMs open userfaultfd through their group.
 KERNEL=="userfaultfd", GROUP="agentrun-vmm", MODE="0660"
 "#;

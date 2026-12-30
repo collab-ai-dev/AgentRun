@@ -277,6 +277,11 @@ pub trait BackingDriver: Send + Sync + fmt::Debug {
     fn device_room_low(&self) -> bool {
         false
     }
+
+    /// Whether this process can start, stop and take back no device any more: the next one can.
+    fn is_lost(&self) -> bool {
+        false
+    }
 }
 
 /// A driver that serves nothing: every open is refused as unsupported (a host whose kernel

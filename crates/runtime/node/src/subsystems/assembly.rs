@@ -534,8 +534,15 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
-    /// Why the remote process's backings are withdrawn now (it is hung or down); none while
-    /// they are not, or where the assembly serves nothing remote.
+    /// Whether a further start may stand on the remote process's devices now: it serves, and the
+    /// host has room for its devices.
+    fn offers_remote(&self) -> bool {
+        self.serves_remote() && self.remote_withdrawn().is_none()
+    }
+
+    /// Why no start opens a backing of the remote process now (it is hung or down, or the host
+    /// has next to no room for its devices); none while one may, or where the assembly serves
+    /// nothing remote.
     fn remote_withdrawn(&self) -> Option<String> {
         None
     }

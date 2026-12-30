@@ -114,7 +114,7 @@ impl<D: Driver + 'static> Shared<D> {
     pub(crate) async fn inventory(&self) -> Result<facts::NodeInventory> {
         // A node that states nothing the remote process serves never asks it.
         let serves = if crate::facts::inventory::states_remote(&self.settings) {
-            self.run(LaneKind::Reads, |engine| Ok(engine.serves_remote()))
+            self.run(LaneKind::Reads, |engine| Ok(engine.offers_remote()))
                 .await?
         } else {
             true

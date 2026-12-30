@@ -19,6 +19,7 @@ arc-swap.workspace = true
 parking_lot.workspace = true
 rustix.workspace = true
 snafu.workspace = true
+tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["event", "thread"] }

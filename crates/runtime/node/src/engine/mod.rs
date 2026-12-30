@@ -899,11 +899,11 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.with_book(f)
     }
 
-    /// Whether the node serves published closures from the remote process's devices now: a
-    /// served root and device memory are offered only while it does. The answer may ask the
-    /// remote process, so it blocks for at most that exchange.
-    pub fn serves_remote(&self) -> bool {
-        self.core.assembly.serves_remote()
+    /// Whether the node starts sandboxes over the remote process's devices now: a served root
+    /// and device memory are offered only while it serves and the host has room for devices. The
+    /// answer may ask the remote process, so it blocks for at most that exchange.
+    pub fn offers_remote(&self) -> bool {
+        self.core.assembly.offers_remote()
     }
 
     /// The launches the launch ledger holds.

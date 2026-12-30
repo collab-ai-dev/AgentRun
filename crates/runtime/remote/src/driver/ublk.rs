@@ -247,6 +247,10 @@ impl AddedPlane for UblkPlane {
             DeviceRecovery::FailIo
         }
     }
+
+    fn is_lost(&self) -> bool {
+        self.control.is_lost()
+    }
 }
 
 impl AheadPlane for UblkPlane {
@@ -263,10 +267,9 @@ impl AheadPlane for UblkPlane {
             read_only: true,
             discard: false,
         };
-        let (device, report) = ServedDevice::bring_up(
+        let (device, report) = ServedDevice::bring_up_ahead(
             self.control.as_ref(),
             &SystemClock,
-            &self.turns,
             &self.rings,
             &self.caps,
             info,

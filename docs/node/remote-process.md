@@ -640,7 +640,8 @@ The control process watches the remote process over a health connection (`Watch`
 the watch reads its connection's end. The process is **hung** after 10 missed beats (5 s), or when its shared state
 leaves a probe unanswered for 5 s; a silent process is not taken for down before that, which would withdraw the node's
 facts and end every fact stream twice over. The client redials after 100 ms, doubling to 1 s. The process feeds its own
-service-manager watchdog from a probe every 1 s and starves it after 8 s of a serving stall. At a stop it gives fetches
+service-manager watchdog from a probe every 1 s and starves it after 8 s of a serving stall, or once no ring carries its
+device commands ([ublk-devices.md](ublk-devices.md#control-commands)). At a stop it gives fetches
 2 s and the device stock 1 s.
 
 ## Metrics

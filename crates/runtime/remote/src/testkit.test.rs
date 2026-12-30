@@ -789,6 +789,9 @@ pub(crate) mod stock {
         pub(crate) reuses_ids: AtomicBool,
         pub(crate) adds: AtomicU32,
         pub(crate) fail_adds: AtomicBool,
+        /// The host's devices of other nodes, and how often the host's devices were counted.
+        pub(crate) others: AtomicU32,
+        pub(crate) counts: AtomicU32,
         /// The disks whose server fails them.
         pub(crate) broken: Mutex<BTreeSet<u64>>,
         /// The disks whose recovery began and did not end.
@@ -1006,9 +1009,11 @@ pub(crate) mod stock {
             Duration::from_secs(1)
         }
         fn room(&self) -> agentrun_ublk::Result<HostRoom> {
+            self.counts.fetch_add(1, Ordering::Relaxed);
+            let own = u32::try_from(self.count()).unwrap_or(u32::MAX);
             Ok(HostRoom {
                 limit: 8192,
-                count: u32::try_from(self.count()).unwrap_or(u32::MAX),
+                count: own.saturating_add(self.others.load(Ordering::Relaxed)),
             })
         }
     }
@@ -1172,7 +1177,6 @@ pub(crate) mod stock {
             _shape: DeviceShape,
             size: u64,
         ) -> std::result::Result<Box<dyn FencedDevice>, Box<Unserved>> {
-            let _start = self.turns.begin_start();
             let device = self.start(info.dev_id, size)?;
             Ok(Box::new(Fenced { device, size }))
         }

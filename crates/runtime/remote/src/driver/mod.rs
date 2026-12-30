@@ -1136,6 +1136,14 @@ fn shape_of(device: &crate::records::backing::MemoryDeviceSpec) -> Result<Device
 }
 
 impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
+    fn device_room_low(&self) -> bool {
+        self.plane.room_low()
+    }
+
+    fn is_lost(&self) -> bool {
+        self.plane.is_lost()
+    }
+
     fn open_memory(
         &self,
         spec: &MemoryBackingSpec,

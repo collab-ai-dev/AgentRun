@@ -136,9 +136,10 @@ device, and over a device. The planner offers both, mapped first:
 | Any other | Its own image, or its base and its hold's chain | Not offered |
 
 A restore of remote memory takes the **memory device**, the one remote memory backend. A restore the
-device cannot take (not qualified, the host's ublk devices nearly all taken, a guest past the
-mapping bound) is refused `infeasible`, to be placed on another node. While the remote process is not
-serving, the node plans with the device withdrawn; local images still plan. What the plan chose and
+device cannot take (not qualified, a guest past the mapping bound) is refused `infeasible`, to be
+placed on another node. While the remote process is not serving, or the host's ublk devices are nearly
+all taken, the node starts with the device withdrawn: a restore that needs it is refused as retryable, and local
+images still start. What the plan chose and
 is gone when the start takes it fails the start as retryable (`artifact_unavailable`).
 
 The **mapping bound** is the largest guest whose reserved mappings, and one mapping for each block it

@@ -1462,7 +1462,7 @@ impl<D: Driver + 'static> Engine<D> {
         let part_device = chain.is_some()
             && fetched == chain
             && core.assembly.lays_parts()
-            && core.assembly.serves_remote();
+            && core.assembly.offers_remote();
         let flat = core.plan_flat_over(chain, part_device, Some(&directory));
         let template_part = match (&flat, chain) {
             (None, Some(chain)) if part_device => core.template_part(chain),

@@ -413,7 +413,7 @@ impl<D: Driver + 'static> Engine<D> {
     fn served_images_of(&self, pull: &TemplatePull) -> Option<Vec<crate::subsystems::ServedImage>> {
         let core = &self.core;
         if pull.images.is_empty()
-            || !core.assembly.serves_remote()
+            || !core.assembly.offers_remote()
             || (core.settings.lower_dax && !core.settings.served_pmem_images)
         {
             return None;

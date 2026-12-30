@@ -37,7 +37,8 @@ pub const STARTED_BLOCK: u32 = 4096;
 const AHEAD_EVERY: Duration = Duration::from_secs(1);
 /// How long a thread waits after a failed start ahead.
 const AHEAD_RETRY: Duration = Duration::from_secs(10);
-/// How long after the last start a thread waits before starting one ahead.
+/// How long after the last guest's start a thread waits before starting one ahead, and how long
+/// a start ahead may take before the next one rests.
 const HOT_LOOK: Duration = Duration::from_millis(100);
 /// Devices a release stops at once.
 const RELEASE_AT_ONCE: usize = 16;
@@ -412,21 +413,32 @@ impl StartedAhead {
             return true;
         }
         drop(state);
-        // Only while no start runs: a start ahead takes the lock a start waits on.
+        let one = self.one_at_a_time.lock();
+        // Only while no guest's start runs, looked at once the turn is had: a start ahead takes
+        // the lock such a start waits on. One ahead is no guest's, so the next follows at once.
         let turns = self.plane.turns();
         let hot = turns.starting() || turns.last_start().is_some_and(|at| at.elapsed() < HOT_LOOK);
         if hot {
+            drop(one);
             let mut state = self.state.lock();
             self.wake.wait_for(&mut state, HOT_LOOK);
             return true;
         }
-        let _one = self.one_at_a_time.lock();
+        if !self.stock.may_add_ahead() {
+            drop(one);
+            let mut state = self.state.lock();
+            self.wake.wait_for(&mut state, AHEAD_EVERY);
+            return true;
+        }
         let size = {
             let mut state = self.state.lock();
             *state.starting.entry(shape).or_default() += 1;
             state.sizes.get(&shape).copied().unwrap_or(NOMINAL_BYTES)
         };
+        let began = Instant::now();
         let started = self.start_one(shape, size);
+        let took = began.elapsed();
+        drop(one);
         let mut state = self.state.lock();
         if let Some(starting) = state.starting.get_mut(&shape) {
             *starting = starting.saturating_sub(1);
@@ -443,6 +455,10 @@ impl StartedAhead {
             Ok(device) => {
                 state.kept.entry(shape).or_default().push(device);
                 METRICS.device_ahead_devices.inc();
+                // A slow start says that the kernel's locks are taken: it gets as long a rest.
+                if took >= HOT_LOOK && !state.stopped && !state.released {
+                    self.wake.wait_for(&mut state, took.min(AHEAD_RETRY));
+                }
             }
             Err(error) => {
                 drop(state);

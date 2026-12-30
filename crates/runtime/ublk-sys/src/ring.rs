@@ -69,6 +69,11 @@ impl ControlRing {
         })
     }
 
+    /// Whether the ring takes one more entry before it is submitted.
+    pub fn has_room(&mut self) -> bool {
+        !self.ring.submission().is_full()
+    }
+
     /// Queues command `op` (`UBLK_U_CMD_*`) with `buffer` as its in or out buffer (its address
     /// and length replace the command's), answered later under `token`. The buffer is at most
     /// 65,535 bytes.

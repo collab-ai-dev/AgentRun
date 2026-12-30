@@ -61,6 +61,11 @@ pub trait AddedPlane: Send + Sync + fmt::Debug {
 
     /// As [`DevicePlane::recovery`].
     fn recovery(&self) -> DeviceRecovery;
+
+    /// As [`DevicePlane::is_lost`].
+    fn is_lost(&self) -> bool {
+        false
+    }
 }
 
 /// A device in this process's hands and what its stop needs.
@@ -547,6 +552,14 @@ impl<P: AddedPlane + 'static> DevicePlane for StockedPlane<P> {
 
     fn recovery(&self) -> DeviceRecovery {
         self.plane.recovery()
+    }
+
+    fn is_lost(&self) -> bool {
+        self.plane.is_lost()
+    }
+
+    fn room_low(&self) -> bool {
+        self.stock.room_low()
     }
 
     fn stock(&self) -> Option<Arc<dyn StockRelease>> {
