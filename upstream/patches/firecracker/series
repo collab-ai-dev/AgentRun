@@ -37,3 +37,4 @@
 0037-block-an-idle-queue-of-a-local-COW-drive-follows-its.patch
 0038-block-a-local-COW-drive-runs-its-queue-s-requests-at.patch
 0039-rate_limiter-an-idle-time-fills-a-bucket-once.patch
+0040-tests-run-the-local-COW-engine-under-the-block-worke.patch

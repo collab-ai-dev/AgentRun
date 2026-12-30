@@ -37,3 +37,4 @@ vmm vstate::zero_pages::
 vmm devices::virtio::vsock::csm::
 [aarch64] vmm arch::aarch64::cache_maintenance::
 vmm rate_limiter::
+firecracker test_the_engine_runs_under --test local_cow_filter
