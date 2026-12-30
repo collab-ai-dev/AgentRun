@@ -680,9 +680,16 @@ async fn a_silent_origin_is_hedged_at_its_p95() {
     assert!(elapsed < Duration::from_millis(20), "{elapsed:?}");
     assert_eq!(rig.broker.stats().hedges, 1);
     assert_eq!(fake.requests(), vec![(0, K), (0, K)]);
-    // The overtaken request counts with the time it had waited, as the one that overtook it does.
+    // The overtaken request has 50 ms to end, then counts with the time it had waited, as the one
+    // that overtook it does.
+    tokio::time::sleep(Duration::from_millis(60)).await;
     let times = fake.times.as_ref().unwrap();
     assert_eq!(times.recorded(), 102);
+    let stats = rig.broker.stats();
+    assert_eq!(
+        (stats.hedges_won, stats.losers_cut, stats.losers_drained),
+        (1, 1, 0)
+    );
     // With no hedge held, the read waits for its silent request.
     assert!(rig.engine.hedges().held() < 100);
     let other = object(11, 16 * K);
@@ -772,6 +779,7 @@ async fn overtaken_requests_stay_in_the_tail_of_the_first_byte_times() {
             .unwrap();
     }
     assert_eq!(rig.broker.stats().hedges, 6);
+    tokio::time::sleep(Duration::from_millis(60)).await;
     // 60 reads, and the 6 requests that never answered.
     assert_eq!(times.recorded(), 100 + 60 + 6);
     assert!(times.quantile(0.97).unwrap() >= Duration::from_secs(1));
@@ -855,6 +863,65 @@ async fn a_foreground_read_races_the_origin_and_a_peer() {
     // The peer's record learned its latency.
     let record = rig.engine.providers().record(&endpoint.provider(), 1);
     assert!(record.latency_us().is_some());
+}
+
+/// The origin loses each race. With little left its answer is read to the end, so its connection
+/// is used again; an answer with more left, or one that does not come soon, is cancelled.
+#[tokio::test(start_paused = true)]
+async fn a_losing_request_is_read_to_its_end_where_little_is_left() {
+    let o = object(16, 128 * K);
+    let data = pattern(128 * K as usize, 16);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    let (endpoint, peer) = peer_fake(o, &data, 6);
+    peer.behavior.lock().latency = Duration::from_millis(5);
+    let rig = peer_rig(o, &origin, &[(endpoint, Arc::clone(&peer))]);
+    let lost = |stats: ReadStatsSnapshot| {
+        (
+            stats.losers_drained,
+            stats.losers_cut,
+            stats.discarded_bytes / K,
+        )
+    };
+    let read = async |offset: u64, len: u64, latency: u64| {
+        origin.behavior.lock().latency = Duration::from_millis(latency);
+        let started = Instant::now();
+        let got = read(
+            &rig.broker,
+            &o,
+            offset * K,
+            (len * K) as usize,
+            ReadKind::Guest,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            &data[(offset * K) as usize..((offset + len) * K) as usize]
+        );
+        // No reader waits for a loser.
+        assert!(started.elapsed() < Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rig.engine.losers.available_permits(), crate::fetch::LOSERS);
+        lost(rig.broker.stats())
+    };
+    assert_eq!(read(0, 4, 20).await, (1, 0, 4));
+    // 512 KiB are left.
+    assert_eq!(read(32, 32, 20).await, (1, 1, 4));
+    // Its answer would come after 300 ms.
+    assert_eq!(read(80, 4, 300).await, (1, 2, 4));
+    // With every place taken a loser is cancelled at once.
+    let all = u32::try_from(crate::fetch::LOSERS).unwrap();
+    let places = Arc::clone(&rig.engine.losers).try_acquire_many_owned(all);
+    origin.behavior.lock().latency = Duration::from_millis(20);
+    let mut buf = vec![0u8; K as usize];
+    rig.broker
+        .read(&o, 100 * K, &mut buf, ReadKind::Guest)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(lost(rig.broker.stats()), (1, 3, 4));
+    drop(places);
+    assert_eq!(rig.broker.stats().fetched_bytes, 41 * K);
 }
 
 /// A rig whose background reads lead with a known peer.
@@ -1122,7 +1189,8 @@ async fn a_sequential_reader_doubles_its_windows_and_reads_ahead() {
     assert_eq!(sizes, [16, 16, 32, 64, 128, 256, 256], "{requests:?}");
     let stats = rig.broker.stats();
     assert_eq!((stats.readaheads, stats.readaheads_reached), (4, 3));
-    assert_eq!(stats.windows_cut, 0);
+    // The first doubled window is a miss's, the others are asked ahead.
+    assert_eq!((stats.windows_doubled, stats.windows_cut), (1, 0));
     // A reader that stopped leaves one window ahead of it, and nothing goes on asking.
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(fake.requests().len(), requests.len());
@@ -2866,6 +2934,41 @@ async fn until(what: impl Fn() -> bool) {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     panic!("the condition never held");
+}
+
+/// While the disk takes nothing, background runs go on to be fetched until their room is full, and
+/// then no more than have places.
+#[tokio::test]
+async fn a_background_run_gives_its_place_back_as_soon_as_it_has_room_to_wait_for_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(114, 80 * K);
+    let data = pattern(80 * K as usize, 114);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let mut settings = EngineSettings {
+        background_write_behind: 8 * K,
+        ..EngineSettings::default()
+    };
+    settings.scheduler.background_budget = 2;
+    settings.scheduler.startup_floor = 1;
+    settings.scheduler.memory_fill_floor = 0;
+    settings.scheduler.disk_fill_floor = 0;
+    settings.scheduler.publish_floor = 0;
+    let (broker, gated) = gated_broker(&dir, &fake, settings, Gate::opened(), Gate::default());
+    let warms: Vec<_> = (0..20u64)
+        .map(|i| {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.warm(&o, i * 4 * K, K).await })
+        })
+        .collect();
+    // Eight have room and wait for the disk, two wait for room in their places.
+    until(|| fake.requests().len() == 10).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.requests().len(), 10);
+    gated.writes.open();
+    for warm in warms {
+        warm.await.unwrap().unwrap();
+    }
+    assert_eq!(fake.requests().len(), 20);
 }
 
 #[tokio::test]

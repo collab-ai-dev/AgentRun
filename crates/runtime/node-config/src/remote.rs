@@ -55,8 +55,6 @@ pub struct RemoteSettings {
     pub window_budget_mib: u64,
     /// The decoded block cache, in MiB.
     pub decoded_cache_mib: u64,
-    /// The response piece size, in MiB.
-    pub response_piece_mib: u64,
     /// Ring threads of the device plane.
     pub device_ring_threads: u32,
     /// Threads of the device I/O pool: every device read that waits and that no backing
@@ -103,7 +101,6 @@ impl Default for RemoteSettings {
             background_budget: 128,
             window_budget_mib: 512,
             decoded_cache_mib: 128,
-            response_piece_mib: 2,
             device_ring_threads: 64,
             device_io_threads: 64,
             device_read_threads: 64,
@@ -174,7 +171,6 @@ impl RemoteSettings {
                 u64::from(self.background_budget),
             ),
             ("remote.window_budget_mib", self.window_budget_mib),
-            ("remote.response_piece_mib", self.response_piece_mib),
             (
                 "remote.device_ring_threads",
                 u64::from(self.device_ring_threads),

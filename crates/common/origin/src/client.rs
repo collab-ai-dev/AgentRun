@@ -719,6 +719,7 @@ impl ResponseBody {
                         {
                             // Dropping the body closes the connection: the origin stops sending.
                             self.incoming = None;
+                            crate::metrics::METRICS.stalled_bodies_total.inc();
                             return StalledSnafu { after: waited }.fail();
                         }
                     }

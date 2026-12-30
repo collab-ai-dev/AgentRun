@@ -105,6 +105,7 @@ pub(crate) enum WriteBehindClass {
 pub(crate) enum Read {
     FaultedBytes,
     FetchedBytes,
+    DiscardedBytes,
     LocalReads,
     LocalReadErrors,
     LocalDamaged,
@@ -120,8 +121,12 @@ pub(crate) enum Read {
     SourceRetries,
     SourceFailures,
     Hedges,
+    HedgesWon,
+    LosersDrained,
+    LosersCut,
     Readaheads,
     ReadaheadsReached,
+    WindowsDoubled,
     WindowsCut,
     Withdrawals,
 }
@@ -137,6 +142,8 @@ pub struct EngineMetrics {
     read_faulted_bytes_total: Family,
     /// Bytes fetched from remote sources and kept.
     fetched_bytes_total: Family,
+    /// Bytes that a source sent and no flight kept: another source had brought them.
+    discarded_bytes_total: Family,
     /// Reads answered from a complete local object.
     local_reads_total: Family,
     /// Reads of a complete local object that failed: each went on to the cache and the
@@ -169,11 +176,19 @@ pub struct EngineMetrics {
     source_failures_total: Family,
     /// Hedged requests.
     hedges_total: Family,
+    /// Hedges whose bytes came before the silent request's.
+    hedges_won_total: Family,
+    /// Losing requests read to their end, so that their connections are used again.
+    losers_drained_total: Family,
+    /// Losing requests cancelled, each with its connection.
+    losers_cut_total: Family,
     /// Readahead flights.
     readaheads_total: Family,
     /// Readahead flights whose window a guest reached; the others moved bytes that nobody read
     /// in time.
     readaheads_reached_total: Family,
+    /// Windows that a stream widened past the first one, with room in the window budget.
+    windows_doubled_total: Family,
     /// Doubled windows and windows ahead cut to the first window: the window budget had no room.
     windows_cut_total: Family,
     /// Chunks a reader withdrew.
@@ -221,6 +236,10 @@ pub struct EngineMetrics {
     peer_seeded_reads_total: Counter,
     /// Bytes fetched from peers and kept: the part of `fetched_bytes_total` that no origin sent.
     peer_fetched_bytes_total: Counter,
+    /// Requests of peers that brought nothing or stopped in the middle, busy answers apart.
+    peer_failed_reads_total: Counter,
+    /// Requests of peers answered busy, by the peer or by the node itself past its grant.
+    peer_busy_reads_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -239,6 +258,7 @@ impl EngineMetrics {
         match read {
             Read::FaultedBytes => &self.read_faulted_bytes_total,
             Read::FetchedBytes => &self.fetched_bytes_total,
+            Read::DiscardedBytes => &self.discarded_bytes_total,
             Read::LocalReads => &self.local_reads_total,
             Read::LocalReadErrors => &self.local_read_errors_total,
             Read::LocalDamaged => &self.local_damaged_total,
@@ -254,8 +274,12 @@ impl EngineMetrics {
             Read::SourceRetries => &self.source_retries_total,
             Read::SourceFailures => &self.source_failures_total,
             Read::Hedges => &self.hedges_total,
+            Read::HedgesWon => &self.hedges_won_total,
+            Read::LosersDrained => &self.losers_drained_total,
+            Read::LosersCut => &self.losers_cut_total,
             Read::Readaheads => &self.readaheads_total,
             Read::ReadaheadsReached => &self.readaheads_reached_total,
+            Read::WindowsDoubled => &self.windows_doubled_total,
             Read::WindowsCut => &self.windows_cut_total,
             Read::Withdrawals => &self.withdrawals_total,
         }
@@ -348,6 +372,23 @@ impl EngineMetrics {
         self.peer_fetched_bytes_total.add(bytes);
     }
 
+    /// Counts a request of a peer that failed, or that was answered `busy`.
+    pub(crate) fn peer_read_failed(&self, busy: bool) {
+        if busy {
+            self.peer_busy_reads_total.inc();
+        } else {
+            self.peer_failed_reads_total.inc();
+        }
+    }
+
+    /// Requests of peers that failed, and those answered busy, since the process started.
+    pub fn peer_reads_failed(&self) -> (u64, u64) {
+        (
+            self.peer_failed_reads_total.value(),
+            self.peer_busy_reads_total.value(),
+        )
+    }
+
     /// The bytes peers sent and flights kept, since the process started.
     pub fn peer_fetched_bytes(&self) -> u64 {
         self.peer_fetched_bytes_total.value()
@@ -430,6 +471,7 @@ impl EngineMetrics {
         ReadStatsSnapshot {
             faulted_bytes: get(Read::FaultedBytes),
             fetched_bytes: get(Read::FetchedBytes),
+            discarded_bytes: get(Read::DiscardedBytes),
             local_reads: get(Read::LocalReads),
             local_read_errors: get(Read::LocalReadErrors),
             local_damaged: get(Read::LocalDamaged),
@@ -445,8 +487,12 @@ impl EngineMetrics {
             source_retries: get(Read::SourceRetries),
             source_failures: get(Read::SourceFailures),
             hedges: get(Read::Hedges),
+            hedges_won: get(Read::HedgesWon),
+            losers_drained: get(Read::LosersDrained),
+            losers_cut: get(Read::LosersCut),
             readaheads: get(Read::Readaheads),
             readaheads_reached: get(Read::ReadaheadsReached),
+            windows_doubled: get(Read::WindowsDoubled),
             windows_cut: get(Read::WindowsCut),
             withdrawals: get(Read::Withdrawals),
         }

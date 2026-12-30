@@ -74,7 +74,7 @@ pub use local::{CompleteDirectory, CompleteObjects, Naming};
 pub use metrics::{EngineMetrics, METRICS, ReadsKind};
 pub use nowait::{read_exact_nowait, read_up_to_nowait, refuses_waits};
 pub use object::{BrokerKind, CHUNK, ObjectRef, ReadKind};
-pub use plan::{LoserDisposal, PlanMode, SourcePlan, built_in};
+pub use plan::{PlanMode, SourcePlan, built_in};
 pub use provider::{
     InFlight, ProviderChoice, ProviderOutcome, ProviderRecord, Providers, SplitMix64,
 };

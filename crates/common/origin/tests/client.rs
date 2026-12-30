@@ -8,7 +8,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use agentrun_origin::{
-    ClientSettings, Fault, OriginClient, OriginRequest, StaticAuthorization, is_stall,
+    ClientSettings, Fault, METRICS, OriginClient, OriginRequest, StaticAuthorization, is_stall,
 };
 use http::Method;
 use support::{BodyPlan, Response, Server};
@@ -257,8 +257,39 @@ async fn an_early_end_of_body_is_not_now() {
     assert_eq!(error.fault(), Fault::NotNow, "{error:?}");
 }
 
+/// A range whose last byte was read lets its connection serve the next request, though nobody
+/// looked for the end of its body. One dropped before closes it.
+#[tokio::test]
+async fn a_range_read_to_its_last_byte_keeps_its_connection() {
+    let body = data(256 << 10);
+    let server = Server::start(move |_| {
+        ranged(&body, 0, 256 << 10).plan(BodyPlan::Paced {
+            piece: 16 << 10,
+            delay: Duration::from_millis(5),
+        })
+    })
+    .await;
+    let client = client();
+    let read = async |until: u64| {
+        let request = get(&server.url("/k"), Duration::from_secs(5));
+        let mut range = client.get_range(request, 0, 256 << 10, None).await.unwrap();
+        while range.received() < until {
+            range.next_frame().await.unwrap().unwrap();
+        }
+        drop(range);
+        // The connection goes back to its pool from a task of its own.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        server.connections.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert_eq!(read(256 << 10).await, 1);
+    assert_eq!(read(1).await, 1);
+    assert_eq!(read(256 << 10).await, 2);
+    assert_eq!(read(256 << 10).await, 2);
+}
+
 #[tokio::test]
 async fn a_stalled_body_is_given_up_at_half_the_timeout() {
+    let given_up = METRICS.stalled_bodies_total.value();
     let server = Server::start(|_| {
         Response::new(206)
             .body(data(1000))
@@ -288,6 +319,8 @@ async fn a_stalled_body_is_given_up_at_half_the_timeout() {
         "{elapsed:?}"
     );
     assert_eq!(client.stall_tokens(), tokens - 100);
+    // At least this one: other tests of the process give bodies up too.
+    assert!(METRICS.stalled_bodies_total.value() > given_up);
 }
 
 #[tokio::test]

@@ -42,7 +42,10 @@ fn reads_past_the_grant_are_busy_without_a_round_trip() {
     );
     let first = client.take_turn("peer").ok().unwrap();
     let second = client.take_turn("peer").ok().unwrap();
-    assert!(matches!(client.take_turn("peer"), Err(PeerFailure::Busy)));
+    assert!(matches!(
+        client.take_turn("peer"),
+        Err(PeerFailure::Busy { .. })
+    ));
     drop(first);
     let third = client.take_turn("peer").ok().unwrap();
     client.note_granted("peer", 3);

@@ -21,6 +21,9 @@ pub struct OriginMetrics {
     pub requests_total: Counter<RequestOutcome, { RequestOutcome::CARDINALITY }>,
     /// Attempts of a request sent again after a transient failure.
     pub retries_total: Counter,
+    /// Bodies given up because the origin fell silent in the middle of one, each with its
+    /// connection.
+    pub stalled_bodies_total: Counter,
     /// Bytes stored on a durable origin.
     pub uploaded_bytes_total: Counter,
     /// Objects found already present, so not stored again.

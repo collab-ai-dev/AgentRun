@@ -118,6 +118,48 @@ async fn a_guest_waits_only_for_the_bytes_it_lacks() {
     assert_eq!(f.wait_for(f.start() + CHUNK).await, None);
 }
 
+/// 100 guests wait for the last byte of a run of 64 frames: each is woken once, and one that gave
+/// up is forgotten.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_is_woken_once_and_not_for_each_frame() {
+    let f = flight(4 << 20);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let mut waiters = Vec::new();
+    for _ in 0..100 {
+        let (f, polls) = (Arc::clone(&f), Arc::clone(&polls));
+        waiters.push(tokio::spawn(async move {
+            let mut wait = Box::pin(f.wait_for(f.start() + f.len()));
+            std::future::poll_fn(|cx| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                wait.as_mut().poll(cx)
+            })
+            .await
+        }));
+    }
+    let gone = tokio::spawn({
+        let f = Arc::clone(&f);
+        async move { f.wait_for(f.start() + f.len()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+    assert_eq!(f.state.lock().waiters.len(), 100);
+    let frame = (4 << 20) / 64;
+    for i in 0..64u64 {
+        let from = i * frame;
+        assert_eq!(
+            f.deliver(f.start() + from, bytes(from, frame as usize)),
+            frame
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap(), None);
+    }
+    assert_eq!(polls.load(Ordering::Relaxed), 200);
+    assert!(f.state.lock().waiters.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_promotion_wakes_its_fetch() {
     let f = flight(CHUNK);

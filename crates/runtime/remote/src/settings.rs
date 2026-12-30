@@ -129,7 +129,7 @@ impl ProcessSettings {
             decoded_cache_mib: remote.decoded_cache_mib,
             window_budget_mib: remote.window_budget_mib,
             background_budget: u64::from(remote.background_budget),
-            response_piece_mib: remote.response_piece_mib,
+            demand_ceiling: u64::from(remote.demand_ceiling),
             serving_threads: u64::from(remote.serving_threads),
             background_threads: u64::from(remote.background_threads),
             ..BoundSettings::default()

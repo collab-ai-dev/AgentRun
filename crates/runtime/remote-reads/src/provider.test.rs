@@ -30,7 +30,7 @@ fn cost_grows_with_bytes_in_flight_and_latency_and_falls_with_weight() {
     assert_eq!(a.cost(), 2000.0);
     a.finish(
         read,
-        ProviderOutcome::Served { granted: 8 },
+        ProviderOutcome::Served { granted: Some(8) },
         now + Duration::from_millis(4),
     );
     assert_eq!(a.latency_us(), Some(4000));
@@ -39,7 +39,7 @@ fn cost_grows_with_bytes_in_flight_and_latency_and_falls_with_weight() {
     let read = a.start(1, now).unwrap();
     a.finish(
         read,
-        ProviderOutcome::Served { granted: 8 },
+        ProviderOutcome::Served { granted: Some(8) },
         now + Duration::from_millis(12),
     );
     assert_eq!(a.latency_us(), Some(4000 - 500 + 1500));
@@ -50,7 +50,7 @@ fn cost_grows_with_bytes_in_flight_and_latency_and_falls_with_weight() {
     let read = fast.start(0, now).unwrap();
     fast.finish(
         read,
-        ProviderOutcome::Served { granted: 8 },
+        ProviderOutcome::Served { granted: Some(8) },
         now + Duration::from_micros(10),
     );
     assert_eq!(fast.cost(), 1000.0);
@@ -73,7 +73,7 @@ fn a_failure_cools_down_doubling_to_thirty_seconds() {
     }
     // A success resets the failures.
     let read = record.start(1, at).unwrap();
-    record.finish(read, ProviderOutcome::Served { granted: 8 }, at);
+    record.finish(read, ProviderOutcome::Served { granted: Some(8) }, at);
     let read = record.start(1, at).unwrap();
     record.finish(read, ProviderOutcome::Failed, at);
     assert!(record.available(false, at + Duration::from_secs(1)));
@@ -88,7 +88,7 @@ fn busy_passes_over_for_a_hundred_milliseconds_and_background_busy_only_for_back
         read,
         ProviderOutcome::Busy {
             background: true,
-            granted: 8,
+            granted: Some(8),
         },
         t0,
     );
@@ -100,7 +100,7 @@ fn busy_passes_over_for_a_hundred_milliseconds_and_background_busy_only_for_back
         read,
         ProviderOutcome::Busy {
             background: false,
-            granted: 8,
+            granted: Some(8),
         },
         t0,
     );
@@ -115,7 +115,7 @@ fn reads_in_flight_stop_at_the_grant_without_a_round_trip() {
     let mut held: Vec<_> = (0..8).map(|_| record.start(1, now).unwrap()).collect();
     assert!(record.start(1, now).is_none(), "8 before the first answer");
     let first = held.pop().unwrap();
-    record.finish(first, ProviderOutcome::Served { granted: 2 }, now);
+    record.finish(first, ProviderOutcome::Served { granted: Some(2) }, now);
     // Seven still in flight, past the grant of 2.
     assert!(record.start(1, now).is_none());
     held.truncate(1);
@@ -172,8 +172,28 @@ fn far() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
+/// An answer that states no grant leaves the last one; a provider that grants nothing is asked by
+/// one read at a time, whose answer says when it grants again.
+#[test]
+fn a_grant_stands_until_the_next_one_and_one_of_nothing_is_probed() {
+    let now = Instant::now();
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let answered = |granted, most: usize| {
+        let read = record.start(1, now).unwrap();
+        record.finish(read, ProviderOutcome::Served { granted }, now);
+        let held: Vec<_> = (0..most).map(|_| record.start(1, now)).collect();
+        assert!(held.iter().all(Option::is_some), "{granted:?}");
+        assert!(record.start(1, now).is_none(), "{granted:?}");
+    };
+    answered(None, 8);
+    answered(Some(32), 32);
+    answered(None, 32);
+    answered(Some(0), 1);
+    answered(Some(4), 4);
+}
+
 const SERVED: ProviderOutcome = ProviderOutcome::Served {
-    granted: INITIAL_CONCURRENCY,
+    granted: Some(INITIAL_CONCURRENCY),
 };
 
 #[tokio::test(start_paused = true)]
@@ -253,7 +273,7 @@ async fn waiting_reads_hold_no_more_than_a_busy_provider_admitted() {
         .collect();
     let busy = ProviderOutcome::Busy {
         background: true,
-        granted: 32,
+        granted: Some(32),
     };
     // Two of the four were too many: two are what it took.
     record.finish(held.pop().unwrap(), busy, Instant::now());
@@ -265,7 +285,7 @@ async fn waiting_reads_hold_no_more_than_a_busy_provider_admitted() {
     drop(record.start(1, Instant::now()).unwrap());
 
     // One read served makes room for its successor and one more.
-    let served = ProviderOutcome::Served { granted: 32 };
+    let served = ProviderOutcome::Served { granted: Some(32) };
     record.finish(held.pop().unwrap(), served, Instant::now());
     let first = record.start_waiting(1, far()).await;
     let second = record.start_waiting(1, far()).await;
@@ -279,7 +299,7 @@ async fn a_waiting_read_starts_once_the_busy_pass_is_over() {
     let read = record.start(1, Instant::now()).unwrap();
     let busy = ProviderOutcome::Busy {
         background: true,
-        granted: 32,
+        granted: Some(32),
     };
     record.finish(read, busy, Instant::now());
     let asked = Instant::now();

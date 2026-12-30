@@ -670,7 +670,7 @@ of which a setting bounds:
 | Decode buffer pool | 32 MiB: 512 frames of 64 KiB or 2,048 blocks of 16 KiB |
 | Spare user-copy buffers | 64 MiB ([the ring loop](#threads)) |
 | Buffers of device reads that wait | 256 MiB, one room for every device's reads (memory devices, served disk bases, image devices): a read waiting on a fetch makes its buffer only once it has room among them, and a read past them waits for room as a task that holds none, until its guest read deadline; `agentrun_remote_device_reads_out_of_room_total` counts the reads answered an I/O error there |
-| Response pieces | A pool of 256 MiB in pieces of `remote.response_piece_mib` (2); one HTTP response is at most 64 MiB |
+| First windows of guests' requests in flight | `remote.demand_ceiling` (1,024) × 256 KiB; what a window has past them is in the window budget |
 | Document budget | 2 GiB in flight; each document's own length afterward, until its readers release it |
 | Write-behind rooms | 256 MiB guests' runs, 128 MiB background runs |
 | Window budget | `remote.window_budget_mib` (512) |
@@ -686,4 +686,5 @@ of which a setting bounds:
 `operations/metrics.md` names the gauges that report each term, and
 [architecture/budgets.md](../architecture/budgets.md#remote-process) gives the worked sum for a node
 of 1,000 guests. Each bound is a design goal, not measured; the process's measured peak is about 6 GB at 1,000 restores of distinct
-checkpoints (M-33), and the 2 MiB response pieces held a read-back peak of 5,663 MiB against 6,321 MiB for the arm without them (M-78).
+checkpoints (M-33). Evidence (sandbox-lab): copying answers into 2 MiB pieces held a read-back peak of 5,663 MiB against
+6,321 MiB without (M-78); the process keeps the frames as they came.

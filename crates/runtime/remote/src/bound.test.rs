@@ -58,6 +58,10 @@ fn the_memory_bound_is_a_sum_of_bounded_terms() {
     };
     assert_eq!(term("decoded block cache"), 128 * mib);
     assert_eq!(term("background requests in flight"), 512 * mib);
+    assert_eq!(
+        term("first windows of guests' requests in flight"),
+        256 * mib
+    );
     // Four steps at once, each with a window of four frames, decoded and encoded.
     assert_eq!(term("frame pool for a handoff"), 4 * 4 * 64 * 1024 * 2);
     assert_eq!(term("decoded memory frames"), 10 * 8 * 64 * 1024);

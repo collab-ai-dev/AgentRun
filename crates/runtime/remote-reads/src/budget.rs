@@ -1,8 +1,9 @@
 //! Byte rooms: the window budget and the write-behind rooms.
 //!
 //! A room is a count of bytes. A guest's write-behind and the window budget only ever try (no
-//! read waits for room); a background run's write-behind waits for room, so background fetches go
-//! no faster than the disk takes runs. A waiter wakes on the release that makes room.
+//! read waits for room); a background run's write-behind waits for room and keeps its place in the
+//! scheduler meanwhile, so background fetches go no faster than the disk takes runs. A waiter wakes
+//! on the release that makes room.
 
 use std::fmt;
 use std::sync::Arc;

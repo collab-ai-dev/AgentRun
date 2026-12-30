@@ -187,6 +187,15 @@ pub struct FillSources {
     pub peers: Option<Arc<dyn PeerSources>>,
 }
 
+/// The waits before each try to remove the sparse copy of a filled object. The first is longer
+/// than a backing remembers that the store lacks an object ([`agentrun_remote_reads::ABSENT_MEMORY`]):
+/// a guest's read in between would find neither copy and ask the origin.
+const SUPERSEDED_AFTER: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(60),
+];
+
 /// How fills behave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FillSettings {
@@ -651,7 +660,12 @@ impl Fills {
         let digest = object.digest;
         let published = tokio::task::spawn_blocking(move || staging.publish(&target, digest)).await;
         match published {
-            Ok(Ok(())) => Fate::Filled,
+            Ok(Ok(())) => {
+                if Arc::ptr_eq(store, &self.hydration) {
+                    self.supersede(name);
+                }
+                Fate::Filled
+            }
             Ok(Err(PublishError::Digest)) => {
                 let _ = broker.withdraw(&reference, 0, size).await;
                 Fate::Failed {
@@ -665,6 +679,31 @@ impl Fills {
                 reason: error.to_string(),
             },
         }
+    }
+
+    /// Lets the sparse cache's copy of `name` go, which the hydration store now keeps whole: a
+    /// node that fills every chain it runs would hold each object twice. Every backing asks the
+    /// store before the cache, and has seen the object there by [`SUPERSEDED_AFTER`].
+    fn supersede(&self, name: ObjectName) {
+        let Some(cache) = self.sources.cache.clone() else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            for wait in SUPERSEDED_AFTER {
+                tokio::time::sleep(wait).await;
+                let cache = Arc::clone(&cache);
+                let gone = tokio::task::spawn_blocking(move || cache.supersede(&name)).await;
+                match gone {
+                    Ok(Ok(false)) => {}
+                    Ok(Ok(true)) | Err(_) => return,
+                    Ok(Err(error)) => {
+                        tracing::warn!(object = %name, %error, "the sparse copy of a filled object was not removed");
+                        return;
+                    }
+                }
+            }
+            // Another process reads it: the disk guard takes it as the oldest.
+        });
     }
 
     async fn warm(

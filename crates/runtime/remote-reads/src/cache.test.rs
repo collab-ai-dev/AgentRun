@@ -264,6 +264,34 @@ fn the_last_holder_to_let_an_entry_go_closes_it() {
     cache.let_go(&o.name);
 }
 
+/// An entry whose object the node keeps whole goes under its readers; one that another process
+/// reads stays until that one lets it go.
+#[test]
+fn a_superseded_entry_goes_though_readers_hold_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path()).unwrap();
+    let o = object_of(9, 2 * CHUNK);
+    cache.hold(&o.name);
+    let run = [Bytes::from(pattern(2 * CHUNK as usize))];
+    cache.write_run(&o, 0, &run).unwrap();
+    let other = SparseCache::new(dir.path()).unwrap();
+    assert!(other.records(&o, 0..1).unwrap()[0].is_present());
+    assert!(!cache.supersede(&o.name).unwrap());
+    // Held elsewhere, it reads on here too.
+    assert!(cache.records(&o, 1..2).unwrap()[0].is_present());
+    other.close(&o.name);
+    assert!(cache.supersede(&o.name).unwrap());
+    assert!(!cache.entry_dir(&o.name).exists());
+    // To the reader that holds it every chunk is a miss, and no read fails.
+    assert!(!cache.records(&o, 0..1).unwrap()[0].is_present());
+    assert!(cache.supersede(&o.name).unwrap());
+    // What a run in flight still writes starts a new entry.
+    cache.write_run(&o, 0, &run).unwrap();
+    assert!(cache.records(&o, 0..1).unwrap()[0].is_present());
+    cache.let_go(&o.name);
+    assert!(cache.evict(&o.name).unwrap());
+}
+
 /// The guard's pass evicts the least recently used entries first, until it freed what it was
 /// asked, and leaves an entry a reader holds however old.
 #[test]

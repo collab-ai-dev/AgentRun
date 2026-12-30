@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use agentrun_artifact_format::ObjectName;
 use agentrun_singleflight::FlightGroup;
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 
 use crate::budget::ByteRoom;
 use crate::contents::Contents;
 use crate::discovery::Discovery;
+use crate::fetch::LOSERS;
 use crate::lane::{
     BACKGROUND_CACHE_WRITES, BlockingLane, CACHE_LOOKS, GUEST_CACHE_WRITES, WAITING_READ_THREADS,
 };
@@ -114,6 +116,8 @@ pub struct Engine {
     pub(crate) guest_room: ByteRoom,
     pub(crate) background_room: ByteRoom,
     pub(crate) hedges: HedgeTokens,
+    /// The fetches that read a losing answer to its end, at once.
+    pub(crate) losers: Arc<Semaphore>,
     pub(crate) providers: Providers,
     pub(crate) discovery: Mutex<Discovery>,
     pub(crate) next_flight: AtomicU64,
@@ -166,6 +170,7 @@ impl Engine {
                 write_behind(WriteBehindClass::Background),
             ),
             hedges: HedgeTokens::new(settings.hedge_quantile),
+            losers: Arc::new(Semaphore::new(LOSERS)),
             providers: Providers::new(),
             discovery: Mutex::new(Discovery::new()),
             next_flight: AtomicU64::new(1),

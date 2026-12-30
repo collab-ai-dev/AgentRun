@@ -65,8 +65,8 @@ pub struct BoundSettings {
     pub window_budget_mib: u64,
     /// `remote.background_budget`.
     pub background_budget: u64,
-    /// `remote.response_piece_mib`: the pool's piece.
-    pub response_piece_mib: u64,
+    /// `remote.demand_ceiling`.
+    pub demand_ceiling: u64,
 }
 
 impl Default for BoundSettings {
@@ -89,7 +89,7 @@ impl Default for BoundSettings {
             decoded_cache_mib: 128,
             window_budget_mib: 512,
             background_budget: 128,
-            response_piece_mib: 2,
+            demand_ceiling: 1024,
         }
     }
 }
@@ -285,7 +285,10 @@ impl MemoryBound {
             ("decode buffer pool", 32 * MIB),
             ("spare user-copy buffers", 64 * MIB),
             ("buffers of memory-device reads that wait", 256 * MIB),
-            ("response pieces", 256 * MIB),
+            (
+                "first windows of guests' requests in flight",
+                settings.demand_ceiling * 256 * KIB,
+            ),
             ("documents in flight", 2048 * MIB),
             ("write-behind rooms", 384 * MIB),
             ("window budget", settings.window_budget_mib * MIB),

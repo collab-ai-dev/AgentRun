@@ -545,6 +545,44 @@ async fn a_whole_copy_that_was_never_checked_is_not_resumed() {
     assert_eq!(std::fs::read(stored).unwrap(), bytes);
 }
 
+/// A filled object is kept once, also while a guest holds what the cache had of it.
+#[tokio::test(start_paused = true)]
+async fn a_filled_object_leaves_the_sparse_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((3 << 20) + 4321, 13);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), source, true);
+    let (_, guest) = cache_and_broker(&fills);
+    let object = ObjectRef::new(content(&bytes), bytes.len() as u64);
+    let mut buf = vec![0u8; 4096];
+    let kind = agentrun_remote_reads::ReadKind::Fill;
+    guest.read(&object, 0, &mut buf, kind).await.unwrap();
+    let outcome = fills
+        .fill(
+            job(
+                "rootfs-s",
+                JobKind::Rootfs,
+                vec![object_of(&bytes, Vec::new())],
+            ),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Filled);
+    let name = content(&bytes).to_string();
+    let entry = dir.path().join("sparse").join(&name);
+    // Not at once: a guest may remember for a moment that the store does not hold it.
+    assert!(entry.exists());
+    let gone = async {
+        while entry.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let bound = std::time::Duration::from_secs(5);
+    tokio::time::timeout(bound, gone).await.unwrap();
+    assert!(dir.path().join("hydrated").join(&name).exists());
+}
+
 /// The fill's sparse cache and a broker of the Fill class over it.
 fn cache_and_broker(fills: &Fills) -> (Arc<dyn ChunkStore>, agentrun_remote_reads::RangeBroker) {
     let cache = fills.sources.cache.clone().unwrap();

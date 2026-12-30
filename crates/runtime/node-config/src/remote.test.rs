@@ -23,14 +23,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         (5_000, 2_000, 125, 300, 50)
     );
     assert_eq!((r.demand_ceiling, r.background_budget), (1_024, 128));
-    assert_eq!(
-        (
-            r.window_budget_mib,
-            r.decoded_cache_mib,
-            r.response_piece_mib
-        ),
-        (512, 128, 2)
-    );
+    assert_eq!((r.window_budget_mib, r.decoded_cache_mib), (512, 128));
     assert_eq!(
         (
             r.device_ring_threads,

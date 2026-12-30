@@ -12,15 +12,19 @@
 //! - A guest-blocking read with one origin in play asks the origin again once the request has been
 //!   silent for the origin's p95 first-byte time (at most half the attempt timeout), spending a
 //!   hedge; the silent request stays in flight and the flight keeps each byte once.
+//! - Once the run is whole, a losing request whose answer has at most 256 KiB left is read to its
+//!   end, for 50 ms at most and at most 32 at once, so that its connection is used again; any
+//!   other is cancelled.
 //! - A guest's place goes back when the bytes its read lacks have arrived; the rest streams on.
 //! - A guest's run is written behind its answer when the write-behind room has space, else not at
-//!   all; a background run is written before its fetch lets its place go.
+//!   all; a background run lets its place go once the background room took it, and with no room
+//!   once it is written.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::broker::{BrokerInner, SourceSlot};
@@ -28,7 +32,7 @@ use crate::contents::ObjectEntry;
 use crate::flight::{Flight, FlightEnd};
 use crate::metrics::Read;
 use crate::object::{ObjectRef, ReadKind};
-use crate::plan::{PlanMode, SourcePlan, built_in};
+use crate::plan::{PlanMode, built_in};
 use crate::provider::ProviderOutcome;
 use crate::scheduler::{Permit, RequestClass};
 use crate::source::{FetchRequest, Priority, SourceFailure, SourceFault, SourceKind};
@@ -108,28 +112,132 @@ async fn acquire(job: &FetchJob) -> Permit {
     }
 }
 
+/// The most a losing request may have left to be read to its end: less than a new connection
+/// and its handshake cost.
+const LOSER_REST: u64 = 256 << 10;
+/// How long a losing request is read on.
+const LOSER_TIME: Duration = Duration::from_millis(50);
+/// The fetches that read a losing request to its end, at once.
+pub(crate) const LOSERS: usize = 32;
+
 struct Attempts {
     set: JoinSet<(usize, Result<(), SourceFailure>)>,
     /// The source of each running attempt, by its task ID.
     running: Vec<usize>,
     /// Every attempt of the pass, in the order they started.
-    started: Vec<Silence>,
+    started: Vec<Attempt>,
 }
 
-/// An attempt that waits for its answer.
+/// One attempt of a pass.
 #[derive(Clone, Debug)]
-struct Silence {
+struct Attempt {
     /// Its source.
     index: usize,
     since: Instant,
-    /// The source answered, and counted the time itself, or the attempt ended without an answer.
-    over: Arc<AtomicBool>,
+    told: Arc<Told>,
+    task: AbortHandle,
 }
 
-impl Silence {
-    fn is_over(&self) -> bool {
-        self.over.load(Ordering::Relaxed)
+/// What an attempt tells its fetch while it runs.
+#[derive(Debug)]
+struct Told {
+    /// The source answered, and counted the time itself, or the attempt ended without an answer.
+    answered: AtomicBool,
+    /// The bytes it still waits for.
+    left: AtomicU64,
+    /// The bytes it brought that the flight kept.
+    kept: AtomicU64,
+}
+
+impl Attempt {
+    fn is_silent(&self) -> bool {
+        !self.told.answered.load(Ordering::Relaxed)
     }
+
+    /// Whether it runs on though its run is whole. The attempt that brought the last bytes has
+    /// none left, whether or not its task is over yet.
+    fn lost(&self) -> bool {
+        self.told.left.load(Ordering::Relaxed) > 0 && !self.task.is_finished()
+    }
+}
+
+/// A request that a hedge was sent beside, and the hedge.
+struct Overtaken {
+    silent: Option<Attempt>,
+    hedge: Attempt,
+}
+
+/// Lets a whole run's losing attempts go: one with little left is read to its end, so that its
+/// connection is kept, and the others are cancelled. The time of a request that its hedge
+/// overtook counts from here: it took at least as long as it waited. Left out, the slowest
+/// requests would be missing from the times that say when to hedge.
+fn let_losers_go(
+    job: &FetchJob,
+    attempts: Attempts,
+    slots: &[SourceSlot],
+    overtaken: Option<Overtaken>,
+) {
+    let broker = &job.broker;
+    let mut set = attempts.set;
+    let (mut few_left, mut cut) = (Vec::new(), Vec::new());
+    for one in attempts.started.into_iter().filter(Attempt::lost) {
+        if one.told.left.load(Ordering::Relaxed) <= LOSER_REST {
+            few_left.push(one);
+        } else {
+            cut.push(one);
+        }
+    }
+    let place = if few_left.is_empty() {
+        None
+    } else {
+        Arc::clone(&broker.engine.losers).try_acquire_owned().ok()
+    };
+    if place.is_none() {
+        cut.append(&mut few_left);
+    }
+    for one in &cut {
+        one.task.abort();
+    }
+    broker.stats.count(Read::LosersCut, cut.len() as u64);
+    if let Some(overtaken) = &overtaken
+        && overtaken.hedge.told.kept.load(Ordering::Relaxed) > 0
+    {
+        broker.stats.count(Read::HedgesWon, 1);
+    }
+    let silent = overtaken.and_then(|overtaken| overtaken.silent);
+    let source = silent
+        .as_ref()
+        .map(|silent| Arc::clone(&slots[silent.index].source));
+    let count_silence = move || {
+        if let (Some(silent), Some(source)) = (silent, source)
+            && silent.is_silent()
+            && let Some(times) = source.first_byte_times()
+        {
+            times.record(silent.since.elapsed());
+        }
+    };
+    let Some(place) = place else {
+        count_silence();
+        return;
+    };
+    let broker = Arc::clone(broker);
+    let runtime = broker.runtime.clone();
+    runtime.spawn(async move {
+        let all = async { while set.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(LOSER_TIME, all).await;
+        for one in few_left {
+            let read = if one.told.left.load(Ordering::Relaxed) == 0 {
+                Read::LosersDrained
+            } else {
+                Read::LosersCut
+            };
+            broker.stats.count(read, 1);
+        }
+        count_silence();
+        // What is still running goes with its set.
+        drop(set);
+        drop(place);
+    });
 }
 
 /// Fetches until the flight is complete; answers the place still held, or why it failed.
@@ -188,8 +296,7 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
             running: Vec::new(),
             started: Vec::new(),
         };
-        // The silent request that a hedge was sent beside.
-        let mut hedged_against: Option<Silence> = None;
+        let mut overtaken: Option<Overtaken> = None;
         let mut last_progress = Instant::now();
         let mut delivered = flight.delivered();
         loop {
@@ -219,7 +326,7 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
             if attempts.set.is_empty() {
                 break;
             }
-            let hedge_at = hedge_at(job, &plan, &slots, &attempts, demand, hedged, last_progress);
+            let hedge_at = hedge_at(job, &slots, &attempts, demand, hedged, last_progress);
             let was_demand = demand;
             tokio::select! {
                 joined = attempts.set.join_next() => {
@@ -251,12 +358,14 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
                     {
                         hedged = true;
                         broker.stats.count(Read::Hedges, 1);
-                        hedged_against = attempts
+                        let silent = attempts
                             .started
                             .iter()
-                            .rfind(|one| one.index == index && !one.is_over())
+                            .rfind(|one| one.index == index && one.is_silent())
                             .cloned();
-                        start_attempt(job, &mut attempts, &slots, index, deadline, demand, false);
+                        let hedge =
+                            start_attempt(job, &mut attempts, &slots, index, deadline, demand, false);
+                        overtaken = Some(Overtaken { silent, hedge });
                         started += 1;
                     } else {
                         hedged = true;
@@ -274,14 +383,7 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, String> {
                 }
             }
             if flight.end() == Some(FlightEnd::Complete) {
-                attempts.set.abort_all();
-                // A request that its hedge overtook took at least this long. Left out, the slowest
-                // requests would be missing from the times that say when to hedge.
-                if let Some(silent) = hedged_against.filter(|silent| !silent.is_over())
-                    && let Some(times) = slots[silent.index].source.first_byte_times()
-                {
-                    times.record(silent.since.elapsed());
-                }
+                let_losers_go(job, attempts, &slots, overtaken);
                 return Ok(permit);
             }
             if matches!(flight.end(), Some(FlightEnd::Withdrawn)) {
@@ -347,7 +449,6 @@ async fn sleep_until_opt(at: Option<Instant>) {
 /// When a silent attempt hedges, if it may.
 fn hedge_at(
     job: &FetchJob,
-    plan: &SourcePlan,
     slots: &[SourceSlot],
     attempts: &Attempts,
     demand: bool,
@@ -363,7 +464,6 @@ fn hedge_at(
     if matches!(slots[index].source.kind(), SourceKind::Peer(_)) {
         return None;
     }
-    let _ = plan;
     let times = slots[index].source.first_byte_times()?;
     if times.recorded() < settings.hedge_min_requests {
         return None;
@@ -388,7 +488,7 @@ fn start_attempt(
     deadline: Instant,
     demand: bool,
     wait: bool,
-) {
+) -> Attempt {
     job.broker.stats.count(Read::SourceAttempts, 1);
     let slot = slots[index].clone();
     let flight = Arc::clone(&job.flight);
@@ -396,13 +496,14 @@ fn start_attempt(
     let attempt_end = deadline.min(Instant::now() + job.broker.settings.attempt_timeout);
     let stats = Arc::clone(&job.broker);
     attempts.running.push(index);
-    let over = Arc::new(AtomicBool::new(false));
-    attempts.started.push(Silence {
-        index,
-        since: Instant::now(),
-        over: Arc::clone(&over),
+    let told = Arc::new(Told {
+        answered: AtomicBool::new(false),
+        left: AtomicU64::new(flight.start() + flight.len() - flight.resume_offset()),
+        kept: AtomicU64::new(0),
     });
-    attempts.set.spawn(async move {
+    let telling = Arc::clone(&told);
+    let since = Instant::now();
+    let task = attempts.set.spawn(async move {
         let result = attempt(
             &slot,
             &flight,
@@ -411,17 +512,25 @@ fn start_attempt(
             demand,
             wait,
             &stats,
-            &over,
+            &telling,
         )
         .await;
-        over.store(true, Ordering::Relaxed);
+        telling.answered.store(true, Ordering::Relaxed);
         (index, result)
     });
+    let started = Attempt {
+        index,
+        since,
+        told,
+        task,
+    };
+    attempts.started.push(started.clone());
+    started
 }
 
 /// One request to one source, its bytes delivered into the flight as they arrive. With `wait` a
-/// provider with no place left is waited for, and not answered busy at once. `answered` is set
-/// once the source answered.
+/// provider with no place left is waited for, and not answered busy at once. An answer whose run
+/// another source completed is read on: its fetch cancels it where that does not pay.
 #[allow(clippy::too_many_arguments)]
 async fn attempt(
     slot: &SourceSlot,
@@ -431,7 +540,7 @@ async fn attempt(
     demand: bool,
     wait: bool,
     broker: &BrokerInner,
-    answered: &AtomicBool,
+    told: &Told,
 ) -> Result<(), SourceFailure> {
     let end = flight.start() + flight.len();
     let in_flight = match &slot.provider {
@@ -445,7 +554,10 @@ async fn attempt(
             match place {
                 Some(read) => Some(read),
                 // Past what the provider granted: busy, answered by this node itself.
-                None => return Err(SourceFailure::new(SourceFault::Busy, "no read permit left")),
+                None => {
+                    crate::metrics::METRICS.peer_read_failed(true);
+                    return Err(SourceFailure::new(SourceFault::Busy, "no read permit left"));
+                }
             }
         }
         None => None,
@@ -453,6 +565,7 @@ async fn attempt(
     // Another source may have brought bytes while this one was waited for.
     let from = flight.resume_offset();
     if from >= end {
+        told.left.store(0, Ordering::Relaxed);
         return Ok(());
     }
     let request = FetchRequest {
@@ -469,22 +582,31 @@ async fn attempt(
     if slot.seeded {
         crate::metrics::METRICS.seeded_read();
     }
+    let mut granted = None;
     let outcome = tokio::time::timeout_at(attempt_end, async {
         let mut body = slot.source.fetch(request).await?;
-        answered.store(true, Ordering::Relaxed);
+        told.answered.store(true, Ordering::Relaxed);
+        granted = body.granted();
         let mut offset = from;
-        while let Some(frame) = body.next().await? {
+        while offset < end {
+            let Some(frame) = body.next().await? else {
+                break;
+            };
             let len = frame.len() as u64;
-            flight.deliver_counted(offset, frame, |kept| {
+            // Told first: an attempt whose bytes made the run whole has none left.
+            told.left
+                .store(end.saturating_sub(offset + len), Ordering::Relaxed);
+            let kept = flight.deliver_counted(offset, frame, |kept| {
+                told.kept.fetch_add(kept, Ordering::Relaxed);
                 broker.stats.count(Read::FetchedBytes, kept);
                 if slot.provider.is_some() {
                     crate::metrics::METRICS.peer_fetched(kept);
                 }
             });
-            offset += len;
-            if flight.end().is_some() {
-                break;
+            if kept < len {
+                broker.stats.count(Read::DiscardedBytes, len - kept);
             }
+            offset += len;
         }
         if offset < end && flight.end().is_none() {
             return Err(SourceFailure::new(
@@ -503,11 +625,14 @@ async fn attempt(
     });
     if let (Some(provider), Some(read)) = (&slot.provider, in_flight) {
         let now = Instant::now();
+        if let Err(failure) = &outcome {
+            crate::metrics::METRICS.peer_read_failed(failure.fault == SourceFault::Busy);
+        }
         let result = match &outcome {
-            Ok(()) => ProviderOutcome::Served { granted: 8 },
+            Ok(()) => ProviderOutcome::Served { granted },
             Err(failure) if failure.fault == SourceFault::Busy => ProviderOutcome::Busy {
                 background: !demand,
-                granted: 8,
+                granted: failure.granted,
             },
             Err(_) => ProviderOutcome::Failed,
         };
@@ -544,11 +669,18 @@ async fn settle(job: &FetchJob, permit: Option<Permit>) {
             }
         }
     } else {
-        // A background run keeps its place until written.
-        (
-            Some(broker.engine.background_room.take(flight.len()).await),
-            permit,
-        )
+        let room = &broker.engine.background_room;
+        match room.try_take(flight.len()) {
+            // The room bounds what waits for the disk: the place goes back, so the link is never
+            // idle for a write.
+            Some(room) => {
+                drop(permit);
+                (Some(room), None)
+            }
+            // With no room the run keeps its place until it is written: the background fetches no
+            // faster than the disk takes runs.
+            None => (Some(room.take(flight.len()).await), permit),
+        }
     };
     let stored = if flight.begin_write() {
         let object = job.object;

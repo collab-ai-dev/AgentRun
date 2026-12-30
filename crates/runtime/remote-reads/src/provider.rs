@@ -107,10 +107,13 @@ pub struct InFlight {
 /// How a read from a provider ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderOutcome {
-    /// It answered; `granted` is the reads in flight it grants this node.
-    Served { granted: u32 },
-    /// It answered busy.
-    Busy { background: bool, granted: u32 },
+    /// It answered; `granted` is the reads in flight it grants this node, where it said so.
+    Served { granted: Option<u32> },
+    /// It answered busy, or this node held its grant spent and asked nothing.
+    Busy {
+        background: bool,
+        granted: Option<u32>,
+    },
     /// It failed.
     Failed,
 }
@@ -217,10 +220,11 @@ impl ProviderRecord {
     }
 
     /// Starts a read of `bytes`, or answers busy locally when the reads in flight reach what the
-    /// provider granted (8 before its first answer).
+    /// provider granted (8 before its first answer). One that grants none is asked by one read at
+    /// a time: its answer says when it grants again.
     pub fn start(self: &Arc<Self>, bytes: u64, now: Instant) -> Option<InFlight> {
         let mut state = self.state.lock();
-        let limit = state.granted.unwrap_or(INITIAL_CONCURRENCY);
+        let limit = state.granted.unwrap_or(INITIAL_CONCURRENCY).max(1);
         if state.in_flight >= limit {
             return None;
         }
@@ -251,17 +255,16 @@ impl ProviderRecord {
                 state.failures = 0;
                 state.served_at = Some(now);
                 state.cooled_until = None;
-                state.granted = Some(granted);
-                state.background_room = state
-                    .background_room
-                    .map(|n| n + 1)
-                    .filter(|n| *n < granted);
+                state.granted = granted.or(state.granted);
+                let most = state.granted.unwrap_or(INITIAL_CONCURRENCY);
+                state.background_room =
+                    (state.background_room.map(|n| n + 1)).filter(|n| *n < most);
             }
             ProviderOutcome::Busy {
                 background,
                 granted,
             } => {
-                state.granted = Some(granted);
+                state.granted = granted.or(state.granted);
                 if background {
                     state.busy_background_until = Some(now + BUSY_PASS);
                     state.background_room = Some(state.in_flight.max(1));

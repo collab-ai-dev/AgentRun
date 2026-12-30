@@ -29,7 +29,7 @@
 ## Remote process
 
 The remote process has no memory limit, so its memory is bounded by construction ([node/remote-process.md](../node/remote-process.md#memory-bound)). For a node of 1,000 guests at the defaults,
-the bounded terms are: decoded cache 128 MiB; documents ≤ 2 GiB in flight; write-behind 384 MiB; windows 512 MiB; background requests ≤ 512 MiB; the response piece pool 256 MiB; a provider's
+the bounded terms are: decoded cache 128 MiB; documents ≤ 2 GiB in flight; write-behind 384 MiB; windows 512 MiB; background requests ≤ 512 MiB; guests' first windows 256 MiB; a provider's
 buffered bytes 256 MiB; demand reads on the wire up to 1,024 first windows of 256 KiB (256 MiB); upload part buffers of 4 objects × 4 parts × 16 MiB (256 MiB) for each publication turn and
 handoff step in flight; device queues about 190 to 270 MiB (1,000 devices at 195 to 275 KiB, M-77); the buffers of memory-device reads
 waiting on a fetch 256 MiB (a read past them waits for room as a task that holds none); prefault buffers ≤ 40 MiB; decoded frames of 8 × 64 KiB for each open generation; origin sockets of up to

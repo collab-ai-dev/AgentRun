@@ -9,7 +9,8 @@
 //! reader of a process holds the entries it reads ([`ChunkStore::hold`]) until it lets them go; the
 //! last to let one go closes it. The evictor ([`evict_oldest`], callable from any process) takes
 //! only exclusive locks it gets without waiting, renames the entry to a tombstone and then removes
-//! it, so an opener that raced it finds nothing rather than half an entry.
+//! it, so an opener that raced it finds nothing rather than half an entry. An object that a fill
+//! brought whole into a store is kept once: its entry goes ([`ChunkStore::supersede`]).
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -109,6 +110,13 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
 
     /// A reader of `name` lets its entry go: the last one closes it, so an evictor may take it.
     fn let_go(&self, _name: &ObjectName) {}
+
+    /// The node keeps `name` whole in a store that every read asks first: its entry is closed
+    /// and removed, also where readers hold it. Answers whether none is left; `false` where a
+    /// read runs on it now, or another process has it open.
+    fn supersede(&self, _name: &ObjectName) -> io::Result<bool> {
+        Ok(true)
+    }
 }
 
 /// What a whole entry's copy did.
@@ -872,6 +880,19 @@ impl ChunkStore for SparseCache {
         // Closed under the holders' lock: a reader holding the entry in between keeps it open.
         if last {
             self.close(name);
+        }
+    }
+
+    fn supersede(&self, name: &ObjectName) -> io::Result<bool> {
+        // A reader that comes back for it opens nothing, and reads as if it had never been.
+        self.close(name);
+        match evict_entry(&self.root, &name.to_string())? {
+            Evicted::InUse => Ok(false),
+            Evicted::Gone => Ok(true),
+            Evicted::Removed(_) => {
+                self.counters.evicted.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
         }
     }
 }

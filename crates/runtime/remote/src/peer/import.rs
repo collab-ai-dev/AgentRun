@@ -580,7 +580,7 @@ where
     let mut busy = 0u32;
     loop {
         let answer = read().await;
-        let is_busy = matches!(answer, Err(PeerFailure::Busy));
+        let is_busy = matches!(answer, Err(PeerFailure::Busy { .. }));
         busy += u32::from(is_busy);
         if is_busy && Instant::now() + pause < until {
             tokio::time::sleep(pause).await;

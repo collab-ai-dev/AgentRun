@@ -104,7 +104,10 @@ busy, states the share in `granted_reads`; a draining provider sends 0. A backgr
 A provider serves a request in this order: read it (2 s budget, holding no serve place meanwhile); decode and admit it (identity and size checks,
 authorization, last a serve place); read the bytes on a blocking thread under that place (documents from the node's materialized documents, its
 publication store or a complete local origin); send the answer as the stream's flow-control window takes it, letting go of the bytes and the place when
-the last part is sent, the stream is reset or the connection closes.
+the last part is sent, the stream is reset or the connection closes. A range is answered once its first 256 KiB are read; the rest is read in
+pieces of 1 MiB, at most two of them ahead of the stream. A read that fails after the answer began resets the stream. The consumer hands each
+frame on as it arrives, so a guest has its first chunk after one round trip and one piece, and a body cut in the middle leaves the bytes before the cut:
+the rest is asked of another source.
 
 ## Open work
 

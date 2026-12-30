@@ -132,6 +132,7 @@ pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 pub struct Server {
     pub addr: std::net::SocketAddr,
     pub requests: Arc<AtomicUsize>,
+    pub connections: Arc<AtomicUsize>,
     pub log: Arc<parking_lot::Mutex<Vec<Request>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -148,6 +149,8 @@ impl Server {
         let addr = listener.local_addr().unwrap();
         let handler: Handler = Arc::new(handler);
         let requests = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
         let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let (count, record) = (Arc::clone(&requests), Arc::clone(&log));
         let task = tokio::spawn(async move {
@@ -155,6 +158,7 @@ impl Server {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let handler = Arc::clone(&handler);
                 let (count, record) = (Arc::clone(&count), Arc::clone(&record));
                 tokio::spawn(async move {
@@ -165,6 +169,7 @@ impl Server {
         Server {
             addr,
             requests,
+            connections,
             log,
             task,
         }

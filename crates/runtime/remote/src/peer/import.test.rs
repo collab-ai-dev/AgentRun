@@ -156,7 +156,7 @@ async fn a_busy_source_is_waited_out_until_the_deadline_and_a_refusal_is_not() {
         asked.store(0, Ordering::SeqCst);
         move || async move {
             if asked.fetch_add(1, Ordering::SeqCst) < times {
-                Err(PeerFailure::Busy)
+                Err(PeerFailure::Busy { granted: None })
             } else {
                 last()
             }
@@ -176,13 +176,13 @@ async fn a_busy_source_is_waited_out_until_the_deadline_and_a_refusal_is_not() {
     let started = Instant::now();
     let until = started + Duration::from_secs(2);
     let answer = super::while_busy(until, "a document", ask(u32::MAX, served)).await;
-    assert!(matches!(answer, Err(PeerFailure::Busy)));
+    assert!(matches!(answer, Err(PeerFailure::Busy { .. })));
     assert_eq!(asked.load(Ordering::SeqCst), 7);
     assert_eq!(started.elapsed(), Duration::from_millis(1_750));
 
     // An instant already past asks once.
     let answer = super::while_busy(Instant::now(), "a document", ask(u32::MAX, served)).await;
-    assert!(matches!(answer, Err(PeerFailure::Busy)));
+    assert!(matches!(answer, Err(PeerFailure::Busy { .. })));
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 
     // Any other answer is the read's.

@@ -90,6 +90,8 @@ pub enum SourceFault {
 pub struct SourceFailure {
     pub fault: SourceFault,
     pub reason: String,
+    /// The reads in flight a peer granted this node with the failure, where it answered.
+    pub granted: Option<u32>,
 }
 
 impl SourceFailure {
@@ -98,7 +100,15 @@ impl SourceFailure {
         SourceFailure {
             fault,
             reason: reason.into(),
+            granted: None,
         }
+    }
+
+    /// The same failure, with the reads in flight the peer granted as it answered.
+    #[must_use]
+    pub fn granting(mut self, granted: Option<u32>) -> Self {
+        self.granted = granted;
+        self
     }
 }
 
@@ -124,6 +134,12 @@ impl From<OriginError> for SourceFailure {
 pub trait SourceBody: Send {
     /// The next frame, or `None` once every byte asked arrived.
     fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, SourceFailure>>;
+
+    /// The reads in flight a peer granted this node with its answer; a source that grants none
+    /// says nothing.
+    fn granted(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A source of ranges of whole objects.

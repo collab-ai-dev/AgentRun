@@ -13,14 +13,14 @@ use agentrun_identity::ObjectDigest;
 use agentrun_remote::fill::StoreDirs;
 use agentrun_remote::peer::wire::{DocumentRead, RangePriority, RangeRead, RootRead, version};
 use agentrun_remote::peer::{
-    AdmissionLimits, Authorization, ClientSettings, LocalHeld, Member, MemberView, PeerClient,
-    PeerFailure, PeerImports, PeerServer, PeerSource, ProviderAdmission, ProviderSettings,
-    RangeIdentity, ReadContext,
+    AdmissionLimits, Authorization, ClientSettings, HeldBytes, LocalHeld, Member, MemberView,
+    PeerClient, PeerFailure, PeerImports, PeerServer, PeerSource, ProviderAdmission,
+    ProviderSettings, RangeIdentity, ReadContext,
 };
 use agentrun_remote::records::peer::{NamedPeer, PeerDocumentFetch, PeerObjectsFetch, SizedDigest};
 use agentrun_remote_reads::{
     BrokerConfig, BrokerKind, BrokerSettings, Engine, EngineSettings, ObjectRef, PeerEndpoint,
-    RangeBroker, ReadKind, RemoteSource,
+    RangeBroker, ReadKind, RemoteSource, SourceFault,
 };
 use tokio::net::TcpListener;
 use tokio::time::Instant;
@@ -47,6 +47,14 @@ fn identity(seed: u8) -> RangeIdentity {
 }
 
 async fn provider(limits: AdmissionLimits) -> Provider {
+    provider_over(limits, |held| Arc::new(held)).await
+}
+
+/// A provider of what `over` makes of the bytes its directories hold.
+async fn provider_over(
+    limits: AdmissionLimits,
+    over: impl FnOnce(LocalHeld) -> Arc<dyn HeldBytes>,
+) -> Provider {
     let dir = tempfile::tempdir().unwrap();
     let (objects, documents, roots) = (
         dir.path().join("hydrated"),
@@ -62,7 +70,7 @@ async fn provider(limits: AdmissionLimits) -> Provider {
         "node-a/1".into(),
         Authorization::Membership(Arc::clone(&view)),
         ProviderAdmission::new(limits),
-        Arc::new(LocalHeld::new(
+        over(LocalHeld::new(
             vec![objects.clone()],
             vec![documents.clone()],
             vec![roots],
@@ -252,7 +260,7 @@ async fn a_caller_is_admitted_by_the_key_it_proved_and_its_incarnation() {
     assert!(
         matches!(
             stranger.range(&peer, read, soon()).await,
-            Err(PeerFailure::Busy)
+            Err(PeerFailure::Busy { .. })
         ),
         "a key the view does not name is answered busy"
     );
@@ -265,7 +273,7 @@ async fn a_caller_is_admitted_by_the_key_it_proved_and_its_incarnation() {
     assert!(
         matches!(
             started_again.range(&peer, read, soon()).await,
-            Err(PeerFailure::Busy)
+            Err(PeerFailure::Busy { .. })
         ),
         "a member's next incarnation waits for the view"
     );
@@ -329,13 +337,13 @@ async fn a_draining_provider_is_busy_and_grants_nothing() {
     let read = range(&client, &peer, digest, 4096, 0, 4096);
     assert!(matches!(
         client.range(&peer, read, soon()).await,
-        Err(PeerFailure::Busy)
+        Err(PeerFailure::Busy { .. })
     ));
     let read = range(&client, &peer, digest, 4096, 0, 4096);
     assert!(
         matches!(
             client.range(&peer, read, soon()).await,
-            Err(PeerFailure::Busy)
+            Err(PeerFailure::Busy { .. })
         ),
         "a grant of 0 makes the consumer busy itself"
     );
@@ -380,6 +388,138 @@ async fn a_provider_serves_a_broker_as_its_source() {
         .await
         .unwrap();
     assert_eq!(buf, &bytes[150_000..250_000]);
+}
+
+/// Held bytes whose reads past `from` wait until the gate says how they go: `true` reads, `false`
+/// fails.
+#[derive(Debug)]
+struct Gated {
+    held: LocalHeld,
+    from: u64,
+    gate: parking_lot::Mutex<std::sync::mpsc::Receiver<bool>>,
+}
+
+impl HeldBytes for Gated {
+    fn read_object(
+        &self,
+        digest: &ObjectDigest,
+        size: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<bool> {
+        if offset >= self.from && !self.gate.lock().recv().unwrap() {
+            return Err(std::io::Error::other("the disk failed"));
+        }
+        self.held.read_object(digest, size, offset, buf)
+    }
+
+    fn document(&self, digest: &ObjectDigest) -> std::io::Result<Option<Vec<u8>>> {
+        self.held.document(digest)
+    }
+
+    fn root(&self, digest: &ObjectDigest) -> std::io::Result<Option<Vec<u8>>> {
+        self.held.root(digest)
+    }
+}
+
+/// The bytes of a 4 MiB range arrive before its last ones are read, and those before a failure
+/// stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_streams_while_the_provider_reads_it() {
+    let first = 256u64 << 10;
+    let (open, gate) = std::sync::mpsc::channel();
+    let provider = provider_over(AdmissionLimits::default(), |held| {
+        Arc::new(Gated {
+            held,
+            from: first,
+            gate: gate.into(),
+        })
+    })
+    .await;
+    let consumer = identity(10);
+    admit(&provider.view, &consumer, "node-j/1");
+    let client = PeerClient::new(
+        consumer.clone(),
+        "node-j/1".into(),
+        ClientSettings::default(),
+    );
+    let peer = endpoint_of(&provider);
+    let bytes = payload(4 << 20);
+    let digest = hold(&provider, &bytes);
+    let ask = || range(&client, &peer, digest, 4 << 20, 0, 4 << 20);
+    let mut body = client.range_body(&peer, ask(), soon()).await.unwrap();
+    assert_eq!(body.granted(), 32);
+    let mut got = Vec::new();
+    while (got.len() as u64) < first {
+        got.extend_from_slice(&body.next_frame().await.unwrap().unwrap());
+    }
+    assert_eq!(got, &bytes[..first as usize]);
+    assert_eq!(provider.server.admission().in_flight(), 1);
+    // 3.75 MiB are left, in reads of 1 MiB.
+    for _ in 0..4 {
+        open.send(true).unwrap();
+    }
+    while let Some(frame) = body.next_frame().await.unwrap() {
+        got.extend_from_slice(&frame);
+    }
+    assert!(got == bytes);
+    drop(body);
+
+    // The second of the later reads fails: what came before it is there.
+    let mut body = client.range_body(&peer, ask(), soon()).await.unwrap();
+    open.send(true).unwrap();
+    open.send(false).unwrap();
+    let mut got = Vec::new();
+    let failure = loop {
+        match body.next_frame().await {
+            Ok(frame) => got.extend_from_slice(&frame.unwrap()),
+            Err(failure) => break failure,
+        }
+    };
+    assert!(matches!(failure, PeerFailure::Transport(_)), "{failure:?}");
+    assert!(got.len() as u64 >= first && got[..] == bytes[..got.len()]);
+    drop(body);
+    // Neither serve holds its place.
+    let ended = async {
+        while provider.server.admission().in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), ended)
+        .await
+        .unwrap();
+}
+
+/// A consumer alone at an idle provider has the 32 reads in flight it was granted, not the 8 it
+/// starts with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_reaches_the_record_the_broker_asks_by() {
+    let provider = provider(AdmissionLimits::default()).await;
+    let consumer = identity(11);
+    admit(&provider.view, &consumer, "node-k/1");
+    let client = PeerClient::new(
+        consumer.clone(),
+        "node-k/1".into(),
+        ClientSettings::default(),
+    );
+    let peer = endpoint_of(&provider);
+    let bytes = payload(1 << 20);
+    let digest = hold(&provider, &bytes);
+    let source = PeerSource::new(client, peer, Arc::new(ReadContext::default()));
+    let request = |offset| agentrun_remote_reads::FetchRequest {
+        object: ObjectRef::new(ObjectName::Content(digest), bytes.len() as u64),
+        offset,
+        length: 16_384,
+        deadline: soon(),
+        priority: agentrun_remote_reads::Priority::Foreground,
+    };
+    let body = source.fetch(request(0)).await.unwrap();
+    assert_eq!(body.granted(), Some(32));
+    provider.server.admission().set_draining(true);
+    let Err(busy) = source.fetch(request(16_384)).await else {
+        panic!("a draining provider serves nothing");
+    };
+    assert_eq!((busy.fault, busy.granted), (SourceFault::Busy, Some(0)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -242,7 +242,6 @@ demand_ceiling = 1024
 background_budget = 128
 window_budget_mib = 512
 decoded_cache_mib = 128
-response_piece_mib = 2
 device_ring_threads = 64
 device_io_threads = 64
 device_read_threads = 64

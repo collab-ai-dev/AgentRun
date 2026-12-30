@@ -3,7 +3,9 @@
 //! A run's bytes are published in order and only grow: an attempt that delivers bytes the flight
 //! already holds has them discarded before any checksum, decode or cache write, so racing and
 //! hedged attempts keep each byte once by offset. A guest's read that joins waits only for the
-//! bytes it lacks; background work waits for the whole run.
+//! bytes it lacks; background work waits for the whole run. Each waiter names the bytes it waits
+//! for and is woken once, as they are there or the flight ended: a run of many frames that many
+//! guests joined wakes each of them once, and not once for each frame.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -39,9 +41,32 @@ pub(crate) enum WriteState {
     Done,
 }
 
+/// A reader that waits for the run's first `until` bytes, or for its end.
+#[derive(Debug)]
+struct Waiter {
+    until: u64,
+    told: Arc<Notify>,
+}
+
+/// Takes its waiter back where the wait is dropped before it was told.
+struct Leaves<'a> {
+    flight: &'a Flight,
+    told: Arc<Notify>,
+}
+
+impl Drop for Leaves<'_> {
+    fn drop(&mut self) {
+        let mut state = self.flight.state.lock();
+        state
+            .waiters
+            .retain(|waiter| !Arc::ptr_eq(&waiter.told, &self.told));
+    }
+}
+
 #[derive(Debug)]
 struct State {
     segments: Vec<Bytes>,
+    waiters: Vec<Waiter>,
     buffers: Buffers,
     delivered: u64,
     end: Option<FlightEnd>,
@@ -52,6 +77,21 @@ struct State {
 }
 
 impl State {
+    /// Takes the waiters whose bytes are there, every one of them once the fetch ended: they are
+    /// told once the state's lock is let go.
+    fn take_reached(&mut self) -> Vec<Arc<Notify>> {
+        let (delivered, ended) = (self.delivered, self.end.is_some());
+        let mut reached = Vec::new();
+        self.waiters.retain(|waiter| {
+            let there = ended || waiter.until <= delivered;
+            if there {
+                reached.push(Arc::clone(&waiter.told));
+            }
+            !there
+        });
+        reached
+    }
+
     /// Ends the fetch; a fetch already ended keeps its end unless `replace`.
     fn set_end(&mut self, end: FlightEnd, replace: bool) {
         if replace || self.end.is_none() {
@@ -101,6 +141,7 @@ pub struct Flight {
     start: u64,
     len: u64,
     state: Mutex<State>,
+    /// Told of every change: the flight's own fetch waits on it.
     progress: Notify,
     write_done: Notify,
     promoted: Notify,
@@ -134,6 +175,7 @@ impl Flight {
             len,
             state: Mutex::new(State {
                 segments: Vec::new(),
+                waiters: Vec::new(),
                 buffers: Buffers {
                     count: 0,
                     bytes: 0,
@@ -324,62 +366,75 @@ impl Flight {
         if complete {
             state.set_end(FlightEnd::Complete, false);
         }
+        let reached = state.take_reached();
         drop(state);
         if complete {
             *self.budget.lock() = None;
         }
-        self.progress.notify_waiters();
+        self.tell(reached);
         take
     }
 
     /// Ends the flight (a failure or a withdrawal); a flight already ended keeps its end.
     pub(crate) fn finish(&self, end: FlightEnd) {
-        self.state.lock().set_end(end, false);
+        let reached = {
+            let mut state = self.state.lock();
+            state.set_end(end, false);
+            state.take_reached()
+        };
         *self.budget.lock() = None;
+        self.tell(reached);
+    }
+
+    /// Wakes the fetch and the waiters `reached`, under no lock.
+    fn tell(&self, reached: Vec<Arc<Notify>>) {
         self.progress.notify_waiters();
+        for told in reached {
+            told.notify_one();
+        }
     }
 
     /// Copies the delivered bytes at object offset `offset` into `buf`; answers the bytes copied.
     pub fn copy_out(&self, offset: u64, buf: &mut [u8]) -> usize {
-        self.copy_from(&self.state.lock(), offset, buf)
+        let parts = self.parts(&self.state.lock(), offset, buf.len());
+        gather(&parts, buf)
     }
 
     /// [`Flight::copy_out`] of a run not withdrawn: a withdrawn run copies nothing. The check and
-    /// the copy are one step, so no byte of a run withdrawn before it is copied.
+    /// the hold on the bytes are one step, so no byte of a run withdrawn before it is copied.
     pub(crate) fn copy_kept(&self, offset: u64, buf: &mut [u8]) -> usize {
-        let state = self.state.lock();
-        if state.withdrawn {
-            return 0;
-        }
-        self.copy_from(&state, offset, buf)
+        let parts = {
+            let state = self.state.lock();
+            if state.withdrawn {
+                return 0;
+            }
+            self.parts(&state, offset, buf.len())
+        };
+        gather(&parts, buf)
     }
 
-    fn copy_from(&self, state: &State, offset: u64, buf: &mut [u8]) -> usize {
-        let Some(mut relative) = offset.checked_sub(self.start) else {
-            return 0;
+    /// The delivered bytes from object offset `offset`, at most `len` of them, in order: held and
+    /// not copied, so that no copy runs under the lock that the next delivery takes.
+    fn parts(&self, state: &State, offset: u64, len: usize) -> Vec<Bytes> {
+        let Some(relative) = offset.checked_sub(self.start) else {
+            return Vec::new();
         };
-        let want_end = (relative + buf.len() as u64).min(state.delivered);
-        if relative >= want_end {
-            return 0;
-        }
-        let mut copied = 0usize;
+        let want_end = (relative + len as u64).min(state.delivered);
+        let mut parts = Vec::new();
         let mut segment_start = 0u64;
         for segment in &state.segments {
-            let segment_end = segment_start + segment.len() as u64;
-            if segment_end > relative && segment_start < want_end {
-                let from = (relative - segment_start) as usize;
-                let to = (want_end.min(segment_end) - segment_start) as usize;
-                let n = to - from;
-                buf[copied..copied + n].copy_from_slice(&segment[from..to]);
-                copied += n;
-                relative += n as u64;
-            }
-            if segment_end >= want_end {
+            if segment_start >= want_end {
                 break;
+            }
+            let segment_end = segment_start + segment.len() as u64;
+            if segment_end > relative {
+                let from = relative.saturating_sub(segment_start) as usize;
+                let to = (want_end.min(segment_end) - segment_start) as usize;
+                parts.push(segment.slice(from..to));
             }
             segment_start = segment_end;
         }
-        copied
+        parts
     }
 
     /// The run's bytes in order, once complete.
@@ -392,20 +447,34 @@ impl Flight {
     pub async fn wait_for(&self, until: u64) -> Option<FlightEnd> {
         let target = until.saturating_sub(self.start).min(self.len);
         loop {
-            let notified = self.progress.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let state = self.state.lock();
-                if state.delivered >= target {
-                    return None;
-                }
-                if let Some(end) = &state.end {
-                    return Some(end.clone());
-                }
+            self.reached(target).await;
+            let state = self.state.lock();
+            if state.delivered >= target {
+                return None;
             }
-            notified.await;
+            if let Some(end) = &state.end {
+                return Some(end.clone());
+            }
         }
+    }
+
+    /// Waits until the run's first `until` bytes are there or the flight ended. No other delivery
+    /// wakes it.
+    async fn reached(&self, until: u64) {
+        let told = {
+            let mut state = self.state.lock();
+            if state.delivered >= until || state.end.is_some() {
+                return;
+            }
+            let told = Arc::new(Notify::new());
+            state.waiters.push(Waiter {
+                until,
+                told: Arc::clone(&told),
+            });
+            told
+        };
+        let leaves = Leaves { flight: self, told };
+        leaves.told.notified().await;
     }
 
     /// Waits for any change: more bytes or an end.
@@ -427,13 +496,10 @@ impl Flight {
     /// Waits for the flight's end.
     pub async fn wait_end(&self) -> FlightEnd {
         loop {
-            let notified = self.progress.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             if let Some(end) = self.end() {
                 return end;
             }
-            notified.await;
+            self.reached(u64::MAX).await;
         }
     }
 
@@ -472,14 +538,14 @@ impl Flight {
 
     /// Withdraws the run: answers whether its write runs (and must be waited for).
     pub(crate) fn withdraw(&self) -> bool {
-        let writing = {
+        let (writing, reached) = {
             let mut state = self.state.lock();
             state.withdrawn = true;
             state.set_end(FlightEnd::Withdrawn, true);
-            state.write == WriteState::Writing
+            (state.write == WriteState::Writing, state.take_reached())
         };
         *self.budget.lock() = None;
-        self.progress.notify_waiters();
+        self.tell(reached);
         self.write_done.notify_waiters();
         writing
     }
@@ -512,6 +578,17 @@ impl Flight {
             notified.await;
         }
     }
+}
+
+/// Copies `parts` into `buf`, one after another; answers the bytes copied.
+fn gather(parts: &[Bytes], buf: &mut [u8]) -> usize {
+    let mut copied = 0;
+    for part in parts {
+        let to = copied + part.len();
+        buf[copied..to].copy_from_slice(part);
+        copied = to;
+    }
+    copied
 }
 
 #[cfg(test)]

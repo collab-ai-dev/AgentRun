@@ -255,6 +255,7 @@ pub struct ReadStats {
     family: Option<(ReadsKind, &'static EngineMetrics)>,
     pub faulted_bytes: AtomicU64,
     pub fetched_bytes: AtomicU64,
+    pub discarded_bytes: AtomicU64,
     pub local_reads: AtomicU64,
     pub local_read_errors: AtomicU64,
     pub local_damaged: AtomicU64,
@@ -270,8 +271,12 @@ pub struct ReadStats {
     pub source_retries: AtomicU64,
     pub source_failures: AtomicU64,
     pub hedges: AtomicU64,
+    pub hedges_won: AtomicU64,
+    pub losers_drained: AtomicU64,
+    pub losers_cut: AtomicU64,
     pub readaheads: AtomicU64,
     pub readaheads_reached: AtomicU64,
+    pub windows_doubled: AtomicU64,
     pub windows_cut: AtomicU64,
     pub withdrawals: AtomicU64,
 }
@@ -281,6 +286,7 @@ pub struct ReadStats {
 pub struct ReadStatsSnapshot {
     pub faulted_bytes: u64,
     pub fetched_bytes: u64,
+    pub discarded_bytes: u64,
     pub local_reads: u64,
     pub local_read_errors: u64,
     pub local_damaged: u64,
@@ -296,8 +302,12 @@ pub struct ReadStatsSnapshot {
     pub source_retries: u64,
     pub source_failures: u64,
     pub hedges: u64,
+    pub hedges_won: u64,
+    pub losers_drained: u64,
+    pub losers_cut: u64,
     pub readaheads: u64,
     pub readaheads_reached: u64,
+    pub windows_doubled: u64,
     pub windows_cut: u64,
     pub withdrawals: u64,
 }
@@ -308,6 +318,7 @@ impl ReadStatsSnapshot {
         ReadStatsSnapshot {
             faulted_bytes: self.faulted_bytes + other.faulted_bytes,
             fetched_bytes: self.fetched_bytes + other.fetched_bytes,
+            discarded_bytes: self.discarded_bytes + other.discarded_bytes,
             local_reads: self.local_reads + other.local_reads,
             local_read_errors: self.local_read_errors + other.local_read_errors,
             local_damaged: self.local_damaged + other.local_damaged,
@@ -323,8 +334,12 @@ impl ReadStatsSnapshot {
             source_retries: self.source_retries + other.source_retries,
             source_failures: self.source_failures + other.source_failures,
             hedges: self.hedges + other.hedges,
+            hedges_won: self.hedges_won + other.hedges_won,
+            losers_drained: self.losers_drained + other.losers_drained,
+            losers_cut: self.losers_cut + other.losers_cut,
             readaheads: self.readaheads + other.readaheads,
             readaheads_reached: self.readaheads_reached + other.readaheads_reached,
+            windows_doubled: self.windows_doubled + other.windows_doubled,
             windows_cut: self.windows_cut + other.windows_cut,
             withdrawals: self.withdrawals + other.withdrawals,
         }
@@ -344,6 +359,7 @@ impl ReadStats {
         match read {
             Read::FaultedBytes => &self.faulted_bytes,
             Read::FetchedBytes => &self.fetched_bytes,
+            Read::DiscardedBytes => &self.discarded_bytes,
             Read::LocalReads => &self.local_reads,
             Read::LocalReadErrors => &self.local_read_errors,
             Read::LocalDamaged => &self.local_damaged,
@@ -359,8 +375,12 @@ impl ReadStats {
             Read::SourceRetries => &self.source_retries,
             Read::SourceFailures => &self.source_failures,
             Read::Hedges => &self.hedges,
+            Read::HedgesWon => &self.hedges_won,
+            Read::LosersDrained => &self.losers_drained,
+            Read::LosersCut => &self.losers_cut,
             Read::Readaheads => &self.readaheads,
             Read::ReadaheadsReached => &self.readaheads_reached,
+            Read::WindowsDoubled => &self.windows_doubled,
             Read::WindowsCut => &self.windows_cut,
             Read::Withdrawals => &self.withdrawals,
         }
@@ -382,6 +402,7 @@ impl ReadStats {
         ReadStatsSnapshot {
             faulted_bytes: get(&self.faulted_bytes),
             fetched_bytes: get(&self.fetched_bytes),
+            discarded_bytes: get(&self.discarded_bytes),
             local_reads: get(&self.local_reads),
             local_read_errors: get(&self.local_read_errors),
             local_damaged: get(&self.local_damaged),
@@ -397,8 +418,12 @@ impl ReadStats {
             source_retries: get(&self.source_retries),
             source_failures: get(&self.source_failures),
             hedges: get(&self.hedges),
+            hedges_won: get(&self.hedges_won),
+            losers_drained: get(&self.losers_drained),
+            losers_cut: get(&self.losers_cut),
             readaheads: get(&self.readaheads),
             readaheads_reached: get(&self.readaheads_reached),
+            windows_doubled: get(&self.windows_doubled),
             windows_cut: get(&self.windows_cut),
             withdrawals: get(&self.withdrawals),
         }
@@ -1910,6 +1935,8 @@ impl BrokerInner {
                     // The stream goes on in first windows, which take no room.
                     self.stats.count(Read::WindowsCut, 1);
                     plan.end = plan.base_end;
+                } else {
+                    self.stats.count(Read::WindowsDoubled, 1);
                 }
             }
             if plan.end > last + 1 {

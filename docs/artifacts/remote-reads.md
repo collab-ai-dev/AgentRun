@@ -130,7 +130,10 @@ holds back waits for one piece at most. **Many processes share the directory**: 
 `lock` (tried without waiting; finding it held exclusively is a miss, not a wait) and stamps its modification time at
 open and at close, which is the order eviction follows; after locking, the opener checks that the inode it locked is still
 the path's. A broker holds the entry of each object it reads from its first read until the broker goes (its backing closes,
-its fill ends); the last broker of the process to let an entry go closes it, so the disk guard may take it. The evictor takes only exclusive locks it gets without waiting, renames the entry to a tombstone
+its fill ends); the last broker of the process to let an entry go closes it, so the disk guard may take it. **An object that a
+fill brought whole into the hydration store is kept once**: 2 s after the file is in place (a backing remembers for 500 ms that the
+store lacked it) its entry is closed and removed, also under brokers that hold it, which read the file from then on; an entry
+that a read or another process has open is tried again after 10 s and after 60 s, and then left to the disk guard. The evictor takes only exclusive locks it gets without waiting, renames the entry to a tombstone
 (`.evicting-<name>-<suffix>`) and then removes it, so an opener that raced it finds nothing rather than half an entry;
 later passes remove leftover tombstones. An open is tried 3 times; an absent entry is remembered for 500 ms; a cache I/O
 failure is a counted miss. A cache write reserves nothing: one that meets a full disk
@@ -169,10 +172,9 @@ missing copy), the read looks again and claims what it still lacks from its own 
 flight brings no byte for the 5 s of one attempt, a guest that waits on it withdraws it and fetches the run itself;
 the other backing's readers then join that fetch.
 
-**Response pieces.** The HTTP transport copies each response frame into fixed pieces of
-`remote.response_piece_mib` (1, 2 or 4; 2), made as the body reaches them, taken from a piece pool and
-returned when the last slice drops. A run is its pieces in order; nothing joins them at the end. A
-piece is a whole number of chunks, so every chunk is a slice of one piece.
+**Response frames.** A run keeps the frames of its answer as the HTTP client made them, in order; nothing
+copies or joins them. What they hold is bounded by what may be in flight (the demand ceiling, the window budget, the
+background budget) and, once they arrived, by the write-behind rooms.
 
 ## Miss widening and streams
 
@@ -257,7 +259,8 @@ place yet, waits for one of the startup class instead.
 9. **Write-behind rooms**: runs waiting for their cache writes are bounded to 256 MiB for guests' runs
 and 128 MiB for background runs. A guest's read is answered when its bytes arrive and a task writes
 the run after; with no room, the run is not written and the next read fetches it again. A
-background run is written before its fetch answers; with no room it keeps its place until written,
+background run is written before its fetch answers. It gives its place back once the room took it, so
+no place stands idle for a write; with no room it keeps its place until written,
 so the background fetches no faster than the disk takes runs.
 
 10. **Window budget**: what a doubled window adds past the first window, and each window ahead, share
@@ -294,27 +297,21 @@ sources the admitted caller supplied.
 | Field | Meaning |
 |---|---|
 | `primary`, `secondaries` | The source launched first; other admitted sources in order |
-| `mode` | `single`, `ordered`, `race` or `hedged` |
-| `hedge_delay` | Delay before a secondary (`hedged` only) |
+| `mode` | `single`, `ordered` or `race` |
 | `max_active_attempts` | 1 or 2 |
 | `max_total_attempts` | 1 to 1,024 lifetime starts |
 | `reserved_failover_attempts` | Starts kept for failover |
-| `loser_disposal` | `auto`, `abort` or a bounded drain |
-| `adaptive` | Whether the adaptive policy may suppress optional attempts |
 
 **The built-in plan** (no route configured): local classes first, with no arbiter and no network
 reservation; the first object-storage source is primary; peers are secondaries, at most 31, one per
 provider identity; a foreground read races the primary and one secondary; a background read is
 `ordered`; a single remote source uses `single`. Its numbers: `max_active_attempts` 1 for a single source, else 2;
-`max_total_attempts` 8; `reserved_failover_attempts` 1 when there are secondaries, else 0; `hedge_delay` 0; loser disposal
-`auto`; `adaptive` only for a foreground read with secondaries. With `remote_read.background_peer_first`, a background
+`max_total_attempts` 8; `reserved_failover_attempts` 1 when there are secondaries, else 0. With
+`remote_read.background_peer_first`, a background
 read of an object a peer is known to hold leads with the peer, and the origin follows; a guest who
 comes to wait promotes it to a race in which the peer stays primary.
 
-**Configured routes** (`remote_read.routing`) name sources (`peer_pool`, `object_storage`,
-`oci_registry`, `peer`), profiles and rules by read kind (`bootstrap`, `metadata`, `payload`) and
-purpose (`read`, `prefetch`, `fill`). A route binds only to sources the read admitted; one that matches
-none or two refuses.
+No setting routes a read: its sources are those of its backing, and their order is the built-in plan's.
 
 ## Hedging one origin
 
@@ -367,21 +364,21 @@ than the kernel's own. Elsewhere, or where the limit cannot be read, the kernel 
 refused before its body is read, `Content-Range` must name exactly the interval asked (absent is accepted), and a clean body of the wrong
 length is a refusal. At most 5 redirects; the credential is dropped on a redirect to another origin.
 
-## Secondary limits
+## Losing requests
 
-The primary never waits on these; they bound optional work only.
+A race, or a hedge, leaves a request that lost once the run is whole. No reader waits for it. Cancelling it closes its HTTP/1
+connection, and the next request pays a new handshake, so a small rest is read to its end:
 
-| Limit (not built: no key sets one) | Value |
+| Limit (no key sets one) | Value |
 |---|---|
-| Duplicate requests at once | 32 |
-| Secondary bytes per second, and their burst | Unlimited |
-| Tasks that drain a losing body, at once | 32 |
-| What one of them reads at most | 256 KiB |
-| How long one of them runs at most | 50 ms |
+| What a losing request may have left, whether or not its answer came | 256 KiB |
+| How long it is read on | 50 ms |
+| Fetches whose losers are read on, at once | 32 |
 
-The adaptive policy samples every 5 s, needs 32 starts, suppresses after 3 low windows, cools down for
-15 s and probes twice; it changes optional concurrency only. **Losing bytes are discarded before any
-checksum, decode or cache write.**
+Any other loser is cancelled. A loser that is read on holds no place of the scheduler. **Losing bytes are discarded before any
+checksum, decode or cache write.** `losers_drained`, `losers_cut` and `discarded_bytes` count them
+([operations/metrics.md](../operations/metrics.md)). A losing peer's latency counts whole where its answer was
+read to its end, and not at all where it was cancelled. The three values are design goals, not measured.
 
 ## Peer discovery
 
@@ -434,7 +431,8 @@ every pool shares. A failed read cools the provider down for 1 s, doubling to 30
 answers busy is passed over for 100 ms and counts as no failure; a busy answer to a background read
 passes it over for background reads only. A node has at most the reads in flight to one provider that
 the provider last granted it, and 8 before the first
-answer; a read past it is answered busy by the node itself, with no round trip.
+answer; a read past it is answered busy by the node itself, with no round trip. Every answer states the grant, so a lone
+reader of an idle provider has 32 in flight; a provider that grants none is asked by one read at a time.
 
 A background read that leads with a peer (`remote_read.background_peer_first`) is not answered busy: it waits for its place
 there, over a busy pass too, and goes to the origin once the provider served no read for 250 ms, or after 1 s in all. A restore names a whole memory at once, and
@@ -647,11 +645,11 @@ member, whatever source a request names.
 | `remote.background_budget` | 128 | Background requests in flight |
 | `remote.window_budget_mib` | 512 | Window bytes on the wire |
 | `remote.decoded_cache_mib` | 128 | Decoded block cache |
-| `remote.response_piece_mib` | 2 | Response piece size |
 
 ## Open work
 
-A read that joins a flight past the bytes the flight delivered waits for the prefix; how such a join is
+A foreground read races a hinted peer whatever the peer's past: a node whose peers never win sends one more request for each
+guest miss, and nothing stops it. `discarded_bytes` against `fetched_bytes` shows what that costs. A read that joins a flight past the bytes the flight delivered waits for the prefix; how such a join is
 served is not decided ([decisions/open-questions.md](../decisions/open-questions.md#far-joins)). The
 time and the provider's CPU of a peer read over HTTP/2 on TLS are not measured
 ([decisions/open-questions.md](../decisions/open-questions.md#peer-transport-cost)).
