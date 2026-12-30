@@ -2769,7 +2769,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
 }
 
 /// The public refusal of a create the placement step did not place: one fixed text per reason,
-/// never one that a node wrote.
+/// never one that a node wrote. What the sandbox's own guest said is added to it.
 pub fn refusal(why: &Reason) -> ApiError {
     match why {
         Reason::QueueFull => ApiError::refused_when(
@@ -2791,11 +2791,19 @@ pub fn refusal(why: &Reason) -> ApiError {
         ),
         Reason::Failed {
             class: FailureClass::GuestFault,
+            told,
             ..
-        } => ApiError::refused(
-            PublicCode::SandboxNotReady,
-            "the guest did not become ready",
-        ),
+        } => {
+            let ready = "the guest did not become ready";
+            ApiError::refused(
+                PublicCode::SandboxNotReady,
+                if told.is_empty() {
+                    ready.to_owned()
+                } else {
+                    format!("{ready}: {told}")
+                },
+            )
+        }
         Reason::Unsupported => unsupported("no node of this cell can ever take the create"),
         Reason::Rejected {
             code: RejectionCode::DiskVersionNotFound,

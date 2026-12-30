@@ -61,6 +61,12 @@ fn a_builds_lifetime_has_its_first_calls_twice() {
         {"argv": ["/bin/b"], "timeout_ms": 5_000},
     ]});
     assert_eq!(build_calls(Some(&application(30, &prime))), secs(110));
+    // Its hook before the capture runs in the build's guest alone.
+    let hooked = json!({"hooks": {"before_checkpoint": {
+        "action": {"kind": "exec", "argv": ["/bin/flush"]},
+        "mode": "sync", "on_failure": "abort", "timeout_ms": 40_000,
+    }}});
+    assert_eq!(build_calls(Some(&application(30, &hooked))), secs(100));
 }
 
 #[test]

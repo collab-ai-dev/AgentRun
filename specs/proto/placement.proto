@@ -252,6 +252,7 @@ message CreateFailed {
   RejectionPhase phase = 3;
   string detail = 4;                  // for logs only
   LostStock lost_stock = 5;           // a failed take's alone: the idle sandbox it had picked
+  string public_detail = 6;           // what the sandbox's own guest said, for the caller; at most 512 bytes
 }
 
 // The idle sandbox that a take picked and failed with: no other take gets it.

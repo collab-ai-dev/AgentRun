@@ -428,6 +428,9 @@ pub struct CreateFailed {
     /// a failed take's alone: the idle sandbox it had picked
     #[prost(message, optional, tag = "5")]
     pub lost_stock: ::core::option::Option<LostStock>,
+    /// what the sandbox's own guest said, for the caller; at most 512 bytes
+    #[prost(string, tag = "6")]
+    pub public_detail: ::prost::alloc::string::String,
 }
 /// The idle sandbox that a take picked and failed with: no other take gets it.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

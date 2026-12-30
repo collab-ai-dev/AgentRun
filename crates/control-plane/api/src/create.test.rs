@@ -37,7 +37,8 @@ fn every_unplaced_create_has_its_public_answer() {
     assert_eq!(
         code(Reason::Failed {
             class: FailureClass::Ambiguous,
-            code: NodeErrorCode::Ambiguous
+            code: NodeErrorCode::Ambiguous,
+            told: String::new(),
         })
         .0,
         PublicCode::CreateOutcomeAmbiguous
@@ -45,10 +46,21 @@ fn every_unplaced_create_has_its_public_answer() {
     assert_eq!(
         code(Reason::Failed {
             class: FailureClass::GuestFault,
-            code: NodeErrorCode::GuestNotReady
+            code: NodeErrorCode::GuestNotReady,
+            told: String::new(),
         })
         .0,
         PublicCode::SandboxNotReady
+    );
+    // The tenant's own guest said why, and the tenant reads it.
+    let told = refusal(&Reason::Failed {
+        class: FailureClass::GuestFault,
+        code: NodeErrorCode::StartFailed,
+        told: "the application exited 3".to_owned(),
+    });
+    assert!(
+        told.public_message(agentrun_error::OperationKind::Create)
+            .contains("exited 3")
     );
     assert_eq!(
         code(Reason::Unplaced(Unplaced::NoCapacity)),

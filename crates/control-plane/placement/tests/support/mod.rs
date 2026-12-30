@@ -552,6 +552,7 @@ impl NodePlacement for FakeNode {
                             phase: wire::RejectionPhase::DirectCreate as i32,
                             detail: "scripted".to_owned(),
                             lost_stock: None,
+                            public_detail: String::new(),
                         })),
                     };
                     node.record(OperationId::parse(&settled).unwrap(), reply.clone());
@@ -584,6 +585,7 @@ impl NodePlacement for FakeNode {
                     phase: wire::RejectionPhase::DirectCreate as i32,
                     detail: "scripted".to_owned(),
                     lost_stock: None,
+                    public_detail: String::new(),
                 })),
             },
             OnCreate::Slow(delay) => {

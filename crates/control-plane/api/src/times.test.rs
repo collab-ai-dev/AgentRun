@@ -67,6 +67,7 @@ async fn a_placement_that_failed_is_counted_by_its_reason_and_any_other_refusal_
     let failed = |class| Reason::Failed {
         class,
         code: NodeErrorCode::VmmFailed,
+        told: String::new(),
     };
     for (why, end) in [
         (Reason::QueueFull, CreateEnd::QueueFull),

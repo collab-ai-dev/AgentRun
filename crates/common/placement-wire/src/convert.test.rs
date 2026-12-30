@@ -261,6 +261,7 @@ fn failures_keep_their_class_and_an_unknown_one_is_ambiguous() {
             class: FailureClass::HostFault,
             code: NodeErrorCode::VmmFailed,
             detail: String::new(),
+            told: String::new(),
             stock: None,
         }
     );
