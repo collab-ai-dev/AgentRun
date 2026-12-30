@@ -500,6 +500,11 @@ impl<S: ByteSource> ChainBacking<S> {
             waiting: Some(Arc::new(waiting)),
         }
     }
+
+    /// The chain it reads.
+    pub(crate) fn reader(&self) -> &Arc<ChainReader<S>> {
+        &self.reader
+    }
 }
 
 /// One waiting read's mark in the gauge of device reads handed off, taken away as it ends.

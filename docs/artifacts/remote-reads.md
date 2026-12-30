@@ -524,6 +524,17 @@ proof failed) records none, and those images keep their own hint: a first start 
 origin as the guest faults. A record that cannot be read costs only that image's warm or playback: a hot fill makes no job of it, and a
 start plays the image's own hint.
 
+**A start plays all its images back together.** Only the images whose devices this start founds are played: a start that joins a
+device finds them played by its founder. The remote process reads the image-reads document first, ahead of the startup class's
+queue, resolves each image's record through its chain to the bytes of its layers (at most 1 GiB of an image), and warms all
+images' requests into the sparse cache in the startup class, 128 at once at most; the scheduler decides how many are on the wire.
+A guest's read of a range on its way joins that request and promotes it. The playback decodes nothing and reads no device: the
+first guest that reads a block decodes it, once for the node. One image after another through its device, eight reads at once,
+carries some 260 requests a second from an origin 30 ms away, and a guest reaches most of an application's reads before that
+playback does. Evidence (sandbox-lab): with image records and hot data, bursts of creates from an origin 30 ms away took agent
+ready at the median from 434-692 to 161-311 ms over one template and from 576-956 to 348-688 ms over 20. An image whose request
+fails, or whose device stops, asks for nothing more, and the others go on.
+
 **A startup checkpoint's writable disk carries no recorded order.** The recorder restores the checkpoint over its own
 disks and records only its memory. The overlay's writable disk holds the upper and work directories and next to nothing
 else: a restored guest finds what it read of it in the captured page cache, and reads its files from the images. Evidence:

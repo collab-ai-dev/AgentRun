@@ -1372,59 +1372,151 @@ async fn an_image_plays_back_its_record_in_the_document_the_spec_names_else_its_
     .freeze()
     .unwrap();
     let name = agentrun_artifact_format::ObjectName::Content(reads.digest());
-    std::fs::write(
-        dir.path().join("store").join(name.to_string()),
-        reads.bytes(),
-    )
-    .unwrap();
-    let (driver, _) = driver(dir.path(), Arc::new(Kernel::default()));
+    // Only the origin holds the document.
+    let origin = crate::testkit::MemorySource::with([(name, reads.bytes().to_vec())]);
+    let (driver, _) = driver_over(
+        dir.path(),
+        Arc::new(Kernel::default()),
+        DriverSettings::default(),
+        vec![origin],
+    );
     let named = crate::records::backing::ImageReadsRef {
         digest: name.to_string(),
         size: reads.bytes().len() as u64,
     };
-    let read = {
-        let named = named.clone();
-        off_runtime(move || {
-            let broker = driver
-                .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
-                .unwrap();
-            super::images::read_document(&broker, &named, &[])
-        })
-    }
+    let broker = driver
+        .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+        .unwrap();
+    // The document is read ahead of the startup class, whatever fills wait while a guest reads.
+    let scheduler = broker.engine().scheduler().clone();
+    let _guest = scheduler.guest_blocked();
+    let kind = agentrun_remote_reads::RequestClass::DiskFill;
+    let _fill = scheduler.acquire(kind, 7, false, false).await;
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::images::read_document(&broker, &named, &[]),
+    )
+    .await
+    .unwrap()
     .unwrap();
-    assert_eq!(read, reads.bytes());
-    let (order, plan) = super::images::plan_of(1, Some(&read), image, &document);
+    let (order, plan) = super::images::plan_of(Some(&read), image, &document);
     assert_eq!(order, "recorded");
-    assert_eq!(plan, vec![(1 << 20)..((1 << 20) + 8192)]);
+    assert_eq!(plan, reads.document().images[0].reads);
     // A document that names no record of the image, or none at all, leaves its own list.
     let other = agentrun_identity::ChainIdentity::of_bytes(b"another image");
-    let (order, plan) = super::images::plan_of(1, Some(&read), other, &document);
-    assert_eq!(order, "prefetch");
-    assert_eq!((plan.len(), plan.first()), (1, Some(&(0..4096))));
-    let (order, plan) = super::images::plan_of(1, None, image, &document);
-    assert_eq!(order, "prefetch");
-    assert_eq!((plan.len(), plan.first()), (1, Some(&(0..4096))));
+    for (recorded, image) in [(Some(&read), other), (None, image)] {
+        let (order, plan) = super::images::plan_of(recorded, image, &document);
+        assert_eq!((order, plan), ("prefetch", document.prefetch.as_slice()));
+    }
     // A document too large or not named by its content is never read.
     let too_large = crate::records::backing::ImageReadsRef {
         digest: named.digest.clone(),
         size: (agentrun_artifact_format::MAX_IMAGE_READS_BYTES as u64) + 1,
     };
-    let (driver, _) = self::driver(dir.path(), Arc::new(Kernel::default()));
-    let refused = off_runtime(move || {
-        let broker = driver
-            .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
-            .unwrap();
-        let unnamed = crate::records::backing::ImageReadsRef {
-            digest: "uuid7:t0a1b2c3-01a22be779c07d9d9d9d9d9d9d9d9d9d".to_owned(),
-            size: 11,
-        };
-        (
-            super::images::read_document(&broker, &too_large, &[]),
-            super::images::read_document(&broker, &unnamed, &[]),
-        )
+    let unnamed = crate::records::backing::ImageReadsRef {
+        digest: "uuid7:t0a1b2c3-01a22be779c07d9d9d9d9d9d9d9d9d9d".to_owned(),
+        size: 11,
+    };
+    for refused in [too_large, unnamed] {
+        let read = super::images::read_document(&broker, &refused, &[]).await;
+        assert!(read.is_err());
+    }
+}
+
+/// An image of one layer that holds 4 MiB of `seed`'s bytes, its chain's text and its objects.
+fn image_of(seed: u8) -> (String, Vec<(agentrun_artifact_format::ObjectName, Vec<u8>)>) {
+    let bytes: Vec<u8> = (0..4u32 << 20)
+        .map(|at| (at / 4096) as u8 ^ (at as u8).wrapping_mul(seed))
+        .collect();
+    let mut layer = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 4 << 20).unwrap();
+    layer.data(0, &bytes).unwrap();
+    crate::testkit::disk_chain_of(4 << 20, vec![layer.finish().unwrap().0], &[])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_images_of_a_start_are_played_back_together_and_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let images = [image_of(3), image_of(5)];
+    // A hundred blocks of each, none in the chunk of another.
+    let reads: Vec<_> = (0..100u64)
+        .map(|at| agentrun_artifact_format::Extent {
+            offset: at * (32 << 10),
+            length: 4096,
+        })
+        .collect();
+    let record = agentrun_artifact_format::ImageReads {
+        images: images
+            .iter()
+            .map(|(text, _)| agentrun_artifact_format::ImageRecord {
+                image: agentrun_identity::ChainIdentity::of_bytes(text.as_bytes()),
+                reads: reads.clone(),
+            })
+            .collect(),
+    }
+    .freeze()
+    .unwrap();
+    let name = agentrun_artifact_format::ObjectName::Content(record.digest());
+    let objects = images.iter().flat_map(|(_, objects)| objects.clone());
+    let source =
+        crate::testkit::MemorySource::with(objects.chain([(name, record.bytes().to_vec())]));
+    source.delay_ms.store(30, Ordering::SeqCst);
+    let engine = Engine::new(EngineSettings::default());
+    let cache: Arc<dyn agentrun_remote_reads::ChunkStore> =
+        Arc::new(agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let (driver, _) = driver_on(
+        dir.path(),
+        Arc::new(Kernel::default()),
+        DriverSettings::default(),
+        FillSources {
+            engine,
+            cache: Some(cache),
+            sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
+            peers: None,
+        },
+        (Handle::current(), Handle::current()),
+    );
+    let driver = Arc::new(driver);
+    let lowers = images
+        .iter()
+        .map(|(text, _)| lower(text, false, None))
+        .collect();
+    let mut spec = images_spec(dir.path(), lowers);
+    spec.image_reads = Some(crate::records::backing::ImageReadsRef {
+        digest: name.to_string(),
+        size: record.bytes().len() as u64,
     });
-    assert!(refused.0.is_err());
-    assert!(refused.1.is_err());
+    let (first, _) = open_images(&driver, dir.path(), &spec, 1);
+    let first = first.unwrap();
+    let broker = driver
+        .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+        .unwrap();
+    // The layer's data begins after its header of 4 KiB.
+    let held = || {
+        images.iter().all(|(_, objects)| {
+            let object =
+                agentrun_remote_reads::ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
+            (reads.iter()).all(|read| broker.holds(&object, read.offset + 4096, read.length))
+        })
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !held() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the images were not played"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Both images' requests were on the wire at once: more than one image has.
+    let most = source.waiting.lock().1;
+    assert!(most > 100, "{most} at once");
+    // A start that joins the devices plays nothing.
+    let fetched = source.fetches.load(Ordering::SeqCst);
+    let (second, _) = open_images(&driver, dir.path(), &spec, 2);
+    let second = second.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(source.fetches.load(Ordering::SeqCst), fetched);
+    second.close().unwrap();
+    first.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -62,7 +62,9 @@ use tokio::runtime::Handle;
 use crate::backing::{
     BackingDriver, ExpectedVmm, Liveness, OpenContext, PresentedDevice, ServedBacking,
 };
-use crate::chains::{ChainBacking, WaitingReads, Wanted, open_disk_kept_with, open_memory_with};
+use crate::chains::{
+    Bootstrapped, ChainBacking, WaitingReads, Wanted, open_disk_kept_with, open_memory_with,
+};
 use crate::error::{ReadSnafu, RemoteError, Result};
 use crate::fill::FillSources;
 use crate::records::backing::{
@@ -361,7 +363,7 @@ pub(crate) fn granted(object: ObjectRef, copies: &[(ObjectName, CopyId)]) -> Obj
 
 /// Each layer's object of `document`, in chain order, under the copy its grant names: as its
 /// reads name it.
-fn layer_objects(
+pub(crate) fn layer_objects(
     document: &agentrun_artifact_format::DiskChainDocument,
     copies: &[(ObjectName, CopyId)],
 ) -> Vec<ObjectRef> {
@@ -563,7 +565,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         grants: &[Grant],
         broker: &RangeBroker,
         kind: crate::metrics::WaitingKind,
-    ) -> Result<(DiskChainDocument, Box<dyn BlockBacking>)> {
+    ) -> Result<(DiskChainDocument, ChainBacking<Bootstrapped<BrokerObject>>)> {
         let copies = copies(grants);
         let (document, reader) = open_disk_kept_with(
             manifest,
@@ -572,7 +574,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             |object| broker.byte_source(granted(object, &copies), ReadKind::Guest),
         )?;
         let waiting = self.waiting_reads(broker, layer_objects(&document, &copies), kind);
-        Ok((document, Box::new(ChainBacking::waiting(reader, waiting))))
+        Ok((document, ChainBacking::waiting(reader, waiting)))
     }
 
     /// What lets a chain's device reads that wait on a fetch run as tasks of the device reads'
@@ -615,7 +617,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let block_bytes = read_block_bytes(document.logical_block_size);
         let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
         let recorded = Box::new(RecordedDisk {
-            inner: backing,
+            inner: Box::new(backing),
             reads: Arc::clone(&record),
             block_bytes,
         });
@@ -677,7 +679,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
 
     /// Serves each lower image `spec` names, in attach order, reading through `broker`: a shared
     /// image joins or founds the node's device of its image, any other founds one that nobody
-    /// joins. Starts the playback of the devices this open founded that record nothing. An open
+    /// joins. Starts the playback of the images this open founded a device of that records
+    /// nothing and reads the image's chain. An open
     /// that fails leaves those it joined; one that would found more shared devices than the node
     /// serves at once is refused, retryable, before it joins any.
     fn serve_lowers(
@@ -694,12 +697,15 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let mut played = Vec::new();
         for (index, lower) in spec.lowers.iter().enumerate() {
             let (served, founded) = self.join_image(spec, lower, broker, ctx)?;
-            if let Some(document) = founded.filter(|_| !lower.recording) {
+            let map = founded.and_then(|founded| Some((founded.document, founded.map?)));
+            if let Some((document, map)) = map.filter(|_| !lower.recording) {
                 played.push(images::Played {
                     index,
                     image: agentrun_identity::ChainIdentity::of_bytes(lower.manifest.as_bytes()),
+                    objects: layer_objects(&document, &copies(&lower.grants)),
                     document,
-                    device: served.device.to_play_back(),
+                    map,
+                    stop: served.device.played_back(),
                 });
             }
             lowers.devices.push(served);
@@ -714,8 +720,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 .chain(copies(&spec.grants))
                 .collect(),
             played,
-            self.settings.disk,
-            Arc::clone(&self.prefault),
+            &self.runtime,
         );
         Ok(lowers)
     }
@@ -752,10 +757,14 @@ impl<P: DevicePlane> DeviceDriver<P> {
         &self,
         lower: &LowerSpec,
         broker: &RangeBroker,
-    ) -> Result<(DiskChainDocument, Box<dyn BlockBacking>)> {
+    ) -> Result<(images::FoundedImage, Box<dyn BlockBacking>)> {
         let Some(path) = &lower.decoded else {
             let kind = crate::metrics::WaitingKind::Image;
-            return self.open_chain(&lower.manifest, &lower.grants, broker, kind);
+            let (document, backing) =
+                self.open_chain(&lower.manifest, &lower.grants, broker, kind)?;
+            let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
+            let map = Some(map);
+            return Ok((images::FoundedImage { document, map }, Box::new(backing)));
         };
         // A decoded image is read whole from its file: its chain's layers are never opened.
         let document = DiskChainDocument::decode(lower.manifest.as_bytes())
@@ -764,19 +773,21 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 RemoteError::refused(format!("an image's chain does not decode: {error}"), false)
             })?;
         let held = images::HeldImage::open(path, document.virtual_size)?;
-        Ok((document, Box::new(held)))
+        let map = None;
+        Ok((images::FoundedImage { document, map }, Box::new(held)))
     }
 
     /// Joins the node's shared device of the image `lower` names, or founds it under this open's
     /// grants and tenant; one that records its reads or reads a decoded file is always founded,
-    /// and nobody else joins it. Answers the image's chain document where the device was founded.
+    /// and nobody else joins it. Answers what was opened of the image where the device was
+    /// founded.
     fn join_image(
         &self,
         spec: &RootfsBackingSpec,
         lower: &LowerSpec,
         broker: &RangeBroker,
         ctx: &OpenContext,
-    ) -> Result<(images::LowerDevice, Option<DiskChainDocument>)> {
+    ) -> Result<(images::LowerDevice, Option<images::FoundedImage>)> {
         let asked = Asked {
             key: images::image_key(&lower.manifest, spec.read_admission.as_ref()),
             shares: shares(lower),
@@ -793,10 +804,10 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let began = std::time::Instant::now();
         let member = Self::member(ctx);
         let device = self.images.found_or_join(asked, member, |served| {
-            let (document, mut backing) = self.open_image(lower, broker)?;
+            let (image, mut backing) = self.open_image(lower, broker)?;
             let opened = began.elapsed();
             if lower.recording {
-                let block_bytes = read_block_bytes(document.logical_block_size);
+                let block_bytes = read_block_bytes(image.document.logical_block_size);
                 let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
                 backing = Box::new(RecordedDisk {
                     inner: backing,
@@ -810,7 +821,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             }
             let started = self.start(backing, self.settings.disk, served, ctx.backing)?;
             log_founded("image", ctx, &started, opened, began.elapsed());
-            founded = Some(document);
+            founded = Some(image);
             Ok(started)
         })?;
         tracing::debug!(

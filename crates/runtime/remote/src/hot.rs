@@ -21,13 +21,14 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use agentrun_artifact_format::{ObjectName, PAGE_SIZE};
+use agentrun_layer_codec::{ByteSource, ChainReader};
 use agentrun_pager::{Playback, plan_extents, playback_plan};
 use agentrun_remote_reads::{CHUNK, ObjectRef, RangeBroker, ReadKind};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::chains::{open_disk, open_memory};
-use crate::driver::{copies, granted};
+use crate::driver::{copies, granted, layer_objects};
 use crate::error::{RemoteError, Result};
 use crate::records::backing::LogicalExtent;
 use crate::records::jobs::{HotJob, HotOutcome, HotRange, JobKind};
@@ -124,35 +125,56 @@ pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Resolved> {
                     .map(|extent| (extent.offset, extent.length))
                     .collect()
             };
-            let mut left = *cap_bytes;
-            let mut resolved = Resolved::default();
-            for (offset, length) in plan {
-                let end = offset.saturating_add(length).min(reader.virtual_size());
-                let named = end.saturating_sub(offset);
-                let length = named.min(left);
-                resolved.cut_bytes += named - length;
-                if length == 0 {
-                    continue;
-                }
-                left -= length;
-                let extents =
-                    reader
-                        .object_extents(offset, length)
-                        .map_err(|source| RemoteError::Layer {
-                            source,
-                            location: snafu::location!(),
-                        })?;
-                for (position, range) in extents {
-                    let Some(layer) = document.lowers.get(position) else {
-                        continue;
-                    };
-                    let object = ObjectRef::new(layer.name, layer.encoded_size);
-                    resolved.pieces.push((granted(object, &copies), range));
-                }
-            }
-            Ok(resolved)
+            let objects = layer_objects(&document, &copies);
+            pieces_of(plan, reader.virtual_size(), *cap_bytes, &objects, &reader)
         }
     }
+}
+
+/// Where the bytes of a disk lie in the objects of its chain's layers.
+pub(crate) trait DiskMap: Send + Sync {
+    /// The layer's position and the range of its object behind each piece of `length` bytes at
+    /// `offset` that a layer maps as data.
+    fn extents(&self, offset: u64, length: u64) -> Result<Vec<(usize, Range<u64>)>>;
+}
+
+impl<S: ByteSource + Send + Sync> DiskMap for ChainReader<S> {
+    fn extents(&self, offset: u64, length: u64) -> Result<Vec<(usize, Range<u64>)>> {
+        self.object_extents(offset, length)
+            .map_err(|source| RemoteError::Layer {
+                source,
+                location: snafu::location!(),
+            })
+    }
+}
+
+/// The pieces of `plan` (offsets and lengths of a disk of `size` bytes, in order) within `cap`
+/// bytes of it, through `map`; `objects` are the disk's layers.
+pub(crate) fn pieces_of(
+    plan: impl IntoIterator<Item = (u64, u64)>,
+    size: u64,
+    cap: u64,
+    objects: &[ObjectRef],
+    map: &dyn DiskMap,
+) -> Result<Resolved> {
+    let mut left = cap;
+    let mut resolved = Resolved::default();
+    for (offset, length) in plan {
+        let end = offset.saturating_add(length).min(size);
+        let named = end.saturating_sub(offset);
+        let length = named.min(left);
+        resolved.cut_bytes += named - length;
+        if length == 0 {
+            continue;
+        }
+        left -= length;
+        for (position, range) in map.extents(offset, length)? {
+            if let Some(object) = objects.get(position) {
+                resolved.pieces.push((*object, range));
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 /// The requests of `pieces`, given in plan order: each piece widened to whole chunks, the pieces

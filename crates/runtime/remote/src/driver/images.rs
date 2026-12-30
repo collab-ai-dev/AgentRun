@@ -10,35 +10,45 @@
 //!   new process does not take it back.
 //! - **The record** of a recording device is published by the backing's flush as
 //!   [`lower_reads`] of the image's index, at most [`MAX_IMAGE_READS`] runs.
-//! - **The playback** of the devices an open founded runs on a thread of its own once every
-//!   device is up, so the open never waits: each image's record in the image-reads document the
-//!   spec names, read through the broker, else the image's own prefetch list, prefaulted through
-//!   the device into its page cache.
+//! - **The playback** of the images an open founded a device of starts once every device is up,
+//!   and the open never waits for it. What it plays of an image is the image's record in the
+//!   image-reads document the spec names, else the image's own prefetch list, at most
+//!   [`PLAYED_BYTES`] of it. The document is read ahead of every other playback: a few kilobytes
+//!   decide what the rest is. The records are resolved to the bytes of the images' layers,
+//!   widened to chunks and joined where they touch, and all images' requests are warmed into the
+//!   sparse cache together, [`PLAYED_AT_ONCE`] at once, in the startup class: a guest's read of a
+//!   range on its way joins that request. Nothing is decoded ahead and no device is read: the
+//!   first guest that reads a block decodes it, once for the node.
 
+use std::collections::VecDeque;
 use std::fs::File;
-use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_artifact_format::{
-    DiskChainDocument, Extent, ImageReads, MAX_IMAGE_READS, ObjectName, PAGE_SIZE,
+    DiskChainDocument, Extent, ImageReads, MAX_IMAGE_READS, ObjectName,
 };
 use agentrun_error::BoxError;
 use agentrun_identity::{ChainIdentity, CopyId};
-use agentrun_layer_codec::ByteSource;
-use agentrun_pager::{
-    PrefaultDevice, PrefaultLimit, PrefaultPool, PrefaultStop, ReadRecord, prefault_reads,
-};
+use agentrun_pager::{PrefaultStop, ReadRecord};
 use agentrun_remote_reads::{ObjectRef, RangeBroker, ReadKind};
-use agentrun_ublk::{BlockBacking, DeviceShape};
+use agentrun_ublk::BlockBacking;
 use sha2::{Digest, Sha256};
+use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 
-use super::playback;
-use super::shared::{Membership, Playable};
+use super::shared::Membership;
 use crate::error::{RemoteError, Result};
+use crate::hot::{DiskMap, Piece, pieces_of, requests};
 use crate::records::backing::{DiskReadRecord, ImageReadsRef, lower_reads};
 use crate::records::{RecordDir, RecordVersion};
+
+/// The requests of one start's playback at once: what is on the wire is the scheduler's bound.
+pub const PLAYED_AT_ONCE: usize = 128;
+
+/// The most bytes played back of one image.
+pub const PLAYED_BYTES: u64 = 1 << 30;
 
 /// The flat file of an image the node holds decoded, read in place of its chain.
 #[derive(Debug)]
@@ -177,62 +187,33 @@ impl Lowers {
     }
 }
 
-/// The device byte ranges a playback of `reads` (byte extents of the image) reads, in their
-/// order, each at most a prefault read.
-pub(super) fn plan_reads(reads: &[Extent], size: u64) -> Vec<Range<u64>> {
-    let pages: Vec<Range<u64>> = reads
-        .iter()
-        .filter_map(|read| {
-            let end = read.end()?.min(size);
-            let first = read.offset / PAGE_SIZE;
-            let last = end.div_ceil(PAGE_SIZE);
-            (first < last).then_some(first..last)
-        })
-        .collect();
-    prefault_reads(&pages, None)
+/// What an open that founded an image's device opened of the image.
+pub(super) struct FoundedImage {
+    pub document: DiskChainDocument,
+    /// Where its bytes lie in its layers; none for a decoded file.
+    pub map: Option<Arc<dyn DiskMap>>,
 }
 
-/// The record of `image` in the document `bytes`, checked against its chain `document`.
-pub(super) fn record_in(
-    bytes: &[u8],
+/// What a playback of `image` (its chain `document`) plays: its record in `recorded` where that
+/// holds one, else the image's own prefetch list; with the order's name.
+pub(super) fn plan_of<'a>(
+    recorded: Option<&'a ImageReads>,
     image: ChainIdentity,
-    document: &DiskChainDocument,
-) -> std::result::Result<Option<Vec<Extent>>, String> {
-    let reads = ImageReads::decode(bytes).map_err(|error| error.to_string())?;
-    Ok(reads.reads_of(image, document).map(<[Extent]>::to_vec))
-}
-
-/// What a device of `image` (its chain `document`) plays back: its record in the image-reads
-/// document `bytes` where that holds one, else the image's own prefetch list; with the order's
-/// name.
-pub(super) fn plan_of(
-    backing: u64,
-    bytes: Option<&[u8]>,
-    image: ChainIdentity,
-    document: &DiskChainDocument,
-) -> (&'static str, Vec<Range<u64>>) {
-    let recorded = bytes.and_then(|bytes| match record_in(bytes, image, document) {
-        Ok(found) => found,
-        Err(reason) => {
-            tracing::warn!(backing, %reason, "an image-reads document does not decode");
-            None
-        }
-    });
-    match recorded {
-        Some(reads) => ("recorded", plan_reads(&reads, document.virtual_size)),
-        None => (
-            "prefetch",
-            plan_reads(&document.prefetch, document.virtual_size),
-        ),
+    document: &'a DiskChainDocument,
+) -> (&'static str, &'a [Extent]) {
+    match recorded.and_then(|reads| reads.reads_of(image, document)) {
+        Some(reads) => ("recorded", reads),
+        None => ("prefetch", &document.prefetch),
     }
 }
 
-/// Reads the image-reads document `named` whole through `broker`, under its copy in `copies`.
-pub(super) fn read_document(
+/// Reads the image-reads document `named` whole through `broker`, under its copy in `copies`. A
+/// start's playback waits for it, so it goes ahead of its class's queue.
+pub(super) async fn read_document(
     broker: &RangeBroker,
     named: &ImageReadsRef,
     copies: &[(ObjectName, CopyId)],
-) -> std::result::Result<Vec<u8>, String> {
+) -> std::result::Result<ImageReads, String> {
     let name = ObjectName::parse(&named.digest).map_err(|error| error.to_string())?;
     if name.content().is_none() {
         return Err("an image-reads document not named by its content".to_owned());
@@ -244,22 +225,73 @@ pub(super) fn read_document(
     let object = super::granted(ObjectRef::new(name, named.size), copies);
     let mut bytes = vec![0u8; usize::try_from(named.size).map_err(|error| error.to_string())?];
     broker
-        .byte_source(object, ReadKind::Fill)
-        .read_exact_at(0, &mut bytes)
+        .read(&object, 0, &mut bytes, ReadKind::Startup { urgent: true })
+        .await
         .map_err(|error| error.to_string())?;
-    Ok(bytes)
+    let decoded = tokio::task::spawn_blocking(move || ImageReads::decode(&bytes)).await;
+    match decoded {
+        Ok(Ok(frozen)) => Ok(frozen.into_parts().0),
+        Ok(Err(error)) => Err(format!("it does not decode: {error}")),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
-/// One image a playback reads: its index, its identity and document, and its device.
-#[derive(Debug)]
+/// One image a playback plays.
 pub(super) struct Played {
     pub index: usize,
     pub image: ChainIdentity,
     pub document: DiskChainDocument,
-    pub device: Playable,
+    /// Its layers' objects, in chain order.
+    pub objects: Vec<ObjectRef>,
+    pub map: Arc<dyn DiskMap>,
+    /// Told once the image's device stops: nothing more of the image is asked for.
+    pub stop: PrefaultStop,
 }
 
-/// Plays back each of `played` on a thread of its own: the record `named` holds for its image,
+/// An image's playback, resolved to its requests, and what came of them.
+struct Playing {
+    index: usize,
+    image: ChainIdentity,
+    order: &'static str,
+    stop: PrefaultStop,
+    requests: Vec<Piece>,
+    cut_bytes: u64,
+    ended: usize,
+    bytes: u64,
+    failed: Option<String>,
+}
+
+/// Resolves each of `played`, in order; one whose plan is empty or cannot be resolved is left
+/// out.
+fn resolved(backing: u64, played: &[Played], recorded: Option<&ImageReads>) -> Vec<Playing> {
+    let mut playing = Vec::with_capacity(played.len());
+    for image in played {
+        let (order, reads) = plan_of(recorded, image.image, &image.document);
+        let plan = reads.iter().map(|read| (read.offset, read.length));
+        let size = image.document.virtual_size;
+        let resolved = pieces_of(plan, size, PLAYED_BYTES, &image.objects, image.map.as_ref());
+        match resolved {
+            Ok(resolved) if resolved.pieces.is_empty() => {}
+            Ok(resolved) => playing.push(Playing {
+                index: image.index,
+                image: image.image,
+                order,
+                stop: image.stop.clone(),
+                requests: requests(&resolved.pieces),
+                cut_bytes: resolved.cut_bytes,
+                ended: 0,
+                bytes: 0,
+                failed: None,
+            }),
+            Err(error) => {
+                tracing::warn!(backing, image = image.index, %error, "an image is not played back");
+            }
+        }
+    }
+    playing
+}
+
+/// Plays back `played` on `runtime`: the record that the document `named` holds of each image,
 /// read through `broker`, else the image's own prefetch list. Logs how each ended.
 pub(super) fn start_playback(
     backing: u64,
@@ -267,8 +299,7 @@ pub(super) fn start_playback(
     named: Option<ImageReadsRef>,
     copies: Vec<(ObjectName, CopyId)>,
     played: Vec<Played>,
-    shape: DeviceShape,
-    node: Arc<PrefaultPool>,
+    runtime: &Handle,
 ) {
     if played.is_empty() {
         return;
@@ -277,95 +308,125 @@ pub(super) fn start_playback(
     let hold = broker.engine().settling().hold(
         played
             .iter()
-            .flat_map(|image| image.document.lowers.iter().map(|layer| layer.name)),
+            .flat_map(|image| image.objects.iter().map(|object| object.name)),
     );
-    let spawned = std::thread::Builder::new()
-        .name("image-playback".into())
-        .spawn(move || {
-            let _hold = hold;
-            let document = named.as_ref().map(|named| {
-                read_document(&broker, named, &copies).inspect_err(|reason| {
-                    tracing::warn!(
-                        backing,
-                        document = %named.digest,
-                        %reason,
-                        "an image-reads document is not read: each image plays its own prefetch list"
-                    );
-                })
-            });
-            let limit = PrefaultLimit::new(
-                playback::PREFAULT_THREADS,
-                u32::from(shape.queues),
-                u32::from(shape.queue_depth),
-                shape.max_io_bytes,
-                agentrun_pager::NODE_PREFAULT_READS,
-            );
-            // The devices that were read, and whose guests read them yet.
-            let mut busy: Vec<(PrefaultStop, Arc<playback::Block>)> = Vec::new();
-            for image in played {
-                busy.retain(|(stop, device)| !stop.stopped() && !device.0.is_settled());
-                let (order, plan) = plan_of(
+    runtime.spawn(async move {
+        let _hold = hold;
+        let mut recorded = None;
+        if let Some(named) = &named {
+            match read_document(&broker, named, &copies).await {
+                Ok(reads) => recorded = Some(reads),
+                Err(reason) => tracing::warn!(
                     backing,
-                    document.as_ref().and_then(|read| read.as_deref().ok()),
-                    image.image,
-                    &image.document,
-                );
-                if plan.is_empty() {
-                    continue;
-                }
-                // Opened at its turn: a device that goes meanwhile waits for no other's playback.
-                let (block, stop) = match image.device.open() {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        tracing::debug!(backing, image = image.index, %error, "an image device is not played back");
-                        continue;
-                    }
-                };
-                let block = Arc::new(playback::Block(block));
-                let device: Arc<dyn PrefaultDevice> = Arc::<playback::Block>::clone(&block);
-                let started = std::time::Instant::now();
-                let done = playback::prefault(&device, &plan, limit, &node, None, &stop);
-                drop(device);
-                let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                // Its close may wait for the guests' reads, and the next image does not.
-                if !done.stopped && !block.0.is_settled() {
-                    busy.push((stop, block));
-                }
-                match done.failed {
-                    None if done.stopped => tracing::debug!(
-                        backing,
-                        image = image.index,
-                        reads = done.reads,
-                        of = plan.len(),
-                        took_ms,
-                        "an image device's playback ended with its device"
-                    ),
-                    None => tracing::info!(
-                        backing,
-                        image = image.index,
-                        chain = %image.image,
-                        order,
-                        reads = done.reads,
-                        bytes = done.bytes,
-                        took_ms,
-                        "an image device's playback ended"
-                    ),
-                    Some(error) => tracing::warn!(
-                        backing,
-                        image = image.index,
-                        chain = %image.image,
-                        order,
-                        reads = done.reads,
-                        of = plan.len(),
-                        %error,
-                        took_ms,
-                        "an image device's playback stopped: the guest reads the rest"
-                    ),
-                }
+                    document = %named.digest,
+                    %reason,
+                    "an image-reads document is not read: each image plays its own prefetch list"
+                ),
             }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(backing, %error, "no thread plays an image device back");
+        }
+        let planned =
+            tokio::task::spawn_blocking(move || resolved(backing, &played, recorded.as_ref()));
+        match planned.await {
+            Ok(playing) => play(backing, &broker, playing).await,
+            Err(error) => tracing::warn!(backing, %error, "no image is played back"),
+        }
+    });
+}
+
+/// Warms the requests of `playing`, one image's after another's, [`PLAYED_AT_ONCE`] at once.
+/// An image whose request failed, or whose device stopped, asks for nothing more; the others go
+/// on.
+async fn play(backing: u64, broker: &RangeBroker, mut playing: Vec<Playing>) {
+    let started = std::time::Instant::now();
+    let mut left: VecDeque<(usize, Piece)> = playing
+        .iter()
+        .enumerate()
+        .flat_map(|(at, image)| image.requests.iter().map(move |piece| (at, piece.clone())))
+        .collect();
+    let mut running: JoinSet<(usize, u64, std::result::Result<(), String>)> = JoinSet::new();
+    loop {
+        while running.len() < PLAYED_AT_ONCE {
+            let Some((at, (object, range))) = left.pop_front() else {
+                break;
+            };
+            let goes_on = |image: &Playing| image.failed.is_none() && !image.stop.stopped();
+            if !playing.get(at).is_some_and(goes_on) {
+                continue;
+            }
+            let broker = broker.clone();
+            running.spawn(async move {
+                let length = range.end - range.start;
+                let kind = ReadKind::Startup { urgent: false };
+                let warmed = broker.warm_as(&object, range.start, length, kind).await;
+                (at, length, warmed.map_err(|error| error.to_string()))
+            });
+        }
+        let Some(ended) = running.join_next().await else {
+            break;
+        };
+        let Ok((at, length, warmed)) = ended else {
+            continue;
+        };
+        let Some(image) = playing.get_mut(at) else {
+            continue;
+        };
+        match warmed {
+            Ok(()) => {
+                image.ended += 1;
+                image.bytes += length;
+            }
+            Err(reason) => {
+                image.failed.get_or_insert(reason);
+            }
+        }
+        if image.ended == image.requests.len() {
+            image.done(backing, started);
+        }
+    }
+    for image in playing {
+        if image.ended < image.requests.len() {
+            image.done(backing, started);
+        }
+    }
+}
+
+impl Playing {
+    /// Logs how the image's playback, which began at `started`, ended.
+    fn done(&self, backing: u64, started: std::time::Instant) {
+        let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let of = self.requests.len();
+        match &self.failed {
+            None if self.ended < of => tracing::debug!(
+                backing,
+                image = self.index,
+                requests = self.ended,
+                of,
+                took_ms,
+                "an image's playback ended with its device"
+            ),
+            None => tracing::info!(
+                backing,
+                image = self.index,
+                chain = %self.image,
+                order = self.order,
+                requests = self.ended,
+                bytes = self.bytes,
+                cut_bytes = self.cut_bytes,
+                took_ms,
+                "an image's playback ended"
+            ),
+            Some(reason) => tracing::warn!(
+                backing,
+                image = self.index,
+                chain = %self.image,
+                order = self.order,
+                requests = self.ended,
+                of,
+                %reason,
+                took_ms,
+                "an image's playback stopped: the guest reads the rest"
+            ),
+        }
     }
 }
 

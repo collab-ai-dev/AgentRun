@@ -277,12 +277,15 @@ impl Membership {
         open_block(&self.devices, &self.name)
     }
 
-    /// What a playback of the device opens it by, which does not hold the device.
-    pub(super) fn to_play_back(&self) -> Playable {
-        Playable {
-            devices: Arc::clone(&self.devices),
-            name: self.name.clone(),
+    /// What tells a playback of what the device serves that the device stops; told already where
+    /// it goes now.
+    pub(super) fn played_back(&self) -> PrefaultStop {
+        let stop = PrefaultStop::default();
+        match self.devices.device(&self.name) {
+            Some(device) => device.plays_back(stop.clone()),
+            None => stop.stop(),
         }
+        stop
     }
 
     /// The device and the requests it answered under this process.
@@ -445,29 +448,6 @@ fn open_block(devices: &SharedDevices, name: &str) -> Result<BlockFile> {
             "the shared device serves nothing now; it hands no descriptor over",
             true,
         )),
-    }
-}
-
-/// A shared device that a playback is to read, whether it still stands by then or not.
-#[derive(Debug)]
-pub(super) struct Playable {
-    devices: Arc<SharedDevices>,
-    name: String,
-}
-
-impl Playable {
-    /// Opens the device to read it back; the device's stop ends the playback through the answered
-    /// stop first.
-    pub(super) fn open(&self) -> Result<(BlockFile, PrefaultStop)> {
-        let block = open_block(&self.devices, &self.name)?;
-        let stop = PrefaultStop::default();
-        match self.devices.device(&self.name) {
-            Some(device) => {
-                device.plays_back(stop.clone());
-                Ok((block.read_through(device.dev_id()), stop))
-            }
-            None => Err(RemoteError::refused("the shared device goes", true)),
-        }
     }
 }
 

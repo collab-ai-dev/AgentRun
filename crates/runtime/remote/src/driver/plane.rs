@@ -47,7 +47,8 @@ pub trait PlaneDevice: Send + Sync + fmt::Debug {
     /// Opens its block device for the control process.
     fn open_block(&self) -> Result<BlockFile>;
 
-    /// A prefault reads the device; the device's stop ends it first, through `stop`.
+    /// A prefault reads the device, or a playback fetches what it serves; the device's stop ends
+    /// it first, through `stop`.
     fn plays_back(&self, stop: PrefaultStop) {
         let _ = stop;
     }

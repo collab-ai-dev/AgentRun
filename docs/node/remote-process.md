@@ -275,8 +275,8 @@ finds the mark cuts the file to nothing, and a copy whose check finds a damaged 
 reads the object again, so a pass that stops early (the origin away, the job cancelled, the process killed) leaves no
 unchecked byte that a later pass would take as whole. A digest mismatch discards the file and withdraws its chunks. A publish is tried 4 times; a
 read back is at most 1 MiB. A fill waits at most 60 s for restores still settling the object: a memory device whose
-prefault reads anything holds its chain's data objects from its founding until the prefault ends, and an image device's
-playback its images' layers until it ends; a pass that holds its staging name, and a warm, first wait for the object to
+prefault reads anything holds its chain's data objects from its founding until the prefault ends, and a start's playback of
+images their layers until it ends; a pass that holds its staging name, and a warm, first wait for the object to
 settle or for the job's cancel before they fetch anything, and then find in the sparse cache what the restores fetched.
 
 6. It reports each object filled, warmed, held, busy (another job's fill holds it) or failed.
@@ -472,10 +472,10 @@ process is killed, so the live process never waits in the kernel's release of a 
 2. A memory device's read-ahead open ([node/memory/layers.md](memory/layers.md)) stays until the device stops, and closes
 after the stop, which ends every read in flight.
 
-3. The open of a page-cache fill, or of an image's playback, closes once it is done with the device. It may be the device's
+3. The open of a page-cache fill closes once it is done with the device. It may be the device's
 last one, so it first waits in user space, in a sleep a kill ends, until the device's `inflight` count in sysfs reads 0,
 read at most every 32 ms and for at most 30 s; only then is `/dev/null` placed over the descriptor (`dup3`). Nothing else
-waits for this close: the fills of the chain's objects go on before it, and so does the playback of the next image.
+waits for this close: the fills of the chain's objects go on before it.
 A device's stop first ends its fill or playback: no further read of it starts, those in line end unread, and the open
 closes, for which the delete waits.
 
