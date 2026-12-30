@@ -177,7 +177,9 @@ traded its place.
 A run's backings close when its VMM exits or its start unwinds. The control process first lets go of what the run holds,
 its descriptor of the root device among them, and only then asks: the delete of a device waits for every open of it, so a
 close asked while the node held one waited out its 10 s and left the device to be deleted after the answer. A close of a
-backing that is opening or closing waits for it and answers `Closed`; an open in that case is refused, retryable. The
+backing that is opening or closing waits for it and answers `Closed`; an open in that case is refused, retryable. A
+close runs in a task of its own and is never dropped: one that waits more than 10 s for its block-file place is logged
+and waited for, and its member leaves the device even where the caller gave up; the records go once it ended. The
 remote process logs each close's time (its liveness writer's, its device's) and each device's teardown by step (the
 stop's turn, `STOP_DEV`, the queues' joins, `DEL_DEV`) at debug.
 

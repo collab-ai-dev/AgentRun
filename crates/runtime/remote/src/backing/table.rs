@@ -303,6 +303,41 @@ fn invalid(reason: impl Into<String>) -> RemoteError {
     RemoteError::refused(reason, false)
 }
 
+/// Runs `work` on a thread of `pool` once it has one of `places`; see [`Backings::on_block_file`].
+async fn run_on_block_file<T: Send + 'static>(
+    places: &Arc<tokio::sync::Semaphore>,
+    foundings: &Arc<tokio::sync::Semaphore>,
+    pool: &Arc<BlockFilePool>,
+    work: impl FnOnce(&OpenPlace) -> T + Send + 'static,
+) -> Result<Placed<T>> {
+    let asked = Instant::now();
+    let permit = Arc::clone(places)
+        .acquire_owned()
+        .await
+        .map_err(|_| RemoteError::refused("the block-file pool closed", true))?;
+    let waited = asked.elapsed();
+    let place = OpenPlace::block_file(permit, Arc::clone(foundings));
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // The pool gives the place back on its thread once it counts that thread idle.
+    pool.run(Box::new(move || {
+        let began = Instant::now();
+        let value = work(&place);
+        let worked = began.elapsed();
+        let _ = sender.send((value, worked, Instant::now()));
+        place
+    }))
+    .map_err(|error| RemoteError::refused(format!("no block-file thread: {error}"), true))?;
+    let (value, worked, ended) = receiver
+        .await
+        .map_err(|_| RemoteError::refused("a block-file job ended without its answer", true))?;
+    Ok(Placed {
+        value,
+        waited,
+        worked,
+        answered: ended.elapsed(),
+    })
+}
+
 impl Backings {
     /// A table serving through `driver`.
     pub fn new(driver: Arc<dyn BackingDriver>, settings: BackingsSettings) -> Arc<Self> {
@@ -328,34 +363,23 @@ impl Backings {
         &self,
         work: impl FnOnce(&OpenPlace) -> T + Send + 'static,
     ) -> Result<Placed<T>> {
-        let asked = Instant::now();
-        let permit = Arc::clone(&self.block_files)
-            .acquire_owned()
-            .await
-            .map_err(|_| RemoteError::refused("the block-file pool closed", true))?;
-        let waited = asked.elapsed();
-        let place = OpenPlace::block_file(permit, Arc::clone(&self.foundings));
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        // The pool gives the place back on its thread once it counts that thread idle.
-        self.pool
-            .run(Box::new(move || {
-                let began = Instant::now();
-                let value = work(&place);
-                let worked = began.elapsed();
-                let _ = sender.send((value, worked, Instant::now()));
-                place
-            }))
-            .map_err(|error| {
-                RemoteError::refused(format!("no block-file thread: {error}"), true)
-            })?;
-        let (value, worked, ended) = receiver
-            .await
-            .map_err(|_| RemoteError::refused("a block-file job ended without its answer", true))?;
-        Ok(Placed {
-            value,
-            waited,
-            worked,
-            answered: ended.elapsed(),
+        run_on_block_file(&self.block_files, &self.foundings, &self.pool, work).await
+    }
+
+    /// Closes `served` on a block-file thread in a task of its own: the member leaves its
+    /// device whoever waits for the answer, also where the close waits long for its place and
+    /// the caller is gone by then.
+    fn close_apart(
+        &self,
+        served: Box<dyn ServedBacking>,
+    ) -> tokio::task::JoinHandle<Result<Placed<Result<()>>>> {
+        let (places, foundings, pool) = (
+            Arc::clone(&self.block_files),
+            Arc::clone(&self.foundings),
+            Arc::clone(&self.pool),
+        );
+        tokio::spawn(async move {
+            run_on_block_file(&places, &foundings, &pool, move |_| served.close()).await
         })
     }
 
@@ -869,8 +893,17 @@ impl Backings {
         let writer = begun.elapsed();
         let served = entry.served.lock().take();
         if let Some(served) = served {
-            let closing = self.on_block_file(move |_| served.close());
-            match tokio::time::timeout(CLOSE_WAIT, closing).await {
+            // A close is never dropped: a member that does not leave keeps its device for good.
+            // Its records go once it ended.
+            let mut closing = self.close_apart(served);
+            let closed = match tokio::time::timeout(CLOSE_WAIT, &mut closing).await {
+                Ok(closed) => closed,
+                Err(_) => {
+                    tracing::warn!(%key, "a backing's close did not end in 10 s; it is waited for");
+                    closing.await
+                }
+            };
+            match closed {
                 Ok(Ok(Placed { value: Ok(()), .. })) => {}
                 Ok(Ok(Placed {
                     value: Err(error), ..
@@ -878,7 +911,7 @@ impl Backings {
                     tracing::warn!(%key, %error, "a backing's close failed");
                 }
                 Ok(Err(error)) => tracing::warn!(%key, %error, "a backing's close did not run"),
-                Err(_) => tracing::warn!(%key, "a backing's tasks did not end in 10 s; abandoned"),
+                Err(error) => tracing::warn!(%key, %error, "a backing's close ended its task"),
             }
         }
         let device = begun.elapsed().saturating_sub(writer);

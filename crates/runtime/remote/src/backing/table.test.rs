@@ -232,6 +232,39 @@ async fn a_close_of_a_closing_backing_waits_for_it_and_an_open_is_refused() {
     assert!(!backings.paths().dir(&key).exists());
 }
 
+/// A close that waits for a block-file place is never dropped: its caller may give up, and the
+/// member still leaves its device once a place is free.
+#[tokio::test]
+async fn a_close_that_waits_for_a_place_closes_its_device_whoever_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&root_spec(dir.path(), 6, "inc-1")).unwrap();
+    let opened = backings.open_rootfs(&spec).await.unwrap();
+    let key = key(BackingKind::Rootfs, 6);
+    let places = u32::try_from(crate::backing::BLOCK_FILE_PLACES).unwrap();
+    let held = Arc::clone(&backings.block_files)
+        .acquire_many_owned(places)
+        .await
+        .unwrap();
+    let closing = tokio::spawn({
+        let (backings, key) = (Arc::clone(&backings), key.clone());
+        async move { backings.close(&key, Some(opened.id)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!closing.is_finished(), "the close waits for its place");
+    // The caller is gone; the place comes free; the device is closed all the same.
+    closing.abort();
+    drop(held);
+    for _ in 0..500 {
+        if !driver.log.lock().closed.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(driver.log.lock().closed.len(), 1, "the device closed");
+}
+
 /// A backing whose open runs has written its records and is not served yet: it is listed, not
 /// ended, so a keeper never ends the run that waits on it. Records no open or served backing
 /// stands behind are ended.
