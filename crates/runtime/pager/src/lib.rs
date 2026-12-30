@@ -70,8 +70,9 @@ pub use playback::{
     DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, plan_extents, playback_plan, windows,
 };
 pub use prefault::{
-    FairPermits, NODE_PREFAULT_READS, POOL_IDLE, PREFAULT_READ, Permit, PrefaultLimit,
-    PrefaultPool, Prefaulted, prefault_device, prefault_read, prefault_reads,
+    FairPermits, NODE_PREFAULT_READS, POOL_IDLE, PREFAULT_READ, Permit, PrefaultDevice,
+    PrefaultLimit, PrefaultPool, PrefaultStop, Prefaulted, prefault_device, prefault_read,
+    prefault_reads,
 };
 pub use reads::{RECORD_SLOTS, ReadRecord, SEGMENT_SLOTS};
 pub use sets::PageSet;

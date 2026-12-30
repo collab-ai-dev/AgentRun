@@ -3,15 +3,14 @@
 //! [`super::stocked`].
 
 use std::fs::OpenOptions;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_node_channel::remote::v1::DeviceRecovery;
 use agentrun_ublk::{
-    BackendSlot, BlockBacking, ControlCommands, ControlThread, DeviceCapabilities, DeviceShape,
-    DeviceTurns, DiskShape, HeldMarks, MarkFile, QueueThread, ReadPool, RingThreads, ServedDevice,
-    SystemClock, UblkError, Unmade,
+    BackendSlot, BlockBacking, BlockFile, ControlCommands, ControlThread, DeviceCapabilities,
+    DeviceShape, DeviceTurns, DiskShape, HeldMarks, MarkFile, QueueThread, ReadPool, RingThreads,
+    ServedDevice, SystemClock, UblkError, Unmade,
 };
 
 use agentrun_ublk_sys::UblkDeviceInfo;
@@ -377,18 +376,10 @@ impl PlaneDevice for UblkDevice {
     }
 
     fn in_flight(&self) -> u64 {
-        let path = format!("/sys/block/ublkb{}/inflight", self.dev_id);
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| {
-                text.split_whitespace()
-                    .filter_map(|n| n.parse::<u64>().ok())
-                    .sum()
-            })
-            .unwrap_or(0)
+        agentrun_ublk::in_flight(self.dev_id)
     }
 
-    fn open_block(&self) -> Result<OwnedFd> {
+    fn open_block(&self) -> Result<BlockFile> {
         let file = OpenOptions::new()
             .read(true)
             .open(&self.block)
@@ -398,8 +389,9 @@ impl PlaneDevice for UblkDevice {
                     true,
                 )
             })?;
+        let file = BlockFile::hold(file);
         let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
-        Ok(OwnedFd::from(file))
+        Ok(file)
     }
 
     fn give_read_ahead(

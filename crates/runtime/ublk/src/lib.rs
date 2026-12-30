@@ -39,6 +39,7 @@ mod rings;
 mod room;
 mod served;
 mod shape;
+mod slots;
 mod spares;
 mod stock;
 mod turns;
@@ -51,8 +52,8 @@ pub use control::{ControlCall, ControlClient, ControlRingOps, ControlThread, Rep
 pub use error::{Result, UblkError};
 pub use features::DeviceCapabilities;
 pub use identity::{
-    DiskIdentity, RECOVERY_QUIESCE_MARGIN, REQUEST_TIMEOUT, disk_identity, opened_sequence,
-    quiesce_wait,
+    DiskIdentity, RECOVERY_QUIESCE_MARGIN, REQUEST_TIMEOUT, disk_identity, in_flight,
+    opened_sequence, quiesce_wait,
 };
 pub use lifecycle::{
     Clock, ControlCommands, RECOVERY_BUSY_STEP, RECOVERY_BUSY_WAIT, RECOVERY_QUIESCE_STEP,
@@ -78,6 +79,7 @@ pub use room::{
 };
 pub use served::{DeviceNodes, KernelNodes, QUEUE_JOIN_WAIT, ServedDevice, Unmade};
 pub use shape::{DeviceSettings, DeviceShape, DiskShape, READ_AHEAD_AGAIN, SECTOR};
+pub use slots::{BlockFile, reserve_block_slots};
 pub use spares::{SPARE_BYTES, SPARES, SpareShard, Spares};
 pub use stock::{DeviceStock, RefillContext, RefillDecision, StockPolicy};
 pub use turns::{DeviceTurns, MAX_STOPS, StartGuard, StopTurn, TURN_WAIT};

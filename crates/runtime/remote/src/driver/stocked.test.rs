@@ -133,6 +133,33 @@ fn a_start_that_fails_answers_its_device_which_stays_in_hand_until_it_is_stopped
 }
 
 #[test]
+fn a_device_that_stops_or_is_left_ends_its_prefault_and_takes_no_later_one() {
+    for stops in [true, false] {
+        let node = Node::new();
+        let stock = node.open(node.settings(0));
+        let serving = plane(&node, &stock, 1);
+        let device = serving
+            .bring_up(MEMORY, SIZE, Box::new(Empty(SIZE)))
+            .unwrap();
+        let prefault = PrefaultStop::default();
+        device.plays_back(prefault.clone());
+        device.recorded().unwrap();
+        assert!(!prefault.stopped());
+        if stops {
+            stop_here(device.as_ref());
+        } else {
+            device.leave();
+        }
+        assert!(prefault.stopped());
+        // One whose open was under way as the device went.
+        let late = PrefaultStop::default();
+        device.plays_back(late.clone());
+        assert!(late.stopped());
+        stock.close();
+    }
+}
+
+#[test]
 fn a_block_device_that_is_another_disk_by_now_is_not_handed_over() {
     let node = Node::new();
     let stock = node.open(node.settings(0));
@@ -396,7 +423,7 @@ impl HostDevices for Life {
     fn disk(&self, dev_id: u32) -> agentrun_ublk::Result<Option<DiskIdentity>> {
         self.host(|| self.kernel.disk(dev_id))
     }
-    fn opened(&self, device: &OwnedFd) -> agentrun_ublk::Result<Option<u64>> {
+    fn opened(&self, device: &BlockFile) -> agentrun_ublk::Result<Option<u64>> {
         self.kernel.opened(device)
     }
     fn quiesce_wait(&self, dev_id: u32) -> Duration {

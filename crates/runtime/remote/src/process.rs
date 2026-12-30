@@ -50,8 +50,8 @@ use crate::service::{RemoteService, ServiceParts};
 pub const LOCK_FILE: &str = "remote.lock";
 /// The channel's socket under the run directory.
 pub const SOCKET_FILE: &str = "remote.sock";
-/// Descriptors reserved for block devices.
-pub const BLOCK_DEVICE_SLOTS: u64 = 16_384;
+/// The lowest descriptors, which the process keeps for the block devices it serves.
+pub const BLOCK_DEVICE_SLOTS: u32 = 16_384;
 /// Descriptors for each sandbox the node admits.
 pub const DESCRIPTORS_PER_SANDBOX: u64 = 128;
 /// Descriptors besides.
@@ -140,7 +140,7 @@ impl ProcessLock {
 /// The descriptors the process needs: 16,384 for block devices, 128 per sandbox the node
 /// admits, and 4,096 besides.
 pub fn descriptor_need(max_sandboxes: u64) -> u64 {
-    BLOCK_DEVICE_SLOTS + DESCRIPTORS_PER_SANDBOX * max_sandboxes + DESCRIPTORS_BESIDES
+    u64::from(BLOCK_DEVICE_SLOTS) + DESCRIPTORS_PER_SANDBOX * max_sandboxes + DESCRIPTORS_BESIDES
 }
 
 /// Raises the descriptor limit to `need`; refused where the kernel refuses.
@@ -194,6 +194,18 @@ pub fn size_descriptor_table(need: u64) -> Result<()> {
     })?;
     drop(high);
     Ok(())
+}
+
+/// Keeps the lowest [`BLOCK_DEVICE_SLOTS`] descriptors for the block devices that the process
+/// serves: before it opens a ring or a ublk device. A kill of a process without them can leave it
+/// hanging in its own end, with its guests' devices.
+pub fn reserve_block_descriptors() -> Result<()> {
+    agentrun_ublk::reserve_block_slots(BLOCK_DEVICE_SLOTS).map_err(|error| {
+        StartSnafu {
+            reason: format!("block devices have no descriptors of their own: {error}"),
+        }
+        .build()
+    })
 }
 
 /// Marks the process an I/O flusher, so its writes are not throttled behind the page cache it

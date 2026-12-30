@@ -22,7 +22,7 @@
 //!   read that fails ends it with a warning, and the guest fills a fault at a time what it did
 //!   not fill.
 
-use std::fs::File;
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -31,10 +31,11 @@ use agentrun_layer_codec::ByteSource;
 pub use agentrun_pager::Prefaulted;
 use agentrun_pager::{
     DataReader, DeviceSource, GenerationChain, LARGEST_WARM, Landed, PackedRanges, Playback,
-    PlaybackFetch, PrefaultLimit, PrefaultPool, join_warms, playback_plan, prefault_device,
-    prefault_reads,
+    PlaybackFetch, PrefaultDevice, PrefaultLimit, PrefaultPool, PrefaultStop, join_warms,
+    playback_plan, prefault_device, prefault_reads,
 };
 use agentrun_remote_reads::SettlingHold;
+use agentrun_ublk::BlockFile;
 
 use crate::records::backing::{MemoryBackingSpec, Playback as SpecPlayback};
 
@@ -117,49 +118,65 @@ where
     ))
 }
 
+/// A started device's block device, open for its prefault.
+#[derive(Debug)]
+pub struct Block(pub BlockFile);
+
+impl PrefaultDevice for Block {
+    fn read_range(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+}
+
 /// Reads `reads` of the device open as `device` on the node's `pool`, each once `landed` says
 /// its bytes have landed (in the order they land; in plan order where no fetch runs), at most
-/// `limit.per_device` at once, ending at the first failure. Blocking.
+/// `limit.per_device` at once, ending at the first failure or by `stop`. Blocking.
 pub fn prefault(
-    device: &Arc<File>,
+    device: &Arc<dyn PrefaultDevice>,
     reads: &[Range<u64>],
     limit: PrefaultLimit,
     pool: &Arc<PrefaultPool>,
     landed: Option<&Landed>,
+    stop: &PrefaultStop,
 ) -> Prefaulted {
-    prefault_device(device, reads, limit.per_device, pool, landed)
+    prefault_device(device, reads, limit.per_device, pool, landed, stop)
 }
 
 /// Starts the prefault of `reads` of the device `device`, which play back `order`, on a thread of
 /// its own, behind `fetch` where one runs (its runtime waits for the fetch's end); it ends the
-/// fetch as it ends, lets `hold` go, and logs how both ended. A device whose plan is empty
-/// starts none.
+/// fetch as it ends, lets `hold` go, and logs how both ended. Answers what ends it early, which
+/// the device's stop needs; none for a device whose plan is empty, which starts none.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     backing: u64,
     order: &'static str,
-    device: File,
+    device: BlockFile,
     reads: Vec<Range<u64>>,
     limit: PrefaultLimit,
     pool: Arc<PrefaultPool>,
     fetch: Option<(PlaybackFetch, tokio::runtime::Handle)>,
     hold: Option<SettlingHold>,
-) {
+) -> Option<PrefaultStop> {
     if reads.is_empty() {
-        return;
+        return None;
     }
+    let landed = fetch.as_ref().map(|(fetch, _)| Arc::clone(fetch.landed()));
+    let stop = PrefaultStop::new(landed.clone());
+    let ended = stop.clone();
     let spawned = std::thread::Builder::new()
         .name("memory-prefault".into())
         .spawn(move || {
-            // The chain's objects stay held, so fills of them wait, until the prefault ends.
-            let _hold = hold;
             let started = std::time::Instant::now();
-            let landed = fetch.as_ref().map(|(fetch, _)| Arc::clone(fetch.landed()));
-            let device = Arc::new(device);
-            let prefaulted = prefault(&device, &reads, limit, &pool, landed.as_deref());
+            let device: Arc<dyn PrefaultDevice> = Arc::new(Block(device));
+            let prefaulted = prefault(&device, &reads, limit, &pool, landed.as_deref(), &ended);
+            // A device that stops waits for this open. The close of another one may wait for the
+            // guests' reads, so it comes last.
+            let device = (!prefaulted.stopped).then_some(device);
             let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if let Some((fetch, runtime)) = fetch {
-                if prefaulted.failed.is_none() {
+                if prefaulted.stopped {
+                    drop(fetch);
+                } else if prefaulted.failed.is_none() {
                     // Every read landed: every warm has ended, so this waits for nothing.
                     let fetched = runtime.block_on(fetch.finish());
                     log_fetch(backing, &fetched);
@@ -177,6 +194,14 @@ pub fn start(
                 }
             }
             match prefaulted.failed {
+                None if prefaulted.stopped => tracing::debug!(
+                    backing,
+                    order,
+                    reads = prefaulted.reads,
+                    of = reads.len(),
+                    took_ms,
+                    "a memory device's prefault ended with its device"
+                ),
                 None => tracing::info!(
                     backing,
                     order,
@@ -195,9 +220,16 @@ pub fn start(
                     "a memory device's prefault stopped: the guest faults in the rest"
                 ),
             }
+            // Fills of the chain's objects wait no longer.
+            drop(hold);
+            drop(device);
         });
-    if let Err(error) = spawned {
-        tracing::warn!(backing, %error, "no thread prefaults a memory device");
+    match spawned {
+        Ok(_) => Some(stop),
+        Err(error) => {
+            tracing::warn!(backing, %error, "no thread prefaults a memory device");
+            None
+        }
     }
 }
 

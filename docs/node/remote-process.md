@@ -436,12 +436,15 @@ process is killed, so the live process never waits in the kernel's release of a 
 
 1. It opens every block device with `POSIX_FADV_RANDOM`, so its own reads leave no read-ahead in flight past their answer.
 
-2. A memory device's page-cache fill and its read-ahead open ([node/memory/layers.md](memory/layers.md)) keep their opens
-until the device stops; one of them is the device's last open.
+2. A memory device's read-ahead open ([node/memory/layers.md](memory/layers.md)) stays until the device stops, and closes
+after the stop, which ends every read in flight.
 
-3. The close of a device's last open first waits in user space, in a sleep a kill ends, until the device's `inflight` count
-in sysfs reads 0, read at most every 32 ms and for at most 30 s; only then does it place `/dev/null` over the descriptor
-(`dup3`). A close that is not the device's last waits for nothing.
+3. The open of a page-cache fill, or of an image's playback, closes once it is done with the device. It may be the device's
+last one, so it first waits in user space, in a sleep a kill ends, until the device's `inflight` count in sysfs reads 0,
+read at most every 32 ms and for at most 30 s; only then is `/dev/null` placed over the descriptor (`dup3`). Nothing else
+waits for this close: the fills of the chain's objects go on before it, and so does the playback of the next image.
+A device's stop first ends its fill or playback: no further read of it starts, those in line end unread, and the open
+closes, for which the delete waits.
 
 4. An immutable disk device's identity check may open it for a moment; the block-file pool owns that open until recovery
 completes, at a descriptor below the ublk descriptors.

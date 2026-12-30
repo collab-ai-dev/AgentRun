@@ -11,11 +11,11 @@ pub mod pool;
 mod table;
 
 use std::fmt;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_identity::SandboxId;
+use agentrun_ublk::BlockFile;
 use tokio::sync::watch;
 
 use crate::error::Result;
@@ -192,7 +192,7 @@ pub trait ServedBacking: Send + Sync + fmt::Debug {
     fn device(&self) -> Option<PresentedDevice>;
 
     /// A descriptor of the presented device for the control process, opened by this process.
-    fn descriptor(&self) -> Result<Option<OwnedFd>>;
+    fn descriptor(&self) -> Result<Option<BlockFile>>;
 
     /// The VMM its guest runs in (a pager arms for it).
     fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<()>;

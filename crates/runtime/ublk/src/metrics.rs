@@ -117,6 +117,10 @@ pub struct UblkMetrics {
     ublk_busy_seconds_total: ShardedCounter<SHARDS, ThreadKind, { ThreadKind::CARDINALITY }>,
     /// Reads handed to the device I/O pool and not yet taken.
     ublk_pool_queued_tasks: Gauge,
+    /// The reserved descriptors that block devices are open on.
+    ublk_block_slots_in_use: Gauge,
+    /// Block devices that were opened with no reserved descriptor free.
+    ublk_block_slot_misses_total: Counter,
     /// Entries of a ring that were tried again.
     ublk_ring_enter_retries_total: Counter<EnterRetry, { EnterRetry::CARDINALITY }>,
     /// Ring threads that ended with queues or a broken ring: each of their devices failed.
@@ -227,6 +231,24 @@ impl UblkMetrics {
     pub fn pool_queued(&self, tasks: u64) {
         self.ublk_pool_queued_tasks
             .set(i64::try_from(tasks).unwrap_or(i64::MAX));
+    }
+
+    /// Moves the reserved descriptors in use by `change`.
+    pub fn block_slots_in_use(&self, change: i64) {
+        self.ublk_block_slots_in_use.add(change);
+    }
+
+    /// Counts a block device that got no reserved descriptor.
+    pub fn block_slot_missing(&self) {
+        self.ublk_block_slot_misses_total.inc();
+    }
+
+    /// The reserved descriptors in use, and the block devices that got none.
+    pub fn block_slots(&self) -> (i64, u64) {
+        (
+            self.ublk_block_slots_in_use.value(),
+            self.ublk_block_slot_misses_total.value(),
+        )
     }
 
     /// Counts an entry of a ring that is tried again.

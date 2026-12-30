@@ -1,5 +1,5 @@
+use agentrun_ublk::BlockFile;
 use std::collections::BTreeSet;
-use std::os::fd::OwnedFd;
 use std::sync::atomic::AtomicBool;
 
 use agentrun_pager::ReadRecord;
@@ -62,8 +62,8 @@ impl PlaneDevice for Device {
     fn in_flight(&self) -> u64 {
         3
     }
-    fn open_block(&self) -> Result<OwnedFd> {
-        Ok(std::fs::File::open(&self.dir).unwrap().into())
+    fn open_block(&self) -> Result<BlockFile> {
+        Ok(BlockFile::hold(std::fs::File::open(&self.dir).unwrap()))
     }
     fn recorded(&self) -> Result<()> {
         let has_record = records_in(&self.dir).contains(&SHARED_DEVICE.to_owned());

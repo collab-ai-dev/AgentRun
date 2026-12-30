@@ -19,7 +19,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -28,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use agentrun_node_config::UblkPoolSettings;
 use agentrun_ublk::{
-    CLASS_DIR, ControlCommands, DeviceCapabilities, DeviceMark, DeviceShape, DeviceStock,
-    DeviceTurns, DiskIdentity, HeldMarks, HostRoom, KernelNodes, LIMIT_PATH,
+    BlockFile, CLASS_DIR, ControlCommands, DeviceCapabilities, DeviceMark, DeviceShape,
+    DeviceStock, DeviceTurns, DiskIdentity, HeldMarks, HostRoom, KernelNodes, LIMIT_PATH,
     METRICS as UBLK_METRICS, MayDelete, ObservedDevice, RefillContext, RefillDecision, StockPolicy,
     StockShape, add_device, count_devices, delete_device, disk_identity, list_devices,
     quiesce_wait, read_limit,
@@ -90,7 +89,7 @@ pub trait HostDevices: Send + Sync + fmt::Debug {
     /// The disk of device `dev_id`; none where it has none.
     fn disk(&self, dev_id: u32) -> agentrun_ublk::Result<Option<DiskIdentity>>;
     /// The number of the disk that `device` is open on; none where that is not asked.
-    fn opened(&self, device: &OwnedFd) -> agentrun_ublk::Result<Option<u64>>;
+    fn opened(&self, device: &BlockFile) -> agentrun_ublk::Result<Option<u64>>;
     /// How long the driver may take to notice that the server of `dev_id` died.
     fn quiesce_wait(&self, dev_id: u32) -> Duration;
     /// The driver's limit and the host's count.
@@ -110,7 +109,7 @@ impl HostDevices for KernelHost {
         disk_identity(&KernelNodes, dev_id)
     }
 
-    fn opened(&self, device: &OwnedFd) -> agentrun_ublk::Result<Option<u64>> {
+    fn opened(&self, device: &BlockFile) -> agentrun_ublk::Result<Option<u64>> {
         agentrun_ublk::opened_sequence(device).map(Some)
     }
 

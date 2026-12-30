@@ -132,6 +132,8 @@ in its native network families. No label comes from a guest or names a tenant.
 | Family | Meaning |
 |---|---|
 | `agentrun_remote_ublk_threads{kind}`, `agentrun_remote_ublk_busy_seconds_total{kind}` | Ring and pool threads, and their busy time |
+| `agentrun_remote_ublk_block_slots_in_use` | Reserved descriptors that block devices are open on, of the 16,384 |
+| `agentrun_remote_ublk_block_slot_misses_total` | Block devices that were opened with no reserved descriptor free. Such an open sits above rings and character devices, and a kill of the process may then leave it hanging until the host restarts: it must stay 0 |
 | `agentrun_remote_ublk_ring_enter_retries_total{errno}` (`again`, `busy`, `no_memory`) | Entries of a ring that the kernel refused for want of memory or room and that were tried again. It grows where the host is short of memory: every device of the thread waits meanwhile |
 | `agentrun_remote_ublk_ring_threads_ended_total` | Ring threads that ended with a broken ring or a panic. Each of their devices failed, and its guests ended with `backing_lost`: alert on it |
 | `agentrun_remote_ublk_reads_total{path}` (`ring`, `ring_then_pool`, `pool`, `ring_then_detached`, `detached`) | Where each read was served: on its ring thread, in the device I/O pool (after a try on the ring thread or without one), or handed off as a read that holds no thread (a memory device's read that must fetch) |

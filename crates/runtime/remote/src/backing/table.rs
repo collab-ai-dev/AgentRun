@@ -26,13 +26,13 @@
 //!   a specification and names no device is removed.
 
 use std::collections::{HashMap, HashSet};
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_node_channel::remote::v1 as wire;
+use agentrun_ublk::BlockFile;
 use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::sync::watch;
@@ -126,7 +126,7 @@ pub struct Opened {
     pub id: u64,
     pub kind: OpenedKind,
     /// The presented device, opened for the control process (a root backing's).
-    pub descriptor: Option<OwnedFd>,
+    pub descriptor: Option<BlockFile>,
     /// Records published since the open.
     pub wakes: RecordWakes,
     /// The backing's end.

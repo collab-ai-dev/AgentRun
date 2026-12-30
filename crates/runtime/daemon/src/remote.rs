@@ -22,7 +22,7 @@ use agentrun_remote::compose::{Composed, Composition, compose, origin_config};
 use agentrun_remote::copies::CellCalls;
 use agentrun_remote::process::{
     ProcessLock, RemoteProcess, Runtimes, bind_socket, check_threads, descriptor_need,
-    mark_io_flusher, raise_descriptor_limit, size_descriptor_table,
+    mark_io_flusher, raise_descriptor_limit, reserve_block_descriptors, size_descriptor_table,
 };
 use agentrun_remote::settings::ProcessSettings;
 use agentrun_tls::{HopIdentity, IdentityFiles};
@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cell::CellClient;
 use crate::error::{DaemonError, Result, boxed};
-use crate::start::{LANDLOCK, Progress, RunMode, Step, not_composed, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, step};
 use crate::systemd::Manager;
 
 /// The remote process's start order.
@@ -42,8 +42,8 @@ pub const START_ORDER: &[Step] = &[
     step(LANDLOCK),
     step("lock the remote lock"),
     step("raise the descriptor limit and mark an I/O flusher"),
+    step("reserve the lowest descriptors for block devices"),
     step("build the serving and background runtimes"),
-    not_composed("reserve the lowest descriptors for block devices"),
     step("refuse a live backing of another channel major"),
     step("mint the device mark"),
     step("bind the channel socket or take the kept one; send READY=1"),
@@ -425,6 +425,14 @@ pub fn run(
         // Embedded, the process may lack the privilege; its unit runs as root.
         Err(error) if !mode.qualify_host => tracing::warn!(%error, "not an I/O flusher"),
         Err(error) => return Err(boxed("mark an I/O flusher")(error)),
+    }
+
+    progress.enter("reserve the lowest descriptors for block devices");
+    match reserve_block_descriptors() {
+        Ok(()) => {}
+        // Embedded, the limit of descriptors may be below them.
+        Err(error) if !mode.qualify_host => tracing::warn!(%error, "no descriptor is reserved"),
+        Err(error) => return Err(boxed("reserve the lowest descriptors")(error)),
     }
 
     progress.enter("build the serving and background runtimes");

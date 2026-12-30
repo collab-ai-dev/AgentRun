@@ -59,6 +59,7 @@ suites=(
     "agentrun-net|--test kernel|"
     "agentrun-ublk|--test device|"
     "agentrun-ublk|--test broken_ring|"
+    "agentrun-ublk|--test block_slots|"
     "agentrun-uffd-sys|--lib|"
     "agentrun-pager|--test paging|"
     "agentrun-vmm-driver|--test cgroup|"

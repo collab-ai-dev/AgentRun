@@ -330,7 +330,7 @@ impl HostDevices for Files {
         self.kernel.disk(dev_id)
     }
 
-    fn opened(&self, device: &OwnedFd) -> agentrun_ublk::Result<Option<u64>> {
+    fn opened(&self, device: &BlockFile) -> agentrun_ublk::Result<Option<u64>> {
         self.kernel.opened(device)
     }
 

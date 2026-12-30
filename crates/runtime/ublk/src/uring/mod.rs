@@ -11,15 +11,17 @@ use agentrun_ublk_sys::abi::block_device_path;
 use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
+use crate::slots::BlockFile;
 
 /// Opens block device `dev_id` and sets its read-ahead to `sectors` 512-byte sectors with
 /// `BLKRASET`, which waits for nothing; answers the open, which the caller keeps until the
 /// device stops and closes as its last open.
-pub fn set_read_ahead(dev_id: u32, sectors: u64) -> Result<File> {
+pub fn set_read_ahead(dev_id: u32, sectors: u64) -> Result<BlockFile> {
     let path = block_device_path(dev_id);
     let file = File::open(&path).context(IoSnafu {
         op: format!("open {path}"),
     })?;
+    let file = BlockFile::hold(file);
     agentrun_ublk_sys::set_read_ahead(file.as_fd(), sectors).context(IoSnafu {
         op: format!("BLKRASET on {path}"),
     })?;
@@ -30,7 +32,7 @@ pub fn set_read_ahead(dev_id: u32, sectors: u64) -> Result<File> {
 /// closes with the hold, and must be the device's last.
 #[derive(Debug)]
 pub struct HeldReadAhead {
-    file: File,
+    file: BlockFile,
     sectors: u64,
     dev_id: u32,
 }

@@ -3,15 +3,15 @@
 //! that can change it until it is deleted ([`super::hand`]).
 
 use std::fmt;
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_node_channel::remote::v1::DeviceRecovery;
+use agentrun_pager::PrefaultStop;
 use agentrun_ublk::{
-    BlockBacking, DeviceMark, DeviceShape, DeviceTurns, DiskIdentity, MayDelete, SystemClock,
-    TURN_WAIT, delete_device, teardown, wait_quiesced,
+    BlockBacking, BlockFile, DeviceMark, DeviceShape, DeviceTurns, DiskIdentity, MayDelete,
+    SystemClock, TURN_WAIT, delete_device, teardown, wait_quiesced,
 };
 use agentrun_ublk_sys::UblkDeviceInfo;
 use agentrun_ublk_sys::abi::block_device_path;
@@ -72,6 +72,17 @@ pub(super) struct Held {
     sequence: Option<u64>,
     /// None once the device is gone.
     hand: Mutex<Option<InHand>>,
+    playback: Mutex<Playback>,
+}
+
+/// The prefault that reads a device.
+#[derive(Debug)]
+enum Playback {
+    /// None that is known of.
+    None,
+    Reads(PrefaultStop),
+    /// The device is stopped or left: none may go on.
+    Over,
 }
 
 impl Held {
@@ -89,6 +100,15 @@ impl Held {
             mark,
             sequence,
             hand: Mutex::new(Some(hand)),
+            playback: Mutex::new(Playback::None),
+        }
+    }
+
+    /// Ends the device's prefault, which may have most of its plan to read yet.
+    fn end_playback(&self) {
+        let playback = std::mem::replace(&mut *self.playback.lock(), Playback::Over);
+        if let Playback::Reads(stop) = playback {
+            stop.stop();
         }
     }
 }
@@ -117,7 +137,7 @@ impl PlaneDevice for Held {
         self.device.in_flight()
     }
 
-    fn open_block(&self) -> Result<OwnedFd> {
+    fn open_block(&self) -> Result<BlockFile> {
         let opened = self.device.open_block()?;
         let sequence = self.parts.host.opened(&opened).map_err(device_error)?;
         if sequence.is_some_and(|opened| Some(opened) != self.sequence) {
@@ -136,6 +156,15 @@ impl PlaneDevice for Held {
         runtime: &tokio::runtime::Handle,
     ) -> bool {
         self.device.give_read_ahead(sectors, again, runtime)
+    }
+
+    fn plays_back(&self, stop: PrefaultStop) {
+        let mut playback = self.playback.lock();
+        if matches!(*playback, Playback::Over) {
+            stop.stop();
+        } else {
+            *playback = Playback::Reads(stop);
+        }
     }
 
     fn recorded(&self) -> Result<()> {
@@ -162,6 +191,7 @@ impl PlaneDevice for Held {
     }
 
     fn take_down(&self) -> Result<()> {
+        self.end_playback();
         self.device.take_down()?;
         if let Some(hand) = self.hand.lock().take() {
             hand.gone();
@@ -170,6 +200,7 @@ impl PlaneDevice for Held {
     }
 
     fn leave(&self) {
+        self.end_playback();
         self.device.leave();
     }
 }
@@ -200,7 +231,7 @@ impl PlaneDevice for Bare {
         0
     }
 
-    fn open_block(&self) -> Result<OwnedFd> {
+    fn open_block(&self) -> Result<BlockFile> {
         Err(RemoteError::refused(
             format!("nothing serves device {}", self.dev_id),
             false,

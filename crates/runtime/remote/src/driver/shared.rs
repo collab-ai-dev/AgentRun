@@ -16,15 +16,15 @@
 //! publishes it, as `pager.reads` for a memory device and as `worker.reads` for a disk base, and
 //! another member's publishes nothing.
 
-use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument};
+use agentrun_pager::PrefaultStop;
 use agentrun_pager::ReadRecord;
-use agentrun_ublk::DeviceShape;
+use agentrun_ublk::{BlockFile, DeviceShape};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
@@ -272,13 +272,15 @@ impl Membership {
     }
 
     /// Opens the block device.
-    pub fn open_block(&self) -> Result<OwnedFd> {
-        match self.devices.device(&self.name) {
-            Some(device) => device.open_block(),
-            None => Err(RemoteError::refused(
-                "the shared device serves nothing now; it hands no descriptor over",
-                true,
-            )),
+    pub fn open_block(&self) -> Result<BlockFile> {
+        open_block(&self.devices, &self.name)
+    }
+
+    /// What a playback of the device opens it by, which does not hold the device.
+    pub(super) fn to_play_back(&self) -> Playable {
+        Playable {
+            devices: Arc::clone(&self.devices),
+            name: self.name.clone(),
         }
     }
 
@@ -319,7 +321,7 @@ impl ServedBacking for Membership {
         })
     }
 
-    fn descriptor(&self) -> Result<Option<OwnedFd>> {
+    fn descriptor(&self) -> Result<Option<BlockFile>> {
         self.open_block().map(Some)
     }
 
@@ -379,7 +381,7 @@ impl ServedBacking for Paired {
         Some(part)
     }
 
-    fn descriptor(&self) -> Result<Option<OwnedFd>> {
+    fn descriptor(&self) -> Result<Option<BlockFile>> {
         self.part.descriptor()
     }
 
@@ -415,6 +417,39 @@ impl ServedBacking for Paired {
         self.part.liveness.end();
         self.part.part();
         self.base.part();
+    }
+}
+
+fn open_block(devices: &SharedDevices, name: &str) -> Result<BlockFile> {
+    match devices.device(name) {
+        Some(device) => device.open_block(),
+        None => Err(RemoteError::refused(
+            "the shared device serves nothing now; it hands no descriptor over",
+            true,
+        )),
+    }
+}
+
+/// A shared device that a playback is to read, whether it still stands by then or not.
+#[derive(Debug)]
+pub(super) struct Playable {
+    devices: Arc<SharedDevices>,
+    name: String,
+}
+
+impl Playable {
+    /// Opens the device to read it back; the device's stop ends the playback through the answered
+    /// stop first.
+    pub(super) fn open(&self) -> Result<(BlockFile, PrefaultStop)> {
+        let block = open_block(&self.devices, &self.name)?;
+        let stop = PrefaultStop::default();
+        match self.devices.device(&self.name) {
+            Some(device) => {
+                device.plays_back(stop.clone());
+                Ok((block.read_through(device.dev_id()), stop))
+            }
+            None => Err(RemoteError::refused("the shared device goes", true)),
+        }
     }
 }
 

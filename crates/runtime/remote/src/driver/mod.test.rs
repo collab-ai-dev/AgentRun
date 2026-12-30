@@ -1,5 +1,5 @@
+use agentrun_ublk::BlockFile;
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -136,8 +136,8 @@ impl PlaneDevice for Device {
     fn in_flight(&self) -> u64 {
         0
     }
-    fn open_block(&self) -> Result<OwnedFd> {
-        Ok(OwnedFd::from(std::fs::File::open(&self.path).unwrap()))
+    fn open_block(&self) -> Result<BlockFile> {
+        Ok(BlockFile::hold(std::fs::File::open(&self.path).unwrap()))
     }
     fn give_read_ahead(
         &self,

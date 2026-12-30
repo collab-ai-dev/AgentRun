@@ -5,12 +5,12 @@
 //! stops it on a thread of its own. A stop waits for everything that has the device open.
 
 use std::fmt;
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentrun_node_channel::remote::v1::DeviceRecovery;
-use agentrun_ublk::{BlockBacking, DeviceShape};
+use agentrun_pager::PrefaultStop;
+use agentrun_ublk::{BlockBacking, BlockFile, DeviceShape};
 use tokio::runtime::Handle;
 
 use crate::error::{RemoteError, Result};
@@ -45,7 +45,12 @@ pub trait PlaneDevice: Send + Sync + fmt::Debug {
     fn in_flight(&self) -> u64;
 
     /// Opens its block device for the control process.
-    fn open_block(&self) -> Result<OwnedFd>;
+    fn open_block(&self) -> Result<BlockFile>;
+
+    /// A prefault reads the device; the device's stop ends it first, through `stop`.
+    fn plays_back(&self, stop: PrefaultStop) {
+        let _ = stop;
+    }
 
     /// Gives the device the read-ahead of `sectors` 512-byte sectors on an open it keeps until
     /// it stops, set again at each of `again` on a task of `runtime`; answers whether it was

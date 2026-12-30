@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use agentrun_artifact_format::{MemoryChainDocument, PageRun};
-use agentrun_pager::{PrefaultLimit, PrefaultPool};
+use agentrun_pager::{PrefaultDevice, PrefaultLimit, PrefaultPool, PrefaultStop};
 use agentrun_remote_reads::{CompleteDirectory, Naming};
 
 use super::{order, plan, prefault, reads};
@@ -103,8 +103,15 @@ fn a_prefault_reads_every_range_of_its_plan() {
     device.write_all(&vec![7u8; 4 << 20]).unwrap();
     let ranges: Vec<_> = (0..4u64).map(|i| i << 20..(i + 1) << 20).collect();
     let pool = PrefaultPool::new(2, std::time::Duration::from_secs(2));
-    let device = Arc::new(device.reopen().unwrap());
-    let prefaulted = prefault(&device, &ranges, limit(3), &pool, None);
+    let device: Arc<dyn PrefaultDevice> = Arc::new(device.reopen().unwrap());
+    let prefaulted = prefault(
+        &device,
+        &ranges,
+        limit(3),
+        &pool,
+        None,
+        &PrefaultStop::default(),
+    );
     assert!(prefaulted.failed.is_none());
     assert_eq!(prefaulted.reads, 4);
     assert_eq!(prefaulted.bytes, 4 << 20);
@@ -118,8 +125,15 @@ fn a_prefault_stops_at_a_read_that_fails() {
     // The second range lies past the device's end.
     let ranges = vec![0..4096, 1 << 20..(1 << 20) + 4096];
     let pool = PrefaultPool::new(1, std::time::Duration::from_secs(2));
-    let device = Arc::new(device.reopen().unwrap());
-    let prefaulted = prefault(&device, &ranges, limit(1), &pool, None);
+    let device: Arc<dyn PrefaultDevice> = Arc::new(device.reopen().unwrap());
+    let prefaulted = prefault(
+        &device,
+        &ranges,
+        limit(1),
+        &pool,
+        None,
+        &PrefaultStop::default(),
+    );
     assert!(prefaulted.failed.is_some());
     assert_eq!(prefaulted.reads, 1);
 }
@@ -143,11 +157,18 @@ fn a_prefault_reads_a_read_once_it_has_landed() {
     ];
     let landed = agentrun_pager::Landed::new(2, &warms);
     let pool = PrefaultPool::new(2, std::time::Duration::from_secs(2));
-    let device = Arc::new(device.reopen().unwrap());
+    let device: Arc<dyn PrefaultDevice> = Arc::new(device.reopen().unwrap());
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let prefaulting = scope.spawn(|| {
-            let prefaulted = prefault(&device, &ranges, limit(2), &pool, Some(&landed));
+            let prefaulted = prefault(
+                &device,
+                &ranges,
+                limit(2),
+                &pool,
+                Some(&landed),
+                &PrefaultStop::default(),
+            );
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             prefaulted
         });

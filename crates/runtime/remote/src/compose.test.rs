@@ -1,4 +1,4 @@
-use std::os::fd::OwnedFd;
+use agentrun_ublk::BlockFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -48,8 +48,8 @@ impl PlaneDevice for FileDevice {
     fn in_flight(&self) -> u64 {
         0
     }
-    fn open_block(&self) -> Result<OwnedFd> {
-        Ok(OwnedFd::from(std::fs::File::open(&self.path).unwrap()))
+    fn open_block(&self) -> Result<BlockFile> {
+        Ok(BlockFile::hold(std::fs::File::open(&self.path).unwrap()))
     }
     fn take_down(&self) -> Result<()> {
         Ok(())

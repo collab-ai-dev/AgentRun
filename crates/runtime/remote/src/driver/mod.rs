@@ -42,7 +42,6 @@ pub mod ublk;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,7 +54,7 @@ use agentrun_remote_reads::{
     BrokerConfig, BrokerKind, BrokerObject, BrokerSettings, CompleteDirectory, CompleteObjects,
     Naming, ObjectRef, RangeBroker, ReadKind, RequestClass, SettlingHold,
 };
-use agentrun_ublk::{BlockBacking, DeviceShape};
+use agentrun_ublk::{BlockBacking, BlockFile, DeviceShape};
 use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::runtime::Handle;
@@ -696,19 +695,12 @@ impl<P: DevicePlane> DeviceDriver<P> {
         for (index, lower) in spec.lowers.iter().enumerate() {
             let (served, founded) = self.join_image(spec, lower, broker, ctx)?;
             if let Some(document) = founded.filter(|_| !lower.recording) {
-                match served.device.open_block() {
-                    Ok(block) => played.push(images::Played {
-                        index,
-                        image: agentrun_identity::ChainIdentity::of_bytes(
-                            lower.manifest.as_bytes(),
-                        ),
-                        document,
-                        device: Arc::new(std::fs::File::from(block)),
-                    }),
-                    Err(error) => {
-                        tracing::warn!(backing = ctx.backing, image = index, %error, "an image device is not played back");
-                    }
-                }
+                played.push(images::Played {
+                    index,
+                    image: agentrun_identity::ChainIdentity::of_bytes(lower.manifest.as_bytes()),
+                    document,
+                    device: served.device.to_play_back(),
+                });
             }
             lowers.devices.push(served);
         }
@@ -904,23 +896,28 @@ impl<P: DevicePlane> DeviceDriver<P> {
             return;
         }
         match device.open_block() {
-            Ok(block) => playback::start(
-                ctx.backing,
-                order,
-                std::fs::File::from(block),
-                reads,
-                agentrun_pager::PrefaultLimit::new(
-                    playback::PREFAULT_THREADS,
-                    u32::from(shape.queues),
-                    u32::from(shape.queue_depth),
-                    shape.max_io_bytes,
-                    agentrun_pager::NODE_PREFAULT_READS,
-                ),
-                Arc::clone(&self.prefault),
-                // The prefault waits for the fetch on the runtime it was spawned on.
-                fetch.map(|fetch| (fetch, self.runtime.clone())),
-                hold,
-            ),
+            Ok(block) => {
+                let stop = playback::start(
+                    ctx.backing,
+                    order,
+                    block.read_through(device.dev_id()),
+                    reads,
+                    agentrun_pager::PrefaultLimit::new(
+                        playback::PREFAULT_THREADS,
+                        u32::from(shape.queues),
+                        u32::from(shape.queue_depth),
+                        shape.max_io_bytes,
+                        agentrun_pager::NODE_PREFAULT_READS,
+                    ),
+                    Arc::clone(&self.prefault),
+                    // The prefault waits for the fetch on the runtime it was spawned on.
+                    fetch.map(|fetch| (fetch, self.runtime.clone())),
+                    hold,
+                );
+                if let Some(stop) = stop {
+                    device.plays_back(stop);
+                }
+            }
             Err(error) => {
                 tracing::warn!(backing = ctx.backing, %error, "a memory device is not prefaulted");
                 // Its warms still land in the cache the guest's faults read.
@@ -1434,7 +1431,7 @@ impl ServedBacking for DeviceBacking {
         }
     }
 
-    fn descriptor(&self) -> Result<Option<OwnedFd>> {
+    fn descriptor(&self) -> Result<Option<BlockFile>> {
         self.presented().map(Membership::open_block).transpose()
     }
 

@@ -74,6 +74,14 @@ pub fn opened_sequence(device: &impl AsFd) -> Result<u64> {
     Ok(identity.disk_sequence)
 }
 
+/// The requests in flight on block device `dev_id`; 0 where it is gone.
+pub fn in_flight(dev_id: u32) -> u64 {
+    let path = format!("/sys/block/ublkb{dev_id}/inflight");
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let counts = text.split_whitespace();
+    counts.filter_map(|n| n.parse::<u64>().ok()).sum()
+}
+
 /// How long a recovery of device `dev_id` waits for the driver to notice that its server died.
 /// The driver learns of it at once where it holds a fetch of the device. Where every tag of a
 /// queue was being served it holds none, and learns of it from the block layer's timeout of the

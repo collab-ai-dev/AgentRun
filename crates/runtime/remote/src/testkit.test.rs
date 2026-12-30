@@ -1,8 +1,8 @@
 //! What the unit tests share: identities, a memory chain written as objects, a source of bytes
 //! in memory, and drivers and planes that serve nothing real.
 
+use agentrun_ublk::BlockFile;
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -597,8 +597,8 @@ impl ServedBacking for FakeServed {
         })
     }
 
-    fn descriptor(&self) -> Result<Option<OwnedFd>> {
-        Ok(Some(OwnedFd::from(
+    fn descriptor(&self) -> Result<Option<BlockFile>> {
+        Ok(Some(BlockFile::hold(
             std::fs::File::open(&self.path).unwrap(),
         )))
     }
@@ -709,8 +709,8 @@ pub(crate) fn root_spec(system_dir: &Path, execution: u64, incarnation: &str) ->
 /// A ublk driver's devices as a kernel keeps them, a plane over it, and a node's directories, for
 /// the tests of what this process does with its devices.
 pub(crate) mod stock {
+    use agentrun_ublk::BlockFile;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::os::fd::OwnedFd;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -959,7 +959,7 @@ pub(crate) mod stock {
             Ok(self.disks.lock().get(&dev_id).copied())
         }
         /// An open device here is a file that holds the number of its disk.
-        fn opened(&self, device: &OwnedFd) -> agentrun_ublk::Result<Option<u64>> {
+        fn opened(&self, device: &BlockFile) -> agentrun_ublk::Result<Option<u64>> {
             let mut text = [0; 20];
             let read = rustix::io::pread(device, &mut text, 0).unwrap();
             Ok(std::str::from_utf8(&text[..read]).unwrap().parse().ok())
@@ -1160,11 +1160,12 @@ pub(crate) mod stock {
         fn in_flight(&self) -> u64 {
             0
         }
-        fn open_block(&self) -> Result<OwnedFd> {
+        fn open_block(&self) -> Result<BlockFile> {
             let now = self.plane.kernel.sequence(self.dev_id).unwrap_or(0);
             std::fs::create_dir_all(&self.plane.nodes).unwrap();
             std::fs::write(self.block_path(), now.to_string()).unwrap();
-            Ok(std::fs::File::open(self.block_path()).unwrap().into())
+            let block = std::fs::File::open(self.block_path()).unwrap();
+            Ok(BlockFile::hold(block))
         }
         fn take_down(&self) -> Result<()> {
             if self.plane.kernel.sequence(self.dev_id) != self.sequence {

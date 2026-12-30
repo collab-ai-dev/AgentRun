@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
-use std::os::fd::OwnedFd;
+use agentrun_ublk::BlockFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -172,8 +172,8 @@ impl ServedBacking for FileDevice {
         })
     }
 
-    fn descriptor(&self) -> Result<Option<OwnedFd>> {
-        Ok(Some(OwnedFd::from(
+    fn descriptor(&self) -> Result<Option<BlockFile>> {
+        Ok(Some(BlockFile::hold(
             std::fs::File::open(&self.path).unwrap(),
         )))
     }

@@ -27,13 +27,15 @@ use agentrun_artifact_format::{
 use agentrun_error::BoxError;
 use agentrun_identity::{ChainIdentity, CopyId};
 use agentrun_layer_codec::ByteSource;
-use agentrun_pager::{PrefaultLimit, PrefaultPool, ReadRecord, prefault_reads};
+use agentrun_pager::{
+    PrefaultDevice, PrefaultLimit, PrefaultPool, PrefaultStop, ReadRecord, prefault_reads,
+};
 use agentrun_remote_reads::{ObjectRef, RangeBroker, ReadKind};
 use agentrun_ublk::{BlockBacking, DeviceShape};
 use sha2::{Digest, Sha256};
 
 use super::playback;
-use super::shared::Membership;
+use super::shared::{Membership, Playable};
 use crate::error::{RemoteError, Result};
 use crate::records::backing::{DiskReadRecord, ImageReadsRef, lower_reads};
 use crate::records::{RecordDir, RecordVersion};
@@ -248,13 +250,13 @@ pub(super) fn read_document(
     Ok(bytes)
 }
 
-/// One image a playback reads: its index, its identity and document, and its open device.
+/// One image a playback reads: its index, its identity and document, and its device.
 #[derive(Debug)]
 pub(super) struct Played {
     pub index: usize,
     pub image: ChainIdentity,
     pub document: DiskChainDocument,
-    pub device: Arc<File>,
+    pub device: Playable,
 }
 
 /// Plays back each of `played` on a thread of its own: the record `named` holds for its image,
@@ -298,7 +300,10 @@ pub(super) fn start_playback(
                 shape.max_io_bytes,
                 agentrun_pager::NODE_PREFAULT_READS,
             );
+            // The devices that were read, and whose guests read them yet.
+            let mut busy: Vec<(PrefaultStop, Arc<playback::Block>)> = Vec::new();
             for image in played {
+                busy.retain(|(stop, device)| !stop.stopped() && !device.0.is_settled());
                 let (order, plan) = plan_of(
                     backing,
                     document.as_ref().and_then(|read| read.as_deref().ok()),
@@ -308,10 +313,33 @@ pub(super) fn start_playback(
                 if plan.is_empty() {
                     continue;
                 }
+                // Opened at its turn: a device that goes meanwhile waits for no other's playback.
+                let (block, stop) = match image.device.open() {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        tracing::debug!(backing, image = image.index, %error, "an image device is not played back");
+                        continue;
+                    }
+                };
+                let block = Arc::new(playback::Block(block));
+                let device: Arc<dyn PrefaultDevice> = Arc::<playback::Block>::clone(&block);
                 let started = std::time::Instant::now();
-                let done = playback::prefault(&image.device, &plan, limit, &node, None);
+                let done = playback::prefault(&device, &plan, limit, &node, None, &stop);
+                drop(device);
                 let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                // Its close may wait for the guests' reads, and the next image does not.
+                if !done.stopped && !block.0.is_settled() {
+                    busy.push((stop, block));
+                }
                 match done.failed {
+                    None if done.stopped => tracing::debug!(
+                        backing,
+                        image = image.index,
+                        reads = done.reads,
+                        of = plan.len(),
+                        took_ms,
+                        "an image device's playback ended with its device"
+                    ),
                     None => tracing::info!(
                         backing,
                         image = image.index,

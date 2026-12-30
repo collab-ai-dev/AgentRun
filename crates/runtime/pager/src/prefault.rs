@@ -8,6 +8,7 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_artifact_format::PAGE_SIZE;
@@ -180,18 +181,69 @@ impl Drop for Permit {
     }
 }
 
+/// An open block device that a prefault reads.
+pub trait PrefaultDevice: Send + Sync {
+    /// Fills `buf` from `offset`.
+    fn read_range(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+}
+
+impl PrefaultDevice for File {
+    fn read_range(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.read_exact_at(buf, offset)
+    }
+}
+
+/// Ends a device's prefault from outside: no read of it is started any more. The device's owner
+/// has it, and says so before it stops the device.
+#[derive(Clone, Debug, Default)]
+pub struct PrefaultStop(Arc<StopState>);
+
+#[derive(Debug, Default)]
+struct StopState {
+    stopped: AtomicBool,
+    /// What the prefault waits for besides its own reads.
+    landed: Mutex<Option<Arc<crate::fetch::Landed>>>,
+}
+
+impl PrefaultStop {
+    /// The stop of a prefault that waits for the reads of `landed`.
+    pub fn new(landed: Option<Arc<crate::fetch::Landed>>) -> Self {
+        PrefaultStop(Arc::new(StopState {
+            stopped: AtomicBool::new(false),
+            landed: Mutex::new(landed),
+        }))
+    }
+
+    /// Ends the prefault: the reads in flight end, and no other one starts.
+    pub fn stop(&self) {
+        self.0.stopped.store(true, Ordering::Release);
+        if let Some(landed) = self.0.landed.lock().take() {
+            landed.end();
+        }
+    }
+
+    /// Whether it was ended.
+    pub fn stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::Acquire)
+    }
+}
+
 thread_local! {
     static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Reads `range` of `device` into `buffer`, grown to a prefault read where it is shorter.
-fn read_into(device: &File, range: Range<u64>, buffer: &mut Vec<u8>) -> io::Result<()> {
+fn read_into(
+    device: &dyn PrefaultDevice,
+    range: Range<u64>,
+    buffer: &mut Vec<u8>,
+) -> io::Result<()> {
     let length = usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(usize::MAX);
     if buffer.len() < length {
         buffer.resize(length.max(PREFAULT_READ as usize), 0);
     }
     let out = buffer.get_mut(..length).unwrap_or_default();
-    device.read_exact_at(out, range.start)
+    device.read_range(out, range.start)
 }
 
 /// One prefault read of `range` of the device `device` is open on: buffered, into this
@@ -214,9 +266,25 @@ pub const POOL_IDLE: Duration = Duration::from_secs(2);
 type Done = Box<dyn FnOnce(io::Result<()>) + Send>;
 
 struct PoolJob {
-    device: Arc<File>,
+    device: Arc<dyn PrefaultDevice>,
     range: Range<u64>,
+    /// Ends the read before it is made.
+    stop: PrefaultStop,
     done: Done,
+}
+
+impl PoolJob {
+    /// Makes the read with `buffer` and answers it. The device's open goes before the answer: who
+    /// waits for the last read may close the device.
+    fn run(self, buffer: &mut Vec<u8>) {
+        let read = if self.stop.stopped() {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            read_into(self.device.as_ref(), self.range, buffer)
+        };
+        drop(self.device);
+        (self.done)(read);
+    }
 }
 
 #[derive(Default)]
@@ -258,18 +326,20 @@ impl PrefaultPool {
     }
 
     /// Hands in a read of `range` of `device`; `done` gets its result on the thread that made
-    /// it. A thread starts for every read queued past the idle threads, up to the bound; where
+    /// it. A read that `stop` ends before it is made fails. A thread starts for every read queued past the idle threads, up to the bound; where
     /// no thread runs and none can start, the read runs on the caller's thread.
     pub fn submit(
         self: &Arc<Self>,
-        device: Arc<File>,
+        device: Arc<dyn PrefaultDevice>,
         range: Range<u64>,
+        stop: &PrefaultStop,
         done: impl FnOnce(io::Result<()>) + Send + 'static,
     ) {
         let mut state = self.state.lock();
         state.jobs.push_back(PoolJob {
             device,
             range,
+            stop: stop.clone(),
             done: Box::new(done),
         });
         if state.idle > 0 {
@@ -303,8 +373,7 @@ impl PrefaultPool {
         drop(state);
         let mut buffer = Vec::new();
         for job in jobs {
-            let read = read_into(&job.device, job.range, &mut buffer);
-            (job.done)(read);
+            job.run(&mut buffer);
         }
     }
 
@@ -319,8 +388,7 @@ impl PrefaultPool {
         loop {
             if let Some(job) = state.jobs.pop_front() {
                 drop(state);
-                let read = read_into(&job.device, job.range, &mut buffer);
-                (job.done)(read);
+                job.run(&mut buffer);
                 state = self.state.lock();
                 continue;
             }
@@ -344,6 +412,8 @@ pub struct Prefaulted {
     pub bytes: u64,
     /// The failure that ended it, where one did.
     pub failed: Option<io::Error>,
+    /// Whether its device's owner ended it.
+    pub stopped: bool,
 }
 
 #[derive(Default)]
@@ -355,19 +425,21 @@ struct Progress {
 /// Reads `reads` of `device` on the node's `pool`, at most `per_device` at once (the device's
 /// permit taken before a place in the pool), each once its bytes have landed: in the order
 /// they land, and the rest in plan order once the fetch ends (in plan order where no fetch
-/// runs). The first read that fails ends it. Blocking: the calling thread coordinates.
+/// runs). The first read that fails ends it, and so does `stop`; it answers once no read of it is
+/// in flight. Blocking: the calling thread coordinates.
 pub fn prefault_device(
-    device: &Arc<File>,
+    device: &Arc<dyn PrefaultDevice>,
     reads: &[Range<u64>],
     per_device: u32,
     pool: &Arc<PrefaultPool>,
     landed: Option<&crate::fetch::Landed>,
+    stop: &PrefaultStop,
 ) -> Prefaulted {
     let permits = FairPermits::new(per_device);
     let progress = Arc::new((Mutex::new(Progress::default()), Condvar::new()));
     let mut next = 0usize;
     loop {
-        if progress.0.lock().done.failed.is_some() {
+        if stop.stopped() || progress.0.lock().done.failed.is_some() {
             break;
         }
         let index = match landed {
@@ -383,20 +455,23 @@ pub fn prefault_device(
         let permit = permits.acquire();
         {
             let mut state = progress.0.lock();
-            if state.done.failed.is_some() {
+            if stop.stopped() || state.done.failed.is_some() {
                 break;
             }
             state.in_flight += 1;
         }
         let shared = Arc::clone(&progress);
         let bytes = range.end - range.start;
-        pool.submit(Arc::clone(device), range.clone(), move |read| {
+        let ended = stop.clone();
+        pool.submit(Arc::clone(device), range.clone(), stop, move |read| {
             let mut state = shared.0.lock();
             match read {
                 Ok(()) => {
                     state.done.reads += 1;
                     state.done.bytes += bytes;
                 }
+                // The device stops with the prefault: what its reads end with says nothing.
+                Err(_) if ended.stopped() => {}
                 Err(error) => {
                     state.done.failed.get_or_insert(error);
                 }
@@ -411,6 +486,7 @@ pub fn prefault_device(
     while state.in_flight > 0 {
         progress.1.wait(&mut state);
     }
+    state.done.stopped = stop.stopped();
     std::mem::take(&mut state.done)
 }
 
