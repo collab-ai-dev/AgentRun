@@ -483,6 +483,14 @@ still holds the character device.
 
 7. Remove the record that says `recovering`.
 
+**A killed process lets its devices go before it ends.** The kernel releases the files of a process that ends from the highest
+number down, and the last close of a block device waits for the reads in flight on it. The process opens the block devices that
+it serves itself (a prefault reads through them) on reserved descriptors, below every ring and every character device. So the
+devices are free first, the next process takes them over and answers the reads, and then the killed one ends. **It reads its own
+devices through the page cache only.** A thread that waits there can be killed. One that waits in direct I/O cannot: it keeps
+every file of its process open, the ring among them, and the kernel gives up no request of a device whose ring is open. Neither
+that process nor its device ends before the host does, and `STOP_DEV` waits with them (seen on 6.8, M-394).
+
 **A device whose recovery failed is stopped and deleted, after its members were told.** No second attempt could serve it, and a
 started device with no server holds up every `sync` of the host. Its guests end with `backing_lost`.
 

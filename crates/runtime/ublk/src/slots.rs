@@ -14,6 +14,9 @@
 //!
 //! A thread that is killed in the last close of a block device cannot end either, whatever the
 //! number. So a file that was read through waits first until the device has nothing in flight.
+//!
+//! These files are read through the page cache and never past it. A thread that waits in direct
+//! I/O cannot be killed, and while it waits every file of its process stays open.
 
 use std::fs::File;
 use std::io;
