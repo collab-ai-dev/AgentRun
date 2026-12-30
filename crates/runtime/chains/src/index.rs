@@ -11,10 +11,10 @@ use std::fs::{self, File};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use agentrun_cow::chain_index::OWNER_ZERO;
+use agentrun_cow::chain_index::{INDEX_PAGE, IndexHeader, OWNER_ZERO};
 use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap};
 use agentrun_cow::file::load_sealed_map;
-use agentrun_cow::{ChainIndex, PositionalIo};
+use agentrun_cow::{ChainIndex, PageSet, PositionalIo};
 use snafu::{ResultExt, ensure};
 
 use crate::chain::DiskChain;
@@ -22,49 +22,90 @@ use crate::error::{DeltaSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::names::{index_name, temporary_name};
 use crate::root::{remove_name, rename};
 
+/// The bytes of one page of owners.
+const PAGE: usize = INDEX_PAGE as usize;
+/// The most pages of owners read with one call.
+const READ_PAGES: usize = 16;
+
 /// The owner byte of each block of a chain: 0 the base, `k` the `k`-th sealed delta newest
-/// first, 255 an owned zero.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// first, 255 an owned zero. A page of blocks that are all the base's costs no memory and no
+/// time: the work on the owners follows what the chain owns and not the size of its disk.
+#[derive(Clone, Debug)]
 pub struct Owners {
     bytes: Vec<u8>,
+    /// The pages with a block that is not the base's: every other page is zeros.
+    pages: PageSet,
     count: u8,
 }
 
+impl PartialEq for Owners {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.bytes == other.bytes
+    }
+}
+
+impl Eq for Owners {}
+
 impl Owners {
+    /// The owners of a chain of no sealed delta over a disk of `blocks` blocks.
+    fn of_base(blocks: u64) -> Self {
+        Owners {
+            bytes: vec![0; blocks as usize],
+            pages: PageSet::new(blocks.div_ceil(INDEX_PAGE)),
+            count: 0,
+        }
+    }
+
+    /// The bytes of page `page`; the last page may be short.
+    fn page_mut(&mut self, page: u64) -> &mut [u8] {
+        let start = (page as usize * PAGE).min(self.bytes.len());
+        let end = (start + PAGE).min(self.bytes.len());
+        &mut self.bytes[start..end]
+    }
+
+    /// Puts what `map`, the map of the file of owner byte `owner`, owns over these.
+    fn cover(&mut self, owner: u8, map: &OwnershipMap) -> Result<()> {
+        ensure!(
+            map.blocks() == self.bytes.len() as u64,
+            RefusedSnafu {
+                reason: "the maps of one chain differ in size",
+            }
+        );
+        for page in map.touched_pages().iter() {
+            self.pages.insert(page..page + 1);
+        }
+        for (block, ownership) in map.owned() {
+            self.bytes[block as usize] = match ownership {
+                Ownership::Zero => OWNER_ZERO,
+                _ => owner,
+            };
+        }
+        Ok(())
+    }
+
     /// The owners of a chain of sealed deltas whose maps are `maps`, newest first.
     pub fn from_maps(maps: &[OwnershipMap]) -> Result<Self> {
-        let blocks = maps.first().map_or(0, OwnershipMap::blocks);
-        let mut bytes = vec![0u8; blocks as usize];
+        let mut owners = Owners::of_base(maps.first().map_or(0, OwnershipMap::blocks));
+        owners.count = nameable(maps.len())?;
         // Oldest first, so each newer owner overwrites the older ones.
-        for (k, map) in maps.iter().enumerate().rev() {
-            cover(&mut bytes, k, map)?;
+        for (map, k) in maps.iter().zip(1..=owners.count).rev() {
+            owners.cover(k, map)?;
         }
-        Ok(Owners {
-            bytes,
-            count: maps.len() as u8,
-        })
+        Ok(owners)
     }
 
     /// The owners of `chain`, from the map of each of its sealed deltas: one map at a time is in
     /// memory.
     pub fn of_chain(chain: &DiskChain) -> Result<Self> {
         let sealed = chain.sealed();
-        let mut bytes = vec![0u8; chain.size().div_ceil(BLOCK) as usize];
-        ensure!(
-            sealed.len() < usize::from(OWNER_ZERO),
-            RefusedSnafu {
-                reason: "a chain of more files than an owner byte can name",
-            }
-        );
+        let mut owners = Owners::of_base(chain.size().div_ceil(BLOCK));
+        owners.count = nameable(sealed.len())?;
         // Oldest first, so each newer owner overwrites the older ones.
-        for (k, delta) in sealed.iter().enumerate().rev() {
+        for (delta, k) in sealed.iter().zip(1..=owners.count).rev() {
             let map = sealed_map(&chain.dir().join(&delta.name))?;
-            cover(&mut bytes, k, &map)?;
+            owners.cover(k, &map)?;
         }
-        Ok(Owners {
-            bytes,
-            count: sealed.len() as u8,
-        })
+        Ok(owners)
     }
 
     /// The owners of the chain below with `head` sealed over it: each older owner moves down
@@ -76,38 +117,38 @@ impl Owners {
                 reason: "the head's size differs from the chain's",
             }
         );
-        let mut bytes: Vec<u8> = self
-            .bytes
-            .iter()
-            .map(|b| match *b {
-                0 | OWNER_ZERO => *b,
-                k => k + 1,
-            })
-            .collect();
-        for (block, ownership) in head.owned() {
-            bytes[block as usize] = match ownership {
-                Ownership::Zero => OWNER_ZERO,
-                _ => 1,
-            };
+        let mut owners = Owners::of_base(self.bytes.len() as u64);
+        owners.count = nameable(usize::from(self.count) + 1)?;
+        owners.pages = self.pages.clone();
+        for page in self.pages.iter() {
+            let start = page as usize * PAGE;
+            for (to, from) in owners.page_mut(page).iter_mut().zip(&self.bytes[start..]) {
+                *to = match *from {
+                    0 | OWNER_ZERO => *from,
+                    k => k + 1,
+                };
+            }
         }
-        Ok(Owners {
-            bytes,
-            count: self.count + 1,
-        })
+        owners.cover(1, head)?;
+        Ok(owners)
     }
 
     /// The owners after a fold of the sealed deltas at positions `newest..=oldest` (1-based,
     /// newest first) into one at position `newest`.
     pub fn fold(&mut self, newest: u8, oldest: u8) {
         let removed = oldest - newest;
-        for byte in &mut self.bytes {
-            *byte = match *byte {
-                0 | OWNER_ZERO => *byte,
-                k if k < newest => k,
-                k if k <= oldest => newest,
-                k => k - removed,
-            };
+        let pages = std::mem::take(&mut self.pages);
+        for page in pages.iter() {
+            for byte in self.page_mut(page) {
+                *byte = match *byte {
+                    0 | OWNER_ZERO => *byte,
+                    k if k < newest => k,
+                    k if k <= oldest => newest,
+                    k => k - removed,
+                };
+            }
         }
+        self.pages = pages;
         self.count -= removed;
     }
 
@@ -122,36 +163,53 @@ impl Owners {
     }
 }
 
-/// Puts what `map`, the map of the file at position `k`, newest first, owns over `bytes`.
-fn cover(bytes: &mut [u8], k: usize, map: &OwnershipMap) -> Result<()> {
-    ensure!(
-        map.blocks() as usize == bytes.len(),
+/// The count of a chain of `files` sealed deltas, each of which an owner byte can name.
+fn nameable(files: usize) -> Result<u8> {
+    let count = u8::try_from(files).ok().filter(|k| *k < OWNER_ZERO);
+    count.ok_or_else(|| {
         RefusedSnafu {
-            reason: "the maps of one chain differ in size",
+            reason: "a chain of more files than an owner byte can name",
         }
-    );
-    for (block, ownership) in map.owned() {
-        bytes[block as usize] = match ownership {
-            Ownership::Zero => OWNER_ZERO,
-            _ => (k + 1) as u8,
-        };
-    }
-    Ok(())
+        .build()
+    })
 }
 
-/// Reads and checks the index `<name>.index` in `dir`: every owner page.
+/// Reads and checks the index `<name>.index` in `dir`: every page with an owner in it, and no
+/// other, which is a hole.
 pub fn read_index(dir: &Path, name: &str) -> Result<(Vec<u64>, Owners)> {
     let path = dir.join(index_name(name));
-    let bytes = fs::read(&path).context(IoSnafu {
-        op: "read a chain index",
-        path: &path,
-    })?;
-    let index = ChainIndex::decode(&bytes).context(FormatSnafu)?;
-    let owners = Owners {
-        bytes: index.to_owner_bytes().context(FormatSnafu)?,
-        count: index.count(),
-    };
-    Ok((index.inodes().to_vec(), owners))
+    let read = |op: &'static str| IoSnafu { op, path: &path };
+    let file = File::open(&path).context(read("open a chain index"))?;
+    let length = file.metadata().context(read("stat a chain index"))?.len();
+    let mut buffer = vec![0u8; READ_PAGES * PAGE];
+    file.read_exact_at(&mut buffer[..PAGE], 0)
+        .context(read("read a chain index's header"))?;
+    let mut header = IndexHeader::decode(&buffer[..PAGE]).context(FormatSnafu)?;
+    let layout = header.layout();
+    let mut crcs = vec![0u8; layout.crc_len as usize];
+    file.read_exact_at(&mut crcs, INDEX_PAGE)
+        .context(read("read a chain index's CRC table"))?;
+    header.attach_crcs(&crcs, length).context(FormatSnafu)?;
+    let mut owners = Owners::of_base(layout.blocks);
+    owners.count = header.count();
+    let mut page = 0;
+    while page < layout.owner_pages {
+        let most = (layout.owner_pages - page).min(READ_PAGES as u64);
+        let run = (0..most)
+            .take_while(|at| header.page_holds_owners(page + at))
+            .count();
+        let bytes = &mut buffer[..run * PAGE];
+        file.read_exact_at(bytes, header.page_offset(page))
+            .context(read("read a chain index's owners"))?;
+        for (at, bytes) in (page..).zip(bytes.chunks_exact(PAGE)) {
+            header.check_owners(at, bytes).context(FormatSnafu)?;
+            let kept = owners.page_mut(at);
+            kept.copy_from_slice(&bytes[..kept.len()]);
+        }
+        owners.pages.insert(page..page + run as u64);
+        page += run.max(1) as u64;
+    }
+    Ok((header.inodes().to_vec(), owners))
 }
 
 /// Whether `<head>.index` beside `chain`'s head exists, reads whole, and names the chain's
@@ -273,7 +331,9 @@ pub(crate) fn stage_index(
             reason: "the index names another count of files than its owners",
         }
     );
-    let bytes = ChainIndex::encode(size, inodes, &owners.bytes).context(FormatSnafu)?;
+    let bytes = ChainIndex::encode_pages(size, inodes, &owners.bytes, owners.pages.iter())
+        .context(FormatSnafu)?;
+    let owners_at = agentrun_cow::chain_index::IndexLayout::new(size).owners_offset as usize;
     let staged = dir.join(temporary_name(&index_name(head), "index"));
     let result = (|| {
         let file = File::options()
@@ -289,13 +349,22 @@ pub(crate) fn stage_index(
             op: "size a chain index",
             path: &staged,
         })?;
-        let header = 4096.min(bytes.len());
-        // The owner pages that hold owners, then the CRC table, then the header.
-        write_sparse(&file, &bytes[header..], header as u64).context(IoSnafu {
-            op: "write a chain index",
-            path: &staged,
-        })?;
-        file.write_all_at(&bytes[..header], 0).context(IoSnafu {
+        // The CRC table and the pages that hold owners, then the header.
+        let table = (PAGE..owners_at).step_by(PAGE);
+        let owned = owners
+            .pages
+            .iter()
+            .map(|page| owners_at + page as usize * PAGE);
+        for at in table.chain(owned) {
+            let page = &bytes[at..at + PAGE];
+            if page.iter().any(|b| *b != 0) {
+                file.write_all_at(page, at as u64).context(IoSnafu {
+                    op: "write a chain index",
+                    path: &staged,
+                })?;
+            }
+        }
+        file.write_all_at(&bytes[..PAGE], 0).context(IoSnafu {
             op: "write a chain index header",
             path: &staged,
         })
@@ -304,17 +373,6 @@ pub(crate) fn stage_index(
         let _ = remove_name(&staged);
     }
     result.map(|()| staged)
-}
-
-/// Writes the 4096-byte pages of `bytes` at `offset` that are not all zero; the others stay
-/// holes.
-fn write_sparse(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-    for (i, page) in bytes.chunks(4096).enumerate() {
-        if page.iter().any(|b| *b != 0) {
-            file.write_all_at(page, offset + i as u64 * 4096)?;
-        }
-    }
-    Ok(())
 }
 
 /// Writes `chain`'s index beside its head unless one that names the chain is there already;

@@ -28,6 +28,7 @@ pub mod device;
 pub mod dirty_set;
 pub mod engine;
 pub mod file;
+mod page_set;
 mod probe;
 pub mod run_table;
 #[cfg(test)]
@@ -46,5 +47,6 @@ pub use engine::{
     FileRole, IoFactory, PositionalFactory, PositionalIo, UpdateOutcome,
 };
 pub use error::{Format, FormatError, Result};
+pub use page_set::PageSet;
 pub use probe::probe;
 pub use run_table::{Run, RunSource, RunTable};

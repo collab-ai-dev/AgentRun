@@ -5,9 +5,10 @@ use std::ops::Range;
 
 use snafu::ensure;
 
-use super::{DeltaLayout, MAP_PAGE};
+use super::{DeltaLayout, MAP_PAGE, ZERO_MAP_PAGE_CRC};
 use crate::codec::{check_size, check_zero, put, to_usize, u32_at};
 use crate::error::{ChecksumSnafu, Format, LengthSnafu, Result, ValueSnafu};
+use crate::page_set::PageSet;
 
 const FORMAT: Format = Format::OwnershipMap;
 const PAGE: usize = MAP_PAGE as usize;
@@ -44,12 +45,24 @@ impl Ownership {
 /// The ownership map of a delta of a given size.
 ///
 /// It holds the map's bytes as they lie in the file (`map_len` bytes: one per block, then zero
-/// up to a whole page), each 0, 1 or 2, so a seal writes them without a copy.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// up to a whole page), each 0, 1 or 2, so a seal writes them without a copy. Memory of zeros
+/// that nobody touched costs nothing, so a map costs what its delta owns, and so does each call
+/// that goes over it.
+#[derive(Clone)]
 pub struct OwnershipMap {
     layout: DeltaLayout,
     bytes: Vec<u8>,
+    /// The pages with a block that was ever set to own: every other page is zeros.
+    touched: PageSet,
 }
+
+impl PartialEq for OwnershipMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout == other.layout && self.bytes == other.bytes
+    }
+}
+
+impl Eq for OwnershipMap {}
 
 impl std::fmt::Debug for OwnershipMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,6 +82,7 @@ impl OwnershipMap {
         Ok(OwnershipMap {
             layout,
             bytes: vec![0; len],
+            touched: PageSet::new(layout.map_pages()),
         })
     }
 
@@ -144,6 +158,7 @@ impl OwnershipMap {
         let start = page as usize * PAGE;
         check_map_bytes(self.layout.blocks, start as u64, bytes)?;
         self.bytes[start..start + PAGE].copy_from_slice(bytes);
+        self.touched.insert(page..page + 1);
         Ok(())
     }
 
@@ -191,6 +206,10 @@ impl OwnershipMap {
                 reason: "the block is past the last block",
             }
         );
+        if ownership != Ownership::Inherit && !blocks.is_empty() {
+            let pages = blocks.start / MAP_PAGE..blocks.end.div_ceil(MAP_PAGE);
+            self.touched.insert(pages);
+        }
         self.bytes[blocks.start as usize..blocks.end as usize].fill(ownership.as_byte());
         Ok(())
     }
@@ -208,7 +227,9 @@ impl OwnershipMap {
 
     /// Whether map page `page` holds only `inherit` bytes, so a seal may leave it a hole.
     pub fn page_is_inherit(&self, page: u64) -> bool {
-        self.page(page).is_some_and(|p| p.iter().all(|b| *b == 0))
+        let zero = |bytes: &[u8]| bytes.iter().all(|b| *b == 0);
+        self.page(page)
+            .is_some_and(|bytes| !self.touched.contains(page) || zero(bytes))
     }
 
     /// The CRC table a seal writes: the CRC32C of every map page as it reads, a hole's included,
@@ -216,25 +237,32 @@ impl OwnershipMap {
     pub fn encode_crc_table(&self) -> Vec<u8> {
         let mut table = vec![0u8; self.layout.crc_len as usize];
         for (page, bytes) in self.bytes.chunks_exact(PAGE).enumerate() {
-            put(&mut table, page * 4, &crc32c::crc32c(bytes).to_le_bytes());
+            let crc = if self.touched.contains(page as u64) {
+                crc32c::crc32c(bytes)
+            } else {
+                ZERO_MAP_PAGE_CRC
+            };
+            put(&mut table, page * 4, &crc.to_le_bytes());
         }
         table
     }
 
     /// Every block that does not inherit, in block order.
     pub fn owned(&self) -> impl Iterator<Item = (u64, Ownership)> + '_ {
-        self.bytes
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte != 0)
-            .map(|(block, byte)| {
-                let ownership = if *byte == 1 {
-                    Ownership::Data
-                } else {
-                    Ownership::Zero
-                };
-                (block as u64, ownership)
+        self.touched.iter().flat_map(|page| {
+            let first = page * MAP_PAGE;
+            let bytes = self.page(page).unwrap_or_default();
+            (first..).zip(bytes).filter_map(|(block, byte)| match byte {
+                0 => None,
+                1 => Some((block, Ownership::Data)),
+                _ => Some((block, Ownership::Zero)),
             })
+        })
+    }
+
+    /// The map pages with a block that was ever set to own: every other page is zeros.
+    pub fn touched_pages(&self) -> &PageSet {
+        &self.touched
     }
 
     /// Refuses a CRC table of the wrong length or with a non-zero byte past its last entry.
