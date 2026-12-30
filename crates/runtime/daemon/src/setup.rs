@@ -23,6 +23,13 @@ pub const SYSCTL_FILE: &str = "/etc/sysctl.d/90-agentrun.conf";
 pub const UBLK_MODPROBE_FILE: &str = "/etc/modprobe.d/agentrun-ublk.conf";
 /// KVM's options, installed only on a CPU iTLB multihit does not reach.
 pub const KVM_MODPROBE_FILE: &str = "/etc/modprobe.d/agentrun-kvm.conf";
+/// The setting of KVM's huge page recovery, where KVM is there.
+const NX_HUGE_PAGES: &str = "/sys/module/kvm/parameters/nx_huge_pages";
+/// Only a module that was loaded has a state: one built into the kernel has none.
+const KVM_INITSTATE: &str = "/sys/module/kvm/initstate";
+/// The value that builds no recovery thread. A kernel that took it keeps it until KVM is loaded
+/// again.
+const NX_NEVER: &str = "never";
 /// The networkd file that leaves the uplink's root end alone.
 pub const NETWORKD_FILE: &str = "/etc/systemd/network/10-agentrun-uplink.network";
 /// The udev rules.
@@ -275,6 +282,35 @@ pub struct HostState {
     pub modules_load: bool,
     /// What the CPU reports of iTLB multihit; `None` where the kernel does not say.
     pub itlb_multihit: Option<String>,
+    /// What KVM holds now.
+    pub kvm: KvmState,
+}
+
+/// KVM on this host, as far as its huge page recovery goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KvmState {
+    /// Its `nx_huge_pages`; `None` where KVM is not there or has no such setting.
+    pub nx_huge_pages: Option<String>,
+    /// KVM is part of the kernel: no module file reaches it.
+    pub built_in: bool,
+    /// [`KVM_MODPROBE_FILE`] is there, as a setup wrote it.
+    pub our_file: bool,
+}
+
+impl KvmState {
+    fn read(root: &Path) -> KvmState {
+        let text = |path: &str| std::fs::read_to_string(under(root, Path::new(path))).ok();
+        let nx_huge_pages = text(NX_HUGE_PAGES).map(|text| text.trim().to_owned());
+        KvmState {
+            built_in: nx_huge_pages.is_some() && text(KVM_INITSTATE).is_none(),
+            nx_huge_pages,
+            our_file: text(KVM_MODPROBE_FILE).is_some_and(|text| text == KVM_MODPROBE),
+        }
+    }
+
+    fn builds_no_recovery(&self) -> bool {
+        self.nx_huge_pages.as_deref() == Some(NX_NEVER)
+    }
 }
 
 impl HostState {
@@ -315,6 +351,7 @@ impl HostState {
             networkd,
             modules_load: under(root, Path::new("/etc/modules-load.d")).is_dir(),
             itlb_multihit,
+            kvm: KvmState::read(root),
         }
     }
 
@@ -363,6 +400,13 @@ pub enum Change {
         /// What.
         content: String,
     },
+    /// Remove a file that a setup installed and that does not apply here.
+    Remove {
+        /// Where.
+        path: PathBuf,
+    },
+    /// Have the KVM of this boot build no huge page recovery thread.
+    StopNxRecovery,
     /// Run a program.
     Run {
         /// The program.
@@ -384,6 +428,8 @@ impl fmt::Display for Change {
                 write!(f, "set {PING_GROUPS} to {first} {last}")
             }
             Change::Install { path, .. } => write!(f, "install {}", path.display()),
+            Change::Remove { path } => write!(f, "remove {}", path.display()),
+            Change::StopNxRecovery => write!(f, "set kvm.nx_huge_pages to {NX_NEVER}"),
             Change::Run { program, args } => write!(f, "run {program} {}", args.join(" ")),
         }
     }
@@ -485,12 +531,32 @@ pub fn plan(configuration: &NodeConfiguration, host: &HostState) -> Plan {
         ],
     });
     if itlb_multihit_impossible(host.itlb_multihit.as_deref()) {
-        plan.changes.push(install(KVM_MODPROBE_FILE, KVM_MODPROBE));
+        if host.kvm.nx_huge_pages.is_some() && !host.kvm.builds_no_recovery() {
+            plan.changes.push(Change::StopNxRecovery);
+        }
+        if host.kvm.built_in {
+            plan.kept.push(format!(
+                "KVM is built into this kernel: only kvm.nx_huge_pages={NX_NEVER} on the kernel's command line keeps the setting over a boot"
+            ));
+        } else {
+            plan.changes.push(install(KVM_MODPROBE_FILE, KVM_MODPROBE));
+        }
     } else {
-        plan.kept.push(format!(
-            "KVM keeps its NX huge page recovery: the CPU reports iTLB multihit as {:?}",
-            host.itlb_multihit.as_deref().unwrap_or("unknown")
-        ));
+        // A guest can stop a host whose CPU has the erratum and whose KVM does not guard it.
+        if host.kvm.our_file {
+            plan.changes.push(Change::Remove {
+                path: PathBuf::from(KVM_MODPROBE_FILE),
+            });
+        }
+        let reported = host.itlb_multihit.as_deref().unwrap_or("unknown");
+        plan.kept.push(match host.kvm.builds_no_recovery() {
+            true => format!(
+                "the CPU reports iTLB multihit as {reported:?} and the loaded KVM does not guard it: a guest can stop this host until KVM is loaded again, so boot it before it carries guests"
+            ),
+            false => format!(
+                "KVM keeps its NX huge page recovery: the CPU reports iTLB multihit as {reported:?}"
+            ),
+        });
     }
     plan
 }
@@ -538,6 +604,17 @@ pub fn apply(plan: &Plan, root: &Path) -> Result<Applied> {
                 })?;
             }
             Change::Install { path, content } => install(&under(root, path), content)?,
+            Change::Remove { path } => {
+                let path = under(root, path);
+                std::fs::remove_file(&path)
+                    .map_err(|error| DaemonError::io("remove", &path, error))?;
+            }
+            Change::StopNxRecovery => {
+                if let Err(left) = stop_nx_recovery(&under(root, Path::new(NX_HUGE_PAGES))) {
+                    applied.left.push(left);
+                    continue;
+                }
+            }
             Change::Run { program, args } => {
                 if !host {
                     applied.left.push(change.to_string());
@@ -556,6 +633,32 @@ pub fn apply(plan: &Plan, root: &Path) -> Result<Applied> {
         applied.made.push(change.to_string());
     }
     Ok(applied)
+}
+
+/// Sets the KVM of this boot; answers why it holds another value still. None of them fails a
+/// setup: a node runs with the thread, each of its VMs is made more slowly.
+fn stop_nx_recovery(parameter: &Path) -> std::result::Result<(), String> {
+    match std::fs::write(parameter, format!("{NX_NEVER}\n")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+            return Err(format!(
+                "kvm.nx_huge_pages is left as it is while a VM runs: {NX_NEVER} waits for the next load of KVM"
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(format!(
+                "this kernel's KVM has no nx_huge_pages={NX_NEVER}: {error}"
+            ));
+        }
+        Err(error) => return Err(format!("kvm.nx_huge_pages was not set: {error}")),
+    }
+    let now = std::fs::read_to_string(parameter).unwrap_or_default();
+    match now.trim() {
+        NX_NEVER => Ok(()),
+        other => Err(format!(
+            "this kernel's KVM took nx_huge_pages={NX_NEVER} as {other:?}: it builds the thread still"
+        )),
+    }
 }
 
 fn install(path: &Path, content: &str) -> Result<()> {

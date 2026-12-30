@@ -7,7 +7,7 @@ use agentrun_identity::NodeId;
 use agentrun_node_config::{GuestProfile, NodeConfiguration};
 
 use super::{
-    CONNTRACK_MAX, Change, EVERY_GROUP, HostState, KVM_MODPROBE_FILE, LIMITS, MODULES,
+    CONNTRACK_MAX, Change, EVERY_GROUP, HostState, KVM_MODPROBE_FILE, KvmState, LIMITS, MODULES,
     MODULES_FILE, NETWORKD, NETWORKD_FILE, SYSCTL_FILE, SYSUSERS, UBLK_MODPROBE, UDEV_RULES, apply,
     limits, plan, sysctl_file, sysctl_path, unmet,
 };
@@ -22,6 +22,7 @@ fn host(value: u64) -> HostState {
         networkd: true,
         modules_load: true,
         itlb_multihit: Some("Not affected".to_owned()),
+        kvm: KvmState::default(),
     }
 }
 
@@ -223,6 +224,64 @@ fn networkd_and_kvm_files_are_installed_only_where_they_apply() {
     assert_eq!(some.kept.len(), 3);
     state.itlb_multihit = None;
     assert!(!installed(&plan(&configuration, &state)).contains(&PathBuf::from(KVM_MODPROBE_FILE)));
+}
+
+#[test]
+fn kvm_is_set_now_where_its_cpu_allows_it_and_our_file_goes_where_it_does_not() {
+    let root = tempfile::tempdir().unwrap();
+    let at = |path: &str| root.path().join(path.strip_prefix('/').unwrap());
+    let write = |path: &str, text: &str| {
+        std::fs::create_dir_all(at(path).parent().unwrap()).unwrap();
+        std::fs::write(at(path), text).unwrap();
+    };
+    let itlb = "/sys/devices/system/cpu/vulnerabilities/itlb_multihit";
+    let configuration = NodeConfiguration::default();
+    // The settings of KVM alone: the rest has its own tests.
+    let of_kvm = || {
+        let whole = plan(&configuration, &HostState::read(root.path()));
+        let changes = whole.changes.into_iter().filter(|change| {
+            matches!(change, Change::StopNxRecovery | Change::Remove { .. })
+                || matches!(change, Change::Install { path, .. } if path == Path::new(KVM_MODPROBE_FILE))
+        });
+        super::Plan {
+            changes: changes.collect(),
+            kept: (whole.kept.into_iter())
+                .filter(|kept| kept.contains("KVM"))
+                .collect(),
+        }
+    };
+    write(itlb, "Not affected\n");
+    write("/sys/module/kvm/parameters/nx_huge_pages", "N\n");
+    write("/sys/module/kvm/initstate", "live\n");
+    let changed = of_kvm();
+    assert_eq!(changed.changes.len(), 2, "{changed:?}");
+    apply(&changed, root.path()).unwrap();
+    let state = HostState::read(root.path()).kvm;
+    assert_eq!(state.nx_huge_pages.as_deref(), Some("never"));
+    assert!(state.our_file && !state.built_in);
+    assert!(!of_kvm().changes.contains(&Change::StopNxRecovery));
+
+    // The disk moved to a host whose CPU has the erratum, before that KVM took the file.
+    write(itlb, "KVM: Mitigation: Split huge pages\n");
+    write("/sys/module/kvm/parameters/nx_huge_pages", "Y\n");
+    apply(&of_kvm(), root.path()).unwrap();
+    assert!(!at(KVM_MODPROBE_FILE).exists());
+    assert_eq!(of_kvm().changes, []);
+    // The operator is told of a KVM that took it already.
+    write("/sys/module/kvm/parameters/nx_huge_pages", "never\n");
+    assert!(of_kvm().kept[0].contains("a guest can stop this host"));
+    // A file of somebody else's stays.
+    write(KVM_MODPROBE_FILE, "options kvm nx_huge_pages=never\n");
+    assert_eq!(of_kvm().changes, []);
+
+    // A KVM of the kernel itself reads no module file.
+    std::fs::remove_file(at(KVM_MODPROBE_FILE)).unwrap();
+    std::fs::remove_file(at("/sys/module/kvm/initstate")).unwrap();
+    write(itlb, "Not affected\n");
+    write("/sys/module/kvm/parameters/nx_huge_pages", "Y\n");
+    let built_in = of_kvm();
+    assert_eq!(built_in.changes, [Change::StopNxRecovery]);
+    assert!(built_in.kept[0].contains("command line"), "{built_in:?}");
 }
 
 #[test]

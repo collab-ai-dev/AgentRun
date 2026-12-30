@@ -296,6 +296,18 @@ if [ "${os}" = Linux ]; then
         record PASS kvm-pvm "no kvm_pvm; KVM is ${kvm_module} (meltdown: ${meltdown})"
     fi
 
+    # A best-effort guest runs in the idle CPU class: any task that wakes takes its CPU at once,
+    # but under lazy preemption only at the next tick. The file needs root and debugfs.
+    preempt=$(cat /sys/kernel/debug/sched/preempt 2>/dev/null || true)
+    case "${preempt}" in
+        *"(lazy)"*)
+            record WARN preempt "the kernel preempts lazily (${preempt}): a task that wakes beside a best-effort guest waits for the next tick; boot with preempt=full" ;;
+        *"("*")"*)
+            record PASS preempt "a waking task stops a best-effort guest at once (${preempt})" ;;
+        *)
+            record PASS preempt "not known: /sys/kernel/debug/sched/preempt tells no mode (it needs root and debugfs)" ;;
+    esac
+
     # The kernel limits agentrund --setup-host raises and keeps (its sysctl file): a node meets
     # the kernel's own below them. A warning, not a failure: the node checks what its
     # configuration needs at its start.
