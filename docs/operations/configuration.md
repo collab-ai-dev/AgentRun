@@ -28,7 +28,7 @@ needs the balloon's free page reporting; `0 < elevated_used_ratio < high_used_ra
 `terminal_retention` and `orphan_age_guard` at least the sweep interval; a sweep of 1 to 3,600 s; an agent probe of 1 to
 86,400 s; a heartbeat of 1 to 300 s; `consumer_replicas` 1 to 64; a kept copy's age above 0; a warm fraction in (0, 1]; each
 pool's low watermark at most its high; `resizable_percent` at most 100; native slots plus pooled jails within the transit
-pool; `max_concurrent_restores` at least 1; at most 31 disk queues; `remote.memory_read_ahead_kib` at most 16,384; `node.system_dir` and every data directory absolute, no data
+pool; `max_concurrent_restores` at least 1; at most 31 disk queues; `remote.memory_read_ahead_kib` and `image_read_ahead_kib` at most 16,384; `node.system_dir` and every data directory absolute, no data
 directory inside another, the system directory equal to a data directory or inside none and holding none, one data directory on each
 filesystem, the artifact root on the first data directory's filesystem (a real VMM backend) and on a managed node under no node
 directory, every per-VM socket path under the system directory within the `sun_path` limit, `capacity.disk.usage_refresh_secs` 1 to

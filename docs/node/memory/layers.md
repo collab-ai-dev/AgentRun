@@ -390,7 +390,7 @@ fault at a time.
 A memory that devices serve takes the read advice by device: it reads a page at a time where at least
 `burst_restores_at` (10) restores of the driver are unanswered and at least 64 unanswered restores map
 each of its devices; otherwise its guests read around their faults by the device's own read-ahead
-([node/ublk-devices.md](../ublk-devices.md#a-memory-devices-read-ahead)). The advice holds until 30 s
+([node/ublk-devices.md](../ublk-devices.md#the-read-ahead-of-memory-and-image-devices)). The advice holds until 30 s
 after the guest answered, and one thread tells one VMM every 10 ms. Evidence (sandbox-lab): historical
 measurement M-303: with 1,000 guests on a device the last guest was ready at 272-282 ms reading a page at a
 time against 389-528 ms reading around; with 8 guests on a device, 1,585 against 801 ms.

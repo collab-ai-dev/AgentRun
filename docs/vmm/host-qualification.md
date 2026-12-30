@@ -116,7 +116,7 @@ needs more refuses to start and names the limit.
 | `nf_tables` with set element destroy | Network policy | Required with native networking |
 | `BLKGETSIZE64` | Sizing a block device that backs guest memory, a pmem device or a drive | Required |
 | `fsopen`, `fsconfig`, `fsmount` | The control process's detached read-only sysfs view of the hub ([node/network/egress-workers.md](../node/network/egress-workers.md#usage)) | Linux 5.2; required with native networking |
-| `BLKRASET` | A memory device's read-ahead ([node/ublk-devices.md](../node/ublk-devices.md#a-memory-devices-read-ahead)) | Required where the node serves memory devices |
+| `BLKRASET` | The read-ahead of memory and image devices ([node/ublk-devices.md](../node/ublk-devices.md#the-read-ahead-of-memory-and-image-devices)) | Required where the node serves memory or image devices |
 
 On Linux 6.18 and later a VM's I/O bus registration starts an SRCU grace period the kernel does not hurry; the
 restore order of [vmm/firecracker.md](firecracker.md#restore-order-of-kvm-requests) and the interrupt routes given

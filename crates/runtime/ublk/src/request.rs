@@ -259,11 +259,31 @@ pub fn is_large_read(desc: &UblkIoDescriptor, max_io_bytes: u32) -> bool {
         && u64::from(desc.nr_sectors) * SECTOR > u64::from(max_io_bytes / 2)
 }
 
-/// Orders `items` so that every item `large` calls small comes before any large one, each group
-/// in its order.
-pub fn large_last<T>(items: &mut [T], large: impl Fn(&T) -> bool) {
-    // A stable partition: the sort is stable and keys only by the group.
-    items.sort_by_key(|item| large(item));
+/// Orders the items of each queue, which `queue` names, so that every item `large` calls small
+/// comes before any large one of its queue, each group in its order. A queue keeps its places:
+/// a large read of one device waits for no small read of another.
+pub fn large_last<T: Clone>(
+    items: &mut [T],
+    queue: impl Fn(&T) -> u32,
+    large: impl Fn(&T) -> bool,
+) {
+    let mut places: Vec<(u32, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(at, item)| (queue(item), at))
+        .collect();
+    places.sort_unstable();
+    let before = items.to_vec();
+    for queue in places.chunk_by(|a, b| a.0 == b.0) {
+        let mut ordered: Vec<&T> = queue.iter().filter_map(|&(_, at)| before.get(at)).collect();
+        // The sort is stable and keys only by the group.
+        ordered.sort_by_key(|item| large(item));
+        for (&(_, at), item) in queue.iter().zip(ordered) {
+            if let Some(place) = items.get_mut(at) {
+                place.clone_from(item);
+            }
+        }
+    }
 }
 
 /// A device's backend, bound or fenced: a fenced device answers every request with an error and

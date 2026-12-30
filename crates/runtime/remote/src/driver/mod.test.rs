@@ -1626,12 +1626,13 @@ async fn a_failed_shared_device_ends_its_members_and_the_next_open_founds_anothe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_memory_device_is_given_its_read_ahead_as_it_is_presented_and_disks_and_images_are_not() {
+async fn memory_and_image_devices_are_given_their_read_ahead_as_they_are_presented_and_disks_not() {
     let dir = tempfile::tempdir().unwrap();
     let chain = memory_chain(32);
     chain.write_to(&dir.path().join("store"));
     let settings = DriverSettings {
         memory_read_ahead_kib: 128,
+        image_read_ahead_kib: 2048,
         ..DriverSettings::default()
     };
     let (driver, _served, given) =
@@ -1645,11 +1646,11 @@ async fn a_memory_device_is_given_its_read_ahead_as_it_is_presented_and_disks_an
         off_runtime(move || driver.open_memory(&spec, ctx))
     }
     .unwrap();
-    let dev_id = memory.device().unwrap().record.device_id;
+    let memory_id = memory.device().unwrap().record.device_id;
     // 128 KiB in 512-byte sectors, set again four times on a device started for this restore.
     assert_eq!(
         *given.lock(),
-        vec![(dev_id, 256, agentrun_ublk::READ_AHEAD_AGAIN.len())]
+        vec![(memory_id, 256, agentrun_ublk::READ_AHEAD_AGAIN.len())]
     );
 
     // A root device keeps the host's read-ahead.
@@ -1668,17 +1669,22 @@ async fn a_memory_device_is_given_its_read_ahead_as_it_is_presented_and_disks_an
         off_runtime(move || driver.open_rootfs(&root, ctx))
     }
     .unwrap();
-    // An image's device keeps it too.
+    assert_eq!(given.lock().len(), 1);
+    // An image's device has its own, a recording one too.
     let (image, image_objects) = crate::testkit::disk_chain(4 << 20, &[]);
     store_layers(dir.path(), &image_objects);
-    let images = images_spec(dir.path(), vec![lower(&image, false, None)]);
+    let images = images_spec(
+        dir.path(),
+        vec![lower(&image, false, None), lower(&image, true, None)],
+    );
     let (images, _) = open_images(&driver, dir.path(), &images, 3);
     let images = images.unwrap();
-    assert_eq!(
-        given.lock().len(),
-        1,
-        "only the memory device was given one"
-    );
+    let again = agentrun_ublk::READ_AHEAD_AGAIN.len();
+    let to_images: Vec<_> = given.lock()[1..]
+        .iter()
+        .map(|&(dev_id, sectors, again)| (dev_id != memory_id, sectors, again))
+        .collect();
+    assert_eq!(to_images, vec![(true, 4096, again); 2]);
     images.close().unwrap();
     rootfs.close().unwrap();
     memory.close().unwrap();
@@ -1943,7 +1949,7 @@ async fn a_new_process_gives_every_backing_its_devices_again() {
     assert_eq!(kernel.devices.lock().len(), standing);
     let is_live = |info: &UblkDeviceInfo| info.state == UBLK_S_DEV_LIVE;
     assert!(kernel.devices.lock().values().all(is_live));
-    // Each serves its own bytes, the memory devices with their read-ahead.
+    // Each serves its own bytes.
     let read = |dev_id: u32, offset: u64| {
         let backing = served.lock().get(&dev_id).cloned().unwrap();
         let mut page = vec![0u8; 4096];
@@ -1961,14 +1967,23 @@ async fn a_new_process_gives_every_backing_its_devices_again() {
     assert_eq!(read(presented[3].record.device_id, 1 << 20)[0], 0x22);
     assert_eq!(read(lowers[3][0].0, 0)[0], 0x11);
     assert_eq!(read(lowers[3][1].0, 0)[0], 0x77);
-    let mut ahead: Vec<u32> = given.lock().iter().map(|(dev_id, ..)| *dev_id).collect();
-    ahead.sort_unstable();
-    ahead.dedup();
-    assert_eq!(
-        ahead.len(),
-        3,
-        "the whole device, the part's and the one below"
-    );
+    // Each memory device has its read-ahead again and each image's its own; a disk base none.
+    let given_to = |of_sectors: u64| {
+        let given = given.lock();
+        let devices = given
+            .iter()
+            .filter(|(_, sectors, _)| *sectors == of_sectors);
+        devices
+            .map(|(dev_id, ..)| *dev_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    let memory = next.memory_devices().names().len();
+    assert_eq!(memory, 3, "the whole device, the part's and the one below");
+    assert_eq!(given_to(next.memory_read_ahead_sectors()), memory);
+    let images = next.image_devices().names().len();
+    assert_eq!(given_to(next.image_read_ahead_sectors()), images);
+    assert_eq!(standing, memory + images + next.disk_bases().names().len());
     assert!(again.iter().all(|(_, events)| events.ended().is_none()));
     // A new open joins what was taken back.
     let (joined, _) = open(&next, 2, None);

@@ -95,7 +95,7 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Field | Record |
 |---|---|
 | Problem | A guest's fault reads around itself the read-ahead its device had when its VMM opened it, and a host's tuning raises every disk to megabytes some time after the disk is added |
-| Baseline | The remote process sets 128 KiB with the block layer's ioctl as it presents the device, and again during the first 1.6 s on a device it started for the restore ([node/ublk-devices.md](../node/ublk-devices.md#a-memory-devices-read-ahead)) |
+| Baseline | The remote process sets 128 KiB with the block layer's ioctl as it presents the device, and again during the first 1.6 s on a device it started for the restore ([node/ublk-devices.md](../node/ublk-devices.md#the-read-ahead-of-memory-and-image-devices)) |
 | Alternatives | The host's window (4 MiB: bursts 50 to 220 ms slower with devices started ahead); writing `read_ahead_kb` (freezes the queue on kernels from 6.14); 16, 32 and 512 KiB and 4 MiB (slower in the measured bursts, M-299) |
 | Cost | One more open of each memory device, on a reserved descriptor, until the device stops |
 | Failure | A refused set leaves the host's read-ahead; the restore goes on |

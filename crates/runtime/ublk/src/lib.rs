@@ -78,7 +78,10 @@ pub use room::{
     read_limit,
 };
 pub use served::{DeviceNodes, KernelNodes, QUEUE_JOIN_WAIT, ServedDevice, Unmade};
-pub use shape::{DeviceSettings, DeviceShape, DiskShape, READ_AHEAD_AGAIN, SECTOR};
+pub use shape::{
+    DeviceSettings, DeviceShape, DiskShape, IMAGE_READ_AHEAD_KIB, MEMORY_READ_AHEAD_KIB,
+    READ_AHEAD_AGAIN, SECTOR,
+};
 pub use slots::{BlockFile, reserve_block_slots};
 pub use spares::{SPARE_BYTES, SPARES, SpareShard, Spares};
 pub use stock::{DeviceStock, RefillContext, RefillDecision, StockPolicy};

@@ -469,7 +469,7 @@ process is killed, so the live process never waits in the kernel's release of a 
 
 1. It opens every block device with `POSIX_FADV_RANDOM`, so its own reads leave no read-ahead in flight past their answer.
 
-2. A memory device's read-ahead open ([node/memory/layers.md](memory/layers.md)) stays until the device stops, and closes
+2. The read-ahead open of a memory or image device ([node/ublk-devices.md](ublk-devices.md#the-read-ahead-of-memory-and-image-devices)) stays until the device stops, and closes
 after the stop, which ends every read in flight.
 
 3. The open of a page-cache fill closes once it is done with the device. It may be the device's
@@ -670,7 +670,7 @@ of which a setting bounds:
 | Background requests in flight | `remote.background_budget` (128) × 4 MiB |
 | Device queues | Per device: queues × depth × (request size where user copy is off); 195 to 275 KiB of kernel memory measured for a stocked 4-queue device (M-77) |
 | Devices kept started | Host kernel memory, not the process's: about 1.5 MiB each (M-297), at most `pool.ublk.disk.started_high_watermark` (1,024) disk devices and `pool.ublk.memory.low_watermark` (128) memory devices |
-| Block device slots | 16,384 reserved descriptors; two for each presented memory device (its read-ahead open and its prefault open) |
+| Block device slots | 16,384 reserved descriptors; two for each presented memory device (its read-ahead open and its prefault open) and one for each image device (its read-ahead open) |
 | Prefault buffers | 1 MiB per prefault thread, at most `prefault_threads_node` + 8 |
 | Decoded memory frames | 8 frames of 64 KiB per open compressed generation |
 | Frame pool for a handoff | 4 steps × `snapshot.encode_threads` × 64 KiB × 2 |

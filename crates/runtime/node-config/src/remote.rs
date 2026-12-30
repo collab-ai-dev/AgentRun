@@ -14,7 +14,7 @@ const KIB: u64 = 1_024;
 const MIB: u64 = 1_024 * KIB;
 
 /// The most the remote process reads ahead on a memory device, in KiB.
-pub const MEMORY_READ_AHEAD_MAX_KIB: u64 = 16_384;
+pub const READ_AHEAD_MAX_KIB: u64 = 16_384;
 
 /// The most workers either runtime of the remote process runs.
 pub const REMOTE_THREADS_MAX: u32 = 1_024;
@@ -67,6 +67,9 @@ pub struct RemoteSettings {
     pub device_read_threads: u32,
     /// Read-ahead of a memory device, in KiB.
     pub memory_read_ahead_kib: u64,
+    /// The read-ahead of the devices that serve images, in KiB: how much of an image one fault
+    /// of a guest reads, whatever the host's tuning gives a block device.
+    pub image_read_ahead_kib: u64,
     /// Kernel workers of the device control ring; 0 leaves the kernel's bound.
     pub device_control_workers: u32,
     /// Workers of the serving runtime.
@@ -105,6 +108,7 @@ impl Default for RemoteSettings {
             device_io_threads: 64,
             device_read_threads: 64,
             memory_read_ahead_kib: 128,
+            image_read_ahead_kib: 4096,
             device_control_workers: 0,
             serving_threads: 16,
             background_threads: 2,
@@ -143,7 +147,12 @@ impl RemoteSettings {
         check.at_most(
             "remote.memory_read_ahead_kib",
             self.memory_read_ahead_kib,
-            MEMORY_READ_AHEAD_MAX_KIB,
+            READ_AHEAD_MAX_KIB,
+        );
+        check.at_most(
+            "remote.image_read_ahead_kib",
+            self.image_read_ahead_kib,
+            READ_AHEAD_MAX_KIB,
         );
         let floors = self
             .other_floors()

@@ -139,9 +139,11 @@ as built; more devices started ahead would cost about 1.5 MiB of host memory eac
 
 ### Image device read-ahead
 
-A served image device mapped as a pmem device keeps the host's read-ahead (4 MiB under a common tuning), and outside a burst's read advice a guest's fault reads that
-window around itself into the device's page cache. The node sets read-ahead only on memory devices. **Settled**: as built; image devices keep the host's read-ahead
-(128 KiB on them would cost one ioctl a device).
+A guest's fault in an image it maps as a pmem device reads the device's read-ahead around itself, and an image device had what the host gave it: 128 KiB by
+the kernel's default, 4 MiB under a common tuning profile. A template's start then depended on the host's tuning. First settled as built; reopened on 2026-12-31 on
+a later measurement of sandbox-lab and **settled**: **the node sets it**, `remote.image_read_ahead_kib` (4,096 KiB), as it presents the device, and again after
+the host's tuning may have changed it ([node/ublk-devices.md](../node/ublk-devices.md#the-read-ahead-of-memory-and-image-devices)). **Options not taken**: the
+host's value (two speeds on two hosts); 128 KiB, as a memory device has (1.2 to 1.6 s later to usable); 16 MiB (slower).
 
 ### First reads of overlay images
 

@@ -399,6 +399,7 @@ metrics_listen = "127.0.0.1:2677"
 # metrics_token_file = "/etc/agentrun/remote-metrics.token"
 # metrics_open = false
 memory_read_ahead_kib = 128
+image_read_ahead_kib = 4096
 
 [remote_block]
 sparse_cache_dir = "/var/lib/agentrun/sparse-chunks"

@@ -358,12 +358,13 @@ Where the driver resizes, no added device of the memory or disk-base shape is st
 128 distinct checkpoints or images adds and starts each further device on its path, and is not measured at these counts
 ([Limits](#limits)).
 
-### A memory device's read-ahead
+### The read-ahead of memory and image devices
 
-1. A guest's fault in a mapping of a memory device reads around itself a window as large as the read-ahead the device had
+1. A guest's fault in a mapping of a memory device, or of an image it maps as a pmem device, reads around itself a window as large as the read-ahead the device had
 when the guest's VMM opened it, unless the VMM reads a page at a time. A file already open keeps its read-ahead.
 
-2. The remote process gives each memory device its read-ahead, `remote.memory_read_ahead_kib` (128 KiB; 0 means 128), as it
+2. The remote process gives each memory device its read-ahead, `remote.memory_read_ahead_kib` (128 KiB; 0 means 128), and each
+device that serves an image, a recording one too, `remote.image_read_ahead_kib` (4,096 KiB; 0 means 4,096), as it
 presents the device, before any VMM is told of it. It uses the block layer's `BLKRASET`, in 512-byte sectors, which waits
 for nothing; a write of the device's `queue/read_ahead_kb` freezes its queue on kernels from 6.14, and the process never
 makes it. The call needs `CAP_SYS_ADMIN`.
@@ -381,12 +382,20 @@ read-ahead: the set is best effort and never fails a restore.
 6. The process keeps the open until the device stops, and closes it as the device's last open, after the guests are gone
 and before the delete, which waits for every open. Stopping the device first ends the task that sets it again.
 
-7. The process sets no read-ahead on a disk base or an image device. The read-ahead is the device's, so it survives a
-restart of the remote process.
+7. The process sets no read-ahead on a disk base: a guest reads a disk through its VMM's own queue, which this read-ahead does
+not concern. The read-ahead is the device's, so it survives a restart of the remote process, and the process that takes a device
+back sets it once more.
+
+8. With an image device's read-ahead a guest's fault arrives as requests of the device's largest transfer. A ring serves the small
+reads of one queue before its large ones, so a fault does not wait behind a prefault of the same device; across queues the order
+of arrival stands, so an image's fault waits for no other device's small reads.
 
 Evidence (sandbox-lab): historical measurement M-299: 20 checkpoints of 50 guests a device had their last guest ready at
 339-368 ms with 128 KiB, 368 ms with 16 KiB, 423 ms with 512 KiB and 403-455 ms with the host's 4 MiB; at 128 checkpoints,
-802 ms against 987-993 ms.
+802 ms against 987-993 ms. For images, bursts of 20 creates of one application template: with 128 KiB the guests were usable 1.2 to
+1.6 s later than with 4 MiB, 1 MiB was as fast to agent ready and 0.5 s later to usable, and 16 MiB was slower. Without a value of its own an
+image device has the host's: 128 KiB by the kernel's default, 4 MiB under a common tuning profile, so the same template started
+at two speeds on two hosts.
 
 ## Queue counts
 
@@ -473,4 +482,3 @@ identifier finds it taken.
 | A process that dies between `START_USER_RECOVERY` and the end of the recovery costs the device's guests | They end with `backing_lost` | A second recovery is not safe on the kernels measured |
 | On a driver that does not resize (6.8), a started device fits only its exact shape, so no device is started ahead and the kinds' counts are kept added | Each start starts its device on its path | [decisions/open-questions.md](../decisions/open-questions.md#device-starts-in-a-burst) |
 | Where the driver resizes, no added device of the memory or disk-base shape is stocked from the start | A burst of more than 128 distinct checkpoints or images adds and starts each further device on its path; not measured | The same |
-| A served image device mapped as a pmem device keeps the host's read-ahead | Outside a burst's advice a guest's fault reads that window around itself into the device's page cache; not measured | [decisions/open-questions.md](../decisions/open-questions.md#image-device-read-ahead) |

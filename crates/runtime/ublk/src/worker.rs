@@ -636,8 +636,10 @@ impl<R: QueueRing> Worker<R> {
         self.ring.push_poll(&self.wake, WAKE).is_ok()
     }
 
-    /// Orders a batch so every small read is served before any large one: a guest's fault
-    /// beside a prefault's large reads does not queue behind them.
+    /// Orders the batch of each queue so every small read is served before any large one: a
+    /// guest's fault beside a prefault's large reads of the same device does not queue behind
+    /// them. Queues keep their places: a guest's fault of an image, whose device reads ahead,
+    /// is itself a large read.
     fn large_reads_last(&self, completions: &mut [IoCompletion]) {
         let large = |done: &IoCompletion| {
             if done.user_data == WAKE || done.result != UBLK_IO_RES_OK {
@@ -659,7 +661,11 @@ impl<R: QueueRing> Worker<R> {
                 })
         };
         if completions.iter().any(&large) {
-            crate::request::large_last(completions, large);
+            let queue = |done: &IoCompletion| match done.user_data {
+                WAKE => u32::MAX,
+                token => split_token(token).0,
+            };
+            crate::request::large_last(completions, queue, large);
         }
     }
 

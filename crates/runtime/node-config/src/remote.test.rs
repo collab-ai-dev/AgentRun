@@ -36,9 +36,10 @@ fn the_defaults_are_the_documented_ones_and_valid() {
             r.device_ring_threads,
             r.device_io_threads,
             r.device_read_threads,
-            r.memory_read_ahead_kib
+            r.memory_read_ahead_kib,
+            r.image_read_ahead_kib
         ),
-        (64, 64, 64, 128)
+        (64, 64, 64, 128, 4096)
     );
     assert!(keys(|c| r.check(c)).is_empty());
 
@@ -96,13 +97,14 @@ fn the_defaults_are_the_documented_ones_and_valid() {
 }
 
 #[test]
-fn memory_read_ahead_is_at_most_16384_kib() {
-    for (kib, ok) in [(0, true), (16_384, true), (16_385, false)] {
+fn a_read_ahead_is_at_most_16384_kib() {
+    for (kib, refused) in [(0, 0), (16_384, 0), (16_385, 2)] {
         let r = RemoteSettings {
             memory_read_ahead_kib: kib,
+            image_read_ahead_kib: kib,
             ..RemoteSettings::default()
         };
-        assert_eq!(keys(|c| r.check(c)).is_empty(), ok, "{kib}");
+        assert_eq!(keys(|c| r.check(c)).len(), refused, "{kib}");
     }
     let r = RemoteSettings {
         demand_ceiling: 0,

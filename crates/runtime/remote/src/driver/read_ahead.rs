@@ -1,7 +1,10 @@
-//! A memory device's own read-ahead: the window the kernel reads around a guest's fault.
+//! The read-ahead of a memory or an image device: the window the kernel reads around a guest's
+//! fault.
 //!
-//! A memory device is given `remote.memory_read_ahead_kib` as it is presented, before any VMM
-//! is told of it, on an open the device keeps until it stops. A device started for its restore
+//! A memory device is given `remote.memory_read_ahead_kib` and an image device
+//! `remote.image_read_ahead_kib` as it is presented, before any VMM is told of it, on an open
+//! the device keeps until it stops: a start's time does not depend on how the host tunes its
+//! block devices. A device started for its restore
 //! is set again a few times, because a host tuning rule can raise a new disk's read-ahead after
 //! it appears. A refused set is logged and the device serves with the host's read-ahead: a
 //! guest never fails for this.

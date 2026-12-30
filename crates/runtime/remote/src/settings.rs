@@ -152,6 +152,7 @@ impl ProcessSettings {
                     crate::driver::MAX_IMAGE_DEVICES,
                 ),
                 memory_read_ahead_kib: remote.memory_read_ahead_kib,
+                image_read_ahead_kib: remote.image_read_ahead_kib,
             },
             provider_enabled: provider.enabled,
             provider_bind: provider.bind_addr,

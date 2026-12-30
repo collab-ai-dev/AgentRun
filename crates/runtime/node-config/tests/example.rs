@@ -248,6 +248,7 @@ device_io_threads = 64
 device_read_threads = 64
 metrics_listen = "127.0.0.1:2677"
 memory_read_ahead_kib = 128
+image_read_ahead_kib = 4096
 
 [remote_block]
 sparse_cache_dir = "/var/lib/agentrun/sparse-chunks"

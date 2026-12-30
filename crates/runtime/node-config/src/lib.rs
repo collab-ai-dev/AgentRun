@@ -56,9 +56,9 @@ pub use node::{
 };
 pub use remote::{
     BlockDeviceSettings, CHUNK_BYTES, ENDPOINT_ID_LEN, HedgeSettings, LowerDeviceSettings,
-    MEMORY_READ_AHEAD_MAX_KIB, Playback, REMOTE_THREADS_MAX, RangeProviderLimits,
-    RangeProviderSettings, Realization, RemoteBlockSettings, RemoteMemorySettings,
-    RemoteReadSettings, RemoteSettings, StreamSettings, Switch,
+    Playback, READ_AHEAD_MAX_KIB, REMOTE_THREADS_MAX, RangeProviderLimits, RangeProviderSettings,
+    Realization, RemoteBlockSettings, RemoteMemorySettings, RemoteReadSettings, RemoteSettings,
+    StreamSettings, Switch,
 };
 pub use storage::{
     Addressing, ArtifactStorageSettings, ConditionalCreate, ConfiguredTemplate, Credentials,

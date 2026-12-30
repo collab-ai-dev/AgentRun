@@ -293,6 +293,8 @@ pub struct DriverSettings {
     pub max_image_devices: usize,
     /// A memory device's read-ahead in KiB (`remote.memory_read_ahead_kib`; 0 means 128).
     pub memory_read_ahead_kib: u64,
+    /// An image device's read-ahead in KiB (`remote.image_read_ahead_kib`; 0 means 4,096).
+    pub image_read_ahead_kib: u64,
 }
 
 impl Default for DriverSettings {
@@ -301,7 +303,8 @@ impl Default for DriverSettings {
             disk: DeviceShape::DEFAULT,
             background_peer_first: false,
             max_image_devices: MAX_IMAGE_DEVICES,
-            memory_read_ahead_kib: 128,
+            memory_read_ahead_kib: agentrun_ublk::MEMORY_READ_AHEAD_KIB,
+            image_read_ahead_kib: agentrun_ublk::IMAGE_READ_AHEAD_KIB,
         }
     }
 }
@@ -821,6 +824,9 @@ impl<P: DevicePlane> DeviceDriver<P> {
             }
             let started = self.start(backing, self.settings.disk, served, ctx.backing)?;
             log_founded("image", ctx, &started, opened, began.elapsed());
+            // Every device that serves an image, a recording one too: a record then names what
+            // a start's own device reads, its read-ahead with it.
+            self.give_read_ahead(started.device.as_ref(), self.image_read_ahead_sectors());
             founded = Some(image);
             Ok(started)
         })?;
@@ -864,14 +870,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
             let opened_in = began.elapsed();
             let founded = self.start(opened.backing, shape, served, ctx.backing)?;
             log_founded("memory", ctx, &founded, opened_in, began.elapsed());
-            // Before any VMM is told of the device, and before the prefault opens it. It is set
-            // again later, because a host tuning rule may raise a new disk's read-ahead: a timed
-            // write of the device's queue, not a guest read.
-            let again = &agentrun_ublk::READ_AHEAD_AGAIN;
-            let sectors = self.read_ahead_sectors();
-            founded
-                .device
-                .give_read_ahead(sectors, again, &self.runtime);
+            // Before the prefault opens it.
+            self.give_read_ahead(founded.device.as_ref(), self.memory_read_ahead_sectors());
             self.prefault(ctx, founded.device.as_ref(), shape, opened.playback);
             Ok(Founded {
                 reads: opened.reads,
@@ -881,12 +881,27 @@ impl<P: DevicePlane> DeviceDriver<P> {
         })
     }
 
-    fn read_ahead_sectors(&self) -> u64 {
-        let settings = agentrun_ublk::DeviceSettings {
+    /// Gives the started `device` the read-ahead `sectors`, before any VMM is told of it. It is
+    /// set again later, because a host's tuning may set a new disk's: a timed write of the
+    /// device's queue, not a guest read.
+    fn give_read_ahead(&self, device: &dyn PlaneDevice, sectors: u64) {
+        device.give_read_ahead(sectors, &agentrun_ublk::READ_AHEAD_AGAIN, &self.runtime);
+    }
+
+    fn device_settings(&self) -> agentrun_ublk::DeviceSettings {
+        agentrun_ublk::DeviceSettings {
             memory_read_ahead_kib: self.settings.memory_read_ahead_kib,
+            image_read_ahead_kib: self.settings.image_read_ahead_kib,
             ..agentrun_ublk::DeviceSettings::default()
-        };
-        settings.memory_read_ahead_sectors()
+        }
+    }
+
+    fn memory_read_ahead_sectors(&self) -> u64 {
+        self.device_settings().memory_read_ahead_sectors()
+    }
+
+    fn image_read_ahead_sectors(&self) -> u64 {
+        self.device_settings().image_read_ahead_sectors()
     }
 
     /// Reads what `playback` plans of the started `device` on a thread of its own.
@@ -1337,7 +1352,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     (None, None) => Presents::Whole,
                 };
                 let opened = self.open_generations(spec, presents)?;
-                let read_ahead = (self.read_ahead_sectors(), self.runtime.clone());
+                let read_ahead = (self.memory_read_ahead_sectors(), self.runtime.clone());
                 (opened.backing, opened.reads, Some(read_ahead))
             }
             SharedSource::Disk { spec } => {
@@ -1349,7 +1364,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
                     RemoteError::refused("an image device's records name no image", false)
                 })?;
                 let (_, backing) = self.open_image(lower, &self.disk_broker(spec)?)?;
-                (backing, None, None)
+                let read_ahead = (self.image_read_ahead_sectors(), self.runtime.clone());
+                (backing, None, Some(read_ahead))
             }
         };
         Ok(TakeBack {
