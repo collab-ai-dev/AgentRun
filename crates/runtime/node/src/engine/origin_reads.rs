@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 
 use crate::error::EngineError;
 use crate::metrics::METRICS;
-use crate::subsystems::{CancelFlag, RemoteFile, RemoteStore, ServedClosure};
+use crate::subsystems::{CancelFlag, FetchPurpose, RemoteFile, RemoteStore, ServedClosure};
 
 /// An object a read names, at the copy it asks the origin for: none where it asks for the object
 /// alone, which no origin answers.
@@ -342,9 +342,11 @@ impl RemoteStore for AdmittedReads {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         let _read = self.files(files)?;
-        self.inner.fetch(files, into, deadline_unix_ms, reader)
+        self.inner
+            .fetch(files, into, deadline_unix_ms, reader, purpose)
     }
 
     fn fetch_unless(
@@ -353,11 +355,12 @@ impl RemoteStore for AdmittedReads {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
         cancel: &CancelFlag,
     ) -> Result<u64, BoxError> {
         let _read = self.files(files)?;
         self.inner
-            .fetch_unless(files, into, deadline_unix_ms, reader, cancel)
+            .fetch_unless(files, into, deadline_unix_ms, reader, purpose, cancel)
     }
 
     fn import_peer(&self, import: &PeerImport) -> Result<PeerImported, BoxError> {

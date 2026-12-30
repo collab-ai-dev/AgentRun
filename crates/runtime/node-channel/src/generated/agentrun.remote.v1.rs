@@ -13,7 +13,7 @@ pub struct Request {
     pub version: ::core::option::Option<Version>,
     #[prost(
         oneof = "request::Request",
-        tags = "2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31"
+        tags = "2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32"
     )]
     pub request: ::core::option::Option<request::Request>,
 }
@@ -113,6 +113,10 @@ pub mod request {
         /// their digests name.
         #[prost(message, tag = "31")]
         VerifyObjects(super::VerifyObjects),
+        /// On the connection of a fetch for later starts, while it runs: a start
+        /// waits for the files by now.
+        #[prost(message, tag = "32")]
+        FetchWaited(super::FetchWaited),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -261,7 +265,12 @@ pub struct FetchFiles {
     /// the durable origin alone.
     #[prost(string, optional, tag = "3")]
     pub reader: ::core::option::Option<::prost::alloc::string::String>,
+    /// Unspecified is refused.
+    #[prost(enumeration = "FetchPurpose", tag = "4")]
+    pub purpose: i32,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FetchWaited {}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FetchInto {
     #[prost(string, tag = "1")]
@@ -652,6 +661,39 @@ impl FillStore {
             "FILL_STORE_UNSPECIFIED" => Some(Self::Unspecified),
             "FILL_STORE_HYDRATION" => Some(Self::Hydration),
             "FILL_STORE_PUBLICATION" => Some(Self::Publication),
+            _ => None,
+        }
+    }
+}
+/// Why files are fetched, which decides their place among the requests of the
+/// process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FetchPurpose {
+    Unspecified = 0,
+    /// A start, or another caller, waits for them.
+    StartWaits = 1,
+    /// Only later starts need them: they wait with the fills of disks.
+    LaterStarts = 2,
+}
+impl FetchPurpose {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FETCH_PURPOSE_UNSPECIFIED",
+            Self::StartWaits => "FETCH_PURPOSE_START_WAITS",
+            Self::LaterStarts => "FETCH_PURPOSE_LATER_STARTS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FETCH_PURPOSE_UNSPECIFIED" => Some(Self::Unspecified),
+            "FETCH_PURPOSE_START_WAITS" => Some(Self::StartWaits),
+            "FETCH_PURPOSE_LATER_STARTS" => Some(Self::LaterStarts),
             _ => None,
         }
     }

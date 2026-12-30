@@ -8,8 +8,8 @@ use tokio::net::UnixStream;
 use super::{ChannelServer, ChannelSettings};
 use agentrun_origin::{DirectoryOrigin, Origin, PhysicalCopy};
 use agentrun_remote_reads::{
-    BoxFuture, Engine, EngineSettings, FetchRequest, RemoteSource, SourceBody, SourceFailure,
-    SourceKind,
+    BoxFuture, Engine, EngineSettings, FetchRequest, RemoteSource, RequestClass, SourceBody,
+    SourceFailure, SourceKind,
 };
 use tokio::runtime::Handle;
 
@@ -121,18 +121,16 @@ impl RemoteSource for Stalled {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_fetch_ends_with_the_connection_of_its_caller() {
-    let dir = tempfile::tempdir().unwrap();
-    let stalled = Arc::new(Stalled::default());
+/// A server whose origin is `stalled`, and its engine.
+fn stalling(dir: &std::path::Path, stalled: &Arc<Stalled>) -> (Arc<ChannelServer>, Arc<Engine>) {
     let engine = Engine::new(EngineSettings::default());
     let fills = Fills::new(
-        Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
+        Arc::new(StoreDirs::new(vec![dir.join("hydrated")], 95)),
         None,
         FillSources {
             engine: Arc::clone(&engine),
             cache: None,
-            sources: vec![Arc::clone(&stalled) as Arc<dyn RemoteSource>],
+            sources: vec![Arc::clone(stalled) as Arc<dyn RemoteSource>],
             peers: None,
         },
         FillSettings {
@@ -141,7 +139,7 @@ async fn a_fetch_ends_with_the_connection_of_its_caller() {
         },
         Handle::current(),
     );
-    let origin = Origin::Directory(DirectoryOrigin::new("drill", dir.path()).unwrap());
+    let origin = Origin::Directory(DirectoryOrigin::new("drill", dir).unwrap());
     let origin = Arc::new(DurableOrigin::new(
         origin,
         engine.scheduler().clone(),
@@ -149,30 +147,44 @@ async fn a_fetch_ends_with_the_connection_of_its_caller() {
         fills,
     ));
     let uid = rustix::process::getuid().as_raw();
-    let server = server_with(dir.path(), PeerCheck::only(uid), Some(origin));
-    let (client, end) = UnixStream::pair().unwrap();
-    let serving = tokio::spawn(async move { server.connection(end).await });
-    let request = request_envelope(wire::request::Request::FetchFiles(wire::FetchFiles {
+    (server_with(dir, PeerCheck::only(uid), Some(origin)), engine)
+}
+
+/// The fetch of one object of 6 bytes into `dir`, for `purpose`.
+fn fetch_for(dir: &std::path::Path, purpose: wire::FetchPurpose) -> wire::Request {
+    request_envelope(wire::request::Request::FetchFiles(wire::FetchFiles {
         files: vec![wire::FetchInto {
             digest: PhysicalCopy::new(content(b"memory"), copy()).key(),
             size: 6,
-            path: dir
-                .path()
-                .join("memory")
-                .into_os_string()
-                .into_encoded_bytes(),
+            path: dir.join("memory").into_os_string().into_encoded_bytes(),
             source: None,
         }],
         deadline_unix_millis: u64::MAX / 2,
         reader: None,
-    }));
-    write_frame(&client, &request, None).await.unwrap();
+        purpose: purpose.into(),
+    }))
+}
+
+/// The next answer on `client`.
+async fn answer_on(client: &UnixStream) -> wire::answer::Answer {
     let mut reader = FrameReader::new();
-    let frame = reader.read_frame(&client).await.unwrap().unwrap();
+    let frame = reader.read_frame(client).await.unwrap().unwrap();
     let answer = wire::Answer::decode(frame.as_slice()).unwrap();
+    answer.answer.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_ends_with_the_connection_of_its_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = Arc::new(Stalled::default());
+    let (server, _engine) = stalling(dir.path(), &stalled);
+    let (client, end) = UnixStream::pair().unwrap();
+    let serving = tokio::spawn(async move { server.connection(end).await });
+    let request = fetch_for(dir.path(), wire::FetchPurpose::StartWaits);
+    write_frame(&client, &request, None).await.unwrap();
     assert!(matches!(
-        answer.answer,
-        Some(wire::answer::Answer::Accepted(_))
+        answer_on(&client).await,
+        wire::answer::Answer::Accepted(_)
     ));
     stalled.asked.notified().await;
     drop(client);
@@ -181,4 +193,55 @@ async fn a_fetch_ends_with_the_connection_of_its_caller() {
         .expect("the fetch ends once nobody waits for it")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_for_later_starts_leaves_the_fills_queue_once_a_start_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = Arc::new(Stalled::default());
+    let (server, engine) = stalling(dir.path(), &stalled);
+    let scheduler = engine.scheduler().clone();
+    // The fills of disks have what they may have while a guest waits.
+    let _held = scheduler
+        .acquire(RequestClass::DiskFill, u64::MAX, false, false)
+        .await;
+    let _blocked = scheduler.guest_blocked();
+    let (client, end) = UnixStream::pair().unwrap();
+    let serving = tokio::spawn(async move { server.connection(end).await });
+    let request = fetch_for(dir.path(), wire::FetchPurpose::LaterStarts);
+    write_frame(&client, &request, None).await.unwrap();
+    assert!(matches!(
+        answer_on(&client).await,
+        wire::answer::Answer::Accepted(_)
+    ));
+    let asked = tokio::time::timeout(Duration::from_millis(300), stalled.asked.notified());
+    assert!(asked.await.is_err(), "it waits with the fills");
+    let waited = request_envelope(wire::request::Request::FetchWaited(wire::FetchWaited {}));
+    write_frame(&client, &waited, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stalled.asked.notified())
+        .await
+        .expect("a start's fetch waits behind no fill");
+    drop(client);
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_names_its_purpose_and_only_a_fetch_that_runs_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _engine) = stalling(dir.path(), &Arc::default());
+    for request in [
+        fetch_for(dir.path(), wire::FetchPurpose::Unspecified),
+        request_envelope(wire::request::Request::FetchWaited(wire::FetchWaited {})),
+    ] {
+        let (client, end) = UnixStream::pair().unwrap();
+        let server = Arc::clone(&server);
+        let serving = tokio::spawn(async move { server.connection(end).await });
+        write_frame(&client, &request, None).await.unwrap();
+        let answer = answer_on(&client).await;
+        assert!(
+            matches!(&answer, wire::answer::Answer::Refused(refused) if !refused.retryable),
+            "{answer:?}"
+        );
+        serving.await.unwrap().unwrap();
+    }
 }

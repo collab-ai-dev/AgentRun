@@ -1,6 +1,8 @@
 //! The durable origin client: the control process makes no origin request that moves bytes; it
-//! forwards every store and fetch here. Uploads run in the Publish class; fetches for a restore
-//! in the Startup class. A fetch with a deadline gives up at it, stops the objects in flight,
+//! forwards every store and fetch here. Uploads run in the Publish class. A fetch that a start
+//! waits for runs in the startup class, its small files in the urgent lane; one that only later
+//! starts need waits with the fills of disks, and moves to the startup class once a start comes
+//! to wait for it ([`FetchPurpose`]). A fetch with a deadline gives up at it, stops the objects in flight,
 //! removes every file it began, and refuses as retryable; a deadline already past is refused
 //! without asking the origin.
 //!
@@ -25,11 +27,12 @@ use agentrun_origin::{
     CopyKey, DurableLocation, Origin, PartPermits, PutOutcome, ReadBounds, RootCopy, UploadOutcome,
 };
 use agentrun_remote_reads::{
-    MissingReport, ObjectRef, Permit, ReadKind, RequestClass, RequestScheduler,
+    MissingReport, ObjectRef, Permit, RangeBroker, ReadKind, RequestClass, RequestScheduler,
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -91,6 +94,36 @@ pub struct StoreReport {
     pub sent_bytes: u64,
     pub present_bytes: u64,
 }
+
+/// The largest file that takes the urgent lane of the startup class where a start waits for it:
+/// a document, or the bootstrap of a chain. A larger one takes its turns with the other starts'
+/// reads, whose playback it would hold up.
+pub const URGENT_FILE_BYTES: u64 = 1 << 20;
+
+/// Why files are fetched, which decides their place among the process's requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchPurpose {
+    /// A start, or another caller, waits for them.
+    StartWaits,
+    /// Only later starts need them.
+    LaterStarts,
+}
+
+impl FetchPurpose {
+    /// What a read of a file of `size` bytes is.
+    fn kind(self, size: u64) -> ReadKind {
+        match self {
+            FetchPurpose::StartWaits => ReadKind::Startup {
+                urgent: size <= URGENT_FILE_BYTES,
+            },
+            FetchPurpose::LaterStarts => ReadKind::Fill,
+        }
+    }
+}
+
+/// How often a fetch that a start came to wait for lifts its requests out of the fills' queue:
+/// one that was being made as the start came is in it only afterwards.
+const LIFTED_EVERY: Duration = Duration::from_millis(100);
 
 /// One object to fetch into a file.
 #[derive(Clone, Debug)]
@@ -251,6 +284,38 @@ impl DocumentPeers {
     }
 }
 
+/// `fetch`, which reads `object` for `purpose`: where a start comes to wait for it, the requests
+/// it already made leave the fills' queue too.
+async fn lifting<T>(
+    broker: &RangeBroker,
+    object: &ObjectRef,
+    purpose: &mut watch::Receiver<FetchPurpose>,
+    fetch: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(fetch);
+    if *purpose.borrow_and_update() == FetchPurpose::LaterStarts {
+        let waited = async {
+            let waits = |purpose: &FetchPurpose| *purpose == FetchPurpose::StartWaits;
+            purpose.wait_for(waits).await.is_ok()
+        };
+        tokio::select! {
+            whole = &mut fetch => return whole,
+            // Where nobody can change the purpose any more, it stays.
+            waited = waited => if !waited {
+                return fetch.await;
+            },
+        }
+        loop {
+            broker.start_waits(object, 0..object.size, object.size <= URGENT_FILE_BYTES);
+            tokio::select! {
+                whole = &mut fetch => return whole,
+                () = tokio::time::sleep(LIFTED_EVERY) => {}
+            }
+        }
+    }
+    fetch.await
+}
+
 fn digest_mismatch(key: &str) -> RemoteError {
     RemoteError::refused(format!("{key} does not hash to the digest it names"), false)
 }
@@ -382,10 +447,15 @@ impl DurableOrigin {
         Ok(report)
     }
 
-    /// Fetches `files` from the origin, 4 objects at once, before `deadline`; answers the
-    /// bytes fetched. A fetch that fails, or that its deadline ends, removes every file it had
+    /// Fetches `files` from the origin, 4 objects at once, before `deadline`, for what `purpose`
+    /// says at each moment; answers the bytes fetched. A fetch that fails, or that its deadline ends, removes every file it had
     /// not finished: the ones in place are whole, and are its caller's to keep or to remove.
-    pub async fn fetch_files(&self, files: Vec<FetchInto>, deadline: Instant) -> Result<u64> {
+    pub async fn fetch_files(
+        &self,
+        files: Vec<FetchInto>,
+        deadline: Instant,
+        purpose: watch::Receiver<FetchPurpose>,
+    ) -> Result<u64> {
         let broker = self.fills.broker(RequestClass::Startup)?;
         let fetch = self.fetches.fetch_add(1, Ordering::Relaxed);
         let stop = CancellationToken::new();
@@ -403,21 +473,16 @@ impl DurableOrigin {
                     begun.push(staging.clone());
                     let broker = broker.clone();
                     let stop = stop.clone();
+                    let mut purpose = purpose.clone();
                     tasks.spawn(async move {
                         let target = create_file(&staging).await?;
-                        assemble(
-                            &broker,
-                            &object,
-                            ReadKind::Startup { urgent: true },
-                            &target,
-                            0,
-                            None,
-                            &stop,
-                        )
-                        .await
-                        .map_err(|reason| RemoteError::refused(reason, true))?;
-                        let kind = ReadKind::Startup { urgent: true };
-                        check_copy(&broker, &object, kind, &target)
+                        let asked = purpose.clone();
+                        let kind = || asked.borrow().kind(object.size);
+                        let whole = assemble(&broker, &object, kind, &target, 0, None, &stop);
+                        lifting(&broker, &object, &mut purpose, whole)
+                            .await
+                            .map_err(|reason| RemoteError::refused(reason, true))?;
+                        check_copy(&broker, &object, kind(), &target)
                             .await
                             .map_err(|reason| RemoteError::refused(reason, true))?;
                         let path = file.path.clone();

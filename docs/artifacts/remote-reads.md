@@ -218,7 +218,7 @@ scheduler.
 | Class | Requests | Floor |
 |---|---|---|
 | Demand | A guest is blocked on the read | No budget; the demand ceiling |
-| Startup | A restore's bootstrap and playback, origin fetches for a restore | 8 at start; follows the origin (rule 11) |
+| Startup | A restore's bootstrap and playback, origin fetches a start waits for | 8 at start; follows the origin (rule 11) |
 | Memory fill | Fills of memory chains | 64, or what the budget has beside the other floors |
 | Disk fill | Every other fill: disks, images, flattens | 1 |
 | Publish | Uploads of publication objects | 1 |
@@ -249,7 +249,8 @@ goes first, in arrival order.
 
 8. A background request a guest comes to wait on is **promoted** to demand; a demand read joins a
 request in flight for the same range. A promotion restarts an attempt only where the foreground plan
-asks another source or another way.
+asks another source or another way. A fill's request that a start comes to wait on, and that has no
+place yet, waits for one of the startup class instead.
 
 9. **Write-behind rooms**: runs waiting for their cache writes are bounded to 256 MiB for guests' runs
 and 128 MiB for background runs. A guest's read is answered when its bytes arrive and a task writes

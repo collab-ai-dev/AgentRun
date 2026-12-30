@@ -7,7 +7,9 @@ use agentrun_error::BoxError;
 use agentrun_identity::TenantId;
 use agentrun_internal_api::models as internal;
 use agentrun_node::ToolkitImageRef;
-use agentrun_node::subsystems::{PublicationReads, RemoteFile, RemoteStore, RootRead};
+use agentrun_node::subsystems::{
+    FetchPurpose, PublicationReads, RemoteFile, RemoteStore, RootRead,
+};
 use sha2::{Digest, Sha256};
 
 use super::{ItemState, WarmUpItem, WarmUpPlace, WarmUpSet, hold_set, hold_set_noting};
@@ -32,6 +34,7 @@ impl RemoteStore for Origin {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         let Some(bytes) = &self.0 else {
             return Err(origin_refuses("no origin", true));
@@ -110,6 +113,7 @@ impl RemoteStore for Flaky {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         let mut asked = self.asked.lock();
         asked.push(files[0].digest.clone());

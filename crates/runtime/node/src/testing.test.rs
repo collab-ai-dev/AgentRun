@@ -4481,6 +4481,8 @@ pub struct FakeRemote {
     pub objects: Mutex<BTreeMap<String, PathBuf>>,
     /// The fetches asked.
     pub fetches: AtomicU64,
+    /// What each fetch asked is for, in the order asked.
+    pub purposes: Mutex<Vec<crate::subsystems::FetchPurpose>>,
     /// How long each fetch takes.
     pub delay: Mutex<Duration>,
     /// The fetches their callers gave up.
@@ -4556,9 +4558,10 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &crate::subsystems::FetchPurpose,
     ) -> Result<u64, BoxError> {
         let never = crate::subsystems::CancelFlag::new();
-        self.fetch_unless(files, into, deadline_unix_ms, reader, &never)
+        self.fetch_unless(files, into, deadline_unix_ms, reader, purpose, &never)
     }
 
     fn fetch_unless(
@@ -4567,6 +4570,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        purpose: &crate::subsystems::FetchPurpose,
         cancel: &crate::subsystems::CancelFlag,
     ) -> Result<u64, BoxError> {
         let refused = |reason: String| {
@@ -4578,6 +4582,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             })
         };
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        self.purposes.lock().push(purpose.clone());
         // The delay ends with the caller's interest, as a real fetch does.
         let until = Instant::now() + *self.delay.lock();
         while Instant::now() < until {

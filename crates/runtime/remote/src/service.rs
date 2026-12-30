@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::backing::{BackingKey, BackingKind, Backings};
 use crate::clock::{deadline, unix_millis, unix_secs};
-use crate::durable::{DurableOrigin, FetchInto, StoreSource};
+use crate::durable::{DurableOrigin, FetchInto, FetchPurpose, StoreSource};
 use crate::error::{RemoteError, Result};
 use crate::fill::{FillTarget, Fills};
 use crate::flatten::{self, Flattens};
@@ -59,6 +59,12 @@ pub enum Reply {
     Answer(answer::Answer),
     /// `Accepted` at once, then the outcome on the same connection.
     Background(agentrun_remote_reads::BoxFuture<'static, answer::Answer>),
+    /// The same for a fetch of files, which ends with its connection; what they are fetched for
+    /// may change while it runs.
+    Fetch {
+        outcome: agentrun_remote_reads::BoxFuture<'static, answer::Answer>,
+        purpose: tokio::sync::watch::Sender<FetchPurpose>,
+    },
 }
 
 impl std::fmt::Debug for Reply {
@@ -66,6 +72,7 @@ impl std::fmt::Debug for Reply {
         match self {
             Reply::Answer(answer) => f.debug_tuple("Answer").field(answer).finish(),
             Reply::Background(_) => f.write_str("Background"),
+            Reply::Fetch { .. } => f.write_str("Fetch"),
         }
     }
 }
@@ -252,6 +259,7 @@ impl RemoteService {
             R::AbortUploads(abort) => Reply::Answer(self.abort_uploads(abort).await),
             R::Store(store) => self.store(store),
             R::FetchFiles(fetch) => self.fetch_files(fetch),
+            R::FetchWaited(_) => Reply::Answer(refuse("no fetch runs on this connection", false)),
             R::FetchDocument(fetch) => Reply::Answer(self.fetch_document(&fetch).await),
             R::ReadRoot(read) => Reply::Answer(self.read_root(&read).await),
             R::HeldManifests(update) => {
@@ -511,6 +519,13 @@ impl RemoteService {
         let Some(until) = deadline(fetch.deadline_unix_millis) else {
             return Reply::Answer(refuse("the fetch's deadline passed", true));
         };
+        let purpose = match fetch.purpose() {
+            wire::FetchPurpose::StartWaits => FetchPurpose::StartWaits,
+            wire::FetchPurpose::LaterStarts => FetchPurpose::LaterStarts,
+            wire::FetchPurpose::Unspecified => {
+                return Reply::Answer(refuse("the fetch names no purpose", false));
+            }
+        };
         let files = fetch
             .files
             .into_iter()
@@ -520,12 +535,14 @@ impl RemoteService {
                 path: path_of(file.path),
             })
             .collect();
-        Reply::Background(Box::pin(async move {
-            match origin.fetch_files(files, until).await {
+        let (purpose, read_for) = tokio::sync::watch::channel(purpose);
+        let outcome = Box::pin(async move {
+            match origin.fetch_files(files, until, read_for).await {
                 Ok(bytes) => answer::Answer::Fetched(wire::Fetched { bytes }),
                 Err(error) => refused(&error),
             }
-        }))
+        });
+        Reply::Fetch { outcome, purpose }
     }
 
     fn verify_objects(self: &Arc<Self>, verify: wire::VerifyObjects) -> Reply {

@@ -1008,7 +1008,7 @@ the restore's path, which [node/disks/roots.md](../node/disks/roots.md#lower-ima
 snapshot maps an image the node has not decoded from the remote process's shared read-only device of that image. **Reading
 narrowed**: where the node serves roots, the start allows `served` and the VMM maps the node's image transport over a served
 device, the restore holds only the tools image the template pins before it starts, names each image's chain and the copies
-of its layers in the closure it stands on, and the template's pull runs in the background (within a background pull's
+of its layers in the closure it stands on, and the hydration loop pulls the template later (within a background pull's
 budget, joined by any other start of the template); later starts map the decoded files. Elsewhere the pull lands first, as
 read above.
 

@@ -199,8 +199,9 @@ pmem backing only where the VMM maps a served device as pmem (proved at its star
 pmem checkpoint is refused, retryable, until the decode lands. A drive lower maps the device as the
 drive. A restore of a published checkpoint over a template the node does not hold fetches only the
 tools image it pins before the restore, where the node serves roots, the start allows `served` and
-its VMM maps the node's transport over a served device; the template's pull runs in the background
-and later starts map its decoded files. Otherwise the pull lands first, within the start's budget.
+its VMM maps the node's transport over a served device; the hydration loop pulls the template later,
+behind what starts and guests read ([node/remote-process.md](../remote-process.md)), and later
+starts map its decoded files. Otherwise the pull lands first, within the start's budget.
 The VMM sizes a pmem backing by seeking to its end, so a block device serves as well as a file
 ([vmm/firecracker.md](../../vmm/firecracker.md#pmem-size)). A lower read that fails, or passes
 `remote_read.guest_read_deadline_secs`, ends the VM; a pause waits up to that deadline. A node that

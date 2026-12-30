@@ -34,7 +34,7 @@ use ahash::AHashSet;
 use crate::engine::{Core, Engine};
 use crate::entry::registered::PoolPin;
 use crate::error::{EngineError, Result};
-use crate::subsystems::RemoteStore;
+use crate::subsystems::{FetchPurpose, RemoteStore};
 
 /// How long a fetched file is kept though nothing keeps it.
 pub const KEEP_UNNAMED: Duration = Duration::from_secs(3_600);
@@ -149,6 +149,7 @@ pub(crate) fn hold_pool_file(
         origin,
         std::slice::from_ref(pin),
         deadline_unix_ms,
+        &FetchPurpose::start_waits(),
     )?;
     Ok(pin.path(data_dir))
 }

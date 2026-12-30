@@ -64,11 +64,16 @@ fn class_of(job: &FetchJob) -> (RequestClass, bool) {
     if job.flight.is_demand() {
         return (RequestClass::Demand, false);
     }
-    match job.kind {
-        ReadKind::Guest => (RequestClass::Demand, false),
-        ReadKind::Startup { urgent } => (job.broker.settings.background_class, urgent),
+    match (job.kind, job.flight.start_waits()) {
+        (ReadKind::Guest, _) => (RequestClass::Demand, false),
+        (ReadKind::Startup { urgent }, joined) => {
+            let urgent = urgent || joined == Some(true);
+            (job.broker.settings.background_class, urgent)
+        }
+        // A start joined it: it waits with the starts.
+        (ReadKind::Fill, Some(urgent)) => (RequestClass::Startup, urgent),
         // A fill's broker says what it fills; whatever else reads as a fill waits with the disks.
-        ReadKind::Fill => match job.broker.settings.background_class {
+        (ReadKind::Fill, None) => match job.broker.settings.background_class {
             RequestClass::MemoryFill => (RequestClass::MemoryFill, false),
             _ => (RequestClass::DiskFill, false),
         },
@@ -76,7 +81,7 @@ fn class_of(job: &FetchJob) -> (RequestClass, bool) {
 }
 
 /// Waits for a place; a background wait that a guest comes to join becomes a demand place
-/// outside the ceiling.
+/// outside the ceiling, and a fill's that a start comes to join a place of the startup class.
 async fn acquire(job: &FetchJob) -> Permit {
     let scheduler = &job.broker.engine.scheduler;
     let key = job.broker.settings.requester;
@@ -92,10 +97,11 @@ async fn acquire(job: &FetchJob) -> Permit {
         }
         tokio::select! {
             permit = scheduler.acquire(class, key, urgent, false) => return permit,
-            () = job.flight.promoted() => {
-                // A guest joined it while it waited for its place: a promotion too.
-                scheduler.promoted_waiting();
-                continue;
+            () = job.flight.raised(|| class_of(job) != (class, urgent)) => {
+                if job.flight.is_demand() {
+                    // A guest joined it while it waited for its place: a promotion too.
+                    scheduler.promoted_waiting();
+                }
             }
         }
     }

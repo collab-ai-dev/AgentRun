@@ -625,7 +625,7 @@ impl Fills {
                 let assembled = assemble(
                     broker,
                     &reference,
-                    ReadKind::Fill,
+                    || ReadKind::Fill,
                     &staging.file,
                     staging.whole,
                     staging.hasher.as_mut(),
@@ -871,12 +871,13 @@ impl Staging {
     }
 }
 
-/// Reads `object` from byte `from` to its end through `broker` as `kind`, 8 extents in flight,
-/// writing each into `file` in order (and into `hasher` where given); answers the bytes whole.
+/// Reads `object` from byte `from` to its end through `broker`, 8 extents in flight, each as
+/// `kind` says when it is asked for, writing each into `file` in order (and into `hasher` where
+/// given); answers the bytes whole.
 pub(crate) async fn assemble(
     broker: &RangeBroker,
     object: &ObjectRef,
-    kind: ReadKind,
+    kind: impl Fn() -> ReadKind,
     file: &File,
     from: u64,
     mut hasher: Option<&mut Sha256>,
@@ -897,6 +898,7 @@ pub(crate) async fn assemble(
             next += len;
             let broker = broker.clone();
             let object = *object;
+            let kind = kind();
             let mut buf = spare.pop().unwrap_or_default();
             buf.resize(len as usize, 0);
             reads.spawn(async move {

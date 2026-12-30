@@ -35,6 +35,7 @@ async fn answer_of(service: &Arc<RemoteService>, request: request::Request) -> a
     match service.handle(request).await {
         Reply::Answer(answer) => answer,
         Reply::Background(outcome) => outcome.await,
+        Reply::Fetch { outcome, .. } => outcome.await,
     }
 }
 

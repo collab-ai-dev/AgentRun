@@ -14,7 +14,7 @@ use super::{
     hold_recorded_tools_from, named_digest, prove_pool, record_copy,
 };
 use crate::entry::registered::PoolPin;
-use crate::subsystems::{RemoteFile, RemoteStore};
+use crate::subsystems::{FetchPurpose, RemoteFile, RemoteStore};
 
 /// An origin of one object, which records the keys it was asked for.
 struct Origin {
@@ -29,6 +29,7 @@ impl RemoteStore for Origin {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         self.asked.lock().push(files[0].digest.clone());
         std::fs::write(into.join(&files[0].name), &self.bytes).unwrap();

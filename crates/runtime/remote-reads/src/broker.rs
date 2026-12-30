@@ -716,6 +716,18 @@ impl RangeBroker {
         self.inner.holds(&self.inner.marked(object), offset, length)
     }
 
+    /// A start has come to wait for bytes `range` of `object`, `urgent` where it can do nothing
+    /// before: the requests that fetch them for a fill, and have no place yet, take one of the
+    /// startup class.
+    pub fn start_waits(&self, object: &ObjectRef, range: std::ops::Range<u64>, urgent: bool) {
+        let entry = self.inner.entry(object);
+        let span = range.start / CHUNK..range.end.div_ceil(CHUNK);
+        let flights = entry.lock().meeting(&span);
+        for flight in flights {
+            flight.join_start(urgent);
+        }
+    }
+
     /// [`RangeBroker::holds`] from a thread that may not wait: a complete object's file open
     /// now, chunks known present, or records read without waiting from an entry open now; it
     /// opens nothing. `false` where it cannot tell without waiting.
@@ -1484,6 +1496,9 @@ impl BrokerInner {
             let mut waits: Vec<Arc<Flight>> = joins;
             waits.extend(claims.into_iter().map(|(f, _, _)| f));
             for flight in waits {
+                if let ReadKind::Startup { urgent } = kind {
+                    flight.join_start(urgent);
+                }
                 if kind.is_guest()
                     && flight.join_guest()
                     && let Some(window) = flight.ahead()
@@ -1621,6 +1636,9 @@ impl BrokerInner {
                 .into_iter()
                 .chain(claims.into_iter().map(|(f, _, _)| f))
             {
+                if let ReadKind::Startup { urgent } = kind {
+                    flight.join_start(urgent);
+                }
                 if guest
                     && flight.join_guest()
                     && let Some(window) = flight.ahead()

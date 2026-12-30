@@ -91,6 +91,9 @@ message Request {
     // Read objects of the durable origin whole and answer which hold the bytes
     // their digests name.
     VerifyObjects verify_objects = 31;
+    // On the connection of a fetch for later starts, while it runs: a start
+    // waits for the files by now.
+    FetchWaited fetch_waited = 32;
   }
 }
 
@@ -214,7 +217,21 @@ message FetchFiles {
   // The tenant the restore reads for, which a peer's read names; none reads
   // the durable origin alone.
   optional string reader = 3;
+  // Unspecified is refused.
+  FetchPurpose purpose = 4;
 }
+
+// Why files are fetched, which decides their place among the requests of the
+// process.
+enum FetchPurpose {
+  FETCH_PURPOSE_UNSPECIFIED = 0;
+  // A start, or another caller, waits for them.
+  FETCH_PURPOSE_START_WAITS = 1;
+  // Only later starts need them: they wait with the fills of disks.
+  FETCH_PURPOSE_LATER_STARTS = 2;
+}
+
+message FetchWaited {}
 
 message FetchInto {
   string digest = 1;

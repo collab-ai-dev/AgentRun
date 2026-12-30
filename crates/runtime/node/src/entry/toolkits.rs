@@ -22,7 +22,9 @@ use crate::entry::reads::{ExportEntry, ExportsView};
 use crate::entry::toolkit_flights::{self, Ended, Turn};
 use crate::error::{EngineError, Result};
 use crate::metrics::{ImageFetch, ImageLoss, METRICS};
-use crate::subsystems::{ExportTableEntry, ExportTree, RemoteFile, RemoteStore, StatedObject};
+use crate::subsystems::{
+    ExportTableEntry, ExportTree, FetchPurpose, RemoteFile, RemoteStore, StatedObject,
+};
 
 /// The port of the export server on the guest's gateway.
 pub const EXPORT_PORT: u16 = 2048;
@@ -668,6 +670,8 @@ fn fetch(
                 &staging,
                 deadline_unix_ms,
                 None,
+                // A start may join a push's fetch of an image, and would wait behind the fills.
+                &FetchPurpose::start_waits(),
             )
             .map_err(|error| not_fetched(remote, image, &name, &error, deadline_unix_ms))?;
         let read = file_digest(&fetched)?;

@@ -681,10 +681,10 @@ fn a_restore_that_cannot_serve_its_template_s_images_holds_nothing_ahead_of_the_
     );
 }
 
-/// A template a restore maps from served devices is pulled on a thread of its own, once while
-/// its pull runs: the node holds it once the pull lands, and the next restore pulls nothing.
+/// A template held whole is pulled no more: a restore over it fetches nothing and maps its
+/// decoded files.
 #[test]
-fn a_template_pulled_in_the_background_is_held_once_its_pull_lands() {
+fn a_restore_over_a_template_held_whole_maps_its_decoded_files() {
     let node = FakeNode::served();
     let (disk, _) = node.publish_chain(1 << 30, 1, false);
     let pull = node.template_pull(
@@ -694,23 +694,9 @@ fn a_template_pulled_in_the_background_is_held_once_its_pull_lands() {
             document: disk.document,
         },
     );
-    *node.remote.delay.lock() = Duration::from_millis(200);
     let engine = node.engine();
-    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
-    // A second restore while the pull runs starts no other.
-    assert!(engine.core.pulls.background.lock().contains(PULLED));
-    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    while !engine.core.pulls.background.lock().is_empty() {
-        assert!(
-            std::time::Instant::now() < until,
-            "the background pull did not land"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    engine.pull_wanted(&pull, Duration::from_secs(10)).unwrap();
     assert!(engine.holds_template(PULLED));
-    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
-    // The template is held: a restore over it pulls nothing and maps its decoded files.
     let mut served = empty_closure();
     assert!(
         !engine

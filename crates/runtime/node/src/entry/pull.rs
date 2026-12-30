@@ -12,8 +12,10 @@
 //! A restore of a checkpoint over a registered template the node does not hold need not wait for
 //! the template's pull: where the node serves remote roots and its VMM can map each image as the
 //! checkpoint does, the node holds the template's tools image, maps each image it does not hold
-//! decoded from the remote process's device of it, and pulls the template on a thread of its own,
-//! one per template. Later starts map the decoded files.
+//! decoded from the remote process's device of it, and leaves the template to the hydration loop,
+//! which pulls it once, behind what running guests and starts read
+//! ([`Engine::pull_in_background`]). Later starts map the decoded files. A boot that comes while
+//! such a pull runs joins it, and the pull goes on as the boot's own would.
 //!
 //! A template pushed at `head` or `hot` is held at its head where such a restore would not wait
 //! for its pull: the node is told each image's chain and holds the tools files it pins, and its
@@ -33,7 +35,7 @@ use agentrun_chains::names::temporary_name;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_vmm_driver::Driver;
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex};
 
 use crate::engine::Engine;
@@ -43,7 +45,7 @@ use crate::entry::registered::{PoolPin, decoded_path};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
-use crate::subsystems::{RemoteFile, ResolvedTemplate, chain_documents};
+use crate::subsystems::{FetchPurpose, RemoteFile, ResolvedTemplate, chain_documents};
 
 /// The wait a busy pull advises.
 const BUSY_RETRY_MS: u64 = 1_000;
@@ -83,13 +85,23 @@ pub struct TemplatePull {
 }
 
 /// A pull in flight, which later starts of the same template join.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Flight {
+    /// Whether a start waits for it: one that joins a pull for later starts says so here.
+    purpose: FetchPurpose,
     landed: Mutex<Option<std::result::Result<(), String>>>,
     woken: Condvar,
 }
 
 impl Flight {
+    fn new(purpose: FetchPurpose) -> Self {
+        Flight {
+            purpose,
+            landed: Mutex::default(),
+            woken: Condvar::new(),
+        }
+    }
+
     fn land(&self, outcome: std::result::Result<(), String>) {
         *self.landed.lock() = Some(outcome);
         self.woken.notify_all();
@@ -112,9 +124,6 @@ impl Flight {
 pub(crate) struct Pulls {
     places: Mutex<AHashMap<String, usize>>,
     flights: Mutex<AHashMap<String, Arc<Flight>>>,
-    /// The templates a thread pulls in the background, by reference: a restore that maps a
-    /// template's images from served devices does not wait for its pull.
-    background: Mutex<AHashSet<String>>,
 }
 
 impl Pulls {
@@ -213,7 +222,7 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::recovering("its inventory"));
         }
         let deadline = received + request.budget;
-        self.pull_template(&pull, deadline)?;
+        self.pull_template(&pull, deadline, FetchPurpose::start_waits(), true)?;
         request.budget = request.budget.saturating_sub(received.elapsed());
         if request.budget.is_zero() {
             return Err(EngineError::BudgetExhausted {
@@ -266,6 +275,7 @@ impl<D: Driver + 'static> Engine<D> {
                     origin,
                     std::slice::from_ref(pin),
                     deadline_ms,
+                    &FetchPurpose::start_waits(),
                 )
             };
             crate::entry::pushed_tools::fetch_once(&path, deadline, &held, &fetch)?;
@@ -292,6 +302,36 @@ impl<D: Driver + 'static> Engine<D> {
     /// checkpoint names the template's files where the node that captured it held them, and a
     /// restore runs only over files this node holds. A held template starts no pull.
     pub fn pull_for_restore(&self, pull: &TemplatePull, budget: std::time::Duration) -> Result<()> {
+        self.pull_as(pull, budget, FetchPurpose::start_waits(), true)
+    }
+
+    /// [`Engine::pull_for_restore`] of a template that only later starts need, as a pushed one
+    /// is: its fetches wait with the fills of disks until a start joins it.
+    pub fn pull_for_later_starts(
+        &self,
+        pull: &TemplatePull,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        self.pull_as(pull, budget, FetchPurpose::later_starts(), true)
+    }
+
+    /// The hydration loop's pull of a template that a restore left to it. It takes no pull place
+    /// of the origin, which a boot would then find taken: the loop bounds its fills.
+    pub(crate) fn pull_wanted(
+        &self,
+        pull: &TemplatePull,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        self.pull_as(pull, budget, FetchPurpose::later_starts(), false)
+    }
+
+    fn pull_as(
+        &self,
+        pull: &TemplatePull,
+        budget: std::time::Duration,
+        purpose: FetchPurpose,
+        placed: bool,
+    ) -> Result<()> {
         let core = &self.core;
         core.check_alive()?;
         let deadline = Instant::now() + budget;
@@ -306,7 +346,7 @@ impl<D: Driver + 'static> Engine<D> {
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
         }
-        self.pull_template(pull, deadline)
+        self.pull_template(pull, deadline, purpose, placed)
     }
 
     /// Readies a restore of a checkpoint over the registered template of `pull`, which the node
@@ -356,6 +396,7 @@ impl<D: Driver + 'static> Engine<D> {
             &pull.origin,
             &pull.pool,
             deadline_ms,
+            &FetchPurpose::start_waits(),
         )?;
         // The node is told each image's chain, whose layers the origin holds: a capture over an
         // image references them, as it does once the pull decodes it.
@@ -435,6 +476,7 @@ impl<D: Driver + 'static> Engine<D> {
             &pull.origin,
             &pull.pool,
             deadline_ms,
+            &FetchPurpose::later_starts(),
         )?;
         core.assembly
             .install_template_head(
@@ -482,43 +524,24 @@ impl<D: Driver + 'static> Engine<D> {
         gone
     }
 
-    /// Pulls the template of `pull` on a thread of its own within `budget`, where no thread
-    /// pulls it in the background already: a restore that maps the template's images from served
-    /// devices does not wait for it, and later starts map its decoded files. A pull a start
-    /// leads is joined; one that fails is logged, and the template's next start pulls it.
+    /// Leaves the template of `pull` to the hydration loop: a restore that maps the template's
+    /// images from served devices does not wait for its pull, and only later starts map its
+    /// decoded files. The loop pulls it within `budget`, `hydration.disk_delay_secs` after the
+    /// first restore that asked: until then the starts of a burst read what they need alone. A
+    /// template asked for again before that is pulled once.
     pub fn pull_in_background(&self, pull: TemplatePull, budget: std::time::Duration) {
-        let template = pull.template.reference.clone();
-        if !self.core.pulls.background.lock().insert(template.clone()) {
-            return;
-        }
-        let engine = self.clone();
-        let named = template.clone();
-        let spawned = std::thread::Builder::new()
-            .name("template-pull".into())
-            .spawn(move || {
-                let started = Instant::now();
-                match engine.pull_for_restore(&pull, budget) {
-                    Ok(()) => tracing::info!(
-                        template = %named,
-                        took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "a template a restore maps from served devices is pulled in the background"
-                    ),
-                    Err(error) => tracing::warn!(
-                        template = %named,
-                        %error,
-                        "a template a restore maps from served devices was not pulled: its next start pulls it"
-                    ),
-                }
-                engine.core.pulls.background.lock().remove(&named);
-            });
-        if let Err(error) = spawned {
-            self.core.pulls.background.lock().remove(&template);
-            tracing::warn!(%template, %error, "no thread pulls a template in the background");
-        }
+        self.core.hydration.want_template(pull, budget);
     }
 
-    /// Pulls the template, or joins its pull in flight, until `deadline`.
-    fn pull_template(&self, pull: &TemplatePull, deadline: Instant) -> Result<()> {
+    /// Pulls the template for `purpose`, or joins its pull in flight, until `deadline`. A pull
+    /// that is `placed` takes one of the origin's places.
+    fn pull_template(
+        &self,
+        pull: &TemplatePull,
+        deadline: Instant,
+        purpose: FetchPurpose,
+        placed: bool,
+    ) -> Result<()> {
         let core = &self.core;
         let reference = &pull.template.reference;
         let origin = &pull.origin;
@@ -527,33 +550,40 @@ impl<D: Driver + 'static> Engine<D> {
             match flights.get(reference) {
                 Some(flight) => Joined::Follow(Arc::clone(flight)),
                 None => {
-                    let mut places = core.pulls.places.lock();
-                    let taken = places.entry(origin.clone()).or_insert(0);
-                    if *taken >= core.settings.template_pulls.max(1) {
-                        return Err(busy(origin, "every pull place of the origin is taken"));
+                    if placed {
+                        let mut places = core.pulls.places.lock();
+                        let taken = places.entry(origin.clone()).or_insert(0);
+                        if *taken >= core.settings.template_pulls.max(1) {
+                            return Err(busy(origin, "every pull place of the origin is taken"));
+                        }
+                        *taken += 1;
                     }
-                    *taken += 1;
-                    let flight = Arc::new(Flight::default());
+                    let flight = Arc::new(Flight::new(purpose.clone()));
                     flights.insert(reference.clone(), Arc::clone(&flight));
                     Joined::Lead(flight)
                 }
             }
         };
         match joined {
-            Joined::Follow(flight) => match flight.wait(deadline) {
-                Some(Ok(())) => Ok(()),
-                Some(Err(reason)) => Err(fault(origin, reason)),
-                None => Err(busy(
-                    origin,
-                    "another start's pull did not land by the deadline",
-                )),
-            },
+            Joined::Follow(flight) => {
+                if purpose.is_waited() {
+                    flight.purpose.start_waits_now();
+                }
+                match flight.wait(deadline) {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(reason)) => Err(fault(origin, reason)),
+                    None => Err(busy(
+                        origin,
+                        "another start's pull did not land by the deadline",
+                    )),
+                }
+            }
             Joined::Lead(flight) => {
-                let pulled = self.fetch_template(pull, deadline);
+                let pulled = self.fetch_template(pull, deadline, &purpose);
                 // Before it lands: a start that comes after a failed pull pulls again.
                 core.pulls.flights.lock().remove(reference);
                 flight.land(pulled.as_ref().map(drop).map_err(ToString::to_string));
-                if let Some(taken) = core.pulls.places.lock().get_mut(origin) {
+                if placed && let Some(taken) = core.pulls.places.lock().get_mut(origin) {
                     *taken = taken.saturating_sub(1);
                 }
                 pulled
@@ -562,7 +592,12 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Fetches the template's disk and holds the template.
-    fn fetch_template(&self, pull: &TemplatePull, deadline: Instant) -> Result<()> {
+    fn fetch_template(
+        &self,
+        pull: &TemplatePull,
+        deadline: Instant,
+        purpose: &FetchPurpose,
+    ) -> Result<()> {
         let core = &self.core;
         let left = deadline.saturating_duration_since(Instant::now());
         let deadline_ms = u64::try_from(core.now_ms())
@@ -577,6 +612,7 @@ impl<D: Driver + 'static> Engine<D> {
                 images: &pull.images,
                 pool: &pull.pool,
                 copies: &pull.copies,
+                purpose,
             },
             deadline_ms,
             deadline,
@@ -605,6 +641,7 @@ struct PulledFiles<'a> {
     images: &'a [Vec<u8>],
     pool: &'a [PoolPin],
     copies: &'a BTreeMap<String, String>,
+    purpose: &'a FetchPurpose,
 }
 
 /// Holds `files` under `data`, fetched through `remote` before `deadline_ms`: the disk and each
@@ -623,7 +660,7 @@ fn hold_files(
     prepare_staging(&staging)?;
     let fetch = |fetched: &[RemoteFile]| {
         remote
-            .fetch(fetched, &staging, deadline_ms, None)
+            .fetch(fetched, &staging, deadline_ms, None, files.purpose)
             .map_err(|error| fault(origin, format!("the template's objects: {error}")))
     };
     let pulled = (|| -> Result<Option<PathBuf>> {
@@ -698,6 +735,7 @@ pub fn hold_registered_files(
             images: &root.images,
             pool: &pool,
             copies: &template.copies,
+            purpose: &FetchPurpose::start_waits(),
         },
         deadline_unix_ms,
         Instant::now() + left,
@@ -734,13 +772,14 @@ fn served_image(
 }
 
 /// Holds each file of the tools pool `pool` names under `data`, fetched from `origin` through
-/// `remote` before `deadline_ms`; a file held already is not fetched again.
+/// `remote` before `deadline_ms` for `purpose`; a file held already is not fetched again.
 pub(crate) fn hold_pool(
     remote: &dyn crate::subsystems::RemoteStore,
     data: &Path,
     origin: &str,
     pool: &[PoolPin],
     deadline_ms: u64,
+    purpose: &FetchPurpose,
 ) -> Result<()> {
     if pool
         .iter()
@@ -752,7 +791,7 @@ pub(crate) fn hold_pool(
     prepare_staging(&staging)?;
     let fetch = |fetched: &[RemoteFile]| {
         remote
-            .fetch(fetched, &staging, deadline_ms, None)
+            .fetch(fetched, &staging, deadline_ms, None, purpose)
             .map_err(|error| fault(origin, format!("the template's tools: {error}")))
     };
     let held = pool.iter().enumerate().try_for_each(|(index, pin)| {

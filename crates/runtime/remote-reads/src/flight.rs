@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -105,6 +105,9 @@ pub struct Flight {
     write_done: Notify,
     promoted: Notify,
     demand: AtomicBool,
+    /// How soon a start that joined it waits: 0 none did, 1 in the startup class's turns, 2 in
+    /// its urgent lane.
+    start_waits: AtomicU8,
     guests: AtomicUsize,
     /// A window asked ahead of a stream, by the stream's window size in chunks.
     ahead: Option<u64>,
@@ -147,6 +150,7 @@ impl Flight {
             write_done: Notify::new(),
             promoted: Notify::new(),
             demand: AtomicBool::new(demand),
+            start_waits: AtomicU8::new(0),
             guests: AtomicUsize::new(0),
             ahead,
             owner: 0,
@@ -239,13 +243,36 @@ impl Flight {
         first
     }
 
+    /// A start comes to wait on it, `urgent` where it can do nothing before: a flight of a fill
+    /// leaves the fill's queue for the startup class's.
+    pub(crate) fn join_start(&self, urgent: bool) {
+        let soon = 1 + u8::from(urgent);
+        if self.start_waits.fetch_max(soon, Ordering::AcqRel) < soon {
+            self.promoted.notify_waiters();
+            self.promoted.notify_one();
+        }
+    }
+
+    /// Whether a start waits on it, and if so whether urgently.
+    pub(crate) fn start_waits(&self) -> Option<bool> {
+        match self.start_waits.load(Ordering::Acquire) {
+            0 => None,
+            soon => Some(soon > 1),
+        }
+    }
+
     /// Waits until the flight is promoted to demand.
     pub(crate) async fn promoted(&self) {
+        self.raised(|| self.is_demand()).await;
+    }
+
+    /// Waits until who joined the flight makes `is_raised` true.
+    pub(crate) async fn raised(&self, is_raised: impl Fn() -> bool) {
         loop {
             let notified = self.promoted.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.is_demand() {
+            if is_raised() {
                 return;
             }
             notified.await;

@@ -2107,6 +2107,46 @@ async fn a_guest_promotes_the_background_flight_it_joins_while_it_waits_for_its_
     assert_eq!(background.await.unwrap().unwrap(), &data[..8 * K as usize]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_start_lifts_the_fill_it_waits_for_out_of_the_fills_queue() {
+    let o = object(98, 64 * K);
+    let data = pattern(64 * K as usize, 98);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = single(BrokerKind::Memory, &fake);
+    let scheduler = rig.engine.scheduler().clone();
+    let _held = scheduler
+        .acquire(RequestClass::DiskFill, u64::MAX, false, false)
+        .await;
+    let _blocked = scheduler.guest_blocked();
+    let fill = |from: u64| {
+        let broker = rig.broker.clone();
+        tokio::spawn(async move { read(&broker, &o, from, (8 * K) as usize, ReadKind::Fill).await })
+    };
+    let joined = fill(0);
+    let named = fill(16 * K);
+    let left = fill(32 * K);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(scheduler.snapshot().waiting[3], 3, "the fills wait");
+    assert!(fake.requests().is_empty());
+    // A start's read of the same bytes joins the first.
+    let got = read(&rig.broker, &o, K, 100, ReadKind::Startup { urgent: true })
+        .await
+        .unwrap();
+    assert_eq!(got, &data[K as usize..K as usize + 100]);
+    assert_eq!(joined.await.unwrap().unwrap(), &data[..8 * K as usize]);
+    // The second is named by whoever fetches it for a start by now.
+    rig.broker.start_waits(&o, 16 * K..24 * K, false);
+    assert_eq!(
+        named.await.unwrap().unwrap(),
+        &data[16 * K as usize..24 * K as usize]
+    );
+    // Nobody waits for the third, and no guest was promoted.
+    assert_eq!(scheduler.snapshot().waiting[3], 1);
+    assert_eq!(scheduler.snapshot().promoted, 0);
+    assert!(!left.is_finished());
+    left.abort();
+}
+
 /// A sparse cache whose run writes wait while its gate is shut: a write-behind that lags.
 #[derive(Debug)]
 struct Lagging {

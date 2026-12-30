@@ -10,7 +10,7 @@ use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame, frame_length};
 use prost::Message;
 
-use super::{RemoteChannel, RemoteFile, RemotePublication, RemoteStore};
+use super::{FetchPurpose, RemoteChannel, RemoteFile, RemotePublication, RemoteStore};
 use crate::subsystems::Publication;
 
 /// A remote process that answers each connection with `answers(request)`, in order.
@@ -24,24 +24,32 @@ fn serve(
         let mut asked = Vec::new();
         for _ in 0..connections {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut header = [0u8; 4];
-            stream.read_exact(&mut header).unwrap();
-            let mut body = vec![0u8; frame_length(header).unwrap()];
-            stream.read_exact(&mut body).unwrap();
-            let request = wire::Request::decode(body.as_slice()).unwrap();
-            let member = request.request.unwrap();
+            let member = request_on(&mut stream);
             for answer in answers(member.clone()) {
-                let frame = encode_frame(&wire::Answer {
-                    version: Some(ContractVersion::REMOTE.into()),
-                    answer: Some(answer),
-                })
-                .unwrap();
-                stream.write_all(&frame).unwrap();
+                stream.write_all(&answer_frame(answer)).unwrap();
             }
             asked.push(member);
         }
         asked
     })
+}
+
+/// The next request on `stream`.
+fn request_on(stream: &mut std::os::unix::net::UnixStream) -> wire::request::Request {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).unwrap();
+    let mut body = vec![0u8; frame_length(header).unwrap()];
+    stream.read_exact(&mut body).unwrap();
+    let request = wire::Request::decode(body.as_slice()).unwrap();
+    request.request.unwrap()
+}
+
+fn answer_frame(answer: wire::answer::Answer) -> Vec<u8> {
+    encode_frame(&wire::Answer {
+        version: Some(ContractVersion::REMOTE.into()),
+        answer: Some(answer),
+    })
+    .unwrap()
 }
 
 fn socket() -> (tempfile::TempDir, PathBuf) {
@@ -71,6 +79,7 @@ fn a_fetch_is_accepted_then_answered_on_its_connection() {
             &into,
             u64::MAX / 2,
             None,
+            &FetchPurpose::start_waits(),
         )
         .unwrap();
     assert_eq!(bytes, 42);
@@ -96,7 +105,13 @@ fn a_refusal_carries_whether_it_is_retryable_and_a_missing_process_is_down() {
     });
     let channel = RemoteChannel::new(&path);
     let error = channel
-        .fetch_files(Vec::new(), u64::MAX / 2, None, None)
+        .fetch_files(
+            Vec::new(),
+            u64::MAX / 2,
+            None,
+            &FetchPurpose::start_waits(),
+            None,
+        )
         .unwrap_err();
     assert!(
         matches!(
@@ -255,6 +270,7 @@ fn a_cancelled_fetch_is_given_up_before_its_outcome() {
                 &dir.path().join("closure"),
                 u64::MAX / 2,
                 None,
+                &FetchPurpose::start_waits(),
                 &cancel,
             )
         });
@@ -265,4 +281,42 @@ fn a_cancelled_fetch_is_given_up_before_its_outcome() {
     assert!(error.to_string().contains("gave it up"), "{error}");
     assert!(asked.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(server.join().unwrap(), 0, "the connection is closed");
+}
+
+#[test]
+fn a_fetch_for_later_starts_says_on_its_connection_that_a_start_waits() {
+    let (dir, path) = socket();
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let purpose = FetchPurpose::later_starts();
+    let server = std::thread::spawn({
+        let purpose = purpose.clone();
+        move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let asked = request_on(&mut stream);
+            // A start joins while the fetch runs.
+            purpose.start_waits_now();
+            let accepted = wire::answer::Answer::Accepted(wire::Accepted {});
+            stream.write_all(&answer_frame(accepted)).unwrap();
+            let said = request_on(&mut stream);
+            let fetched = wire::answer::Answer::Fetched(wire::Fetched { bytes: 6 });
+            stream.write_all(&answer_frame(fetched)).unwrap();
+            (asked, said)
+        }
+    });
+    let bytes = RemoteChannel::new(&path)
+        .fetch(
+            &[],
+            &dir.path().join("closure"),
+            u64::MAX / 2,
+            None,
+            &purpose,
+        )
+        .unwrap();
+    assert_eq!(bytes, 6);
+    let (asked, said) = server.join().unwrap();
+    let wire::request::Request::FetchFiles(fetch) = &asked else {
+        panic!("a fetch, not {asked:?}");
+    };
+    assert_eq!(fetch.purpose(), wire::FetchPurpose::LaterStarts);
+    assert!(matches!(said, wire::request::Request::FetchWaited(_)));
 }

@@ -11,6 +11,8 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_error::BoxError;
@@ -32,7 +34,24 @@ pub const CANCEL_BOUND: Duration = Duration::from_secs(30);
 pub const PAST_DEADLINE: Duration = Duration::from_secs(5);
 /// The longest the client waits for an answer: a deadline is read at most a day ahead.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(24 * 3_600);
-/// How long a caller's cancel goes unseen by a wait for an outcome.
+/// What a wait for a fetch's outcome looks at while it waits.
+#[derive(Clone, Copy, Debug, Default)]
+struct Watched<'a> {
+    /// The wait ends once it is set.
+    cancel: Option<&'a CancelFlag>,
+    /// The remote process is told once a start waits for the files.
+    purpose: Option<&'a FetchPurpose>,
+}
+
+impl Watched<'_> {
+    /// Whether anything may change while the wait lasts.
+    fn changes(&self) -> bool {
+        self.cancel.is_some() || self.purpose.is_some()
+    }
+}
+
+/// How long a caller's cancel, or a start that comes to wait, goes unseen by a wait for an
+/// outcome.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 /// The bound of a publication step's outcome where the caller names none.
 pub const STEP_BOUND: Duration = Duration::from_secs(30 * 60);
@@ -117,9 +136,44 @@ pub struct RootRead<'a> {
 
 /// Where the node reads objects it does not hold: the remote process's fetches from the
 /// durable origin.
+/// Why files are fetched: a start (or another caller) waits for them, or only later starts need
+/// them, which wait behind what running guests and starts read. A start that comes to need the
+/// files of a fetch for later starts says so here ([`FetchPurpose::start_waits_now`]), and the
+/// fetch goes on as its own would.
+#[derive(Clone, Debug)]
+pub struct FetchPurpose {
+    start_waits: Arc<AtomicBool>,
+}
+
+impl FetchPurpose {
+    /// A start waits for the files.
+    pub fn start_waits() -> Self {
+        FetchPurpose {
+            start_waits: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Only later starts need the files.
+    pub fn later_starts() -> Self {
+        FetchPurpose {
+            start_waits: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A start waits for the files by now.
+    pub fn start_waits_now(&self) {
+        self.start_waits.store(true, Ordering::Release);
+    }
+
+    /// Whether a start waits for the files.
+    pub fn is_waited(&self) -> bool {
+        self.start_waits.load(Ordering::Acquire)
+    }
+}
+
 pub trait RemoteStore: Send + Sync {
     /// Fetches `files` into the directory `into` before `deadline_unix_ms`, reading for
-    /// `reader`; answers the bytes fetched. At the deadline the fetch stops and is refused
+    /// `reader` and for what `purpose` says while it runs; answers the bytes fetched. At the deadline the fetch stops and is refused
     /// retryably. A fetch that is refused leaves in `into` only whole files.
     fn fetch(
         &self,
@@ -127,6 +181,7 @@ pub trait RemoteStore: Send + Sync {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
     ) -> Result<u64, BoxError>;
 
     /// [`RemoteStore::fetch`] that ends early once `cancel` is set: what it began is given up,
@@ -137,12 +192,13 @@ pub trait RemoteStore: Send + Sync {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
         cancel: &CancelFlag,
     ) -> Result<u64, BoxError> {
         if cancel.is_cancelled() {
             return Err(BoxError::new(given_up("a fetch")));
         }
-        self.fetch(files, into, deadline_unix_ms, reader)
+        self.fetch(files, into, deadline_unix_ms, reader, purpose)
     }
 
     /// Imports a closure from one named peer, before its deadline; answers how it ended.
@@ -267,6 +323,7 @@ impl RemoteStore for NoRemote {
         _into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         Err(BoxError::new(EngineError::RemoteRefused {
             what: "a fetch".to_owned(),
@@ -388,14 +445,20 @@ impl RemoteChannel {
         stream: &mut UnixStream,
         what: &str,
         until: Instant,
-        cancel: &CancelFlag,
+        watched: Watched<'_>,
     ) -> Result<wire::Answer, EngineError> {
         use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
         let mut header = [0u8; FRAME_HEADER_BYTES];
         let mut read = 0;
+        // A start may have come since the request was made.
+        let mut said = watched.purpose.is_none();
         while read < header.len() {
-            if cancel.is_cancelled() {
+            if watched.cancel.is_some_and(CancelFlag::is_cancelled) {
                 return Err(given_up(what));
+            }
+            if !said && watched.purpose.is_some_and(FetchPurpose::is_waited) {
+                said = true;
+                Self::say_waited(stream, what)?;
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -420,6 +483,18 @@ impl RemoteChannel {
         // The body follows its header at once.
         let _ = stream.set_read_timeout(Some(ANSWER_BOUND));
         Self::read_body(stream, what, header)
+    }
+
+    /// Says on the connection of a fetch that runs that a start waits for it by now.
+    fn say_waited(stream: &mut UnixStream, what: &str) -> Result<(), EngineError> {
+        let frame = encode_frame(&wire::Request {
+            version: Some(ContractVersion::REMOTE.into()),
+            request: Some(wire::request::Request::FetchWaited(wire::FetchWaited {})),
+        })
+        .map_err(|error| refused(what, error.to_string(), false))?;
+        stream
+            .write_all(&frame)
+            .map_err(|error| refused(what, format!("the request was not sent: {error}"), true))
     }
 
     fn read_body(
@@ -455,17 +530,17 @@ impl RemoteChannel {
         bound: Duration,
         outcome_bound: Duration,
     ) -> Result<wire::answer::Answer, EngineError> {
-        self.exchange_unless(what, request, bound, outcome_bound, None)
+        self.exchange_unless(what, request, bound, outcome_bound, Watched::default())
     }
 
-    /// [`RemoteChannel::exchange`] whose wait for the outcome ends once `cancel` is set.
+    /// [`RemoteChannel::exchange`] whose wait for the outcome looks at `watched` meanwhile.
     fn exchange_unless(
         &self,
         what: &str,
         request: wire::request::Request,
         bound: Duration,
         outcome_bound: Duration,
-        cancel: Option<&CancelFlag>,
+        watched: Watched<'_>,
     ) -> Result<wire::answer::Answer, EngineError> {
         let mut stream = self.connect(what)?;
         let frame = encode_frame(&wire::Request {
@@ -482,9 +557,10 @@ impl RemoteChannel {
         let mut answer = Self::read_answer(&mut stream, what, Instant::now() + bound)?;
         if matches!(answer.answer, Some(wire::answer::Answer::Accepted(_))) {
             let until = Instant::now() + outcome_bound.min(LONGEST_WAIT);
-            answer = match cancel {
-                Some(cancel) => Self::read_answer_unless(&mut stream, what, until, cancel)?,
-                None => Self::read_answer(&mut stream, what, until)?,
+            answer = if watched.changes() {
+                Self::read_answer_unless(&mut stream, what, until, watched)?
+            } else {
+                Self::read_answer(&mut stream, what, until)?
             };
         }
         match answer.answer {
@@ -512,25 +588,38 @@ impl RemoteChannel {
         }
     }
 
-    /// Fetches objects from the durable origin into files, before `deadline_unix_ms`.
+    /// Fetches objects from the durable origin into files, before `deadline_unix_ms`, for what
+    /// `purpose` says while it runs.
     pub fn fetch_files(
         &self,
         files: Vec<wire::FetchInto>,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
         cancel: Option<&CancelFlag>,
     ) -> Result<u64, EngineError> {
         let left = Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms()));
+        let asked = if purpose.is_waited() {
+            wire::FetchPurpose::StartWaits
+        } else {
+            wire::FetchPurpose::LaterStarts
+        };
+        let watched = Watched {
+            cancel,
+            // A start that waits from the beginning has nothing more to say.
+            purpose: (asked == wire::FetchPurpose::LaterStarts).then_some(purpose),
+        };
         match self.exchange_unless(
             "a fetch",
             wire::request::Request::FetchFiles(wire::FetchFiles {
                 files,
                 deadline_unix_millis: deadline_unix_ms,
                 reader: reader.map(|tenant| tenant.to_string()),
+                purpose: asked.into(),
             }),
             ANSWER_BOUND,
             left + PAST_DEADLINE,
-            cancel,
+            watched,
         )? {
             wire::answer::Answer::Fetched(fetched) => Ok(fetched.bytes),
             other => Err(refused("a fetch", format!("answered {other:?}"), false)),
@@ -1274,8 +1363,10 @@ impl RemoteStore for RemoteChannel {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
-        self.fetch_files(fetches_into(files, into), deadline_unix_ms, reader, None)
+        let files = fetches_into(files, into);
+        self.fetch_files(files, deadline_unix_ms, reader, purpose, None)
             .map_err(BoxError::new)
     }
 
@@ -1285,10 +1376,11 @@ impl RemoteStore for RemoteChannel {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
         cancel: &CancelFlag,
     ) -> Result<u64, BoxError> {
         let files = fetches_into(files, into);
-        self.fetch_files(files, deadline_unix_ms, reader, Some(cancel))
+        self.fetch_files(files, deadline_unix_ms, reader, purpose, Some(cancel))
             .map_err(BoxError::new)
     }
 

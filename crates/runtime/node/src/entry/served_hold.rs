@@ -25,7 +25,7 @@ use agentrun_vmm_driver::Driver;
 use crate::engine::Core;
 use crate::entry::maintenance::{publication, publication_store};
 use crate::error::{EngineError, Result};
-use crate::subsystems::{RemoteFile, ServedChain, ServedClosure};
+use crate::subsystems::{FetchPurpose, RemoteFile, ServedChain, ServedClosure};
 
 /// What becomes of the objects of the chains that a checkpoint lies over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,7 +361,13 @@ fn fetch_into<D: Driver + 'static>(
         .collect();
     let fetched = core
         .remote
-        .fetch(&files, &dir, deadline_unix_ms, Some(tenant))
+        .fetch(
+            &files,
+            &dir,
+            deadline_unix_ms,
+            Some(tenant),
+            &FetchPurpose::start_waits(),
+        )
         .map_err(|error| {
             Core::<D>::subsystem(
                 "remote process",

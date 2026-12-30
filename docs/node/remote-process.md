@@ -248,7 +248,10 @@ store's budget ([control-plane/templates.md](../control-plane/templates.md#start
 run (memory chains are one kind, disks and images the other), the job's last failure is older than 30 s, and
 the store has room for the job's missing bytes. **The disk of a running guest waits**
 `hydration.disk_delay_secs` (30) from the pass that first saw it run: a burst's link goes to the guests' memory
-first. A held checkpoint that asks for the same disk whole ends the wait.
+first. A held checkpoint that asks for the same disk whole ends the wait. **A template that restores map from served
+devices** is pulled whole by the same loop, once, `hydration.disk_delay_secs` after the first restore that left it
+there, as one fill of a disk with the same number, pressure and retry; after three failures it is left to the
+template's next start. It takes none of the origin's pull places, so a boot always finds one.
 
 4. The remote process reads a job's objects one at a time, in the class of its kind (memory fill or disk fill), with 8 extents of 4 MiB
 in flight (one object filled at 38.6, 143.7, 259.7 and 431.4 MiB/s with 1, 4, 8 and 16 in flight against a simulated origin; eight holds most of that for a 32 MiB buffer, M-34), into one directory of the store: the one that holds it already; in a store of one directory, that
@@ -363,8 +366,8 @@ process serving again wake the owner (the last also turns every failed target *w
 `head` or `hot` target is *held at its head*: the pull tells the node each image's chain, holds the tools files the template
 pins, and writes the template's record in `template-heads/` beside `templates/`, apart from the templates held whole; it
 decodes nothing, and the hydration pass fills its head job. No start resolves a template held at its head. A restore of one
-of its checkpoints maps each image from the remote process's image devices and pulls the template whole in the background,
-as a restore over a template the node does not hold does; a boot pulls it whole first, as a boot of a template the push does
+of its checkpoints maps each image from the remote process's image devices and leaves the template's whole pull to the
+hydration loop, as a restore over a template the node does not hold does; a boot pulls it whole first, as a boot of a template the push does
 not name does, so a template whose boots must not wait is distributed at `disk`. A `head` or `hot` target is pulled whole
 where a restore would wait for that pull: the node lacks the remote disk plane, its images are pmem and its VMM maps no
 served device as pmem, the template has no image, an image's origin is not the node's, or a layer has no copy the pull
@@ -591,7 +594,11 @@ two more requests. Neither uses discovery or an origin; two run at once.
 ## The durable origin client
 
 The control process makes no origin request that moves bytes: it forwards every store and fetch to
-the remote process. Uploads run in the Publish class; fetches for a restore run in the Startup class.
+the remote process. Uploads run in the Publish class. A fetch of files says what it is for. Files that a start waits for
+are read in the startup class, those of at most 1 MiB in its urgent lane; a larger one takes turns with the other
+starts' playback. Files that only later starts need (a pushed template, a template left to the hydration loop, an image's
+reads document) are read in the disk fill class. When a start joins such a pull, the control process says so on the
+fetch's connection (`FetchWaited`), and the remote process moves the requests that still wait into the startup class.
 While the remote process does not serve, a transfer is refused at once, retryable, so a restore that
 needs the origin goes to another node.
 

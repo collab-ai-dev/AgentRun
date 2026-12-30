@@ -34,8 +34,8 @@ use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::describe;
 use crate::subsystems::{
-    CancelFlag, PublishedDisk, RemoteFile, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk,
-    chain_documents,
+    CancelFlag, FetchPurpose, PublishedDisk, RemoteFile, SERVED_CLOSURE, ServedChain,
+    ServedClosure, ServedDisk, chain_documents,
 };
 
 /// A served memory chain a node that serves no memory device decodes into the closure's file.
@@ -642,6 +642,7 @@ impl<D: Driver + 'static> Engine<D> {
                 &staging,
                 u64::try_from(deadline_ms).unwrap_or(0),
                 Some(reader),
+                &FetchPurpose::start_waits(),
                 cancel,
             );
             if let Err(error) = fetched {
@@ -948,7 +949,13 @@ impl<D: Driver + 'static> Engine<D> {
         let laid = (|| -> Result<()> {
             if !wanted.is_empty() {
                 core.remote
-                    .fetch(&wanted, &fetched, deadline_unix_ms, Some(reader))
+                    .fetch(
+                        &wanted,
+                        &fetched,
+                        deadline_unix_ms,
+                        Some(reader),
+                        &FetchPurpose::start_waits(),
+                    )
                     .map_err(|error| {
                         Core::<D>::subsystem(
                             "remote process",
@@ -1064,7 +1071,13 @@ impl<D: Driver + 'static> Engine<D> {
             };
             if !wanted.is_empty() {
                 core.remote
-                    .fetch(&wanted, &fetched, deadline_unix_ms, Some(reader))
+                    .fetch(
+                        &wanted,
+                        &fetched,
+                        deadline_unix_ms,
+                        Some(reader),
+                        &FetchPurpose::start_waits(),
+                    )
                     .map_err(|error| {
                         Core::<D>::subsystem(
                             "remote process",

@@ -476,7 +476,7 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
                     Ok(())
                 } else {
                     self.engine
-                        .pull_for_restore(&pull, PULL_BUDGET)
+                        .pull_for_later_starts(&pull, PULL_BUDGET)
                         .map_err(NodeApiError::from)
                 }
             }

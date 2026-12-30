@@ -3,12 +3,16 @@ use std::time::Duration;
 
 use agentrun_identity::ObjectDigest;
 use agentrun_origin::{DirectoryOrigin, Origin, PhysicalCopy};
-use agentrun_remote_reads::{Engine, EngineSettings, OriginSource, RemoteSource};
+use agentrun_remote_reads::{Engine, EngineSettings, OriginSource, ReadKind, RemoteSource};
 use bytes::Bytes;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{DurableOrigin, FILES_AT_ONCE, FetchInto, StoreSource, check_root, parse_object};
+use super::{
+    DurableOrigin, FILES_AT_ONCE, FetchInto, FetchPurpose, StoreSource, URGENT_FILE_BYTES,
+    check_root, parse_object,
+};
 use crate::documents::DocumentFetches;
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
 use crate::testkit::{artifact, content, copy};
@@ -101,6 +105,24 @@ async fn objects_are_stored_once_and_found_present_after() {
     assert!(durable.store(missing).await.is_err());
 }
 
+/// A start waits for the files, from the beginning on.
+fn waited() -> watch::Receiver<FetchPurpose> {
+    watch::channel(FetchPurpose::StartWaits).1
+}
+
+#[test]
+fn a_start_s_small_files_are_urgent_and_what_later_starts_need_is_a_fill() {
+    let kinds = |purpose: FetchPurpose| [4_096, URGENT_FILE_BYTES + 1].map(|n| purpose.kind(n));
+    assert_eq!(
+        kinds(FetchPurpose::StartWaits),
+        [
+            ReadKind::Startup { urgent: true },
+            ReadKind::Startup { urgent: false }
+        ]
+    );
+    assert_eq!(kinds(FetchPurpose::LaterStarts), [ReadKind::Fill; 2]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
     let dir = tempfile::tempdir().unwrap();
@@ -127,6 +149,7 @@ async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
                 path: target.clone(),
             }],
             soon(),
+            waited(),
         )
         .await
         .unwrap();
@@ -141,6 +164,7 @@ async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
                 path: absent.clone(),
             }],
             soon(),
+            waited(),
         )
         .await;
     assert!(error.is_err());
@@ -170,7 +194,7 @@ async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
         files.push(file(key.clone(), &path));
     }
     files.push(file(missing, &absent));
-    assert!(durable.fetch_files(files, soon()).await.is_err());
+    assert!(durable.fetch_files(files, soon(), waited()).await.is_err());
     let whole = std::fs::read_dir(dir.path().join("restore")).unwrap();
     let sizes: Vec<u64> = (whole.flatten())
         .map(|entry| entry.metadata().unwrap().len())

@@ -36,6 +36,14 @@
 //! `hydration.disk_delay_secs` from when a pass first saw it run, so that a burst's link goes to
 //! its memory first. A job not started keeps its place and the walk goes on. A job names only
 //! the objects the stores lack.
+//!
+//! After the jobs come the templates that restores left to the loop
+//! ([`Engine::pull_in_background`]): a restore maps the template's images from served devices,
+//! and only later starts want them decoded. Each is pulled whole once
+//! `hydration.disk_delay_secs` passed since the first restore that asked, as one fill of a disk
+//! with the same number, pressure and retry; after [`PULL_TRIES`] failures it is left to the
+//! template's next start. Its fetches wait with the fills of disks until a boot joins it.
+//!
 //! Each fill runs on a thread of its own, blocked on the remote process, and its end wakes the
 //! next pass, as does a sandbox that started running. While starts are hot (a create runs, or
 //! the last ended less than 100 ms ago) passes are spaced 250 ms apart from their beginnings,
@@ -62,12 +70,13 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::engine::{Core, Engine};
 use crate::entry::maintenance::{publication, publication_store};
+use crate::entry::pull::TemplatePull;
 use crate::error::{EngineError, Result};
 use crate::flat::GenerationNames;
 use crate::hot::{HOT_HELD, HotLedger};
 use crate::hydrated::Standings;
 use crate::metrics::METRICS;
-use crate::subsystems::{ServedClosure, ServedDisk};
+use crate::subsystems::{FetchPurpose, ServedClosure, ServedDisk};
 
 /// The period of the hydration loop when nothing wakes it.
 pub const HYDRATION_TICK: Duration = Duration::from_secs(5);
@@ -327,18 +336,45 @@ impl Drop for CreateRunning<'_> {
     }
 }
 
-/// A fill that runs: its job's key and kind, and the document of the chain it fills.
+/// A fill that runs: its job's key and kind, and the document of the chain it fills. A
+/// template's pull fills no one chain and counts among the disks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RunningFill {
     key: String,
-    chain: ObjectDigest,
+    chain: Option<ObjectDigest>,
     kind: JobKind,
 }
+
+/// A template that restores left to the loop: they map its images from served devices, and
+/// later starts want it whole.
+#[derive(Clone, Debug)]
+struct WantedTemplate {
+    pull: TemplatePull,
+    /// How long one pull may take.
+    budget: Duration,
+    /// When the first restore asked.
+    since: Instant,
+    /// The pulls that failed.
+    failures: u32,
+}
+
+impl WantedTemplate {
+    /// Its pull's key among the fills.
+    fn key(&self) -> String {
+        format!("template-{}", self.pull.template.reference)
+    }
+}
+
+/// The pulls of one template that may fail before the loop leaves it to the template's next
+/// start.
+pub const PULL_TRIES: u32 = 3;
 
 #[derive(Debug, Default)]
 struct HydrationState {
     held: Vec<HeldStartup>,
     running: Vec<RunningFill>,
+    /// The templates to pull, in the order they were asked for.
+    templates: Vec<WantedTemplate>,
     retry: ahash::AHashMap<String, Instant>,
     /// Each finished head job of extents, until it counts as held no more.
     ranged: ahash::AHashMap<String, Instant>,
@@ -417,6 +453,22 @@ impl Hydration {
         state.woken = true;
         drop(state);
         self.wake.notify_all();
+    }
+
+    /// Wants the template of `pull` held whole, pulled within `budget`; one already wanted keeps
+    /// its place and its time.
+    pub(crate) fn want_template(&self, pull: TemplatePull, budget: Duration) {
+        let mut state = self.state.lock();
+        let reference = &pull.template.reference;
+        if (state.templates.iter()).any(|wanted| &wanted.pull.template.reference == reference) {
+            return;
+        }
+        state.templates.push(WantedTemplate {
+            pull,
+            budget,
+            since: Instant::now(),
+            failures: 0,
+        });
     }
 
     /// Wakes the next pass.
@@ -713,6 +765,7 @@ impl<D: Driver + 'static> Engine<D> {
                                 &staging,
                                 deadline,
                                 None,
+                                &FetchPurpose::later_starts(),
                             )
                             .map_err(|error| error.to_string())
                     })
@@ -947,6 +1000,7 @@ impl<D: Driver + 'static> Engine<D> {
         let running = core.hydration.state.lock().running.clone();
         for RunningFill { key, .. } in running
             .iter()
+            .filter(|fill| fill.chain.is_some())
             .filter(|fill| !jobs.iter().any(|(_, job)| job.key == fill.key))
         {
             report.cancelled += 1;
@@ -1006,7 +1060,7 @@ impl<D: Driver + 'static> Engine<D> {
                     || early.contains(&job.key)
                     || state.running.iter().filter(alike).count()
                         >= core.settings.hydration_max_fills.max(1)
-                    || state.running.iter().any(|fill| fill.chain == chain)
+                    || state.running.iter().any(|fill| fill.chain == Some(chain))
                     || state.retry.get(&job.key).is_some_and(|due| *due > now)
                 {
                     report.waiting += 1;
@@ -1056,7 +1110,7 @@ impl<D: Driver + 'static> Engine<D> {
                 state.committed.insert(job.key.clone(), stored);
                 state.running.push(RunningFill {
                     key: job.key.clone(),
-                    chain,
+                    chain: Some(chain),
                     kind: job.kind,
                 });
             }
@@ -1064,6 +1118,7 @@ impl<D: Driver + 'static> Engine<D> {
             METRICS.hydration_fills.inc();
             self.spawn_fill(job);
         }
+        self.pull_templates(pressed, &mut report);
         {
             let mut state = core.hydration.state.lock();
             state.queue = waiting;
@@ -1380,6 +1435,111 @@ impl<D: Driver + 'static> Engine<D> {
                 );
                 (0, 0)
             }
+        }
+    }
+
+    /// Starts the pulls of the templates left to the loop, each once
+    /// `hydration.disk_delay_secs` passed since the first restore that asked: after the disks'
+    /// jobs, and within their number of fills. One that a start pulled meanwhile is dropped.
+    fn pull_templates(&self, pressed: bool, report: &mut HydrationReport) {
+        let core = &self.core;
+        let asked: Vec<String> = {
+            let state = core.hydration.state.lock();
+            let references = state.templates.iter();
+            references
+                .map(|wanted| wanted.pull.template.reference.clone())
+                .collect()
+        };
+        if asked.is_empty() {
+            return;
+        }
+        let held: Vec<String> = (asked.into_iter())
+            .filter(|reference| self.holds_template(reference))
+            .collect();
+        let now = Instant::now();
+        let delay = core.settings.hydration_disk_delay;
+        let most = core.settings.hydration_max_fills.max(1);
+        let mut due = Vec::new();
+        {
+            let mut state = core.hydration.state.lock();
+            let HydrationState {
+                templates,
+                running,
+                retry,
+                ..
+            } = &mut *state;
+            templates.retain(|wanted| !held.contains(&wanted.pull.template.reference));
+            for wanted in templates.iter() {
+                let key = wanted.key();
+                if running.iter().any(|fill| fill.key == key) {
+                    report.running += 1;
+                    continue;
+                }
+                let disks = running.iter().filter(|fill| fill.kind != JobKind::Memory);
+                if pressed
+                    || now.saturating_duration_since(wanted.since) < delay
+                    || disks.count() >= most
+                    || retry.get(&key).is_some_and(|due| *due > now)
+                {
+                    report.waiting += 1;
+                    continue;
+                }
+                running.push(RunningFill {
+                    key,
+                    chain: None,
+                    kind: JobKind::Rootfs,
+                });
+                due.push(wanted.clone());
+            }
+        }
+        for wanted in due {
+            report.started += 1;
+            METRICS.hydration_fills.inc();
+            let engine = self.clone();
+            let key = wanted.key();
+            let spawned = std::thread::Builder::new()
+                .name("template-pull".to_owned())
+                .spawn(move || engine.run_pull(&wanted));
+            if let Err(error) = spawned {
+                tracing::warn!(%error, key, "a template's pull did not start");
+                self.fill_ended(&key, false, None);
+            }
+        }
+    }
+
+    /// Pulls a template left to the loop. One that fails is tried again as a fill is, and after
+    /// [`PULL_TRIES`] left to the template's next start.
+    fn run_pull(&self, wanted: &WantedTemplate) {
+        let template = &wanted.pull.template.reference;
+        let started = Instant::now();
+        let pulled = self.pull_wanted(&wanted.pull, wanted.budget);
+        match &pulled {
+            Ok(()) => tracing::info!(
+                %template,
+                took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "a template that restores map from served devices is held whole"
+            ),
+            Err(error) => tracing::warn!(
+                %template,
+                %error,
+                "a template that restores map from served devices was not pulled"
+            ),
+        }
+        {
+            let mut state = self.core.hydration.state.lock();
+            state.templates.retain_mut(|known| {
+                if known.pull.template.reference != *template {
+                    return true;
+                }
+                known.failures += 1;
+                pulled.is_err() && known.failures < PULL_TRIES
+            });
+        }
+        let key = wanted.key();
+        self.fill_ended(&key, pulled.is_ok(), None);
+        let mut state = self.core.hydration.state.lock();
+        if !state.templates.iter().any(|known| known.key() == key) {
+            state.retry.remove(&key);
         }
     }
 

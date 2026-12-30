@@ -467,7 +467,7 @@ fn a_fill_whose_job_is_no_longer_derived_is_cancelled() {
         .running
         .push(RunningFill {
             key: "memory-gone".to_owned(),
-            chain: ObjectDigest::from_bytes(*chain.as_bytes()),
+            chain: Some(ObjectDigest::from_bytes(*chain.as_bytes())),
             kind: JobKind::Memory,
         });
     let report = engine.hydrate();
@@ -1793,4 +1793,118 @@ fn image_records_laid_out_before_the_template_s_chains_are_told_are_laid_out_aga
     assert!(held.hot.iter().any(|chain| chain.key == key));
     assert!(!held.images_pending());
     assert!(!engine.relay_startup_images(&mut held));
+}
+
+/// A node whose remote process fills, with one pull place for each origin.
+fn template_node() -> FakeNode {
+    let node = FakeNode::served_with(|settings| settings.template_pulls = 1);
+    node.remote.serves_fills.store(true, Ordering::SeqCst);
+    node
+}
+
+/// A template its origin holds as `reference`, over a disk of `gib` GiB: one of another size has
+/// other layers.
+fn template_of(node: &FakeNode, reference: &str, gib: u64) -> TemplatePull {
+    let (disk, _) = node.publish_chain(gib << 30, 1, false);
+    let document = disk.document;
+    node.template_pull(
+        reference,
+        "origin-1",
+        crate::TemplateDisk::Chain { document },
+    )
+}
+
+/// The first restore that left a template to the loop did so before the disks' wait began.
+fn waited_out(engine: &Engine<crate::testing::FakeDriver>) {
+    let delay = engine.core.settings.hydration_disk_delay;
+    let mut state = engine.core.hydration.state.lock();
+    for wanted in &mut state.templates {
+        wanted.since = wanted.since.checked_sub(delay).unwrap();
+    }
+    state.retry.clear();
+}
+
+#[test]
+fn a_template_left_to_the_loop_is_pulled_once_and_only_after_the_disks_wait() {
+    let node = template_node();
+    let pull = template_of(&node, "t0a1b2c3/left:1", 1);
+    let engine = node.engine();
+    // Two restores of a burst leave it to the loop: neither fetches anything of it.
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    let report = engine.hydrate();
+    assert_eq!((report.started, report.waiting), (0, 1));
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    waited_out(engine);
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    assert!(engine.holds_template("t0a1b2c3/left:1"));
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    assert!(!node.remote.purposes.lock()[0].is_waited());
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    // One a start pulled meanwhile leaves the loop nothing to pull.
+    engine.pull_in_background(pull, Duration::from_secs(10));
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    assert!(engine.core.hydration.state.lock().templates.is_empty());
+}
+
+#[test]
+fn a_boot_that_joins_the_loop_s_pull_is_waited_for_and_finds_its_place_free() {
+    let node = template_node();
+    let pull = template_of(&node, "t0a1b2c3/left:1", 1);
+    let other = template_of(&node, "t0a1b2c3/other:1", 2);
+    *node.remote.delay.lock() = Duration::from_millis(500);
+    let engine = node.engine();
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    waited_out(engine);
+    assert_eq!(engine.hydrate().started, 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while node.remote.purposes.lock().is_empty() {
+        assert!(Instant::now() < until, "the pull asked for nothing");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The origin's one pull place is free for a boot of another template.
+    engine
+        .pull_for_restore(&other, Duration::from_secs(5))
+        .unwrap();
+    assert!(node.remote.purposes.lock()[1].is_waited());
+    settled(engine);
+
+    let third = template_of(&node, "t0a1b2c3/third:1", 3);
+    engine.pull_in_background(third.clone(), Duration::from_secs(10));
+    waited_out(engine);
+    assert_eq!(engine.hydrate().started, 1);
+    while node.remote.purposes.lock().len() < 3 {
+        assert!(Instant::now() < until, "the pull asked for nothing");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!node.remote.purposes.lock()[2].is_waited());
+    engine
+        .pull_for_restore(&third, Duration::from_secs(5))
+        .unwrap();
+    assert!(node.remote.purposes.lock()[2].is_waited(), "a start waits");
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_template_that_cannot_be_pulled_is_left_to_its_next_start() {
+    let node = template_node();
+    let pull = template_of(&node, "t0a1b2c3/lost:1", 1);
+    node.remote.objects.lock().clear();
+    let engine = node.engine();
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    for pulls in 1..=PULL_TRIES {
+        waited_out(engine);
+        assert_eq!(engine.hydrate().started, 1, "pull {pulls}");
+        settled(engine);
+        assert_eq!(engine.hydrate().started, 0, "a failed one waits first");
+    }
+    waited_out(engine);
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    assert_eq!(
+        node.remote.fetches.load(Ordering::SeqCst),
+        u64::from(PULL_TRIES)
+    );
+    engine.pull_in_background(pull, Duration::from_secs(10));
+    assert_eq!(engine.hydrate().waiting, 1, "its next start asks again");
 }
