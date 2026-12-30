@@ -7,13 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use ahash::AHashSet;
-use futures_util::{StreamExt, stream};
+use ahash::{AHashMap, AHashSet};
+use futures_util::{StreamExt, TryStreamExt, stream};
 
-use super::listing::{PAGE_KEYS, Running};
+use super::listing::{PAGE_KEYS, Running, TRIES};
 use super::state::{Said, State, is_servable, split_key};
 use super::{ROOT, Time, Volume};
-use crate::error::{InvalidSnafu, Result};
+use crate::error::{InvalidSnafu, MountServerError, Result};
 use crate::store::{Page, StoredObject};
 
 /// The listings of a refresh in flight.
@@ -76,10 +76,11 @@ struct Merged {
     changed: u64,
     /// Keys that are no paths.
     hidden: u64,
-    /// The names of directories of which the listing does not tell whether something is in them
-    /// that this server did not remove.
-    unsure: Vec<String>,
 }
+
+/// What was looked up below the directories of which a listing gives the name alone, by their
+/// keys: the turn of each look, and the page that ended it.
+type Looks = AHashMap<String, (u64, Page)>;
 
 impl Volume {
     /// Lists again the directories that clients asked for since they were listed, or `all` that
@@ -132,32 +133,57 @@ impl Volume {
 
     /// Takes in what the store answered, and answers how many nodes that changed; `None` where the
     /// directory left its name since.
+    ///
+    /// A listing that names a directory may do so for keys alone that wait to be deleted. Whether
+    /// something else is in it is looked up first: from the moment that a directory is listed, a
+    /// name that it lacks is no entry of it.
     pub(super) async fn merge(&self, listed: Listed) -> Result<Option<u64>> {
-        let merged = {
-            let mut state = self.state.lock();
-            let count = listed.page.objects.len() + listed.page.directories.len();
-            let known = state.list_of(listed.dir).map_or(0, |list| list.below);
-            let more = count.saturating_sub(usize::try_from(known).unwrap_or(0));
-            self.make_room(&mut state, more);
-            if state.nodes.len() + more > 2 * self.sizes.nodes {
-                return InvalidSnafu {
-                    what: "a live mount's volume",
-                    reason: format!("it has {} nodes in use", state.nodes.len()),
+        let store = self.store();
+        let mut looks = Looks::default();
+        // What changes since a look began is known until the merge.
+        let mut running = Vec::new();
+        loop {
+            let unsure = {
+                let mut state = self.state.lock();
+                let unsure = state.unsure(&listed, &looks);
+                if unsure.is_empty() || running.len() == TRIES {
+                    return self.merge_now(&mut state, &listed, &looks);
                 }
-                .fail();
-            }
-            let Some(merged) = state.merge(&listed) else {
-                return Ok(None);
+                unsure
             };
-            let _ = self.save(&mut state);
-            merged
+            let now = self.begin();
+            let found = unsure.into_iter().map(|key| async {
+                let (page, _) = self.first_that_stays(&store, &key).await?;
+                Ok::<_, MountServerError>((key, (now.turn, page)))
+            });
+            let found = stream::iter(found.collect::<Vec<_>>()).buffer_unordered(AT_ONCE);
+            looks.extend(found.try_collect::<Vec<_>>().await?);
+            running.push(now);
+        }
+    }
+
+    fn merge_now(&self, state: &mut State, listed: &Listed, looks: &Looks) -> Result<Option<u64>> {
+        let count = listed.page.objects.len() + listed.page.directories.len();
+        let known = state.list_of(listed.dir).map_or(0, |list| list.below);
+        let more = count.saturating_sub(usize::try_from(known).unwrap_or(0));
+        self.make_room(state, more);
+        let in_use = state.nodes.len();
+        let fits = in_use + more <= 2 * self.sizes.nodes;
+        let merged = fits.then(|| state.merge(listed, looks)).flatten();
+        // What was forgotten to make room is written down also where nothing is taken in.
+        let _ = self.save(state);
+        if !fits {
+            return InvalidSnafu {
+                what: "a live mount's volume",
+                reason: format!("it has {in_use} nodes in use"),
+            }
+            .fail();
+        }
+        let Some(merged) = merged else {
+            return Ok(None);
         };
         if merged.hidden > 0 {
             tracing::warn!(session = %self.session, hidden = merged.hidden, "the store holds keys that are no paths: they are not served");
-        }
-        for name in merged.unsure {
-            // One that fails is seen by the next listing.
-            let _ = Box::pin(self.probe(listed.dir, &name)).await;
         }
         Ok(Some(merged.changed))
     }
@@ -319,7 +345,24 @@ impl State {
         doomed.is_some_and(|(key, _)| key.starts_with(dir))
     }
 
-    fn merge(&mut self, listed: &Listed) -> Option<Merged> {
+    /// The keys of the directories of which `listed` gives the name alone and `looks` do not say
+    /// whether something is in them that this server did not remove.
+    fn unsure(&self, listed: &Listed, looks: &Looks) -> Vec<String> {
+        let keys = listed.page.directories.iter();
+        let keys = keys.filter(|key| {
+            let key = key.as_str();
+            is_servable(key)
+                && !self.is_newer(key, listed.turn)
+                && self.find(key).is_none()
+                && match looks.get(key) {
+                    Some((turn, _)) => self.is_touched_below(key, *turn),
+                    None => self.is_doomed_below(key) || self.is_touched_below(key, listed.turn),
+                }
+        });
+        keys.cloned().collect()
+    }
+
+    fn merge(&mut self, listed: &Listed, looks: &Looks) -> Option<Merged> {
         if self.key_of(listed.dir).as_ref() != Some(&listed.path) {
             return None;
         }
@@ -357,10 +400,15 @@ impl State {
             let (_, name) = split_key(key.trim_end_matches('/'));
             if !is_servable(key) {
                 merged.hidden += 1;
-            } else if self.is_newer(key, listed.turn) || self.find(key).is_some() {
-            } else if self.is_doomed_below(key) || self.is_touched_below(key, listed.turn) {
-                merged.unsure.push(name.to_owned());
+            } else if self.is_newer(key, listed.turn)
+                || self.find(key).is_some()
+                || looks
+                    .get(key)
+                    .is_some_and(|(_, page)| !self.keeps_one_of(page))
+            {
             } else {
+                // One of which it is still not told is taken to be there: its own listing, at its
+                // first use, takes it out where nothing is in it.
                 self.insert_dir(listed.dir, name, now);
                 merged.changed += 1;
                 thinned.insert(listed.dir);

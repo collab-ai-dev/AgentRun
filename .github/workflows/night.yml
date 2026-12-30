@@ -100,11 +100,12 @@ jobs:
           if-no-files-found: ignore
 
   models:
-    name: property tests, twenty times as deep
+    name: property tests, 5,120 cases each
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      # The default is 256. A property that names its own number of cases keeps it.
+      # The default is 256. This goes before the number that a property names for itself, which is
+      # as small as 48 where a case takes long.
       PROPTEST_CASES: "5120"
     steps:
       - uses: actions/checkout@v4

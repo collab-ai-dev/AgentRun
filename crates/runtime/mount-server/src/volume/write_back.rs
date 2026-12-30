@@ -191,9 +191,8 @@ impl Volume {
                 (all || doomed.retry.is_due(now)) && state.awaited(doomed.after).is_none()
             };
             // A marker that still says something of a directory stays until it was read.
-            let read = state.markers_read();
             let deletes = state.deletes.iter();
-            let deletes = deletes.filter(|(key, _)| !read.contains(key.as_str()));
+            let deletes = deletes.filter(|(key, _)| !state.markers.is_read_from(key));
             let deletes = deletes.filter(|(_, doomed)| due(doomed));
             deletes.map(|(key, _)| key.clone()).collect()
         });
@@ -738,8 +737,8 @@ impl Volume {
         let turn = state.markers.get(&key).map(|marker| marker.turn);
         match (&put, turn) {
             (Err(_), _) => {
-                if let Some(marker) = state.markers.get_mut(&key) {
-                    marker.retry.failed();
+                if let Some(retry) = state.markers.retry_mut(&key) {
+                    retry.failed();
                 }
             }
             // It went before its marker was stored.
@@ -770,26 +769,28 @@ impl Volume {
     }
 
     /// Stores the marker `key` with what this server knows of its directory; answers which turn
-    /// of it that was, `None` where the directory left the name before.
+    /// of it that was, `None` where the directory left the name before. What the object that it
+    /// replaces says of a directory that had the name before is read first, and in the journal.
     async fn put_marker_as_it_is(&self, store: &Store, key: &str) -> Result<Option<u64>> {
-        let dir = self.state.lock().find(key);
-        if let Some(id) = dir {
-            match self.look(id).await {
+        let (turn, metadata) = loop {
+            let unread = {
+                let mut state = self.state.lock();
+                let Some(turn) = state.markers.get(key).map(|marker| marker.turn) else {
+                    return Ok(None);
+                };
+                let Some(unread) = state.unread_before(key) else {
+                    self.record(&mut state)?;
+                    let dir = state.find(key).and_then(|id| state.nodes.get(&id));
+                    let stated = dir.filter(|_| state.keeps).map(Node::all_stated);
+                    let metadata = stated.map(|stated| stated.metadata(Kind::Dir));
+                    break (turn, metadata.unwrap_or_default());
+                };
+                unread
+            };
+            match self.look(unread).await {
                 Err(lack) if lack.status != Status::Stale => return Err(lack.error(key)),
                 _ => {}
             }
-        }
-        let (turn, metadata) = {
-            let state = self.state.lock();
-            let Some(marker) = state.markers.get(key) else {
-                return Ok(None);
-            };
-            let dir = state.find(key).and_then(|id| state.nodes.get(&id));
-            let stated = dir.filter(|_| state.keeps).map(|dir| {
-                let stated = dir.all_stated();
-                stated.metadata(Kind::Dir)
-            });
-            (marker.turn, stated.unwrap_or_default())
         };
         store.put_marker(key, &metadata).await?;
         Ok(Some(turn))

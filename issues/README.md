@@ -371,5 +371,5 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0280](feature/0280-a-rename-in-a-live-mount-sends-every-byte-again.md) | feature | A rename in a live mount sends every byte of the file to the store again | closed | p2 | none |
 | [0281](performance/0281-a-guests-first-file-calls-over-nfs-wait-on-wake-ups-and-cold-pages.md) | performance | A guest's first file calls over NFS wait on wake-ups and cold pages | open | p2 | none |
 | [0282](performance/0282-a-cut-of-two-disks-on-cloud-hypervisor-may-hold-a-guest-for-thirty-seconds.md) | performance | A cut of two disks on Cloud Hypervisor may hold a guest still for 30 s where one of its disk requests hangs | open | p3 | none |
-| [0283](bug/0283-a-live-mount-loses-sight-of-a-stored-file-after-a-rename-beside-it.md) | bug | A live mount loses sight of a stored file, or of a directory's mode, after a rename | open | p1 | none |
+| [0283](bug/0283-a-live-mount-loses-sight-of-a-stored-file-after-a-rename-beside-it.md) | bug | A live mount loses sight of a stored file, or of a directory's mode, after a rename | closed | p1 | none |
 | [0284](bug/0284-a-tenant-holds-one-sandbox-over-its-margin-in-two-seeds.md) | bug | A tenant holds one sandbox more than its limit and margin in two seeds of the simulated store workload | open | p3 | none |

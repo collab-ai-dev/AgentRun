@@ -251,15 +251,13 @@ async fn a_client_that_goes_through_a_directory_waits_for_few_looks() {
     let (entries, _) = volume.read_dir(ROOT, 2, FILES).await.unwrap();
     f.s3.take_log();
     f.s3.first_byte_ms.store(5, Ordering::SeqCst);
-    let began = std::time::Instant::now();
     for entry in &entries {
         volume.asked(entry.id).await.unwrap();
     }
-    let took = began.elapsed();
     let log = f.s3.take_log();
     assert_eq!(count(&log, "HEAD"), FILES);
-    // One after the other they take a second at least.
-    assert!(took.as_millis() < 700, "{took:?}");
+    let alone = f.s3.take_alone();
+    assert!(alone < FILES / 3, "{alone}");
 }
 
 #[tokio::test]
@@ -288,14 +286,13 @@ async fn a_client_that_goes_by_the_names_waits_for_few_looks() {
     let volume = f.open().await;
     f.s3.take_log();
     f.s3.first_byte_ms.store(5, Ordering::SeqCst);
-    let began = std::time::Instant::now();
     for file in 0..FILES {
         told(&volume, &format!("{file:03}")).await;
     }
-    let took = began.elapsed();
     settled(&volume).await;
     assert_eq!(count(&f.s3.take_log(), "HEAD"), FILES);
-    assert!(took.as_millis() < 1_000, "{took:?}");
+    let alone = f.s3.take_alone();
+    assert!(alone < FILES / 3, "{alone}");
 }
 
 /// A program that reads the small files of a directory, in the listing's order and by the names,
@@ -327,23 +324,18 @@ async fn a_client_that_reads_a_directory_waits_for_few_files() {
         let there = count(&f.s3.take_log(), "GET");
         assert!(there < FILES / 3, "{there}");
         f.s3.first_byte_ms.store(5, Ordering::SeqCst);
-        let began = std::time::Instant::now();
         for entry in &entries {
             let id = volume.find(ROOT, &entry.name).await.unwrap();
             let want: usize = entry.name.parse().unwrap();
             assert_eq!(read_all(&volume, id).await, want.to_string().as_bytes());
         }
-        let took = began.elapsed();
         settled(&volume).await;
         let log = f.s3.take_log();
         let fetched = there + count(&log, "GET");
         assert_eq!(fetched, FILES, "each file once, and not the large one");
         assert!(count(&log, "HEAD") <= 8, "{}", count(&log, "HEAD"));
-        // One after the other they take a second and a half at least.
-        assert!(
-            took.as_millis() < 1_000,
-            "{is_by_name} {has_looked} {took:?}"
-        );
+        let alone = f.s3.take_alone();
+        assert!(alone < FILES / 3, "{is_by_name} {has_looked} {alone}");
         volume.check();
     }
 }
@@ -364,7 +356,6 @@ async fn a_client_that_goes_through_a_tree_waits_for_few_looks() {
     let tree = path(&volume, "tree").unwrap();
     f.s3.take_log();
     f.s3.first_byte_ms.store(5, Ordering::SeqCst);
-    let began = std::time::Instant::now();
     let (mut files, mut waited) = (0, 0);
     let mut left = vec![tree];
     while let Some(dir) = left.pop() {
@@ -381,7 +372,6 @@ async fn a_client_that_goes_through_a_tree_waits_for_few_looks() {
             }
         }
     }
-    let took = began.elapsed();
     settled(&volume).await;
     assert_eq!(files, DIRS * 4 + 1);
     let log = f.s3.take_log();
@@ -391,8 +381,8 @@ async fn a_client_that_goes_through_a_tree_waits_for_few_looks() {
         "each once"
     );
     assert!(waited < 100, "{waited}");
-    // One after the other they take two seconds at least.
-    assert!(took.as_millis() < 1_000, "{took:?}");
+    let alone = f.s3.take_alone();
+    assert!(alone < DIRS, "{alone}");
     volume.check();
 }
 

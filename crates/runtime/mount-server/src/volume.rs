@@ -44,6 +44,7 @@ mod fetch;
 mod forget;
 mod listing;
 mod look;
+mod markers;
 mod refresh;
 mod room;
 mod state;
@@ -586,8 +587,8 @@ impl Volume {
             .for_each(|doomed| doomed.retry = Default::default());
         state
             .markers
-            .values_mut()
-            .for_each(|marker| marker.retry = Default::default());
+            .retries_mut()
+            .for_each(|retry| *retry = Default::default());
     }
 
     fn blob_path(&self, blob: u64) -> PathBuf {
@@ -1168,15 +1169,14 @@ impl Volume {
     ) -> Answer<u64> {
         self.writable()?;
         Volume::check_name(name)?;
-        self.know(dir, name).await?;
+        let known = self.know(dir, name).await?;
         let existing = {
             let mut state = self.state.lock();
-            let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
-            if !parent.is_dir() {
+            if !state.nodes.get(&dir).ok_or(Status::Stale)?.is_dir() {
                 return Err(Status::NotDir);
             }
-            match parent.children.get(name) {
-                Some(id) => *id,
+            match Volume::child_since(&state, dir, name, known)? {
+                Some(id) => id,
                 None => {
                     let mut set = SetAttributes::default();
                     let mut verifier = None;
@@ -1235,13 +1235,12 @@ impl Volume {
         if !self.keeps_attributes() {
             return Err(Status::Perm);
         }
-        self.know(dir, name).await?;
+        let known = self.know(dir, name).await?;
         let mut state = self.state.lock();
-        let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
-        if !parent.is_dir() {
+        if !state.nodes.get(&dir).ok_or(Status::Stale)?.is_dir() {
             return Err(Status::NotDir);
         }
-        if parent.children.contains_key(name) {
+        if Volume::child_since(&state, dir, name, known)?.is_some() {
             return Err(Status::Exist);
         }
         self.make(&mut state, dir, name, Some(target), (caller, &set))
@@ -1300,13 +1299,12 @@ impl Volume {
     ) -> Answer<u64> {
         self.writable()?;
         Volume::check_name(name)?;
-        self.know(dir, name).await?;
+        let known = self.know(dir, name).await?;
         let mut state = self.state.lock();
-        let parent = state.nodes.get(&dir).ok_or(Status::Stale)?;
-        if parent.kind != Kind::Dir {
+        if !state.nodes.get(&dir).ok_or(Status::Stale)?.is_dir() {
             return Err(Status::NotDir);
         }
-        if parent.children.contains_key(name) {
+        if Volume::child_since(&state, dir, name, known)?.is_some() {
             return Err(Status::Exist);
         }
         self.check_count(&state)?;
@@ -1318,7 +1316,6 @@ impl Volume {
         if let Some(node) = state.nodes.get_mut(&id) {
             node.apply_new(caller, &set);
         }
-        state.take_key(id);
         // Whatever marker the store has there says nothing of this directory.
         state.mark(id);
         state.touch_dir(dir, now);
@@ -1334,15 +1331,28 @@ impl Volume {
         }
     }
 
+    /// The node `name` in `dir`, which was there before the call waited for the store. Where it is
+    /// not any more it was removed or only forgotten: the client asks again, and is told which.
     fn child(state: &State, dir: u64, name: &str) -> Answer<u64> {
         let dir = state.nodes.get(&dir).ok_or(Status::Stale)?;
-        dir.children.get(name).copied().ok_or(Status::NoEnt)
+        dir.children.get(name).copied().ok_or(Status::Jukebox)
+    }
+
+    /// The node `name` in `dir`, or none, for a call that takes the name where it is free:
+    /// `known` is what [`Volume::know`] said of it. A name that was only forgotten since is not
+    /// free ([`Volume::child`]).
+    fn child_since(state: &State, dir: u64, name: &str, known: Option<u64>) -> Answer<Option<u64>> {
+        if known.is_some() {
+            return Volume::child(state, dir, name).map(Some);
+        }
+        let dir = state.nodes.get(&dir).ok_or(Status::Stale)?;
+        Ok(dir.children.get(name).copied())
     }
 
     /// Removes file `name` from `dir`.
     pub async fn remove(&self, dir: u64, name: &str) -> Answer<()> {
         self.writable()?;
-        self.know(dir, name).await?;
+        self.know(dir, name).await?.ok_or(Status::NoEnt)?;
         self.know_last(dir).await?;
         let mut state = self.state.lock();
         let id = Volume::child(&state, dir, name)?;
@@ -1398,9 +1408,9 @@ impl Volume {
             return Err(Status::Inval);
         }
         let id = self.know(from_dir, from).await?.ok_or(Status::NoEnt)?;
-        let replaced = self.know(to_dir, to).await?;
+        let known = self.know(to_dir, to).await?;
         if self.attributes(id)?.kind == Kind::Dir {
-            if let Some(replaced) = replaced.filter(|replaced| *replaced != id) {
+            if let Some(replaced) = known.filter(|known| *known != id) {
                 self.know_empty(replaced).await?;
             }
             self.list_below(id).await?;
@@ -1408,11 +1418,11 @@ impl Volume {
         self.know_last(from_dir).await?;
         let mut state = self.state.lock();
         let id = Volume::child(&state, from_dir, from)?;
-        let target_dir = state.nodes.get(&to_dir).ok_or(Status::Stale)?;
-        if target_dir.kind != Kind::Dir {
+        if !state.nodes.get(&to_dir).ok_or(Status::Stale)?.is_dir() {
             return Err(Status::NotDir);
         }
-        let replaced = target_dir.children.get(to).copied();
+        // What is there may be none that this can replace.
+        let replaced = Volume::child_since(&state, to_dir, to, known)?;
         let is_dir = state.nodes.get(&id).ok_or(Status::Stale)?.is_dir();
         if is_dir && state.is_within(to_dir, id) {
             return Err(Status::Inval);

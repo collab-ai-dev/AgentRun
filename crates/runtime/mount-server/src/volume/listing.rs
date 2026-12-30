@@ -56,7 +56,7 @@ const AHEAD_PAGES: u32 = 4;
 const AHEAD_KEYS: usize = 8_000;
 
 /// How often a call starts over where directories are renamed meanwhile.
-const TRIES: usize = 4;
+pub(super) const TRIES: usize = 4;
 
 /// What a volume knows of the entries of a directory.
 #[derive(Debug)]
@@ -209,6 +209,15 @@ struct Group {
 }
 
 impl State {
+    /// Whether `page` has a key to be served that stays in the store: one of a file that was
+    /// moved or removed is there until the write-back deletes it.
+    pub(super) fn keeps_one_of(&self, page: &Page) -> bool {
+        let stays = |object: &StoredObject| {
+            is_servable(&object.key) && !self.deletes.contains_key(&object.key)
+        };
+        page.objects.iter().any(stays)
+    }
+
     pub(super) fn list_of(&mut self, dir: u64) -> Option<&mut Listing> {
         self.nodes.get_mut(&dir)?.list.as_deref_mut()
     }
@@ -497,8 +506,9 @@ impl Volume {
         if !is_servable(&key) || !store.takes(&below) {
             return Ok(Some(None));
         }
-        let (file, page) = tokio::join!(store.head(&key), store.page(&below, false, None));
-        let (file, page) = file.and_then(|file| Ok((file, page?))).map_err(|error| {
+        let (file, page) = tokio::join!(store.head(&key), self.first_that_stays(&store, &below));
+        let found = file.and_then(|file| Ok((file, page?)));
+        let (file, (page, is_whole)) = found.map_err(|error| {
             tracing::warn!(session = %self.session, error = %error.chain(), "a look for a name in the store failed");
             Lack::of(&error).status
         })?;
@@ -515,10 +525,7 @@ impl Volume {
                 return Ok(None);
             }
             let file = file.filter(|_| !state.deletes.contains_key(&key));
-            let is_there = |object: &StoredObject| {
-                is_servable(&object.key) && !state.deletes.contains_key(&object.key)
-            };
-            let is_dir = page.objects.iter().any(is_there);
+            let is_dir = state.keeps_one_of(&page);
             let id = if let Some((object, metadata)) = file {
                 state.add_listed(&object);
                 let id = state.find(&key).ok_or(Status::Stale)?;
@@ -543,12 +550,29 @@ impl Volume {
             state.nodes.get(&id).map(|node| (id, node.is_dir()))
         };
         if let Some((id, true)) = id
-            && page.next.is_none()
+            && is_whole
         {
             let merged = self.merge(Listed::new(id, below, true, &running, page));
             merged.await.map_err(|error| Lack::of(&error).status)?;
         }
         Ok(Some(id.map(|(id, _)| id)))
+    }
+
+    /// The first page of what is below the key `below` that has a key which stays, or the last
+    /// one where every key waits to be deleted; and whether that is all there is.
+    pub(super) async fn first_that_stays(
+        &self,
+        store: &Store,
+        below: &str,
+    ) -> Result<(Page, bool)> {
+        let mut page = store.page(below, false, None).await?;
+        let is_whole = page.next.is_none();
+        while let Some(token) = page.next.take()
+            && !self.state.lock().keeps_one_of(&page)
+        {
+            page = store.page(below, false, Some(&token)).await?;
+        }
+        Ok((page, is_whole))
     }
 
     /// Has this server know whether directory `dir` is empty once an entry of it goes.

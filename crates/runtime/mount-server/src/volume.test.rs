@@ -2158,6 +2158,97 @@ async fn run_beside(all: Vec<Vec<Step>>, theirs: Vec<(u8, bool)>, page: usize, w
     }
 }
 
+/// The store lists `d/a` first, which waits to be deleted.
+#[tokio::test]
+async fn a_file_is_found_again_beside_one_that_was_moved_away() {
+    let steps = vec![
+        Step::Write(5, 0, vec![0]),
+        Step::Flush(true),
+        Step::Rename(4, 0),
+        Step::Forget,
+        Step::ReadAt(5, 0, 0),
+    ];
+    run(steps, SMALL, Looks::Nothing).await;
+}
+
+/// The same for a program that removes the file: the directory is empty then, and stays.
+#[tokio::test]
+async fn a_file_is_removed_beside_one_that_was_moved_away() {
+    let steps = vec![
+        Step::Write(5, 0, vec![0]),
+        Step::Flush(true),
+        Step::Rename(4, 0),
+        Step::Forget,
+        Step::Remove(5),
+    ];
+    run(steps, SMALL, Looks::Nothing).await;
+}
+
+/// The next server of a session finds a file by its handle where the store lists before it one
+/// that waits to be deleted.
+#[tokio::test]
+async fn a_handle_names_its_file_beside_one_that_was_moved_away() {
+    let steps = vec![
+        Step::Rename(4, 2),
+        Step::Rename(0, 5),
+        Step::State(2, 0),
+        Step::Flush(false),
+        Step::Restart,
+    ];
+    run(steps, SMALL, Looks::Nothing).await;
+}
+
+/// The marker of the directory that had the name before is to be deleted, and not the new one.
+#[tokio::test]
+async fn a_directory_that_took_the_name_of_another_keeps_its_mode() {
+    let steps = vec![
+        Step::Rename(0, 4),
+        Step::MakeDir(0),
+        Step::Rename(0, 2),
+        Step::Flush(false),
+        Step::Rename(3, 2),
+        Step::State(2, 0),
+    ];
+    run(steps, SMALL, Looks::Names).await;
+}
+
+/// The server forgot the mode of `b`, which moves away, and `d` takes the name: its marker is not
+/// stored over the one that says the mode.
+#[tokio::test]
+async fn a_directory_whose_name_another_took_keeps_its_mode() {
+    let steps = vec![
+        Step::MakeDir(1),
+        Step::State(3, 0),
+        Step::Flush(false),
+        Step::Forget,
+        Step::RemoveDir(4),
+        Step::Rename(1, 5),
+        Step::Rename(3, 1),
+    ];
+    run(steps, SMALL, Looks::Nothing).await;
+}
+
+/// Two directories that the server forgot swap their names: each marker is read before the other
+/// one is stored over it, also where the server dies between the two.
+#[tokio::test]
+async fn directories_that_swap_their_names_keep_their_modes() {
+    for ends in [vec![], vec![Step::Restart]] {
+        let mut steps = vec![
+            Step::MakeDir(1),
+            Step::State(1, 7),
+            Step::MakeDir(2),
+            Step::State(2, 9),
+            Step::Flush(true),
+            Step::Forget,
+            Step::Rename(1, 6),
+            Step::Rename(2, 1),
+            Step::Rename(6, 2),
+        ];
+        steps.extend(ends);
+        run(steps, SMALL, Looks::Nothing).await;
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
 
