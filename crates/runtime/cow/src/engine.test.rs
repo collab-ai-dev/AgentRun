@@ -683,6 +683,27 @@ fn a_rebase_switch_stands_on_the_files_the_names_give() {
 }
 
 #[test]
+fn a_rebase_never_stands_on_another_base() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut engine = fixture.open();
+    engine.write(0, &[1; B_LEN]).unwrap();
+    let child = fixture.child("drive-0.cow", "c1.d0.cow", "drive-0.1.cow", false);
+    engine.switch_to(&child).unwrap();
+    write_index(&fixture, &["c1.d0.cow"]);
+    // Another file of the same size took the base's name.
+    File::create(fixture.path("other"))
+        .unwrap()
+        .set_len(SIZE)
+        .unwrap();
+    fs::rename(fixture.path("other"), fixture.path("drive-0.base")).unwrap();
+    let child = fixture.child("drive-0.1.cow", "c2.d0.cow", "drive-0.2.cow", true);
+    let expected = read_all(&mut engine);
+    engine.switch_to(&child).unwrap();
+    assert_eq!(engine.depth(), 2);
+    assert_eq!(read_all(&mut engine), expected);
+}
+
+#[test]
 fn a_failed_payload_write_keeps_the_old_owner() {
     let fixture = Fixture::new(SIZE, |_| {});
     let mut engine = fixture.open();

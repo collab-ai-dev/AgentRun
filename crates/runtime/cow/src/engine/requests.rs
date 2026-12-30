@@ -948,7 +948,10 @@ impl CowEngine {
             }
             let job = &mut self.jobs.slots[usize::from(slot)];
             if job.changes() && self.image.holds() {
-                let hold = if job.is_partial() {
+                // A zero leaves its blocks owned as zero before its record and its punch are done:
+                // another queue's zero of them would find nothing left to do, and be answered
+                // while the first one can still fail.
+                let hold = if job.is_partial() || job.kind == Kind::Zero {
                     Hold::Alone
                 } else {
                     Hold::Shared

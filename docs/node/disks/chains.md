@@ -327,7 +327,8 @@ owners of the chain index beside the newest of them, which must name them by ino
 
 3. At a switch to a child without the rebase mark, the engine stands on the sealed writer and on each
 ancestor it read before, from a map in its own memory. An engine that cannot stand on the files the names give
-(no index, an index that names other files, a file it may not open) does the same and says nothing: the node
+(no index, an index that names other files, a file it may not open, another file under the base's name) does the same and
+says nothing: the node
 looks at the VMM's open files after the cut, counts such a cut
 (`agentrun_node_drive_rebases_missed_total`) and names the files the engine did not take. Each of them brings
 the chain nearer to the depth limit, and the folds free nothing while the VM runs.

@@ -31,9 +31,9 @@ const fn rep(byte: u8) -> u64 {
 /// How a change holds its blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hold {
-    /// Among whole-block changes: a write of whole blocks, an aligned zero.
+    /// Among whole-block changes: a write of whole blocks.
     Shared,
-    /// No other change of the blocks runs at once: a partial block, an unaligned zero.
+    /// No other change of the blocks runs at once: a partial block, a zero.
     Alone,
 }
 

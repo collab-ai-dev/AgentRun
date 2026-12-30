@@ -640,8 +640,15 @@ impl CowEngine {
                 old.size,
                 options.factory.as_ref(),
             )
-            .and_then(|below| below.over_sealed_writer(sealed.clone(), &generation.map))
             .ok()
+            // The guest's untouched blocks read the base: another file under its name is no base
+            // of this disk, whatever its size.
+            .filter(|below| below.has_base_of(&generation.below))
+            .and_then(|below| {
+                below
+                    .over_sealed_writer(sealed.clone(), &generation.map)
+                    .ok()
+            })
         } else {
             None
         };

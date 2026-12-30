@@ -156,8 +156,8 @@ for each engine: **at most 31 engines share one image**, and a node refuses to s
 
 | Change | Hold |
 |---|---|
-| A partial block, an unaligned zero | Alone: no other change of the blocks runs at once |
-| Whole blocks (write, aligned zero) | Shared among whole-block changes |
+| A partial block, a zero | Alone: no other change of the blocks runs at once. A zero owns its blocks before its record and its punch are done, so another queue's zero of them waits until they are |
+| A write of whole blocks | Shared among whole-block changes |
 | A read | None |
 
 A hold is taken whole or not at all: on a conflict the engine releases what it took. A change that

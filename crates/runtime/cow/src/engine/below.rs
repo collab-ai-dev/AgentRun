@@ -9,7 +9,7 @@
 //! it, holding only the pages those writers wrote.
 
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -176,9 +176,44 @@ pub(crate) struct Below {
     /// Newest first: the writers sealed by switches, then the index's files.
     layers: Vec<Arc<Layer>>,
     base: Arc<dyn FileIo>,
+    base_id: FileId,
+}
+
+/// A file by its filesystem and inode, or a block device by its number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileId {
+    filesystem: u64,
+    inode: u64,
+    device: u64,
+}
+
+impl FileId {
+    fn of(file: &File, path: &Path) -> Result<Self> {
+        let meta = file.metadata().context(PathIoSnafu {
+            op: "stat the base",
+            path,
+        })?;
+        Ok(if meta.file_type().is_block_device() {
+            FileId {
+                device: meta.rdev(),
+                ..FileId::default()
+            }
+        } else {
+            FileId {
+                filesystem: meta.dev(),
+                inode: meta.ino(),
+                device: 0,
+            }
+        })
+    }
 }
 
 impl Below {
+    /// Whether this chain and `other` end at the same base.
+    pub(crate) fn has_base_of(&self, other: &Below) -> bool {
+        self.base_id == other.base_id
+    }
+
     /// The sealed deltas, newest first.
     pub(crate) fn layers(&self) -> &[Arc<Layer>] {
         &self.layers
@@ -273,6 +308,7 @@ impl Below {
             index: self.index.clone(),
             layers,
             base: self.base.clone(),
+            base_id: self.base_id,
         })
     }
 }
@@ -358,7 +394,7 @@ pub(crate) fn attach_below(
         kind = header.parent_kind;
         name = header.parent_name;
     }
-    let base = open_base(dir, kind, &name, size, factory)?;
+    let (base, base_id) = open_base(dir, kind, &name, size, factory)?;
     let index = match layers.first() {
         None => None,
         Some(newest) => {
@@ -386,6 +422,7 @@ pub(crate) fn attach_below(
         index,
         layers,
         base,
+        base_id,
     })
 }
 
@@ -414,7 +451,7 @@ fn open_base(
     name: &str,
     size: u64,
     factory: &dyn IoFactory,
-) -> Result<Arc<dyn FileIo>> {
+) -> Result<(Arc<dyn FileIo>, FileId)> {
     let path = dir.join(name);
     match kind {
         ParentKind::RawFile => {
@@ -435,7 +472,8 @@ fn open_base(
                     reason: "the raw base is not exactly the disk's size",
                 }
             );
-            Ok(factory.wrap(file, FileRole::Base))
+            let id = FileId::of(&file, &path)?;
+            Ok((factory.wrap(file, FileRole::Base), id))
         }
         ParentKind::DeviceDescriptor => {
             let descriptor = read_descriptor(&path, factory)?;
@@ -458,7 +496,8 @@ fn open_base(
                     disk_sequence: descriptor.disk_sequence,
                 })
                 .context(BlockSnafu)?;
-            Ok(factory.wrap(device, FileRole::Base))
+            let id = FileId::of(&device, &device_path)?;
+            Ok((factory.wrap(device, FileRole::Base), id))
         }
         ParentKind::SealedDelta => FileSnafu {
             reason: "a sealed delta is not a base",

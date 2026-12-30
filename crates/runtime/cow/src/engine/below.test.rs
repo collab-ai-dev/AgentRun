@@ -43,6 +43,7 @@ fn empty() -> Below {
         index: None,
         layers: Vec::new(),
         base: base(),
+        base_id: FileId::default(),
     }
 }
 
@@ -181,6 +182,7 @@ fn the_index_owners_shift_under_the_sealed_writers() {
         index: Some(Arc::new(attach(&path))),
         layers: vec![layer("a"), layer("b")],
         base: base(),
+        base_id: FileId::default(),
     };
     assert_eq!(source(&below, 0), Source::Layer(0));
     assert_eq!(source(&below, 1), Source::Layer(1));
@@ -221,6 +223,7 @@ fn a_page_nothing_owns_is_one_run_and_others_end_where_the_owner_changes() {
         index: Some(Arc::new(attach(&path))),
         layers: vec![layer("a"), layer("b")],
         base: base(),
+        base_id: FileId::default(),
     };
     assert_eq!(
         runs(&below),

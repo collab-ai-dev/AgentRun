@@ -476,6 +476,33 @@ fn the_queues_of_a_drive_change_one_block_in_turn() {
     assert_eq!(disk, merged);
 }
 
+/// The first zero owns the blocks at once and fails as it punches; the second one, answered
+/// meanwhile, would leave the old bytes to a reopen.
+#[test]
+fn a_zero_waits_for_another_queue_s_zero_of_its_blocks() {
+    let (bench, mut first) = Bench::new();
+    first.write(0, &[7; 2 * B_LEN]).unwrap();
+    let mut second = first.attach().unwrap();
+    let _ = first.enqueue_zero(1, 0, 2 * B).unwrap();
+    first.dispatch();
+    let _ = second.enqueue_zero(2, 0, 2 * B).unwrap();
+    second.dispatch();
+    // The record is written, and the kernel holds the punch.
+    bench.hand.run(0, 0);
+    assert!(first.next_completion().is_none());
+    assert_eq!(bench.hand.taken(0), 1);
+    assert!(bench.hand.fire_timer(1));
+    assert!(second.next_completion().is_none());
+    assert_eq!(bench.hand.taken(1), 0);
+    bench.hand.answer(0, Err(io::Error::from_raw_os_error(5)));
+    first.next_completion().unwrap().result.unwrap_err();
+    assert!(bench.hand.fire_timer(1));
+    second.drain(Drain::Finish);
+    assert_eq!(ids(&mut second), [2]);
+    drop((first, second));
+    assert_eq!(reopened(&bench.fixture)[..2 * B_LEN], [0; 2 * B_LEN]);
+}
+
 #[test]
 fn a_reset_fails_what_waits_and_ends_what_runs() {
     let (mut bench, mut engine) = Bench::new();
