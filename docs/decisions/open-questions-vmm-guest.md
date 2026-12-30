@@ -218,7 +218,7 @@ takes the answer, while the same key after a restore runs the hook again
 - `drop_caches` writes `3`; `compact_memory` writes `1`; each step that blocks runs on a thread of its own and answers `timed_out`
   past its budget.
 - `fstrim` sweeps the writable, trimmable `/dev` filesystems once per device, excluding scratch drives, as one line of bytes from a
-  cursor, in ranges of 128 MiB (the VMM's discard cap). Outside a named round the least extent is 1 MiB.
+  cursor, in ranges of 128 MiB (the VMM's discard cap). Outside a named round the least extent is 64 KiB.
 - `stop_reclaim` turns off DAMON context 0 where one exists, else the `damon_reclaim` module where it is enabled, and answers
   `unsupported` where neither is there; a kdamond still running at the budget answers `failed`. It records the hold and the floor
   (the file pages at the stop).

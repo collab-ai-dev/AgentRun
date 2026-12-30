@@ -80,6 +80,7 @@ mod sweep;
 mod toolkit_flights;
 pub mod toolkits;
 mod touch;
+pub(crate) mod trim;
 pub(crate) mod unarchive;
 mod version_clones;
 pub mod version_imports;

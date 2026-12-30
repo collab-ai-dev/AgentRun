@@ -424,6 +424,7 @@ impl<D: Driver + 'static> Engine<D> {
         mutation: Mutation,
         artifact: ArtifactId,
     ) -> Result<()> {
+        crate::entry::trim::trim_before_capture(&self.core, sandbox, mutation.operation_id);
         self.snapshot_as(
             sandbox,
             SnapshotRequest {

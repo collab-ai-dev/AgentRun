@@ -94,11 +94,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<SnapshotOutcome> {
         self.core.check_alive()?;
         // The guest trims its disks before the lock: the capture holds none of what it deleted.
-        crate::entry::capture::trim_before_capture(
-            &self.core,
-            sandbox,
-            request.mutation.operation_id,
-        );
+        crate::entry::trim::trim_before_capture(&self.core, sandbox, request.mutation.operation_id);
         self.snapshot_as(sandbox, request, None, true, capture)
     }
 

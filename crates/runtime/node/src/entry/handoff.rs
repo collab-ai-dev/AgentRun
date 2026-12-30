@@ -417,6 +417,8 @@ impl<D: Driver + 'static> Engine<D> {
         handoff: Box<HandoffRecord>,
     ) -> Result<SandboxView> {
         let core = &self.core;
+        // The first round and all that follow it send none of what the guest deleted before.
+        crate::entry::trim::trim_before_capture(core, sandbox, mutation.operation_id);
         let _lock = core.lock(sandbox, crate::engine::Access::Mutate)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {

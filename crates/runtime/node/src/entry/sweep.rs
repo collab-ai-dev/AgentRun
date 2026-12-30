@@ -372,6 +372,13 @@ impl<D: Driver + 'static> Engine<D> {
             if core.attempts.running(&sandbox) {
                 continue;
             }
+            if self.expiry_pauses(&row, now) {
+                self.trim_before_own_pause(
+                    &row,
+                    OwnPauseCause::ExpiryPause,
+                    row.record.deadline_ms,
+                );
+            }
             let Some(_lock) = core.locks.try_acquire(sandbox) else {
                 continue;
             };
@@ -496,6 +503,7 @@ impl<D: Driver + 'static> Engine<D> {
                 if retry.next_at_ms > now {
                     continue;
                 }
+                self.trim_before_own_pause(&entry, retry.cause, retry.anchor);
                 let Some(_lock) = core.locks.try_acquire(sandbox) else {
                     continue;
                 };
@@ -531,6 +539,7 @@ impl<D: Driver + 'static> Engine<D> {
             {
                 continue;
             }
+            self.trim_before_own_pause(&entry, OwnPauseCause::AutoPause, quiet_since);
             let Some(_lock) = core.locks.try_acquire(sandbox) else {
                 continue;
             };
@@ -555,19 +564,52 @@ impl<D: Driver + 'static> Engine<D> {
         (paused, failures)
     }
 
+    /// Whether the sandbox of `row`, whose deadline passed, is to pause now, as far as can be seen
+    /// without its lock.
+    fn expiry_pauses(&self, row: &SandboxEntry, now: i64) -> bool {
+        let core = &self.core;
+        let (sandbox, deadline) = (row.sandbox_id, row.record.deadline_ms);
+        let retry = core.own_pauses.lock().get(&sandbox).copied();
+        row.state == NodeState::Running
+            && row.record.lifecycle.on_expiry == ExpiryAction::Pause
+            && !retry.is_some_and(|retry| retry.anchor == deadline && retry.next_at_ms > now)
+            && core.gate.state(&sandbox).is_none()
+            && !core.gate.in_inventory()
+            && core
+                .mounts
+                .capturable(sandbox, CaptureKind::ExpiryPause)
+                .is_ok()
+    }
+
+    /// Has the guest trim its disks for the node's own pause of `cause`, before its lock is taken.
+    fn trim_before_own_pause(&self, entry: &SandboxEntry, cause: OwnPauseCause, anchor: i64) {
+        let sandbox = entry.sandbox_id;
+        let (operation, _) = self.own_operation(sandbox, cause, anchor);
+        crate::entry::trim::trim_before_capture(&self.core, sandbox, operation);
+    }
+
+    /// The operation of the node's next pause of `sandbox` for `cause`, and which attempt it is.
+    fn own_operation(
+        &self,
+        sandbox: SandboxId,
+        cause: OwnPauseCause,
+        anchor: i64,
+    ) -> (OperationId, u32) {
+        let held = self.core.own_pauses.lock().get(&sandbox).copied();
+        let attempt = held
+            .filter(|retry| retry.cause == cause && retry.anchor == anchor)
+            .map_or(0, |retry| retry.attempt);
+        let operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
+        (operation, attempt)
+    }
+
     /// A node's own pause of a running row, under the caller's lock: a local pause under an
     /// operation derived from its cause, its anchor and its attempt. A failure that leaves the VM
     /// running is tried again after 10 s, doubling to 300 s, without end.
     fn own_pause(&self, entry: &Arc<SandboxEntry>, cause: OwnPauseCause, anchor: i64) -> OwnPause {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
-        let attempt = core
-            .own_pauses
-            .lock()
-            .get(&sandbox)
-            .filter(|retry| retry.cause == cause && retry.anchor == anchor)
-            .map_or(0, |retry| retry.attempt);
-        let operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
+        let (operation, attempt) = self.own_operation(sandbox, cause, anchor);
         let outcome = (|| -> Result<()> {
             // An expiry whose pause kind keeps the disks alone pauses them alone; it carries
             // the row's archive as a memory pause does.

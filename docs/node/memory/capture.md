@@ -24,10 +24,13 @@ before the guest stops, with a reason that names the setting to change.
 
 A pause, a fork source and a publication with memory do these steps:
 
-1. Have the guest trim its disks while it runs, with no sandbox lock held, within
-`reclaim.trim_budget_ms` (1000). Where the request sets `drop_page_cache: true`, have it drop its
-clean page cache, still with no lock held. For a pause, run the pre-pause reclaim steps; the stop
-of a handoff that took rounds runs none.
+1. Have the guest trim its disks while it runs, with no sandbox lock held, within `reclaim.trim_budget_ms` (1000).
+Every capture of a running guest asks for this, the node's own pauses, a move and a root-disk checkpoint too; one that
+comes while the guest trims for another takes that trim for its own. A trim that fails never fails its capture, and a
+repeated request asks for none. A template publication asks for a round: every free extent once, however small, in
+turns of that budget, for at most 60 s. Where the request sets `drop_page_cache: true`, have it drop its clean page
+cache, still with no lock held. For a pause, run the pre-pause reclaim steps; the stop of a handoff that took rounds
+runs none.
 
 2. Give back the memory rounds taken of the VM, so the capture holds every page written since its
 base; a handoff's held capture keeps them ([Rounds](#rounds)).

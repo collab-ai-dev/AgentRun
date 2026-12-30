@@ -145,7 +145,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         core.check_alive()?;
         // The guest trims its disks before the lock: the capture holds none of what it deleted.
-        crate::entry::capture::trim_before_capture(core, sandbox, request.mutation.operation_id);
+        crate::entry::trim::trim_before_capture(core, sandbox, request.mutation.operation_id);
         let _lock = core.lock(sandbox, Access::Mutate)?;
         let mutation = request.mutation;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {

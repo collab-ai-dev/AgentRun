@@ -208,8 +208,7 @@ version's identity, times of the guest's `/`); a host whose `mkfs.ext4` reads no
 **Reading taken**: the row is a `rootfs_cuts` row of kind `template_publish` in phase `guest_pending` (the backend and generation of the
 run); a start mends every such row after its inventory and before it asks its guests (a guest whose vCPUs are paused answers no settling
 ask): the vCPUs resume, the guest thaws, the row goes. The node's kill points are `TP1` (row written), `TP2` (frozen and paused), `TP3`
-(cut), `TP4` (row discharged, chain pinned) and `TP5` (uploaded). **Meanwhile**: maintenance does not mend a row between starts; the free
-extent sweep the page asks before the cut is not asked (the guest wire offers no trim of its own); a build sandbox carries no `build`
+(cut), `TP4` (row discharged, chain pinned) and `TP5` (uploaded). **Meanwhile**: maintenance does not mend a row between starts; a build sandbox carries no `build`
 role on its row and a start's inventory does not end one, the node ending it at once after its capture; `memory: source` is refused
 `unsupported_combination`.
 

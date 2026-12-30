@@ -867,6 +867,8 @@ pub struct EngineMetrics {
     pub capture_trims_unfinished_total: Counter,
     /// Captures' trims the guest did not answer.
     pub capture_trims_failed_total: Counter,
+    /// Captures that took the trim that ran already for their own.
+    pub capture_trims_joined_total: Counter,
     /// The disk's pressure: 0 normal, 1 elevated, 2 high, 3 critical.
     pub disk_pressure: Gauge,
     /// The disk's reading, in millionths used.

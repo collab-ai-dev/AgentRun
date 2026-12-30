@@ -28,8 +28,9 @@ use crate::mounts::{MountLine, parse_mountinfo};
 
 /// The bytes of a filesystem one trim call covers.
 pub const TRIM_RANGE: u64 = 128 << 20;
-/// The smallest free extent a trim outside a round discards.
-pub const TRIM_LARGE_EXTENT: u64 = 1 << 20;
+/// The smallest free extent a trim outside a round discards. What package managers and compilers
+/// leave behind is smaller than a MiB; a discard of less than this costs more than it gives back.
+pub const TRIM_LARGE_EXTENT: u64 = 64 << 10;
 /// How often a stop looks whether the reclaim's thread ended.
 const STOP_POLL: Duration = Duration::from_millis(1);
 

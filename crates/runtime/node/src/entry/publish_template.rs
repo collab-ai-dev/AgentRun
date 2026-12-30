@@ -431,6 +431,8 @@ impl<D: Driver + 'static> Engine<D> {
                 "a template publication on this node, which cannot build the version's writable disk: {error}"
             ))
         })?;
+        // Every sandbox of the version stands on this layer for as long as the version lives.
+        crate::entry::trim::trim_whole_before_capture(core, sandbox, operation);
         let cut = self.frozen_cut(sandbox, operation, &source)?;
         kp::kp_tp4(&operation);
         let layer = work.join("layer.tar");
