@@ -54,6 +54,11 @@ a seal, the end of a publication, an archive brought forward and the end of the 
 changes, at most 4 steps, so an answer leads to the next call with no pause. A restart names every archive once. The 60 s are
 a fallback: an archive that finds its publication ended at its own look counts as `archive_wakes_total{by="missed"}`.
 
+A step holds the sandbox's lock, but not over a call to the control store: a handoff's commit lasts as long as the target's
+import, and a kill does not wait for it. Once the answer is there the step takes the lock again and reads the rows again. An
+answer for an archive whose row changed, or whose sandbox ended meanwhile, changes nothing: it is treated as one that was lost,
+and the next step ends what is left of the archive.
+
 | Stage | Meaning | Next |
 |---|---|---|
 | `due` | Waiting for the archive delay | `publishing` at `next_at` |

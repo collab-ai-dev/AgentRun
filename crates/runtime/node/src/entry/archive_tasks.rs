@@ -158,7 +158,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// One claimed archive's turn, under its sandbox's lock.
+    /// One claimed archive's turn, under its sandbox's lock but for the calls it makes.
     fn step_one_archive(&self, sandbox: SandboxId) {
         let core = &self.core;
         let mut step = Step {
@@ -167,15 +167,11 @@ impl<D: Driver + 'static> Engine<D> {
             again: false,
             rest: Some(REST),
         };
-        let (went, driven) = {
-            let Some(_lock) = core.locks.acquire_within(sandbox, LOCK_WAIT) else {
-                return;
-            };
-            (
-                self.go_back_again(sandbox),
-                self.drive_archive(&sandbox, &mut ArchiveReport::default()),
-            )
+        let Some(lock) = core.locks.acquire_within(sandbox, LOCK_WAIT) else {
+            return;
         };
+        let went = self.go_back_again(sandbox);
+        let driven = self.drive_archive(&sandbox, lock, &mut ArchiveReport::default());
         let waits = went.is_err();
         self.went_back(sandbox, went);
         match driven {

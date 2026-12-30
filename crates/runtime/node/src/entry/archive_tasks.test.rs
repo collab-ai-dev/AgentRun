@@ -188,3 +188,76 @@ fn a_kill_ends_the_archive_under_way_at_once() {
     });
     background.stop();
 }
+
+/// A node whose commits hang until the sender it answers with is dropped, and the count of them.
+fn hanging_commits() -> (FakeNode, std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
+    let node = node();
+    let (release, hang) = std::sync::mpsc::channel::<()>();
+    let hang = Mutex::new(hang);
+    let hanging = Arc::new(AtomicUsize::new(0));
+    *node.archives.on_commit.lock() = Some(OnCommit(Arc::new({
+        let hanging = Arc::clone(&hanging);
+        move |_| {
+            hanging.fetch_add(1, Ordering::SeqCst);
+            let _ = hang.lock().recv_timeout(Duration::from_secs(10));
+        }
+    })));
+    (node, release, hanging)
+}
+
+#[test]
+fn a_kill_does_not_wait_for_a_commit_under_way_and_the_late_answer_changes_nothing() {
+    for moves in [false, true] {
+        let (node, release, hanging) = hanging_commits();
+        let id = node.create();
+        let engine = node.engine();
+        let background = engine.start_background().unwrap();
+        if moves {
+            engine.handoff_pause(id, mutation(), handoff()).unwrap();
+        } else {
+            engine.pause(id, archived()).unwrap();
+        }
+        until("the commit's call", Duration::from_secs(5), || {
+            hanging.load(Ordering::SeqCst) == 1
+        });
+        let began = Instant::now();
+        engine.kill(id, mutation()).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2), "moves: {moves}");
+        assert!(ended(&node, id) && !engine.holds_vm(&id));
+        let row = || format!("{:?}", engine.core.row_any(&id).unwrap());
+        let killed = row();
+        // The store committed; the control plane hears from the kill that it may have.
+        drop(release);
+        until("the archive's end", Duration::from_secs(5), || {
+            engine.archive_stage(&id).unwrap().is_none()
+        });
+        assert_eq!(row(), killed, "moves: {moves}");
+        assert_eq!(hanging.load(Ordering::SeqCst), 1);
+        background.stop();
+    }
+}
+
+#[test]
+fn a_guest_resumed_while_its_archive_commits_is_not_ended_by_the_late_answer() {
+    let (node, release, hanging) = hanging_commits();
+    let id = node.create();
+    let engine = node.engine();
+    let background = engine.start_background().unwrap();
+    engine.pause(id, archived()).unwrap();
+    until("the commit's call", Duration::from_secs(5), || {
+        hanging.load(Ordering::SeqCst) == 1
+    });
+    // The resume has the attempt abandoned, which the store answers first.
+    let abandoned = crate::subsystems::ArchiveAnswer::Abandoned;
+    node.archives.answers.lock().push(Some(abandoned));
+    let resumed = engine.resume(id, mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    drop(release);
+    let tasks = &engine.core.archive_tasks;
+    until("the end of the step", Duration::from_secs(5), || {
+        tasks.stepping().is_empty()
+    });
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    assert!(engine.archive_stage(&id).unwrap().is_none());
+    background.stop();
+}
