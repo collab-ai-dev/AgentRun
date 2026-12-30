@@ -1166,6 +1166,7 @@ fn template_spec(
             images,
             direct,
             transport,
+            served: std::collections::BTreeMap::new(),
         }),
         data_disks: Vec::new(),
         filesystems: Vec::new(),

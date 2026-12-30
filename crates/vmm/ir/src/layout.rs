@@ -162,10 +162,11 @@ impl DeviceLayout {
         let mut pmem = Vec::new();
         if let Some(overlay) = &spec.overlay {
             for (position, image) in overlay.images.iter().enumerate() {
+                let path = overlay.opened(position).unwrap_or(&image.path);
                 match overlay.transport {
                     OverlayTransport::Block => push(
                         DriveRole::OverlayImage { position },
-                        &image.path,
+                        path,
                         image.size_bytes,
                         true,
                         BlockSize::B4096,
@@ -173,7 +174,7 @@ impl DeviceLayout {
                     OverlayTransport::Pmem => pmem.push(PmemSlot {
                         index: pmem.len(),
                         role: PmemRole::OverlayImage { position },
-                        path: image.path.clone(),
+                        path: path.clone(),
                         size_bytes: image.size_bytes,
                     }),
                 }

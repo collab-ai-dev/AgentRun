@@ -2021,8 +2021,10 @@ impl LocalAssembly {
         Ok((spec, image_nodes))
     }
 
-    /// Points each image `images` places in `spec` at an alias in `vm` of the device node that
-    /// serves it, in the order of `nodes`; the VMM's driver makes each alias a node of its device.
+    /// Has the run of `vm` open each image `images` places in `spec` through an alias in `vm` of
+    /// the device node that serves it, in the order of `nodes`; the VMM's driver makes each alias
+    /// a node of its device. The image keeps its name in the decoded store, by which a run of the
+    /// next checkpoint finds it once this run and its devices are gone.
     fn map_served_images(
         &self,
         vm: &VmDir,
@@ -2040,16 +2042,14 @@ impl LocalAssembly {
                     location: snafu::location!(),
                 })
             })?;
-            if let Some(file) = overlay.images.get_mut(*index) {
-                file.path = path;
-            }
+            overlay.served.insert(*index, path);
         }
         Ok(())
     }
 
     /// Has the recorder run of `sandbox` at `generation` map `images` from recording devices of
-    /// one root backing of their own: each image's path in `spec` becomes an alias in `vm` of its
-    /// device's node, which the VMM's driver makes a node of the device. A backing that does not
+    /// one root backing of their own, each through an alias in `vm` of its device's node, which
+    /// the VMM's driver makes a node of the device. A backing that does not
     /// open leaves every image on its file, and the recording records none of them.
     fn map_recording_images(
         &self,
@@ -2074,11 +2074,14 @@ impl LocalAssembly {
             }
         };
         for (image, node) in images.iter().zip(&nodes) {
-            let pointed = alias_image(vm, image.index, node);
-            match (pointed, overlay.images.get_mut(image.index)) {
-                (Ok(path), Some(file)) => file.path = path,
-                (Ok(_), None) => {}
-                (Err(reason), _) => {
+            if image.index >= overlay.images.len() {
+                continue;
+            }
+            match alias_image(vm, image.index, node) {
+                Ok(path) => {
+                    overlay.served.insert(image.index, path);
+                }
+                Err(reason) => {
                     tracing::warn!(%sandbox, image = image.index, %reason, "a recorder maps an image's file: its reads are not recorded");
                 }
             }

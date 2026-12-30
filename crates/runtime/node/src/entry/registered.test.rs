@@ -463,6 +463,7 @@ fn a_restore_reads_each_overlay_image_from_this_node_s_decoded_store() {
         ],
         direct: Vec::new(),
         transport: agentrun_vmm_ir::OverlayTransport::Block,
+        served: std::collections::BTreeMap::new(),
     });
     let left = localize_overlay(overlay.as_mut(), &[own.path().to_path_buf()]);
     assert_eq!(left, [1]);
@@ -493,20 +494,27 @@ fn localize_overlay_reports_an_image_it_cannot_find_here() {
             image("/var/lib/source/system/decoded/sha256-11.img"),
             // In no data directory's decoded store: another node's file.
             image("/var/lib/source/system/decoded/sha256-22.img"),
-            // A device that serves the image, aliased in the run's directory: this node's.
-            image(alias.to_str().unwrap()),
+            // Another node's file as well, which this run opens through the device that serves
+            // it.
+            image("/var/lib/source/system/decoded/sha256-44.img"),
             // An image a template names outside any decoded store stays as it was.
             image("/srv/templates/lower-0.erofs"),
             image("/var/lib/source/system/decoded/sha256-33.img"),
         ],
         direct: Vec::new(),
         transport: agentrun_vmm_ir::OverlayTransport::Pmem,
+        served: [(2, agentrun_vmm_ir::HostPath::from_path(&alias).unwrap())].into(),
     });
     let dirs = [own.path().to_path_buf(), second.path().to_path_buf()];
     assert_eq!(localize_overlay(overlay.as_mut(), &dirs), [1, 4]);
-    let images = overlay.unwrap().images;
+    let overlay = overlay.unwrap();
+    assert_eq!(overlay.opened(2).unwrap().as_path(), alias);
+    let images = overlay.images;
     assert_eq!(images[0].path.as_path(), decoded.join("sha256-11.img"));
-    assert_eq!(images[2].path.as_path(), alias);
+    assert_eq!(
+        images[2].path.as_str(),
+        "/var/lib/source/system/decoded/sha256-44.img"
+    );
     assert_eq!(images[3].path.as_str(), "/srv/templates/lower-0.erofs");
     assert!(localize_overlay(None, &dirs).is_empty());
 }

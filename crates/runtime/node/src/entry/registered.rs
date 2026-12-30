@@ -385,9 +385,8 @@ pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> Pat
 /// its home, which may be any of them.
 ///
 /// Answers the index of each image left in another node's decoded store: a file this node's VMM
-/// is not let read. An image under one of `dirs` (a device that serves it, aliased in the run's
-/// directory) is this node's, and one a template names outside any decoded store is left as
-/// named, as before.
+/// is not let read. An image that this run opens through the device that serves it needs no file
+/// here, and one a template names outside any decoded store is left as named.
 pub(crate) fn localize_overlay(
     overlay: Option<&mut OverlayStack>,
     dirs: &[std::path::PathBuf],
@@ -397,6 +396,9 @@ pub(crate) fn localize_overlay(
     };
     let mut left = Vec::new();
     for (index, image) in overlay.images.iter_mut().enumerate() {
+        if overlay.served.contains_key(&index) {
+            continue;
+        }
         let path = image.path.as_path();
         crate::entry::image_uses::uses(path);
         if path.is_file() && dirs.iter().any(|dir| path.starts_with(dir.join("decoded"))) {
@@ -574,6 +576,7 @@ impl<D: Driver + 'static> Engine<D> {
                     images,
                     direct: direct.clone(),
                     transport: image_transport(&core.settings),
+                    served: std::collections::BTreeMap::new(),
                 };
                 (runtime, RootLayout::OverlayUpper, Some(overlay), kernel)
             }

@@ -68,6 +68,7 @@ fn overlay_of(
             .collect(),
         direct: Vec::new(),
         transport,
+        served: std::collections::BTreeMap::new(),
     }
 }
 

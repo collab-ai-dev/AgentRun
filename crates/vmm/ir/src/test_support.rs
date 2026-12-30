@@ -54,6 +54,7 @@ pub fn linux_spec(dir: &str) -> Result<VmSpec> {
             ],
             direct: Vec::new(),
             transport: OverlayTransport::Block,
+            served: std::collections::BTreeMap::new(),
         }),
         data_disks: Vec::new(),
         filesystems: Vec::new(),

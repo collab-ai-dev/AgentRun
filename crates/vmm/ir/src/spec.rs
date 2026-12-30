@@ -5,7 +5,7 @@
 //! and its serde goes through that check, so a description read from an owner manifest is as
 //! valid as one the node built.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use agentrun_artifact_format::{AgentVersion, MAX_OVERLAY_LAYERS, check_direct};
@@ -200,6 +200,20 @@ pub struct OverlayStack {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct: Vec<String>,
     pub transport: OverlayTransport,
+    /// Where this run opens an image that a device serves, by the image's place in `images`: a
+    /// name in the run's own directory, which goes with the run. The image keeps the path that
+    /// the node's store holds it under, which a later run looks for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub served: BTreeMap<usize, HostPath>,
+}
+
+impl OverlayStack {
+    /// Where this run opens the image at `place`: the device that serves it, else its file.
+    pub fn opened(&self, place: usize) -> Option<&HostPath> {
+        self.served
+            .get(&place)
+            .or_else(|| self.images.get(place).map(|image| &image.path))
+    }
 }
 
 /// A data disk, attached after the overlay images in spec order.
@@ -494,6 +508,16 @@ impl VmDescription {
         Ok(VmDescription(spec))
     }
 
+    /// The VM as a later run takes it: no image is opened where this run opened it, for that
+    /// name ends with this run.
+    #[must_use]
+    pub fn for_next_run(mut self) -> Self {
+        if let Some(overlay) = self.0.overlay.as_mut() {
+            overlay.served.clear();
+        }
+        self
+    }
+
     /// The device layout every reader of the drives follows.
     pub fn layout(&self) -> DeviceLayout {
         DeviceLayout::of(self)
@@ -627,6 +651,12 @@ fn check_overlay(overlay: &OverlayStack) -> Result<()> {
     for image in &overlay.images {
         check_image("an overlay image", image, 4096)?;
     }
+    if let Some(place) = (overlay.served.keys()).find(|place| **place >= overlay.images.len()) {
+        return invalid(
+            "the overlay stack",
+            format!("a device serves image {place}, which the stack does not have"),
+        );
+    }
     check_direct(&overlay.direct).context(FormatSnafu {
         what: "the direct subtrees",
     })
@@ -665,6 +695,7 @@ fn check_paths(spec: &VmSpec) -> Result<()> {
     }
     if let Some(overlay) = &spec.overlay {
         paths.extend(overlay.images.iter().map(|image| &image.path));
+        paths.extend(overlay.served.values());
     }
     paths.extend(
         (spec.data_disks.iter())

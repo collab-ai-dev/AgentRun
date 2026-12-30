@@ -193,6 +193,11 @@ The VMM sizes a pmem backing by seeking to its end, so a block device serves as 
 `remote_read.guest_read_deadline_secs`, ends the VM; a pause waits up to that deadline. A node that
 holds neither the decode nor the objects reads them through the device.
 
+Where a run opens such a device is the run's alone: the VM's description keeps each image by its content and its name in
+the decoded store, and beside it the alias in the run's directory. A checkpoint of the run is read without the aliases, so
+a resume, a fork or a move of a guest that was first restored over served images finds each image like any other: its file
+where the node has decoded it by then, else a device of the new run's own.
+
 A startup build whose guest maps its images directly boots them as pmem devices or fails: over the
 serving devices where its VMM maps a served device as pmem, otherwise over the images it fills and
 decodes first ([control-plane/templates.md](../../control-plane/templates.md)). No build serves a lower as

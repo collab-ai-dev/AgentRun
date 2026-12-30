@@ -1830,12 +1830,12 @@ fn a_recorder_maps_its_recorded_images_through_aliases_of_their_devices() {
     let overlay = laid.spec.overlay.as_ref().unwrap();
     // The recorded image maps through an alias of its device; the other keeps its file.
     let alias = run.join("image-1.device");
-    assert_eq!(overlay.images[1].path.as_path(), alias);
+    assert_eq!(overlay.opened(1).unwrap().as_path(), alias);
     assert_eq!(
         fs::read_link(&alias).unwrap(),
         devices.join("ublkb1-lower0")
     );
-    assert_eq!(overlay.images[0].path.as_path(), files[0]);
+    assert_eq!(overlay.opened(0).unwrap().as_path(), files[0]);
     // One root backing of the images alone, each a recording device over its decoded file.
     let root = backings.roots.lock()[0].clone();
     assert!(root.manifest.is_empty());
@@ -2021,12 +2021,14 @@ fn a_restore_maps_each_image_it_has_not_decoded_from_the_device_that_serves_it()
     // The image not decoded here maps through an alias of its served device; the other keeps
     // its decoded file.
     let alias = run.join("image-1.device");
-    assert_eq!(overlay.images[1].path.as_path(), alias);
+    assert_eq!(overlay.opened(1).unwrap().as_path(), alias);
     assert_eq!(
         fs::read_link(&alias).unwrap(),
         devices.join("ublkb1-lower0")
     );
-    assert_eq!(overlay.images[0].path.as_path(), decoded[0]);
+    assert_eq!(overlay.opened(0).unwrap().as_path(), decoded[0]);
+    // It keeps its name in the decoded store.
+    assert_eq!(overlay.images[1].path.as_path(), decoded[1]);
     // One root backing of the images alone, a shared image's device that plays back the
     // checkpoint's record.
     let root = backings.roots.lock()[0].clone();
@@ -2084,11 +2086,59 @@ fn a_restore_maps_each_image_it_has_not_decoded_from_the_device_that_serves_it()
         )
         .unwrap();
     let overlay = laid.spec.overlay.as_ref().unwrap();
-    assert_eq!(overlay.images[1].path.as_path(), decoded[1]);
+    assert_eq!(overlay.opened(1).unwrap().as_path(), decoded[1]);
     assert_eq!(backings.roots.lock().len(), 1);
     fixture
         .assembly
         .unwind(sandbox, ExecutionGeneration(4))
+        .unwrap();
+
+    // A run that opened its image through a device is captured, and its directory goes with it.
+    // The next run finds the image by its name in the store: from a device of its own while the
+    // node has not decoded it, and from the file once it has.
+    let restore = |generation: u64, dir: &Path, saved: &VmDescription| {
+        let planned = crate::flat::PlannedMemory::default();
+        let laid = fixture.assembly.lay_out_restore(
+            sandbox,
+            ExecutionGeneration(generation),
+            dir,
+            saved,
+            None,
+            planned,
+        );
+        laid.unwrap().spec
+    };
+    let device_of = |generation: u64| {
+        let run = fixture
+            .assembly
+            .run_dir(sandbox, ExecutionGeneration(generation));
+        run.join("image-1.device")
+    };
+    let opened = |spec: &VmSpec| {
+        let overlay = spec.overlay.as_ref().unwrap();
+        overlay.opened(1).unwrap().as_path().to_path_buf()
+    };
+    fs::remove_file(&decoded[1]).unwrap();
+    let served = restore(5, &capture.dir, &saved);
+    assert_eq!(opened(&served), device_of(5));
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(5), backend(5));
+    let next = fixture.capture("cp-of-a-served-run", &served, CaptureForm::Ends);
+    fixture.assembly.seal(sandbox, &next).unwrap();
+    fixture.assembly.release(sandbox, backend(5)).unwrap();
+    assert!(fs::symlink_metadata(device_of(5)).is_err());
+    let next_saved = next.description.clone().for_next_run();
+    assert_eq!(opened(&restore(6, &next.dir, &next_saved)), device_of(6));
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(6))
+        .unwrap();
+    fs::write(&decoded[1], b"decoded").unwrap();
+    assert_eq!(opened(&restore(7, &next.dir, &next_saved)), decoded[1]);
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(7))
         .unwrap();
 }
 
