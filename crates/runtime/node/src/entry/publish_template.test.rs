@@ -32,6 +32,8 @@ struct Tools {
     change: Vec<u8>,
     stored: Mutex<Vec<String>>,
     plans: Mutex<Vec<LayerPlan>>,
+    /// The inode of the base that each encode read.
+    bases: Mutex<Vec<u64>>,
 }
 
 impl Tools {
@@ -42,6 +44,7 @@ impl Tools {
             change,
             stored: Mutex::new(Vec::new()),
             plans: Mutex::new(Vec::new()),
+            bases: Mutex::new(Vec::new()),
         }
     }
 }
@@ -61,7 +64,8 @@ impl PublishTools for Tools {
                 .join(plan.disk.head.as_ref().unwrap())
                 .is_file()
         );
-        assert!(plan.disk.base.exists());
+        let base = fs::metadata(&plan.disk.base).unwrap();
+        self.bases.lock().push(base.ino());
         self.plans.lock().push(plan.clone());
         fs::write(out, &self.change).unwrap();
         fs::write(
@@ -702,8 +706,8 @@ fn a_real_ext4_disk_publishes_through_the_encoder() {
 }
 
 /// Publishes the next version from a sandbox whose root the remote process serves from a
-/// device; answers the base the encode read the cut over.
-fn publish_served(node: &FakeNode, id: SandboxId) -> PathBuf {
+/// device; answers the base the encode read the cut over, and its inode.
+fn publish_served(node: &FakeNode, id: SandboxId) -> (PathBuf, u64) {
     let order = order(node, id);
     let tools = Tools::new(&node.dir.path().join("origin"), change());
     node.engine().publish_template(&order, &tools).unwrap();
@@ -711,14 +715,14 @@ fn publish_served(node: &FakeNode, id: SandboxId) -> PathBuf {
     assert_eq!(cut_rows(node), 0, "the row is discharged");
     assert_eq!(pins(node), 0, "the pin goes with the publication");
     let plans = tools.plans.lock();
-    plans[0].disk.base.clone()
+    (plans[0].disk.base.clone(), tools.bases.lock()[0])
 }
 
 #[test]
 fn a_publication_of_a_root_served_from_a_device_reads_the_device_through_its_pin() {
     let node = FakeNode::served();
     let (id, drive, _) = node.restore_served_root();
-    let base = publish_served(&node, id);
+    let (base, _) = publish_served(&node, id);
     // No realization of the device's chain is on the node: the encode read the device, kept
     // under its alias in the pin.
     assert_eq!(
@@ -745,16 +749,15 @@ fn a_publication_of_a_root_served_from_a_device_reads_its_decoded_realization() 
     .size;
     fs::create_dir_all(decoded.parent().unwrap()).unwrap();
     fs::File::create(&decoded).unwrap().set_len(size).unwrap();
-    let base = publish_served(&node, id);
-    // The decoded store holds the chain the device serves: the encode read that file,
-    // retained as the cut's base.
+    let (base, read) = publish_served(&node, id);
+    // The decoded store holds the chain the device serves: the encode read that file, which the
+    // pin retained as the cut's base.
     assert_eq!(base.file_name().unwrap().to_string_lossy(), descriptor);
-    let inode = fs::metadata(&decoded).unwrap().ino();
-    let retained = fs::read_dir(node.settings.data_dir.join("retained-bases"))
-        .unwrap()
-        .flatten()
-        .any(|entry| entry.metadata().unwrap().ino() == inode);
-    assert!(retained, "the realization is retained as a file base");
+    let decoded = fs::metadata(&decoded).unwrap();
+    assert_eq!(read, decoded.ino());
+    assert_eq!(decoded.nlink(), 1, "the retained base goes with the pin");
+    let retained = fs::read_dir(node.settings.data_dir.join("retained-bases")).unwrap();
+    assert_eq!(retained.count(), 0);
 }
 
 /// Tools of a host whose disk builder is not proven.

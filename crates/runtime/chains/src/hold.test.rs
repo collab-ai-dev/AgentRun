@@ -72,36 +72,45 @@ fn a_pin_retains_its_chain_and_its_file_base() {
         retained.starts_with(std::fs::canonicalize(node.data.retained_bases().unwrap()).unwrap())
     );
     assert_eq!(std::fs::read(&retained).unwrap(), node.base_image());
-    // A second pin of the same base shares the retained link.
+    // A second pin of the same base has a link of its own, which outlives the first.
     let other = Pin::create(&node.root, "cut-2").unwrap();
     assert_eq!(
         other
             .retain_base(&node.data, &node.base, "drive-0.base")
             .unwrap(),
-        LinkOutcome::Existing
-    );
-    // A base whose time changed (another file in the same inode) is never taken for the
-    // retained one.
-    let file = std::fs::File::options()
-        .write(true)
-        .open(&node.base)
-        .unwrap();
-    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
-        .unwrap();
-    let third = Pin::create(&node.root, "cut-3").unwrap();
-    assert_eq!(
-        third
-            .retain_base(&node.data, &node.base, "drive-0.base")
-            .unwrap(),
         LinkOutcome::Linked
     );
-    assert_ne!(
-        std::fs::canonicalize(third.dir().join("drive-0.base")).unwrap(),
-        retained
-    );
+    let links = || std::fs::metadata(&node.base).unwrap().nlink();
+    assert_eq!(links(), 3);
     pin.release().unwrap();
+    assert!(!retained.exists());
+    assert_eq!(links(), 2);
+    let kept = std::fs::read(other.dir().join("drive-0.base")).unwrap();
+    assert_eq!(kept, node.base_image());
     other.release().unwrap();
-    third.release().unwrap();
+    assert_eq!(links(), 1, "no base outlives its pin");
+    let left = std::fs::read_dir(node.data.retained_bases().unwrap()).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+#[test]
+fn a_released_pin_leaves_what_it_does_not_own() {
+    let node = node(8);
+    let pin = Pin::create(&node.root, "cut-1").unwrap();
+    // A served device's node, and a base that another pin retains.
+    let device = node.run.join("device");
+    std::fs::write(&device, b"device").unwrap();
+    std::os::unix::fs::symlink(&device, pin.dir().join("drive-0.device")).unwrap();
+    let other = Pin::create(&node.root, "cut-2").unwrap();
+    other
+        .retain_base(&node.data, &node.base, "drive-0.base")
+        .unwrap();
+    let theirs = std::fs::read_link(other.dir().join("drive-0.base")).unwrap();
+    std::os::unix::fs::symlink(&theirs, pin.dir().join("drive-0.base")).unwrap();
+    let dir = pin.dir().to_path_buf();
+    pin.release().unwrap();
+    assert!(!dir.exists());
+    assert!(device.exists() && theirs.exists());
 }
 
 #[test]

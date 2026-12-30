@@ -3,7 +3,6 @@
 //! and the filesystem frees it with its last link.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind};
@@ -19,7 +18,9 @@ use crate::names::{
     VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, index_name, temporary_name,
     writer_name,
 };
-use crate::root::{DataDirectory, DeltaRoot, VmDir, link_once, remove_tree, rename};
+use crate::root::{
+    DataDirectory, DeltaRoot, RETAINED, VmDir, create_dir, link_once, remove_tree, rename,
+};
 use crate::writer::{Writer, WriterOptions};
 
 /// The sealed deltas that a capture's folds leave in a hold (`local_cow.hold_most`).
@@ -144,9 +145,9 @@ impl Hold {
 }
 
 /// A pin: the chain of one cut, which a publication reads while the cut's VM may end. A file
-/// base is kept by a hard link in `retained-bases/` of the VM's data directory, or across disks
-/// a copy, which the pin reaches by a symlink; a served device's by a link of its descriptor.
-/// A pin never changes.
+/// base is kept by a hard link in the pin's own directory of `retained-bases/` of a data
+/// directory, or across disks a copy, which the pin reaches by a symlink and which goes with
+/// it; a served device's by a link of its descriptor. A pin never changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
     dir: PathBuf,
@@ -178,10 +179,9 @@ impl Pin {
         DiskChain::from_head(&self.dir, head)
     }
 
-    /// Retains the file base `base` for the pin: a hard link in `retained-bases/` of `data`
-    /// named by the base's device, inode, length and modification time (or across disks a copy,
-    /// counted), which the pin reaches by the symlink `name`. The length and the time keep a
-    /// copy of a base that went from being taken for a later file that reuses its inode.
+    /// Retains the file base `base` for the pin: a hard link `retained-bases/<pin>/<name>` of
+    /// `data` (or across disks a copy, counted), which the pin reaches by the symlink `name`.
+    /// The symlink comes first, so a stop between the two leaves nothing that no pin names.
     pub fn retain_base(
         &self,
         data: &DataDirectory,
@@ -189,25 +189,17 @@ impl Pin {
         name: &str,
     ) -> Result<LinkOutcome> {
         check_name(name)?;
-        let meta = fs::metadata(base).context(IoSnafu {
-            op: "stat the base",
-            path: base,
-        })?;
-        let retained = data.retained_bases()?.join(format!(
-            "base-{}-{}-{}-{}.{:09}",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec()
-        ));
-        let outcome = link_or_copy(base, &retained)?;
+        let own = data
+            .retained_bases()?
+            .join(self.dir.file_name().unwrap_or_default());
+        let retained = own.join(name);
         let link = self.dir.join(name);
         std::os::unix::fs::symlink(&retained, &link).context(IoSnafu {
             op: "name a retained base",
             path: &link,
         })?;
-        Ok(outcome)
+        create_dir(&own, 0o700)?;
+        link_or_copy(base, &retained)
     }
 
     /// Keeps the served device a chain in `from` stands on for the pin: a link of its
@@ -252,10 +244,40 @@ impl Pin {
         Ok(kept)
     }
 
-    /// Removes the pin.
+    /// Removes the pin and the bases it retains.
     pub fn release(self) -> Result<()> {
-        remove_tree(&self.dir)
+        remove_pin(&self.dir)
     }
+}
+
+/// Removes the pin at `dir`: first the directory of `retained-bases/` that is the pin's own,
+/// which one of its symlinks names, then the pin. What another symlink of it leads to, a served
+/// device's node, is not the pin's and stays.
+pub(crate) fn remove_pin(dir: &Path) -> Result<()> {
+    let list = |path: &Path| IoSnafu {
+        op: "read a pin",
+        path: path.to_path_buf(),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context(list(dir)),
+    };
+    for entry in entries {
+        let entry = entry.context(list(dir))?;
+        if !entry.file_type().context(list(dir))?.is_symlink() {
+            continue;
+        }
+        let target = fs::read_link(entry.path()).context(list(&entry.path()))?;
+        let own = target.parent().filter(|own| {
+            let store = own.parent().and_then(Path::file_name);
+            own.file_name() == dir.file_name() && store.is_some_and(|store| store == RETAINED)
+        });
+        if let Some(own) = own {
+            remove_tree(own)?;
+        }
+    }
+    remove_tree(dir)
 }
 
 /// Lays out a start of drive `drive` from the chain `head` heads in `hold`, the hold of a

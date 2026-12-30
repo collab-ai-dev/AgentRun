@@ -23,6 +23,9 @@ use snafu::ResultExt;
 use crate::error::{IoSnafu, LinkLimitSnafu, Result, is_errno};
 use crate::names::{check_name, temporary_name};
 
+/// The directory of a data directory that holds the file bases pins retain.
+pub(crate) const RETAINED: &str = "retained-bases";
+
 /// One data directory of the node: a shard on one disk, with its delta root `deltas/` and the
 /// file bases pins retain, `retained-bases/`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -51,7 +54,7 @@ impl DataDirectory {
 
     /// The directory of the file bases pins retain, created if absent.
     pub fn retained_bases(&self) -> Result<PathBuf> {
-        let path = self.path.join("retained-bases");
+        let path = self.path.join(RETAINED);
         create_dir(&path, 0o700)?;
         Ok(path)
     }

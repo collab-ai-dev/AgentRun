@@ -37,7 +37,7 @@ delta root ([roots.md](roots.md#data-directories)):
 | `merging/` | A fold while it is written, and the directory in which the resume of an archive stages its import |
 | `versions/<sandbox>/` | The store of one sandbox's disk versions: links of the sealed deltas its versions stand on, and their records ([versions.md](versions.md#the-version-store)) |
 | `imports/<import>/` | A disk version that came from the origin or from another data directory: one sealed file, its index and its base by a link ([versions.md](versions.md#a-start-where-the-files-are-not)) |
-| `retained-bases/` of the VM's data directory | The file bases that pins retain: a hard link where the base is on that filesystem, else a copy of the base's data and holes ([roots.md](roots.md#copies-across-disks)); a pin holds a symlink to it |
+| `retained-bases/<pin>/` of the base's data directory | The file bases that the pin retains: a hard link where the base is on that filesystem, else a copy of the base's data and holes ([roots.md](roots.md#copies-across-disks)); the pin holds a symlink to each, made first, and the directory goes with the pin, at its release or at the next start |
 
 A hold's name is its checkpoint directory's name, or a cut's name. A sealed delta is `<hold>.d<i>.cow`; a second sealing attempt of
 one capture is `<hold>.d<i>.<attempt>.cow`, and a memory layer `<hold>.m.cow` or `<hold>.m.<attempt>.cow`. A writer generation `<g>` is
@@ -134,7 +134,8 @@ the child.
 5. It links the chain into the checkpoint's hold.
 
 A disk cut pins its base as well as its sealed deltas: a device base keeps its descriptor link in
-the pin; a file base keeps a hard link, or across disks a copy, in `retained-bases/` of the VM's data directory.
+the pin; a file base keeps a hard link, or across disks a copy, in the pin's own directory of `retained-bases/`, so the disk
+guard takes a decoded image once the last publication that reads it has ended.
 
 ### Bounded drain
 
