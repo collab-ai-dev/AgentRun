@@ -517,7 +517,10 @@ impl VersionEncoder<'_> {
         let bootstrap = disk.bootstrap(&staying, std::slice::from_ref(&layer), true)?;
         let subject = match below {
             Some(document) => document.subject,
-            None => hash_file(&self.store.object_path(&layer.name))?,
+            None => match layer.name.content() {
+                Some(digest) => digest,
+                None => hash_file(&self.store.object_path(&layer.name))?,
+            },
         };
         let filesystem = match (below, plan.filesystem) {
             (Some(document), _) => document.filesystem,

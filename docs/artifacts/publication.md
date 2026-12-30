@@ -213,9 +213,9 @@ when it stops; the job's row keeps it, and the next attempt sends only the missi
 `AbortUploads` aborts the uploads a cancelled job left.
 
 - **Integrity and resume.** A content name's SHA-256 is computed while the object is read for upload, and a mismatch is
-refused; an assigned name is held to its size. A stat first: an equal size answers already present. With a
+refused; an assigned name is held to its size, and its bytes are not hashed. No caller hashes an object before it hands it over. A stat first: an equal size answers already present. With a
 conditional-create header configured, a `412` answers already present. A resume lists the open upload's parts and reuses a part only if both
-its number and its length match (every part is still read to hash it); a vanished upload ID opens a new upload. The part
+its number and its length match (such a part is read only to hash an object with a content name); a vanished upload ID opens a new upload. The part
 size is raised to ceil(size / 10,000). A completion whose `200` carries `<Error>` is retried; an object already present at
 completion aborts the upload. Every part takes a Publish-class place in the remote scheduler.
 

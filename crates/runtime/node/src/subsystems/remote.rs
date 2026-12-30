@@ -537,6 +537,18 @@ impl RemoteChannel {
         }
     }
 
+    /// Stores the file at `path`, `size` bytes, as the physical copy that `key` names. The remote
+    /// process checks the bytes it sends against a content name, so nobody hashes them before.
+    pub fn store_copy(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        bound: Duration,
+    ) -> Result<u64, EngineError> {
+        self.store_file(key, path, size, "", bound)
+    }
+
     /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) in
     /// the durable origin under `key`, within `bound`; answers the bytes sent.
     pub fn store_file(

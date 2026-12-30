@@ -100,14 +100,7 @@ impl PublishTools for Tools {
         Ok(())
     }
 
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        _size: u64,
-        _digest: &str,
-        _bound: Duration,
-    ) -> Result<(), BoxError> {
+    fn store(&self, key: &str, path: &Path, _size: u64, _bound: Duration) -> Result<(), BoxError> {
         fs::copy(path, self.origin.join(key)).unwrap();
         self.stored.lock().push(key.to_owned());
         Ok(())
@@ -783,15 +776,8 @@ impl PublishTools for RealTools {
             .map_err(BoxError::new)
     }
 
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        size: u64,
-        digest: &str,
-        bound: Duration,
-    ) -> Result<(), BoxError> {
-        self.inner.store(key, path, size, digest, bound)
+    fn store(&self, key: &str, path: &Path, size: u64, bound: Duration) -> Result<(), BoxError> {
+        self.inner.store(key, path, size, bound)
     }
 }
 
@@ -943,15 +929,8 @@ impl PublishTools for NoDiskBuilder {
         self.0.build_disk(stream, out, size, uuid, time)
     }
 
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        size: u64,
-        digest: &str,
-        bound: Duration,
-    ) -> Result<(), BoxError> {
-        self.0.store(key, path, size, digest, bound)
+    fn store(&self, key: &str, path: &Path, size: u64, bound: Duration) -> Result<(), BoxError> {
+        self.0.store(key, path, size, bound)
     }
 }
 

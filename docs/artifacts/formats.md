@@ -94,7 +94,11 @@ layer it cannot interpret is refused.
 A writer writes the exact upstream layout forward into a bounded sink. A layer of a sealed delta is
 read from the delta's own map: each owned data block is a mapping into the layer's data, each owned
 zero a `zeroed` mapping; nothing is compared. Before anything publishes a layer, a verify step reads
-it back against its input: it hashes each data run, and checks an owned zero by its mapping alone.
+it back once against its input, from the disk's start to its end: the CRC32C of each data run must be that of the bytes
+given, an owned zero is checked by its mapping alone, and between them the layer must map nothing, since a block it owned
+too much would hide the data of the layers beneath. Only a layer named by its content is hashed, once: its archive's header
+states its size, so its name is known when it is whole. A memory generation is hashed while it is written, and its pages are
+read back once, by their CRC32C too.
 
 ## ZFile
 

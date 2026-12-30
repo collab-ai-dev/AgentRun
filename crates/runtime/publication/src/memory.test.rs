@@ -98,6 +98,46 @@ fn a_seed_reads_back_as_its_image() {
 }
 
 #[test]
+fn an_object_named_while_it_was_written_has_the_name_of_its_bytes() {
+    for compression in [
+        Compression::MEMORY_DEFAULT,
+        Compression::Lz4,
+        Compression::None,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(root.path());
+        let store = PublicationStore::open(&root.path().join("published")).unwrap();
+        let memory = seed(&checkpoint, &store, compression).unwrap();
+        assert!(!data_objects(memory.document.document()).is_empty());
+        for object in document_objects(memory.document.document()) {
+            let path = store.object_path(&object.name);
+            assert_eq!(fs::metadata(&path).unwrap().len(), object.size);
+            assert_eq!(object.name.content(), Some(hash_file(&path).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn a_generation_of_other_pages_than_it_was_given_is_refused() {
+    let page = vec![7u8; PAGE_SIZE as usize];
+    let crc = crc32c::crc32c(&page.repeat(3));
+    let mut reads = |_: u64, out: &mut [u8]| {
+        out.fill(7);
+        Ok(())
+    };
+    verify_packed(3, crc, &mut reads).unwrap();
+    assert!(verify_packed(2, crc, &mut reads).is_err());
+    let mut other = |at: u64, out: &mut [u8]| {
+        out.fill(7);
+        if at == 0 {
+            out[5] = 8;
+        }
+        Ok(())
+    };
+    assert!(verify_packed(3, crc, &mut other).is_err());
+}
+
+#[test]
 fn a_seed_encoded_again_names_the_same_chain() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());

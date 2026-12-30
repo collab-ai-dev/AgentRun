@@ -58,13 +58,7 @@ fn a_child_that_fails_fails_the_encode_and_a_node_with_no_remote_stores_nothing(
         "the plan is removed"
     );
     let error = tools
-        .store(
-            "objects/x.y",
-            dir.path(),
-            0,
-            "sha256:00",
-            Duration::from_secs(1),
-        )
+        .store("objects/x.y", dir.path(), 0, Duration::from_secs(1))
         .unwrap_err();
     assert!(error.to_string().contains("no remote process"), "{error}");
 }

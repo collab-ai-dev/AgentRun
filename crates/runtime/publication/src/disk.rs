@@ -24,8 +24,8 @@ use agentrun_cow::delta::{BLOCK, DeltaHeader, Ownership, OwnershipMap, ParentKin
 use agentrun_cow::file::{check_length, load_sealed_map, read_header};
 use agentrun_identity::{AssignedName, ObjectDigest, TenantId};
 use agentrun_layer_codec::{
-    ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, SECTOR, TAR_BLOCK,
-    Window, ZFile, tar_headers, tar_trailer,
+    ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, SECTOR,
+    SegmentMapping, TAR_BLOCK, Window, ZFile, tar_headers, tar_trailer,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -140,18 +140,14 @@ pub(crate) trait RunSink {
     fn zero(&mut self, offset: u64, length: u64) -> Result<()>;
 }
 
-/// A run a verify reads back.
+/// A run a verify reads back, in disk order. What lies between two runs is absent: the layer
+/// must own nothing there.
 #[derive(Clone, Copy, Debug)]
-enum Checked {
-    Data {
-        offset: u64,
-        length: u64,
-        digest: [u8; 32],
-    },
-    Zero {
-        offset: u64,
-        length: u64,
-    },
+struct Checked {
+    offset: u64,
+    length: u64,
+    /// The CRC32C of the run's data; none where the run is owned zero.
+    data: Option<u32>,
 }
 
 struct Recorder<'a, W: Write> {
@@ -164,10 +160,10 @@ impl<W: Write> RunSink for Recorder<'_, W> {
         self.encoder
             .data(offset, bytes)
             .context(LayerSnafu { what: "a layer" })?;
-        self.checks.push(Checked::Data {
+        self.checks.push(Checked {
             offset,
             length: bytes.len() as u64,
-            digest: Sha256::digest(bytes).into(),
+            data: Some(crc32c::crc32c(bytes)),
         });
         Ok(())
     }
@@ -177,11 +173,14 @@ impl<W: Write> RunSink for Recorder<'_, W> {
             .zero(offset, length)
             .context(LayerSnafu { what: "a layer" })?;
         match self.checks.last_mut() {
-            Some(Checked::Zero {
-                offset: o,
-                length: l,
-            }) if *o + *l == offset => *l += length,
-            _ => self.checks.push(Checked::Zero { offset, length }),
+            Some(last) if last.data.is_none() && last.offset + last.length == offset => {
+                last.length += length;
+            }
+            _ => self.checks.push(Checked {
+                offset,
+                length,
+                data: None,
+            }),
         }
         Ok(())
     }
@@ -432,62 +431,75 @@ pub(crate) fn hash_file(path: &Path) -> Result<ObjectDigest> {
     Ok(ObjectDigest::from_bytes(hasher.finalize().into()))
 }
 
-/// Reads the layer back through a chain reader: each data run must hash as it was given, and
-/// each owned zero must be a `zeroed` mapping.
+/// Reads the layer back through a chain reader: each data run must be mapped and read as it was
+/// given, each owned zero must be a `zeroed` mapping, and the layer must map nothing else: a block
+/// it owned too much would hide the data of the layers beneath it.
 fn verify_layer(path: &Path, payload: Extent, virtual_size: u64, checks: &[Checked]) -> Result<()> {
     let what = "a layer read back";
     let layer =
         OpenLayer::open_payload(FileSource::open(path)?, payload).context(LayerSnafu { what })?;
     let reader =
         ChainReader::from_layers(virtual_size, vec![layer]).context(LayerSnafu { what })?;
+    let differs = |what: &str, offset: u64| {
+        VerifySnafu {
+            what: format!("the layer's {what} at {offset}"),
+        }
+        .fail()
+    };
     let mut scratch = ReadScratch::new();
     let mut buf = Vec::new();
+    let mut end = 0u64;
     for check in checks {
-        match *check {
-            Checked::Data {
-                offset,
-                length,
-                digest,
-            } => {
-                buf.resize(length as usize, 0);
-                reader
-                    .read(offset, &mut buf, &mut scratch)
-                    .context(LayerSnafu { what })?;
-                let back: [u8; 32] = Sha256::digest(&buf).into();
-                if back != digest {
-                    return VerifySnafu {
-                        what: format!("the layer's data at {offset}"),
-                    }
-                    .fail();
-                }
-            }
-            Checked::Zero { offset, length } => {
-                if !zeroed(reader.view(), offset / SECTOR, (offset + length) / SECTOR) {
-                    return VerifySnafu {
-                        what: format!("the layer's zero at {offset}"),
-                    }
-                    .fail();
-                }
-            }
+        let Checked {
+            offset,
+            length,
+            data,
+        } = *check;
+        if maps_any(reader.view(), end / SECTOR, offset / SECTOR) {
+            return differs("absent range", end);
         }
+        end = offset + length;
+        let mapped = maps_all(reader.view(), offset / SECTOR, end / SECTOR, data.is_none());
+        let Some(crc) = data else {
+            if !mapped {
+                return differs("zero", offset);
+            }
+            continue;
+        };
+        buf.resize(length as usize, 0);
+        reader
+            .read(offset, &mut buf, &mut scratch)
+            .context(LayerSnafu { what })?;
+        if !mapped || crc32c::crc32c(&buf) != crc {
+            return differs("data", offset);
+        }
+    }
+    if maps_any(reader.view(), end / SECTOR, virtual_size.div_ceil(SECTOR)) {
+        return differs("absent range", end);
     }
     Ok(())
 }
 
-/// Whether the view maps every sector of `first..end` as zeroed.
-fn zeroed(view: &[agentrun_layer_codec::SegmentMapping], first: u64, end: u64) -> bool {
+/// Whether the view maps every sector of `first..end`, each as zeroed or each as data.
+fn maps_all(view: &[SegmentMapping], first: u64, end: u64, zeroed: bool) -> bool {
     let mut at = first;
     let start = view.partition_point(|m| m.end() <= first);
     for m in view.iter().skip(start) {
         if at >= end {
             break;
         }
-        if m.offset() > at || !m.zeroed() {
+        if m.offset() > at || m.zeroed() != zeroed {
             return false;
         }
         at = m.end();
     }
     at >= end
+}
+
+/// Whether the view maps a sector of `first..end`.
+fn maps_any(view: &[SegmentMapping], first: u64, end: u64) -> bool {
+    let start = view.partition_point(|m| m.end() <= first);
+    first < end && view.get(start).is_some_and(|m| m.offset() < end)
 }
 
 /// The extents of the layer object a node holds before a guest's first read: the archive's

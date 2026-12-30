@@ -35,16 +35,8 @@ impl Origin {
 }
 
 impl HeadStore for Origin {
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        size: u64,
-        digest: &str,
-        _bound: Duration,
-    ) -> Result<(), BoxError> {
+    fn store(&self, key: &str, path: &Path, size: u64, _bound: Duration) -> Result<(), BoxError> {
         assert_eq!(fs::metadata(path).unwrap().len(), size);
-        assert!(digest.starts_with("sha256:"));
         fs::copy(path, self.dir.join(key)).unwrap();
         self.keys.lock().push(key.to_owned());
         Ok(())

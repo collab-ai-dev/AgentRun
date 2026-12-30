@@ -55,7 +55,6 @@ use snafu::ResultExt;
 
 use crate::engine::{Access, Core, Engine};
 use crate::entry::owners::{Except, Gathered, object_path};
-use crate::entry::publish_template::file_digest;
 use crate::entry::rootfs_cut::{
     HeldBase, RootfsRow, abandon, phase, put_row, release_hold, rows_in, rows_of,
 };
@@ -94,14 +93,13 @@ const PUBLISHED_DIR: &str = "published";
 
 /// Where a head's objects are stored: the durable origin, through the remote process.
 pub trait HeadStore: Send + Sync {
-    /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) under
-    /// `key`, within `bound`.
+    /// Stores the file at `path`, `size` bytes, as the physical copy that `key` names, within
+    /// `bound`. What uploads it checks it against a content name.
     fn store(
         &self,
         key: &str,
         path: &Path,
         size: u64,
-        digest: &str,
         bound: Duration,
     ) -> std::result::Result<(), BoxError>;
 }
@@ -112,10 +110,9 @@ impl HeadStore for crate::subsystems::RemoteChannel {
         key: &str,
         path: &Path,
         size: u64,
-        digest: &str,
         bound: Duration,
     ) -> std::result::Result<(), BoxError> {
-        self.store_file(key, path, size, digest, bound)
+        self.store_copy(key, path, size, bound)
             .map(drop)
             .map_err(BoxError::new)
     }
@@ -774,11 +771,10 @@ impl<D: Driver + 'static> Engine<D> {
                 Some(copy) => copy.clone(),
                 None => {
                     let path = store.object_path(&name);
-                    let (digest, size) = file_digest(&path)?;
                     let copy = CopyId::new_v7().to_string();
                     let key = format!("objects/{}.{copy}", object.name);
                     heads
-                        .store(&key, &path, size, &digest, STORE_BOUND)
+                        .store(&key, &path, object.size, STORE_BOUND)
                         .map_err(|error| EngineError::Subsystem {
                             subsystem: "remote process",
                             what: "store a head's object",

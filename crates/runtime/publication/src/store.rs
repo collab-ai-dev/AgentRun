@@ -29,6 +29,7 @@ use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, Uuid};
 use agentrun_layer_codec::{ByteSource, FramePool, ZFileEncoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use snafu::ResultExt;
 
 use crate::error::{
@@ -750,6 +751,42 @@ impl ByteSource for FileSource {
             length: buf.len() as u64,
             size: self.len,
         })
+    }
+}
+
+/// Hashes what is written through it, so that a file is named without being read again.
+pub(crate) struct Hashed<W> {
+    inner: W,
+    hasher: Sha256,
+    len: u64,
+}
+
+impl<W: Write> Hashed<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Hashed {
+            inner,
+            hasher: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    /// The SHA-256 of the bytes written, and their number.
+    pub(crate) fn finish(self) -> (ObjectDigest, u64) {
+        let digest = ObjectDigest::from_bytes(self.hasher.finalize().into());
+        (digest, self.len)
+    }
+}
+
+impl<W: Write> Write for Hashed<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 

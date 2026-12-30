@@ -214,6 +214,52 @@ async fn a_resume_reuses_parts_whose_number_and_length_match() {
     assert_eq!(stored(&origin, &copy, 4500).await, bytes);
 }
 
+/// A body that counts the bytes read of it.
+struct Counted(Bytes, AtomicUsize);
+
+impl UploadBody for Counted {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.1.fetch_add(buf.len(), Ordering::SeqCst);
+        self.0.read_at(offset, buf)
+    }
+}
+
+#[tokio::test]
+async fn a_resume_reads_a_part_the_origin_holds_only_to_check_a_content_name() {
+    let bytes = pattern(4500, 7);
+    let tenant = TenantId::parse("acme0001").unwrap();
+    let assigned = PhysicalCopy::mint(ObjectName::Assigned(AssignedName::new_v7(tenant)));
+    for (copy, read) in [(assigned, 2500), (content_copy(&bytes), 4500)] {
+        let (_dir, origin) = origin(1000);
+        let key = copy.key();
+        let upload = origin.create_upload(&key).await.unwrap();
+        for part in [1u32, 2] {
+            let at = (part as usize - 1) * 1000;
+            origin
+                .upload_part(&key, &upload, part, bytes.slice(at..at + 1000))
+                .await
+                .unwrap();
+        }
+        let body = Arc::new(Counted(bytes.clone(), AtomicUsize::new(0)));
+        let report = Upload {
+            origin: &origin,
+            copy,
+            size: 4500,
+            resume: Some(upload),
+        }
+        .send(Arc::clone(&body), Arc::new(NoPermits))
+        .await
+        .unwrap();
+        assert_eq!((report.reused_parts, report.sent_parts), (2, 3));
+        assert_eq!(body.1.load(Ordering::SeqCst), read);
+        assert_eq!(stored(&origin, &copy, 4500).await, bytes);
+    }
+}
+
 #[tokio::test]
 async fn a_vanished_upload_opens_a_new_one() {
     let (_dir, origin) = origin(1000);

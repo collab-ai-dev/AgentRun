@@ -180,9 +180,9 @@ impl Upload<'_> {
     ) -> Result<UploadReport> {
         let _permit = permits.acquire().await;
         let bytes = read_part(&body, 0, self.size).await?;
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        check_name(self.copy.name, hasher)?;
+        let mut named = Named::new(self.copy.name);
+        named.update(&bytes);
+        named.check()?;
         let outcome = match self.origin.put(key, bytes).await? {
             PutOutcome::Stored => UploadOutcome::Stored,
             PutOutcome::AlreadyPresent => {
@@ -226,7 +226,7 @@ impl Upload<'_> {
             None => self.origin.create_upload(key).await?,
         };
         let parts = self.size.div_ceil(part_bytes);
-        let mut hasher = Sha256::new();
+        let mut named = Named::new(self.copy.name);
         let mut tags: Vec<Option<String>> = vec![None; usize::try_from(parts).unwrap_or(0)];
         let mut in_flight: JoinSet<(u32, Result<String>)> = JoinSet::new();
         let mut sent = 0u32;
@@ -236,15 +236,24 @@ impl Upload<'_> {
                 let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
                 let offset = index * part_bytes;
                 let length = part_bytes.min(self.size - offset);
+                let kept = held.get(&number).filter(|(size, _)| *size == length);
+                if let Some((_, tag)) = kept
+                    && !named.hashes()
+                {
+                    // The origin holds the part and nothing here hashes it: it is not read.
+                    if let Some(slot) = tags.get_mut(index as usize) {
+                        *slot = Some(tag.clone());
+                    }
+                    reused += 1;
+                    continue;
+                }
                 while in_flight.len() >= concurrency {
                     join_one(&mut in_flight, &mut tags).await?;
                 }
                 let permit = permits.acquire().await;
                 let bytes = read_part(&body, offset, length).await?;
-                hasher.update(&bytes);
-                if let Some((size, tag)) = held.get(&number)
-                    && *size == length
-                {
+                named.update(&bytes);
+                if let Some((_, tag)) = kept {
                     if let Some(slot) = tags.get_mut(index as usize) {
                         *slot = Some(tag.clone());
                     }
@@ -273,7 +282,7 @@ impl Upload<'_> {
             in_flight.abort_all();
             return Err(stopped(&upload, error));
         }
-        if let Err(error) = check_name(self.copy.name, hasher) {
+        if let Err(error) = named.check() {
             // The bytes are not the object's: nothing of this upload may complete.
             let _ = self.origin.abort_upload(key, &upload).await;
             return Err(error);
@@ -367,14 +376,45 @@ async fn read_part<B: UploadBody>(body: &Arc<B>, offset: u64, length: u64) -> Re
     .context(TaskSnafu)?
 }
 
-fn check_name(name: ObjectName, hasher: Sha256) -> Result<()> {
-    let digest: [u8; 32] = hasher.finalize().into();
-    match name {
-        ObjectName::Content(expected) if expected.as_bytes() != &digest => IntegritySnafu {
-            reason: format!("the bytes of {name} hash to sha256:{}", hex::encode(digest)),
+/// Checks the bytes sent against the object's name. An assigned name says nothing of them, so
+/// they are not hashed.
+struct Named {
+    name: ObjectName,
+    hasher: Option<Sha256>,
+}
+
+impl Named {
+    fn new(name: ObjectName) -> Self {
+        let hasher = matches!(name, ObjectName::Content(_)).then(Sha256::new);
+        Named { name, hasher }
+    }
+
+    fn hashes(&self) -> bool {
+        self.hasher.is_some()
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(bytes);
         }
-        .fail(),
-        _ => Ok(()),
+    }
+
+    fn check(self) -> Result<()> {
+        let (ObjectName::Content(expected), Some(hasher)) = (self.name, self.hasher) else {
+            return Ok(());
+        };
+        let digest: [u8; 32] = hasher.finalize().into();
+        if expected.as_bytes() == &digest {
+            return Ok(());
+        }
+        IntegritySnafu {
+            reason: format!(
+                "the bytes of {} hash to sha256:{}",
+                self.name,
+                hex::encode(digest)
+            ),
+        }
+        .fail()
     }
 }
 

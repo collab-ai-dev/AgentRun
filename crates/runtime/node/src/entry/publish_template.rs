@@ -29,7 +29,6 @@
 //! that starts them keeps the count.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -46,7 +45,6 @@ use agentrun_internal_api::models as internal;
 use agentrun_node_store::{BodyCodec, RootfsCutRow, WriterUse};
 use agentrun_vmm_driver::{Driver, RootCut};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
 use crate::engine::{
@@ -174,14 +172,13 @@ pub trait PublishTools: Send + Sync {
         time: i64,
     ) -> std::result::Result<(), BoxError>;
 
-    /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) in the
-    /// durable origin under `key`, within `bound`.
+    /// Stores the file at `path`, `size` bytes, in the durable origin as the physical copy that
+    /// `key` names, within `bound`. What uploads it checks it against a content name.
     fn store(
         &self,
         key: &str,
         path: &Path,
         size: u64,
-        digest: &str,
         bound: Duration,
     ) -> std::result::Result<(), BoxError>;
 }
@@ -294,25 +291,6 @@ fn tooling(what: &'static str) -> impl FnOnce(BoxError) -> EngineError {
         }
         .into_error(error)
     }
-}
-
-/// The SHA-256 of a file, `sha256:<hex>`, and its size.
-pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
-    let mut file = std::fs::File::open(path).map_err(io("open an image object", path))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut size = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(io("read an image object", path))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
-    }
-    Ok((format!("sha256:{:x}", hasher.finalize()), size))
 }
 
 fn decode_document(bytes: &[u8]) -> Result<DiskChainDocument> {
@@ -1094,12 +1072,9 @@ impl<'a> Uploads<'a> {
         if let Some((copy, _)) = self.copies.get(name) {
             return Ok(copy.clone());
         }
-        let (digest, size) = file_digest(path)?;
-        if digest != name {
-            return Err(EngineError::invalid(format!(
-                "an encoded object reads as {digest}, not {name}"
-            )));
-        }
+        let size = std::fs::metadata(path)
+            .map_err(io("stat an image object", path))?
+            .len();
         let copy = CopyId::new_v7().to_string();
         let key = format!("objects/{name}.{copy}");
         let bound = self
@@ -1113,7 +1088,7 @@ impl<'a> Uploads<'a> {
             });
         }
         self.tools
-            .store(&key, path, size, &digest, bound)
+            .store(&key, path, size, bound)
             .map_err(tooling("store an image object"))?;
         self.copies.insert(name.to_owned(), (copy.clone(), true));
         Ok(copy)

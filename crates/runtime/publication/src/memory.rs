@@ -25,8 +25,7 @@ use agentrun_artifact_format::{
 use agentrun_block_sys::DataExtents;
 use agentrun_chains::{ChainReader, DiskChain};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest};
-use agentrun_layer_codec::{ReadScratch, ZFILE_RECORD_BYTES, ZFile, ZFileEncoder};
-use sha2::{Digest, Sha256};
+use agentrun_layer_codec::{ByteSource as _, ReadScratch, ZFILE_RECORD_BYTES, ZFile, ZFileEncoder};
 use snafu::ResultExt;
 
 use crate::disk::hash_file;
@@ -37,7 +36,7 @@ use crate::error::{
 use crate::fold::{FOLDED, Tail};
 use crate::record::{AnyCompressor, Compression, GrantedCopy};
 use crate::stop::Stop;
-use crate::store::{PublicationStore, StoredObject};
+use crate::store::{FileSource, Hashed, PublicationStore, StoredObject};
 
 /// The media type of a generation bitmap.
 pub const BITMAP_MEDIA_TYPE: &str = "application/vnd.agentrun.bitmap.v1";
@@ -323,8 +322,8 @@ fn is_set(words: &[u64], page: u64) -> bool {
 
 /// The data of a generation in the making.
 enum DataSink {
-    Raw(BufWriter<File>),
-    Frames(ZFileEncoder<BufWriter<File>, AnyCompressor>),
+    Raw(BufWriter<Hashed<File>>),
+    Frames(ZFileEncoder<BufWriter<Hashed<File>>, AnyCompressor>),
 }
 
 impl DataSink {
@@ -956,21 +955,18 @@ fn encode_generation(
         Compression::Zstd(_) => FrameCodec::Zstd,
         Compression::Lz4 | Compression::None => FrameCodec::Lz4,
     };
+    let file = BufWriter::with_capacity(1 << 20, Hashed::new(file));
     let mut sink = match input.compression.compressor()? {
-        None => DataSink::Raw(BufWriter::with_capacity(1 << 20, file)),
-        Some(compressor) => DataSink::Frames(
-            store
-                .zfile(
-                    BufWriter::with_capacity(1 << 20, file),
-                    FRAME_BYTES as u32,
-                    compressor,
-                )
-                .context(LayerSnafu {
+        None => DataSink::Raw(file),
+        Some(compressor) => {
+            DataSink::Frames(store.zfile(file, FRAME_BYTES as u32, compressor).context(
+                LayerSnafu {
                     what: "a generation's frames",
-                })?,
-        ),
+                },
+            )?)
+        }
     };
-    let mut packed = Sha256::new();
+    let mut packed = 0u32;
     let mut data_pages = 0u64;
     let mut owned_pages = 0u64;
     let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
@@ -998,7 +994,7 @@ fn encode_generation(
                     set(&mut zero_words, at);
                 } else {
                     sink.push(bytes, staged)?;
-                    packed.update(bytes);
+                    packed = crc32c::crc32c_append(packed, bytes);
                     data_pages += 1;
                 }
             }
@@ -1018,7 +1014,6 @@ fn encode_generation(
         }
         owned_pages = pages;
     }
-    let packed: [u8; 32] = packed.finalize().into();
     let owned = put_bitmap(store, &owned_words, pages)?;
     let zero = put_bitmap(store, &zero_words, pages)?;
     let zero_pages = owned_pages - data_pages;
@@ -1026,19 +1021,15 @@ fn encode_generation(
     let data = match sink {
         _ if data_pages == 0 => GenerationData::Empty,
         DataSink::Raw(sink) => {
-            sink.into_inner()
-                .map_err(|e| e.into_error())
-                .context(IoSnafu {
-                    op: "write the generation's data",
+            let (digest, size) = written(sink, staged)?;
+            let file = opened(staged)?;
+            verify_packed(data_pages, packed, &mut |at, out| {
+                file.read_exact_at(out, at).context(IoSnafu {
+                    op: "read back",
                     path: staged,
-                })?;
-            let object = commit_content(store, staged, DATA_MEDIA_TYPE)?;
-            if object.name.content().map(|d| *d.as_bytes()) != Some(packed) {
-                return VerifySnafu {
-                    what: "the generation's raw data",
-                }
-                .fail();
-            }
+                })
+            })?;
+            let object = commit_content(store, staged, digest, size, DATA_MEDIA_TYPE)?;
             GenerationData::Raw {
                 object: object.chain_object(),
             }
@@ -1047,15 +1038,10 @@ fn encode_generation(
             let (sink, summary) = sink.finish().context(LayerSnafu {
                 what: "a generation's frames",
             })?;
-            sink.into_inner()
-                .map_err(|e| e.into_error())
-                .context(IoSnafu {
-                    op: "write the generation's data",
-                    path: staged,
-                })?;
+            let (digest, size) = written(sink, staged)?;
             let index = frame_index(staged)?;
-            verify_frames(staged, &index, summary.encoded_len, data_pages, &packed)?;
-            let object = commit_content(store, staged, DATA_MEDIA_TYPE)?;
+            verify_frames(staged, &index, summary.encoded_len, data_pages, packed)?;
+            let object = commit_content(store, staged, digest, size, DATA_MEDIA_TYPE)?;
             let index = put_content(store, &index, FRAME_INDEX_MEDIA_TYPE)?;
             GenerationData::Zfile {
                 codec,
@@ -1135,18 +1121,30 @@ fn put_content(store: &PublicationStore, bytes: &[u8], media_type: &str) -> Resu
     })
 }
 
+fn opened(path: &Path) -> Result<File> {
+    File::open(path).context(IoSnafu { op: "open", path })
+}
+
+/// Ends what was written into the staged file; answers its SHA-256 and its size.
+fn written(sink: BufWriter<Hashed<File>>, staged: &Path) -> Result<(ObjectDigest, u64)> {
+    let hashed = (sink.into_inner())
+        .map_err(|error| error.into_error())
+        .context(IoSnafu {
+            op: "write the generation's data",
+            path: staged,
+        })?;
+    Ok(hashed.finish())
+}
+
+/// Stores the staged file, `size` bytes that hash to `digest`, by its content.
 fn commit_content(
     store: &PublicationStore,
     staged: &Path,
+    digest: ObjectDigest,
+    size: u64,
     media_type: &str,
 ) -> Result<StoredObject> {
-    let name = ObjectName::Content(hash_file(staged)?);
-    let size = std::fs::metadata(staged)
-        .context(IoSnafu {
-            op: "stat",
-            path: staged,
-        })?
-        .len();
+    let name = ObjectName::Content(digest);
     // The staged file stays for the caller to remove; the store holds a link of it.
     let copy = staged.with_extension("named");
     std::fs::hard_link(staged, &copy).context(IoSnafu {
@@ -1163,14 +1161,21 @@ fn commit_content(
 
 /// A ZFile's frame index: its header, jump table and trailer back to back.
 fn frame_index(path: &Path) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path).context(IoSnafu { op: "read", path })?;
-    let zfile = ZFile::open(bytes.as_slice()).context(LayerSnafu {
+    let source = FileSource::open(path)?;
+    let zfile = ZFile::open(&source).context(LayerSnafu {
         what: "a generation's frames",
     })?;
-    let table = zfile.record().index_offset as usize;
-    let mut index = Vec::with_capacity(ZFILE_RECORD_BYTES as usize + bytes.len() - table);
-    index.extend_from_slice(bytes.get(..ZFILE_RECORD_BYTES as usize).unwrap_or_default());
-    index.extend_from_slice(bytes.get(table..).unwrap_or_default());
+    let table = zfile.record().index_offset;
+    let header = ZFILE_RECORD_BYTES as usize;
+    let mut index = vec![0u8; header + source.len().saturating_sub(table) as usize];
+    let (first, rest) = index.split_at_mut(header);
+    let file = opened(path)?;
+    (file.read_exact_at(first, 0))
+        .and_then(|()| file.read_exact_at(rest, table))
+        .context(IoSnafu {
+            op: "read the frame index of",
+            path,
+        })?;
     Ok(index)
 }
 
@@ -1180,7 +1185,7 @@ fn verify_frames(
     index: &[u8],
     encoded: u64,
     data_pages: u64,
-    packed: &[u8; 32],
+    packed: u32,
 ) -> Result<()> {
     let what = "a generation's frames read back";
     let zfile = ZFile::from_frame_index(index, encoded).context(LayerSnafu { what })?;
@@ -1190,23 +1195,33 @@ fn verify_frames(
         }
         .fail();
     }
-    let source = crate::store::FileSource::open(path)?;
+    let source = FileSource::open(path)?;
     let mut scratch = ReadScratch::new();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
-    let mut at = 0u64;
-    while at < zfile.original_size() {
-        let n = (zfile.original_size() - at).min(buf.len() as u64) as usize;
+    verify_packed(data_pages, packed, &mut |at, out| {
         zfile
-            .read_at(&source, at, &mut buf[..n], &mut scratch)
-            .context(LayerSnafu { what })?;
-        hasher.update(&buf[..n]);
+            .read_at(&source, at, out, &mut scratch)
+            .context(LayerSnafu { what })
+    })
+}
+
+/// Reads the packed pages back by `read`: their CRC32C must be `packed`, that of the pages given.
+fn verify_packed(
+    data_pages: u64,
+    packed: u32,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let size = data_pages * PAGE_SIZE;
+    let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
+    let (mut at, mut back) = (0u64, 0u32);
+    while at < size {
+        let n = (size - at).min(buf.len() as u64) as usize;
+        read(at, &mut buf[..n])?;
+        back = crc32c::crc32c_append(back, &buf[..n]);
         at += n as u64;
     }
-    let back: [u8; 32] = hasher.finalize().into();
-    if &back != packed {
+    if back != packed {
         return VerifySnafu {
-            what: "the generation's frames",
+            what: "the generation's data",
         }
         .fail();
     }

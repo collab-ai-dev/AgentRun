@@ -442,17 +442,70 @@ fn a_stopped_encode_stops() {
 }
 
 #[test]
-fn a_zeroed_view_covers_only_whole_zeroed_runs() {
-    use agentrun_layer_codec::SegmentMapping;
+fn a_view_maps_a_range_only_whole_and_as_one_kind() {
     let view = vec![
         SegmentMapping::new(0, 8, 0, true).unwrap(),
         SegmentMapping::new(8, 8, 0, true).unwrap(),
         SegmentMapping::new(16, 8, 0, false).unwrap(),
     ];
-    assert!(zeroed(&view, 0, 16));
-    assert!(zeroed(&view, 4, 12));
-    assert!(!zeroed(&view, 4, 20));
-    assert!(!zeroed(&view, 24, 32));
+    assert!(maps_all(&view, 0, 16, true));
+    assert!(maps_all(&view, 4, 12, true));
+    assert!(!maps_all(&view, 4, 20, true));
+    assert!(!maps_all(&view, 24, 32, true));
+    assert!(maps_all(&view, 16, 24, false));
+    assert!(!maps_all(&view, 12, 24, false));
+    assert!(!maps_all(&view, 16, 25, false));
+    assert!(maps_any(&view, 23, 40));
+    assert!(!maps_any(&view, 24, 40));
+    assert!(!maps_any(&view, 8, 8));
+}
+
+#[test]
+fn a_layer_that_owns_more_or_less_than_its_source_fails_its_check() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let block = |seed: u8| vec![seed; BLOCK as usize];
+    let size = 64 * BLOCK;
+    for compression in [Compression::None, Compression::Lz4] {
+        let layer = write_layer(&store, size, compression, Naming::Content, &mut |sink| {
+            sink.data(4 * BLOCK, &block(1))?;
+            sink.zero(5 * BLOCK, 3 * BLOCK)?;
+            sink.data(20 * BLOCK, &block(2))
+        })
+        .unwrap();
+        let path = store.object_path(&layer.name);
+        assert_eq!(
+            layer.name.content(),
+            Some(hash_file(&path).unwrap()),
+            "a content name is the hash of the object"
+        );
+        let run = |first: u64, blocks: u64, data: Option<u8>| Checked {
+            offset: first * BLOCK,
+            length: blocks * BLOCK,
+            data: data.map(|seed| crc32c::crc32c(&block(seed))),
+        };
+        let fails = |checks: &[Checked], what: &str| {
+            let error = verify_layer(&path, layer.payload.into(), size, checks).unwrap_err();
+            assert!(error.to_string().contains(what), "{error}");
+        };
+        let (first, zeros, last) = (run(4, 1, Some(1)), run(5, 3, None), run(20, 1, Some(2)));
+        verify_layer(&path, layer.payload.into(), size, &[first, zeros, last]).unwrap();
+        // The layer owns what its source did not: before, between and after the source's runs.
+        fails(&[zeros, last], "absent range at 0");
+        fails(&[first, last], "absent range at 20480");
+        fails(&[first, zeros], "absent range at 32768");
+        fails(&[first, run(5, 2, None), last], "absent range at 28672");
+        // It lost a run, a part of one, or holds another byte.
+        fails(&[first, zeros, last, run(30, 1, Some(0))], "data at 122880");
+        fails(&[first, run(5, 4, None), last], "zero at 20480");
+        fails(&[first, zeros, run(20, 1, Some(3))], "data at 81920");
+        // A zero that stands as data, and data of zeros that stands as a zero.
+        fails(&[run(4, 4, None), last], "zero at 16384");
+        fails(
+            &[first, run(5, 1, Some(0)), run(6, 2, None), last],
+            "data at 20480",
+        );
+    }
 }
 
 #[test]
