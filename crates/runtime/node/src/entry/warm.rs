@@ -17,7 +17,7 @@ use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::{
     BackendId, ExecutionId, InstanceId, OperationId, SandboxId, TenantId, Uuid,
 };
-use agentrun_launch::{GateEntry, PressureLevel, Refusal, StartKind as PlanStart};
+use agentrun_launch::{GateEntry, Refusal, StartKind as PlanStart};
 use agentrun_node_store::{
     LifecycleRecord, NodeState, OperationDraft, OperationKind, OperationPhase, SandboxEntry,
     ServedFrom, WriterUse,
@@ -274,6 +274,8 @@ pub struct StockBuild {
 /// What a round of the stock probe did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WarmProbeReport {
+    /// Guests that were asked.
+    pub asked: usize,
     /// Guests that answered.
     pub answered: usize,
     /// Stock destroyed: a failed probe, or idle stock ended at high pressure.
@@ -916,6 +918,7 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some((journal, execution, backend)) = restored {
             draft.record.execution_id = Some(execution);
             draft.record.backend_id = Some(backend);
+            draft.record.display = core.shows_display(backend);
             draft.record.end_reason = None;
             records.push(applied(
                 journal,
@@ -1083,7 +1086,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         let backend = live.backend_id;
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         let mounted = self.take_mounts(&resuming, operation, options, generation)?;
         timeline.lap(PhaseLabel::Mount);
         let bound = self.bind_take(&resuming, request, options, &mounted, generation, deadline)?;
@@ -1261,69 +1264,107 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(WarmKillOutcome::Ended)
     }
 
-    /// One round of the stock probe: each idle running guest not probed for the period is
-    /// asked once, claimed first, at most `most`; a failed probe destroys the stock. At high
-    /// pressure idle stock is ended instead of probed.
-    pub fn probe_warm(&self, most: usize) -> WarmProbeReport {
+    /// Whether the take of `request` waits for a guest that comes up: stock that is frozen, or
+    /// an application that starts again. It is then a start, and takes a place among them.
+    pub fn take_starts_a_guest(&self, request: &TakeRequest) -> bool {
+        request.restart_application || self.core.stock.is_frozen(request.tenant, &request.key)
+    }
+
+    /// One round of the stock probe, up to `until`: asks at most `most` idle guests that are due,
+    /// the longest unasked first, and destroys what does not answer. At high host pressure it
+    /// ends idle stock instead, for as long as the round lasts: stock costs no tenant anything.
+    /// A round asks one guest even where its time is over, so that silent stock ends.
+    pub fn probe_warm(&self, most: usize, until: Instant) -> WarmProbeReport {
         let core = &self.core;
         let mut report = WarmProbeReport::default();
         if core.check_alive().is_err() || core.gate.in_inventory() {
             return report;
         }
         let now = core.now_ms();
-        let period = i64::try_from(core.settings.warm_probe_period.as_millis()).unwrap_or(i64::MAX);
-        let high = core.pressure.lock().level() >= PressureLevel::High;
-        let due = if high {
-            core.stock.due_for_probe(now, 0, most)
-        } else {
-            core.stock.due_for_probe(now, period, most)
-        };
-        for sandbox in due {
-            let claim = if high {
-                StockClaim::Kill
-            } else {
-                StockClaim::Probe
-            };
-            if core.stock.claim(&sandbox, claim).is_err() {
-                continue;
-            }
-            let Ok(_lock) = core.lock(sandbox, Access::Mutate) else {
-                core.stock.unclaim(&sandbox);
-                continue;
-            };
-            let Some(entry) = core.row(&sandbox).filter(|e| e.state == NodeState::Warm) else {
-                core.stock.remove(&sandbox);
-                continue;
-            };
-            let operation = OperationId::new_create();
-            let mut destroy = |reason: &str| {
-                if self.destroy_stock(&entry, &operation, reason, None) {
+        if core.pressure.lock().ends_idle_stock() {
+            for sandbox in core.stock.due_for_probe(now, 0, usize::MAX) {
+                if self.end_idle(sandbox) {
                     report.destroyed += 1;
-                    METRICS.warm_probe_destroyed_total.inc();
                 }
-            };
-            if high {
-                destroy("warm_pressure");
-                continue;
+                if Instant::now() >= until || !core.pressure.lock().ends_idle_stock() {
+                    break;
+                }
             }
-            let answered = core.live.filed(&sandbox).and_then(|(backend, generation)| {
-                let target = core.target(&entry, backend, generation)?;
-                METRICS.warm_probes_total.inc();
-                Some(core.guest.probe(&target, core.settings.warm_probe_bound))
-            });
-            match answered {
-                Some(Ok(())) => {
-                    core.stock.probed(&sandbox, now);
-                    report.answered += 1;
-                }
-                Some(Err(error)) => {
-                    tracing::warn!(%sandbox, %error, "a guest of stock failed its probe");
-                    destroy("warm_probe_failed");
-                }
-                None => destroy("warm_probe_failed"),
+            return report;
+        }
+        let period = i64::try_from(core.settings.warm_probe_period.as_millis()).unwrap_or(i64::MAX);
+        for sandbox in core.stock.due_for_probe(now, period, most) {
+            match self.probe_idle(sandbox, now) {
+                Some(true) => report.answered += 1,
+                Some(false) => report.destroyed += 1,
+                None => {}
+            }
+            report.asked += 1;
+            if Instant::now() >= until {
+                break;
             }
         }
         report
+    }
+
+    /// Claims idle running stock for `claim` and answers its row; none where a take, an offer or
+    /// an end was first.
+    fn claim_idle(
+        &self,
+        sandbox: SandboxId,
+        claim: StockClaim,
+    ) -> Option<(Arc<SandboxEntry>, crate::engine::SandboxGuard)> {
+        let core = &self.core;
+        if !core.stock.claim_idle(&sandbox, claim) {
+            return None;
+        }
+        let Ok(lock) = core.lock(sandbox, Access::Mutate) else {
+            core.stock.unclaim(&sandbox);
+            return None;
+        };
+        let row = core.row(&sandbox).filter(|e| e.state == NodeState::Warm);
+        if row.is_none() {
+            core.stock.remove(&sandbox);
+        }
+        row.map(|entry| (entry, lock))
+    }
+
+    /// Ends idle stock for its room; answers whether it ended.
+    fn end_idle(&self, sandbox: SandboxId) -> bool {
+        self.claim_idle(sandbox, StockClaim::Kill)
+            .is_some_and(|(entry, _lock)| self.destroy_probed(&entry, "warm_pressure"))
+    }
+
+    /// Asks one guest of idle stock: whether it answered, or its stock was destroyed; none where
+    /// it is no longer idle, or does not end.
+    fn probe_idle(&self, sandbox: SandboxId, now: i64) -> Option<bool> {
+        let core = &self.core;
+        let (entry, _lock) = self.claim_idle(sandbox, StockClaim::Probe)?;
+        let answered = core.live.filed(&sandbox).and_then(|(backend, generation)| {
+            let target = core.target(&entry, backend, generation)?;
+            METRICS.warm_probes_total.inc();
+            Some(core.guest.probe(&target, core.settings.warm_probe_bound))
+        });
+        match answered {
+            Some(Ok(())) => {
+                core.stock.probed(&sandbox, now);
+                return Some(true);
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%sandbox, %error, "a guest of stock failed its probe");
+            }
+            None => {}
+        }
+        self.destroy_probed(&entry, "warm_probe_failed")
+            .then_some(false)
+    }
+
+    fn destroy_probed(&self, entry: &Arc<SandboxEntry>, reason: &str) -> bool {
+        let ended = self.destroy_stock(entry, &OperationId::new_create(), reason, None);
+        if ended {
+            METRICS.warm_probe_destroyed_total.inc();
+        }
+        ended
     }
 
     /// States the node's warm stock in its gauges: idle stock no offer holds, stock being
@@ -1487,68 +1528,82 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let mounted: AHashSet<SandboxId> = core.mounts.holders().into_iter().collect();
         for entry in core.store.live_rows() {
-            let Some(warm) = warm_section(&entry) else {
-                continue;
-            };
-            if is_frozen_stock(&entry) {
-                // Completed frozen stock is kept: it is idle, and its checkpoint takeable.
-                let charge = core.with_book(|book| book.charge_of(&entry));
-                core.stock.insert_frozen(
-                    entry.sandbox_id,
-                    entry.record.tenant_id,
-                    &warm.key,
-                    warm.ready_at_ms,
-                    charge,
-                );
-                continue;
+            // What it is is not known yet.
+            if !core.is_unheld(&entry.sandbox_id) {
+                self.restock_row(&entry, mounted.contains(&entry.sandbox_id));
             }
-            let mounted = mounted.contains(&entry.sandbox_id);
-            if entry.state == NodeState::Warm && (entry.record.application.is_some() || mounted) {
-                // A take that restarted the application, or acquired its caller's mounts, died
-                // before its commit: the guest may hold what is that caller's.
-                let operation = OperationId::new_create();
-                if let Err(error) = end_run(
-                    core,
-                    &entry,
-                    &operation,
-                    None,
-                    Some("take_interrupted"),
-                    false,
-                ) {
-                    tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock with an unfinished intent was not discarded");
-                }
-                continue;
-            }
-            if entry.state != NodeState::Warm || core.live.filed(&entry.sandbox_id).is_none() {
-                continue;
-            }
-            if !warm.network_open
-                && let Err(error) = core.network.close_egress(entry.sandbox_id)
-            {
-                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock's egress did not close");
-            }
-            // Stock whose egress is withheld holds no admission to restate: its binding is
-            // made again here. One the kernel refuses leaves the slot denied until a take
-            // binds it.
-            if !warm.network_open
-                && let Some(binding) = crate::entry::admit::binding_of(&entry)
-                && let Err(error) = core.bind_withheld(
-                    entry.sandbox_id,
-                    entry.record.execution_generation.0,
-                    &binding,
-                )
-            {
-                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock was not bound to its policy again");
-            }
-            let charge = core.with_book(|book| book.charge_of(&entry));
-            core.stock.insert(
+        }
+    }
+
+    /// Takes `sandbox` for stock again where its row is stock, once it was recovered late.
+    pub(crate) fn restock(&self, sandbox: SandboxId) {
+        if let Some(entry) = self.core.row(&sandbox) {
+            self.restock_row(&entry, self.core.mounts.holders().contains(&sandbox));
+        }
+    }
+
+    fn restock_row(&self, entry: &Arc<SandboxEntry>, mounted: bool) {
+        let core = &self.core;
+        let Some(warm) = warm_section(entry) else {
+            return;
+        };
+        if is_frozen_stock(entry) {
+            // Completed frozen stock is kept: it is idle, and its checkpoint takeable.
+            let charge = core.with_book(|book| book.charge_of(entry));
+            core.stock.insert_frozen(
                 entry.sandbox_id,
                 entry.record.tenant_id,
                 &warm.key,
                 warm.ready_at_ms,
                 charge,
             );
+            return;
         }
+        if entry.state == NodeState::Warm && (entry.record.application.is_some() || mounted) {
+            // A take that restarted the application, or acquired its caller's mounts, died
+            // before its commit: the guest may hold what is that caller's.
+            let operation = OperationId::new_create();
+            if let Err(error) = end_run(
+                core,
+                entry,
+                &operation,
+                None,
+                Some("take_interrupted"),
+                false,
+            ) {
+                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock with an unfinished intent was not discarded");
+            }
+            return;
+        }
+        if entry.state != NodeState::Warm || core.live.filed(&entry.sandbox_id).is_none() {
+            return;
+        }
+        if !warm.network_open
+            && let Err(error) = core.network.close_egress(entry.sandbox_id)
+        {
+            tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock's egress did not close");
+        }
+        // Stock whose egress is withheld holds no admission to restate: its binding is
+        // made again here. One the kernel refuses leaves the slot denied until a take
+        // binds it.
+        if !warm.network_open
+            && let Some(binding) = crate::entry::admit::binding_of(entry)
+            && let Err(error) = core.bind_withheld(
+                entry.sandbox_id,
+                entry.record.execution_generation.0,
+                &binding,
+            )
+        {
+            tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock was not bound to its policy again");
+        }
+        let charge = core.with_book(|book| book.charge_of(entry));
+        core.stock.insert(
+            entry.sandbox_id,
+            entry.record.tenant_id,
+            &warm.key,
+            warm.ready_at_ms,
+            charge,
+        );
     }
 }
 

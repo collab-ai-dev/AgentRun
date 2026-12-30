@@ -38,7 +38,7 @@ use agentrun_artifact_format::{
     Extent, ImageReads, ImageRecord, MAX_IMAGE_READS, MAX_IMAGE_READS_IMAGES, ObjectName, PageRun,
 };
 use agentrun_domain::{SandboxClass, SandboxLimits};
-use agentrun_guest_wire::operations::ApplicationReadiness;
+use agentrun_guest_wire::operations::StartApplicationRequest;
 use agentrun_identity::{
     ArtifactId, ChainIdentity, ExecutionGeneration, ObjectDigest, OperationId, SandboxId,
     SemanticDigest,
@@ -174,8 +174,8 @@ impl Settling {
 /// would.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FirstCalls<'a> {
-    /// The readiness check of the template's application; none where it starts none.
-    pub readiness: Option<&'a ApplicationReadiness>,
+    /// The template's application, whose readiness check is asked; none where it starts none.
+    pub application: Option<&'a StartApplicationRequest>,
     /// The commands that the template names for its build.
     pub prime: Option<&'a StartupPrime>,
 }
@@ -453,21 +453,21 @@ impl<D: Driver + 'static> Engine<D> {
         generation: ExecutionGeneration,
         first: FirstCalls<'_>,
     ) -> Result<Settled> {
-        self.ready_again(recorder, first.readiness)?;
+        self.ready_again(recorder, first.application)?;
         if let Some(prime) = first.prime {
             self.run_prime(recorder, operation, prime, PrimeRun::Record)?;
         }
         self.settle_record(recorder, generation)
     }
 
-    /// Waits until the application of the restored `sandbox` passes the check `readiness` again;
-    /// at once where the template starts none.
+    /// Waits until `application`, that of the restored `sandbox`, passes its readiness check
+    /// again; at once where the template starts none.
     fn ready_again(
         &self,
         sandbox: SandboxId,
-        readiness: Option<&ApplicationReadiness>,
+        application: Option<&StartApplicationRequest>,
     ) -> Result<()> {
-        let Some(readiness) = readiness else {
+        let Some(application) = application else {
             return Ok(());
         };
         let core = &self.core;
@@ -478,7 +478,7 @@ impl<D: Driver + 'static> Engine<D> {
                 EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
             })?;
         let deadline = Instant::now() + core.settings.max_create_budget;
-        wait_ready(core, &target, readiness, deadline)
+        wait_ready(core, &target, application, deadline)
     }
 
     /// The overlay images a recorder of the checkpoint in `directory` maps from recording

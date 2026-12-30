@@ -1814,9 +1814,18 @@ impl<D: Driver + 'static> Engine<D> {
     /// anything. A guest that runs already is a success, and one that does not run again is
     /// left to the next start: its row says what it is.
     pub(crate) fn resume_stopped_cuts(&self) -> usize {
+        self.resume_stopped_cuts_of(None)
+    }
+
+    /// [`Engine::resume_stopped_cuts`] of `only`, whose lock the caller holds, or of every
+    /// sandbox.
+    pub(crate) fn resume_stopped_cuts_of(&self, only: Option<SandboxId>) -> usize {
         let core = &self.core;
         let mut resumed = 0;
         for (sandbox, _, _) in core.live.sandboxes() {
+            if only.is_some_and(|only| only != sandbox) {
+                continue;
+            }
             let Some(entry) = core.row(&sandbox) else {
                 continue;
             };

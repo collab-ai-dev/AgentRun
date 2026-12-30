@@ -324,6 +324,7 @@ impl<D: Driver + 'static> Engine<D> {
         let failed = |reason: String| EngineError::StartFailed {
             sandbox,
             reason,
+            output: None,
             location: snafu::location!(),
         };
         let key = format!("{operation}:sdk-programs");
@@ -416,7 +417,7 @@ impl<D: Driver + 'static> Engine<D> {
                 deadline: started + core.settings.startup_build.shed_bound,
             },
         );
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         match shed {
             Ok(()) => {
                 tracing::info!(%sandbox, took_ms = started.elapsed().as_millis(), "the backend shed the build's free pages");
@@ -435,8 +436,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Builds the startup checkpoint of the held template `template` at `size`: a boot, ready,
-    /// settled, trimmed and shed, captured with its `before_checkpoint` hook run, then ended. A build during another build
-    /// of the template is refused, retryable; an aborting hook fails the build.
+    /// its `before_checkpoint` hook run, settled, trimmed and shed, captured, then ended. A build
+    /// during another build of the template is refused, retryable; an aborting hook fails the build.
     pub fn build_startup(&self, template: &str, size: Size) -> Result<StartupCheckpoint> {
         self.build_startup_under(template, size, None)
     }
@@ -475,11 +476,9 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let sandbox = SandboxId::standalone_create(node_tenant()?, core.identity.node_tag());
         let operation = OperationId::from_uuid(Uuid::now_v7());
-        let prime = (self.template_start(template).as_ref())
-            .map(StartupPrime::of)
-            .transpose()?
-            .flatten();
-        let lives = prime.as_ref().map_or(Duration::ZERO, StartupPrime::bound)
+        let start = self.template_start(template);
+        let prime = start.as_ref().map(StartupPrime::of).transpose()?.flatten();
+        let lives = crate::entry::prepare::build_work(start.as_ref(), prime.as_ref())
             + core.settings.max_create_budget;
         let request = CreateRequest {
             sandbox_id: sandbox,
@@ -509,7 +508,7 @@ impl<D: Driver + 'static> Engine<D> {
                 ..StartOptions::default()
             },
         )?;
-        let captured = self.capture_startup(sandbox, operation, None, true, prime.as_ref())?;
+        let captured = self.capture_startup(sandbox, operation, None, prime.as_ref())?;
         let startup = StartupCheckpoint {
             template: template.to_owned(),
             artifact_id: captured,

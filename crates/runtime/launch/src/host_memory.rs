@@ -138,6 +138,11 @@ impl HostMemoryAdmission {
         self.readings.load(Ordering::Acquire)
     }
 
+    /// The available memory that the latest reading found.
+    pub fn available_bytes(&self) -> u64 {
+        self.available.load(Ordering::Acquire)
+    }
+
     /// The bytes all held reservations hold.
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved.load(Ordering::Acquire)

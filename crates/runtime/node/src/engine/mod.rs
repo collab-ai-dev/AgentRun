@@ -8,6 +8,7 @@ mod book;
 mod chores;
 mod fence;
 mod guards;
+pub(crate) mod haste;
 mod identity;
 pub(crate) mod journal;
 mod lanes;
@@ -30,9 +31,9 @@ use std::time::Instant;
 use agentrun_domain::SandboxClass;
 use agentrun_identity::{ArtifactId, BackendId, ExecutionGeneration, OperationId, SandboxId};
 use agentrun_launch::{
-    Addition, AdmitConditions, BackendFit, Charge, HostMemoryAdmission, HostPressure, LaunchLease,
-    LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources, NodeFacts,
-    PlanConditions, Planes, PressureLevel, PressureThresholds, Refusal, Resolution, RestoreGate,
+    Addition, AdmitConditions, BackendFit, HostMemoryAdmission, HostObject, HostPressure,
+    LaunchLease, LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources,
+    NodeFacts, PlanConditions, Planes, PressureThresholds, Refusal, Resolution, RestoreGate,
     RootRealization, RootSources, StartKind as PlanStart, plan,
 };
 use agentrun_node_store::{
@@ -59,7 +60,7 @@ pub use journal::{
 };
 pub use lanes::{Lane, LaneError, LaneKind, Lanes};
 pub use live::{Launch, Live, LiveVm};
-pub use locks::{Access, GateState, RecoveryGate, SandboxGuard, SandboxLocks};
+pub use locks::{Access, GateState, HeldBack, RecoveryGate, SandboxGuard, SandboxLocks};
 pub use moves::Moves;
 pub(crate) use origin_reads::{AdmittedReads, ObjectRead, OriginRead, OriginReads, Untrusted};
 pub(crate) use stock::{BuildGuard, Pick};
@@ -77,7 +78,8 @@ pub(crate) use wake::Wake;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{EngineError, HaltedSnafu, IoSnafu, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
-use crate::metrics::{METRICS, RowState};
+use crate::metrics::{METRICS, ObjectLabel, RowState};
+use crate::progress::{Mark, Progress, SETTLING, Stall, stall_of};
 use crate::settings::EngineSettings;
 use crate::subsystems::{
     ArchiveAuthority, GuestAgent, GuestTarget, MountPlane, NetworkPlane, NoArchives, NoMounts,
@@ -115,8 +117,15 @@ impl Phase {
 pub struct ProbeState {
     /// Probes missed in a row.
     pub misses: u32,
-    /// Since when the agent is reported unresponsive, in Unix milliseconds.
+    /// Since when the agent is reported unresponsive, in Unix milliseconds: the first check it
+    /// missed.
     pub unresponsive_since_ms: Option<i64>,
+    /// The first of the checks missed in a row.
+    pub(crate) first_miss_ms: Option<i64>,
+    /// When the agent was asked last.
+    pub(crate) asked_at: Option<Instant>,
+    /// Whether it is asked now.
+    pub(crate) asking: bool,
 }
 
 /// An own pause that left its VM running, waiting for its retry.
@@ -130,6 +139,8 @@ pub struct OwnPauseRetry {
     pub attempt: u32,
     /// When the next attempt is due, in Unix milliseconds.
     pub next_at_ms: i64,
+    /// When the attempt before failed, in Unix milliseconds.
+    pub failed_at_ms: i64,
 }
 
 /// What the engine is built from.
@@ -169,6 +180,8 @@ pub struct EngineParts<D: Driver> {
     /// The catalog of the tenants' network policies, where the node keeps one: what a run's
     /// network is judged by after it opened.
     pub policies: Option<crate::policies::PolicyCatalog>,
+    /// The marks of what must move while the process is healthy.
+    pub progress: Arc<Progress>,
     /// The sampler's first reading of host memory.
     pub memory: MemoryReading,
     /// The disk guard's measurement of the filesystems that hold node data.
@@ -208,6 +221,7 @@ impl<D: Driver> EngineParts<D> {
             version_origin: Arc::new(origin),
             version_index: Arc::new(crate::versions::NoVersionIndex),
             policies: None,
+            progress: Arc::new(Progress::new()),
             memory: MemoryReading {
                 total_bytes: u64::MAX / 2,
                 available_bytes: u64::MAX / 2,
@@ -274,12 +288,14 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) disk_used_ppm: std::sync::atomic::AtomicU64,
     pub(crate) restore_gate: RestoreGates,
     pub(crate) chores: Chores,
+    /// The exits that may be deaths, each waiting for its sandbox's lock.
+    pub(crate) deaths: Chores,
     /// The SDK daemons the node watches, and the replacements due.
     pub(crate) envd: Arc<crate::envd::EnvdWatches>,
     pub(crate) unrecorded: UnrecordedKills,
     pub(crate) unrecorded_at_start: Mutex<Vec<UnrecordedKill>>,
     pub(crate) phase: Mutex<Phase>,
-    /// The resumes and rollbacks a restart found half done, not finished yet.
+    /// The operations a restart found half done, not finished yet.
     pub(crate) unfinished: Mutex<Vec<crate::recovery::finish::Unfinished>>,
     /// The running sandboxes whose network is owed something.
     pub(crate) network_mends: crate::entry::network_mend::NetworkMends,
@@ -290,6 +306,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) alive: AtomicBool,
     pub(crate) cpu_templates: CpuTemplateSet,
     pub(crate) probes: Mutex<AHashMap<SandboxId, ProbeState>>,
+    /// The agents asked now.
+    pub(crate) agents_asked: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) own_pauses: Mutex<AHashMap<SandboxId, OwnPauseRetry>>,
     /// The trims that guests run before their captures.
     pub(crate) trims: crate::entry::trim::Trims,
@@ -299,6 +317,16 @@ pub(crate) struct Core<D: Driver> {
     /// The memory encodes running, one for each artifact.
     pub(crate) encodes: crate::entry::encode::EncodeFlights,
     pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
+    /// The VMMs a running inventory ended: it owes no one an account of them.
+    pub(crate) ended_vmms: Mutex<AHashSet<BackendId>>,
+    /// The admissions that are retired and whose record the next commit of their row writes.
+    pub(crate) cut_admissions: Mutex<AHashMap<SandboxId, crate::entry::admit::CutAdmission>>,
+    /// What must move while the process is healthy.
+    pub(crate) progress: Arc<Progress>,
+    /// Whether a recovery that waits is to give up: the process stops.
+    pub(crate) recovery_stopped: AtomicBool,
+    /// When the last lifecycle sweep ended.
+    pub(crate) swept: Mutex<Option<Instant>>,
     pub(crate) lanes: Lanes,
     pub(crate) started_ms: i64,
     pub(crate) stock: WarmStock,
@@ -325,6 +353,8 @@ pub(crate) struct Core<D: Driver> {
     /// The VMs held paused at a running handoff's stop, the room held for inbound moves, and
     /// the replica rounds.
     pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
+    /// The sandboxes whose captures wait for nothing more.
+    pub(crate) haste: haste::Haste,
     /// The flat memory catalog.
     pub(crate) flat: Arc<crate::flat::FlatCatalog>,
     /// The memory chains of the checkpoints restored here lately.
@@ -443,6 +473,7 @@ impl<D: Driver + 'static> Engine<D> {
             version_origin,
             version_index,
             policies,
+            progress,
             memory,
             disk,
             cpu_catalog,
@@ -575,6 +606,7 @@ impl<D: Driver + 'static> Engine<D> {
             disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
             restore_gate: RestoreGates::new(restore_gate),
             chores: Chores::new(),
+            deaths: Chores::new(),
             envd,
             unrecorded,
             unrecorded_at_start: Mutex::new(entries),
@@ -586,12 +618,18 @@ impl<D: Driver + 'static> Engine<D> {
             alive: AtomicBool::new(true),
             cpu_templates,
             probes: Mutex::new(AHashMap::new()),
+            agents_asked: Arc::default(),
             own_pauses: Mutex::new(AHashMap::new()),
             trims: crate::entry::trim::Trims::default(),
             orphans_swept: Mutex::new(Instant::now()),
             unreserved: Mutex::new(AHashSet::new()),
             encodes: crate::entry::encode::EncodeFlights::default(),
             unaccounted: Mutex::new(AHashSet::new()),
+            ended_vmms: Mutex::new(AHashSet::new()),
+            cut_admissions: Mutex::new(AHashMap::new()),
+            progress,
+            recovery_stopped: AtomicBool::new(false),
+            swept: Mutex::new(None),
             lanes,
             started_ms,
             stock: WarmStock::telling(moves.clone()),
@@ -611,6 +649,7 @@ impl<D: Driver + 'static> Engine<D> {
                 settings.native_marks.1,
             )?,
             mobility: crate::entry::handoff::Mobility::default(),
+            haste: haste::Haste::default(),
             diagnostics: crate::entry::diagnostics::Recorder::open(&settings),
             settings,
             store,
@@ -872,7 +911,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// States in the engine's gauges what the node holds now: its rows by state, its warm
-    /// stock, the restores that wait, its network process and its condemnations. It reads what
+    /// stock, the restores that wait, its network process, its condemnations, what its launches
+    /// hold of the host and the killed VMMs that have not exited. It reads what
     /// the engine keeps in memory and no database. A scrape calls it before it renders, the
     /// warm tick each second for the metrics file, and the stop before the exit snapshot.
     pub fn note_state(&self) {
@@ -892,6 +932,22 @@ impl<D: Driver + 'static> Engine<D> {
         METRICS.condemnations_held.set(
             i64::try_from(self.core.condemnations.load(Ordering::Relaxed)).unwrap_or(i64::MAX),
         );
+        let (waiting, oldest) = self.core.live.outliving();
+        METRICS.launch_release_waiting.set(gauge(waiting));
+        METRICS
+            .launch_release_oldest_wait_seconds
+            .set_duration(oldest);
+        let committed = self.core.launch_ledger.lock().committed();
+        for object in HostObject::ALL {
+            METRICS
+                .launch_committed
+                .with(ObjectLabel(object))
+                .set(i64::try_from(committed.get(object)).unwrap_or(i64::MAX));
+        }
+        let bytes = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        let memory = &self.core.host_memory;
+        (METRICS.host_memory_available_bytes).set(bytes(memory.available_bytes()));
+        (METRICS.host_memory_reserved_bytes).set(bytes(memory.reserved_bytes()));
         self.note_warm_stock();
     }
 
@@ -970,9 +1026,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// The host's pressure level.
+    /// The pressure level the node reports.
     pub fn pressure(&self) -> agentrun_launch::PressureLevel {
-        self.core.pressure_now(|pressure| pressure.level())
+        let full = self.core.with_book(|book| book.view().is_full());
+        self.core.pressure.lock().reported_level(full)
     }
 
     /// The signal of everything the node reports that moves.
@@ -985,8 +1042,14 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn node_standing(&self, stopped: bool) -> (HostStanding, RoomStanding) {
         let core = &self.core;
         let total_mib = core.host_memory_bytes.load(Ordering::Relaxed) >> 20;
-        let (pressure, used_mib) =
-            core.pressure_now(|pressure| (pressure.level(), pressure.reported_used_mib(total_mib)));
+        let full = core.with_book(|book| book.view().is_full());
+        let (pressure, used_mib) = {
+            let pressure = core.pressure.lock();
+            (
+                pressure.reported_level(full),
+                pressure.reported_used_mib(total_mib),
+            )
+        };
         let host = HostStanding {
             pressure,
             memory: used_mib
@@ -1084,6 +1147,7 @@ impl<D: Driver + 'static> Engine<D> {
         *self.core.phase.lock() = Phase::Stopping;
         self.core.lanes.close();
         self.core.chores.stop();
+        self.core.deaths.stop();
         self.core.envd.stop();
     }
 
@@ -1109,6 +1173,40 @@ impl<D: Driver + 'static> Engine<D> {
     /// Whether the engine runs.
     pub fn is_alive(&self) -> bool {
         self.core.alive.load(Ordering::SeqCst)
+    }
+
+    /// The marks of what must move while the process is healthy.
+    pub fn progress(&self) -> &Arc<Progress> {
+        &self.core.progress
+    }
+
+    /// How long ago the last lifecycle sweep ended.
+    pub fn last_sweep(&self) -> Option<std::time::Duration> {
+        self.core.swept.lock().map(|ended| ended.elapsed())
+    }
+
+    /// Has a recovery that waits for a call to tell something give up: the process stops.
+    pub fn stop_recovery(&self) {
+        self.core.recovery_stopped.store(true, Ordering::Release);
+    }
+
+    /// What has not moved for `node.progress_stall_secs`: a mark of the process, or the oldest try
+    /// that recovers a sandbox or asks its guest. Each such try ends by itself, answered or not,
+    /// so the number of silent guests is no stall. None while the process makes progress.
+    pub fn stalled(&self) -> Option<Stall> {
+        self.stalled_at(Instant::now())
+    }
+
+    pub(crate) fn stalled_at(&self, now: Instant) -> Option<Stall> {
+        let core = &self.core;
+        let tried = core.gate.oldest_try().map(|(sandbox, moved)| Mark {
+            name: SETTLING,
+            subject: format!("sandbox {sandbox}"),
+            moved,
+        });
+        (tried.into_iter().chain(core.progress.oldest()))
+            .min_by_key(|mark| mark.moved)
+            .and_then(|mark| stall_of(mark, core.settings.progress_stall, now))
     }
 }
 
@@ -1250,9 +1348,34 @@ impl<D: Driver + 'static> Core<D> {
         Ok(Some(guard))
     }
 
+    /// Files a VM's handle, which an operation held or a start made. The exit of a VMM that ended
+    /// meanwhile found no handle filed, so whether it was a death is asked from here.
+    pub(crate) fn file(&self, sandbox: SandboxId, live: LiveVm<D::Vm>) -> Option<LiveVm<D::Vm>> {
+        let (backend_id, generation) = (live.backend_id, live.generation);
+        let ended = self.driver.when_ended(&live.vm);
+        let before = self.live.file(sandbox, live);
+        if let Some(status) = ended.status() {
+            self.deaths.push(Exit {
+                sandbox,
+                backend_id,
+                generation,
+                status,
+            });
+        }
+        before
+    }
+
     /// The live row of a sandbox.
     pub(crate) fn row(&self, sandbox: &SandboxId) -> Option<Arc<SandboxEntry>> {
         self.store.row(sandbox)
+    }
+
+    /// Whether the VMM `backend` shows a display: its driver named the framebuffer in its run
+    /// directory before the VM ran.
+    pub(crate) fn shows_display(&self, backend: BackendId) -> bool {
+        agentrun_vmm_driver::jail::run_dir::RunDir::new(&self.settings.system_dir, backend)
+            .framebuffer()
+            .exists()
     }
 
     /// The row of a sandbox, ended rows included.
@@ -1331,6 +1454,10 @@ impl<D: Driver + 'static> Core<D> {
             && self.store.row(&sandbox).is_some_and(|entry| {
                 matches!(entry.state, NodeState::Paused | NodeState::Archiving)
             });
+        let paused = row
+            .as_ref()
+            .is_some_and(|row| row.draft().state == NodeState::Paused);
+        let cut = self.cut_admissions.lock().get(&sandbox).copied();
         kp::before_commit(operation);
         let written = self.store.shard_for(&sandbox).write(use_, |txn| {
             if let Some(intent) = intent {
@@ -1340,7 +1467,9 @@ impl<D: Driver + 'static> Core<D> {
             if ended {
                 // No admission opens over an ended run's again: its retired record goes in the
                 // write that ends it.
-                crate::entry::admit::drop_retired(txn, &sandbox)?;
+                crate::entry::admit::drop_retired(txn, &sandbox, cut)?;
+            } else if let Some(cut) = cut.filter(|_| paused) {
+                crate::entry::admit::retire_cut(txn, &sandbox, cut)?;
             }
             for operation in operations {
                 txn.put_operation(operation)?;
@@ -1350,6 +1479,9 @@ impl<D: Driver + 'static> Core<D> {
         match written {
             Ok(entry) => {
                 kp::after_commit(operation);
+                if cut.is_some() && (ended || paused) {
+                    self.cut_admissions.lock().remove(&sandbox);
+                }
                 if archived {
                     self.archive_tasks.wake.notify(sandbox);
                 }
@@ -1582,70 +1714,12 @@ impl<D: Driver + 'static> Core<D> {
         class: SandboxClass,
         guest_mib: u64,
     ) -> std::result::Result<MemoryReservation, Refusal> {
-        self.reserve_memory_beside(None, class, guest_mib)
-    }
-
-    /// As [`Core::reserve_memory`], for a start whose room the offer `held` keeps: what the node
-    /// promised it does not count against it.
-    pub(crate) fn reserve_memory_beside(
-        &self,
-        held: Option<&OperationId>,
-        class: SandboxClass,
-        guest_mib: u64,
-    ) -> std::result::Result<MemoryReservation, Refusal> {
-        let level = self.pressure_beside(held, |pressure| {
-            pressure
-                .admits(Addition::Start(class))
-                .map(|()| pressure.level())
-        })?;
+        let level = {
+            let pressure = self.pressure.lock();
+            pressure.admits(Addition::Start(class))?;
+            pressure.level()
+        };
         self.host_memory.reserve(class, level, guest_mib)
-    }
-
-    /// Reads the host's pressure with the ledger's reading taken now, so a node that just gave
-    /// room back no longer reads as full.
-    pub(crate) fn pressure_now<R>(&self, read: impl FnOnce(&HostPressure) -> R) -> R {
-        self.pressure_beside(None, read)
-    }
-
-    /// As [`Core::pressure_now`], with the room of the offer `held` read as free.
-    fn pressure_beside<R>(
-        &self,
-        held: Option<&OperationId>,
-        read: impl FnOnce(&HostPressure) -> R,
-    ) -> R {
-        let (reached, beside) = self.with_book(|book| {
-            let reached = book.view().any_ceiling_reached();
-            let beside = held.map(|offer| book.view_beside(offer).any_ceiling_reached());
-            (reached, beside)
-        });
-        self.pressure_with(reached, beside.unwrap_or(reached), read)
-    }
-
-    /// The host's pressure as a start meets it that holds the room `own` already: its own room
-    /// is no pressure to it.
-    pub(crate) fn pressure_beside_own(&self, own: &Charge) -> PressureLevel {
-        let (reached, beside) = self.with_book(|book| {
-            let view = book.view();
-            (
-                view.any_ceiling_reached(),
-                view.any_ceiling_reached_beside(own),
-            )
-        });
-        self.pressure_with(reached, beside, HostPressure::level)
-    }
-
-    /// Reads the pressure with the ledger's reading `beside`, and leaves it at `reached`.
-    fn pressure_with<R>(
-        &self,
-        reached: bool,
-        beside: bool,
-        read: impl FnOnce(&HostPressure) -> R,
-    ) -> R {
-        let mut pressure = self.pressure.lock();
-        pressure.observe_ledger(beside);
-        let read = read(&pressure);
-        pressure.observe_ledger(reached);
-        read
     }
 
     /// Records the launch a started VMM holds and arms the watch of its exit.
@@ -1676,9 +1750,6 @@ impl<D: Driver + 'static> Core<D> {
                 sealing: false,
             },
         );
-        METRICS
-            .launch_release_waiting
-            .set(i64::try_from(self.live.launch_count()).unwrap_or(i64::MAX));
         let weak: Weak<Core<D>> = Arc::downgrade(self);
         self.driver.when_ended(vm).on_exit(move |status| {
             if let Some(core) = weak.upgrade()
@@ -1704,6 +1775,10 @@ impl<D: Driver + 'static> Core<D> {
         vm: &D::Vm,
     ) {
         let backend_id = vm.backend_id();
+        // A try of the recovery before this one may have.
+        if self.live.with_launch(&backend_id, |_| ()).is_some() {
+            return;
+        }
         self.launched(sandbox, generation, vm, self.adopted(backend_id));
         match self.driver.tap_queues(vm) {
             Ok(queues) if queues.is_empty() => {}
@@ -1724,9 +1799,7 @@ impl<D: Driver + 'static> Core<D> {
             self.release_launch(exit.backend_id, launch);
         }
         self.with_book(|book| book.release_exited(exit.backend_id));
-        METRICS
-            .launch_release_waiting
-            .set(i64::try_from(self.live.launch_count()).unwrap_or(i64::MAX));
+        self.live.is_released(&exit.backend_id);
     }
 
     /// Gives back what an exited VMM's launch held: its lease, its reservation, its layout.
@@ -2092,6 +2165,7 @@ impl<D: Driver + 'static> Core<D> {
             return;
         };
         if kept > self.settings.kill_exit_bound {
+            METRICS.launch_release_slow_exits_total.inc();
             tracing::warn!(
                 %backend_id,
                 after_ms = u64::try_from(kept.as_millis()).unwrap_or(u64::MAX),
@@ -2136,9 +2210,7 @@ impl<D: Driver + 'static> Drop for ReleaseHold<'_, D> {
         };
         if let Some(launch) = self.core.live.let_release(&backend_id) {
             self.core.release_launch(backend_id, launch);
-            METRICS
-                .launch_release_waiting
-                .set(i64::try_from(self.core.live.launch_count()).unwrap_or(i64::MAX));
+            self.core.live.is_released(&backend_id);
         }
     }
 }

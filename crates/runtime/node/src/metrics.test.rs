@@ -110,3 +110,50 @@ fn a_refusal_is_counted_under_its_code_or_as_other() {
         assert_eq!(CreateRefusal::from(code), counted);
     }
 }
+
+#[test]
+fn every_host_object_is_a_series_of_the_launches_under_its_own_name() {
+    for object in HostObject::ALL {
+        let label = ObjectLabel(object);
+        assert!(label.index() < ObjectLabel::CARDINALITY);
+        assert_eq!(ObjectLabel::value(label.index(), 0), object.as_str());
+    }
+}
+
+#[test]
+fn a_hook_is_counted_by_its_point_and_its_end() {
+    let aborted: Result<_, ()> = Ok(HookOutcome::Aborted {
+        reason: "the hook failed".to_string(),
+        disks_alone_at_expiry: false,
+    });
+    assert_eq!(HookEnd::of(&aborted), HookEnd::Aborted);
+    assert_eq!(HookEnd::of::<()>(&Ok(HookOutcome::Ran)), HookEnd::Ran);
+    assert_eq!(HookEnd::of(&Err(())), HookEnd::Unreached);
+    assert_eq!(
+        HookAt::from(HookPoint::SourceResumed),
+        HookAt::SourceResumed
+    );
+}
+
+/// The host counts the CPU time of every VMM; each reading adds what came since the last.
+#[test]
+fn what_every_vmm_uses_together_is_added_once() {
+    static REGISTRY: Registry = Registry::new();
+    static OWN: EngineMetrics = EngineMetrics::new();
+    REGISTRY.register_collection(&OWN);
+    let usage = |cpu_usec, memory_bytes| VmUsage {
+        cpu_usec,
+        memory_bytes,
+        ..VmUsage::default()
+    };
+    // Past whatever other tests of this process read.
+    let base = 1 << 50;
+    OWN.show_usage_of_all(&usage(base, 5));
+    let before = OWN.vmm_cpu_seconds_total.value();
+    OWN.show_usage_of_all(&usage(base + 2_000_000, 7));
+    // A reading that was overtaken adds nothing.
+    OWN.show_usage_of_all(&usage(base + 1_000_000, 6));
+    assert_eq!(OWN.vmm_cpu_seconds_total.value() - before, 2_000_000);
+    assert_eq!(OWN.vmm_memory_bytes.value(), 6);
+    assert!(TextEncoder::encode_to_string(&REGISTRY).contains("agentrun_vmm_memory_bytes 6"));
+}

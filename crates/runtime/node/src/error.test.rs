@@ -98,3 +98,19 @@ fn a_step_s_failure_that_left_nothing_is_not_applied_and_keeps_its_code() {
     let ambiguous = EngineError::ambiguous("y").with_nothing_left();
     assert_eq!(ambiguous.disposition(), Disposition::Indeterminate);
 }
+
+#[test]
+fn the_end_of_what_an_application_wrote_fits_what_its_tenant_is_told() {
+    let error = EngineError::StartFailed {
+        sandbox: sandbox(),
+        reason: "the application exited 1".to_owned(),
+        output: Some(format!("{}the last line", "é".repeat(600))),
+        location: snafu::location!(),
+    };
+    let told = error.public_detail().unwrap();
+    assert!(told.len() <= PUBLIC_DETAIL_MAX, "{}", told.len());
+    assert!(
+        told.starts_with("the application did not start: the application exited 1; it wrote: é")
+    );
+    assert!(told.ends_with("the last line"));
+}

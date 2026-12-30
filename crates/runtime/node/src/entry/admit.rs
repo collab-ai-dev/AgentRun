@@ -387,7 +387,24 @@ fn write_admission<D: Driver + 'static>(
         .write(WriterUse::Network, |txn| txn.put_admission(&row))
         .context(StoreSnafu)?;
     kp::after_commit(operation);
+    // The record says it now.
+    core.cut_admissions.lock().remove(&sandbox);
     Ok(())
+}
+
+/// An admission that the network plane retired and whose record still says `open`, by its
+/// generation and mark: the commit that ends the run or seals its pause records it.
+pub(crate) type CutAdmission = (u64, u64);
+
+/// Where an admission stands: as its record says, or retired where only the next commit of its
+/// row records that.
+fn phase_of<D: Driver + 'static>(core: &Core<D>, row: &NativeAdmission) -> AdmissionPhase {
+    let cut = core.cut_admissions.lock().get(&row.sandbox_id).copied();
+    if cut == Some((row.generation, row.mark)) {
+        AdmissionPhase::Retired
+    } else {
+        AdmissionPhase::read(&row.phase)
+    }
 }
 
 /// The admission `record` keeps, serving the export table `exports` and holding the guest to
@@ -433,7 +450,7 @@ pub(crate) fn admission_of<D: Driver + 'static>(
     Ok(stored.and_then(|row| {
         let record = record_of(&row)?;
         Some((
-            AdmissionPhase::read(&row.phase),
+            phase_of(core, &row),
             u32::try_from(row.mark).ok()?,
             record.policy_digest,
             row.generation,
@@ -464,7 +481,7 @@ pub(crate) fn standing<D: Driver + 'static>(
         let record = record_of(&row)?;
         let mark = u32::try_from(row.mark).ok()?;
         Some((
-            AdmissionPhase::read(&row.phase),
+            phase_of(core, &row),
             grant(
                 *sandbox,
                 row.generation,
@@ -539,7 +556,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
     if let Some(previous) = &previous {
         // A previous admission whose cut the kernel refused is still closing: no admission
         // opens over it.
-        if AdmissionPhase::read(&previous.phase) != AdmissionPhase::Retired
+        if phase_of(core, previous) != AdmissionPhase::Retired
             && !close_admission(core, operation, sandbox)?
         {
             return Err(EngineError::Recorded {
@@ -770,7 +787,32 @@ pub(crate) fn close_admission<D: Driver + 'static>(
     operation: &OperationId,
     sandbox: SandboxId,
 ) -> Result<bool> {
-    close(core, operation, sandbox, false)
+    close(core, operation, sandbox, Close::Recorded)
+}
+
+/// Closes the sandbox's admission where one may be open, for a run that its row says goes no
+/// further (`killing`, `pausing`), and leaves the record to the commit that ends the run or seals
+/// its pause ([`drop_retired`], [`retire_cut`]). A process that ends in between leaves the record
+/// `open` under a row that no run goes on under, which a restart closes as one that says
+/// `closing`. Only a cut the kernel refuses is written here. Answers whether the admission is
+/// closed.
+pub(crate) fn cut_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+) -> Result<bool> {
+    close(core, operation, sandbox, Close::WithTheRow)
+}
+
+/// How the end of an admission is recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Close {
+    /// `closing` before the cut, `retired` after it.
+    Recorded,
+    /// `closing` before the cut, and its record goes after it: no admission follows.
+    Last,
+    /// By the next commit of the sandbox's row.
+    WithTheRow,
 }
 
 /// Closes the admission of a sandbox no run of which goes on (its row ended, or its start left
@@ -782,16 +824,14 @@ pub(crate) fn end_admission<D: Driver + 'static>(
     operation: &OperationId,
     sandbox: SandboxId,
 ) -> Result<bool> {
-    close(core, operation, sandbox, true)
+    close(core, operation, sandbox, Close::Last)
 }
 
-/// Closes the sandbox's admission; where it is the sandbox's `last`, its record is removed in
-/// place of the write that records it `retired`.
 fn close<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     sandbox: SandboxId,
-    last: bool,
+    how: Close,
 ) -> Result<bool> {
     let stored = core
         .store
@@ -801,8 +841,7 @@ fn close<D: Driver + 'static>(
     let Some(row) = stored else {
         return Ok(true);
     };
-    let phase = AdmissionPhase::read(&row.phase);
-    if phase != AdmissionPhase::Retired {
+    if phase_of(core, &row) != AdmissionPhase::Retired {
         let Some(record) = record_of(&row) else {
             return Err(EngineError::invalid(format!(
                 "the admission record of {sandbox} does not decode"
@@ -810,34 +849,39 @@ fn close<D: Driver + 'static>(
         };
         let mark =
             u32::try_from(row.mark).map_err(|_| EngineError::invalid("an admission mark"))?;
-        write_admission(
-            core,
-            operation,
-            sandbox,
-            row.generation,
-            mark,
-            AdmissionPhase::Closing,
-            &record,
-        )?;
-        // A refused cut leaves the admission closing, its mark still in the open sets: the
-        // next close, or a restart's reconciliation, finishes it.
-        if let Err(error) = core.network.retire(sandbox, record.epoch, mark) {
-            tracing::warn!(%sandbox, mark, %error, "an admission's cut was refused: it stays closing");
-            return Ok(false);
-        }
-        if !last {
+        let record_phase = |phase| {
             write_admission(
                 core,
                 operation,
                 sandbox,
                 row.generation,
                 mark,
-                AdmissionPhase::Retired,
+                phase,
                 &record,
-            )?;
+            )
+        };
+        if how != Close::WithTheRow {
+            record_phase(AdmissionPhase::Closing)?;
+        }
+        // A refused cut leaves the admission closing, its mark still in the open sets: the
+        // next close, or a restart's reconciliation, finishes it.
+        if let Err(error) = core.network.retire(sandbox, record.epoch, mark) {
+            tracing::warn!(%sandbox, mark, %error, "an admission's cut was refused: it stays closing");
+            if how == Close::WithTheRow {
+                record_phase(AdmissionPhase::Closing)?;
+            }
+            return Ok(false);
+        }
+        match how {
+            Close::Recorded => record_phase(AdmissionPhase::Retired)?,
+            Close::Last => {}
+            Close::WithTheRow => {
+                let cut = (row.generation, row.mark);
+                core.cut_admissions.lock().insert(sandbox, cut);
+            }
         }
     }
-    if last {
+    if how == Close::Last {
         core.check_alive()?;
         kp::before_commit(operation);
         core.store
@@ -850,18 +894,34 @@ fn close<D: Driver + 'static>(
 }
 
 /// In the transaction that commits a row `ended`: the record of the admission its run's close
-/// retired goes with it. A record still `closing` (the kernel refused its cut) stays for a
-/// restart's reconciliation.
+/// retired, or `cut`, goes with it. A record still `closing` (the kernel refused its cut) stays
+/// for a restart's reconciliation.
 pub(crate) fn drop_retired(
     txn: &mut agentrun_node_store::ShardTxn<'_>,
     sandbox: &SandboxId,
+    cut: Option<CutAdmission>,
 ) -> agentrun_node_store::Result<()> {
-    let retired = txn
-        .view()
-        .admission(sandbox)?
-        .is_some_and(|row| AdmissionPhase::read(&row.phase) == AdmissionPhase::Retired);
+    let retired = txn.view().admission(sandbox)?.is_some_and(|row| {
+        cut == Some((row.generation, row.mark))
+            || AdmissionPhase::read(&row.phase) == AdmissionPhase::Retired
+    });
     if retired {
         txn.delete_admission(sandbox)?;
+    }
+    Ok(())
+}
+
+/// In the transaction that commits a row `paused`: the record of the admission that was `cut` for
+/// the pause says `retired`, so the resume's admission may open.
+pub(crate) fn retire_cut(
+    txn: &mut agentrun_node_store::ShardTxn<'_>,
+    sandbox: &SandboxId,
+    cut: CutAdmission,
+) -> agentrun_node_store::Result<()> {
+    let held = txn.view().admission(sandbox)?;
+    if let Some(mut row) = held.filter(|row| cut == (row.generation, row.mark)) {
+        AdmissionPhase::Retired.as_str().clone_into(&mut row.phase);
+        txn.put_admission(&row)?;
     }
     Ok(())
 }
@@ -1057,7 +1117,7 @@ fn standing_slot(
     })
 }
 
-/// After a restart: an admission recorded open of a run the node holds is told to the network
+/// After a restart: an admission recorded open of a run the node holds, or may hold yet, is told to the network
 /// plane again, unless its policy was revoked; every other admission that may be open is closed,
 /// and the record of a sandbox with no live row is removed. Answers the admissions told.
 pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize {
@@ -1077,10 +1137,17 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
             if phase == AdmissionPhase::Retired && held.is_some() {
                 continue;
             }
+            // A guest whose capture runs again keeps its network, as in every capture; so does one
+            // whose VM the node does not hold yet: nothing says that it does not run.
             let runs = held.as_ref().is_some_and(|entry| {
-                matches!(entry.state, NodeState::Running | NodeState::Warm)
-                    && entry.record.execution_generation.0 == row.generation
-            }) && core.live.filed(&sandbox).is_some();
+                matches!(
+                    entry.state,
+                    NodeState::Running
+                        | NodeState::Warm
+                        | NodeState::Snapshotting
+                        | NodeState::Forking
+                ) && entry.record.execution_generation.0 == row.generation
+            }) && (core.live.filed(&sandbox).is_some() || core.is_unheld(&sandbox));
             let revoked = held.as_ref().and_then(|entry| lapsed(core, entry));
             if let Some(why) = &revoked {
                 tracing::info!(%sandbox, %why, "a network does not open again after the start");

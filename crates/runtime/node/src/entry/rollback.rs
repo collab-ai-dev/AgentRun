@@ -113,7 +113,7 @@ impl<D: Driver + 'static> Engine<D> {
             && let Err((handle, error)) = core.end_vm(mutation.operation_id, live)
         {
             if let Some(live) = handle {
-                core.live.file(sandbox, live);
+                core.file(sandbox, live);
             }
             let _ = core.network.open_egress(sandbox);
             let mut running = entry.to_draft();

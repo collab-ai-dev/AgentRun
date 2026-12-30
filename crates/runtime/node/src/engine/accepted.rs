@@ -114,7 +114,7 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(Refusal::new(RefusalCode::NodeDraining, "the node drains"));
         }
         if create.builds_stock {
-            core.pressure_now(|pressure| pressure.admits(Addition::WarmBuild))?;
+            core.pressure.lock().admits(Addition::WarmBuild)?;
         }
         let reservation = core.reserve_memory(create.class, create.guest_mib)?;
         let conditions = core.conditions_with_disk();
@@ -142,11 +142,10 @@ impl<D: Driver + 'static> Engine<D> {
     /// start through. An offer names no class, so it is judged as the class refused last: its
     /// create is judged by its own.
     pub(crate) fn offer_pressure(&self) -> Result<PressureLevel, Refusal> {
-        self.core.pressure_now(|pressure| {
-            pressure
-                .admits(Addition::Start(SandboxClass::LatencySensitive))
-                .map(|()| pressure.level())
-        })
+        let pressure = self.core.pressure.lock();
+        pressure
+            .admits(Addition::Start(SandboxClass::LatencySensitive))
+            .map(|()| pressure.level())
     }
 
     /// Refuses an offer whose guest the host's memory does not hold beside the `promised` bytes
@@ -233,19 +232,17 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// The host memory a start of `class` begins with: what was reserved when the node accepted
-    /// the placed create of `operation`, or a reservation now. The offer `held` keeps the start's
-    /// room, if one does.
+    /// the placed create of `operation`, or a reservation now.
     pub(crate) fn start_memory(
         &self,
         operation: &OperationId,
-        held: Option<&OperationId>,
         class: SandboxClass,
         guest_mib: u64,
     ) -> Result<MemoryReservation, Refusal> {
         let accepted = self.accepted_memory.lock().remove(operation);
         match accepted {
             Some(reservation) => Ok(reservation),
-            None => self.reserve_memory_beside(held, class, guest_mib),
+            None => self.reserve_memory(class, guest_mib),
         }
     }
 

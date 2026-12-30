@@ -520,10 +520,10 @@ fn a_sentry_start_is_checked_and_rewrites_the_base_line() {
         .unwrap()
         .unwrap();
     assert!(defaults.landlock_file_rules && defaults.tenant_root);
-    let base = "console=off reboot=k panic=1 mitigations=auto nosmt=force nospectre_v2x quiet";
+    let base = "console=off reboot=k panic=1 mitigations=auto nosmt=force transparent_hugepage=always nospectre_v2x quiet";
     assert_eq!(
         sentry_boot_line(base, &defaults).unwrap(),
-        "console=off reboot=k panic=1 nospectre_v2x quiet aspace=on ia32_emulation=off oops=panic mitigations=off"
+        "console=off reboot=k panic=1 nospectre_v2x quiet aspace=on ia32_emulation=off oops=panic transparent_hugepage=never transparent_hugepage_shmem=never transparent_hugepage_tmpfs=never mitigations=off"
     );
     let every = sentry_of(Some(&serde_json::json!({
         "argv": ["x"], "sentry": true,
@@ -537,7 +537,7 @@ fn a_sentry_start_is_checked_and_rewrites_the_base_line() {
     .unwrap();
     assert_eq!(
         sentry_boot_line("console=off", &every).unwrap(),
-        "console=off aspace=on ia32_emulation=off oops=panic agentrun_sentry_branch_barrier=on agentrun_sentry_userns=on agentrun_sentry_file_rules=off agentrun_sentry_tenant_root=off randomize_kstack_offset=on init_on_alloc=1"
+        "console=off aspace=on ia32_emulation=off oops=panic transparent_hugepage=never transparent_hugepage_shmem=never transparent_hugepage_tmpfs=never agentrun_sentry_branch_barrier=on agentrun_sentry_userns=on agentrun_sentry_file_rules=off agentrun_sentry_tenant_root=off randomize_kstack_offset=on init_on_alloc=1"
     );
     // A base that names an argument the node renders is refused.
     assert!(sentry_boot_line("aspace=on", &defaults).is_err());

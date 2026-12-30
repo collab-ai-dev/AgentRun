@@ -1305,8 +1305,8 @@ fn a_disk_that_no_guest_wrote_to_is_published_as_its_base() {
 
 /// A layered checkpoint of a node's sandbox standing for one restored over a served memory
 /// device: its served record names `chain` (the chain a seed of its `memory.base` encodes,
-/// unless another is given) as the chain the device served. Answers the checkpoint and the
-/// seed's document.
+/// unless another is given) as the chain the device served. The chain is another tenant's, as a
+/// published template's is. Answers the checkpoint and the seed's document.
 pub(crate) fn served_layers(
     node: &FakeNode,
     chain: Option<String>,
@@ -1342,7 +1342,7 @@ pub(crate) fn served_layers(
                 cpu_template: "T0".to_owned(),
             },
             compression: Default::default(),
-            subject: ArtifactId::new_v7(false, crate::testing::tenant()),
+            subject: ArtifactId::new_v7(false, crate::testing::other_tenant()),
             producer: "test",
         },
         &agentrun_publication::Stop::new(),

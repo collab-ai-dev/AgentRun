@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{
-    BoxError, Disposition, ErrorExt, InternalCode, PublicCode, StatusCode, stack_trace_debug,
+    BoxError, Disposition, ErrorExt, InternalCode, PUBLIC_DETAIL_MAX, PublicCode, StatusCode,
+    stack_trace_debug,
 };
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_launch::{LaunchError, Refusal, RefusalCode};
@@ -110,6 +111,8 @@ pub enum EngineError {
     #[snafu(display("the node is recovering {what}"))]
     Recovering {
         what: String,
+        /// When it is worth another call: the next try of what is recovered.
+        after: Duration,
         #[snafu(implicit)]
         location: Location,
     },
@@ -140,6 +143,9 @@ pub enum EngineError {
     StartFailed {
         sandbox: SandboxId,
         reason: String,
+        /// The last the application wrote to its standard error: told to who asked for the
+        /// start, and to no log.
+        output: Option<String>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -514,7 +520,18 @@ impl EngineError {
     }
 
     pub(crate) fn recovering(what: impl Into<String>) -> Self {
-        RecoveringSnafu { what: what.into() }.build()
+        Self::recovering_for(what, None)
+    }
+
+    /// The refusal of a call that is worth another one after `wait`, where that is known.
+    pub(crate) fn recovering_for(what: impl Into<String>, wait: Option<Duration>) -> Self {
+        RecoveringSnafu {
+            what: what.into(),
+            after: wait
+                .unwrap_or(RECOVERING_RETRY_AFTER)
+                .max(RECOVERING_RETRY_AFTER),
+        }
+        .build()
     }
 
     pub(crate) fn ambiguous(what: impl Into<String>) -> Self {
@@ -668,9 +685,14 @@ impl ErrorExt for EngineError {
             EngineError::HookAborted { reason, .. } => {
                 Some(format!("the guest's hook refused the capture: {reason}"))
             }
-            EngineError::StartFailed { reason, .. } => {
-                Some(format!("the application did not start: {reason}"))
-            }
+            EngineError::StartFailed { reason, output, .. } => Some(match output {
+                // The end of what it wrote says more than its beginning, which a bound would keep.
+                Some(output) => format!(
+                    "the application did not start: {reason}; it wrote: {}",
+                    last_of(output, PUBLIC_DETAIL_MAX.saturating_sub(64 + reason.len()))
+                ),
+                None => format!("the application did not start: {reason}"),
+            }),
             EngineError::EnvdNotReady { reason, .. } => {
                 Some(format!("the SDK daemon did not come up: {reason}"))
             }
@@ -695,9 +717,8 @@ impl ErrorExt for EngineError {
 
     fn retry_after(&self) -> Option<Duration> {
         match self {
-            EngineError::Recovering { .. } | EngineError::Halted { .. } => {
-                Some(RECOVERING_RETRY_AFTER)
-            }
+            EngineError::Recovering { after, .. } => Some(*after),
+            EngineError::Halted { .. } => Some(RECOVERING_RETRY_AFTER),
             EngineError::Refused { refusal, .. } => {
                 refusal.retry_after_ms().map(Duration::from_millis)
             }
@@ -725,6 +746,15 @@ pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
         cause = under.source();
     }
     text
+}
+
+/// The last `max` bytes of `text`, from the start of a character.
+fn last_of(text: &str, max: usize) -> &str {
+    let mut from = text.len().saturating_sub(max);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    &text[from..]
 }
 
 #[cfg(test)]

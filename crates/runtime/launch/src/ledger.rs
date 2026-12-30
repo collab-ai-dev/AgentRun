@@ -172,21 +172,17 @@ impl LedgerView {
             .is_some_and(|used| used.fits_within(&self.ceiling))
     }
 
-    /// Whether some resource the node sells has reached its ceiling: the ledger's reading of
-    /// host pressure, which is then critical. A resource with a ceiling of 0 (a plane that is
-    /// off) is not counted.
-    pub fn any_ceiling_reached(&self) -> bool {
-        self.any_ceiling_reached_beside(&Charge::ZERO)
-    }
-
-    /// As [`LedgerView::any_ceiling_reached`], with the room `own` of one start left out: what
-    /// the others hold.
-    pub fn any_ceiling_reached_beside(&self, own: &Charge) -> bool {
-        let used = self.used().map(|used| used.saturating_sub(own));
-        crate::charge::Resource::ALL.into_iter().any(|resource| {
-            let ceiling = self.ceiling.get(resource);
-            ceiling > 0 && used.is_none_or(|used| used.get(resource) >= ceiling)
-        })
+    /// Whether a ceiling is reached that every start needs room below. The network slots are
+    /// none: a start with no native network takes no slot.
+    pub fn is_full(&self) -> bool {
+        let used = self.used();
+        crate::charge::Resource::ALL
+            .into_iter()
+            .filter(|resource| *resource != crate::charge::Resource::NetworkSlots)
+            .any(|resource| {
+                let ceiling = self.ceiling.get(resource);
+                ceiling > 0 && used.is_none_or(|used| used.get(resource) >= ceiling)
+            })
     }
 }
 

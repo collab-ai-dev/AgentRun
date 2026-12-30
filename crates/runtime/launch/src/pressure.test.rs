@@ -130,19 +130,14 @@ fn disk_rises_above_each_watermark_and_falls_0_02_below() {
 }
 
 #[test]
-fn the_ledger_is_critical_at_any_ceiling_and_the_level_is_the_worst_reading() {
+fn a_full_node_reports_critical_and_judges_by_its_host() {
     let mut p = pressure();
     p.observe_disk(860_000);
     assert_eq!(p.level(), PressureLevel::Elevated);
-    assert_eq!(
-        p.observe_ledger(true).entered(),
-        Some(PressureLevel::Critical)
-    );
-    assert_eq!(p.level(), PressureLevel::Critical);
-    p.observe_ledger(false);
-    assert_eq!(p.ledger_level(), PressureLevel::Normal);
+    assert_eq!(p.reported_level(false), PressureLevel::Elevated);
+    assert_eq!(p.reported_level(true), PressureLevel::Critical);
     assert_eq!(p.level(), PressureLevel::Elevated);
-    assert_eq!(p.disk_level(), PressureLevel::Elevated);
+    assert!(!p.ends_idle_stock());
 }
 
 #[test]
@@ -164,7 +159,7 @@ fn each_level_refuses_what_it_names() {
                 p.observe_disk(910_000);
             }
             PressureLevel::Critical => {
-                p.observe_ledger(true);
+                p.observe_disk(960_000);
             }
         }
         assert_eq!(p.level(), level);

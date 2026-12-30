@@ -123,3 +123,33 @@ fn the_simulated_backend_boots_no_guest_kernel_and_is_held_to_nothing() {
         ReadyExpectation::default()
     );
 }
+
+#[tokio::test]
+async fn a_cancel_and_an_exit_each_end_the_wait_of_a_call_at_once() {
+    use std::time::Duration;
+
+    use agentrun_vmm_driver::{ExitSignal, ExitStatus};
+
+    use super::CancelFlag;
+    let soon = |flag: CancelFlag| async move {
+        tokio::time::timeout(Duration::from_secs(5), flag.ended())
+            .await
+            .is_ok()
+    };
+    let (vmm, watch) = ExitSignal::new();
+    let attempt = CancelFlag::new();
+    let call = attempt.or_exit(watch);
+    let waiting = tokio::spawn(soon(call.clone()));
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    // The VMM's exit ends the call and not the attempt.
+    vmm.fire(ExitStatus::Exited(0));
+    assert!(waiting.await.unwrap());
+    assert!(!attempt.is_cancelled());
+    let waiting = tokio::spawn(soon(attempt.clone()));
+    tokio::task::yield_now().await;
+    attempt.cancel();
+    assert!(waiting.await.unwrap());
+    // One that is set already waits for nothing.
+    assert!(soon(attempt).await);
+}

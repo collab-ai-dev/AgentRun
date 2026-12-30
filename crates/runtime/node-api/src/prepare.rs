@@ -291,7 +291,6 @@ fn build<D: Driver + 'static>(
         order.sandbox,
         order.operation,
         Some(order.artifact),
-        false,
         prime.as_ref(),
     )?;
     let mut sealed = crate::cell::sealed_descriptor(engine, owner, &artifact)?;

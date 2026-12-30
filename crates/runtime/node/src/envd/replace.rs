@@ -192,7 +192,7 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Makes due what the daemon of `entry`'s run lacks, unless the node watches it, or knows
     /// that something is due of it, already.
-    fn recheck_envd(&self, entry: &SandboxEntry) {
+    pub(crate) fn recheck_envd(&self, entry: &SandboxEntry) {
         let envd = &self.core.envd;
         let (sandbox, generation) = (entry.sandbox_id, entry.record.execution_generation);
         let runs = matches!(

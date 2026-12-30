@@ -835,8 +835,9 @@ impl<D: Driver + 'static> Engine<D> {
     /// Resumes and thaws each guest a root-disk checkpoint left owed, removes the partial hold
     /// of each capture that was not accepted, and records it `abandoned`: a start runs it, and so
     /// does each maintenance pass, under the sandbox lock (`locked`), which waits for a capture
-    /// that runs. A row whose VM the node does not hold owes its guest nothing.
-    pub(crate) fn mend_rootfs_cuts(&self, locked: bool) {
+    /// that runs. A row whose VM the node does not hold owes its guest nothing; one whose VM it
+    /// does not hold yet waits for that. `only` names the one sandbox it is for, if any.
+    pub(crate) fn mend_rootfs_cuts(&self, only: Option<SandboxId>, locked: bool) {
         let core = &self.core;
         let rows = match rows_in(core, phase::PLANNED) {
             Ok(rows) => rows,
@@ -847,6 +848,9 @@ impl<D: Driver + 'static> Engine<D> {
         };
         for row in rows {
             let sandbox = row.sandbox;
+            if only.is_some_and(|only| only != sandbox) || core.is_unheld(&sandbox) {
+                continue;
+            }
             // The lock waits for a capture that runs: it leaves its row captured or abandoned.
             let _lock = if locked {
                 match core.lock(sandbox, Access::Mutate) {

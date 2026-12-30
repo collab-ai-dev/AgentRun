@@ -32,6 +32,9 @@ managed = false
 # fact_transport = "tls"
 # placement_domain = "eu-west"
 # heartbeat_interval_secs = 5
+# How long a step of the start, a settling check after a restart or the backing keeper may stand
+# before the process counts as hung: /livez answers 503, and systemd restarts it.
+# progress_stall_secs = 300
 # consumer_replicas = 3
 # The node's own state: its store, run directories and template catalog.
 system_dir = "/var/lib/agentrun"

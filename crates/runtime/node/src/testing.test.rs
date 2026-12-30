@@ -114,6 +114,13 @@ pub enum FakeFault {
     CutFails(Disposition),
     /// The next call that runs a stopped guest again is not answered.
     ResumeFails,
+    /// The next adoption hears nothing of the VMM, which proves nothing. One that is to end is
+    /// bound all the same.
+    AdoptUnanswered,
+    /// The next adoption proves that the VMM is not the one expected.
+    AdoptRefused,
+    /// The next look at the run directories fails.
+    DiscoverFails,
     /// The next held guest runs again, and the call that asked for it hears nothing.
     ResumeUnheard,
     /// The node dies once the next stopped guest runs again, before the call answers.
@@ -138,7 +145,7 @@ struct Proc {
     stopped: bool,
     silent: bool,
     oom_kills: u64,
-    unowned: bool,
+    unowned: Option<UnownedReason>,
     exit: Arc<ExitSignal>,
     /// The VM was booted and never captured: the one VM an image of every page may capture.
     fresh: bool,
@@ -368,8 +375,13 @@ impl FakeHost {
 
     /// Marks a VMM's claim as one the node cannot verify.
     pub fn disown(&self, backend: BackendId) {
+        self.disown_for(backend, Some(UnownedReason::ClaimDoesNotVerify));
+    }
+
+    /// Has no trustworthy claim be found of a VMM for `reason`, or its own again.
+    pub fn disown_for(&self, backend: BackendId, reason: Option<UnownedReason>) {
         if let Some(proc) = self.state.lock().procs.get_mut(&backend) {
-            proc.unowned = true;
+            proc.unowned = reason;
         }
     }
 
@@ -643,7 +655,7 @@ impl FakeDriver {
                 stopped: false,
                 silent,
                 oom_kills: 0,
-                unowned: false,
+                unowned: None,
                 exit: Arc::new(exit),
                 fresh: state == ProcState::Running,
                 stands_on_memory: false,
@@ -971,6 +983,17 @@ impl Driver for FakeDriver {
             Some(agentrun_vmm_driver::VmUsage {
                 cpu_usec: 1_000 + state.cpu_usec,
                 memory_bytes: spec.size.mem_mib() << 20,
+                ..agentrun_vmm_driver::VmUsage::default()
+            })
+        }))
+    }
+
+    fn usage_of_all(&self) -> Option<agentrun_vmm_driver::UsageRead> {
+        let host = self.host.clone();
+        Some(agentrun_vmm_driver::UsageRead::new(move || {
+            Some(agentrun_vmm_driver::VmUsage {
+                cpu_usec: 1_000 + host.state.lock().cpu_usec,
+                memory_bytes: 7 << 20,
                 ..agentrun_vmm_driver::VmUsage::default()
             })
         }))
@@ -1713,6 +1736,9 @@ impl Driver for FakeDriver {
 
     fn discover(&self) -> agentrun_vmm_driver::Result<Discovery> {
         self.call("discover");
+        if (self.host.take(|fault| *fault == FakeFault::DiscoverFails)).is_some() {
+            return Err(failed("discover", Disposition::NotApplied));
+        }
         let state = self.host.state.lock();
         let mut found = Discovery::default();
         let netns = HostPath::new("/run/netns/fake").unwrap();
@@ -1724,11 +1750,14 @@ impl Driver for FakeDriver {
                 .system_dir
                 .join("vms")
                 .join(proc.backend_id.to_string());
-            if proc.unowned || proc.claim.verify(&self.key).is_err() {
+            let verifies = proc.claim.verify(&self.key).is_ok();
+            let unowned =
+                (proc.unowned.clone()).or((!verifies).then_some(UnownedReason::ClaimDoesNotVerify));
+            if let Some(reason) = unowned {
                 found.unowned.push(UnownedVmm {
                     backend_id: proc.backend_id,
                     run_dir,
-                    reason: UnownedReason::ClaimDoesNotVerify,
+                    reason,
                 });
                 continue;
             }
@@ -1763,12 +1792,20 @@ impl Driver for FakeDriver {
         expect: &AdoptionExpectation,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("adopt");
+        let unanswered = |fault: &FakeFault| *fault == FakeFault::AdoptUnanswered;
+        if !expect.to_end && self.host.take(unanswered).is_some() {
+            return Err(failed("adopt", Disposition::NotApplied));
+        }
+        let refused = self.host.take(|fault| *fault == FakeFault::AdoptRefused);
         let state = self.host.state.lock();
         let refuse = |reason: &str| DriverError::AdoptionRefused {
             backend_id: found.backend_id.to_string(),
             reason: reason.to_owned(),
             location: snafu::location!(),
         };
+        if refused.is_some() {
+            return Err(refuse("another process start time"));
+        }
         let proc = state
             .procs
             .get(&found.backend_id)
@@ -1785,6 +1822,18 @@ impl Driver for FakeDriver {
             backend_id: proc.backend_id,
             pid: proc.pid,
         })
+    }
+
+    fn end_nameless(&self, backend_id: BackendId) -> agentrun_vmm_driver::Result<()> {
+        self.call("end_nameless");
+        let nameless = (self.host.state.lock().procs.get(&backend_id))
+            .is_some_and(|proc| proc.unowned == Some(UnownedReason::NoManifest));
+        let survives = self.host.take(|fault| *fault == FakeFault::KillSurvives);
+        if !nameless || survives.is_some() {
+            return Err(failed("end_nameless", Disposition::NotApplied));
+        }
+        self.host.exit(backend_id);
+        Ok(())
     }
 
     fn reclaim_pool_leftovers(&self) -> agentrun_vmm_driver::Result<usize> {
@@ -1805,6 +1854,8 @@ impl std::fmt::Debug for WriteBackStep {
 
 #[derive(Clone, Debug, Default)]
 pub struct Script {
+    /// How long each hook runs.
+    pub hook_lasts: Duration,
     /// Sandboxes whose `before_checkpoint` hook aborts.
     pub abort_before_checkpoint: Vec<SandboxId>,
     /// An abort of `before_checkpoint` asks for a pause of the disks alone at an expiry.
@@ -1901,6 +1952,9 @@ pub struct Script {
     pub probes: usize,
     /// How many of the next probes do not pass.
     pub unready_probes: usize,
+    /// Applications (by their command) that end right after their launch: why, and what each
+    /// wrote last.
+    pub ends_at_once: BTreeMap<String, (String, String)>,
     /// Every freeze and thaw of a guest's filesystems: the sandbox and whether it froze.
     pub freezes: Vec<(SandboxId, bool)>,
     /// Guests whose agent freezes no filesystem.
@@ -2337,8 +2391,10 @@ impl GuestAgent for FakeGuest {
         target: &GuestTarget,
         point: HookPoint,
         key: &str,
-        _bound: Duration,
+        bound: Duration,
     ) -> Result<HookOutcome, GuestError> {
+        let lasts = self.script.lock().hook_lasts;
+        std::thread::sleep(lasts.min(bound));
         let mut script = self.script.lock();
         self.host.journal.push(match point {
             HookPoint::BeforeCheckpoint => "guest: before_checkpoint",
@@ -2886,12 +2942,19 @@ impl GuestAgent for FakeGuest {
             .map_or((fake_epoch(target), 0), |(epoch, revision, _)| {
                 (epoch.clone(), *revision)
             });
+        let ended = (script.launched.iter().rev())
+            .find(|(sandbox, _)| *sandbox == target.sandbox_id)
+            .and_then(|(_, argv)| script.ends_at_once.get(argv.first()?))
+            .cloned();
+        let phase = ended.as_ref().map_or(phase, |_| "failed".to_owned());
+        let (failure, last_output) = ended.unzip();
         Ok(crate::subsystems::GuestApplication {
             generation,
             phase,
             environment_epoch: epoch,
             environment_revision: revision,
-            failure: None,
+            failure,
+            last_output,
         })
     }
 
@@ -2938,13 +3001,14 @@ impl GuestAgent for FakeGuest {
             environment_epoch: epoch,
             environment_revision: revision,
             failure: None,
+            last_output: None,
         })
     }
 
     fn probe_application(
         &self,
         target: &GuestTarget,
-        _probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        _application: &agentrun_guest_wire::operations::StartApplicationRequest,
         _bound: Duration,
     ) -> Result<bool, GuestError> {
         let mut script = self.script.lock();
@@ -2960,7 +3024,7 @@ impl GuestAgent for FakeGuest {
             .find(|(sandbox, _)| *sandbox == target.sandbox_id)
             .and_then(|(_, argv)| argv.first().cloned())
             .unwrap_or_default();
-        Ok(!script.never_ready.contains(&argv0))
+        Ok(!script.never_ready.contains(&argv0) && !script.ends_at_once.contains_key(&argv0))
     }
 
     fn replace_application(
@@ -3010,6 +3074,7 @@ impl GuestAgent for FakeGuest {
             environment_epoch: current.environment_epoch,
             environment_revision: current.environment_revision,
             failure: (phase == "failed").then(|| "the readiness check failed".to_owned()),
+            last_output: None,
         })
     }
 
@@ -3790,6 +3855,11 @@ impl StartAssembly for FakeAssembly {
 /// The tenant of every test sandbox.
 pub fn tenant() -> TenantId {
     TenantId::from_value(1_234_567).unwrap()
+}
+
+/// Another tenant: the owner of templates that the test tenant may start from.
+pub fn other_tenant() -> TenantId {
+    TenantId::from_value(7_654_321).unwrap()
 }
 
 /// A new sandbox ID of the test tenant.

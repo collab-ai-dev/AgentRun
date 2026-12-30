@@ -75,6 +75,7 @@ impl<D: Driver + 'static> Engine<D> {
             running.state = NodeState::Running;
             running.updated_at_ms = now;
             running.record.backend_id = Some(backend);
+            running.record.display = core.shows_display(backend);
             running.record.deadline_ms = held.running_deadline_ms;
             running.record.runs_again = true;
             // The room the seal kept charged to the held VMM is the run's again, with no check a
@@ -131,7 +132,7 @@ impl<D: Driver + 'static> Engine<D> {
         let mut draft = running.to_draft();
         draft.state = NodeState::Quarantined;
         draft.updated_at_ms = core.now_ms();
-        core.live.file(sandbox, held.live);
+        core.file(sandbox, held.live);
         core.network.held_runs_on(sandbox);
         let step = WriterUse::Step;
         core.commit(&operation, step, sandbox, Some(draft), &[], None)?;
@@ -194,7 +195,7 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(target) = &target {
             crate::entry::capture_mounts::release(core, target, &operation);
         }
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         core.network.held_runs_on(sandbox);
         let artifact = running.record.snapshot.as_ref().map(|s| s.artifact_id);
         let mut whole = running.to_draft();

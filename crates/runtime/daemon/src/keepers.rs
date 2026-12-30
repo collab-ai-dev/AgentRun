@@ -17,11 +17,12 @@ use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
 use agentrun_node::subsystems::RemoteChannel;
-use agentrun_node::{BackingEnd, Engine, METRICS};
+use agentrun_node::{BackingEnd, Engine, METRICS, progress};
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_remote::keeper::{
     DeviceKey, EndReason, KeeperSettings, Observed, ProcessState, SeenDevice,
@@ -327,12 +328,18 @@ pub async fn keep<D: Driver + 'static>(
 ) {
     let mut tick = tokio::time::interval(KEEPER_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let marks = Arc::clone(engine.progress());
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => {
+                marks.ended(progress::KEEPERS);
+                return;
+            }
         }
         let now = tokio::time::Instant::now();
+        // A pass that never comes back leaves the mark where it is.
+        marks.moved(progress::KEEPERS, "a pass");
         let engine = engine.clone();
         let passed = tokio::task::spawn_blocking(move || {
             // A pass that panics loses nothing: the keepers come back, and the next tick passes.
@@ -354,6 +361,7 @@ pub async fn keep<D: Driver + 'static>(
             // Only a runtime that stops cancels the blocking task.
             Err(error) => {
                 tracing::warn!(%error, "a keeper pass was cancelled; the keepers stop");
+                marks.ended(progress::KEEPERS);
                 return;
             }
         }

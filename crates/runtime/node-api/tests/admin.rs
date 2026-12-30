@@ -4,7 +4,9 @@
 
 mod support;
 
-use agentrun_node::{DrainProgress, FenceReason};
+use std::time::{Duration, Instant};
+
+use agentrun_node::{DrainProgress, FenceReason, progress};
 use http::StatusCode;
 use serde_json::json;
 use support::{ADMIN, CONTROL, TestNode, call};
@@ -118,6 +120,31 @@ async fn livez_fails_once_the_engine_stopped() {
     assert_eq!(live.body["phase"], "stopping");
     let info = call(&router, "GET", "/v1/info", Some(ADMIN), &[], None).await;
     assert_eq!(info.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn livez_fails_while_a_mark_of_the_process_stands_and_names_it_alone() {
+    let node = TestNode::new();
+    let router = node.router();
+    let marks = node.engine().progress();
+    // A host that booted less than the bound ago has no instant this old to give.
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(301)) else {
+        return;
+    };
+    marks.moved_at(progress::KEEPERS, "a pass over /data/secret", long_ago);
+    let live = call(&router, "GET", "/livez", None, &[], None).await;
+    assert_eq!(live.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(live.body["stalled"]["name"], progress::KEEPERS);
+    assert!(live.body["stalled"]["secs"].as_u64().unwrap() >= 301);
+    // The route asks for no credential: what the mark is at stays in the log.
+    assert!(!live.body.to_string().contains("secret"), "{:#}", live.body);
+    let ready = call(&router, "GET", "/readyz", None, &[], None).await;
+    assert_eq!(ready.status, StatusCode::OK, "readiness does not judge it");
+
+    marks.moved(progress::KEEPERS, "a pass");
+    let live = call(&router, "GET", "/livez", None, &[], None).await;
+    assert_eq!(live.status, StatusCode::OK);
+    assert!(live.body.get("stalled").is_none(), "{:#}", live.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]

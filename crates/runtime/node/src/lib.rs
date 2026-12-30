@@ -42,6 +42,7 @@ mod ledger;
 mod metrics;
 mod placement;
 pub mod policies;
+pub mod progress;
 mod recovery;
 mod restore;
 mod settings;
@@ -51,7 +52,9 @@ pub mod versions;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
 pub use agentrun_publication::RoundBase;
-pub use background::{Background, MEMORY_SAMPLE_PERIOD, parse_meminfo};
+pub use background::{
+    Background, MEMORY_SAMPLE_PERIOD, parse_meminfo, parse_memory_stall, read_host_memory,
+};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{
     AcceptedCreate, Access, AdmissionFence, AttemptGuard, AttemptJoin, Attempts, CHECKPOINT_KIND,
@@ -78,17 +81,16 @@ pub use entry::{
     CreateRequest, DiagnosticsAsk, DiscardOutcome, DiskSettleReport, DrainReport, FenceOutcome,
     ForkOutcome, ForkRequest, FreeDisk, GuestKit, HandoffFailure, HandoffOutcome, HeldCondemnation,
     JobPhase, KillOutcome, LifecyclePatch, LifecyclePolicy, MAX_POLICY_BUDGET, MAX_PREPARATIONS,
-    Mutation, NetworkBinding, PatchRequest, PauseRequest, PolicyUpdate, ProbeReport,
-    PublicationKind, PublicationOrder, PublicationStatus, RegisterOutcome, ReliefReport,
-    RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage, ResizeOutcome, ResizeRequest,
-    RestoreStatus, RollbackRequest, RootSet, RoundPrefetch, RoundPrefetched, RowNetwork,
-    SandboxView, SnapshotOutcome, SnapshotRequest, StandingBinding, StandingSlot, StartOptions,
-    StartSource, StatedNetwork, StockBuild, SweepReport, TakeRequest, TemplateDisk,
-    TemplateIdentity, TemplatePull, TemplateRegistration, WarmBuildRequest, WarmFailure,
-    WarmKillOutcome, WarmProbeReport, WarmProfile, accepts, check_template_name,
-    configured_registrations, hold_registered_files, is_stock, restate_bindings, row_diagnostics,
-    row_kept_versions, row_live_mounts, row_network, row_toolkits, standing_bindings,
-    standing_slots,
+    Mutation, NetworkBinding, PatchRequest, PauseRequest, PolicyUpdate, PublicationKind,
+    PublicationOrder, PublicationStatus, RegisterOutcome, ReliefReport, RemoteCheckpoint,
+    RemoteDisk, ReplicaReport, ReplicaStage, ResizeOutcome, ResizeRequest, RestoreStatus,
+    RollbackRequest, RootSet, RoundPrefetch, RoundPrefetched, RowNetwork, SandboxView,
+    SnapshotOutcome, SnapshotRequest, StandingBinding, StandingSlot, StartOptions, StartSource,
+    StatedNetwork, StockBuild, SweepReport, TakeRequest, TemplateDisk, TemplateIdentity,
+    TemplatePull, TemplateRegistration, WarmBuildRequest, WarmFailure, WarmKillOutcome,
+    WarmProbeReport, WarmProfile, accepts, check_template_name, configured_registrations,
+    hold_registered_files, is_stock, restate_bindings, row_diagnostics, row_kept_versions,
+    row_live_mounts, row_network, row_toolkits, standing_bindings, standing_slots,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, BuildImages,
@@ -101,7 +103,7 @@ pub use entry::{
     daemon_of, kernel_switcher, node_runtime, node_tenant, read_reference, read_registered,
     read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
 };
-pub use entry::{BUILD_GRACE, StartupPrime, build_lifecycle};
+pub use entry::{BUILD_GRACE, StartupPrime, build_lifecycle, build_work};
 pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};
 pub use entry::{DistributionLevel, FlatAsk, HYDRATION_TICK, HeldStartup, HydrationReport};
 pub use entry::{HELD_FIRST_RETRY, HELD_MOST_RETRY};
@@ -136,3 +138,7 @@ mod model;
 #[cfg(test)]
 #[path = "scenarios.test.rs"]
 mod scenarios;
+
+#[cfg(test)]
+#[path = "writes.test.rs"]
+mod writes;

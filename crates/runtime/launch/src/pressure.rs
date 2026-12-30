@@ -124,7 +124,6 @@ pub enum Addition {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HostPressure {
     thresholds: PressureThresholds,
-    ledger: PressureLevel,
     memory: PressureLevel,
     disk: PressureLevel,
     memory_step: Option<u64>,
@@ -136,7 +135,6 @@ impl HostPressure {
         thresholds.validate()?;
         Ok(HostPressure {
             thresholds,
-            ledger: PressureLevel::Normal,
             memory: PressureLevel::Normal,
             disk: PressureLevel::Normal,
             memory_step: None,
@@ -148,14 +146,21 @@ impl HostPressure {
         &self.thresholds
     }
 
-    /// The node's pressure: the worst of its readings.
+    /// The host's pressure: the worst of its readings. What the node starts, builds and ends is
+    /// judged by it. A full capacity ledger is no reading of it: it refuses each start by itself,
+    /// for the resource that is short.
     pub fn level(&self) -> PressureLevel {
-        self.ledger.max(self.memory).max(self.disk)
+        self.memory.max(self.disk)
     }
 
-    /// The ledger's reading.
-    pub const fn ledger_level(&self) -> PressureLevel {
-        self.ledger
+    /// The level a node reports: its host's, and critical once it is `full`, which places a
+    /// sandbox on another node first.
+    pub fn reported_level(&self, full: bool) -> PressureLevel {
+        if full {
+            PressureLevel::Critical
+        } else {
+            self.level()
+        }
     }
 
     /// The host memory reading.
@@ -166,20 +171,6 @@ impl HostPressure {
     /// The disk reading.
     pub const fn disk_level(&self) -> PressureLevel {
         self.disk
-    }
-
-    /// The ledger's reading: critical while any ceiling is reached, normal otherwise.
-    pub fn observe_ledger(&mut self, any_ceiling_reached: bool) -> LevelChange {
-        let before = self.ledger;
-        self.ledger = if any_ceiling_reached {
-            PressureLevel::Critical
-        } else {
-            PressureLevel::Normal
-        };
-        LevelChange {
-            before,
-            after: self.ledger,
-        }
     }
 
     /// A host memory reading: elevated at the elevated used ratio or the stall threshold, high

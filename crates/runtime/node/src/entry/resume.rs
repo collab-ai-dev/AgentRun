@@ -204,6 +204,7 @@ impl<D: Driver + 'static> Engine<D> {
         .map_err(|reason| EngineError::StartFailed {
             sandbox,
             reason,
+            output: None,
             location: snafu::location!(),
         })?;
         Ok(resumed)
@@ -390,6 +391,9 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             PlanStart::Restore
         };
+        // What its previous VMM still holds is counted beside what this resume takes: near the
+        // node's limits both do not fit.
+        wait_release(core, sandbox, core.settings.resume_release_wait);
         let mut guard = StartGuard::new(core);
         if let Some(offer) = flat.as_ref().filter(|_| !cold) {
             match core.lease_flat(offer) {
@@ -417,7 +421,6 @@ impl<D: Driver + 'static> Engine<D> {
         if let Err(error) = core.publication.stop(sandbox) {
             tracing::warn!(%sandbox, %error, "a publication of a resumed sandbox did not stop");
         }
-        wait_release(core, sandbox, core.settings.resume_release_wait);
 
         let mut resuming = entry.to_draft();
         resuming.state = NodeState::Resuming;
@@ -521,21 +524,10 @@ pub(crate) fn wait_release<D: Driver + 'static>(
     sandbox: SandboxId,
     wait: Duration,
 ) {
-    let until = Instant::now() + wait;
-    loop {
-        let held = core
-            .live
-            .launches()
-            .iter()
-            .any(|(_, owner)| *owner == sandbox)
-            && core.live.filed(&sandbox).is_none();
-        if !held || Instant::now() >= until {
-            if held {
-                tracing::info!(%sandbox, "a resume goes on while its previous VMM still exits");
-            }
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if core.live.filed(&sandbox).is_none()
+        && !core.live.wait_released(&sandbox, Instant::now() + wait)
+    {
+        tracing::info!(%sandbox, "a resume goes on while its previous VMM still exits");
     }
 }
 
@@ -738,6 +730,7 @@ fn commit_running<D: Driver + 'static>(
     running.record.execution_id = Some(execution);
     running.record.execution_generation = live.generation;
     running.record.backend_id = Some(live.backend_id);
+    running.record.display = core.shows_display(live.backend_id);
     running.record.deadline_ms = running_deadline(core, row.record.lifecycle.ttl_secs, now);
     running.record.end_reason = None;
     // A restored guest holds its environment under its own epoch, which a reseed renews: the
@@ -756,7 +749,7 @@ fn commit_running<D: Driver + 'static>(
         brought.run.write(&mut running.record)?;
         session = brought.session;
     }
-    core.live.file(sandbox, live);
+    core.file(sandbox, live);
     let done = applied(
         operation,
         Some(serde_json::json!({ "execution_id": execution.to_string() })),
@@ -818,7 +811,7 @@ pub(crate) fn settle_failed_restore<D: Driver + 'static>(
         RestoreFailure::InDoubt { vm, error } => {
             let backend = vm.as_ref().map(|live| live.backend_id);
             if let Some(live) = vm {
-                core.live.file(sandbox, live);
+                core.file(sandbox, live);
             }
             let mut quarantined = row.to_draft();
             quarantined.state = NodeState::Quarantined;

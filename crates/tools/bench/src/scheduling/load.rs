@@ -354,7 +354,7 @@ fn name_of(reason: &Reason) -> String {
         Reason::Unsupported => "unsupported".to_owned(),
         Reason::Unplaced(Unplaced::OutcomeAmbiguous) => "outcome_ambiguous".to_owned(),
         Reason::Unplaced(why) => format!("unplaced: {why:?}"),
-        Reason::Failed { class, code } => format!("failed: {class:?} {code:?}"),
+        Reason::Failed { class, code, .. } => format!("failed: {class:?} {code:?}"),
         Reason::Rejected { code, .. } => format!("rejected: {code:?}"),
         Reason::DeadlineExceeded => "deadline_exceeded".to_owned(),
         Reason::Cancelled => "cancelled".to_owned(),

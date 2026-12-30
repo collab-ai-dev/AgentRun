@@ -72,6 +72,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | CR2 | CP | Create, steps 10 to 13 | driver `create` | Row ended, recorded cancelled; a redelivery is refused; `QueryOperation` answers `failed` (`failure-matrix.md#failures-by-node-state`, `create.md#dedup-across-a-restart`) | BP after the `creating` commit |
 | CR3 | CP | Create, steps 13 to 20 | `running` commit | As CR2, and the VM is killed. Where its death is not proven the row and its resources stay (`restart-and-adoption.md#inventory`); a VMM that does not end leaves the row `quarantined` with its backend ID, holding its resources until a kill proves the VMM gone (`restart-and-adoption.md#inventory`) | BP after driver `create` returns |
 | CR4 | CP | Create, after step 20 | — | `running`, adopted where the claim verifies, watched | BP after the `running` commit |
+| CR5 | CP | Create or restore, the VMM process taken (from the pool or spawned) | the manifest file | As CR2. A VMM with no manifest that no row names is ended by the next start, with its run directory (`restart-and-adoption.md#adoption-evidence`) | BP after the start took its process |
 | AP1 | API | Create, `TryCreate` sent | node's answer | Attempt unknown; charge held for budget plus `clock_skew_allowance_ms`; a ready orphan lives until its TTL (`create.md#charge`). a ready attempt the dead replica dispatched lives until its TTL, listed and safe to delete (the stated limit of `create.md#charge`) | `SIGKILL` the replica at BP after send |
 | T1 | CP | Take, steps 2 to 7 | take commit | Stock stays; an admission a crash left on stock is closed; stock with an unfinished configuration intent is destroyed (`warm-stock.md#restart`) | BP before the step 7 write |
 | T2 | CP | Take, after step 7 | — | `running`; a replay answers the sandbox it took | BP after the commit |
@@ -176,7 +177,7 @@ was written.
 
 | Points | Driven by |
 |---|---|
-| CR1, P4, T1, T2 | Crashed in the engine's tests (test `every_named_kill_point_of_the_slice_is_reached`) |
+| CR1, CR5, P4, T1, T2 | Crashed in the engine's tests (test `every_named_kill_point_of_the_slice_is_reached`) |
 | CR2, CR3, CR4, P1, P2, P3, P5, S1, S2, RS2, K1 | Crashed in the engine's tests, as above, and the scenarios `r1.restart.*` that carry the point's name |
 | AD1 | Crashed in the engine's tests (test `a_restart_killed_at_the_adoption_of_a_vmm_leaves_it_to_the_next_restart`), and the scenario `r1.restart.ad1-killed-at-adoption` |
 | E1, E2, E3, E4 | Crashed in the engine's tests (tests `e1_a_crash_before_select_leaves_the_row_pending_and_the_retry_installs_its_own`, `e2_a_crash_after_select_installs_the_selected_result_and_never_encodes_again`, `e3_and_e4_resume_from_the_row`), and the scenario `r2.encode-crash` |

@@ -14,17 +14,24 @@ use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 use snafu::ResultExt;
 
-use crate::engine::{Engine, GateState, Wake};
+use crate::engine::{Engine, Wake};
+use crate::entry::probe::Pace;
+use crate::entry::warm::WarmProbeReport;
 use crate::error::{IoSnafu, Result, StoreSnafu};
 
 /// The host memory sampler's period.
 pub const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 
-/// The tick of the stock probe and refill.
-pub const WARM_TICK: Duration = Duration::from_secs(1);
+/// The tick of both probes and of the stock's refill.
+pub const PROBE_TICK: Duration = Duration::from_secs(1);
 
-/// How often an interrupted resume that waits for the mount ledger is looked at again.
+/// How often an interrupted operation that waits for the mount ledger is looked at again.
 const FINISH_POLL: Duration = Duration::from_millis(100);
+
+/// How often the sandboxes gated since a restart are looked through for those that are due.
+const SETTLE_POLL: Duration = Duration::from_secs(1);
+/// The longest one pass over them waits for its guests: as long as one ask, and a little.
+const SETTLE_PASS: Duration = Duration::from_secs(6);
 
 /// The longest the hydration loop waits before it looks at the stop again.
 const HYDRATION_SLICE: Duration = Duration::from_millis(250);
@@ -147,6 +154,36 @@ pub fn parse_meminfo(text: &str) -> Option<MemoryReading> {
     })
 }
 
+/// The host memory's stall signal: the share of the last 10 s in which some task waited for
+/// memory. A node whose guests' images fill the page cache reclaims long before the memory that
+/// counts as available runs out.
+const MEMORY_STALL: &str = "/proc/pressure/memory";
+
+/// The stall of a `/proc/pressure/memory` text, in hundredths of a percent: `avg10` of its `some`
+/// line.
+pub fn parse_memory_stall(text: &str) -> Option<u32> {
+    let some = text.lines().find_map(|line| line.strip_prefix("some "))?;
+    let share = some
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("avg10="))?;
+    let (whole, hundredths) = share.split_once('.')?;
+    let whole: u32 = whole.parse().ok()?;
+    let hundredths: u32 = (hundredths.len() == 2).then(|| hundredths.parse().ok())??;
+    whole.checked_mul(100)?.checked_add(hundredths)
+}
+
+/// Reads the host's memory with its stall. A kernel without the stall signal, and a read of it
+/// that fails, keeps the stall of `last`.
+pub fn read_host_memory(last: Option<&MemoryReading>) -> Option<MemoryReading> {
+    let mut reading = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+    reading.stall_centipercent = std::fs::read_to_string(MEMORY_STALL)
+        .ok()
+        .as_deref()
+        .and_then(parse_memory_stall)
+        .unwrap_or_else(|| last.map_or(0, |last| last.stall_centipercent));
+    Some(reading)
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// Starts the background loops.
     pub fn start_background(&self) -> Result<Background> {
@@ -177,35 +214,44 @@ impl<D: Driver + 'static> Engine<D> {
             })?,
         );
 
-        let probe_period = settings.agent_probe_period;
+        let probe_period = settings.agent_probe_period.max(PROBE_TICK);
         threads.push(
             self.spawn("engine-probe", &stopper, move |engine, stopper| {
-                while !stopper.wait(probe_period) {
-                    engine.probe_agents();
+                let mut pace = Pace::default();
+                while !stopper.wait(PROBE_TICK) {
+                    let due = pace.due(engine.probed_guests(), PROBE_TICK, probe_period);
+                    if due > 0 {
+                        pace.asked(engine.probe_agents(due), probe_period);
+                    }
                 }
             })?,
         );
 
-        // The stock probe paces itself: a 1 s tick asks ceil(population x tick / period)
-        // guests of stock, so silent guests slow the rounds and never stack them; the refill of
-        // the node's own profiles follows each tick.
-        let warm_period = settings.warm_probe_period.max(WARM_TICK);
+        // Silent stock slows its own rounds and never stacks them, and stops no refill: what a
+        // round had no time for is owed to the next.
+        let warm_period = settings.warm_probe_period.max(PROBE_TICK);
         threads.push(self.spawn("engine-warm", &stopper, move |engine, stopper| {
-            while !stopper.wait(WARM_TICK) {
-                let population = engine.core.stock.list().len();
-                let most = (population as u128 * WARM_TICK.as_millis())
-                    .div_ceil(warm_period.as_millis().max(1));
-                let most = usize::try_from(most).unwrap_or(usize::MAX);
-                if most > 0 {
-                    let report = engine.probe_warm(most);
+            let mut pace = Pace::default();
+            while !stopper.wait(PROBE_TICK) {
+                let due = pace.due(engine.core.stock.idle(), PROBE_TICK, warm_period);
+                let until = Instant::now() + PROBE_TICK;
+                let report = engine.probe_warm(due, until);
+                if report != WarmProbeReport::default() {
+                    pace.asked(report.asked, warm_period);
                     tracing::debug!(?report, "a stock probe round ended");
                 }
+                engine.note_state();
+            }
+        })?);
+
+        // The node's own profiles, whose builds each take as long as a create.
+        threads.push(self.spawn("engine-refill", &stopper, |engine, stopper| {
+            while !stopper.wait(PROBE_TICK) {
                 for built in engine.refill_warm() {
                     if let Err(error) = built {
                         tracing::debug!(%error, "a refill of stock stopped");
                     }
                 }
-                engine.note_state();
             }
         })?);
 
@@ -343,8 +389,8 @@ impl<D: Driver + 'static> Engine<D> {
             }
         })?);
 
-        // The VMM exits are taken by `launch_release_workers` threads: a burst's exits each wait
-        // for the lock of a sandbox whose kill still commits, so two were too few.
+        // The VMM exits are taken by `launch_release_workers` threads: each release takes down
+        // what a start laid out, and a burst's kills all exit at once.
         for index in 0..self.core.settings.launch_release_workers.max(1) {
             threads.push(self.spawn(
                 if index == 0 {
@@ -361,6 +407,16 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                 },
             )?);
+        }
+
+        // Whether an exit was a death is asked under its sandbox's lock, which an operation may
+        // hold for seconds: threads of their own wait for it.
+        for name in ["engine-death-0", "engine-death"] {
+            threads.push(self.spawn(name, &stopper, |engine, stopper| {
+                while !stopper.stopped() && engine.is_alive() {
+                    engine.judge_next(Duration::from_millis(500));
+                }
+            })?);
         }
 
         // The SDK daemons: a few workers attach their watches and replace the ones that ended,
@@ -382,29 +438,17 @@ impl<D: Driver + 'static> Engine<D> {
             )?);
         }
 
+        // The sandboxes that a restart could not judge, and the guests that have not answered
+        // since: each when it is due on its own clock.
         threads.push(self.spawn("engine-settle", &stopper, |engine, stopper| {
-            let mut wait = Duration::from_secs(1);
-            while !stopper.wait(wait) {
-                let unsettled = engine
-                    .core
-                    .gate
-                    .gated()
-                    .iter()
-                    .any(|(_, state)| *state == GateState::Unsettled);
-                if !unsettled {
-                    wait = Duration::from_secs(1);
-                    continue;
-                }
-                let report = engine.settle_pass(Instant::now() + Duration::from_secs(5));
-                wait = if report.unanswered == 0 {
-                    Duration::from_secs(1)
-                } else {
-                    (wait * 2).min(Duration::from_secs(300))
-                };
+            while !stopper.wait(SETTLE_POLL) {
+                engine.recover_unheld();
+                engine.settle_pass(Instant::now() + SETTLE_PASS);
+                engine.note_gated();
             }
         })?);
 
-        // The resumes a restart interrupted, until none is left. No stop waits for it: a provider
+        // The operations a restart interrupted, until none is left. No stop waits for it: a provider
         // or a worker may take its whole bound to answer, and what is not finished the next
         // start finds again.
         drop(self.spawn("engine-finish", &stopper, |engine, stopper| {
@@ -418,13 +462,16 @@ impl<D: Driver + 'static> Engine<D> {
 
         #[cfg(target_os = "linux")]
         threads.push(self.spawn("engine-meminfo", &stopper, |engine, stopper| {
+            if !std::path::Path::new(MEMORY_STALL).exists() {
+                tracing::warn!(
+                    "the kernel tells no memory stall ({MEMORY_STALL}): only the used share tells this host's memory pressure"
+                );
+            }
+            let mut last = None;
             while !stopper.wait(MEMORY_SAMPLE_PERIOD) {
-                if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
-                    .ok()
-                    .as_deref()
-                    .and_then(parse_meminfo)
-                {
+                if let Some(reading) = read_host_memory(last.as_ref()) {
                     engine.record_memory(&reading);
+                    last = Some(reading);
                 }
             }
         })?);

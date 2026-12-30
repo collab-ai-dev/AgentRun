@@ -199,8 +199,9 @@ over the chain is not to be had, the publication is refused before the commit, a
 
 ### 6. The commit
 
-1. The source calls `archives:handoff` with `source_ms`, the time from the VMM pause to the commit
-on its monotonic clock.
+1. The source calls `archives:handoff` with `source_ms`, the time from the call that pauses the VMM to the commit
+on its monotonic clock. The rounds before that call are no part of it. A source that started again since holds no
+VM and states none. `handoff_phase_seconds` splits this time: the capture with its seal, the encode, the layout and the commit's call.
 
 2. Before the store is asked, the API server has the target **hold the closure**
 (`artifacts/{id}:hold`): the target imports it from the source while the source's guest is

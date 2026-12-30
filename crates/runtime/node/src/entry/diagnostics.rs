@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::Engine;
 use crate::error::{EngineError, Result};
+use crate::metrics::{DrainEnd, METRICS};
 use crate::settings::EngineSettings;
 use crate::subsystems::GuestTarget;
 
@@ -270,6 +271,23 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     fn drain_target(&self, drain: &DrainTarget) -> Result<Drained> {
+        let drained = self.ask_and_keep(drain);
+        let end = match &drained {
+            Ok(_) => DrainEnd::Answered,
+            Err(_) => DrainEnd::Failed,
+        };
+        METRICS.diagnostics_drains_total.with(end).inc();
+        if let Ok(kept) = &drained {
+            if kept.dropped {
+                METRICS.diagnostics_batches_refused_total.inc();
+            } else {
+                (METRICS.diagnostics_samples_total).add(kept.samples as u64);
+            }
+        }
+        drained
+    }
+
+    fn ask_and_keep(&self, drain: &DrainTarget) -> Result<Drained> {
         let core = &self.core;
         let store = Arc::clone(core.diagnostics.store()?);
         let settings = &core.settings.diagnostics;

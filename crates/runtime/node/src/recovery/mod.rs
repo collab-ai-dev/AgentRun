@@ -5,37 +5,41 @@
 //! verifies and names its row's sandbox, tenant and execution generation, finishes or unwinds
 //! every operation a crash interrupted by the evidence each row gives, holds the VMMs no row
 //! accounts for, and rebuilds the launch ledger. A sandbox of role `build` is ended instead,
-//! since the restart forgot its build. The captures that must run again run next, under recovery
-//! access. The settling phase then asks every adopted guest whether it is usable; only an answer
-//! that proves it unusable quarantines. The node serves once every guest answered once or the
-//! settling deadline passed. The interrupted resumes and rollbacks are finished beside that
-//! ([`finish`]): their guests need the mount ledger and the egress workers.
+//! since the restart forgot its build. A row whose recovery told nothing keeps its gate and is
+//! recovered again ([`unheld`]). The settling phase then asks every adopted guest once whether it
+//! is usable ([`settle`]), and the node serves. The captures that must run again and the
+//! interrupted resumes and rollbacks are finished beside that ([`finish`]): one sandbox's debt is
+//! no reason to refuse the others.
 
 pub(crate) mod finish;
+mod settle;
+mod unheld;
+
+pub use settle::SettleReport;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use agentrun_error::{Disposition, ErrorExt, InternalCode};
+use agentrun_error::{Disposition, InternalCode};
 use agentrun_identity::{
     BackendId, ExecutionGeneration, ExecutionId, OperationId, SandboxId, SemanticDigest, Tenancy,
 };
 use agentrun_launch::StartKind as PlanStart;
 use agentrun_node_store::{
     CancelEnd, CancelRecord, NodeState, OperationEntry, OperationPhase, RestoreAttempt,
-    SandboxEntry, SandboxRole, WriterUse,
+    SandboxEntry, WriterUse,
 };
 use agentrun_vmm_driver::discovery::{AdoptionExpectation, DiscoveredVm, remove_run_dir};
-use agentrun_vmm_driver::{Capture, CaptureForm, Driver, MemoryForm, Vm};
+use agentrun_vmm_driver::{Capture, CaptureForm, Driver, DriverError, MemoryForm, Vm};
 use snafu::ResultExt;
 
 use crate::clock::after_secs;
 use crate::engine::{
-    Access, Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest, Phase,
-    StartGuard, advance, applied, failed, next_generation,
+    Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest, Phase, StartGuard,
+    advance, applied, failed, next_generation,
 };
 use crate::entry::capture::{Captured, remove_checkpoint, sealed_on_disk, unmake_checkpoint};
 use crate::entry::pause::{
@@ -45,9 +49,10 @@ use crate::entry::resume::{OwnRestore, restore_own};
 use crate::entry::snapshot::{SnapshotRun, run_snapshot, seal_snapshot};
 use crate::entry::{end_run, ended_draft};
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::progress::RECOVERY;
 use crate::recovery::finish::Unfinished;
+use crate::recovery::unheld::{Evidence, in_doubt};
 use crate::restore::describe;
-use crate::subsystems::{CancelFlag, GuestError};
 
 /// What inventory found and did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,6 +73,10 @@ pub struct InventoryReport {
     pub finalized: usize,
     /// VMMs no row accounts for.
     pub unaccounted: usize,
+    /// Rows whose recovery told nothing: their sandboxes are gated and recovered again.
+    pub unheld: usize,
+    /// VMMs that a start left before it named them, ended.
+    pub nameless_ended: usize,
     /// Launches that could not be planned again.
     pub unreserved: usize,
     /// Run directories of VMMs that are gone, removed.
@@ -81,19 +90,8 @@ pub struct InventoryReport {
     pub flat_memory: crate::flat::ReconcileReport,
 }
 
-/// What the settling phase found.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SettleReport {
-    /// Guests that answered.
-    pub answered: usize,
-    /// Guests that disqualified themselves: quarantined.
-    pub disqualified: usize,
-    /// Guests still unanswered: they stay gated and are asked again.
-    pub unanswered: usize,
-}
-
-/// Work that runs after inventory, under recovery access.
-enum Deferred {
+/// Work that inventory leaves, under recovery access.
+pub(crate) enum Deferred {
     Pause(Arc<SandboxEntry>, PauseRun),
     Snapshot(Arc<SandboxEntry>, SnapshotRun),
     /// A guest that a move held stopped and that was on its way back to running.
@@ -101,6 +99,19 @@ enum Deferred {
     Resize(Arc<SandboxEntry>, OperationEntry),
     /// A live network policy update, settled by the kernel's evidence.
     PolicyUpdate(Arc<SandboxEntry>, OperationEntry),
+}
+
+impl Deferred {
+    /// The row whose work it is.
+    pub(crate) fn row(&self) -> &Arc<SandboxEntry> {
+        match self {
+            Deferred::Pause(entry, _)
+            | Deferred::Snapshot(entry, _)
+            | Deferred::GoesBack(entry)
+            | Deferred::Resize(entry, _)
+            | Deferred::PolicyUpdate(entry, _) => entry,
+        }
+    }
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -113,6 +124,7 @@ impl<D: Driver + 'static> Engine<D> {
         let finished = self.finish_resumes();
         inventory.finalized += finished.finalized;
         inventory.rerun += finished.rerun;
+        inventory.quarantined += finished.quarantined;
         let settled = self.settle(self.core.settings.settle_deadline);
         Ok((inventory, settled))
     }
@@ -135,6 +147,8 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let deferred = self.inventory(&mut report)?;
+        core.progress
+            .moved(RECOVERY, "read the flat memory catalog");
         // The flat memory catalog is rebuilt from its files once every adopted execution took
         // the lease of the image it maps, and before anything is offered, built or evicted.
         report.flat_memory = core.flat.reconcile();
@@ -154,13 +168,14 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
+        core.progress
+            .moved(RECOVERY, "state what the sandboxes hold");
+        // While no call passes the gate: a kill needs no recovery from here on.
+        self.leave(deferred, &mut report);
         core.gate.end_inventory();
         *core.phase.lock() = Phase::Settling;
         // Every row is known now, and its VM filed: what each SDK daemon lacks is due.
         self.watch_envd_rows();
-        for work in deferred {
-            self.run_deferred(work, &mut report);
-        }
         self.name_archives();
         // A guest a frozen cut left paused or frozen answers no settling ask.
         self.mend_cuts();
@@ -192,7 +207,15 @@ impl<D: Driver + 'static> Engine<D> {
         {
             tracing::warn!(%error, "pool stock a previous process left was not reclaimed");
         }
-        let found = self.discover()?;
+        let found = self.until_it_tells("look at the run directories", || {
+            core.driver
+                .discover()
+                .map_err(|source| EngineError::Driver {
+                    operation: "discover",
+                    source,
+                    location: snafu::location!(),
+                })
+        })?;
         for gone in &found.gone {
             if remove_run_dir(&gone.run_dir).is_ok() {
                 report.gone_removed += 1;
@@ -202,6 +225,10 @@ impl<D: Driver + 'static> Engine<D> {
         // left in the delta roots belongs to no one now.
         report.deltas_swept = self.sweep_delta_roots(&found);
         self.core.leave_old_imports();
+        let discovered: Vec<(BackendId, Option<SandboxId>)> = (found.owned.iter())
+            .map(|vm| (vm.backend_id, Some(vm.manifest.owner_lease.sandbox_id)))
+            .chain(found.unowned.iter().map(|vmm| (vmm.backend_id, None)))
+            .collect();
         let mut owned: HashMap<SandboxId, Vec<DiscoveredVm>> = HashMap::new();
         for vm in found.owned {
             owned
@@ -209,11 +236,14 @@ impl<D: Driver + 'static> Engine<D> {
                 .or_default()
                 .push(vm);
         }
-        self.end_open_restores()?;
-        let unowned: Vec<BackendId> = found.unowned.iter().map(|vm| vm.backend_id).collect();
+        self.until_it_tells("end the restores under way", || self.end_open_restores())?;
+        let unowned = self.end_nameless(found.unowned, report);
         let mut in_flight: HashMap<SandboxId, Vec<OperationEntry>> = HashMap::new();
         for shard in core.store.shards() {
-            for operation in shard.journal().in_flight().context(StoreSnafu)? {
+            let open = self.until_it_tells("read the operations in flight", || {
+                shard.journal().in_flight().context(StoreSnafu)
+            })?;
+            for operation in open {
                 // The open row of a disk version is settled by what its store has, before
                 // anything else looks at the sandbox: it stops no other step, and no row with
                 // it open is taken for a sandbox with two operations.
@@ -236,29 +266,19 @@ impl<D: Driver + 'static> Engine<D> {
         for kill in kills {
             let sandbox = kill.sandbox_id;
             killed.insert(sandbox);
+            // A VMM that does not end is the sweep's from here on, and keeps its charge.
+            let mut exiting = None;
             for vm in owned.remove(&sandbox).unwrap_or_default() {
-                if let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation) {
-                    let _ = core.end_vm(kill.operation_id, live);
+                if !self.end_found(&vm, kill.operation_id) {
+                    core.unaccounted.lock().insert(vm.backend_id);
+                    report.unaccounted += 1;
+                    exiting = Some(vm.backend_id);
                 }
             }
-            if let Some(entry) = core.row(&sandbox) {
-                let mut draft = ended_draft(&entry, None, true, core.now_ms())?;
-                crate::entry::ended::state_end(core, &mut draft, Some(kill.operation_id));
-                if core
-                    .commit(
-                        &kill.operation_id,
-                        WriterUse::Step,
-                        sandbox,
-                        Some(draft),
-                        &[],
-                        None,
-                    )
-                    .is_ok()
-                {
-                    report.ended += 1;
-                    let _ = core.unrecorded.forget(&sandbox);
-                    core.gate.kill_recorded(&sandbox);
-                }
+            if let Some(entry) = core.row(&sandbox)
+                && self.record_kill(&entry, kill.operation_id, exiting)
+            {
+                report.ended += 1;
             }
         }
 
@@ -268,21 +288,16 @@ impl<D: Driver + 'static> Engine<D> {
             if killed.contains(&sandbox) {
                 continue;
             }
+            core.progress.moved(RECOVERY, "recover the sandboxes");
             let vmms = owned.remove(&sandbox).unwrap_or_default();
             let operations = in_flight.remove(&sandbox).unwrap_or_default();
-            if entry.record.role == Some(SandboxRole::Build) {
-                if let Err(error) = self.end_build_row(&entry, vmms, operations, &unowned, report) {
-                    tracing::error!(%sandbox, %error, "a build sandbox did not end; it is quarantined");
-                    let _ = self.quarantine(&entry, entry.record.backend_id, None, report);
-                }
-                continue;
-            }
-            if let Err(error) =
-                self.recover_row(&entry, vmms, operations, &unowned, report, &mut deferred)
-            {
-                tracing::error!(%sandbox, %error, "a row's recovery failed; it is quarantined");
-                let _ = self.quarantine(&entry, entry.record.backend_id, None, report);
-            }
+            let evidence = Evidence {
+                vmms,
+                operations,
+                unowned: &unowned,
+                saw_a_vm: false,
+            };
+            self.recover_or_put_off(&entry, evidence, report, &mut deferred);
         }
 
         // VMMs of no live row: one generation behind an ended row is ended again; any other is
@@ -295,27 +310,24 @@ impl<D: Driver + 'static> Engine<D> {
                     row.state == NodeState::Ended
                         && claim.checked_add(1) == Some(row.record.execution_generation.0)
                 });
-                if behind
-                    && let Some(live) = self.adopt(&vm, claim)
-                    && core.end_vm(OperationId::new_create(), live).is_ok()
-                {
+                if behind && self.end_found(&vm, OperationId::new_create()) {
                     continue;
                 }
                 core.unaccounted.lock().insert(vm.backend_id);
                 report.unaccounted += 1;
             }
         }
-        for backend in unowned {
-            let named = core
-                .store
-                .live_rows()
-                .iter()
-                .any(|row| row.record.backend_id == Some(backend));
-            if !named {
-                core.unaccounted.lock().insert(backend);
-                report.unaccounted += 1;
-            }
+        let named = self.named_vmms();
+        for backend in unowned.keys().filter(|backend| !named.contains(backend)) {
+            core.unaccounted.lock().insert(*backend);
+            report.unaccounted += 1;
         }
+        // The VMMs that a start left before it named them count among the ended ones.
+        let discovered: Vec<_> = discovered
+            .into_iter()
+            .filter(|(backend, sandbox)| sandbox.is_some() || unowned.contains_key(backend))
+            .collect();
+        self.name_the_rest(&discovered, report);
         if !core.unaccounted.lock().is_empty() {
             core.fence.close(FenceReason::Unaccounted);
         }
@@ -333,42 +345,28 @@ impl<D: Driver + 'static> Engine<D> {
                     ),
                     core.now_ms(),
                 )?;
-                core.commit(
+                let recorded = core.commit(
                     &operation.operation_id,
                     WriterUse::Step,
                     operation.record.sandbox_id,
                     None,
                     &[record],
                     None,
-                )?;
-                report.orphan_operations += 1;
+                );
+                match recorded {
+                    Ok(_) => report.orphan_operations += 1,
+                    Err(error) => {
+                        tracing::warn!(operation = %operation.operation_id, %error, "the operation of a sandbox that is gone is not closed; the next start asks again");
+                    }
+                }
             }
         }
 
         // The launch ledger from the surviving executions.
         for (sandbox, backend, _) in core.live.sandboxes() {
-            let Some(entry) = core.row(&sandbox) else {
-                continue;
-            };
-            let start = if entry.record.start.kind == agentrun_node_store::StartKind::Restore {
-                PlanStart::Restore
-            } else {
-                PlanStart::Boot
-            };
-            match core.plan_launch(start, entry.record.size.mem_mib()) {
-                Ok(lease) => {
-                    core.live
-                        .with_launch(&backend, |launch| launch.lease = Some(lease));
-                }
-                Err(refusal) => {
-                    tracing::warn!(%sandbox, %refusal, "a surviving launch cannot be planned again");
-                    core.unreserved.lock().insert(sandbox);
-                    report.unreserved += 1;
-                }
+            if !self.plan_survivor(sandbox, backend) {
+                report.unreserved += 1;
             }
-        }
-        if !core.unreserved.lock().is_empty() {
-            core.fence.close(FenceReason::Unreserved);
         }
         Ok(deferred)
     }
@@ -409,6 +407,7 @@ impl<D: Driver + 'static> Engine<D> {
             .filter_map(|row| row.record.backend_id)
             .collect();
         let lives = |name: &str| {
+            core.progress.moved(RECOVERY, "sweep the disks' deltas");
             if let Ok(backend) = name.parse::<BackendId>() {
                 return running.contains(&backend)
                     || pausing.contains(&backend)
@@ -458,35 +457,46 @@ impl<D: Driver + 'static> Engine<D> {
         swept
     }
 
-    /// Discovers the live VMMs, retrying a discovery that fails retryably, 1 s doubling to 30 s.
-    fn discover(&self) -> Result<agentrun_vmm_driver::discovery::Discovery> {
+    /// Adopts a discovered VMM at the claim's generation, or takes the handle an earlier try of
+    /// the same VMM left. None where the VMM is proved not to be the one expected; an error proves
+    /// nothing, and the row is recovered again.
+    fn adopt(&self, vm: &DiscoveredVm, generation: u64) -> Result<Option<LiveVm<D::Vm>>> {
         let core = &self.core;
-        let mut wait = Duration::from_secs(1);
-        let mut tries = 0;
-        loop {
-            match core.driver.discover() {
-                Ok(found) => return Ok(found),
-                Err(error) if error.retry_after().is_some() && tries < 8 => {
-                    tracing::warn!(%error, ?wait, "discovery failed; it is asked again");
-                    std::thread::sleep(wait);
-                    wait = (wait * 2).min(core.settings.discovery_retry_max);
-                    tries += 1;
-                }
-                Err(error) => {
-                    return Err(EngineError::Driver {
-                        operation: "discover",
-                        source: error,
-                        location: snafu::location!(),
-                    });
-                }
-            }
-        }
-    }
-
-    /// Adopts a discovered VMM at the claim's generation; none where the driver refuses.
-    fn adopt(&self, vm: &DiscoveredVm, generation: u64) -> Option<LiveVm<D::Vm>> {
         let claim = &vm.manifest.owner_lease;
         crate::kp::kp_ad1(&claim.sandbox_id);
+        if core.live.filed(&claim.sandbox_id)
+            == Some((vm.backend_id, ExecutionGeneration(generation)))
+            && let Some(live) = core.live.take(&claim.sandbox_id)
+        {
+            return Ok(Some(live));
+        }
+        self.bind(vm, generation, false)
+            .map_err(|source| EngineError::Driver {
+                operation: "adopt",
+                source,
+                location: snafu::location!(),
+            })
+    }
+
+    /// Binds a discovered VMM that is to end, whatever its API and its guest say. None where it
+    /// cannot be bound.
+    fn adopt_to_end(&self, vm: &DiscoveredVm) -> Option<LiveVm<D::Vm>> {
+        let claim = &vm.manifest.owner_lease;
+        crate::kp::kp_ad1(&claim.sandbox_id);
+        self.bind(vm, claim.generation, true)
+            .unwrap_or_else(|error| {
+                tracing::warn!(backend_id = %vm.backend_id, %error, "a VMM that is to end is not bound");
+                None
+            })
+    }
+
+    fn bind(
+        &self,
+        vm: &DiscoveredVm,
+        generation: u64,
+        to_end: bool,
+    ) -> agentrun_vmm_driver::Result<Option<LiveVm<D::Vm>>> {
+        let claim = &vm.manifest.owner_lease;
         let expect = AdoptionExpectation {
             sandbox_id: claim.sandbox_id,
             tenant: claim.tenant,
@@ -494,17 +504,19 @@ impl<D: Driver + 'static> Engine<D> {
             io_engine: None,
             track_dirty_pages: None,
             vmm_uid: None,
+            to_end,
         };
         match self.core.driver.adopt(vm, &expect) {
-            Ok(adopted) => Some(LiveVm {
+            Ok(adopted) => Ok(Some(LiveVm {
                 backend_id: adopted.backend_id(),
                 generation: ExecutionGeneration(generation),
                 vm: adopted,
-            }),
-            Err(error) => {
+            })),
+            Err(error @ DriverError::AdoptionRefused { .. }) => {
                 tracing::warn!(backend_id = %vm.backend_id, %error, "a VMM is not adopted");
-                None
+                Ok(None)
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -512,14 +524,14 @@ impl<D: Driver + 'static> Engine<D> {
     fn hold(&self, sandbox: SandboxId, live: LiveVm<D::Vm>, report: &mut InventoryReport) {
         self.core
             .launched_adopted(sandbox, live.generation, &live.vm);
-        self.core.live.file(sandbox, live);
+        self.core.file(sandbox, live);
         report.adopted += 1;
     }
 
     /// [`Engine::hold`] for a VMM whose exit is watched already, its sandbox gated until the work
     /// that its row left ran.
     fn file_adopted(&self, sandbox: SandboxId, live: LiveVm<D::Vm>, report: &mut InventoryReport) {
-        self.core.live.file(sandbox, live);
+        self.core.file(sandbox, live);
         self.core.gate.gate(sandbox, GateState::Unsettled);
         report.adopted += 1;
     }
@@ -579,16 +591,22 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(())
     }
 
-    /// The evidence of one row, by its state.
+    /// The evidence of one row, by its state. An error proves nothing where another try may tell
+    /// ([`unheld::tells_nothing`]): the same evidence is then judged once more, so each arm may run
+    /// again over what an earlier try of it did.
     fn recover_row(
         &self,
         entry: &Arc<SandboxEntry>,
-        vmms: Vec<DiscoveredVm>,
-        operations: Vec<OperationEntry>,
-        unowned: &[BackendId],
+        evidence: Evidence<'_>,
         report: &mut InventoryReport,
         deferred: &mut Vec<Deferred>,
     ) -> Result<()> {
+        let Evidence {
+            vmms,
+            operations,
+            unowned,
+            saw_a_vm,
+        } = evidence;
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         let generation = entry.record.execution_generation.0;
@@ -615,16 +633,18 @@ impl<D: Driver + 'static> Engine<D> {
             None => None,
         };
         let vm = vmms.into_iter().next();
-        // A live VMM the row names that no trustworthy claim owns quarantines it.
+        // A live VMM the row names that no trustworthy claim owns quarantines it; one that could
+        // not be looked at is looked at again.
         if vm.is_none()
             && let Some(backend) = entry.record.backend_id
-            && unowned.contains(&backend)
+            && let Some(reason) = unowned.get(&backend)
         {
+            in_doubt(sandbox, backend, reason)?;
             return self.quarantine(entry, Some(backend), operation.as_ref(), report);
         }
         match entry.state {
             NodeState::Creating | NodeState::Restoring => {
-                self.end_interrupted_create(entry, vm, report)
+                self.end_interrupted_create(entry, vm, saw_a_vm, report)
             }
             NodeState::Warm => {
                 match vm.filter(|vm| vm.manifest.owner_lease.generation == generation) {
@@ -638,7 +658,7 @@ impl<D: Driver + 'static> Engine<D> {
                         self.end_stock(entry, &vm, report)
                     }
                     Some(vm) => {
-                        if let Some(live) = self.adopt(&vm, generation) {
+                        if let Some(live) = self.adopt(&vm, generation)? {
                             self.hold(sandbox, live, report);
                             core.gate.gate(sandbox, GateState::Unsettled);
                             Ok(())
@@ -657,9 +677,12 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
             NodeState::Running => {
-                let adopted = vm
-                    .filter(|vm| vm.manifest.owner_lease.generation == generation)
-                    .and_then(|vm| self.adopt(&vm, generation));
+                let adopted = match vm {
+                    Some(vm) if vm.manifest.owner_lease.generation == generation => {
+                        self.adopt(&vm, generation)?
+                    }
+                    _ => None,
+                };
                 let Some(live) = adopted else {
                     return self.quarantine(
                         entry,
@@ -705,9 +728,12 @@ impl<D: Driver + 'static> Engine<D> {
                     return self.quarantine(entry, entry.record.backend_id, None, report);
                 };
                 let run = PauseRun::of(&operation)?;
-                let adopted = vm
-                    .filter(|vm| vm.manifest.owner_lease.generation == generation)
-                    .and_then(|vm| self.adopt(&vm, generation));
+                let adopted = match vm {
+                    Some(vm) if vm.manifest.owner_lease.generation == generation => {
+                        self.adopt(&vm, generation)?
+                    }
+                    _ => None,
+                };
                 if let Some(live) = &adopted {
                     core.launched_adopted(sandbox, live.generation, &live.vm);
                 }
@@ -768,9 +794,12 @@ impl<D: Driver + 'static> Engine<D> {
                     return self.quarantine(entry, entry.record.backend_id, None, report);
                 };
                 let run = SnapshotRun::of(&operation)?;
-                let adopted = vm
-                    .filter(|vm| vm.manifest.owner_lease.generation == generation)
-                    .and_then(|vm| self.adopt(&vm, generation));
+                let adopted = match vm {
+                    Some(vm) if vm.manifest.owner_lease.generation == generation => {
+                        self.adopt(&vm, generation)?
+                    }
+                    _ => None,
+                };
                 let Some(live) = adopted else {
                     return self.quarantine(entry, None, Some(&operation), report);
                 };
@@ -820,11 +849,8 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 if entry.record.warm.is_some() && entry.take_operation_id.is_none() {
                     // A take of frozen stock a crash interrupted: the stock is discarded.
-                    if let Some(vm) = vm
-                        && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
-                    {
-                        core.launched_adopted(sandbox, live.generation, &live.vm);
-                        core.live.file(sandbox, live);
+                    if let Some(vm) = vm {
+                        self.hold_to_end(&vm);
                     }
                     self.fail_operation(&operation, Disposition::NotApplied)?;
                     return match end_run(
@@ -864,14 +890,11 @@ impl<D: Driver + 'static> Engine<D> {
                         // A boot over a checkpoint's disks interrupted after its VM started: the
                         // guest never received its environment and application, so nothing
                         // finalizes it.
-                        if let Some(live) = self.adopt(&vm, generation) {
-                            core.launched_adopted(sandbox, live.generation, &live.vm);
-                            core.live.file(sandbox, live);
-                        }
+                        self.hold_to_end(&vm);
                         self.quarantine(entry, Some(vm.backend_id), Some(&operation), report)
                     }
                     Some(vm) if vm.manifest.owner_lease.generation == generation => {
-                        let Some(live) = self.adopt(&vm, generation) else {
+                        let Some(live) = self.adopt(&vm, generation)? else {
                             return self.quarantine(
                                 entry,
                                 Some(vm.backend_id),
@@ -890,12 +913,8 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                     Some(vm) => {
                         // The run the rollback replaced: it is ended before the restore again.
-                        if let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
-                            && let Err((handle, _)) = core.end_vm(operation.operation_id, live)
-                        {
-                            if let Some(live) = handle {
-                                core.live.file(sandbox, live);
-                            }
+                        if !self.end_found(&vm, operation.operation_id) {
+                            self.hold_to_end(&vm);
                             return self.quarantine(
                                 entry,
                                 Some(vm.backend_id),
@@ -924,11 +943,8 @@ impl<D: Driver + 'static> Engine<D> {
                 let Some(operation) = operation else {
                     return self.quarantine(entry, entry.record.backend_id, None, report);
                 };
-                if let Some(vm) = vm
-                    && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
-                {
-                    core.launched_adopted(sandbox, live.generation, &live.vm);
-                    core.live.file(sandbox, live);
+                if let Some(vm) = vm {
+                    self.hold_to_end(&vm);
                 }
                 let draft = operation.to_draft();
                 match end_run(
@@ -958,27 +974,23 @@ impl<D: Driver + 'static> Engine<D> {
                 let claim = vm.manifest.owner_lease.generation;
                 if claim == generation || claim.checked_add(1) == Some(generation) {
                     // A VMM of the paused run still exits: it is ended again and the row stays.
-                    if let Some(live) = self.adopt(&vm, claim) {
-                        let backend = live.backend_id;
-                        tracing::info!(%sandbox, vm = %backend, "a paused sandbox is kept on its checkpoint: the VM its pause or its move held is ended");
+                    let backend = vm.backend_id;
+                    tracing::info!(%sandbox, vm = %backend, "a paused sandbox is kept on its checkpoint: the VM its pause or its move held is ended");
+                    if !self.end_found(&vm, OperationId::new_create()) {
                         let full = core.with_book(|book| {
                             book.charge_in(&entry.record, agentrun_node_store::ChargeClass::Full)
                         });
-                        if core.end_vm(OperationId::new_create(), live).is_err() {
-                            core.with_book(|book| book.keep_exiting(sandbox, backend, full));
-                            core.unaccounted.lock().insert(backend);
-                        }
+                        core.with_book(|book| book.keep_exiting(sandbox, backend, full));
+                        core.unaccounted.lock().insert(backend);
                     }
                     return Ok(());
                 }
                 self.quarantine(entry, Some(vm.backend_id), None, report)
             }
             NodeState::Quarantined => {
-                if let Some(vm) = vm
-                    && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
-                {
-                    core.launched_adopted(sandbox, live.generation, &live.vm);
-                    core.live.file(sandbox, live);
+                // Only a kill ends it, which needs the handle and no answer of it.
+                if let Some(vm) = vm {
+                    self.hold_to_end(&vm);
                 }
                 Ok(())
             }
@@ -995,11 +1007,15 @@ impl<D: Driver + 'static> Engine<D> {
     fn end_build_row(
         &self,
         entry: &Arc<SandboxEntry>,
-        vmms: Vec<DiscoveredVm>,
-        operations: Vec<OperationEntry>,
-        unowned: &[BackendId],
+        evidence: Evidence<'_>,
         report: &mut InventoryReport,
     ) -> Result<()> {
+        let Evidence {
+            vmms,
+            operations,
+            unowned,
+            ..
+        } = evidence;
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         if vmms.len() > 1 {
@@ -1019,17 +1035,15 @@ impl<D: Driver + 'static> Engine<D> {
         }
         match vmms.into_iter().next() {
             Some(vm) => {
-                let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation) else {
+                if !self.hold_to_end(&vm) {
                     return self.quarantine(entry, Some(vm.backend_id), operations.first(), report);
-                };
-                // Filed with its launch, so its exit releases what its start laid out.
-                core.launched_adopted(sandbox, live.generation, &live.vm);
-                core.live.file(sandbox, live);
+                }
             }
             None => {
                 if let Some(backend) = entry.record.backend_id
-                    && unowned.contains(&backend)
+                    && let Some(reason) = unowned.get(&backend)
                 {
+                    in_doubt(sandbox, backend, reason)?;
                     return self.quarantine(entry, Some(backend), operations.first(), report);
                 }
             }
@@ -1063,19 +1077,8 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         let backend = vm.backend_id;
-        let ended = match self.adopt(vm, vm.manifest.owner_lease.generation) {
-            Some(live) => match core.end_vm(OperationId::new_create(), live) {
-                Ok(()) => true,
-                Err((handle, _)) => {
-                    if let Some(live) = handle {
-                        core.live.file(sandbox, live);
-                    }
-                    false
-                }
-            },
-            None => false,
-        };
-        if !ended {
+        if !self.end_found(vm, OperationId::new_create()) {
+            self.hold_to_end(vm);
             return self.quarantine(entry, Some(backend), None, report);
         }
         tracing::info!(%sandbox, "warm stock whose network slot an earlier process lost is ended");
@@ -1093,27 +1096,17 @@ impl<D: Driver + 'static> Engine<D> {
         &self,
         entry: &Arc<SandboxEntry>,
         vm: Option<DiscoveredVm>,
+        saw_a_vm: bool,
         report: &mut InventoryReport,
     ) -> Result<()> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
-        let mut vm_recorded = entry.record.backend_id.is_some();
+        let mut vm_recorded = saw_a_vm || entry.record.backend_id.is_some();
         if let Some(vm) = vm {
             vm_recorded = true;
             let backend = vm.backend_id;
-            let ended = match self.adopt(&vm, vm.manifest.owner_lease.generation) {
-                Some(live) => match core.end_vm(OperationId::new_create(), live) {
-                    Ok(()) => true,
-                    Err((handle, _)) => {
-                        if let Some(live) = handle {
-                            core.live.file(sandbox, live);
-                        }
-                        false
-                    }
-                },
-                None => false,
-            };
-            if !ended {
+            if !self.end_found(&vm, OperationId::new_create()) {
+                self.hold_to_end(&vm);
                 if entry.record.tenancy == Tenancy::BIRTH {
                     self.record_cancel(entry, CancelEnd::Ambiguous)?;
                 }
@@ -1267,20 +1260,11 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(())
     }
 
-    /// Runs one piece of work inventory left, under recovery access; the sandbox stays gated
-    /// until it ends.
+    /// Runs one piece of work inventory left; the caller holds the sandbox's lock where the node
+    /// serves. The sandbox stays gated until it ends.
     fn run_deferred(&self, work: Deferred, report: &mut InventoryReport) {
         let core = &self.core;
-        let sandbox = match &work {
-            Deferred::Pause(entry, _)
-            | Deferred::Snapshot(entry, _)
-            | Deferred::GoesBack(entry)
-            | Deferred::Resize(entry, _)
-            | Deferred::PolicyUpdate(entry, _) => entry.sandbox_id,
-        };
-        let Ok(_lock) = core.lock(sandbox, Access::Recovery) else {
-            return;
-        };
+        let sandbox = work.row().sandbox_id;
         let outcome = match work {
             Deferred::Pause(entry, run) => {
                 let operation = run.operation.operation_id;
@@ -1390,7 +1374,7 @@ impl<D: Driver + 'static> Engine<D> {
                 limits: None,
             },
         );
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         let now = core.now_ms();
         let record = match resized {
             Ok(resized) => applied(
@@ -1481,134 +1465,6 @@ impl<D: Driver + 'static> Engine<D> {
         };
         restore_own(&self.core, &restore, guard).map(|_| ())
     }
-
-    /// The settling phase: every adopted running guest is asked, 16 at a time, until each
-    /// answered once or `within` passed. The node then serves; a guest that has not answered
-    /// stays gated on its own and is asked again by [`Engine::settle_pass`].
-    pub fn settle(&self, within: Duration) -> SettleReport {
-        let core = &self.core;
-        let deadline = Instant::now() + within;
-        let mut total = SettleReport::default();
-        let mut wait = Duration::from_millis(100);
-        loop {
-            let pass = self.settle_pass(deadline);
-            total.answered += pass.answered;
-            total.disqualified += pass.disqualified;
-            total.unanswered = pass.unanswered;
-            if pass.unanswered == 0 || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
-            wait = (wait * 2).min(Duration::from_secs(300));
-        }
-        if core.check_alive().is_ok() {
-            *core.phase.lock() = Phase::Serving;
-            core.fence.clear(FenceReason::Recovering);
-        }
-        total
-    }
-
-    /// One settling pass: each gated guest is asked once, bounded by `until` and by the probe's
-    /// bound. An answer opens its gate; a guest that disqualified itself is quarantined.
-    pub fn settle_pass(&self, until: Instant) -> SettleReport {
-        let core = &self.core;
-        let gated: Vec<SandboxId> = core
-            .gate
-            .gated()
-            .into_iter()
-            .filter(|(_, state)| *state == GateState::Unsettled)
-            .map(|(sandbox, _)| sandbox)
-            .collect();
-        self.settle_guests(gated, until)
-    }
-
-    /// Asks each guest of `gated` once, as [`Engine::settle_pass`] does.
-    fn settle_guests(&self, gated: Vec<SandboxId>, until: Instant) -> SettleReport {
-        let core = &self.core;
-        let mut report = SettleReport::default();
-        let mut targets = Vec::new();
-        for sandbox in gated {
-            let target = core.row(&sandbox).and_then(|entry| {
-                let (backend, generation) = core.live.filed(&sandbox)?;
-                core.target(&entry, backend, generation)
-            });
-            match target {
-                Some(target) => targets.push(target),
-                None => core.gate.open(&sandbox),
-            }
-        }
-        let concurrency = core.settings.settle_concurrency.max(1);
-        let bound = core.settings.agent_probe_check_bound;
-        for chunk in targets.chunks(concurrency) {
-            let answers: Vec<(SandboxId, std::result::Result<(), GuestError>)> =
-                std::thread::scope(|scope| {
-                    let asks: Vec<_> = chunk
-                        .iter()
-                        .map(|target| {
-                            let guest = Arc::clone(&core.guest);
-                            let deadline = (Instant::now() + bound).min(until.max(Instant::now()));
-                            scope.spawn(move || {
-                                let cancel = CancelFlag::new();
-                                (
-                                    target.sandbox_id,
-                                    guest
-                                        // The node gated this guest when it started it.
-                                        .wait_ready(
-                                            target,
-                                            None,
-                                            &agentrun_guest_wire::ReadyExpectation::default(),
-                                            deadline,
-                                            &cancel,
-                                        )
-                                        .map(|_| ()),
-                                )
-                            })
-                        })
-                        .collect();
-                    asks.into_iter().filter_map(|ask| ask.join().ok()).collect()
-                });
-            for (sandbox, answer) in answers {
-                match answer {
-                    Ok(()) => {
-                        core.gate.open(&sandbox);
-                        report.answered += 1;
-                    }
-                    Err(GuestError::Disqualified { reason }) => {
-                        report.disqualified += 1;
-                        self.disqualify(sandbox, &reason);
-                    }
-                    Err(_) => report.unanswered += 1,
-                }
-            }
-        }
-        report
-    }
-
-    fn disqualify(&self, sandbox: SandboxId, reason: &str) {
-        let core = &self.core;
-        let Ok(_lock) = core.lock(sandbox, Access::Recovery) else {
-            return;
-        };
-        let Some(entry) = core.row(&sandbox) else {
-            return;
-        };
-        tracing::error!(%sandbox, reason, "a guest disqualified itself: quarantined");
-        let mut draft = entry.to_draft();
-        draft.state = NodeState::Quarantined;
-        draft.updated_at_ms = core.now_ms();
-        draft.record.end_reason = Some(format!("guest disqualified: {reason}"));
-        if let Err(error) = core.commit(
-            &OperationId::new_create(),
-            WriterUse::Step,
-            sandbox,
-            Some(draft),
-            &[],
-            None,
-        ) {
-            tracing::error!(%sandbox, %error, "a disqualified guest's row was not quarantined");
-        }
-        core.gate.open(&sandbox);
-    }
 }
 
 /// How a restore ended that a previous process had under way.
@@ -1648,6 +1504,7 @@ fn captured_on_disk<D: Driver + 'static>(
             drops_scratch,
         },
         directory: directory.to_path_buf(),
+        stopped: None,
     })
 }
 

@@ -11,7 +11,7 @@ use agentrun_fact_wire::node::v1 as facts;
 use agentrun_identity::{InstanceId, OfferId, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalPhase};
-use agentrun_node::{EngineError, TicketRequest};
+use agentrun_node::{EngineError, PHASES, PhaseLabel, TicketRequest};
 use agentrun_placement_actor::{ActorEvent, OfferClaim, TicketEnd};
 use agentrun_placement_wire::placement::v1 as wire;
 use agentrun_scheduling::NodeSnapshot;
@@ -25,6 +25,9 @@ use crate::server::Shared;
 
 /// The actor's tick.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
+
+/// A turn of the actor that is worth a place in the histogram: most end at once.
+const SLOW_TURN: Duration = Duration::from_millis(1);
 
 /// The scheduling class of a resource request: SHA-256 of its encoding.
 pub(crate) fn class_of(vector: Option<&facts::ResourceVector>) -> [u8; 32] {
@@ -201,7 +204,12 @@ pub(super) fn run_actor<D: Driver + 'static>(shared: &Arc<Shared<D>>) {
                 }
                 shared.placement.records.lock().expire(Instant::now());
             }
-            let events = shared.actor.run(Instant::now());
+            let turn = Instant::now();
+            let events = shared.actor.run(turn);
+            let took = turn.elapsed();
+            if took >= SLOW_TURN {
+                PHASES.observe(PhaseLabel::PlacementActorTurn, took);
+            }
             route(&shared, events);
         }
     });

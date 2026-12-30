@@ -220,7 +220,16 @@ fn lifecycle(state: NodeState) -> Option<wire::Lifecycle> {
     })
 }
 
-/// The route of a row, or none where the row is not routed.
+fn data_plane(held: bool) -> i32 {
+    if held {
+        wire::DataPlane::Held as i32
+    } else {
+        wire::DataPlane::Open as i32
+    }
+}
+
+/// The route of a row, or none where the row is not routed. The row says all of it: nothing here
+/// asks the file system, for a commit's observer calls it under its shard's writer.
 pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<wire::Route> {
     let state = lifecycle(entry.state)?;
     let record = &entry.record;
@@ -230,18 +239,14 @@ pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<w
     let vsock = run_dir
         .as_ref()
         .map(|dir| dir.vsock_socket().into_os_string().into_encoded_bytes());
-    let desktop = run_dir.as_ref().and_then(|dir| {
-        let framebuffer = dir.path().join(FRAMEBUFFER);
-        framebuffer.exists().then(|| wire::DesktopDevices {
-            framebuffer: framebuffer.into_os_string().into_encoded_bytes(),
-            tablet: dir
-                .path()
-                .join(TABLET)
-                .into_os_string()
-                .into_encoded_bytes(),
-            mouse: dir.path().join(MOUSE).into_os_string().into_encoded_bytes(),
-        })
-    });
+    let device = |dir: &RunDir, name| dir.path().join(name).into_os_string().into_encoded_bytes();
+    let desktop = (run_dir.as_ref())
+        .filter(|_| record.display)
+        .map(|dir| wire::DesktopDevices {
+            framebuffer: device(dir, FRAMEBUFFER),
+            tablet: device(dir, TABLET),
+            mouse: device(dir, MOUSE),
+        });
     let resume_mode = matches!(entry.state, NodeState::Paused | NodeState::Archiving).then(|| {
         let cold = record
             .snapshot
@@ -264,11 +269,7 @@ pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<w
             .map(|execution| execution.uuid().as_bytes().to_vec())
             .unwrap_or_default(),
         sdk: crate::envd::sdk_route(record),
-        data_plane: if held {
-            wire::DataPlane::Held
-        } else {
-            wire::DataPlane::Open
-        } as i32,
+        data_plane: data_plane(held),
         auto_resume: Some(record.lifecycle.auto_resume),
         desktop,
     })
@@ -491,11 +492,13 @@ impl NetPlane {
     /// Sends every `Admit` and `Retire` on `link` from now on (the egress workers' feeds),
     /// never to the network process; each admission the plane permits is sent there now.
     pub fn route_admissions(&self, link: Arc<dyn NetLink>) {
+        // Installed first: a change from here on goes there too, and the feeds, which read the
+        // plane themselves, take a statement twice.
+        *self.admissions_to.lock() = Some(Arc::clone(&link));
         let admits = self.state.lock().admits();
         for admit in admits {
             link.send(admit);
         }
-        *self.admissions_to.lock() = Some(link);
     }
 
     /// Adds `entries` to the export table of the admission keyed `(epoch, mark)`, as the plane
@@ -621,19 +624,17 @@ impl NetPlane {
         link.send(to_net(message));
     }
 
-    /// Projects the row again and sends its route where it changed.
+    /// Takes `route`, the projection of the row `entry`, and sends it where it changed.
     fn reroute(
-        &self,
         state: &mut PlaneState,
         sandbox: SandboxId,
         entry: Option<Arc<SandboxEntry>>,
+        route: Option<wire::Route>,
     ) {
         let held = state.held.contains(&sandbox);
-        let route = entry
-            .as_ref()
-            .and_then(|entry| route_of(&self.system_dir, entry, held));
         let message = match (route, entry) {
-            (Some(route), Some(entry)) => {
+            (Some(mut route), Some(entry)) => {
+                route.data_plane = data_plane(held);
                 state.rows.insert(sandbox, entry);
                 if state.routes.get(&sandbox) == Some(&route) {
                     return;
@@ -668,7 +669,8 @@ impl NetPlane {
             state.held.remove(&sandbox);
         }
         if let Some(entry) = state.rows.get(&sandbox).cloned() {
-            self.reroute(&mut state, sandbox, Some(entry));
+            let route = route_of(&self.system_dir, &entry, held);
+            NetPlane::reroute(&mut state, sandbox, Some(entry), route);
         }
     }
 
@@ -758,8 +760,11 @@ impl NetPlane {
 
 impl RowObserver for NetPlane {
     fn committed(&self, change: &RowChange) {
+        // Before the lock, which the commits of every shard take.
+        let route =
+            (change.after.as_ref()).and_then(|entry| route_of(&self.system_dir, entry, false));
         let mut state = self.state.lock();
-        self.reroute(&mut state, change.sandbox_id, change.after.clone());
+        NetPlane::reroute(&mut state, change.sandbox_id, change.after.clone(), route);
     }
 }
 

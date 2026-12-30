@@ -1315,8 +1315,8 @@ fn every_named_kill_point_of_the_slice_is_reached() {
     assert_eq!(
         named,
         [
-            "CR1", "CR2", "CR3", "CR4", "FT1", "FZ1", "FZ2", "K1", "P1", "P2", "P3", "P4", "P5",
-            "PJ1", "PJ2", "PJ3", "RR1", "RS2", "S1", "S2", "T1", "T2"
+            "CR1", "CR2", "CR3", "CR4", "CR5", "FT1", "FZ1", "FZ2", "K1", "P1", "P2", "P3", "P4",
+            "P5", "PJ1", "PJ2", "PJ3", "RR1", "RS2", "S1", "S2", "T1", "T2"
         ]
     );
 }

@@ -49,8 +49,7 @@ fn build(node: &FakeNode, prime: &StartupPrime) -> (SandboxId, ArtifactId, Resul
     let operation = OperationId::from_uuid(Uuid::now_v7());
     let purpose = ArtifactPurpose::StartupCheckpoint;
     let artifact = ArtifactId::of_operation(false, id.tenant(), operation, purpose);
-    let captured =
-        (node.engine()).capture_startup(id, operation, Some(artifact), false, Some(prime));
+    let captured = (node.engine()).capture_startup(id, operation, Some(artifact), Some(prime));
     (id, artifact, captured)
 }
 

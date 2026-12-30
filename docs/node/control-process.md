@@ -48,7 +48,7 @@ starts its guest on a thread of its own, outside the lane: the control plane bou
 
 - The runtime's blocking threads are the **blocking budget**: every lane at its bound, 16 archive
 calls, 2 handoff round prefetches, 8 template pulls, 8 restore closures laid out ahead, and one
-thread for each of the 17 resident loops: 171 threads with 32 starts, 379 with 240, 395 with 256. A
+thread for each of the 18 resident loops: 236 threads with 32 starts, 444 with 240, 460 with 256. A
 restore the gate admits runs on a thread of its lane place and adds none. A call that blocks names its term
 of the budget; a code rule refuses any other blocking thread, and refuses a call to a store method
 that takes a writer from an async body.
@@ -57,18 +57,22 @@ that takes a writer from an async body.
 budget, the placement workers (as many as the starts by default), the pool refill
 (`pool.refill_concurrency`, 16, at most 256), the hydration fill waiters (8), the template pulls'
 fan-out to their images (8 × 5), the diagnostics drain (4) and its writer (1), the watch thread, its chore threads (2 death threads, 4 daemon threads), the launch release workers
-(32), the settling workers, the handoff
-publication threads (16), and the threads every process starts: 465 threads with up to 32 CPUs,
-881 with 240 and 913 with 256 or more at the defaults (design goal, not measured). None grows with
-`max_sandboxes`.
+(32), the network stock's workers (8), the settling workers (16), the handoff
+publication threads (16), the waits that a kill cuts short (80: a capture or a move waits for its guest, or for the
+target of the move, on one thread more, so that a kill need not wait), the VMM driver's own (36: its VMMs' exits, their leaves, the read-ahead of
+memory images, the end of a burst's read advice, and the 32 that close held KVM VMs), and the threads every process starts (8): 548
+threads with up to 32 CPUs, 964 with 240 and 996 with 256 or more at the defaults (design goal, not measured). None
+grows with `max_sandboxes`.
 It refuses to start where `pids.max` of its cgroup or an ancestor, `kernel.pid_max` or
 `kernel.threads-max` allows fewer.
 
 - It raises its open-descriptor limit to its hard limit, and refuses to start where the hard limit
-is less than `8 × max_sandboxes + 4096 + 2 × (blocking threads + refill threads)`: 37,238 at the defaults with up to
-32 CPUs, 37,654 with 240 and 37,686 with 256 or more, against the unit's 1,048,576 (design goal, not measured). It
-then sizes its descriptor table for that many descriptors while it still has one thread: it opens one descriptor at
-the highest number and closes it. A table that grows under a burst stops every thread that opens a descriptor for
+is less than `8 × max_sandboxes + 4096 + 2 × (blocking threads + refill threads)` and what its pools hold at their
+fullest: three for each pooled VMM (its pidfd, its leaf's limit, its TAP queue), one for each stocked network slot and
+each worker that builds one, and one for each ready cgroup leaf. That is 47,204 at the defaults with up to
+32 CPUs, 47,620 with 240 and 47,652 with 256 or more, against the unit's 1,048,576 (design goal, not measured). It
+then sizes its descriptor table for that many descriptors while it still has one thread, before it makes its runtime: it
+opens one descriptor at the highest number and closes it. A table that grows under a burst stops every thread that opens a descriptor for
 the growth (M-289); a table that cannot be sized is left to grow, with a warning. Before it opens anything long-lived it takes the service manager's
 listeners, notify socket and watchdog, removes `LISTEN_*`, `NOTIFY_SOCKET` and `WATCHDOG_*` from its environment, moves
 the listeners above the block a spawn needs, and reserves that block.
@@ -237,6 +241,7 @@ every change to a sandbox: the per-sandbox lock, the operation journal, and the 
 | Agent probe | `lifecycle.agent_probe_period_secs` (60) | [lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#an-agent-that-stops-answering) |
 | Diagnostics drain | `diagnostics.drain_period_secs` (30) | Take what each recording guest kept; a non-answering guest costs a task until its bound, never a thread |
 | Replicas | Event | [lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md) |
+| Warm refill | 1 s | Build what the node's own warm profiles miss, apart from the probe: a build takes as long as a create ([node/warm-stock.md](warm-stock.md)) |
 | Warm probe | `warm.probe_period_secs` (30) | [node/warm-stock.md](warm-stock.md#probe) |
 | Network policy maintenance | 1 s | Maintain the network policies and the native activations |
 | Range discovery | 2 s | Ask the control plane which peers hold ranges |
@@ -271,12 +276,17 @@ isolates no CPU, disk queue or network bandwidth, which is a qualification measu
 
 ## Health
 
-- `/livez` answers `200` while the engine runs, and `503` once it stopped. That a start step, a settling
-check or the backing keeper has not moved for 300 s turns it to `503` too is not built.
+- `/livez` answers `200` while the engine runs and makes progress. It answers `503` once the engine
+stopped, or when one of four things that must move has stood for `node.progress_stall_secs` (300):
+a step of the start, a step of the recovery, the oldest ask of a guest, or a pass of the backing
+keeper. A wait on purpose (a store that refuses writes, a discovery that fails and is made again)
+moves its mark at each try, so it is not a stall: a restart would only begin it again.
 
 - `/readyz` answers `200` only in the serving phase. Both carry the phase, the fence reasons, the
-counts of unanswered and retrying sandboxes, the current step, `traffic_degraded` and the age of
-the last sweep. The sweep's age is reported and never judged.
+counts of sandboxes not held, not answered and not finished
+([restart-and-adoption.md](restart-and-adoption.md#sandboxes-that-wait)), the current step,
+`traffic_degraded` and the age of the last sweep. `/livez` also names what stands and for how long;
+the log says more. The sweep's age is reported and never judged.
 
 - The systemd watchdog (`WatchdogSec=60`) is fed from the same verdict. When the verdict fails, the
 feed stops, and systemd aborts and restarts the process.

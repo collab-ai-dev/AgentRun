@@ -770,9 +770,10 @@ impl Driver for FakeDriver {
             .filter(|proc| proc.state != ProcState::Exited)
             .ok_or_else(|| refuse("the process is gone"))?;
         if proc.claim.verify(&self.key).is_err()
-            || !proc
-                .claim
-                .names_run(expect.sandbox_id, expect.tenant, expect.generation)
+            || (!expect.to_end
+                && !proc
+                    .claim
+                    .names_run(expect.sandbox_id, expect.tenant, expect.generation))
         {
             return Err(refuse("the claim does not name the run"));
         }
@@ -997,6 +998,7 @@ impl GuestAgent for FakeGuest {
             environment_epoch: epoch,
             environment_revision: revision,
             failure: None,
+            last_output: None,
         })
     }
 

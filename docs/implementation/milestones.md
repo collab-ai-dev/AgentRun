@@ -91,7 +91,7 @@ authority; on two data directories, a capture that keeps a base of the other dis
 | Host | M2's host and: `cgroup.threads` (Linux 6.0) and the vCPU cgroup and memory resize proofs ([lifecycle/resize.md](../lifecycle/resize.md#host-proofs)); the systemd descriptor store |
 | Slice | Create by boot, pause, `SIGKILL` of the control process, adoption at restart, local resume under a new execution, snapshot, rollback, resize to 2 vCPUs, kill; the charge goes back only when the VMM's pidfd reports its exit |
 | Tests | Unit; Model: the lifecycle model, every command in every state with a crash at every commit point; Contract: the node-control vectors; the writer hold counts of [node/store.md](../node/store.md#write-path) (create 2 and 0, local pause 3 and 1, local resume 2); Integration on KVM |
-| Faults | KP-CR1 to KP-CR4, KP-P1 to KP-P8, KP-S1 to KP-S4, KP-RS1, KP-RS2, KP-K1 to KP-K4, KP-G2; a full or read-only shard filesystem (`store_degraded`, `unrecorded-kills`); a VMM `SIGKILL` (`vmm_exited`) and a cgroup OOM (`oom_killed`); a clock jump of the wall clock |
+| Faults | KP-CR1 to KP-CR5, KP-P1 to KP-P8, KP-S1 to KP-S4, KP-RS1, KP-RS2, KP-K1 to KP-K4, KP-G2; a full or read-only shard filesystem (`store_degraded`, `unrecorded-kills`); a VMM `SIGKILL` (`vmm_exited`) and a cgroup OOM (`oom_killed`); a clock jump of the wall clock |
 | Measurements | Level `snapshot` (50 ms, design goal); `Node store, node store burst` (M-42, M-52); `density` (M-94); `Guest reclaim` (M-49, M-55); `Agent guard` (M-103) |
 
 **Exit**: the lifecycle and restart scenarios of [acceptance.md](acceptance.md#r1-standalone-node) pass; the guest self-check passes around

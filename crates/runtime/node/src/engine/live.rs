@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_launch::{LaunchLease, MemoryReservation};
 use ahash::AHashMap;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 /// A VM handle the node holds, with the run it belongs to.
 #[derive(Debug)]
@@ -73,6 +73,11 @@ impl<V> Filed<V> {
 pub struct Live<V> {
     vms: Mutex<AHashMap<SandboxId, Arc<Filed<V>>>>,
     launches: Mutex<AHashMap<BackendId, Launch>>,
+    /// The launches taken out for their release that hold what they gave back still. Locked
+    /// before `launches`.
+    releasing: Mutex<AHashMap<BackendId, SandboxId>>,
+    /// A release is over.
+    released: Condvar,
     /// The VMMs that outlive their `SIGKILL`, each with when it was kept.
     outliving: Mutex<AHashMap<BackendId, (LiveVm<V>, Instant)>>,
 }
@@ -82,6 +87,8 @@ impl<V> Default for Live<V> {
         Live {
             vms: Mutex::new(AHashMap::new()),
             launches: Mutex::new(AHashMap::new()),
+            releasing: Mutex::new(AHashMap::new()),
+            released: Condvar::new(),
             outliving: Mutex::new(AHashMap::new()),
         }
     }
@@ -118,6 +125,11 @@ impl<V> Live<V> {
         vm.as_ref().map(f)
     }
 
+    /// How many handles are filed.
+    pub fn len(&self) -> usize {
+        self.vms.lock().len()
+    }
+
     /// The sandboxes whose handles are filed.
     pub fn sandboxes(&self) -> Vec<(SandboxId, BackendId, ExecutionGeneration)> {
         self.vms
@@ -133,6 +145,13 @@ impl<V> Live<V> {
         self.outliving
             .lock()
             .insert(vm.backend_id, (vm, Instant::now()));
+    }
+
+    /// How many VMMs outlive their `SIGKILL` now, and how long the first of them has.
+    pub fn outliving(&self) -> (usize, Duration) {
+        let outliving = self.outliving.lock();
+        let oldest = outliving.values().map(|(_, kept)| kept.elapsed()).max();
+        (outliving.len(), oldest.unwrap_or_default())
     }
 
     /// Takes the kept handle of a VMM that outlived its `SIGKILL`, where `exited` says it ended,
@@ -156,16 +175,39 @@ impl<V> Live<V> {
         self.launches.lock().insert(backend_id, launch);
     }
 
-    /// Marks a VMM exited and takes its launch out for its release; a launch a seal holds stays
-    /// for the seal to release.
+    /// Marks a VMM exited and takes its launch out for its release, which [`Live::is_released`]
+    /// ends; a launch a seal holds stays for the seal to release.
     pub fn exited(&self, backend_id: &BackendId) -> Option<Launch> {
+        let mut releasing = self.releasing.lock();
         let mut launches = self.launches.lock();
         let launch = launches.get_mut(backend_id)?;
         launch.exited = true;
         if launch.sealing {
             return None;
         }
+        releasing.insert(*backend_id, launch.sandbox);
         launches.remove(backend_id)
+    }
+
+    /// The launch that was taken out holds nothing any more.
+    pub fn is_released(&self, backend_id: &BackendId) {
+        self.releasing.lock().remove(backend_id);
+        self.released.notify_all();
+    }
+
+    /// Waits until no launch of `sandbox` is held, at most to `until`; whether that is so.
+    pub fn wait_released(&self, sandbox: &SandboxId, until: Instant) -> bool {
+        let mut releasing = self.releasing.lock();
+        loop {
+            let held = releasing.values().any(|of| of == sandbox)
+                || (self.launches.lock().values()).any(|launch| launch.sandbox == *sandbox);
+            if !held {
+                return true;
+            }
+            if self.released.wait_until(&mut releasing, until).timed_out() {
+                return false;
+            }
+        }
     }
 
     /// Holds a VMM's launch release for a seal; `false` where no launch is held.
@@ -179,12 +221,14 @@ impl<V> Live<V> {
 
     /// Ends a seal's hold: the launch of a VMM that exited meanwhile is taken out for its release.
     pub fn let_release(&self, backend_id: &BackendId) -> Option<Launch> {
+        let mut releasing = self.releasing.lock();
         let mut launches = self.launches.lock();
         let launch = launches.get_mut(backend_id)?;
         launch.sealing = false;
         if !launch.exited {
             return None;
         }
+        releasing.insert(*backend_id, launch.sandbox);
         launches.remove(backend_id)
     }
 
@@ -195,11 +239,6 @@ impl<V> Live<V> {
         f: impl FnOnce(&mut Launch) -> R,
     ) -> Option<R> {
         self.launches.lock().get_mut(backend_id).map(f)
-    }
-
-    /// The count of launches held.
-    pub fn launch_count(&self) -> usize {
-        self.launches.lock().len()
     }
 
     /// The VMMs whose launches are held.

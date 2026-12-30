@@ -16,6 +16,11 @@ use crate::{EngineError, LifecyclePolicy, SnapshotRequest};
 
 const KEY: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
 
+/// The end of a probe round that has all the time it needs.
+fn soon() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(60)
+}
+
 fn take(key: &str) -> TakeRequest {
     TakeRequest {
         operation_id: OperationId::from_uuid(Uuid::now_v7()),
@@ -265,7 +270,7 @@ fn a_failed_probe_destroys_stock_and_a_silent_vmm_is_never_taken() {
     let silent = build(&node);
     let backend = engine.get(silent).unwrap().backend_id().unwrap();
     node.host.set_silent(backend, true);
-    let report = engine.probe_warm(16);
+    let report = engine.probe_warm(16, soon());
     assert_eq!(report.answered, 1);
     assert_eq!(report.destroyed, 1);
     assert_eq!(engine.get(silent).unwrap().state(), NodeState::Ended);
@@ -587,7 +592,10 @@ fn a_frozen_build_enters_the_index_paused_and_charges_no_running_shape() {
     assert_eq!(stock.len(), 1);
     assert!(stock[0].frozen);
     // Frozen stock is never probed and serves no offer.
-    assert_eq!(engine.probe_warm(16), super::WarmProbeReport::default());
+    assert_eq!(
+        engine.probe_warm(16, soon()),
+        super::WarmProbeReport::default()
+    );
     assert!(
         engine
             .warm_index()
@@ -1100,7 +1108,7 @@ fn stock_whose_end_is_not_proven_is_quarantined_and_a_take_says_so() {
     node.host.set_silent(backend, true);
     node.host.inject(FakeFault::KillSurvives);
     node.clock.advance(3_600_000);
-    assert_eq!(node.engine().probe_warm(8).destroyed, 0);
+    assert_eq!(node.engine().probe_warm(8, soon()).destroyed, 0);
     for stock in [killed, probed] {
         assert_eq!(
             node.engine().get(stock).unwrap().state(),
@@ -1494,4 +1502,57 @@ fn a_crash_at_every_point_of_a_take_leaves_no_server_without_its_sandbox() {
         index += 1;
     }
     assert!(index > 3 && left.len() > 1, "{index} points: {left:?}");
+}
+
+#[test]
+fn stock_that_an_offer_holds_is_neither_asked_nor_ended() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.warm_probe_period = Duration::ZERO;
+    });
+    let engine = node.engine();
+    let id = build(&node);
+    let backend = engine.get(id).unwrap().backend_id().unwrap();
+    node.host.set_silent(backend, true);
+    let offer = OperationId::new_create();
+    assert_eq!(
+        engine.warm_index().hold_for_offer(tenant(), KEY, offer),
+        Some(id)
+    );
+    assert_eq!(
+        engine.probe_warm(16, soon()),
+        super::WarmProbeReport::default(),
+        "it is promised"
+    );
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Warm);
+    // The offer lapsed: the silent guest is found.
+    engine.warm_index().release_offer(&offer);
+    assert_eq!(engine.probe_warm(16, soon()).destroyed, 1);
+}
+
+#[test]
+fn a_round_whose_time_is_over_asks_one_guest_and_leaves_the_rest() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.warm_probe_period = Duration::ZERO;
+    });
+    for _ in 0..3 {
+        build(&node);
+    }
+    let report = node
+        .engine()
+        .probe_warm(16, std::time::Instant::now() - Duration::from_secs(1));
+    assert_eq!(report.asked, 1);
+}
+
+#[test]
+fn only_a_take_that_waits_for_a_guest_counts_as_a_start() {
+    let node = FakeNode::new();
+    build(&node);
+    let engine = node.engine();
+    assert!(!engine.take_starts_a_guest(&take(KEY)));
+    assert!(!engine.take_starts_a_guest(&take("no stock of it")));
+    let mut again = take(KEY);
+    again.restart_application = true;
+    assert!(engine.take_starts_a_guest(&again));
+    build_frozen(&node);
+    assert!(engine.take_starts_a_guest(&take(FROZEN)));
 }

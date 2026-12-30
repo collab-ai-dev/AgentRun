@@ -104,7 +104,9 @@ sandbox went quiet) and the attempt number ([contracts/identity.md](../contracts
 row's archive target, and its archive delay where the guest profile admits an archive. Rules:
 
 1. A failure that leaves the VM running is tried again after 10 s, doubling to 300 s, without end: the
-host's faults never end a sandbox. A failure that loses the VM quarantines the row. **An expiry's pause that the
+host's faults never end a sandbox. A sandbox that was used after a failed idle pause (a session, a change of its row) is not
+paused by the next attempt: its idle time starts again. After a restart the attempts go on behind those the journal
+holds as failed. A failure that loses the VM quarantines the row. **An expiry's pause that the
 sandbox's own mounts refuse does end it**, with `end_reason: expiry_pause_refused`, because it would run on past its
 time without end: at once where the policy of its live mounts never allows the pause ([node/mounts.md](../node/mounts.md#captures)),
 and at the first try 10 minutes after its deadline where a process still holds a mount that the pause leaves out.
@@ -117,7 +119,8 @@ An idle sandbox whose hook aborts waits a whole idle timeout again.
 3. An own pause waits at most 30 s (`own_pause_hook_wait`) for the hook: the sweep makes each own pause in turn, so a hook holds every other expiry and the disk guard behind it.
 
 4. Idle time starts at the latest of the row's last change, its last data-plane session close and
-the control process's start. An open data-plane session excludes the sandbox from idle pause.
+the control process's start. An open data-plane session excludes the sandbox from idle pause. The node asks this once
+more under the sandbox's lock, after its guest was trimmed.
 
 5. `idle_timeout_secs` of 0 disables idle pause. Absent disables it on a managed node; a
 standalone node uses `lifecycle.idle_pause_ttl` (30 min). The maximum is 604800.

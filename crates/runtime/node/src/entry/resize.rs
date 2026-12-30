@@ -130,7 +130,7 @@ impl<D: Driver + 'static> Engine<D> {
                 bound,
             )
         };
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         let row = answer?;
         Ok(ResizeOutcome {
             reached: row.record.size,

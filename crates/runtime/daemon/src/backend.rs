@@ -601,6 +601,23 @@ impl BackendInputs<'_> {
                     tracing::warn!(controller, %error, "the VMMs' cgroups go without a controller");
                 }
             }
+            // A host that makes no process in a leaf runs no VMM: said now, not at the first create.
+            let proof = tree.vms().join("proof");
+            let made = match std::fs::create_dir(&proof) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+                _ => agentrun_vmm_driver::jail::spawn::prove_leaf(&proof),
+            };
+            let _ = std::fs::remove_dir(&proof);
+            made.map_err(|error| {
+                DaemonError::io(
+                    format!(
+                        "prove {}: make a process in",
+                        HostCapability::CloneIntoCgroup.as_str()
+                    ),
+                    &proof,
+                    error,
+                )
+            })?;
             let node = &self.configuration.node;
             let data_dir = node
                 .data_dirs()
@@ -887,8 +904,7 @@ impl Backend for FirecrackerDriver {
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let (config, host_config) = firecracker_config(inputs)?;
         inputs.make_cgroups(Self::KIND)?;
-        let host = NodeHost::new(host_config, inputs.runtime.clone())
-            .map_err(boxed("prepare the Firecracker host"))?;
+        let host = NodeHost::new(host_config).map_err(boxed("prepare the Firecracker host"))?;
         FirecrackerDriver::new(config, host).map_err(boxed("compose the Firecracker driver"))
     }
 
@@ -1195,7 +1211,7 @@ impl Backend for CloudHypervisorDriver {
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let config = cloud_hypervisor_config(inputs)?;
         inputs.make_cgroups(Self::KIND)?;
-        let host = cloud_hypervisor_host(&inputs.netns, &inputs.runtime)?;
+        let host = cloud_hypervisor_host(&inputs.netns)?;
         CloudHypervisorDriver::new(config, host)
             .map_err(boxed("compose the Cloud Hypervisor driver"))
     }
@@ -1291,9 +1307,8 @@ fn cloud_hypervisor_memory_proof(
 #[cfg(target_os = "linux")]
 fn cloud_hypervisor_host(
     netns: &Path,
-    runtime: &tokio::runtime::Handle,
 ) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
-    let host = agentrun_vmm_cloud_hypervisor::linux::LinuxHost::new(netns, runtime.clone())
+    let host = agentrun_vmm_cloud_hypervisor::linux::LinuxHost::new(netns)
         .map_err(|error| DaemonError::io("open the VMMs' namespace", netns, error))?;
     Ok(Arc::new(host))
 }
@@ -1301,7 +1316,6 @@ fn cloud_hypervisor_host(
 #[cfg(not(target_os = "linux"))]
 fn cloud_hypervisor_host(
     _netns: &Path,
-    _runtime: &tokio::runtime::Handle,
 ) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
     Err(crate::error::UnsupportedSnafu {
         what: "Cloud Hypervisor",

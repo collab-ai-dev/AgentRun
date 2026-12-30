@@ -489,15 +489,9 @@ impl<D: Driver + 'static> NodeApi<D> {
         };
         let root = handoff_root(attempt)
             .ok_or_else(|| NodeApiError::invalid("the handoff's publication names no root"))?;
-        let source_ms = (handoff.running && handoff.stopped_at_ms > 0).then(|| {
-            u64::try_from(
-                self.shared()
-                    .engine
-                    .now_ms()
-                    .saturating_sub(handoff.stopped_at_ms),
-            )
-            .unwrap_or(0)
-        });
+        // Absent after a restart of the control process, which holds no VM: never a guess.
+        let source_ms = (self.shared().engine.stopped_for(&attempt.sandbox))
+            .map(|lasts| u64::try_from(lasts.as_millis()).unwrap_or(u64::MAX));
         Ok(internal::HandoffCommitRequest {
             commit,
             handoff: plan,

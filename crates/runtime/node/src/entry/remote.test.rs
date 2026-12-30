@@ -1717,18 +1717,24 @@ fn a_recorder_s_reads_count_from_the_first_calls_of_its_guest() {
             full: false,
             runs: vec![[40, 3], [2, 2]],
         });
-    let readiness = |timeout_ms: u32| agentrun_guest_wire::operations::ApplicationReadiness {
-        probe: serde_json::from_value(serde_json::json!({"kind": "tcp", "port": 80})).unwrap(),
-        period_ms: 1,
-        timeout_ms,
+    let application = |timeout_ms: u32| {
+        let application = serde_json::json!({
+            "command": {"argv": ["/app"]},
+            "readiness": {
+                "probe": {"kind": "tcp", "port": 80},
+                "period_ms": 1,
+                "timeout_ms": timeout_ms,
+            },
+        });
+        serde_json::from_value(application).unwrap()
     };
     let start = serde_json::json!({"prime": [{"argv": ["warm"], "timeout_ms": 1_000}]});
     let prime = crate::StartupPrime::of(&start).unwrap();
     let operation = agentrun_identity::OperationId::from_uuid(agentrun_identity::Uuid::now_v7());
     let record = |timeout_ms: u32| {
-        let readiness = readiness(timeout_ms);
+        let application = application(timeout_ms);
         let first = FirstCalls {
-            readiness: Some(&readiness),
+            application: Some(&application),
             prime: prime.as_ref(),
         };
         (node.engine()).record_reads(id, operation, created.sandbox.generation(), first)

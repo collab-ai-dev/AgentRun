@@ -15,7 +15,7 @@ use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, Tenancy,
 };
 use agentrun_launch::{
-    Charge, GateEntry, Refusal, RefusalCode, RefusalSubject, SandboxDemand, StartAttempt,
+    Addition, Charge, GateEntry, Refusal, RefusalCode, RefusalSubject, SandboxDemand, StartAttempt,
     StartKind as PlanStart, check_start,
 };
 use agentrun_node_store::{
@@ -712,6 +712,7 @@ impl<D: Driver + 'static> Engine<D> {
                     let error = EngineError::StartFailed {
                         sandbox,
                         reason,
+                        output: None,
                         location: snafu::location!(),
                     };
                     return Err(self.end_failed(admitted, live, error));
@@ -1104,7 +1105,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
-            core.start_memory(&operation, None, request.class, size.mem_mib())
+            core.start_memory(&operation, request.class, size.mem_mib())
                 .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
@@ -1143,6 +1144,7 @@ impl<D: Driver + 'static> Engine<D> {
         // and the start takes its VMM process with them. The disks are laid out in that
         // process's chain directory.
         let claimed = claim_pooled(core, &operation, sandbox, generation.0, &spec);
+        kp::kp_cr5(&operation);
         let lent = match lend_network(core, &operation, sandbox, generation.0, &spec) {
             Ok(lent) => lent,
             Err(error) => {
@@ -1637,15 +1639,9 @@ impl<D: Driver + 'static> Engine<D> {
             )
             .map_err(EngineError::refused)?,
         );
-        let held = options.inbound_hold.map(OperationId::from_uuid);
         guard.hold_reservation(
-            core.start_memory(
-                &operation,
-                held.as_ref(),
-                request.class,
-                checkpoint.size.mem_mib(),
-            )
-            .map_err(EngineError::refused)?,
+            core.start_memory(&operation, request.class, checkpoint.size.mem_mib())
+                .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
         let draft = RowDraft {
@@ -1721,7 +1717,7 @@ impl<D: Driver + 'static> Engine<D> {
             Err(RestoreFailure::InDoubt { vm, error }) => {
                 let backend = vm.as_ref().map(|live| live.backend_id);
                 if let Some(live) = vm {
-                    core.live.file(sandbox, live);
+                    core.file(sandbox, live);
                 }
                 self.quarantine_start(&admitted, backend, "a restore's VM may run")?;
                 return Err(in_doubt(sandbox, &error));
@@ -1760,7 +1756,7 @@ impl<D: Driver + 'static> Engine<D> {
         let timing = TimingSection {
             admit_ms: millis(admitted.admitted_at.saturating_duration_since(received)),
             vmm_ms: millis(guest_at.saturating_duration_since(vmm_at)),
-            guest_ms: 0,
+            guest_ms: millis(guest_at.elapsed()),
             total_ms: millis(received.elapsed()),
         };
         let outcome = self.commit_ready(&admitted, live, ServedFrom::Snapshot, timing, warm);
@@ -1781,7 +1777,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let core = &self.core;
         let charge = core.with_book(|book| book.charge_in(record, ChargeClass::Full));
-        if core.pressure_beside_own(&charge) >= agentrun_launch::PressureLevel::Elevated {
+        if core.pressure.lock().admits(Addition::WarmBuild).is_err() {
             return Err(EngineError::refused(Refusal::capacity(
                 "the host's pressure builds no warm stock",
             )));
@@ -2079,7 +2075,7 @@ impl<D: Driver + 'static> Engine<D> {
             StartFailed::InDoubt { vm, error } => {
                 let backend = vm.as_ref().map(|live| live.backend_id);
                 if let Some(live) = vm {
-                    self.core.live.file(admitted.entry.sandbox_id, live);
+                    self.core.file(admitted.entry.sandbox_id, live);
                 }
                 self.quarantine_start(admitted, backend, "a started VM would not die")?;
                 Ok(in_doubt(admitted.entry.sandbox_id, &error))
@@ -2171,6 +2167,7 @@ impl<D: Driver + 'static> Engine<D> {
         draft.state = NodeState::Running;
         draft.updated_at_ms = now;
         draft.record.backend_id = Some(live.backend_id);
+        draft.record.display = core.shows_display(live.backend_id);
         draft.record.deadline_ms = admitted.options.deadline_ms.unwrap_or_else(|| {
             running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now)
         });
@@ -2208,7 +2205,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let backend_id = live.backend_id;
         // The handle is filed before the commit: a crash after it finds the VM by its claim.
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         let committed = core.commit(
             &admitted.operation,
             WriterUse::Step,
@@ -2597,6 +2594,7 @@ fn new_record<D: Driver + 'static>(
         environment: None,
         runs_again: false,
         backend_id: None,
+        display: false,
         end_reason: None,
         ended_here: None,
         commit_may_land: false,
@@ -2736,8 +2734,9 @@ pub(crate) fn set_hooks<D: Driver + 'static>(
 }
 
 /// Launches a boot's application and waits for its readiness check: the probe every period,
-/// within the readiness timeout and the start's deadline. A guest that answers the launch
-/// `failed`, or whose probe does not pass in time, fails the start.
+/// within the readiness timeout and the start's deadline. An application that did not launch, or
+/// that ended before its probe passed, fails the start then; one whose probe does not pass in
+/// time fails it at the timeout.
 pub(crate) fn start_application<D: Driver + 'static>(
     core: &Core<D>,
     target: &crate::subsystems::GuestTarget,
@@ -2763,42 +2762,94 @@ pub(crate) fn start_application<D: Driver + 'static>(
                 "the application did not launch: {}",
                 launched.failure.unwrap_or_default()
             ),
+            output: launched.last_output,
             location: snafu::location!(),
         });
     }
-    wait_ready(core, target, &application.readiness, deadline)
+    wait_ready(core, target, application, deadline)
 }
 
+/// The first look at whether an application still runs, after a probe that did not pass; each
+/// further one of the same period comes after twice the time.
+const FIRST_LOOK: Duration = Duration::from_millis(50);
+/// The longest between two such looks.
+const LONGEST_LOOK: Duration = Duration::from_secs(1);
+
 /// Waits for the readiness check of the guest's application: the probe every period, within the
-/// readiness timeout and `deadline`. A probe that does not pass in time fails the start.
+/// readiness timeout and `deadline`. A probe that does not pass in time fails the start, and so
+/// does an application that ended meanwhile, at once: nothing answers its probe again.
 pub(crate) fn wait_ready<D: Driver + 'static>(
     core: &Core<D>,
     target: &crate::subsystems::GuestTarget,
-    readiness: &agentrun_guest_wire::operations::ApplicationReadiness,
+    application: &agentrun_guest_wire::operations::StartApplicationRequest,
     deadline: Instant,
 ) -> Result<()> {
     let sandbox = target.sandbox_id;
+    let readiness = &application.readiness;
     let period = Duration::from_millis(u64::from(readiness.period_ms.max(1)));
-    let until =
-        deadline.min(Instant::now() + Duration::from_millis(u64::from(readiness.timeout_ms)));
+    let timeout = Instant::now() + Duration::from_millis(u64::from(readiness.timeout_ms));
+    let until = deadline.min(timeout);
+    let mut last = "was not tried";
     loop {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            // The start's own time is no fault of the application.
+            if deadline < timeout {
+                return Err(EngineError::BudgetExhausted {
+                    what: format!("the application's last readiness check {last}"),
+                    location: snafu::location!(),
+                });
+            }
             return Err(EngineError::StartFailed {
                 sandbox,
-                reason: "the application's readiness check did not pass in time".to_owned(),
+                reason: format!("its readiness check did not pass in time: the last one {last}"),
+                output: None,
                 location: snafu::location!(),
             });
         }
         match core
             .guest
-            .probe_application(target, &readiness.probe, left.min(PROBE_BOUND))
+            .probe_application(target, application, left.min(PROBE_BOUND))
         {
             Ok(true) => return Ok(()),
-            Ok(false) | Err(crate::subsystems::GuestError::Unanswered { .. }) => {}
+            Ok(false) => last = "did not pass",
+            Err(crate::subsystems::GuestError::Unanswered { .. }) => last = "was not answered",
             Err(error) => return Err(guest_failure(sandbox, error)),
         }
-        std::thread::sleep(period.min(until.saturating_duration_since(Instant::now())));
+        let next = until.min(Instant::now() + period);
+        let mut look = FIRST_LOOK;
+        loop {
+            still_runs(core, target, until)?;
+            let left = next.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(look.min(left));
+            look = (look * 2).min(LONGEST_LOOK);
+        }
+    }
+}
+
+/// Fails the start of an application that ended. A guest that does not answer is asked again.
+fn still_runs<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &crate::subsystems::GuestTarget,
+    until: Instant,
+) -> Result<()> {
+    let bound = until
+        .saturating_duration_since(Instant::now())
+        .min(PROBE_BOUND);
+    if bound.is_zero() {
+        return Ok(());
+    }
+    match core.guest.application(target, bound) {
+        Ok(application) if application.phase == "failed" => Err(EngineError::StartFailed {
+            sandbox: target.sandbox_id,
+            reason: application.failure.unwrap_or_default(),
+            output: application.last_output,
+            location: snafu::location!(),
+        }),
+        _ => Ok(()),
     }
 }
 

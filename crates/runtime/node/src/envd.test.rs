@@ -1140,3 +1140,46 @@ fn a_failed_application_does_not_wait_for_the_daemon_s_own_bound() {
     assert_eq!(failed.unwrap_err(), "the application");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+#[test]
+fn an_application_that_ends_fails_its_create_at_once_and_says_why() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    {
+        let mut script = node.guest.script.lock();
+        let end = (
+            "the application exited 3".to_owned(),
+            "no such table: users".to_owned(),
+        );
+        script.ends_at_once.insert("server".to_owned(), end);
+    }
+    let start = crate::StartOptions {
+        start: Some(serde_json::json!({
+            "argv": ["server"],
+            "readiness": {
+                "probe": {"kind": "tcp", "port": 80},
+                "period_ms": 5_000,
+                "timeout_secs": 60,
+            },
+        })),
+        ..crate::StartOptions::default()
+    };
+    let asked = std::time::Instant::now();
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(id), start)
+        .unwrap_err();
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "it waited for a probe that nothing answers"
+    );
+    assert!(error.to_string().contains("exited 3"), "{error}");
+    // What the application wrote is its tenant's: who asked is told, and no log reads it.
+    assert!(!format!("{error} {error:?}").contains("no such table"));
+    let told = agentrun_error::ErrorExt::public_detail(&error).unwrap();
+    assert!(
+        told.contains("exited 3") && told.contains("no such table"),
+        "{told}"
+    );
+    assert!(node.host.live().is_empty());
+}

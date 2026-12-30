@@ -314,6 +314,9 @@ pub(crate) enum RoundsOutcome {
     /// A round could not be taken or encoded and the plan aborts: they were given back; the guest
     /// runs on.
     Failed,
+    /// The sandbox is being killed, or its VMM is gone: they were given back, and what waits for the
+    /// sandbox goes on.
+    CutShort,
     /// The rounds' record disagrees with the VMM, or they could not be given back: no capture
     /// may be taken, and the guest runs on.
     Refused(String),
@@ -337,6 +340,10 @@ impl RoundsOutcome {
                 "a round of the handoff could not be taken".to_owned(),
                 HandoffUnstopped::SourceFailed,
             )),
+            RoundsOutcome::CutShort => Some((
+                "the sandbox is being killed, or its VMM is gone".to_owned(),
+                HandoffUnstopped::SourceFailed,
+            )),
             RoundsOutcome::Refused(reason) => {
                 Some((reason.clone(), HandoffUnstopped::SourceFailed))
             }
@@ -353,7 +360,6 @@ fn first_parent<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     live: &LiveVm<D::Vm>,
-    artifact: agentrun_identity::ArtifactId,
 ) -> Option<Option<ChainIdentity>> {
     let takes = core.publication.encodes_rounds()
         && core.archives.handoffs_to_peers()
@@ -374,11 +380,6 @@ fn first_parent<D: Driver + 'static>(
         }
         Some(WrittenOver::Nothing) => Some(None),
         Some(WrittenOver::Checkpoint(checkpoint)) => {
-            // A moved checkpoint never names another tenant's objects.
-            if checkpoint.tenant() != artifact.tenant() {
-                tracing::debug!(%sandbox, %checkpoint, "a guest over another tenant's checkpoint takes no round");
-                return None;
-            }
             let record = crate::entry::create::load_checkpoint(core, &checkpoint).ok();
             let held = |chain: &ChainIdentity| core.publication.holds_chain(*chain);
             let chain = record
@@ -458,10 +459,11 @@ fn hold_beneath<D: Driver + 'static>(
     hold_served(core, &closure, Beneath::Carried, tenant, deadline).map(Some)
 }
 
-/// Runs a running handoff's rounds; answers how they ended.
+/// Runs a running handoff's rounds; answers how they ended. They hold the sandbox's lock, so a
+/// kill and the end of a VMM that died cut short whatever they wait for ([`crate::engine::haste`]).
 pub(crate) fn run_rounds<D: Driver + 'static>(
     core: &Arc<Core<D>>,
-    entry: &SandboxEntry,
+    entry: &Arc<SandboxEntry>,
     run: &PauseRun,
     live: &LiveVm<D::Vm>,
 ) -> RoundsOutcome {
@@ -490,9 +492,16 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             );
         }
     }
-    let held = match hold_beneath(core, entry, run.artifact_id) {
-        Ok(held) => held,
-        Err(error) => {
+    let _rounds = core.haste.rounds(sandbox, live.backend_id);
+    let held = {
+        let (node, entry, artifact) = (Arc::clone(core), Arc::clone(entry), run.artifact_id);
+        let holds = move || hold_beneath(&node, &entry, artifact);
+        core.haste.unless_cut(&sandbox, holds)
+    };
+    let held = match held {
+        None => return RoundsOutcome::CutShort,
+        Some(Ok(held)) => held,
+        Some(Err(error)) => {
             tracing::warn!(%sandbox, ?error, "the chains a guest's served closure stands on are not held: the move is refused before the stop");
             return RoundsOutcome::Refused(format!(
                 "the node can neither send nor reference what the guest's checkpoint lies over: {error}"
@@ -502,7 +511,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
     let Some(budget) = &budget else {
         return RoundsOutcome::None;
     };
-    let Some(base) = first_parent(core, entry, live, run.artifact_id) else {
+    let Some(base) = first_parent(core, entry, live) else {
         return RoundsOutcome::None;
     };
     let base = base.map(|chain| ContentDigest::from_bytes(*chain.as_bytes()));
@@ -516,6 +525,9 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
     let mut chain: Option<ContentDigest> = None;
     let mut cuts = true;
     let end = loop {
+        if core.haste.cuts(&sandbox) {
+            break None;
+        }
         let number = record.rounds.saturating_add(1);
         record.in_flight = true;
         if let Err(error) = record.write(&dir) {
@@ -573,17 +585,26 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
                 })
                 .ok()
         });
-        let encoded = match core.publication.encode_round(&RoundEncode {
-            sandbox,
-            artifact: run.artifact_id,
-            round: number,
-            dir: &round_dir,
-            parent: chain.or(base),
-            lineage: chain.is_none() && base.is_some(),
-            root: root.as_ref(),
-        }) {
-            Ok(encoded) => encoded,
-            Err(error) => {
+        let encoding = {
+            let publication = Arc::clone(&core.publication);
+            let (artifact, parent) = (run.artifact_id, chain.or(base));
+            let lineage = chain.is_none() && base.is_some();
+            core.haste.unless_cut(&sandbox, move || {
+                publication.encode_round(&RoundEncode {
+                    sandbox,
+                    artifact,
+                    round: number,
+                    dir: &round_dir,
+                    parent,
+                    lineage,
+                    root: root.as_ref(),
+                })
+            })
+        };
+        let encoded = match encoding {
+            None => break None,
+            Some(Ok(encoded)) => encoded,
+            Some(Err(error)) => {
                 tracing::info!(%sandbox, %error, round = number, "a round was not encoded");
                 break None;
             }
@@ -623,6 +644,10 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             std::thread::sleep(MISSED_WAIT);
         }
     };
+    if core.haste.cuts(&sandbox) {
+        tracing::info!(%sandbox, rounds = record.rounds, "a handoff's rounds were cut short: the sandbox ends");
+        return give_back(core, live, operation, &dir, RoundsOutcome::CutShort);
+    }
     let (Some(end), Some(memory_chain)) = (end, chain) else {
         return give_back(core, live, operation, &dir, failed());
     };
@@ -657,7 +682,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
 }
 
 /// Asks the plan's target to fetch a round (`round`, of the time it gives up) within `wait`;
-/// answers what became of it.
+/// answers what became of it. One whose wait is cut short counts as missed: no other follows it.
 fn offer<D: Driver + 'static>(
     core: &Core<D>,
     round: impl FnOnce(i64) -> HandoffRound,
@@ -666,9 +691,12 @@ fn offer<D: Driver + 'static>(
     let asked = Instant::now();
     let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
     let round = round(core.now_ms().saturating_add(wait_ms));
-    let offer = match core.archives.handoff_round(&round) {
-        Ok(_) => RoundOffer::Held,
-        Err(error) => {
+    let asked_of = Arc::clone(&core.archives);
+    let answer = (core.haste).unless_cut(&round.sandbox, move || asked_of.handoff_round(&round));
+    let offer = match answer {
+        None => return RoundOffer::Missed,
+        Some(Ok(_)) => RoundOffer::Held,
+        Some(Err(error)) => {
             let late = asked.elapsed().saturating_add(CLOCKS_APART) >= wait;
             tracing::info!(sandbox = %round.sandbox, %error, round = round.round, late, "the target did not take a round; the next one brings it too");
             if late {

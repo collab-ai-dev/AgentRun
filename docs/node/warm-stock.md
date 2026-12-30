@@ -45,12 +45,13 @@ template mount slot holds a placeholder, never a live mount: stock is built with
 ## Probe
 
 A probe thread asks each idle running guest once per `warm.probe_period_secs` (30), claiming the sandbox first. **The probe
-paces itself**, as the agent probe does: one thread with a 1 s tick and a random start offset asks
-ceil(population × tick ÷ period) guests a tick, one at a time, each within 5 s, and stops when the tick's wall-clock budget is
-spent, so silent guests slow the rounds and never stack them. A
+paces itself**, as the agent probe does: a tick of 1 s owes population × tick ÷ period questions, the fraction carried to
+the next, and asks the longest unasked first, one at a time, each within 5 s. A round stops once its tick is over and owes
+the rest, so silent guests slow the rounds and never stack them. A
 VMM exit or a failed probe destroys the stock. **A take never waits for a probe**, and the taken sandbox keeps its
-stock's exit watch. At high host pressure the probe ends idle stock instead of probing it. Frozen stock is not
-probed.
+stock's exit watch. At high host pressure the probe ends idle stock instead of probing it, for the whole of each tick:
+stock costs no tenant anything. What a live offer holds is promised: neither is done to it before the offer ends. Frozen
+stock is not probed. The node's own profiles are refilled by a thread of their own, for a build takes as long as a create.
 
 ## The take
 

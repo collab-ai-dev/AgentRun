@@ -25,6 +25,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(node.max_concurrent_restores, 1_024);
     assert_eq!(node.stop_drain_secs, 10);
     assert_eq!(node.heartbeat_interval_secs, 5);
+    assert_eq!(node.progress_stall_secs, 300);
     assert_eq!(node.consumer_replicas, 3);
     assert_eq!(node.landlock, Choice::Off);
     assert_eq!(node.control_request_timeout_secs, 5);
@@ -93,6 +94,12 @@ fn every_node_bound_is_checked_at_its_edges() {
         }),
         ("node.stop_drain_secs", |n, bad| {
             n.stop_drain_secs = if bad { 301 } else { 300 }
+        }),
+        ("node.progress_stall_secs", |n, bad| {
+            n.progress_stall_secs = if bad { 59 } else { 60 }
+        }),
+        ("node.progress_stall_secs", |n, bad| {
+            n.progress_stall_secs = if bad { 3_601 } else { 3_600 }
         }),
         ("node.heartbeat_interval_secs", |n, bad| {
             n.heartbeat_interval_secs = if bad { 0 } else { 1 }

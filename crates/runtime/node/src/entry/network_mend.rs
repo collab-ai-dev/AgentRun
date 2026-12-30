@@ -299,6 +299,10 @@ impl<D: Driver + 'static> Engine<D> {
     /// Does what the run of `sandbox` is owed, whose lock is held; whether nothing is left.
     fn mend_network(&self, sandbox: SandboxId) -> Result<bool> {
         let core = &self.core;
+        // Whether it runs is not known yet.
+        if core.is_unheld(&sandbox) {
+            return Ok(false);
+        }
         // A run that stopped closed its network, and its next one opens it.
         let Some(entry) = core.row(&sandbox).filter(|entry| {
             let generation = entry.record.execution_generation;

@@ -49,7 +49,7 @@ pub(crate) mod policy_update;
 mod prefetch;
 mod prepare;
 mod prime;
-mod probe;
+pub(crate) mod probe;
 pub(crate) mod publish;
 pub(crate) mod publish_memory;
 pub(crate) mod publish_template;
@@ -129,9 +129,8 @@ pub use maintenance::{HeadStore, MaintenanceReport};
 pub use patch::{LifecyclePatch, PatchRequest};
 pub use policy_update::{MAX_BUDGET as MAX_POLICY_BUDGET, MAX_PREPARATIONS, PolicyUpdate};
 pub use prefetch::{RoundPrefetch, RoundPrefetched};
-pub use prepare::{BUILD_GRACE, build_lifecycle};
+pub use prepare::{BUILD_GRACE, build_lifecycle, build_work};
 pub use prime::StartupPrime;
-pub use probe::ProbeReport;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
 pub use publish_template::{
     CutDisk, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PublishTools, TemplateOrder,

@@ -129,7 +129,6 @@ capture. A row that records no `memory` (written before this reading) takes no r
 The first round lies over a checkpoint's chain only where all of these hold, else the guest takes no round and its stop
 captures every page:
 
-- the checkpoint is the handoff's tenant's, so a moved checkpoint never names another tenant's objects;
 - the node knows a chain of the checkpoint's whole memory, its local layers included: the four chains it may take, and
   their order, are in [node/memory/capture.md](../node/memory/capture.md#what-the-first-round-lies-over). A checkpoint
   that lies over a served closure carries that closure's record; the chain in it holds none of the checkpoint's own layers;
@@ -138,8 +137,10 @@ captures every page:
   ([lifecycle/migration.md](../lifecycle/migration.md), step 7).
 
 The round's document keeps the chain's regions, VMM and state, and the stop's generation names its own. A generation over a
-chain of another checkpoint is encoded only with the encode told so (`lineage`), and only where that checkpoint is the
-subject's tenant's. Warm stock stays out: its row does not say which captures its stock went through before the take.
+chain of another checkpoint is encoded only with the encode told so (`lineage`). Whose that checkpoint is does not matter: a
+guest that started from another tenant's template (a published one, or one granted to its tenant) moves, is archived and is
+published like any other, and its chain names the template's objects beside its own. Its tenant could read them when the guest
+started, and the control store asks the same of every artifact it makes ready. Warm stock stays out: its row does not say which captures its stock went through before the take.
 The backends need no change: Firecracker's first harvest of a VM on pagemap joins the pagemap's private pages, and Cloud
 Hypervisor's first round adds the private ranges of the pagemap its restore lent, so a restored guest's first round holds
 every page it wrote since its restore.

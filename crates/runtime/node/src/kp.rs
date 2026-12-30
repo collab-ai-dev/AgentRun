@@ -43,6 +43,8 @@ kill_points! {
     kp_cr3 => "CR3";
     /// Create, after the `running` commit.
     kp_cr4 => "CR4";
+    /// Create or restore, after the start took its VMM process and before a file names it.
+    kp_cr5 => "CR5";
     /// Pause, after the shard commit of the accepted operation.
     kp_p1 => "P1";
     /// Pause, at the entry of the driver's `checkpoint`.

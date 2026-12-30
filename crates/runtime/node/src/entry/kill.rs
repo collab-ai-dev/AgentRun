@@ -44,9 +44,11 @@ pub(crate) enum KillCause {
 }
 
 /// While it lives, what holds the sandbox's lock leaves out what a sandbox that is killed has no
-/// use for: a kill waits for no fold of a capture, whose time grows with what the guest wrote.
+/// use for: a kill waits for no fold of a capture, whose time grows with what the guest wrote, for
+/// no hook of the guest and for no round of a move.
 struct Hurry<'a> {
     assembly: &'a dyn crate::subsystems::StartAssembly,
+    haste: &'a crate::engine::haste::Haste,
     sandbox: SandboxId,
 }
 
@@ -54,13 +56,19 @@ impl<'a> Hurry<'a> {
     fn of<D: Driver>(core: &'a Core<D>, sandbox: SandboxId) -> Self {
         let assembly = core.assembly.as_ref();
         assembly.hurry(sandbox);
-        Hurry { assembly, sandbox }
+        core.haste.kill_begins(sandbox);
+        Hurry {
+            assembly,
+            haste: &core.haste,
+            sandbox,
+        }
     }
 }
 
 impl Drop for Hurry<'_> {
     fn drop(&mut self) {
         self.assembly.hurried(self.sandbox);
+        self.haste.kill_ends(&self.sandbox);
     }
 }
 
@@ -223,15 +231,29 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.gate.kill_unrecorded(sandbox);
         let _ = core.network.close_egress(sandbox);
-        let Some(live) = core.live.take(&sandbox) else {
-            return Ok(KillOutcome::Unrecorded(sandbox));
+        // A handle the node does not hold is no proof that no VM runs: one may be adopted still.
+        let handle = match core.live.take(&sandbox) {
+            Some(live) => Ok(Some(live)),
+            None if entry.record.backend_id.is_some() || core.is_unheld(&sandbox) => {
+                adopt_for_kill(core, entry)
+            }
+            None => Ok(None),
         };
-        match core.end_vm(mutation.operation_id, live) {
+        let ended = handle.and_then(|handle| {
+            let Some(live) = handle else {
+                return Ok(());
+            };
+            core.end_vm(mutation.operation_id, live)
+                .map_err(|(handle, error)| {
+                    if let Some(live) = handle {
+                        core.file(sandbox, live);
+                    }
+                    error
+                })
+        });
+        match ended {
             Ok(()) => Ok(KillOutcome::Unrecorded(sandbox)),
-            Err((handle, error)) => {
-                if let Some(live) = handle {
-                    core.live.file(sandbox, live);
-                }
+            Err(error) => {
                 if let Err(forget) = core.unrecorded.forget(&sandbox) {
                     tracing::warn!(%sandbox, %forget, "an unrecorded kill could not be forgotten");
                 }
@@ -304,7 +326,9 @@ pub(crate) fn end_run_as<D: Driver + 'static>(
     }
     let handle = match core.live.take(&sandbox) {
         Some(live) => Some(live),
-        None if unfiled || entry.record.backend_id.is_some() => adopt_for_kill(core, entry)?,
+        None if unfiled || entry.record.backend_id.is_some() || core.is_unheld(&sandbox) => {
+            adopt_for_kill(core, entry)?
+        }
         None => None,
     };
     // A VMM that has its SIGKILL and outlives it ends the run logically: the commit keeps the
@@ -315,14 +339,14 @@ pub(crate) fn end_run_as<D: Driver + 'static>(
             Ok(outliving) => exiting = outliving,
             Err((handle, error)) => {
                 if let Some(live) = handle {
-                    core.live.file(sandbox, live);
+                    core.file(sandbox, live);
                 }
                 return Err(error);
             }
         }
     }
     lap(PhaseLabel::KillVmm);
-    if let Err(error) = crate::entry::admit::close_admission(core, operation_id, sandbox) {
+    if let Err(error) = crate::entry::admit::cut_admission(core, operation_id, sandbox) {
         tracing::warn!(%sandbox, %error, "the admission of an ended run was not closed");
     }
     if let Err(error) = core.network.release(sandbox) {
@@ -394,6 +418,7 @@ fn adopt_for_kill<D: Driver + 'static>(
             io_engine: None,
             track_dirty_pages: None,
             vmm_uid: None,
+            to_end: true,
         };
         let vm = core
             .driver

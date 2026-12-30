@@ -520,3 +520,76 @@ fn a_watched_network_process_that_stops_beating_is_unserved_after_its_grace() {
     plane.watch_link();
     assert!(!plane.unserved_at(watched + super::NET_GRACE + Duration::from_millis(10)));
 }
+
+#[test]
+fn a_route_says_what_the_row_says_and_asks_no_file() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let row = node.engine().store().row(&id).unwrap();
+    let nowhere = std::path::Path::new("/nowhere");
+    let route = super::route_of(nowhere, &row, false).unwrap();
+    assert_eq!(route.desktop, None);
+    let mut shows = (*row).clone();
+    shows.record.display = true;
+    let desktop = super::route_of(nowhere, &shows, false).unwrap().desktop;
+    let backend = row.record.backend_id.unwrap();
+    let framebuffer = format!("/nowhere/vms/{backend}/framebuffer");
+    assert_eq!(desktop.unwrap().framebuffer, framebuffer.into_bytes());
+}
+
+#[test]
+fn a_run_whose_vmm_named_a_framebuffer_is_routed_with_its_display() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    let core = &node.engine().core;
+    assert!(!core.shows_display(backend));
+    let run_dir = agentrun_vmm_driver::jail::run_dir::RunDir::new(node.dir.path(), backend);
+    std::fs::create_dir_all(run_dir.path()).unwrap();
+    std::fs::write(run_dir.framebuffer(), b"").unwrap();
+    assert!(core.shows_display(backend));
+}
+
+#[test]
+fn a_link_replaced_between_commits_misses_no_route() {
+    const LINKS: usize = 200;
+    let node = FakeNode::new();
+    let plane = Arc::new(NetPlane::new(
+        node.dir.path(),
+        Arc::new(KeptLink::default()) as _,
+    ));
+    node.engine()
+        .store()
+        .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
+    let id = node.create();
+    let row = node.engine().store().row(&id).unwrap();
+    let mut last = Arc::new(KeptLink::default());
+    std::thread::scope(|scope| {
+        let commits = scope.spawn(|| {
+            for at in 0..LINKS * 5 {
+                let mut next = (*row).clone();
+                next.record.lifecycle.auto_resume = at % 2 == 0;
+                plane.committed(&agentrun_node_store::RowChange {
+                    shard: 0,
+                    sandbox_id: id,
+                    before: None,
+                    after: Some(Arc::new(next)),
+                });
+            }
+        });
+        for _ in 0..LINKS {
+            last = Arc::new(KeptLink::default());
+            plane.relink(Arc::clone(&last) as _);
+        }
+        commits.join().unwrap();
+    });
+    let told = routes(&last.take())
+        .into_iter()
+        .rev()
+        .find_map(|message| match message {
+            wire::to_net::Message::Route(change) => change.route,
+            wire::to_net::Message::State(state) => state.routes.into_iter().next(),
+            _ => None,
+        });
+    assert_eq!(told, plane.route(&id));
+}

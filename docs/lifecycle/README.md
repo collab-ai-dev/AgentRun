@@ -89,6 +89,10 @@ unwind.
 what the recovery gate refuses: `recovery` always passes, `kill` passes once the node holds the VM, and `mutate` is also refused while a kill is
 unrecorded. A kill cancels a running create or restore before it takes the lock; it **waits** for a pause or a capture, which hold the lock
 across the VMM's checkpoint and release it after the seal (so a kill may land between the seal and the commit, which then finds the row gone).
+It waits for none of what such an operation itself waits for before its guest stops, which can take from seconds to 600 s: the guest's
+hook, and of a move the fetch of the chains it lies over, the encode of each round and the target's fetch of it. A kill cuts these waits
+short, the operation ends with its guest running, and the kill goes on. The exit of the VMM cuts a move's waits short in the same way,
+so the run ends at once and not after the rounds. A patch of the sandbox and the owner's other verbs do wait.
 
 4. **RAII guards.** A reservation, an admitted row, a launch plan, a network slot, a pager and a
 worker are each a guard. A guard that drops gives back what it holds. A start keeps them only

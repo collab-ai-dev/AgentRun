@@ -69,10 +69,15 @@ fn a_descriptor_is_found_by_its_link() {
 }
 
 #[test]
-fn this_process_holds_no_userfaultfd() {
-    let pid = i32::try_from(std::process::id()).unwrap();
-    assert_eq!(
-        find_userfaultfd(pid).unwrap_err().kind(),
-        io::ErrorKind::NotFound
-    );
+fn a_process_without_one_is_told_from_one_that_holds_a_userfaultfd() {
+    // A child, for the other tests of this process open descriptors of their own meanwhile.
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let found = find_userfaultfd(i32::try_from(child.id()).unwrap());
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert_eq!(found.unwrap_err().kind(), io::ErrorKind::NotFound);
 }

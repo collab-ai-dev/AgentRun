@@ -24,7 +24,8 @@ A kill ends a sandbox in any state.
 
 The commitment point is step 6. The node store keeps the run's CPU and memory charged until the
 VMM exits; the jail is reset and its addresses go back only after the exit. `launch_release_workers`
-(32) release launches at once. A stopping node releases the launches still waiting with as many
+(32) release launches at once, and wait for no sandbox: whether an exit was a death that ends a run is asked
+under the sandbox's lock, which a capture may hold for seconds, by two threads of their own. A stopping node releases the launches still waiting with as many
 threads.
 
 A kill of a row that ended here answers `gone`, and its row tells the caller what the store may still
@@ -199,9 +200,13 @@ another VMM, or that an operation has moved on, is left as it is.
 
 ## An agent that stops answering
 
-A thread asks each running guest's agent for the opening exchange of a connection once per
+Each running guest's agent is asked for the opening exchange of a connection once per
 `agent_probe_period_secs` (60), each ask bounded to 5 s (`agent_probe_check_bound`), with no
-lock held. An agent that misses `agent_probe_misses` (3) checks in a row is reported unresponsive:
+lock held. The questions are spread over the period: a tick of 1 s asks the share it owes, the longest
+unasked first, at most 16 at once, so a node of 4,096 guests wakes 68 or 69 of them each second and never all
+at once, and a silent guest delays no other. A guest that a start, a pause or a capture holds is left for a
+later tick, and its silence then says nothing. An agent that misses `agent_probe_misses` (3) checks in a row is
+reported unresponsive since the first of them:
 a log warning, a gauge and `agent_unresponsive_since_ms` in the sandbox's usage. An answer clears
 the report. **Nothing ends the sandbox for it**: agent silence never manufactures a terminal state.
 

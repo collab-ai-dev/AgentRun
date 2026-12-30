@@ -55,6 +55,8 @@ use crate::metrics::{HandoffUnstopped, METRICS};
 pub(crate) struct HeldVm<V> {
     pub live: LiveVm<V>,
     pub capture: Capture,
+    /// When its VMM was asked to stop the guest.
+    pub stopped: Instant,
     /// The deadline the row had running, Unix milliseconds.
     pub running_deadline_ms: i64,
     /// Its move did not commit and the store refused a step of its way back: the guest runs again
@@ -124,6 +126,11 @@ impl<V> Mobility<V> {
 
     pub(crate) fn holds(&self, sandbox: &SandboxId) -> bool {
         self.held.lock().contains_key(sandbox)
+    }
+
+    /// For how long the guest of a held VM stands stopped.
+    pub(crate) fn stopped_for(&self, sandbox: &SandboxId) -> Option<Duration> {
+        self.held.lock().get(sandbox).map(|vm| vm.stopped.elapsed())
     }
 
     /// The sandboxes whose held VM is to run again and does not yet.
@@ -204,6 +211,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     let sandbox = pausing.sandbox_id;
     let operation = run.operation.operation_id;
     let backend = live.backend_id;
+    let stopped = Instant::now();
     let held = core.driver.checkpoint_held(
         operation,
         &live.vm,
@@ -250,6 +258,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     let captured = Captured {
         capture: capture.clone(),
         directory: run.directory.clone(),
+        stopped: Some(stopped),
     };
     let recorded = match owed.and_then(|()| place_and_record(core, pausing, run, &captured, room)) {
         Ok(recorded) => recorded,
@@ -278,6 +287,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
                 HeldVm {
                     live,
                     capture,
+                    stopped,
                     running_deadline_ms,
                     goes_back: false,
                 },
@@ -470,6 +480,12 @@ impl<D: Driver + 'static> Engine<D> {
     /// Whether the node holds `sandbox`'s VM paused at a handoff's stop.
     pub fn holds_vm(&self, sandbox: &SandboxId) -> bool {
         self.core.mobility.holds(sandbox)
+    }
+
+    /// For how long the guest of `sandbox` stands stopped for its move, on the monotonic clock from
+    /// before its VMM was asked to stop it; none where the node holds no VM of it.
+    pub fn stopped_for(&self, sandbox: &SandboxId) -> Option<Duration> {
+        self.core.mobility.stopped_for(sandbox)
     }
 
     /// The committed handoff's end on the source: the held VM ends (its exit gives back what

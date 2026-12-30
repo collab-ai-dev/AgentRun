@@ -262,6 +262,7 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
         kind.capability()
             .is_some_and(|capability| prober.probe(capability).present)
     })?;
+    let lanes = control::host_lanes(&configuration);
     if matches!(
         kind,
         BackendKind::Firecracker | BackendKind::CloudHypervisor
@@ -269,11 +270,26 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
         // Every VMM is spawned from the spawn block, whose numbers are the lowest: reserved
         // before the runtime, the store and the listeners open anything, two slots for every
         // thread that may spawn, under a descriptor limit raised first.
-        let lanes = control::host_lanes(&configuration);
         let need = control::descriptor_need(&configuration, &lanes);
         if let Err(error) = control::raise_descriptor_limit(need) {
             if !dev {
                 return Err(error);
+            }
+            tracing::warn!(%error, "the development profile runs on");
+        }
+        // Sized while the process has one thread: a table that grows later stands every thread
+        // still for a grace period of the kernel's read-copy-update.
+        if let Err(error) = agentrun_remote::process::size_descriptor_table(need) {
+            tracing::warn!(%error, "the descriptor table keeps its size");
+        }
+        // A thread the kernel refuses fails whatever it was for, at the busiest moment.
+        let cpus = std::thread::available_parallelism()
+            .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
+        let checked = control::thread_bound(&configuration, &lanes, cpus)
+            .check(&agentrun_remote::bound::host_thread_limits());
+        if let Err(error) = checked {
+            if !dev {
+                return Err(DaemonError::refused(error.to_string()));
             }
             tracing::warn!(%error, "the development profile runs on");
         }
@@ -284,6 +300,7 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
     let threads = usize::try_from(configuration.node.runtime_threads.max(1)).unwrap_or(1);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
+        .max_blocking_threads(control::runtime_blocking_threads(&lanes))
         .enable_all()
         .build()
         .map_err(|error| DaemonError::refused(format!("the runtime cannot start: {error}")))?;

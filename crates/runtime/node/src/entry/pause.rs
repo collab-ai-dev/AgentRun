@@ -331,7 +331,7 @@ pub(crate) struct HookAbort {
 
 /// Runs the guest's `before_checkpoint` hook where the row says the guest holds one: `Err` with
 /// the abort where it aborted. A capture given no time for its hook (the disk-only pause an
-/// expiry's abort falls back to) runs none.
+/// expiry's abort falls back to) runs none. A kill of the sandbox aborts it without its answer.
 pub(crate) fn before_checkpoint<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
@@ -343,10 +343,17 @@ pub(crate) fn before_checkpoint<D: Driver + 'static>(
         return Ok(());
     }
     let key = format!("{operation}:{}", HookPoint::BeforeCheckpoint.as_str());
-    match core
-        .guest
-        .run_hook(target, HookPoint::BeforeCheckpoint, &key, bound)
-    {
+    let (guest, target) = (Arc::clone(&core.guest), target.clone());
+    let ran = core.haste.unless_cut(&entry.sandbox_id, move || {
+        guest.run_hook(&target, HookPoint::BeforeCheckpoint, &key, bound)
+    });
+    let Some(ran) = ran else {
+        return Err(HookAbort {
+            reason: "the sandbox is being killed".to_owned(),
+            disks_alone_at_expiry: false,
+        });
+    };
+    match ran {
         Ok(HookOutcome::Aborted {
             reason,
             disks_alone_at_expiry,
@@ -363,7 +370,8 @@ pub(crate) fn before_checkpoint<D: Driver + 'static>(
 }
 
 /// Runs the guest's `after_restore` hook with the reason `source_resumed`, where the guest holds
-/// a `before_checkpoint` hook: a guest that prepared for a checkpoint takes its state back.
+/// a `before_checkpoint` hook: a guest that prepared for a checkpoint takes its state back. One
+/// that is being killed is told nothing.
 pub(crate) fn source_resumed<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
@@ -374,12 +382,12 @@ pub(crate) fn source_resumed<D: Driver + 'static>(
         return;
     }
     let key = format!("{operation}:{}", HookPoint::SourceResumed.as_str());
-    if let Err(error) = core.guest.run_hook(
-        target,
-        HookPoint::SourceResumed,
-        &key,
-        core.settings.after_restore_bound,
-    ) {
+    let (guest, target) = (Arc::clone(&core.guest), target.clone());
+    let bound = core.settings.after_restore_bound;
+    let ran = core.haste.unless_cut(&entry.sandbox_id, move || {
+        guest.run_hook(&target, HookPoint::SourceResumed, &key, bound)
+    });
+    if let Some(Err(error)) = ran {
         tracing::warn!(sandbox = %entry.sandbox_id, %error, "source_resumed had no answer");
     }
 }
@@ -395,7 +403,7 @@ fn never_stopped<D: Driver + 'static>(
     record: &ErrorRecord,
 ) -> Result<()> {
     let sandbox = entry.sandbox_id;
-    core.live.file(sandbox, live);
+    core.file(sandbox, live);
     let mut running = entry.to_draft();
     running.state = NodeState::Running;
     let record = failed(
@@ -549,7 +557,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         )));
     };
     let Some(target) = core.target(entry, live.backend_id, live.generation) else {
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         return Err(EngineError::invalid("a running row names no execution"));
     };
     let bound = hook_bound(core, run.hook_timeout_ms, run.own);
@@ -643,7 +651,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
             &mut pausing.record,
         )
     {
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         return Err(error);
     }
     let checkpointing = advance(&run.operation, OperationPhase::Checkpointing);
@@ -657,11 +665,11 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     ) {
         Ok(Some(row)) => row,
         Ok(None) => {
-            core.live.file(sandbox, live);
+            core.file(sandbox, live);
             return Err(EngineError::invalid("a pausing commit wrote no row"));
         }
         Err(error) => {
-            core.live.file(sandbox, live);
+            core.file(sandbox, live);
             return Err(error);
         }
     };
@@ -692,7 +700,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     }
     // The live mounts' servers stay until the capture is taken: a guest that runs on from one
     // that failed finds each where it was.
-    let prepared = crate::entry::admit::close_admission(core, &operation, sandbox).and_then(|_| {
+    let prepared = crate::entry::admit::cut_admission(core, &operation, sandbox).and_then(|_| {
         core.network
             .close_egress(sandbox)
             .map_err(|error| Core::<D>::subsystem("network", "close egress", error))
@@ -801,6 +809,7 @@ pub(crate) fn seal_and_end<D: Driver + 'static>(
     let captured = Captured {
         capture,
         directory: run.directory.clone(),
+        stopped: None,
     };
     let recorded = match place_and_record(core, pausing, run, &captured, room) {
         Ok(recorded) => recorded,
@@ -973,7 +982,11 @@ pub(crate) fn record_pause<D: Driver + 'static>(
                 plan,
                 run.handoff.as_deref().map(|handoff| {
                     let mut handoff = handoff.clone();
-                    handoff.stopped_at_ms = core.now_ms();
+                    let stopped = captured.stopped.map(|stopped| stopped.elapsed());
+                    let stopped = stopped.map_or(0, |lasts| lasts.as_millis());
+                    handoff.stopped_at_ms = core
+                        .now_ms()
+                        .saturating_sub(i64::try_from(stopped).unwrap_or(0));
                     // The paused row runs no deadline: the commit carries this one.
                     handoff.running_deadline_ms = handoff
                         .running
@@ -1101,7 +1114,7 @@ pub(crate) fn runs_on<D: Driver + 'static>(
     if let Some(target) = &target {
         crate::entry::capture_mounts::release(core, target, &operation.operation_id);
     }
-    core.live.file(sandbox, live);
+    core.file(sandbox, live);
     let mut running = pausing.to_draft();
     running.state = NodeState::Running;
     running.updated_at_ms = core.now_ms();
@@ -1140,7 +1153,7 @@ pub(crate) fn capture_failed<D: Driver + 'static>(
         },
         CaptureFate::Gone => {
             if let Some(live) = handle {
-                core.live.file(sandbox, live);
+                core.file(sandbox, live);
             }
             quarantine(core, capturing, operation, None, Disposition::Gone, &error)
         }
@@ -1150,7 +1163,7 @@ pub(crate) fn capture_failed<D: Driver + 'static>(
                 .map(|live| live.backend_id)
                 .or(capturing.record.backend_id);
             if let Some(live) = handle {
-                core.live.file(sandbox, live);
+                core.file(sandbox, live);
             }
             let _ = now;
             quarantine(core, capturing, operation, backend, disposition, &error)

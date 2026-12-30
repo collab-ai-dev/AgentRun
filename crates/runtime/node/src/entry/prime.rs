@@ -146,6 +146,7 @@ impl<D: Driver + 'static> Engine<D> {
                     "command {index} of the template's prime, {:?}, {why}",
                     exec.argv
                 ),
+                output: None,
                 location: snafu::location!(),
             });
         }

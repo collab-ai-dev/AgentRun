@@ -56,10 +56,15 @@ fn a_running_handoff_holds_its_vm_and_ends_it_at_the_commit() {
     let node = FakeNode::new();
     let id = node.create();
     let deadline = node.engine().get(id).unwrap().deadline_ms();
+    assert_eq!(node.engine().stopped_for(&id), None);
+    let before = std::time::Instant::now();
     let paused = node
         .engine()
         .handoff_pause(id, mutation(), record(true))
         .unwrap();
+    let stopped = node.engine().stopped_for(&id).expect("its guest stands");
+    assert!(stopped <= before.elapsed());
+    assert!(node.engine().stopped_for(&id).unwrap() > stopped, "still");
     assert_eq!(paused.state(), NodeState::Paused);
     assert_eq!(paused.deadline_ms(), i64::MAX, "a paused row runs none");
     assert!(node.engine().holds_vm(&id), "the VM is held at the stop");
@@ -73,6 +78,7 @@ fn a_running_handoff_holds_its_vm_and_ends_it_at_the_commit() {
     assert_eq!(row.state(), NodeState::Ended);
     assert_eq!(row.end_reason(), Some("archived"));
     assert!(!node.engine().holds_vm(&id));
+    assert_eq!(node.engine().stopped_for(&id), None);
     assert!(node.host.live_of(id).is_empty(), "the held VM ended");
     assert_eq!(
         *node.network.held_runs.lock(),
@@ -1216,6 +1222,91 @@ fn a_restored_guest_lays_its_first_round_over_the_chain_it_was_restored_from() {
     let relayed = node.archives.handoff_rounds.lock().clone();
     assert_eq!(encodes[1].2, Some(relayed[0].memory_chain));
     assert!(!encodes[1].4, "the second round lies over the first");
+}
+
+/// Longer than anything that is cut short takes, on a loaded host too.
+const ENDLESS: Duration = Duration::from_secs(20);
+
+/// Runs a move of `id` whose target takes [`ENDLESS`] for its first round, and `meanwhile` once
+/// the target was asked; answers how the move's pause ended.
+fn asked_for_ever(node: &FakeNode, id: SandboxId, meanwhile: impl FnOnce()) -> EngineError {
+    *node.archives.round_lasts.lock() = Some(ENDLESS);
+    std::thread::scope(|scope| {
+        let paused = scope.spawn(|| {
+            node.engine()
+                .handoff_pause(id, mutation(), rounds_record(8, "force_complete"))
+        });
+        while node.archives.handoff_rounds.lock().is_empty() {
+            assert!(!paused.is_finished(), "the target was not asked");
+            std::thread::yield_now();
+        }
+        meanwhile();
+        paused.join().unwrap().unwrap_err()
+    })
+}
+
+#[test]
+fn a_kill_waits_for_no_round_of_a_move() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let began = std::time::Instant::now();
+    let refused = asked_for_ever(&node, id, || {
+        let killed = node.engine().kill(id, mutation()).unwrap();
+        assert!(matches!(killed, KillOutcome::Ended(_)));
+    });
+    assert!(began.elapsed() < ENDLESS / 2, "{:?}", began.elapsed());
+    assert!(matches!(refused, EngineError::NotCapturable { .. }));
+    assert_eq!(calls(&node, "give_back_rounds"), 1);
+    assert_eq!(calls(&node, "take_round"), 1);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+#[test]
+fn the_end_of_a_vmm_waits_for_no_round_of_its_move() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let backend = node.engine().core.row(&id).unwrap().record.backend_id;
+    let began = std::time::Instant::now();
+    asked_for_ever(&node, id, || {
+        node.host.crash(backend.unwrap(), false);
+        node.engine().run_chores();
+    });
+    node.engine().run_chores();
+    assert!(began.elapsed() < ENDLESS / 2, "{:?}", began.elapsed());
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+#[test]
+fn a_guest_from_another_tenants_checkpoint_takes_rounds_too() {
+    use agentrun_identity::{NodeTag, Uuid};
+    let node = rounds_node(&[50_000, 20]);
+    let owner = SandboxId::from_uuid(
+        crate::testing::other_tenant(),
+        Uuid::now_v7(),
+        NodeTag::from_value(42).unwrap(),
+    );
+    let engine = node.engine();
+    engine.create(node.boot_request(owner)).unwrap();
+    let snapshot = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let checkpoint = engine.snapshot(owner, snapshot).unwrap().artifact_id;
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: checkpoint,
+    };
+    engine.create(request).unwrap();
+    let chain = install_chain(&node, checkpoint, true);
+    let paused = engine
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert_eq!(calls(&node, "take_round"), 2);
+    let encodes = node.publisher.state.lock().round_encodes.clone();
+    assert_eq!(encodes[0].2, Some(digest(chain)));
+    assert!(encodes[0].4, "another checkpoint's chain, as the lineage");
 }
 
 #[test]

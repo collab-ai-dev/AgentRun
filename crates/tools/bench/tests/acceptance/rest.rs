@@ -2583,7 +2583,9 @@ fn v07() -> Outcome {
     crate::real::needs_sim(
         "the scenario writes flat images under the node and reads its flat memory catalog in process; a real node's catalog is in its control process",
     )?;
-    let mut node = Node::new(crate::node::NodeSetup::standalone("node-a"))?;
+    // The node's first start claims the directory for this boot of the host: one that names no
+    // boot is emptied. The images appear then, and the next process finds them.
+    let mut node = Node::standalone("node-a")?;
     let root = flat_root(&node);
     let (i1, i2, i3) = (vector_image(1), vector_image(2), vector_image(3));
     let x = agentrun_identity::ChainIdentity::of_bytes(b"X");
@@ -2609,7 +2611,7 @@ fn v07() -> Outcome {
         vector_generations("x", 2),
         1,
     )?;
-    node.start()?;
+    node.restart()?;
     let catalog = std::sync::Arc::clone(node.control()?.engine().flat_memory());
     let first = catalog.view();
     let offered: Vec<_> = first
@@ -2622,7 +2624,13 @@ fn v07() -> Outcome {
         "the first reconcile kept {first:?}"
     );
     let on_disk = names_under(&root)?;
-    let expected = vec![i1.to_string(), i3.to_string(), "staging".to_owned()];
+    // The mark of this boot of the host stays beside the images.
+    let expected = vec![
+        ".boot".to_owned(),
+        i1.to_string(),
+        i3.to_string(),
+        "staging".to_owned(),
+    ];
     ensure!(
         on_disk == expected,
         "after the first reconcile the directory holds {on_disk:?}"
@@ -2742,7 +2750,7 @@ fn v07_held() -> Outcome {
     );
     let left = names_beside_empty_bases(&root, &catalog)?;
     ensure!(
-        left == [i2.to_string(), "staging".to_owned()],
+        left == [".boot".to_owned(), i2.to_string(), "staging".to_owned()],
         "after I1's last lease the directory holds {left:?}"
     );
     let after: Vec<_> = without_empty_bases(catalog.view())

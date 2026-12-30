@@ -776,3 +776,81 @@ fn a_run_that_goes_on_unserved_is_asked_for_no_live_mount() {
         agentrun_node_store::NodeState::Running
     );
 }
+
+/// The shard commits of `call`, in the order made.
+fn commits_of(call: impl FnOnce()) -> usize {
+    use crate::kp::{Point, hook};
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = std::rc::Rc::clone(&seen);
+    hook::arm(move |point, _| {
+        count.set(count.get() + usize::from(point == Point::AfterCommit));
+        false
+    });
+    call();
+    hook::disarm();
+    seen.get()
+}
+
+#[test]
+fn the_commit_that_ends_or_pauses_a_run_records_its_admissions_end() {
+    let node = FakeNode::new();
+    let (with, without) = (sandbox(), node.create());
+    node.engine()
+        .create_with_options(node.boot_request(with), networked(DIGEST))
+        .unwrap();
+    let pauses = |id| {
+        commits_of(|| {
+            node.engine().pause(id, pause()).unwrap();
+        })
+    };
+    assert_eq!(pauses(with), pauses(without), "a network costs no commit");
+    assert_eq!(phase(&node, with), Some(AdmissionPhase::Retired));
+    let record = |id| {
+        let shard = node.engine().store().shard_for(&id);
+        shard.read(|view| view.admission(&id)).unwrap()
+    };
+    assert_eq!(
+        record(with).unwrap().phase,
+        AdmissionPhase::Retired.as_str()
+    );
+    node.engine().resume(with, mutation()).unwrap();
+    node.engine().resume(without, mutation()).unwrap();
+    assert_eq!(phase(&node, with), Some(AdmissionPhase::Open));
+    let kills = |id| {
+        commits_of(|| {
+            node.engine().kill(id, mutation()).unwrap();
+        })
+    };
+    assert_eq!(kills(with), kills(without));
+    assert_eq!(record(with), None);
+    assert!(node.engine().core.cut_admissions.lock().is_empty());
+}
+
+#[test]
+fn a_kill_cut_short_after_its_cut_closes_the_admission_at_the_restart() {
+    let mut node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let core = &node.engine().core;
+    let operation = agentrun_identity::OperationId::new_create();
+    assert!(super::cut_admission(core, &operation, id).unwrap());
+    // The record says `open` until the run's end is committed, and the node knows better.
+    let stored = |node: &FakeNode| {
+        let shard = node.engine().store().shard_for(&id);
+        shard.read(|view| view.admission(&id)).unwrap()
+    };
+    assert_eq!(stored(&node).unwrap().phase, AdmissionPhase::Open.as_str());
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    node.crash();
+    node.host.crash(backend, false);
+    node.boot();
+    assert_eq!(
+        stored(&node).unwrap().phase,
+        AdmissionPhase::Retired.as_str()
+    );
+    node.engine().kill(id, mutation()).unwrap();
+    assert_eq!(stored(&node), None);
+}

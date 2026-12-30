@@ -51,6 +51,9 @@ pub struct NodeSettings {
     pub stop_drain_secs: u64,
     /// The node's beat: its state is published at least this often, in seconds.
     pub heartbeat_interval_secs: u64,
+    /// How long a start step, a settling check or the backing keeper may stand before the process
+    /// counts as hung, in seconds: `/livez` fails, and the service manager restarts it.
+    pub progress_stall_secs: u64,
     /// API server replicas that may stream facts at once.
     pub consumer_replicas: u64,
     /// A Landlock ruleset for the network and remote processes and egress workers.
@@ -86,6 +89,7 @@ impl Default for NodeSettings {
             max_concurrent_restores: 1_024,
             stop_drain_secs: 10,
             heartbeat_interval_secs: agentrun_domain::NODE_BEAT.as_secs(),
+            progress_stall_secs: 300,
             consumer_replicas: 3,
             landlock: Choice::Off,
             control_request_timeout_secs: 5,
@@ -143,6 +147,12 @@ impl NodeSettings {
             self.heartbeat_interval_secs,
             1,
             300,
+        );
+        check.range(
+            "node.progress_stall_secs",
+            self.progress_stall_secs,
+            60,
+            3_600,
         );
         check.range("node.consumer_replicas", self.consumer_replicas, 1, 64);
         check.range(

@@ -4,6 +4,7 @@
 //! link's futures on that runtime, so it must never be called from an async task.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_agent_link::{AgentLink, Connected, Error as LinkError, LinkConfig, VsockTarget};
@@ -17,16 +18,13 @@ use agentrun_guest_wire::operations::{
 use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep};
 use tokio::runtime::Handle;
 
-use crate::metrics::{PHASES, PhaseLabel};
+use crate::metrics::{HookEnd, HookRun, METRICS, PHASES, PhaseLabel};
 use crate::subsystems::guest::STDERR_KEPT;
 use crate::subsystems::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
     EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
     GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, RestoreHello,
 };
-
-/// How often a readiness wait looks at its cancel flag.
-const CANCEL_POLL: Duration = Duration::from_millis(10);
 
 /// How long a command ended past its bound has to report its end.
 const COMMAND_END_WAIT: Duration = Duration::from_secs(1);
@@ -227,6 +225,7 @@ fn application_of(status: ApplicationStatus) -> GuestApplication {
         environment_epoch: status.environment_epoch,
         environment_revision: status.environment_revision,
         failure: status.failure,
+        last_output: status.last_output,
     }
 }
 
@@ -305,6 +304,52 @@ fn nfs_request(
             })
             .collect(),
     })
+}
+
+impl LinkedGuest {
+    /// Asks the guest to run its hook of `point`.
+    fn ask_hook(
+        &self,
+        target: &GuestTarget,
+        point: HookPoint,
+        key: &str,
+        bound: Duration,
+    ) -> Result<HookOutcome, GuestError> {
+        let (wire_point, reason) = match point {
+            HookPoint::BeforeCheckpoint => (WirePoint::BeforeCheckpoint, HookReason::Checkpoint),
+            HookPoint::AfterRestore => (WirePoint::AfterRestore, HookReason::Restored),
+            HookPoint::SourceResumed => (WirePoint::AfterRestore, HookReason::SourceResumed),
+        };
+        let wait_ms = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX);
+        let response = match self.ask(
+            target,
+            key,
+            AgentRequest::RunHook(RunHookRequest {
+                point: wire_point,
+                reason,
+                wait_ms,
+            }),
+            bound,
+        ) {
+            Ok(response) => response,
+            Err(GuestError::Unanswered { .. }) => return Ok(HookOutcome::Unanswered),
+            Err(error) => return Err(error),
+        };
+        match response {
+            AgentResponse::HookRan(ran) => Ok(match ran.outcome {
+                WireOutcome::None | WireOutcome::Passed | WireOutcome::Started => HookOutcome::Ran,
+                WireOutcome::Failed | WireOutcome::TimedOut => match ran.on_failure {
+                    Some(HookFailure::Abort) => HookOutcome::Aborted {
+                        reason: format!("the hook {}", ran.outcome.as_str()),
+                        disks_alone_at_expiry: ran.on_expiry_abort
+                            == Some(ExpiryHookAbort::FilesystemOnly),
+                    },
+                    _ => HookOutcome::Ignored,
+                },
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
 }
 
 impl GuestAgent for LinkedGuest {
@@ -667,14 +712,9 @@ impl GuestAgent for LinkedGuest {
         let deadline = tokio::time::Instant::from_std(deadline);
         let cancel = cancel.clone();
         let waited = self.runtime.block_on(async move {
-            let cancelled = async {
-                while !cancel.is_cancelled() {
-                    tokio::time::sleep(CANCEL_POLL).await;
-                }
-            };
             tokio::select! {
                 connected = link.wait_ready(&hello, deadline) => Some(connected),
-                () = cancelled => None,
+                () = cancel.ended() => None,
             }
         });
         match waited {
@@ -695,6 +735,26 @@ impl GuestAgent for LinkedGuest {
         Ok(())
     }
 
+    fn probe_then(
+        self: Arc<Self>,
+        target: GuestTarget,
+        bound: Duration,
+        done: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        let link = self.link(&target);
+        let deadline = tokio::time::Instant::now() + bound;
+        self.runtime.spawn(async move {
+            let answered = match link.wait_ready(&Hello::fresh(), deadline).await {
+                Ok(connected) => {
+                    connected.session.close();
+                    true
+                }
+                Err(_) => false,
+            };
+            done(answered);
+        });
+    }
+
     fn run_hook(
         &self,
         target: &GuestTarget,
@@ -702,40 +762,13 @@ impl GuestAgent for LinkedGuest {
         key: &str,
         bound: Duration,
     ) -> Result<HookOutcome, GuestError> {
-        let (wire_point, reason) = match point {
-            HookPoint::BeforeCheckpoint => (WirePoint::BeforeCheckpoint, HookReason::Checkpoint),
-            HookPoint::AfterRestore => (WirePoint::AfterRestore, HookReason::Restored),
-            HookPoint::SourceResumed => (WirePoint::AfterRestore, HookReason::SourceResumed),
+        let ran = self.ask_hook(target, point, key, bound);
+        let labels = HookRun {
+            point: point.into(),
+            outcome: HookEnd::of(&ran),
         };
-        let wait_ms = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX);
-        let response = match self.ask(
-            target,
-            key,
-            AgentRequest::RunHook(RunHookRequest {
-                point: wire_point,
-                reason,
-                wait_ms,
-            }),
-            bound,
-        ) {
-            Ok(response) => response,
-            Err(GuestError::Unanswered { .. }) => return Ok(HookOutcome::Unanswered),
-            Err(error) => return Err(error),
-        };
-        match response {
-            AgentResponse::HookRan(ran) => Ok(match ran.outcome {
-                WireOutcome::None | WireOutcome::Passed | WireOutcome::Started => HookOutcome::Ran,
-                WireOutcome::Failed | WireOutcome::TimedOut => match ran.on_failure {
-                    Some(HookFailure::Abort) => HookOutcome::Aborted {
-                        reason: format!("the hook {}", ran.outcome.as_str()),
-                        disks_alone_at_expiry: ran.on_expiry_abort
-                            == Some(ExpiryHookAbort::FilesystemOnly),
-                    },
-                    _ => HookOutcome::Ignored,
-                },
-            }),
-            other => Err(unexpected(&other)),
-        }
+        METRICS.hook_runs_total.with(labels).inc();
+        ran
     }
 
     fn prepare_capture(
@@ -1103,13 +1136,13 @@ impl GuestAgent for LinkedGuest {
     fn probe_application(
         &self,
         target: &GuestTarget,
-        probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        application: &agentrun_guest_wire::operations::StartApplicationRequest,
         bound: Duration,
     ) -> Result<bool, GuestError> {
         use agentrun_guest_wire::operations::ApplicationProbe;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let link = self.link(target);
-        match probe {
+        match &application.readiness.probe {
             ApplicationProbe::Tcp(tcp) => {
                 let Ok(port) = u16::try_from(tcp.port) else {
                     return Ok(false);
@@ -1182,9 +1215,9 @@ impl GuestAgent for LinkedGuest {
                 let deadline = tokio::time::Instant::now() + left;
                 let exec = agentrun_guest_wire::operations::ExecRequest {
                     argv: exec.argv.clone(),
-                    cwd: None,
+                    cwd: application.command.cwd.clone(),
                     env: None,
-                    run_as: None,
+                    run_as: application.command.run_as.clone(),
                     confinement: None,
                     name: None,
                     supervision: None,

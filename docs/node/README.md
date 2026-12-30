@@ -43,9 +43,11 @@ needs, never lower them, and exit), `agentrund remote-ask --socket <path> servin
 |---|---|---|---|
 | `Type` | `notify` | `notify` | `notify` |
 | `Restart` | `on-failure`, 1 s | `always`, 100 ms | `always`, 100 ms |
+| `TimeoutStartSec` | `infinity`: it watches its own steps | 600 s | default |
 | `WatchdogSec` | 60 s | 20 s | 20 s |
 | `KillMode` | `process` | default | default |
-| Descriptor store | 1 (control listener) | 1 (channel socket) | 2 (data-plane listener, channel socket) |
+| Descriptor store, kept across a stop | 1 (control listener) | 1 (channel socket) | 3 (data-plane listener, channel socket, metrics listener) |
+| `LimitNOFILE` | 1,048,576 | 1,048,576 | 1,048,576 |
 | Memory | `MemoryLow=256M`, `MemoryMax=4G` | `MemoryMin=4G`, **no `MemoryHigh`, no `MemoryMax`** | `MemoryLow=256M`, `MemoryMax=4G` |
 | `OOMScoreAdjust` | -500 | -500 | -500 |
 | `StartLimitIntervalSec` | 0 | 0 | 0 |

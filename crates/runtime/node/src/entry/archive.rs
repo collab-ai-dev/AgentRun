@@ -1053,9 +1053,8 @@ impl<D: Driver + 'static> Engine<D> {
                 archive.record.commit_not_after_ms = stopped.saturating_add(bound);
                 archive.stage = ArchiveStage::Publishing;
                 archive.next_at_ms = archive.look_at(now);
-                if handoff.stopped_at_ms > 0 {
-                    let since = u64::try_from(now.saturating_sub(stopped)).unwrap_or(0);
-                    observe(HandoffPhase::Seal, Duration::from_millis(since));
+                if let Some(lasts) = core.mobility.stopped_for(&archive.sandbox) {
+                    observe(HandoffPhase::Seal, lasts);
                 }
                 if let Err(error) = self.start_publication(&archive, operation) {
                     // The guest is stopped for every wait: a closure the node cannot lay out for

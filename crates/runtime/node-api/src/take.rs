@@ -104,8 +104,15 @@ pub(crate) async fn run<D: Driver + 'static>(
         ..StartOptions::default()
     };
     let owner = shared.owner.clone();
+    // Stock that runs is handed over in milliseconds, also while every place of the starts is
+    // taken by guests that boot.
+    let lane = if shared.engine.take_starts_a_guest(&request) {
+        LaneKind::Starts
+    } else {
+        LaneKind::Mutations
+    };
     shared
-        .run(LaneKind::Starts, move |engine| {
+        .run(lane, move |engine| {
             match engine.take_with(request, options) {
                 Ok(CreateOutcome { sandbox, .. }) => Ok(Took::Sandbox {
                     sandbox: sandbox.sandbox_id(),

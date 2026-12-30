@@ -390,6 +390,38 @@ fn a_kill_that_waits_for_a_capture_makes_it_hurry() {
 }
 
 #[test]
+fn a_kill_waits_for_no_hook_of_the_guest() {
+    let hooks = TemplateHooks {
+        before_checkpoint: true,
+        after_restore: true,
+    };
+    let node = FakeNode::with(hooks, |_| {});
+    let engine = node.engine();
+    let endless = Duration::from_secs(20);
+    for pauses in [false, true] {
+        let id = node.create();
+        node.guest.script.lock().hook_lasts = endless;
+        let began = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let capture = scope.spawn(|| match pauses {
+                true => engine.pause(id, pause()).map(|_| ()),
+                false => engine.snapshot(id, snapshot_request()).map(|_| ()),
+            });
+            while !engine.core.locks.is_held(&id) {
+                std::thread::yield_now();
+            }
+            let killed = engine.kill(id, mutation()).unwrap();
+            assert!(matches!(killed, KillOutcome::Ended(_)));
+            let error = capture.join().unwrap().unwrap_err();
+            assert!(matches!(error, EngineError::HookAborted { .. }), "{error}");
+        });
+        assert!(began.elapsed() < endless / 2, "{:?}", began.elapsed());
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
+        node.guest.script.lock().hook_lasts = Duration::ZERO;
+    }
+}
+
+#[test]
 fn a_kill_that_cannot_stop_the_vm_leaves_a_healthy_run_running() {
     let node = FakeNode::new();
     let engine = node.engine();
@@ -639,17 +671,66 @@ fn a_vmm_that_exits_ends_its_run_by_reason() {
 }
 
 #[test]
+fn an_exit_is_released_and_other_deaths_are_judged_while_an_operation_holds_the_sandbox() {
+    use crate::engine::Access;
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let core = &engine.core;
+    let held = node.create();
+    let free = node.create();
+    let backend = |id| engine.get(id).unwrap().backend_id().unwrap();
+    let lock = core.lock(held, Access::Mutate).unwrap();
+    node.host.crash(backend(held), false);
+    node.host.crash(backend(free), false);
+    for exit in core.chores.take_all() {
+        engine.handle_exit(exit);
+    }
+    // Both launches went back, though one sandbox is held.
+    assert_eq!(core.live.launches().len(), 0);
+    let short = Duration::from_millis(1);
+    for _ in 0..3 {
+        engine.judge_next(short);
+    }
+    assert_eq!(engine.get(free).unwrap().end_reason(), Some("vmm_exited"));
+    assert_eq!(engine.get(held).unwrap().state(), NodeState::Running);
+    drop(lock);
+    engine.judge_next(short);
+    assert_eq!(engine.get(held).unwrap().end_reason(), Some("vmm_exited"));
+}
+
+#[test]
+fn a_vmm_that_ends_while_an_operation_holds_its_handle_is_a_death_once_it_is_filed_again() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let core = &engine.core;
+    let id = node.create();
+    let backend = engine.get(id).unwrap().backend_id().unwrap();
+    let live = core.live.take(&id).unwrap();
+    node.host.crash(backend, false);
+    engine.run_chores();
+    assert_eq!(
+        engine.get(id).unwrap().state(),
+        NodeState::Running,
+        "the operation may have ended it itself"
+    );
+    core.file(id, live);
+    engine.run_chores();
+    assert_eq!(engine.get(id).unwrap().end_reason(), Some("vmm_exited"));
+}
+
+#[test]
 fn an_agent_that_misses_its_probes_is_reported_and_never_ended() {
     let node = FakeNode::new();
     let engine = node.engine();
     let id = node.create();
     let backend = engine.get(id).unwrap().backend_id().unwrap();
     node.host.set_silent(backend, true);
-    for _ in 0..2 {
-        assert_eq!(engine.probe_agents().missed, 1);
+    for missed in 1..=2 {
+        assert_eq!(engine.probe_agents(16), 1);
+        assert_eq!(engine.probe_state(&id).misses, missed);
     }
     assert!(engine.probe_state(&id).unresponsive_since_ms.is_none());
-    assert_eq!(engine.probe_agents().unresponsive, 1);
+    assert_eq!(engine.probe_agents(16), 1);
     assert!(
         engine
             .get(id)
@@ -659,8 +740,8 @@ fn an_agent_that_misses_its_probes_is_reported_and_never_ended() {
     );
     assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
     node.host.set_silent(backend, false);
-    let report = engine.probe_agents();
-    assert_eq!((report.answered, report.unresponsive), (1, 0));
+    assert_eq!(engine.probe_agents(16), 1);
+    assert_eq!(engine.probe_state(&id).misses, 0);
     assert!(
         engine
             .get(id)
@@ -752,6 +833,37 @@ fn an_idle_sandbox_pauses_and_a_failed_own_pause_is_tried_again() {
 }
 
 #[test]
+fn a_sandbox_that_is_used_after_a_failed_idle_pause_is_not_paused_by_the_retry() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.default_idle_secs = 60;
+    });
+    let engine = node.engine();
+    let id = node.create();
+    node.clock.advance(61_000);
+    node.host
+        .inject(FakeFault::CaptureFails(Disposition::NotApplied));
+    assert_eq!(engine.sweep().own_pause_failures, 1);
+    node.clock.advance(5_000);
+    engine
+        .patch(
+            id,
+            crate::PatchRequest {
+                mutation: mutation(),
+                labels: Some(std::collections::BTreeMap::new()),
+                lifecycle: None,
+            },
+        )
+        .unwrap();
+    node.clock.advance(20_000);
+    engine.sweep();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    assert!(engine.own_pause_retry(&id).is_none());
+    node.clock.advance(41_000);
+    engine.sweep();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+}
+
+#[test]
 fn the_sweep_removes_checkpoints_no_row_claims() {
     let node = FakeNode::new();
     let engine = node.engine();
@@ -840,7 +952,10 @@ fn a_silent_guest_stays_gated_and_the_node_serves() {
         Err(EngineError::Recovering { .. })
     ));
     node.host.set_silent(backend, false);
-    let report = engine.settle_pass(std::time::Instant::now() + Duration::from_secs(1));
+    // Its next question waits out what the ones before left behind.
+    let now = std::time::Instant::now();
+    let later = now + Duration::from_secs(600);
+    let report = engine.settle_pass_at(later, now + Duration::from_secs(5));
     assert_eq!(report.answered, 1);
     engine.pause(id, pause()).unwrap();
 }
@@ -868,4 +983,61 @@ fn a_vmm_no_row_accounts_for_fences_admission_until_the_sweep_ends_it() {
     engine.sweep();
     assert!(!engine.fence().has(FenceReason::Unaccounted));
     assert!(node.host.live_of(id).is_empty());
+}
+
+#[test]
+fn a_snapshot_with_no_place_for_its_files_leaves_the_guest_as_it_was() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let snapshots = node.settings.snapshots_dir();
+    let _ = std::fs::remove_dir_all(&snapshots);
+    std::fs::write(&snapshots, b"in the way").unwrap();
+    let engine = node.engine();
+    for _ in 0..2 {
+        engine.snapshot(id, snapshot_request()).unwrap_err();
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    }
+    engine.pause(id, pause()).unwrap_err();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+    std::fs::remove_file(&snapshots).unwrap();
+    engine.snapshot(id, snapshot_request()).unwrap();
+    engine.pause(id, pause()).unwrap();
+}
+
+#[test]
+fn a_full_node_admits_again_right_after_a_kill_and_keeps_its_idle_stock() {
+    use agentrun_launch::{Charge, PressureLevel};
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.ceiling = Charge::new(2, 1_000_000, 10_000_000, 100_000_000, 8);
+        settings.warm_max_fraction = 1.0;
+        settings.warm_probe_period = Duration::ZERO;
+    });
+    let engine = node.engine();
+    let running = node.create();
+    let stock = sandbox();
+    engine
+        .build_warm(crate::WarmBuildRequest {
+            create: node.boot_request(stock),
+            key: "k".to_owned(),
+            network_open: false,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.pressure(),
+        PressureLevel::Critical,
+        "what it reports"
+    );
+    let refused = engine.create(node.boot_request(sandbox())).unwrap_err();
+    assert!(
+        !refused.to_string().contains("HOST_PRESSURE"),
+        "the host is not pressed: {refused}"
+    );
+    // The stock is asked, and not ended for a room no start could take from it.
+    let soon = std::time::Instant::now() + Duration::from_secs(5);
+    let report = engine.probe_warm(8, soon);
+    assert_eq!((report.answered, report.destroyed), (1, 0));
+    // The room of a kill is the next create's, with no sweep between.
+    engine.kill(running, mutation()).unwrap();
+    assert_eq!(engine.pressure(), PressureLevel::Normal);
+    engine.create(node.boot_request(sandbox())).unwrap();
 }

@@ -39,7 +39,7 @@ use agentrun_mounts::{
     SessionRecord,
 };
 use agentrun_node::subsystems::{MountPlane, PlaneMounts, StoreLedger};
-use agentrun_node::{Engine, EngineSettings, InventoryReport, SettleReport};
+use agentrun_node::{Engine, EngineSettings, InventoryReport, SettleReport, progress};
 use agentrun_node_config::{MountProvider, NodeConfiguration};
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_ir::{Backend, HostPath};
@@ -660,6 +660,9 @@ impl NodeMounts {
         engine: &Engine<D>,
     ) -> agentrun_node::Result<(InventoryReport, SettleReport)> {
         let inventory = engine.recover()?;
+        engine
+            .progress()
+            .moved(progress::RECOVERY, "reconcile the mount sessions");
         self.reconcile_at_start(engine);
         self.watch_server(engine);
         refill_started(engine.driver().start_pool_refill());

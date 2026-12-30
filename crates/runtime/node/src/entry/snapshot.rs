@@ -230,6 +230,17 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
             "sandbox {sandbox}: the node does not hold its VM"
         )));
     };
+    // Before anything is asked of the guest: a disk with no room for a directory costs it nothing.
+    if let Err(error) = prepare_staging(&run.staging) {
+        return Err(capture_failed(
+            core,
+            snapshotting,
+            &run.operation,
+            Some(live),
+            Disposition::NotApplied,
+            error,
+        )?);
+    }
     // The guest runs on: its live mounts' servers stay, and it unmounts them, and the scratch
     // disks a fork's children do not carry, for the capture alone.
     let target = core.target(snapshotting, live.backend_id, live.generation);
@@ -252,7 +263,6 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
             error,
         )?);
     }
-    prepare_staging(&run.staging)?;
     kp::kp_s1(&operation);
     let captured = core.driver.snapshot(
         operation,
@@ -274,7 +284,7 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
     let capture = match captured {
         Ok(capture) => {
             kp::kp_s2(&operation);
-            core.live.file(sandbox, live);
+            core.file(sandbox, live);
             capture
         }
         Err(error) => {
@@ -310,6 +320,7 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
     let captured = Captured {
         capture,
         directory: run.directory.clone(),
+        stopped: None,
     };
     seal_snapshot(core, snapshotting, run, &captured)
 }
@@ -359,7 +370,15 @@ pub(crate) fn seal_snapshot<D: Driver + 'static>(
     let mut running = snapshotting.to_draft();
     running.state = NodeState::Running;
     running.updated_at_ms = now;
-    crate::entry::memory_start::captured(&mut running.record, run.artifact_id)?;
+    let noted = crate::entry::memory_start::captured(&mut running.record, run.artifact_id);
+    if let Err(error) = noted {
+        return Err(snapshot_seal_failed(
+            core,
+            snapshotting,
+            &run.operation,
+            error,
+        )?);
+    }
     let done = applied(
         &run.operation,
         Some(serde_json::json!({ "artifact_id": run.artifact_id.to_string() })),

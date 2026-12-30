@@ -68,8 +68,32 @@ tail never becomes double ownership.
 | Phase | What runs | What the node answers |
 |---|---|---|
 | Inventory | Rows matched to live VMMs, operations replayed, native network rebuilt, orphans reaped, launch ledger rebuilt, disk cuts finished, mount sessions reconciled | `/livez` and `/readyz` only; every other route `503` with `Retry-After: 1` |
-| Settling | The interrupted resumes begin ([below](#interrupted-resumes)). Every adopted `running` guest is asked, 16 at a time, because adoption proves the process, not that the guest is usable. The question is the readiness handshake, bound to the sandbox, tenancy and execution and checked against the template's lower images, with no time bound; a pending environment is delivered after it. Only an answer that proves the guest unusable quarantines; anything else is asked again, 1 s doubling to 300 s | Every sandbox that owes nothing. A gated sandbox refuses mutations `503`; a kill passes. Admission stays closed (`recovering`). |
-| Serving | Every queued guest answered once, or `recovery.settle_deadline_secs` (30) passed | Everything. A sandbox whose guest has not answered stays gated on its own. |
+| Settling | The interrupted operations begin ([below](#interrupted-operations)). Every adopted guest is asked, because adoption proves the process, not that the guest is usable. The guests wait in one queue that 16 workers take from, each ask bounded by `agent_probe_check_bound` (5 s): no guest waits for a silent one. The question is the readiness handshake, bound to the sandbox, tenancy and execution and checked against the template's lower images; a pending environment is delivered after it. Only an answer that proves the guest unusable quarantines; anything else is asked again, 1 s doubling to 300 s | Every sandbox that owes nothing. A gated sandbox refuses mutations `503`; a kill passes. Admission stays closed (`recovering`). |
+| Serving | Every guest was asked once, answered or not, or `recovery.settle_deadline_secs` (30) passed, also where an ask hangs | Everything. A sandbox whose guest has not answered stays gated on its own. |
+
+### Sandboxes that wait
+
+A sandbox stays gated on its own clock for as long as one of these holds, and the rest of the node serves:
+
+| Gate | What is not known or done | The next try |
+|---|---|---|
+| Not held | The recovery of its row told nothing ([Adoption evidence](#adoption-evidence)). The row stands as the previous process left it, with its charge, its network slot and its open admission. Its VMM is not `unaccounted`, so the sweep does not end it | The row's whole recovery again, at most 4 sandboxes at once, 1 s after the first and doubling to 300 s, up to a fifth longer by the sandbox |
+| Unsettled | Its guest has not answered | The guest is asked again, on the same clock |
+| Unfinished | An operation the restart interrupted | It is finished once; no clock |
+
+A refused mutation answers `503` with `Retry-After` of the next try and says what is waited for. A kill always
+passes: it binds the VMM itself, whatever the VMM's API answers. There is no last try: the tenant's memory is in a
+VMM that is stopped or hung, so nothing ends it on a timer. `agentrun_sandboxes_unheld`,
+`agentrun_sandboxes_unsettled` and `agentrun_sandboxes_unfinished` count them.
+
+### Interrupted operations
+
+A pause, a snapshot, a fork's source, a resize or a guest's way back from a move that the restart interrupted runs
+again on the adopted VM, and a resume or a rollback is finished. None of it is done in the inventory: a capture takes
+the time of its guest's memory, and only its own sandbox waits for it. Each such sandbox has a gate of its own
+(mutations answer `503`), at most four are worked on at once, and one that has mounts waits until the mount ledger is
+reconciled. One that a kill ended meanwhile is left alone. A network policy update is settled in the inventory: it asks
+the kernel alone.
 
 ### Interrupted resumes
 
@@ -109,9 +133,11 @@ drain.
 2. Ask each VMM driver to reap the pool stock a previous process left.
 
 3. Discover live VMMs ([vmm/README.md](../vmm/README.md#discovery-and-adoption)): each driver lists the VMM
-processes in its cgroup tree with their run directories. Retry a driver whose discovery fails
-retryably, 1 s doubling to 30 s. A driver that reports two live VMMs under one ID refuses the
-start. Arm each native network record left `prepared` whose generation has a live VMM: a start
+processes in its cgroup tree with their run directories. One unreadable directory leaves its own VMM in doubt and
+hides no other. A discovery that fails as a whole is made again, 1 s doubling to 30 s, for as long as it takes, and so
+is every read and write of the store that the whole inventory waits for. A driver that reports two live VMMs under one
+ID refuses the start. A VMM that no file and no row names is ended here: a start that was cut off before it named it
+([Owner lease](#owner-lease)). Arm each native network record left `prepared` whose generation has a live VMM: a start
 journals its network `prepared` before the network's side effects and records it `active` only
 with its last write.
 
@@ -123,7 +149,9 @@ for its exit from here.
 
 6. Reconcile native network resources that no row holds; reclaim orphan jails.
 
-7. Reap unpublished claims; hold VMMs that no row accounts for (`unaccounted`).
+7. Reap unpublished claims; hold VMMs that no row accounts for (`unaccounted`). Every VMM the discovery found now has
+an owner: it is held for its row, named by one, waits with a sandbox that is not held yet, still exits, or is
+`unaccounted`. One in none of these is logged and becomes `unaccounted`.
 
 8. Settle decoded memory images.
 
@@ -131,7 +159,9 @@ for its exit from here.
 
 10. Finish the disk cuts that a previous process left in flight.
 
-Inventory that the store cannot record is taken again in place. A sandbox whose inventory was
+A recovery that fails for good (two live VMMs under one ID, a store of another version) ends the process with a
+failure, so the service manager starts it again and its restart count shows the fault. The process does not stay up
+with no sandbox reachable. A sandbox whose inventory was
 inconclusive holds its native addresses, so a new sandbox cannot take them. An interrupted create
 releases its native network after its VMM has ended and before its row is discarded. A VMM that
 does not end leaves the row `quarantined` with its backend ID, holding its resources. A network close
@@ -141,7 +171,7 @@ that fails leaves the row as it was, and the next inventory pass ends it again.
 
 | Evidence | Result |
 |---|---|
-| An unrecorded kill of the sandbox in `<run_dir>/unrecorded-kills/` | Read before any rule below: the kill stands, the row is ended as the kill, and the sweep records it once the store takes writes. A `running` row with no VMM is not quarantined for it |
+| An unrecorded kill of the sandbox in `<run_dir>/unrecorded-kills/` | Read before any rule below: the kill stands, the row is ended as the kill, and the sweep records it once the store takes writes. A VMM of it that is not adopted or does not end keeps the run's charge and is `unaccounted`, so the sweep ends it. A `running` row with no VMM is not quarantined for it |
 | The guest answered and disqualified itself | Quarantined (warm stock is destroyed instead) |
 | A live VMM with no trustworthy owner claim, or a claim that does not verify | Quarantined; the row names the backend ID |
 | Two operations in flight, two VMMs claiming one sandbox, or a request that does not decode | Quarantined as ambiguous |
@@ -153,8 +183,9 @@ that fails leaves the row as it was, and the next inventory pass ends it again.
 | A `warm` row with no VMM | Unwound |
 | A `creating` or `restoring` row | Ended, not recovered; a create's attempt is recorded cancelled |
 | A `resuming` or `rolling_back` row with its journal | [Finished beside the serving](#interrupted-resumes), on the adopted VM or by another restore |
-| A guest that did not answer, a driver call that failed, an origin or helper that failed | Kept unserved and asked again, 1 s doubling to 300 s, with no time limit |
-| A capture in flight of an adopted guest whose memory its launch serves (a memory device, a remote part, a decoded base image) | Refused `recovering` (retry after 1 s) until the node's launch registry holds the sandbox's launch again, which the restart rebuilds after every inventory; then taken again at once. A capture sealed on disk is sealed; otherwise the node runs the guest again and repeats the capture under the same operation, with recovery access. With no VMM adopted, the operation fails |
+| A guest that did not answer, a driver or store call that failed, a VMM or a run directory that could not be looked at, an origin or helper that failed | No evidence. Kept unserved and asked again, 1 s doubling to 300 s, with no time limit ([Sandboxes that wait](#sandboxes-that-wait)). Only the driver's refusal (another claim, generation, process start time or network namespace) proves that a VMM is not the row's |
+| A live VMM with no manifest and no pool marker that no row names | Ended with its run directory and its chain directories |
+| A capture in flight of an adopted guest whose memory its launch serves (a memory device, a remote part, a decoded base image) | Refused `recovering` (retry after 1 s) until the node's launch registry holds the sandbox's launch again, which the restart rebuilds after every inventory; then taken again beside the serving ([Interrupted operations](#interrupted-operations)). A capture sealed on disk is sealed; otherwise the node runs the guest again and repeats the capture under the same operation, with recovery access. With no VMM adopted, the operation fails |
 
 ## What the restart rebuilds
 

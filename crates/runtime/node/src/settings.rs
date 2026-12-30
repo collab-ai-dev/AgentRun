@@ -229,6 +229,9 @@ pub struct EngineSettings {
     pub settle_deadline: Duration,
     /// Guests the settling phase asks at once.
     pub settle_concurrency: usize,
+    /// `node.progress_stall_secs`: a start step, a settling check or the backing keeper that has
+    /// not moved for this long fails `/livez` and the watchdog.
+    pub progress_stall: Duration,
     /// How long a resume waits for the release of its previous VMM's launch.
     pub resume_release_wait: Duration,
     /// Attempts of a seal's preparation.
@@ -438,6 +441,7 @@ impl EngineSettings {
             create_operation_lifetime: Duration::from_secs(3_600),
             settle_deadline: Duration::from_secs(30),
             settle_concurrency: 16,
+            progress_stall: Duration::from_secs(300),
             resume_release_wait: Duration::from_millis(5_000),
             seal_attempts: 3,
             seal_retry_gap: Duration::from_millis(200),
@@ -516,6 +520,7 @@ impl EngineSettings {
         settings.managed = node.managed;
         settings.max_sandboxes = node.max_sandboxes.min(MAX_SANDBOXES_LIMIT);
         settings.max_concurrent_restores = node.max_concurrent_restores.max(1);
+        settings.progress_stall = Duration::from_secs(node.progress_stall_secs);
         if control.network.native.enabled {
             settings.max_network_slots = control.admission.max_network_slots;
         }

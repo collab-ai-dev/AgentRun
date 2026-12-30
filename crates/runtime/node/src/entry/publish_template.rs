@@ -811,8 +811,13 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Resumes and thaws every guest a frozen cut left owed, and drops each row: a start runs it
     /// after the inventory, before the guests are asked. A row whose VM the node does not hold
-    /// any more owes nothing.
+    /// any more owes nothing; one whose VM it does not hold yet waits for that.
     pub(crate) fn mend_cuts(&self) {
+        self.mend_cuts_of(None);
+    }
+
+    /// [`Engine::mend_cuts`] of `only`, whose lock the caller holds, or of every sandbox.
+    pub(crate) fn mend_cuts_of(&self, only: Option<SandboxId>) {
         let core = &self.core;
         let rows = match core
             .store
@@ -826,6 +831,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         for row in rows {
+            if only.is_some_and(|only| only != row.sandbox_id) {
+                continue;
+            }
             let Ok(record) = row.body.decode::<CutRecord>(CUTS) else {
                 tracing::warn!(operation = %row.operation_id, "a cut row does not decode; it is dropped");
                 discharge(core, row.operation_id);
@@ -835,6 +843,9 @@ impl<D: Driver + 'static> Engine<D> {
                 continue;
             }
             let sandbox = row.sandbox_id;
+            if core.is_unheld(&sandbox) {
+                continue;
+            }
             let held = core
                 .live
                 .filed(&sandbox)
@@ -860,7 +871,7 @@ impl<D: Driver + 'static> Engine<D> {
             tracing::info!(%sandbox, operation = %row.operation_id, "a guest a frozen cut left owed is resumed and thawed");
             discharge(core, row.operation_id);
         }
-        self.mend_rootfs_cuts(false);
+        self.mend_rootfs_cuts(only, false);
     }
 }
 

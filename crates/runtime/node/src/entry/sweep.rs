@@ -16,10 +16,10 @@ use agentrun_identity::{OperationId, OwnPauseCause, SandboxId};
 use agentrun_launch::StartKind as PlanStart;
 use agentrun_mounts::CaptureKind;
 use agentrun_node_store::{
-    ExpiryAction, HistoryReport, NodeState, ProbeOutcome, SandboxEntry, WriterUse,
+    ExpiryAction, HistoryReport, NodeState, OperationPhase, ProbeOutcome, SandboxEntry, WriterUse,
 };
 use agentrun_vmm_driver::Driver;
-use agentrun_vmm_driver::discovery::AdoptionExpectation;
+use agentrun_vmm_driver::discovery::{AdoptionExpectation, UnownedReason};
 
 use crate::engine::{Engine, FenceReason, OperationRequest, OwnPauseRetry, applied, begin, replay};
 use crate::entry::capture::remove_checkpoint;
@@ -197,6 +197,7 @@ impl<D: Driver + 'static> Engine<D> {
         METRICS
             .own_pause_waiting
             .set(i64::try_from(core.own_pauses.lock().len()).unwrap_or(i64::MAX));
+        *core.swept.lock() = Some(Instant::now());
         report
     }
 
@@ -223,26 +224,26 @@ impl<D: Driver + 'static> Engine<D> {
                     let now = core.now_ms();
                     let mut draft = ended_draft(&entry, None, true, now)?;
                     crate::entry::ended::state_end(core, &mut draft, Some(kill.operation_id));
-                    let done = applied(&operation, None, now);
+                    let mut records = Vec::new();
                     if core.operation(&sandbox, &kill.operation_id)?.is_none() {
-                        core.commit(
-                            &kill.operation_id,
-                            WriterUse::Step,
-                            sandbox,
-                            Some(draft),
-                            &[done],
-                            None,
-                        )?;
-                    } else {
-                        core.commit(
-                            &kill.operation_id,
-                            WriterUse::Step,
-                            sandbox,
-                            Some(draft),
-                            &[],
-                            None,
-                        )?;
+                        records.push(applied(&operation, None, now));
                     }
+                    // A VMM of it that did not end keeps the run's charge until it has.
+                    let exiting = entry
+                        .record
+                        .backend_id
+                        .filter(|backend| core.unaccounted.lock().contains(backend));
+                    core.commit(
+                        &kill.operation_id,
+                        WriterUse::Step,
+                        sandbox,
+                        Some(draft),
+                        &records,
+                        exiting.map(|exiting| crate::engine::Intent {
+                            admission: None,
+                            exiting: Some(exiting),
+                        }),
+                    )?;
                 }
                 core.unrecorded
                     .forget(&sandbox)
@@ -265,8 +266,8 @@ impl<D: Driver + 'static> Engine<D> {
         recorded
     }
 
-    /// Ends the VMMs no row accounts for whose claim verifies; keeps the fence closed while any
-    /// lives.
+    /// Ends the VMMs no row accounts for whose claim verifies, and those that no file names; keeps
+    /// the fence closed while any lives.
     fn end_unaccounted(&self) -> usize {
         let core = &self.core;
         let backends: Vec<_> = core.unaccounted.lock().iter().copied().collect();
@@ -284,13 +285,20 @@ impl<D: Driver + 'static> Engine<D> {
         let mut ended = 0;
         for backend in backends {
             let owned = found.owned.iter().find(|vm| vm.backend_id == backend);
-            let unowned = found.unowned.iter().any(|vm| vm.backend_id == backend);
+            let unowned = found.unowned.iter().find(|vm| vm.backend_id == backend);
             match owned {
                 Some(vm) => {
                     let claim = &vm.manifest.owner_lease;
-                    if core
-                        .row(&claim.sandbox_id)
-                        .is_some_and(|row| row.record.backend_id == Some(backend))
+                    let sandbox = claim.sandbox_id;
+                    // Its row is recovered again, and decides about it.
+                    if core.is_unheld(&sandbox) {
+                        continue;
+                    }
+                    // A row whose kill stands has given it up.
+                    if !core.gate.has_unrecorded_kill(&sandbox)
+                        && core
+                            .row(&sandbox)
+                            .is_some_and(|row| row.record.backend_id == Some(backend))
                     {
                         core.unaccounted.lock().remove(&backend);
                         continue;
@@ -302,11 +310,15 @@ impl<D: Driver + 'static> Engine<D> {
                         io_engine: None,
                         track_dirty_pages: None,
                         vmm_uid: None,
+                        to_end: true,
                     };
                     match core.driver.adopt(vm, &expect) {
                         Ok(adopted) => match core.driver.kill(OperationId::new_create(), adopted) {
                             Ok(_) => {
-                                core.unaccounted.lock().remove(&backend);
+                                core.account_for(backend);
+                                if let Err(error) = core.assembly.release(sandbox, backend) {
+                                    tracing::warn!(%sandbox, %backend, %error, "the layout of an unaccounted VMM was not released");
+                                }
                                 ended += 1;
                             }
                             Err(back) => {
@@ -318,10 +330,21 @@ impl<D: Driver + 'static> Engine<D> {
                         }
                     }
                 }
-                None if unowned => {}
-                None => {
-                    core.unaccounted.lock().remove(&backend);
-                }
+                None => match unowned.map(|vmm| &vmm.reason) {
+                    Some(UnownedReason::NoManifest) => match core.driver.end_nameless(backend) {
+                        Ok(()) => {
+                            METRICS.nameless_vmms_ended_total.inc();
+                            core.account_for(backend);
+                            ended += 1;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%backend, %error, "a VMM that no file names would not end");
+                        }
+                    },
+                    // An operator ends one whose claim does not verify.
+                    Some(_) => {}
+                    None => core.account_for(backend),
+                },
             }
         }
         if core.unaccounted.lock().is_empty() {
@@ -490,71 +513,36 @@ impl<D: Driver + 'static> Engine<D> {
             if entry.state != NodeState::Running || core.attempts.running(&sandbox) {
                 continue;
             }
-            let retry = core.own_pauses.lock().get(&sandbox).copied();
-            if let Some(retry) = retry {
-                if retry.cause != OwnPauseCause::AutoPause {
-                    // An expiry's pause, which the pass over the expired tries again. A deadline
-                    // that was moved since leaves nothing to try.
-                    if entry.record.deadline_ms > now {
-                        core.own_pauses.lock().remove(&sandbox);
-                    }
-                    continue;
-                }
-                if retry.next_at_ms > now {
-                    continue;
-                }
-                self.trim_before_own_pause(&entry, retry.cause, retry.anchor);
-                let Some(_lock) = core.locks.try_acquire(sandbox) else {
-                    continue;
-                };
-                match self.own_pause(&entry, retry.cause, retry.anchor) {
-                    OwnPause::Paused => paused += 1,
-                    OwnPause::Failed | OwnPause::Refused { .. } | OwnPause::HookAborted { .. } => {
-                        failures += 1
-                    }
-                }
+            let Some(idle) = self.idle_pause_due(&entry, now) else {
                 continue;
-            }
-            let timeout = match entry.record.lifecycle.idle_timeout_secs {
-                Some(0) => continue,
-                Some(secs) => secs,
-                None if core.settings.managed => continue,
-                None => core.settings.default_idle_secs,
             };
-            if core.sessions.has_open_session(sandbox) {
-                continue;
-            }
-            let quiet_since = entry
-                .updated_at_ms
-                .max(core.sessions.last_session_close_ms(sandbox).unwrap_or(0))
-                .max(core.started_ms);
-            let timeout_ms = i64::try_from(timeout.saturating_mul(1_000)).unwrap_or(i64::MAX);
-            if now.saturating_sub(quiet_since) < timeout_ms {
-                continue;
-            }
-            // One whose mounts forbid a pause that nobody asked runs on.
-            if (core.mounts)
-                .capturable(sandbox, CaptureKind::IdlePause)
-                .is_err()
-            {
-                continue;
-            }
-            self.trim_before_own_pause(&entry, OwnPauseCause::AutoPause, quiet_since);
+            self.trim_before_own_pause(&entry, OwnPauseCause::AutoPause, idle.anchor);
             let Some(_lock) = core.locks.try_acquire(sandbox) else {
                 continue;
             };
-            match self.own_pause(&entry, OwnPauseCause::AutoPause, quiet_since) {
+            // Read again under the lock: the row may have changed since, and its guest may have
+            // been trimmed for seconds, in which its owner came back.
+            let due = core
+                .row(&sandbox)
+                .filter(|entry| entry.state == NodeState::Running)
+                .and_then(|entry| Some((self.idle_pause_due(&entry, core.now_ms())?, entry)));
+            let Some((idle, entry)) = due else {
+                continue;
+            };
+            match self.own_pause(&entry, OwnPauseCause::AutoPause, idle.anchor) {
                 OwnPause::Paused => paused += 1,
                 OwnPause::Failed | OwnPause::Refused { .. } => failures += 1,
                 OwnPause::HookAborted { .. } => {
                     // An idle sandbox whose hook aborts waits a whole idle timeout again.
+                    let failed_at_ms = core.now_ms();
                     core.own_pauses.lock().insert(
                         sandbox,
                         OwnPauseRetry {
                             cause: OwnPauseCause::AutoPause,
                             anchor: now,
                             attempt: 0,
-                            next_at_ms: now.saturating_add(timeout_ms),
+                            next_at_ms: now.saturating_add(idle.timeout_ms),
+                            failed_at_ms,
                         },
                     );
                     failures += 1;
@@ -562,6 +550,59 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         (paused, failures)
+    }
+
+    /// Whether the running sandbox of `entry` is to pause now because it is idle. A sandbox that
+    /// was used after a pause of it failed is idle from then on, and no attempt goes on.
+    fn idle_pause_due(&self, entry: &SandboxEntry, now: i64) -> Option<IdlePause> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        let timeout = match entry.record.lifecycle.idle_timeout_secs {
+            Some(0) => None,
+            None if core.settings.managed => None,
+            secs => Some(secs.unwrap_or(core.settings.default_idle_secs)),
+        };
+        let retry = core.own_pauses.lock().get(&sandbox).copied();
+        if retry.is_some_and(|retry| retry.cause != OwnPauseCause::AutoPause) {
+            // An expiry's pause, which the pass over the expired tries again. A deadline that was
+            // moved since leaves nothing to try.
+            if entry.record.deadline_ms > now {
+                core.own_pauses.lock().remove(&sandbox);
+            }
+            return None;
+        }
+        let closed = core.sessions.last_session_close_ms(sandbox).unwrap_or(0);
+        let in_use = core.sessions.has_open_session(sandbox);
+        let used_since = |retry: &OwnPauseRetry| {
+            in_use || closed > retry.failed_at_ms || entry.updated_at_ms > retry.failed_at_ms
+        };
+        let retry = match retry {
+            Some(retry) if timeout.is_none() || used_since(&retry) => {
+                core.own_pauses.lock().remove(&sandbox);
+                None
+            }
+            retry => retry,
+        };
+        let timeout_ms = i64::try_from(timeout?.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        if in_use {
+            return None;
+        }
+        let anchor = match retry {
+            Some(retry) if retry.next_at_ms > now => return None,
+            Some(retry) => retry.anchor,
+            None => {
+                let quiet_since = entry.updated_at_ms.max(closed).max(core.started_ms);
+                if now.saturating_sub(quiet_since) < timeout_ms {
+                    return None;
+                }
+                quiet_since
+            }
+        };
+        // One whose mounts forbid a pause that nobody asked runs on.
+        (core.mounts)
+            .capturable(sandbox, CaptureKind::IdlePause)
+            .ok()?;
+        Some(IdlePause { anchor, timeout_ms })
     }
 
     /// Whether the sandbox of `row`, whose deadline passed, is to pause now, as far as can be seen
@@ -596,11 +637,27 @@ impl<D: Driver + 'static> Engine<D> {
         anchor: i64,
     ) -> (OperationId, u32) {
         let held = self.core.own_pauses.lock().get(&sandbox).copied();
-        let attempt = held
-            .filter(|retry| retry.cause == cause && retry.anchor == anchor)
-            .map_or(0, |retry| retry.attempt);
-        let operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
+        let held = held.filter(|retry| retry.cause == cause && retry.anchor == anchor);
+        let mut attempt = held.map_or(0, |retry| retry.attempt);
+        let mut operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
+        // The process before this one may have made attempts of the same pause: one that failed
+        // would answer its failure again and pause nothing.
+        while held.is_none()
+            && attempt < ATTEMPTS_LOOKED_AT
+            && self.has_failed(&sandbox, &operation)
+        {
+            attempt += 1;
+            operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
+        }
         (operation, attempt)
+    }
+
+    /// Whether the journal holds `operation` as failed.
+    fn has_failed(&self, sandbox: &SandboxId, operation: &OperationId) -> bool {
+        (self.core.operation(sandbox, operation))
+            .ok()
+            .flatten()
+            .is_some_and(|entry| entry.record.phase == OperationPhase::Failed)
     }
 
     /// A node's own pause of a running row, under the caller's lock: a local pause under an
@@ -683,15 +740,16 @@ impl<D: Driver + 'static> Engine<D> {
                         attempt,
                     );
                     tracing::warn!(%sandbox, %error, ?wait, "an own pause failed; it is tried again");
+                    let failed_at_ms = core.now_ms();
+                    let wait = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
                     core.own_pauses.lock().insert(
                         sandbox,
                         OwnPauseRetry {
                             cause,
                             anchor,
                             attempt: attempt.saturating_add(1),
-                            next_at_ms: core.now_ms().saturating_add(
-                                i64::try_from(wait.as_millis()).unwrap_or(i64::MAX),
-                            ),
+                            next_at_ms: failed_at_ms.saturating_add(wait),
+                            failed_at_ms,
                         },
                     );
                 } else {
@@ -881,6 +939,18 @@ impl<D: Driver + 'static> Engine<D> {
             .orphan_sweep_age_seconds
             .set(i64::try_from(last.elapsed().as_secs()).unwrap_or(i64::MAX));
     }
+}
+
+/// The most attempts of a pause that are looked up in the journal after a restart.
+const ATTEMPTS_LOOKED_AT: u32 = 64;
+
+/// An idle sandbox that is to pause.
+#[derive(Clone, Copy, Debug)]
+struct IdlePause {
+    /// When it went quiet, which names the pause.
+    anchor: i64,
+    /// Its idle timeout, in milliseconds.
+    timeout_ms: i64,
 }
 
 /// What an own pause did.

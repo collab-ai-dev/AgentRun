@@ -21,10 +21,12 @@ use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, SandboxId, 
 use agentrun_mounts::live::GuestLiveMount;
 use agentrun_vmm_driver::{ExitStatus, ExitWatch};
 
-/// A flag a call polls to learn that its attempt was cancelled. Cloning it shares it.
+/// The flag by which a call learns that its attempt was cancelled. Cloning it shares it.
 #[derive(Clone, Default)]
 pub struct CancelFlag {
     cancelled: Arc<AtomicBool>,
+    /// Wakes the calls that wait in [`CancelFlag::ended`].
+    woken: Arc<tokio::sync::Notify>,
     /// The VMM whose exit ends the call too.
     vmm: Option<ExitWatch>,
 }
@@ -38,6 +40,21 @@ impl CancelFlag {
     /// Sets the flag.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.woken.notify_waiters();
+    }
+
+    /// Waits until the call has nothing to wait for.
+    pub async fn ended(&self) {
+        loop {
+            let woken = self.woken.notified();
+            tokio::pin!(woken);
+            // Counted before the look, so that no wake between the two is missed.
+            woken.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Whether the call has nothing to wait for: its attempt was cancelled, or the VMM it
@@ -49,8 +66,11 @@ impl CancelFlag {
     /// This flag for a call to the guest of the VMM that `vmm` watches: no agent answers from a
     /// guest that is gone, so its exit ends the call and not the attempt's budget.
     pub fn or_exit(&self, vmm: ExitWatch) -> Self {
+        let woken = Arc::clone(&self.woken);
+        vmm.on_exit(move |_| woken.notify_waiters());
         CancelFlag {
             cancelled: Arc::clone(&self.cancelled),
+            woken: Arc::clone(&self.woken),
             vmm: Some(vmm),
         }
     }
@@ -213,6 +233,9 @@ pub struct GuestApplication {
     pub environment_revision: u64,
     /// Why the last launch or replacement failed.
     pub failure: Option<String>,
+    /// The last its process wrote to its standard error, where its end is why it failed: the
+    /// workload's own text, which no log takes.
+    pub last_output: Option<String>,
 }
 
 /// A replacement of the template's application under the environment version it expects.
@@ -343,6 +366,17 @@ pub trait GuestAgent: Send + Sync {
 
     /// One probe: the opening exchange of a connection, bounded by `bound`.
     fn probe(&self, target: &GuestTarget, bound: Duration) -> Result<(), GuestError>;
+
+    /// As [`GuestPlane::probe`], with whether the guest answered told to `done`: a plane that
+    /// can wait beside its caller returns before.
+    fn probe_then(
+        self: Arc<Self>,
+        target: GuestTarget,
+        bound: Duration,
+        done: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        done(self.probe(&target, bound).is_ok());
+    }
 
     /// Runs the guest's hook at `point` under `key`, bounded by `bound`.
     fn run_hook(
@@ -722,11 +756,12 @@ pub trait GuestAgent: Send + Sync {
     }
 
     /// Runs one try of the application's readiness probe from the host, bounded by `bound`:
-    /// a TCP or HTTP probe through the guest's port forward, a command through the agent.
+    /// a TCP or HTTP probe through the guest's port forward, a command through the agent, as the
+    /// application's user and in its directory.
     fn probe_application(
         &self,
         _target: &GuestTarget,
-        _probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        _application: &agentrun_guest_wire::operations::StartApplicationRequest,
         _bound: Duration,
     ) -> Result<bool, GuestError> {
         Err(GuestError::Unanswered {

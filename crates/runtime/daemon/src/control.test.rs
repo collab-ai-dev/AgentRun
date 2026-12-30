@@ -166,6 +166,21 @@ fn the_descriptor_need_grows_with_the_sandboxes_and_the_threads() {
     configuration.node.max_sandboxes += 10;
     assert_eq!(descriptor_need(&configuration, &settings.lanes), base + 80);
     assert!(base > 4_096);
+    // A pooled VMM holds three, a stocked slot and a ready leaf one each.
+    let pool = &mut configuration.pool;
+    pool.process.high_watermark = 10_000;
+    pool.slot.high_watermark += 5;
+    pool.process.ready_leaves += 7;
+    let full = descriptor_need(&configuration, &settings.lanes);
+    configuration.pool.process.high_watermark += 1;
+    assert_eq!(descriptor_need(&configuration, &settings.lanes), full + 3);
+    // Pools whose floors are more than their high watermark hold their floors.
+    configuration.pool.process.high_watermark = 1;
+    configuration.pool.process.low_watermark = 100;
+    configuration.pool.process.resizable_percent = 10;
+    let floors = descriptor_need(&configuration, &settings.lanes);
+    configuration.pool.process.high_watermark = 220;
+    assert_eq!(descriptor_need(&configuration, &settings.lanes), floors);
 }
 
 #[test]
@@ -176,7 +191,7 @@ fn the_spawn_block_serves_every_thread_that_may_spawn_and_the_need_counts_its_sl
     assert_eq!(lanes.starts, 64);
     let threads = spawn_threads(&configuration, &lanes);
     let refill = configuration.pool.refill_concurrency as usize;
-    assert_eq!(threads, lanes.total() + 51 + refill);
+    assert_eq!(threads, lanes.total() + 52 + refill);
     // Far more than the one thread `starts.max(1)` gave a default node.
     assert!(threads > 100, "{threads}");
     let base = descriptor_need(&configuration, &lanes);
@@ -300,6 +315,43 @@ fn the_development_profile_starts_is_ready_serves_health_and_stops() {
             .any(|message| message.contains("prepare the first egress worker group")),
         "the node is ready once a networked create finds a group: {seen:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_that_fails_for_good_ends_the_process_with_its_error() {
+    for fails in [true, false] {
+        // A short root: the per-VM socket paths under it fit `sun_path`.
+        let dir = short_dir("rf");
+        let profile = DevProfile {
+            root: dir.path().to_path_buf(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        let configuration = profile.configuration();
+        super::mint_dev_ticket_key(&configuration).unwrap();
+        let mut process =
+            ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::with(None, None)))
+                .await
+                .unwrap();
+        process.recovered().await;
+        let exit = dir.path().join("run").join("metrics").join("exit.prom");
+        let ended = match fails {
+            true => Err(crate::DaemonError::refused("the store is gone")),
+            false => Ok(()),
+        };
+        process.recovery = Some(tokio::spawn(async move { ended }));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let running = tokio::spawn(super::run(process, stop.clone()));
+        if fails {
+            let error = running.await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("the store is gone"), "{error}");
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!running.is_finished(), "a node that recovered runs on");
+            stop.cancel();
+            running.await.unwrap().unwrap();
+        }
+        assert!(exit.exists(), "it stopped in order");
+    }
 }
 
 #[tokio::test]
@@ -869,4 +921,46 @@ fn a_uefi_node_s_kit_boots_its_system_s_agent_disk_and_reads_no_kernel() {
     assert_eq!(kit.kernel, None);
     assert_eq!(kit.switcher_revision, None);
     assert_eq!(kit.tools.image.size_bytes, 4096);
+}
+
+#[test]
+fn a_node_with_real_guests_sells_only_what_it_measured() {
+    use std::path::PathBuf;
+    let mut configuration = NodeConfiguration::default();
+    let facts = |configuration: &NodeConfiguration, kind, dir: &str| {
+        super::launch_facts_over(configuration, kind, &[PathBuf::from(dir)], &mounted)
+    };
+    let volumes = |kind, dir| {
+        let facts = facts(&configuration, kind, dir);
+        facts.map(|facts| facts.guest_volumes.len())
+    };
+    // The simulated backend goes on with a volume that stands in for one.
+    assert_eq!(volumes(BackendKind::Simulated, "/data/x").unwrap(), 1);
+    let unmeasured = volumes(BackendKind::Firecracker, "/data/x").unwrap_err();
+    if cfg!(target_os = "linux") {
+        assert!(unmeasured.to_string().contains("/data/x"), "{unmeasured}");
+        assert_eq!(volumes(BackendKind::Firecracker, "/data/a").unwrap(), 1);
+    }
+    // A volume the operator keeps for the host is not sold in the shape of another.
+    configuration.capacity.disk.volumes = vec![agentrun_node_config::VolumeSettings {
+        mount: PathBuf::from("/data/a"),
+        role: agentrun_node_config::VolumeRole::Internal,
+        reserve_mib: None,
+    }];
+    assert!(facts(&configuration, BackendKind::Firecracker, "/data/a").is_err());
+}
+
+#[test]
+fn the_threads_of_the_process_are_counted_and_the_lanes_never_wait_for_one() {
+    let mut configuration = NodeConfiguration::default();
+    let lanes = agentrun_node::LaneBounds::of(&configuration.node, 32);
+    let total = super::thread_bound(&configuration, &lanes, 32).total();
+    assert!((300..700).contains(&total), "{total}");
+    assert_eq!(super::runtime_blocking_threads(&lanes), 512);
+    configuration.node.lanes.starts = 2_000;
+    let raised = agentrun_node::LaneBounds::of(&configuration.node, 32);
+    assert!(super::runtime_blocking_threads(&raised) > 2_000);
+    let bound = super::thread_bound(&configuration, &raised, 32);
+    let error = bound.check(&[("pids.max".to_owned(), 1_000)]).unwrap_err();
+    assert!(error.to_string().contains("pids.max is 1000"), "{error}");
 }

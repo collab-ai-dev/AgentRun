@@ -1,8 +1,13 @@
 //! A VMM that exits. Every exit of a VMM a row holds releases the VMM's launch and what it kept
-//! charged. It is a death only where the handle is filed and no operation holds it: a `running`,
+//! charged, and waits for no sandbox to do it: the operation that ended the VMM may hold its
+//! sandbox for as long as it seals what the VMM wrote.
+//!
+//! It is a death only where the handle is filed and no operation holds it: a `running`,
 //! `snapshotting` or `forking` row (or idle stock) that names the VMM ends its run, with
 //! `oom_killed` where the VMM's cgroup leaf counts an OOM kill and `vmm_exited` otherwise. A row
 //! that names another VMM, or that an operation moved on, is left as it is.
+
+use std::time::{Duration, Instant};
 
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_node_store::NodeState;
@@ -11,6 +16,9 @@ use agentrun_vmm_driver::Driver;
 use crate::engine::{Access, Engine, Exit};
 use crate::entry::end_run;
 use crate::metrics::{DeathReason, METRICS};
+
+/// How long a judgment waits for one sandbox before it turns to the next.
+const DEATH_PATIENCE: Duration = Duration::from_millis(20);
 
 /// Why a keeper ends a run.
 pub const BACKING_LOST: &str = "backing_lost";
@@ -52,17 +60,42 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(true)
     }
 
-    /// Handles every exit queued now; answers how many it handled.
+    /// Handles every exit queued now, with its judgment; answers how many it handled.
     pub fn run_chores(&self) -> usize {
         let exits = self.core.chores.take_all();
         let count = exits.len();
         for exit in exits {
             self.handle_exit(exit);
         }
+        for exit in self.core.deaths.take_all() {
+            if let Ok(_lock) = self.core.lock(exit.sandbox, Access::Recovery) {
+                self.judge_exit(exit);
+            }
+        }
         count
     }
 
-    /// Handles one exit: the release of the VMM's launch, then the judgment of a death.
+    /// Judges the next exit that may be a death, waiting up to `wait` for one. One whose sandbox
+    /// an operation holds goes behind the others.
+    pub(crate) fn judge_next(&self, wait: Duration) {
+        let core = &self.core;
+        let Some(exit) = core.deaths.next(wait) else {
+            return;
+        };
+        match core.lock_until(
+            exit.sandbox,
+            Access::Recovery,
+            Instant::now() + DEATH_PATIENCE,
+        ) {
+            Ok(Some(_lock)) => self.judge_exit(exit),
+            Ok(None) => core.deaths.push(exit),
+            // The engine ended: the next process finds the VMM gone.
+            Err(_) => {}
+        }
+    }
+
+    /// Handles one exit: releases the VMM's launch, and leaves the judgment of a death to the
+    /// threads that wait for a sandbox. It waits for none itself.
     pub fn handle_exit(&self, exit: Exit) {
         let core = &self.core;
         if core.check_alive().is_err() {
@@ -73,9 +106,17 @@ impl<D: Driver + 'static> Engine<D> {
         // Told whatever the row: the run may have ended and its row gone already.
         core.network
             .vmm_exited(exit.sandbox, exit.generation.0, exit.backend_id);
-        let Ok(_lock) = core.lock(exit.sandbox, Access::Recovery) else {
-            return;
-        };
+        // An operation that holds the handle ends the VM itself, or files the handle again and
+        // asks then. A move's rounds do so at once.
+        core.haste.exited(&exit.sandbox, exit.backend_id);
+        if (core.live.filed(&exit.sandbox)).is_some_and(|(filed, _)| filed == exit.backend_id) {
+            core.deaths.push(exit);
+        }
+    }
+
+    /// Ends the run of a VMM that died, under its sandbox's lock.
+    fn judge_exit(&self, exit: Exit) {
+        let core = &self.core;
         let Some(entry) = core.row(&exit.sandbox) else {
             return;
         };

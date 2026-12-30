@@ -161,6 +161,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         input.generation.0,
         saved.spec(),
     );
+    crate::kp::kp_cr5(&input.operation);
     let lent = crate::entry::admit::lend_network(
         core,
         &input.operation,

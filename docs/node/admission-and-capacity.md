@@ -32,7 +32,9 @@ uppers and paused checkpoints live. `capacity.disk.volumes` names each mounted d
 sold nothing), `sellable` (all below `refuse_above` less the node reserve), `mixed` (the same less its own `reserve_mib`).
 A data directory's volume must be `sellable` or `mixed`; with no volume named the first data directory's filesystem is
 `mixed` and keeps a tenth for the host. **The guest volume is sold as one.** The node refuses to start with two data
-directories on one filesystem, or with a volume that would hold guests and holds no data directory. A checkpoint's
+directories on one filesystem, or with a volume that would hold guests and holds no data directory. A node
+with real guests also refuses to start where it cannot read the host's memory or a data directory's
+filesystem: it would sell what nobody measured. A checkpoint's
 directory is in the shard of its VM, and a base it keeps from another disk is a copy
 ([node/disks/roots.md](disks/roots.md#data-directories)). The node reserve (`disk.node_reserve_mib`; 0 keeps a twentieth, at most
 16 GiB) is for what the node can neither fetch again nor evict: its stores and logs, run state, tools images, local
@@ -136,7 +138,10 @@ at once; a guest that ends first gives it back when its VMM is reaped.
 A placed create reserves before the node answers it. An offer is checked against the last reading less what the live
 offers and the reservations take, and reserves nothing; the create that redeems it reserves without being refused. A
 sampler thread
-reads `/proc/meminfo` once a second.
+reads `/proc/meminfo` once a second, and with it the memory stall, the `avg10` of the `some` line of
+`/proc/pressure/memory`: guests' images fill the page cache, so a node reclaims long before its available memory runs
+out. A kernel that tells no stall is judged by the used share alone, with one warning at the start; a read that fails
+keeps the last value.
 
 ### The restore gate
 
@@ -213,11 +218,10 @@ are never journaled: a plan re-derived from a row is checked against the facts o
 
 ## Host pressure
 
-Host pressure is a measurement, the worst of three readings, on four levels:
+Host pressure is a measurement, the worse of two readings, on four levels:
 
 | Reading | Elevated | High | Critical |
 |---|---|---|---|
-| Ledger | — | — | Any ceiling reached |
 | Host memory | Used at 0.85, or `some avg10` stall at 10 % | Used at 0.95 | Available below `min_available_mib` |
 | Disk | Above `evict_above` (0.85) | Above `high_above` (0.90) after eviction | Above `refuse_above` (0.95) after eviction |
 
@@ -231,7 +235,11 @@ A level rises with the first reading above its threshold and falls only once the
 filesystem below the thresholds it leaves (and the stall below half its threshold). Freeing paused bytes is taken only
 on the level a reading enters, never on a level held, because it deletes what a tenant holds. The node reports host
 memory in steps of one sixty-fourth, moving a step only a whole step from the middle, so a host at a boundary does not
-advance the capacity revision on every sample. **A scheduler ranks a pressed node behind others and never excludes it.**
+advance the capacity revision on every sample. **A full capacity ledger is no pressure of the host.** It refuses each start by
+itself and names the resource that is short, so a start that needs no network slot is admitted where the slots are used
+up, a kill makes room for the next create at once, and idle warm stock stays, since a take of it needs no room. The level
+in the node's report is critical, though, while the ledger's sandboxes, vCPU, memory or disk are used up, read as
+the report is built. **A scheduler ranks a pressed node behind others and never excludes it.**
 
 ## The placement actor
 

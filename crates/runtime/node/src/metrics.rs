@@ -5,15 +5,16 @@
 //! [`Timeline`], each phase a lap of it or a phase nested in one (a driver's steps, the agent's
 //! parts of readiness), and a `perf` line of its parts where `perf=debug` is on.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_launch::RefusalCode;
+use agentrun_launch::{HostObject, RefusalCode};
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 use agentrun_node_store::NodeState;
 use agentrun_telemetry::{PhaseMetrics, PhaseTimer};
-use agentrun_vmm_driver::{StartStep, StartSteps};
+use agentrun_vmm_driver::{StartStep, StartSteps, VmUsage};
 
-use crate::subsystems::ReadyParts;
+use crate::subsystems::{HookOutcome, HookPoint, ReadyParts};
 use crate::usage_series::{SandboxUsage, UsageSeries};
 
 /// A lane of the engine.
@@ -517,7 +518,7 @@ pub enum PublishedBase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "phase")]
 pub enum HandoffPhase {
-    /// From the guest's stop to the order of its publication.
+    /// From the call that stops the guest to the order of its publication: its capture and its seal.
     Seal,
     /// The encode of what the last round left.
     Encode,
@@ -620,6 +621,95 @@ pub enum EnvdClosed {
     /// The start of its sandbox left it closed: it did not come up, or did not take the
     /// sandbox's variables.
     NotUp,
+}
+
+/// A host object that the admitted launches hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectLabel(pub HostObject);
+
+impl LabelSet for ObjectLabel {
+    const CARDINALITY: usize = HostObject::ALL.len();
+    const NAMES: &'static [&'static str] = &["object"];
+
+    fn index(&self) -> usize {
+        self.0 as usize
+    }
+
+    fn value(series: usize, _label: usize) -> &'static str {
+        HostObject::ALL
+            .get(series)
+            .map_or("", |object| object.as_str())
+    }
+}
+
+/// How the node's ask for a hook ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum HookEnd {
+    /// It ran, or the guest has none for the point.
+    Ran,
+    /// It failed or took too long, and the operation went on.
+    Ignored,
+    /// It failed or took too long, and the operation was given up for it.
+    Aborted,
+    /// The guest did not answer in time.
+    Unanswered,
+    /// The guest could not be asked.
+    Unreached,
+}
+
+impl HookEnd {
+    /// The label of a hook's run.
+    pub fn of<E>(ran: &Result<HookOutcome, E>) -> Self {
+        match ran {
+            Ok(HookOutcome::Ran) => HookEnd::Ran,
+            Ok(HookOutcome::Ignored) => HookEnd::Ignored,
+            Ok(HookOutcome::Aborted { .. }) => HookEnd::Aborted,
+            Ok(HookOutcome::Unanswered) => HookEnd::Unanswered,
+            Err(_) => HookEnd::Unreached,
+        }
+    }
+}
+
+/// The point of a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "point")]
+pub enum HookAt {
+    /// Before a capture.
+    BeforeCheckpoint,
+    /// After a restore.
+    AfterRestore,
+    /// On a source whose capture went on with it running.
+    SourceResumed,
+}
+
+impl From<HookPoint> for HookAt {
+    fn from(point: HookPoint) -> Self {
+        match point {
+            HookPoint::BeforeCheckpoint => HookAt::BeforeCheckpoint,
+            HookPoint::AfterRestore => HookAt::AfterRestore,
+            HookPoint::SourceResumed => HookAt::SourceResumed,
+        }
+    }
+}
+
+/// One hook's run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct HookRun {
+    /// Where it ran.
+    pub point: HookAt,
+    /// How it ended.
+    pub outcome: HookEnd,
+}
+
+/// How an ask of a guest for its diagnostics ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum DrainEnd {
+    /// It answered.
+    Answered,
+    /// It did not, or its answer could not be kept.
+    Failed,
 }
 
 /// 12 edges from 250 µs to 30 s.
@@ -738,6 +828,16 @@ pub struct EngineMetrics {
     /// Restores whose memory device, opened beside their disks, was not the one their layout
     /// maps: the early one was closed and the right one opened.
     pub memory_open_reopened_total: Counter,
+    /// The sandboxes whose recovery told nothing since the restart: each is recovered again.
+    pub sandboxes_unheld: Gauge,
+    /// The adopted sandboxes whose guest has not answered since the restart.
+    pub sandboxes_unsettled: Gauge,
+    /// The sandboxes with an operation that the restart interrupted and that is not finished.
+    pub sandboxes_unfinished: Gauge,
+    /// The times the whole recovery waited for a call that told nothing.
+    pub recovery_waits_total: Counter,
+    /// VMMs that a start left before it named them, ended by the next.
+    pub nameless_vmms_ended_total: Counter,
     /// Runs a VMM's death ended, by reason.
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
     /// Runs a keeper of the remote process's backings ended, by why.
@@ -824,8 +924,32 @@ pub struct EngineMetrics {
     /// The age of the oldest replica of a guest that did something since: 0 where every busy
     /// guest's replica is current.
     pub replica_age_seconds: Gauge,
-    /// Launches waiting for their VMM's exit before they are released.
+    /// VMMs that were killed and have not exited yet: each holds the memory and the host objects
+    /// of its launch.
     pub launch_release_waiting: Gauge,
+    /// How long the one of them that was killed first has not exited.
+    pub launch_release_oldest_wait_seconds: Gauge,
+    /// VMMs that exited later than the kill exit bound after their kill.
+    pub launch_release_slow_exits_total: Counter,
+    /// The host objects that the admitted launches hold.
+    pub launch_committed: Gauge<ObjectLabel, { ObjectLabel::CARDINALITY }>,
+    /// The host memory that the latest reading found available.
+    pub host_memory_available_bytes: Gauge,
+    /// The host memory that starts reserve until their guests have touched it.
+    pub host_memory_reserved_bytes: Gauge,
+    /// The CPU time of every VMM of the node together, those that ended included.
+    #[metric(scale = 1_000_000)]
+    pub vmm_cpu_seconds_total: Counter,
+    /// The memory that every VMM of the node uses together.
+    pub vmm_memory_bytes: Gauge,
+    /// Hooks asked of guests, by point and by how each ended.
+    pub hook_runs_total: Counter<HookRun, { HookRun::CARDINALITY }>,
+    /// Guests asked for the diagnostics they recorded.
+    pub diagnostics_drains_total: Counter<DrainEnd, { DrainEnd::CARDINALITY }>,
+    /// Samples of guests' diagnostics handed to the writer.
+    pub diagnostics_samples_total: Counter,
+    /// Answers of guests that the writer's full queue refused: the guest offers them again.
+    pub diagnostics_batches_refused_total: Counter,
     /// Launches admitted on the launch ledger.
     pub launch_plans: Gauge,
     /// 1 while the remote process serves, judged by its beats; 0 otherwise.
@@ -978,7 +1102,20 @@ pub struct EngineMetrics {
     pub sandbox_io_write_bytes_total: UsageSeries<true>,
 }
 
+/// The CPU time of every VMM together that was counted last, in microseconds.
+static VMMS_CPU_USEC: AtomicU64 = AtomicU64::new(0);
+
 impl EngineMetrics {
+    /// This is what every VMM uses together from now on. The host counts their CPU time, over
+    /// this process's restarts too: what it counted since the last reading is added.
+    pub(crate) fn show_usage_of_all(&self, usage: &VmUsage) {
+        let before = VMMS_CPU_USEC.fetch_max(usage.cpu_usec, Ordering::AcqRel);
+        self.vmm_cpu_seconds_total
+            .add(usage.cpu_usec.saturating_sub(before));
+        self.vmm_memory_bytes
+            .set(i64::try_from(usage.memory_bytes).unwrap_or(i64::MAX));
+    }
+
     /// These are the VMMs' readings from now on.
     pub(crate) fn show_usage(&self, readings: &[SandboxUsage]) {
         self.sandbox_cpu_seconds_total
@@ -1115,13 +1252,11 @@ pub enum PhaseLabel {
     ApiCreateRequest,
     /// A route's create from its lane's return to its answer.
     ApiCreateAnswer,
-    /// A placed create's dispatch.
+    /// A placed create from its receipt to its start's first line, in its worker and lane place.
     PlacedCreateDispatch,
-    /// A placed create's settle.
+    /// A placed create from its start's return to the channel writer taking its frame.
     PlacedCreateSettle,
-    /// The wait for the placement actor.
-    PlacementActorWait,
-    /// The placement actor's turn.
+    /// A turn of the placement actor that took a millisecond or more.
     PlacementActorTurn,
     /// A capture's trim of the guest's disks, asked before the capture.
     CaptureTrim,

@@ -24,6 +24,8 @@ use crate::restore::describe;
 pub(crate) struct Captured {
     pub capture: Capture,
     pub directory: PathBuf,
+    /// When a running move asked its VMM to stop the guest.
+    pub stopped: Option<std::time::Instant>,
 }
 
 /// The final and the staging directory of a capture of `backend` (the run of `sandbox` at

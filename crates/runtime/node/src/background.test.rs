@@ -37,3 +37,23 @@ fn the_chore_threads_end_a_dead_vmm_s_run() {
     background.stop();
     assert!(engine.ledger_view().committed.is_zero());
 }
+
+#[test]
+fn the_memory_stall_is_the_ten_second_share_in_which_some_task_waited() {
+    let text = "some avg10=12.34 avg60=1.00 avg300=0.50 total=280258432\n\
+                full avg10=7.00 avg60=0.00 avg300=0.00 total=248999479\n";
+    assert_eq!(parse_memory_stall(text), Some(1_234));
+    assert_eq!(parse_memory_stall("some avg10=0.00 avg60=0.00\n"), Some(0));
+    assert_eq!(parse_memory_stall("some avg10=100.00\n"), Some(10_000));
+    for broken in [
+        "",
+        "full avg10=1.00\n",
+        "some avg60=1.00\n",
+        "some avg10=1\n",
+        "some avg10=1.5\n",
+        "some avg10=-1.00\n",
+        "some avg10=99999999999.00\n",
+    ] {
+        assert_eq!(parse_memory_stall(broken), None, "{broken:?}");
+    }
+}

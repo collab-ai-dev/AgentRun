@@ -178,6 +178,8 @@ work, and what these commands leave (workers, caches, open files) is in the chec
 its user, its directory and the sandbox's environment. A command that does not exit with 0 within its `timeout_ms`, or whose end the node
 did not see, fails the build with its last words on standard error, because the checkpoint would hold a half of their work. No other start
 runs them, and what they leave is in every sandbox of the version: they must make nothing that has to differ between sandboxes.
+Last it runs the start's `before_checkpoint` hook, where the start declares one: an abort fails the build. The hook runs before the
+settle, so what it writes is settled and trimmed with the rest. The build sandbox is told of no resume, since it ends at its capture.
 
    3. **The SDK's command, then settle.** Where the template's start sets `envd: true`, the node runs `/bin/bash -l -c true` through the SDK daemon
 as the SDK does, with the daemon's default user, within 10 s. One that does not end with 0 fails the build with what is wrong: the first of
@@ -230,9 +232,9 @@ finds its files in the captured page cache, so the record would hold next to not
 
    **Build sandboxes.** The build sandbox and the recorder carry the role `build` on their rows, and their IDs derive from the
 operation ([contracts/identity.md](../contracts/identity.md#how-a-sandbox-id-is-born)). Each lives at most the build's budget (the
-create budget plus the start's readiness timeout), the time limits of its `prime` and 300 s (a constant), whatever lifecycle the request
-names; the operation stays open for the readiness timeout and the `prime` twice more, once for each of the two guests; the node ends each
-as soon as the build is done with it, and a kill that fails leaves the row to that bound. A start of the control process forgets
+create budget plus the start's readiness timeout), the time limits of its `prime` and of its `before_checkpoint` hook, and 300 s (a
+constant), whatever lifecycle the request names; the operation stays open for the readiness timeout and the `prime` twice more, once for
+each of the two guests, and for the hook once; the node ends each as soon as the build is done with it, and a kill that fails leaves the row to that bound. A start of the control process forgets
 every build, so its inventory ends every sandbox of role `build` before the node serves. No build sandbox pauses, is archived, is
 taken or is moved ([D-58](../decisions/register.md#deviations-from-sandbox-lab)).
 
