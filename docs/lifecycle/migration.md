@@ -120,11 +120,15 @@ Where the target holds that image, the round's call also imports the layers into
 completes with the stop's layer and takes as the guest's disk
 ([node/disks/roots.md](../node/disks/roots.md#handoff-assembly)).
 At most 2 rounds are fetched at once on the target, on blocking threads of their own; a round's
-call waits at most 20 s within the budget, and the source first waits up to 500 ms for its remote process. The target
+call waits at most 20 s within the budget (it is not bounded by `node.control_request_timeout_secs`), and the source first waits up to 500 ms for its remote process. The target
 refuses a chain not named for the checkpoint, takes only memory generations above a pushed template, and asks for disk
-layers in a request of their own. The target fetches each round once: a refusal of the round's documents fails that
-round, and a target that restarted seconds before can fail the move this way while the sandbox runs on at the source
-([decisions/open-questions.md](../decisions/open-questions.md#round-fetch-after-a-target-restart)).
+layers in a request of their own.
+**A round that the target did not take is not lost.** The target fetches each round once, and it may refuse one: it restarted
+seconds before ([decisions/open-questions.md](../decisions/open-questions.md#round-fetch-after-a-target-restart)), or it is
+busy. The round stays on the source, and the chain that the next round names has it, so the next fetch brings both. After a
+refusal the source waits 250 ms before it takes the next round. Only the last round decides the move. Such a round never
+counts as converged or stalled, and the time that the target was waited for is no estimate of the next round's: the rounds end
+after it only at `rounds`, at a root's chain with no more room, or where the budget has no time left for another copy.
 **The part.** Placement passes the source's `memory_base`, so a target that holds that base decoded (a template
 image, or the empty base) maps it under the rounds' part, and any other target restores over a device (after the
 commit, 36 ms against 65 ms at the median, M-31). The first round makes an empty layer in the part store's staging and
@@ -142,11 +146,18 @@ rounds end at `rounds` or `rounds_secs`.
 
 5. Rounds that do not converge: with `on_timeout: abort`, the source gives every round back before
 any stop and reports `not_converging`, `running_on_source`. With `force_complete`, the guest stops
-all the same. The evacuation sweep asks for `force_complete`, unless the evacuation's caller said `abort`.
+all the same. The evacuation sweep asks for `force_complete`, unless the evacuation's caller said `abort`. A target that was
+still at work on the last round when its time was over did not fail: the same policy decides, and a stop that comes lies over
+the rounds.
 
-6. A round that fails gives every round back, so the stop captures every page.
+6. A target that refused the last round, or that could not be asked, fails the move before any stop, whatever the policy:
+`target_failed`, `running_on_source`. The caller tries another target.
 
-7. A memory chain with no room for a round and the stop over it folds its newest 32 generations into
+7. A round that the source cannot take or encode gives every round back. With `on_timeout: abort` the move ends there
+(`source_failed`, `running_on_source`): its caller did not ask for a stop as long as the whole memory takes. With
+`force_complete` the stop captures every page.
+
+8. A memory chain with no room for a round and the stop over it folds its newest 32 generations into
 that round's. The fold runs while the guest does; the target fetches the folded pages with the round.
 
 8. The rounds and the disk's preparation run while the row is `running` with the handoff's pause journaled; the `pausing`

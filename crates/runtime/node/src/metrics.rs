@@ -469,6 +469,30 @@ pub enum RoundDiskEnd {
     Dropped,
 }
 
+/// What the target of a running handoff made of a round that its source offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "target")]
+pub enum RoundOffer {
+    /// It holds what the round names.
+    Held,
+    /// It refused the round, or could not be asked.
+    Missed,
+    /// It was still at work when the time of the round's call was over.
+    Late,
+}
+
+/// Why a running handoff ended before its guest stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum HandoffUnstopped {
+    /// Its rounds did not converge, and its plan aborts then.
+    NotConverging,
+    /// Its target did not take the last round.
+    TargetFailed,
+    /// The source could not take or keep what the stop needs.
+    SourceFailed,
+}
+
 /// How a publication sends the registered image that a disk stands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "how")]
@@ -786,6 +810,10 @@ pub struct EngineMetrics {
     pub publication_bases_total: Counter<PublishedBase, { PublishedBase::CARDINALITY }>,
     /// The deltas that the rounds of inbound handoffs filled, by how each ended.
     pub handoff_disks_total: Counter<RoundDiskEnd, { RoundDiskEnd::CARDINALITY }>,
+    /// The rounds that running handoffs offered to their targets, by what became of each.
+    pub handoff_rounds_total: Counter<RoundOffer, { RoundOffer::CARDINALITY }>,
+    /// Running handoffs that ended before their guest stopped.
+    pub handoffs_unstopped_total: Counter<HandoffUnstopped, { HandoffUnstopped::CARDINALITY }>,
     /// The phases of a handoff at its source, each while the guest is stopped.
     #[metric(buckets = HANDOFF_PHASE_EDGES)]
     pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,

@@ -85,8 +85,10 @@ rounds' chain ([where the rounds are encoded](#where-the-rounds-are-encoded)).
 
 - The rounds run after the guest's `before_checkpoint` hook and before the `pausing` commit, so the hook's writes are in the
   rounds; rounds that abort run `source_resumed`, as an aborted hook does.
-- A round's target fetch that fails (the cell or the target refused it, or no answer came) is a round that failed: every round is
-  given back and the stop captures every page, rather than failing the move.
+- A round's target fetch that fails (the cell or the target refused it, or no answer came) is no round that failed: its generation
+  stays in the chain, and the next round's fetch brings it. Only the last round decides: where the target refused that one, every
+  round is given back and the move fails before its stop, whatever `on_timeout` says, since a stop would wait for a target that
+  takes nothing. **Option not taken**: a stop that captures every page, for as long as the rounds were there to save.
 - A peer answers `busy` to a caller its view of the members does not name yet; the view trails the cell by a refresh (asked
   every 2 s), so a target whose node joined or started again moments ago meets it. **Reading taken**: a read that has one peer to
   ask (a round's fetch, and a closure's import where the hold names one holder) asks again while answered busy, the pause doubling
@@ -98,7 +100,8 @@ rounds' chain ([where the rounds are encoded](#where-the-rounds-are-encoded)).
   the sealed delta by it.
 - The record of the rounds is a file beside the checkpoint's staging directory, written by rename after each round and before
   each harvest. Recovery's run of the pause reads it: a round in flight disagrees with what the VMM may hold, so the capture is
-  refused and the guest runs on (`running_on_source`); a whole record has its rounds given back and the stop captures every page.
+  refused and the guest runs on (`running_on_source`); a whole record has its rounds given back, and the move ends as after a round
+  that could not be taken: before its stop where the plan aborts, else with a stop that captures every page.
 
 ## Found while building the encode of a running handoff's rounds
 
@@ -150,7 +153,7 @@ job: the handoff's checkpoint has no job while its rounds run, and the stop's en
 each runs at once, outside any job's fence, keeps no record, and answers `generation` with the chain. Every generation is
 named by its content, so a step asked again encodes the same objects and answers the same chain: the control process asks
 a step again while the remote process answers a retryable refusal (a restart), backing off from 100 ms to 1 s, for at most
-10 s, and a round still failing then gives every round back as any failed round does. The round's pages go into the node's
+10 s, and a round still failing then gives every round back as any round does that the source cannot take or encode. The round's pages go into the node's
 publication store under `snapshot.memory_object_compression` and the root's chain at the round's cut under
 `snapshot.disk_object_compression`. The control process keeps only the checks it makes of that store before a round (the
 chain a restored guest's first round lies over). The format of a round's owned runs moved to `agentrun-chains`, which

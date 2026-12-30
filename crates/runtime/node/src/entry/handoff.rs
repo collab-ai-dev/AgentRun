@@ -49,6 +49,7 @@ use crate::entry::pause::{
 use crate::entry::{Mutation, SandboxView, ToolkitImageRef, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
+use crate::metrics::{HandoffUnstopped, METRICS};
 
 /// A VM held paused at a running handoff's stop, with the capture it holds.
 pub(crate) struct HeldVm<V> {
@@ -303,10 +304,16 @@ pub(crate) fn tell_rounds_failure<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     run: &PauseRun,
-    reason: &'static str,
+    unstopped: HandoffUnstopped,
 ) {
     let Some(handoff) = run.handoff.as_deref() else {
         return;
+    };
+    METRICS.handoffs_unstopped_total.with(unstopped).inc();
+    let reason = match unstopped {
+        HandoffUnstopped::NotConverging => "not_converging",
+        HandoffUnstopped::TargetFailed => "target_failed",
+        HandoffUnstopped::SourceFailed => "source_failed",
     };
     let failure = HandoffFailure {
         reason,

@@ -161,7 +161,7 @@ except a handoff's held one gives the journal back first. A journal the node can
 it cannot give back, never as an empty one.
 
 A **harvest that times out stays indeterminate.** The node keeps `round-set/` and its file, takes no later round, and ends
-the rounds as failed: the stop captures every page. The directory has one name per VM; "fresh" means the node removes it and
+the rounds as failed ([When rounds stop](#when-rounds-stop)). The directory has one name per VM; "fresh" means the node removes it and
 makes it empty for each request, and it does so only after it **settles** the request before. Before every later exchange of
 the VM's dirty record (a harvest, a give back, a capture, an adoption), the node sends the VMM one request it answers at once
 and waits for it for at most the snapshot request bound (120 s). The VMM answers its API one request at a time, so an answer
@@ -195,13 +195,15 @@ these takes no round, and the stop captures every page.
 |---|---|
 | `converged` | The last round copied `round_residual_mib` or less and took `round_residual_ms` or less from the start of its copy to the end of its target's fetch |
 | `most_rounds` | `rounds` rounds were taken |
-| `out_of_time` | The next round, if it takes as long as the last, ends after `rounds_secs` |
+| `out_of_time` | The next round, if it takes as long as the last, ends after `rounds_secs`. After a round that the target did not take: if its copy alone takes as long as the last one's |
 | `deepest` | The root's chain has no room for another cut beside the stop's seal. The memory chain never ends the rounds: a round that would pass its 64 generations folds the newest of them ([README.md](README.md)) |
 | `stalled` | With at least three rounds taken, each of the last two copied more than 90 percent of the round before (90 is a design goal, not measured) |
 
 Only `converged` is convergence. After any other end, the plan's `on_timeout` decides
-([lifecycle/migration.md](../../lifecycle/migration.md#4-rounds-while-the-guest-runs)). A failure of a
-round gives the journal back, and the stop captures every page as if no round ran.
+([lifecycle/migration.md](../../lifecycle/migration.md#4-rounds-while-the-guest-runs)). A round that the target did not take
+stays in the chain, and is neither `converged` nor `stalled`; if the last round is one that the target refused, the move fails before the
+stop. A round that the source cannot take or encode gives the journal back: the move fails before the stop where
+`on_timeout` is `abort`, and else the stop captures every page as if no round ran.
 
 ### The stop after rounds
 

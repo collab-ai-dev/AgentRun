@@ -12,19 +12,24 @@
 //!    the handoff's checkpoint (and the root's chain at its cut): the first over the chain of
 //!    the checkpoint the guest's record of written pages starts at (the row's `memory` section),
 //!    or as a seed for a booted guest's;
-//! 4. asks the cell to have the plan's target fetch the round (`archives:handoff-round`);
+//! 4. asks the cell to have the plan's target fetch the round (`archives:handoff-round`). A round
+//!    that the target does not take is not lost: it stays here, and the chain that the next round
+//!    names has it. So only the last round decides;
 //! 5. records where the rounds stand, and decides by the stop rules whether another round runs.
 //!
-//! A round that fails gives every round back, so the stop captures every page as if no round
-//! ran. Rounds that end without converging give every round back and fail the move where the
-//! plan aborts (`not_converging`, the guest running on); where it forces completion, the stop
-//! comes all the same. A guest whose rounds cannot be given back is not captured: it runs on.
+//! Rounds whose last one the target did not take are given back and the move fails before any
+//! stop (`target_failed`). Rounds that end without converging fail the move too where the plan
+//! aborts (`not_converging`); where it forces completion, the stop comes all the same. A round
+//! that cannot be taken or encoded gives every round back: a plan that aborts fails the move
+//! (`source_failed`), and where it forces completion the stop captures every page as if no round
+//! ran. A guest whose rounds cannot be given back is not captured. In each failure the guest runs
+//! on and never stopped.
 //!
 //! **Recovery.** The record lives beside the checkpoint's staging directory. A control process
 //! that restarts during the rounds ends that delivery; recovery runs the pause again from the
 //! journal. A record that shows a round in flight disagrees with what the VMM may hold: the
-//! capture is refused and the guest runs on. A whole record has its rounds given back and the
-//! stop captures every page.
+//! capture is refused and the guest runs on. A whole record has its rounds given back, and the
+//! move ends as after a round that could not be taken.
 
 use std::fs;
 use std::io;
@@ -44,6 +49,7 @@ use crate::entry::memory_start::{MemoryStart, WrittenOver};
 use crate::entry::pause::PauseRun;
 use crate::entry::served_hold::{Beneath, HeldServed, hold_served, served_by};
 use crate::kp;
+use crate::metrics::{HandoffUnstopped, METRICS, RoundOffer};
 use crate::subsystems::{HandoffRound, RoundEncode};
 
 /// The bytes of a page a round counts.
@@ -129,17 +135,33 @@ impl RoundsEnd {
     }
 }
 
-/// One round taken: what it copied and how long it took, from the start of its copy to the end
-/// of its target's fetch.
+/// The longest that the target is waited for in one round: what it gives a round itself.
+const ROUND_CALL: Duration = Duration::from_secs(20);
+
+/// A refusal this close to the end of a call's time is the target giving up at that end by a
+/// clock of its own.
+const CLOCKS_APART: Duration = Duration::from_millis(50);
+
+/// How long the rounds wait after one that the target refused: a target that restarts or is busy
+/// for a moment is asked again, and not every round spent on it at once.
+const MISSED_WAIT: Duration = Duration::from_millis(250);
+
+/// One round taken: what it copied and how long it took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Taken {
     pub pages: u64,
+    /// From the start of its copy to its offer.
+    pub copied: Duration,
+    /// From the start of its copy to the end of its target's fetch.
     pub took: Duration,
+    /// What the target made of it.
+    pub offer: RoundOffer,
 }
 
 /// Whether the rounds stop after `taken`, `elapsed` into them; `deepest` where no chain has
 /// room for another round. Convergence is checked first: it is the one end that is not a
-/// timeout.
+/// timeout. A target that did not take the last round needs another, so neither its size nor the
+/// time that was spent waiting for it ends the rounds.
 pub(crate) fn rounds_end(
     budget: &RoundsBudget,
     taken: &[Taken],
@@ -147,7 +169,9 @@ pub(crate) fn rounds_end(
     deepest: bool,
 ) -> Option<RoundsEnd> {
     let last = taken.last()?;
-    if last.pages.saturating_mul(PAGE_BYTES) <= budget.residual_bytes
+    let held = last.offer == RoundOffer::Held;
+    if held
+        && last.pages.saturating_mul(PAGE_BYTES) <= budget.residual_bytes
         && last.took <= budget.residual
     {
         return Some(RoundsEnd::Converged);
@@ -157,6 +181,10 @@ pub(crate) fn rounds_end(
     }
     if taken.len() >= budget.max_rounds as usize {
         return Some(RoundsEnd::MostRounds);
+    }
+    if !held {
+        let next = last.copied.saturating_add(MISSED_WAIT);
+        return (elapsed.saturating_add(next) > budget.budget).then_some(RoundsEnd::OutOfTime);
     }
     if let [.., a, b, c] = taken
         && b.pages.saturating_mul(100) > a.pages.saturating_mul(STALL_PERCENT)
@@ -281,9 +309,39 @@ pub(crate) enum RoundsOutcome {
     },
     /// The rounds did not converge and the plan aborts: they were given back; the guest runs on.
     NotConverging(RoundsEnd),
+    /// The target did not take the last round: they were given back; the guest runs on.
+    TargetFailed,
+    /// A round could not be taken or encoded and the plan aborts: they were given back; the guest
+    /// runs on.
+    Failed,
     /// The rounds' record disagrees with the VMM, or they could not be given back: no capture
     /// may be taken, and the guest runs on.
     Refused(String),
+}
+
+impl RoundsOutcome {
+    /// Why the move ends here with its guest running on, in words and as the migration is told;
+    /// none where the stop comes.
+    pub(crate) fn unstopped(&self) -> Option<(String, HandoffUnstopped)> {
+        match self {
+            RoundsOutcome::None | RoundsOutcome::Taken { .. } => None,
+            RoundsOutcome::NotConverging(end) => Some((
+                format!("the handoff's rounds did not converge ({})", end.as_str()),
+                HandoffUnstopped::NotConverging,
+            )),
+            RoundsOutcome::TargetFailed => Some((
+                "the handoff's target did not take the last round".to_owned(),
+                HandoffUnstopped::TargetFailed,
+            )),
+            RoundsOutcome::Failed => Some((
+                "a round of the handoff could not be taken".to_owned(),
+                HandoffUnstopped::SourceFailed,
+            )),
+            RoundsOutcome::Refused(reason) => {
+                Some((reason.clone(), HandoffUnstopped::SourceFailed))
+            }
+        }
+    }
 }
 
 /// What a handoff's first round lies over: `Some(None)` for a booted guest's (a seed),
@@ -413,11 +471,17 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
     let dir = rounds_dir(&run.directory);
     let operation = run.operation.operation_id;
     let sandbox = entry.sandbox_id;
+    let budget = RoundsBudget::of(handoff);
+    // No round stands: a caller that does not take a stop for the whole memory gets none.
+    let failed = || match &budget {
+        Some(budget) if budget.on_timeout == OnTimeout::Abort => RoundsOutcome::Failed,
+        _ => RoundsOutcome::None,
+    };
     // A delivery before this one took rounds: recovery runs the pause again.
     match RoundsRecord::read(&dir) {
         Ok(None) => {}
         Ok(Some(record)) if !record.in_flight => {
-            return give_back(core, live, operation, &dir, RoundsOutcome::None);
+            return give_back(core, live, operation, &dir, failed());
         }
         Ok(Some(_)) | Err(_) => {
             let _ = give_back(core, live, operation, &dir, RoundsOutcome::None);
@@ -435,7 +499,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             ));
         }
     };
-    let Some(budget) = RoundsBudget::of(handoff) else {
+    let Some(budget) = &budget else {
         return RoundsOutcome::None;
     };
     let Some(base) = first_parent(core, entry, live, run.artifact_id) else {
@@ -455,7 +519,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         let number = record.rounds.saturating_add(1);
         record.in_flight = true;
         if let Err(error) = record.write(&dir) {
-            tracing::info!(%sandbox, %error, "a handoff's rounds were not recorded; the stop captures every page");
+            tracing::info!(%sandbox, %error, "a handoff's rounds were not recorded");
             break None;
         }
         let round_dir = dir.join(format!("{number:04}"));
@@ -475,7 +539,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         ) {
             Ok(round) => round,
             Err(error) => {
-                tracing::info!(%sandbox, %error, round = number, "a round failed; the stop captures every page");
+                tracing::info!(%sandbox, %error, round = number, "a round failed");
                 break None;
             }
         };
@@ -520,11 +584,12 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         }) {
             Ok(encoded) => encoded,
             Err(error) => {
-                tracing::info!(%sandbox, %error, round = number, "a round was not encoded; the stop captures every page");
+                tracing::info!(%sandbox, %error, round = number, "a round was not encoded");
                 break None;
             }
         };
-        let fetched = core.archives.handoff_round(&HandoffRound {
+        let copied = at.elapsed();
+        let round_of = |deadline_ms| HandoffRound {
             migration: handoff.migration,
             sandbox,
             artifact: run.artifact_id,
@@ -533,38 +598,35 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             rootfs_chain: encoded.rootfs_chain,
             rootfs_base: encoded.rootfs_base,
             rootfs_drive: encoded.rootfs_chain.and(cut.as_ref()).map(|cut| cut.drive),
-            deadline_ms: core.now_ms().saturating_add(
-                i64::try_from(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(i64::MAX),
-            ),
-        });
-        if let Err(error) = fetched {
-            tracing::info!(%sandbox, %error, round = number, "the target did not take a round; the stop captures every page");
-            break None;
-        }
+            deadline_ms,
+        };
+        let rest = deadline.saturating_duration_since(Instant::now());
+        let offer = offer(core, round_of, rest.min(ROUND_CALL));
         chain = Some(encoded.memory_chain);
         record.rounds = number;
         record.in_flight = false;
         record.memory_chain = Some(encoded.memory_chain.to_string());
         if let Err(error) = record.write(&dir) {
-            tracing::info!(%sandbox, %error, "a handoff's rounds were not recorded; the stop captures every page");
+            tracing::info!(%sandbox, %error, "a handoff's rounds were not recorded");
             break None;
         }
         taken.push(Taken {
             pages: round.pages,
+            copied,
             took: at.elapsed(),
+            offer,
         });
-        if let Some(end) = rounds_end(&budget, &taken, started.elapsed(), deepest) {
+        if let Some(end) = rounds_end(budget, &taken, started.elapsed(), deepest) {
             break Some(end);
+        }
+        if offer == RoundOffer::Missed {
+            std::thread::sleep(MISSED_WAIT);
         }
     };
     let (Some(end), Some(memory_chain)) = (end, chain) else {
-        return give_back(core, live, operation, &dir, RoundsOutcome::None);
+        return give_back(core, live, operation, &dir, failed());
     };
+    let last = taken.last().map(|taken| taken.offer);
     tracing::info!(
         %sandbox,
         migration = %handoff.migration,
@@ -572,8 +634,12 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         rounds = record.rounds,
         root_cuts = cuts,
         end = end.as_str(),
+        missed = taken.iter().filter(|taken| taken.offer != RoundOffer::Held).count(),
         "a handoff's rounds ended"
     );
+    if last == Some(RoundOffer::Missed) {
+        return give_back(core, live, operation, &dir, RoundsOutcome::TargetFailed);
+    }
     if end != RoundsEnd::Converged && budget.on_timeout == OnTimeout::Abort {
         return give_back(
             core,
@@ -588,6 +654,32 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         end,
         memory_chain,
     }
+}
+
+/// Asks the plan's target to fetch a round (`round`, of the time it gives up) within `wait`;
+/// answers what became of it.
+fn offer<D: Driver + 'static>(
+    core: &Core<D>,
+    round: impl FnOnce(i64) -> HandoffRound,
+    wait: Duration,
+) -> RoundOffer {
+    let asked = Instant::now();
+    let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+    let round = round(core.now_ms().saturating_add(wait_ms));
+    let offer = match core.archives.handoff_round(&round) {
+        Ok(_) => RoundOffer::Held,
+        Err(error) => {
+            let late = asked.elapsed().saturating_add(CLOCKS_APART) >= wait;
+            tracing::info!(sandbox = %round.sandbox, %error, round = round.round, late, "the target did not take a round; the next one brings it too");
+            if late {
+                RoundOffer::Late
+            } else {
+                RoundOffer::Missed
+            }
+        }
+    };
+    METRICS.handoff_rounds_total.with(offer).inc();
+    offer
 }
 
 fn unsupported(error: &agentrun_vmm_driver::DriverError) -> bool {

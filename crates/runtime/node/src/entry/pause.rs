@@ -37,7 +37,7 @@ use crate::entry::{
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
 use crate::ledger::{Reserved, Writes};
-use crate::metrics::METRICS;
+use crate::metrics::{HandoffUnstopped, METRICS};
 use crate::subsystems::{Cut, GuestTarget, HookOutcome, HookPoint};
 
 /// The room for the VMM's state, the manifest and the other small files of a checkpoint.
@@ -582,16 +582,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     } else {
         crate::entry::rounds::RoundsOutcome::None
     };
-    if let Some((reason, failure)) = match &rounds {
-        crate::entry::rounds::RoundsOutcome::NotConverging(end) => Some((
-            format!("the handoff's rounds did not converge ({})", end.as_str()),
-            "not_converging",
-        )),
-        crate::entry::rounds::RoundsOutcome::Refused(reason) => {
-            Some((reason.clone(), "source_failed"))
-        }
-        _ => None,
-    } {
+    if let Some((reason, failure)) = rounds.unstopped() {
         let record = ErrorRecord::new(InternalCode::Conflict, reason.clone(), false);
         never_stopped(core, entry, run, live, &target, &record)?;
         crate::entry::handoff::tell_rounds_failure(core, entry, run, failure);
@@ -617,7 +608,12 @@ pub(crate) fn run_pause<D: Driver + 'static>(
                 never_stopped(core, entry, run, live, &target, &record)?;
                 error
             };
-            crate::entry::handoff::tell_rounds_failure(core, entry, run, "source_failed");
+            crate::entry::handoff::tell_rounds_failure(
+                core,
+                entry,
+                run,
+                HandoffUnstopped::SourceFailed,
+            );
             return Err(error);
         }
     };

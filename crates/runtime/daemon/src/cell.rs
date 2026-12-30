@@ -476,8 +476,12 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
             }),
             rootfs_drive: round.rootfs_drive,
         };
-        let answer: internal::NodeArtifactPrefetchResult =
-            self.call("/internal/v1/archives:handoff-round", &request)?;
+        // The target fetches the round within the call: it lasts as long as the round may, where
+        // the client's own bound would cut off the first and largest one.
+        let path = "/internal/v1/archives:handoff-round";
+        let within = until(round.deadline_ms);
+        let answered = (self.runtime).block_on(self.client.post_within(path, &request, within))?;
+        let answer: internal::NodeArtifactPrefetchResult = self.answer(path, answered)?;
         Ok(agentrun_node::subsystems::RoundFetched {
             objects: answer.objects,
             bytes: answer.bytes,

@@ -5991,6 +5991,8 @@ pub struct FakeArchives {
     pub handoff_rounds: Mutex<Vec<crate::subsystems::HandoffRound>>,
     /// The next round relays fail: the target did not take them.
     pub round_refusals: std::sync::atomic::AtomicU32,
+    /// Every round relayed fails after this long: the target was still at work on it.
+    pub round_lasts: Mutex<Option<std::time::Duration>>,
 }
 
 /// What becomes of a failure told to a [`FakeArchives`].
@@ -6124,7 +6126,11 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
             .round_refusals
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
-        if refused {
+        let lasts = *self.round_lasts.lock();
+        if let Some(lasts) = lasts {
+            std::thread::sleep(lasts);
+        }
+        if refused || lasts.is_some() {
             return Err(BoxError::new(crate::EngineError::RemoteRefused {
                 what: "a round's fetch".to_owned(),
                 reason: "the target refused the round".to_owned(),

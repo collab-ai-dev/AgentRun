@@ -720,6 +720,8 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
             post(move |Json(body): Json<serde_json::Value>| async move {
                 let refuse = body["round"] == 2;
                 seen.lock().push(body);
+                // The target fetches within the call.
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 if refuse {
                     return (
                         http::StatusCode::CONFLICT,
@@ -742,7 +744,8 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
         &format!("http://{address}"),
         "node-token".into(),
         None,
-        Duration::from_secs(5),
+        // The bound of the short calls, which a round is none of.
+        Duration::from_millis(50),
     )
     .unwrap();
     let archives: CellArchives<SimBackend> = CellArchives::new(
@@ -765,7 +768,7 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
             size: 1 << 30,
         }),
         rootfs_drive: Some(1),
-        deadline_ms: 5_000,
+        deadline_ms: super::now_ms() + 10_000,
     };
     let fetched = archives.handoff_round(&round).unwrap();
     assert_eq!(
@@ -778,7 +781,7 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
     let seen = seen.lock().clone();
     assert_eq!(seen[0]["memory_chain"], chain.to_string());
     assert_eq!(seen[0]["round"], 1);
-    assert_eq!(seen[0]["deadline_at"], 5_000);
+    assert_eq!(seen[0]["deadline_at"], round.deadline_ms);
     assert_eq!(seen[0]["sandbox_id"], attempt().sandbox.to_string());
     let base = serde_json::json!({
         "layers": 2,

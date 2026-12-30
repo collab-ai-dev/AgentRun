@@ -13,6 +13,7 @@ use agentrun_node_store::{NodeState, WriterUse};
 
 use crate::engine::HandoffRecord;
 use crate::kp::{Crash, Point, hook};
+use crate::metrics::{METRICS, RoundOffer};
 use crate::subsystems::{ArchiveAnswer, TemplateHooks};
 use crate::testing::{FakeNode, LIVE_PROVIDER, live_mounts, mutation, sandbox};
 use crate::{EngineError, FenceReason, HandoffOutcome, InboundNeeds, KillOutcome, ToolkitImageRef};
@@ -958,30 +959,92 @@ fn rounds_that_do_not_converge_stop_the_guest_all_the_same_where_the_plan_forces
 }
 
 #[test]
-fn a_round_the_target_does_not_take_gives_every_round_back() {
-    let node = rounds_node(&[50_000, 50_000, 50_000]);
+fn a_round_that_the_target_missed_comes_with_the_next_one() {
+    let node = rounds_node(&[50_000, 20]);
     node.archives
         .round_refusals
         .store(1, std::sync::atomic::Ordering::SeqCst);
+    let missed = || METRICS.handoff_rounds_total.get(RoundOffer::Missed);
+    let before = missed();
     let id = node.create();
     let paused = node
         .engine()
         .handoff_pause(id, mutation(), rounds_record(8, "abort"))
         .unwrap();
-    assert_eq!(
-        paused.state(),
-        NodeState::Paused,
-        "the stop captures every page"
-    );
-    assert_eq!(calls(&node, "take_round"), 1);
-    assert_eq!(calls(&node, "give_back_rounds"), 1);
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert!(missed() > before);
+    assert_eq!(calls(&node, "take_round"), 2, "the second round converged");
+    assert_eq!(calls(&node, "give_back_rounds"), 0);
     let (backend, _) = node.host.live_of(id)[0];
-    assert_eq!(node.host.journal(backend), 0);
+    assert_eq!(
+        node.host.journal(backend),
+        2,
+        "the stop is the rest of both"
+    );
+    let offered: Vec<u32> = (node.archives.handoff_rounds.lock().iter())
+        .map(|round| round.round)
+        .collect();
+    assert_eq!(offered, [1, 2]);
 }
 
 #[test]
-fn a_failed_round_or_encode_gives_every_round_back() {
-    for encode_fails in [false, true] {
+fn a_move_whose_target_misses_the_last_round_ends_and_its_guest_never_stopped() {
+    for on_timeout in ["abort", "force_complete"] {
+        let node = rounds_node(&[50_000, 20]);
+        node.archives
+            .round_refusals
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let id = node.create();
+        let error = node
+            .engine()
+            .handoff_pause(id, mutation(), rounds_record(2, on_timeout))
+            .unwrap_err();
+        assert!(error.to_string().contains("target"), "{error}");
+        assert_eq!(state(&node, id), NodeState::Running);
+        assert_eq!(calls(&node, "take_round"), 2);
+        assert_eq!(calls(&node, "checkpoint_held"), 0);
+        let (backend, _) = node.host.live_of(id)[0];
+        assert_eq!(node.host.journal(backend), 0, "the rounds went back");
+        let told = told(&node);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].1.reason, "target_failed");
+        assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
+    }
+}
+
+/// A slow link is no failed target: the policy decides, and a stop that comes lies over the
+/// rounds.
+#[test]
+fn a_target_still_at_work_when_the_time_is_over_leaves_the_end_to_the_plan() {
+    for on_timeout in ["abort", "force_complete"] {
+        let node = rounds_node(&[50_000, 50_000]);
+        let budget = Duration::from_secs(1);
+        *node.archives.round_lasts.lock() = Some(budget);
+        let id = node.create();
+        let mut handoff = rounds_record(8, on_timeout);
+        handoff.plan["mode"]["rounds"]["budget_secs"] = budget.as_secs().into();
+        let paused = node.engine().handoff_pause(id, mutation(), handoff);
+        assert_eq!(calls(&node, "take_round"), 1);
+        let (backend, _) = node.host.live_of(id)[0];
+        if on_timeout == "abort" {
+            assert!(paused.unwrap_err().to_string().contains("out_of_time"));
+            assert_eq!(told(&node)[0].1.reason, "not_converging");
+            assert_eq!(node.host.journal(backend), 0);
+        } else {
+            assert_eq!(paused.unwrap().state(), NodeState::Paused);
+            assert_eq!(node.host.journal(backend), 1);
+        }
+    }
+}
+
+#[test]
+fn a_failed_round_or_encode_gives_every_round_back_and_only_a_forced_move_stops_for_all() {
+    for (encode_fails, on_timeout) in [
+        (false, "abort"),
+        (true, "abort"),
+        (false, "force_complete"),
+        (true, "force_complete"),
+    ] {
         let node = rounds_node(&[50_000, 50_000, 50_000]);
         if encode_fails {
             node.publisher.state.lock().round_encode_fails = 1;
@@ -993,9 +1056,15 @@ fn a_failed_round_or_encode_gives_every_round_back() {
         let id = node.create();
         let paused = node
             .engine()
-            .handoff_pause(id, mutation(), rounds_record(8, "abort"))
-            .unwrap();
-        assert_eq!(paused.state(), NodeState::Paused);
+            .handoff_pause(id, mutation(), rounds_record(8, on_timeout));
+        if on_timeout == "abort" {
+            paused.unwrap_err();
+            assert_eq!(state(&node, id), NodeState::Running);
+            assert_eq!(calls(&node, "checkpoint_held"), 0);
+            assert_eq!(told(&node)[0].1.reason, "source_failed");
+        } else {
+            assert_eq!(paused.unwrap().state(), NodeState::Paused);
+        }
         assert_eq!(calls(&node, "give_back_rounds"), 1);
         let (backend, _) = node.host.live_of(id)[0];
         assert_eq!(node.host.journal(backend), 0);
@@ -1007,11 +1076,11 @@ fn rounds_that_cannot_go_back_refuse_the_capture() {
     let node = rounds_node(&[50_000, 50_000]);
     node.archives
         .round_refusals
-        .store(1, std::sync::atomic::Ordering::SeqCst);
+        .store(2, std::sync::atomic::Ordering::SeqCst);
     node.host.inject(crate::testing::FakeFault::GiveBackFails);
     let id = node.create();
     node.engine()
-        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .handoff_pause(id, mutation(), rounds_record(2, "abort"))
         .unwrap_err();
     assert_eq!(state(&node, id), NodeState::Running);
     assert_eq!(calls(&node, "checkpoint_held"), 0);
