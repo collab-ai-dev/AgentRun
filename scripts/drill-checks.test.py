@@ -495,12 +495,13 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
     # -- the devices that a killed remote process leaves
 
     def devices(self, stubs, body):
-        for name in ("device-stock", "memory-backings/a", "root-backings/b/c", "dev"):
+        for name in ("device-stock", "run/started-disks", "run/shared/memory/a", "run/shared/images/b", "run/shared/disks/c", "dev"):
             os.makedirs(os.path.join(self.dir.name, "sys", name), exist_ok=True)
         self.write("sys/device-stock/3", "mark\n")
-        self.write("sys/memory-backings/a/device.json", json.dumps({"device_id": 4, "mark": 9}))
-        self.write("sys/root-backings/b/c/device.json", json.dumps({"device_id": 5, "mark": 9}))
-        self.write("sys/root-backings/b/c/worker.lowers.json", json.dumps({"lowers": [{"device_id": 6}, {"device_id": 7}]}))
+        self.write("sys/run/shared/memory/a/device.json", json.dumps({"device_id": 4, "mark": 9}))
+        self.write("sys/run/shared/images/b/device.json", json.dumps({"device_id": 5, "mark": 9}))
+        self.write("sys/run/shared/disks/c/device.json", json.dumps({"device_id": 7, "mark": 9}))
+        self.write("sys/run/started-disks/6", json.dumps({"mark": 9, "state": "waiting"}))
         # The device 7 went, and its record is a leftover that names none of this host.
         for number in (3, 4, 5, 6):
             self.write(f"sys/dev/ublkc{number}", "")
@@ -508,6 +509,7 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
 ACC_DEV_DIR="${T}/sys/dev"
 rm -rf "${T}/run" "${T}/started"
 mkdir -p "${T}/run"
+cp -R "${T}/sys/run/." "${T}/run/"
 printf '%s\\n' node log agentrund node.toml 0 > "${T}/run/.acc-remote-start"
 alive=0
 acc_alive() { (( alive )); }
@@ -526,7 +528,7 @@ check "the backings are closed" acc_close_backings "${T}/run"
 check "another process was started" grep -qx "node log agentrund node.toml 0" "${T}/started"
 """
         self.sound(self.devices("", body))
-        self.broken(self.devices("acc_remote_ask() { :; }", body), "left devices: 3 device-stock/3; 4 memory-backings/a/device.json; 5 ")
+        self.broken(self.devices("acc_remote_ask() { :; }", body), "left devices: 3 device-stock/3; 4 shared/memory/a/device.json; 5 ")
         self.broken(self.devices("acc_remote_ask() { echo busy; return 1; }", body), "did not close its backings: busy")
         self.broken(self.devices("acc_wait_remote() { echo ended; return 1; }", body), "takes back the devices that node's left: ended")
 

@@ -493,7 +493,6 @@ impl ServedRuns {
                 queues: MEMORY_DEVICE_QUEUES,
                 queue_depth: MEMORY_DEVICE_DEPTH,
                 max_io_bytes: MEMORY_DEVICE_IO_BYTES,
-                resume: None,
                 part: part.map(|part| DevicePart {
                     chain: chain.document.to_string(),
                     first: part.first,

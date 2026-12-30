@@ -200,8 +200,8 @@ fn a_device_a_plane_does_not_set_keeps_the_hosts_read_ahead() {
         fn block_path(&self) -> std::path::PathBuf {
             std::path::PathBuf::new()
         }
-        fn failed(&self) -> bool {
-            false
+        fn failure(&self) -> Option<String> {
+            None
         }
         fn in_flight(&self) -> u64 {
             0
@@ -209,10 +209,10 @@ fn a_device_a_plane_does_not_set_keeps_the_hosts_read_ahead() {
         fn open_block(&self) -> crate::error::Result<std::os::fd::OwnedFd> {
             Err(crate::error::RemoteError::refused("no block device", false))
         }
-        fn take_down(self: Box<Self>) -> crate::error::Result<()> {
+        fn take_down(&self) -> crate::error::Result<()> {
             Ok(())
         }
-        fn leave(self: Box<Self>) {}
+        fn leave(&self) {}
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -224,6 +224,6 @@ fn a_device_a_plane_does_not_set_keeps_the_hosts_read_ahead() {
 }
 
 #[allow(dead_code)]
-fn planes_are_object_safe(plane: &dyn DevicePlane) -> u64 {
-    plane.mark()
+fn planes_are_object_safe(plane: &dyn DevicePlane) {
+    plane.reopened();
 }

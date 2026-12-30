@@ -4,10 +4,10 @@
 //!   decoded: the node's one device of the image, keyed by [`image_key`], which every guest of
 //!   the image on the node maps. The open that founds it plays it back; a later open joins it and
 //!   plays nothing; the last member's close stops it.
-//! - **A device of the backing's own** serves an image the guest's first reads of which it
-//!   records, or one the node holds decoded ([`HeldImage`]): a recording device is never shared
-//!   (a shared device misses what other guests read first), plays nothing back (it would record
-//!   its own playback), and is never taken back by a replacement process.
+//! - **A device that nobody else joins** serves an image the guest's first reads of which it
+//!   records, or one the node holds decoded ([`HeldImage`]). A recording device would miss what
+//!   other guests read first; it plays nothing back (it would record its own playback), and a
+//!   new process does not take it back.
 //! - **The record** of a recording device is published by the backing's flush as
 //!   [`lower_reads`] of the image's index, at most [`MAX_IMAGE_READS`] runs.
 //! - **The playback** of the devices an open founded runs on a thread of its own once every
@@ -32,10 +32,10 @@ use agentrun_remote_reads::{ObjectRef, RangeBroker, ReadKind};
 use agentrun_ublk::{BlockBacking, DeviceShape};
 use sha2::{Digest, Sha256};
 
-use super::{PlaneDevice, playback};
-use crate::backing::ServedBacking;
+use super::playback;
+use super::shared::Membership;
 use crate::error::{RemoteError, Result};
-use crate::records::backing::{DeviceRecord, DiskReadRecord, ImageReadsRef, lower_reads};
+use crate::records::backing::{DiskReadRecord, ImageReadsRef, lower_reads};
 use crate::records::{RecordDir, RecordVersion};
 
 /// The flat file of an image the node holds decoded, read in place of its chain.
@@ -119,88 +119,13 @@ pub fn image_key(manifest: &str, read_admission: Option<&serde_json::Value>) -> 
         .collect()
 }
 
-/// The device of one lower image: the backing's own, or its membership of the node's shared
-/// device of the image.
-#[derive(Debug)]
-pub(super) enum ImageDevice {
-    Own(Box<dyn PlaneDevice>),
-    Shared(Box<dyn ServedBacking>),
-}
-
-impl ImageDevice {
-    /// Its block device.
-    pub(super) fn block_path(&self) -> PathBuf {
-        match self {
-            ImageDevice::Own(device) => device.block_path(),
-            ImageDevice::Shared(membership) => membership
-                .device()
-                .map(|device| device.block_device)
-                .unwrap_or_default(),
-        }
-    }
-
-    /// Whether its own device failed. A shared device that failed is ended by the look, which
-    /// tells every member's backing.
-    pub(super) fn failed(&self) -> bool {
-        match self {
-            ImageDevice::Own(device) => device.failed(),
-            ImageDevice::Shared(membership) => {
-                let _ = membership.device();
-                false
-            }
-        }
-    }
-
-    /// Requests it holds unanswered now: a shared device's are every member's.
-    pub(super) fn in_flight(&self) -> u64 {
-        match self {
-            ImageDevice::Own(device) => device.in_flight(),
-            ImageDevice::Shared(membership) => membership.in_flight(),
-        }
-    }
-
-    /// Opens its block device.
-    pub(super) fn open_block(&self) -> Result<std::os::fd::OwnedFd> {
-        match self {
-            ImageDevice::Own(device) => device.open_block(),
-            ImageDevice::Shared(membership) => membership.descriptor()?.ok_or_else(|| {
-                RemoteError::refused("a shared image device hands no descriptor over", true)
-            }),
-        }
-    }
-
-    /// Takes its own device down, or leaves the shared one (the last member stops it).
-    fn take_down(self) -> Result<()> {
-        match self {
-            ImageDevice::Own(device) => device.take_down(),
-            ImageDevice::Shared(membership) => membership.close(),
-        }
-    }
-
-    /// Leaves it started for the next process.
-    fn leave(self) {
-        match self {
-            ImageDevice::Own(device) => device.leave(),
-            ImageDevice::Shared(membership) => membership.leave(),
-        }
-    }
-}
-
 /// One lower image as a backing serves it.
 #[derive(Debug)]
 pub(super) struct LowerDevice {
-    /// Its device.
-    pub device: ImageDevice,
-    /// The device's record, which a replacement takes it back by.
-    pub record: DeviceRecord,
-    /// The image: its chain document's identity.
-    pub image: ChainIdentity,
-    /// Its chain document.
-    pub document: DiskChainDocument,
+    /// Its membership of the image's device.
+    pub device: Membership,
     /// The record of its guest's first reads, where it keeps one.
     pub reads: Option<ImageRecordOf>,
-    /// Whether this open plays it back.
-    pub plays: bool,
 }
 
 /// A root backing's lower images, in attach order, and where their records are published.
@@ -211,6 +136,14 @@ pub(super) struct Lowers {
 }
 
 impl Lowers {
+    /// None yet, their records published into `records`.
+    pub(super) fn new(records: RecordDir) -> Self {
+        Lowers {
+            devices: Vec::new(),
+            records,
+        }
+    }
+
     /// Publishes each recording image's record as [`lower_reads`] of its index.
     pub(super) fn flush(&self) -> Result<()> {
         for (index, lower) in self.devices.iter().enumerate() {
@@ -240,44 +173,6 @@ impl Lowers {
         }
         Ok(())
     }
-
-    /// Takes every device down; answers the first failure.
-    pub(super) fn take_down(self) -> Result<()> {
-        let mut first = Ok(());
-        for lower in self.devices {
-            if let Err(error) = lower.device.take_down()
-                && first.is_ok()
-            {
-                first = Err(error);
-            }
-        }
-        first
-    }
-
-    /// Leaves every device for the next process.
-    pub(super) fn leave(self) {
-        for lower in self.devices {
-            lower.device.leave();
-        }
-    }
-}
-
-/// Each image's device and block device, in attach order: what the backing's owner names.
-pub(super) fn presented(lowers: &Lowers) -> Vec<(u32, PathBuf)> {
-    lowers
-        .devices
-        .iter()
-        .map(|lower| (lower.record.device_id, lower.device.block_path()))
-        .collect()
-}
-
-/// Each image's device record, in attach order: what a replacement takes them back by.
-pub(super) fn records(lowers: &Lowers) -> Vec<DeviceRecord> {
-    lowers
-        .devices
-        .iter()
-        .map(|lower| lower.record.clone())
-        .collect()
 }
 
 /// The device byte ranges a playback of `reads` (byte extents of the image) reads, in their

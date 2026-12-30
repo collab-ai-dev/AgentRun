@@ -8,28 +8,31 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_ublk_sys::UblkDeviceInfo;
 use agentrun_ublk_sys::abi::{block_device_path, char_device_path};
 use snafu::ResultExt;
 
+use crate::error::UblkError;
 use crate::error::{IoSnafu, NodeMissingSnafu, Result, SettingsSnafu};
 use crate::features::DeviceCapabilities;
+use crate::identity::quiesce_wait;
 use crate::lifecycle::{
-    Clock, ControlCommands, RecoveryReport, StartReport, StartSteps, TeardownReport,
+    Clock, ControlCommands, Recovery, RecoveryReport, StartReport, StartSteps, TeardownReport,
     recover_device, start_device, teardown,
 };
 use crate::request::BackendSlot;
+use crate::rings::RingThreads;
 use crate::shape::{DiskShape, SECTOR};
 use crate::turns::{DeviceTurns, TURN_WAIT};
-use crate::worker::{DeviceHealth, QueueHandle, QueueSpec, QueueThread};
+use crate::worker::{DeviceHealth, QueueHandle, QueueSpec};
 
-/// How long a teardown waits for each queue to end after `STOP_DEV`.
+/// How long a teardown waits for its queues to end after `STOP_DEV`, all of them together.
 pub const QUEUE_JOIN_WAIT: Duration = Duration::from_secs(30);
 
-/// Where a device's nodes are: its character device, its block device and the block device's
-/// size in sysfs.
+/// Where a device's nodes are: its character device, its block device and what sysfs tells of
+/// that.
 pub trait DeviceNodes: Send + Sync + std::fmt::Debug {
     /// The character device of device `dev_id`.
     fn char_device(&self, dev_id: u32) -> String;
@@ -37,11 +40,16 @@ pub trait DeviceNodes: Send + Sync + std::fmt::Debug {
     fn block_device(&self, dev_id: u32) -> String;
     /// The file that holds the block device's size in sectors.
     fn size_file(&self, dev_id: u32) -> String;
+    /// The file that holds the block device's sequence number.
+    fn sequence_file(&self, dev_id: u32) -> String;
+    /// The file that holds the milliseconds after which the block layer asks after a request.
+    fn timeout_file(&self, dev_id: u32) -> String;
     /// Whether `path` is a block device node.
     fn is_block_node(&self, path: &str) -> bool;
 }
 
-/// The kernel's nodes: `/dev/ublkc<N>`, `/dev/ublkb<N>`, `/sys/block/ublkb<N>/size`.
+/// The kernel's nodes: `/dev/ublkc<N>`, `/dev/ublkb<N>` and the files under
+/// `/sys/block/ublkb<N>`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KernelNodes;
 
@@ -58,8 +66,36 @@ impl DeviceNodes for KernelNodes {
         format!("/sys/block/ublkb{dev_id}/size")
     }
 
+    fn sequence_file(&self, dev_id: u32) -> String {
+        format!("/sys/block/ublkb{dev_id}/diskseq")
+    }
+
+    fn timeout_file(&self, dev_id: u32) -> String {
+        format!("/sys/block/ublkb{dev_id}/queue/io_timeout")
+    }
+
     fn is_block_node(&self, path: &str) -> bool {
         std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
+    }
+}
+
+/// Why a start or a recovery failed, and what it had made of the device by then. Whoever has the
+/// device takes it down, after the start is answered: that can wait for as long as something has
+/// the device open.
+#[derive(Debug)]
+pub struct Unmade {
+    /// Why.
+    pub error: UblkError,
+    /// The device, where any of its queues may be armed. None: nothing of it is held here.
+    pub device: Option<ServedDevice>,
+}
+
+impl From<UblkError> for Box<Unmade> {
+    fn from(error: UblkError) -> Self {
+        Box::new(Unmade {
+            error,
+            device: None,
+        })
     }
 }
 
@@ -83,12 +119,12 @@ impl ServedDevice {
         control: &dyn ControlCommands,
         clock: &dyn Clock,
         turns: &Arc<DeviceTurns>,
-        rings: &[QueueThread],
+        rings: &RingThreads,
         caps: &DeviceCapabilities,
         info: UblkDeviceInfo,
         disk: DiskShape,
         backend: Arc<BackendSlot>,
-    ) -> Result<(Self, StartReport)> {
+    ) -> Result<(Self, StartReport), Box<Unmade>> {
         ServedDevice::bring_up_on(
             Arc::new(KernelNodes),
             control,
@@ -103,15 +139,17 @@ impl ServedDevice {
     }
 
     /// [`ServedDevice::recover_on`] the kernel's nodes.
+    #[allow(clippy::too_many_arguments)]
     pub fn recover(
         control: &dyn ControlCommands,
         clock: &dyn Clock,
-        rings: &[QueueThread],
+        rings: &RingThreads,
         caps: &DeviceCapabilities,
         info: UblkDeviceInfo,
         disk: DiskShape,
         backend: Arc<BackendSlot>,
-    ) -> Result<(Self, RecoveryReport)> {
+        begin: impl FnOnce() -> Result<()>,
+    ) -> Result<(Self, RecoveryReport), Box<Unmade>> {
         ServedDevice::recover_on(
             Arc::new(KernelNodes),
             control,
@@ -121,25 +159,26 @@ impl ServedDevice {
             info,
             disk,
             backend,
+            begin,
         )
     }
 
     /// Brings an added device up: publishes its parameters, arms every queue on the ring
     /// threads that hold the fewest queues, then `START_DEV` (asked again after `ENOMEM`) under
-    /// a start's turn, and checks the node devtmpfs made. A failure after the arm takes the
-    /// device down again, every step run.
+    /// a start's turn, and checks the node devtmpfs made. A failure answers at once, with the
+    /// device where it was opened.
     #[allow(clippy::too_many_arguments)]
     pub fn bring_up_on(
         nodes: Arc<dyn DeviceNodes>,
         control: &dyn ControlCommands,
         clock: &dyn Clock,
         turns: &Arc<DeviceTurns>,
-        rings: &[QueueThread],
+        rings: &RingThreads,
         caps: &DeviceCapabilities,
         info: UblkDeviceInfo,
         disk: DiskShape,
         backend: Arc<BackendSlot>,
-    ) -> Result<(Self, StartReport)> {
+    ) -> Result<(Self, StartReport), Box<Unmade>> {
         disk.validate()?;
         caps.check_serves()?;
         let _start = turns.begin_start();
@@ -168,46 +207,52 @@ impl ServedDevice {
                 };
                 Ok((device, report))
             }
-            Err(error) => {
-                let _ = device.take_down_now(control, clock, || Ok(()));
-                Err(error)
-            }
+            Err(error) => Err(Box::new(Unmade {
+                error,
+                device: Some(device),
+            })),
         }
     }
 
-    /// Takes a started device back in this process by the recovery sequence; a failed
-    /// recovery leaves the device quiesced.
+    /// Takes a started device back in this process by the recovery sequence, `begin` run before
+    /// the first command of it. A failure answers the device where any of its queues was armed.
     #[allow(clippy::too_many_arguments)]
     pub fn recover_on(
         nodes: Arc<dyn DeviceNodes>,
         control: &dyn ControlCommands,
         clock: &dyn Clock,
-        rings: &[QueueThread],
+        rings: &RingThreads,
         caps: &DeviceCapabilities,
         info: UblkDeviceInfo,
         disk: DiskShape,
         backend: Arc<BackendSlot>,
-    ) -> Result<(Self, RecoveryReport)> {
+        begin: impl FnOnce() -> Result<()>,
+    ) -> Result<(Self, RecoveryReport), Box<Unmade>> {
         caps.check_serves()?;
-        let pid = std::process::id() as i32;
+        let recovery = Recovery {
+            dev_id: info.dev_id,
+            expected: disk.device,
+            pid: std::process::id() as i32,
+            quiesce: quiesce_wait(nodes.as_ref(), info.dev_id),
+        };
         // The driver refuses START_USER_RECOVERY while any process holds the character device
         // open, this server included: the device opens once the recovery started, before it
         // ends, as the kernel's own server does.
         let mut recovered: Option<ServedDevice> = None;
         let arm = || -> Result<()> {
-            let mut device = ServedDevice::open(nodes, info, disk, backend)?;
-            device.arm(rings, false)?;
-            recovered = Some(device);
-            Ok(())
+            let device = recovered.insert(ServedDevice::open(nodes, info, disk, backend)?);
+            device.arm(rings, false)
         };
-        let report = recover_device(control, clock, info.dev_id, disk.device, pid, arm)?;
-        let Some(device) = recovered else {
-            return SettingsSnafu {
+        let report = recover_device(control, clock, recovery, begin, arm);
+        match (report, recovered) {
+            (Ok(report), Some(device)) => Ok((device, report)),
+            (Err(error), device) => Err(Box::new(Unmade { error, device })),
+            (Ok(_), None) => Err(SettingsSnafu {
                 reason: "a recovery answered with no device armed",
             }
-            .fail();
-        };
-        Ok((device, report))
+            .build()
+            .into()),
+        }
     }
 
     fn open(
@@ -236,15 +281,9 @@ impl ServedDevice {
         })
     }
 
-    fn arm(&mut self, rings: &[QueueThread], clear_admin: bool) -> Result<()> {
+    fn arm(&mut self, rings: &RingThreads, clear_admin: bool) -> Result<()> {
         for q_id in 0..self.disk.device.queues {
-            let ring = QueueThread::least_loaded(rings).ok_or_else(|| {
-                SettingsSnafu {
-                    reason: "no ring thread",
-                }
-                .build()
-            })?;
-            let handle = ring.serve(QueueSpec {
+            let handle = rings.serve(QueueSpec {
                 device: Arc::clone(&self.char_device),
                 dev_id: self.info.dev_id,
                 q_id,
@@ -293,7 +332,12 @@ impl ServedDevice {
 
     /// Whether a queue failed or a read panicked.
     pub fn failed(&self) -> bool {
-        self.health.failed()
+        self.failure().is_some()
+    }
+
+    /// Why the device failed; none while it serves.
+    pub fn failure(&self) -> Option<&str> {
+        self.health.reason()
     }
 
     /// Whether a queue has held one request for `stall` or longer: the device is stuck.
@@ -332,29 +376,19 @@ impl ServedDevice {
         Ok(())
     }
 
-    /// Takes the device down on a stop's turn: `remove_record` first, then the stop while every
-    /// queue still serves, the queues joined, the delete; every step runs. Answers each step's
-    /// time, the turn's wait among them.
+    /// Takes the device down on a stop's turn: the stop while every queue still serves, the
+    /// queues joined, `stopped` (which closes what else has the device open here), the delete;
+    /// every step runs. Answers each step's time, the turn's wait among them.
     pub fn take_down(
         self,
         control: &dyn ControlCommands,
         clock: &dyn Clock,
         turns: &Arc<DeviceTurns>,
-        remove_record: impl FnOnce() -> Result<()>,
+        stopped: impl FnOnce(),
     ) -> Result<TeardownReport> {
         let asked = clock.now();
         let _turn = turns.stop_turn(TURN_WAIT);
         let turn = clock.now().saturating_duration_since(asked);
-        self.take_down_now(control, clock, remove_record)
-            .map(|report| TeardownReport { turn, ..report })
-    }
-
-    fn take_down_now(
-        self,
-        control: &dyn ControlCommands,
-        clock: &dyn Clock,
-        remove_record: impl FnOnce() -> Result<()>,
-    ) -> Result<TeardownReport> {
         let ServedDevice {
             info,
             char_device,
@@ -362,15 +396,16 @@ impl ServedDevice {
             ..
         } = self;
         let join = move || {
+            let deadline = Instant::now() + QUEUE_JOIN_WAIT;
             for queue in &queues {
                 // A queue that does not end in its wait leaves its ring thread holding the
                 // character device; the delete then waits for it.
-                let _ = queue.join(QUEUE_JOIN_WAIT);
+                let _ = queue.join(deadline.saturating_duration_since(Instant::now()));
             }
             drop(char_device);
-            Ok(())
+            stopped();
         };
-        teardown(control, clock, info.dev_id, remove_record, join)
+        teardown(control, clock, info.dev_id, join).map(|report| TeardownReport { turn, ..report })
     }
 }
 

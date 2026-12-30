@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use super::*;
 use crate::lifecycle::{
-    Clock, add_device, delete_unstarted, recover_device, start_device, teardown,
+    Clock, Recovery, add_device, delete_device, recover_device, start_device, teardown,
 };
 use crate::mark::DeviceMark;
 use crate::shape::{DeviceShape, DiskShape};
@@ -241,9 +241,9 @@ fn a_device_goes_round_add_params_start_stop_delete_as_the_driver_takes_it() {
     client.update_size(0, 4096).unwrap();
     assert_eq!(client.params(0).unwrap().basic.dev_sectors, 4096);
 
-    teardown(&client, &clock(), 0, || Ok(()), || Ok(())).unwrap();
+    teardown(&client, &clock(), 0, || ()).unwrap();
     assert_eq!(client.call_state(0), None);
-    delete_unstarted(&client, 1, || Ok(())).unwrap();
+    delete_device(&client, 1).unwrap();
     let ops = client.call_ops();
     assert_eq!(
         ops[ops.len() - 3..],
@@ -302,21 +302,30 @@ fn a_new_process_takes_a_quiesced_device_back_by_recovery() {
         .refuse
         .push((UBLK_U_CMD_START_USER_RECOVERY, EBUSY));
     let mut armed = false;
-    let report = recover_device(&client, &clock(), info.dev_id, disk.device, 200, || {
+    let recovery = Recovery {
+        dev_id: info.dev_id,
+        expected: disk.device,
+        pid: 200,
+        quiesce: Duration::from_secs(40),
+    };
+    let arm = || {
         armed = true;
         Ok(())
-    })
-    .unwrap();
+    };
+    let report = recover_device(&client, &clock(), recovery, || Ok(()), arm).unwrap();
     assert!(armed);
     assert_eq!(report.busy_retries, 1);
     assert_eq!(client.call_state(info.dev_id), Some((UBLK_S_DEV_LIVE, 200)));
     // Another shape cannot take it.
     client.call.quiesce(info.dev_id);
-    let other = DeviceShape {
-        queues: 3,
-        ..disk.device
+    let other = Recovery {
+        expected: DeviceShape {
+            queues: 3,
+            ..disk.device
+        },
+        ..recovery
     };
-    assert!(recover_device(&client, &clock(), info.dev_id, other, 300, || Ok(())).is_err());
+    assert!(recover_device(&client, &clock(), other, || Ok(()), || Ok(())).is_err());
     assert_eq!(
         client.call_state(info.dev_id).map(|s| s.0),
         Some(UBLK_S_DEV_QUIESCED)
@@ -493,7 +502,7 @@ fn the_control_thread_carries_each_command_and_its_answer() {
         assert_eq!(caller.join().unwrap(), 4242);
     }
     assert_eq!(thread.info(99), Err(ENODEV));
-    teardown(thread.as_ref(), &clock(), info.dev_id, || Ok(()), || Ok(())).unwrap();
+    teardown(thread.as_ref(), &clock(), info.dev_id, || ()).unwrap();
     assert_eq!(driver.state(info.dev_id), None);
 }
 

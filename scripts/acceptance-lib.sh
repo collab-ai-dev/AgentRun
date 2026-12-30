@@ -1851,53 +1851,39 @@ acc_close_backings() {
   acc_note "the remote process at ${run_dir} closed its backings${out:+: ${out//$'\n'/ }}"
   (( ${#start[@]} > 0 )) && system_dir="$(acc_toml_get "${start[3]}" node system_dir "")"
   [[ -n "${system_dir}" ]] || return 0
-  left="$(acc_recorded_devices "${system_dir}")"
+  left="$(acc_recorded_devices "${system_dir}" "${run_dir}")"
   if [[ -n "${left}" ]]; then
     acc_fail "the remote process at ${run_dir} closed its backings and left devices: ${left//$'\n'/; }"
     return 1
   fi
 }
 
-# acc_recorded_devices <system-dir>: the ublk devices of this host that the records of a node's
-# system directory name, as "<number> <record>".
+# acc_recorded_devices <system-dir> <run-dir>: the ublk devices of this host that the records of
+# a node name, as "<number> <record>": those added ahead of demand, in its system directory, and
+# the started ones, in its run directory.
 acc_recorded_devices() {
-  python3 -I - "$1" "${ACC_DEV_DIR:-/dev}" <<'PY'
+  python3 -I - "$1" "$2" "${ACC_DEV_DIR:-/dev}" <<'PY'
 import json, os, sys
 
-system, devices = sys.argv[1:3]
-
-
-def numbers(value):
-    """The device numbers anywhere in a record."""
-    if isinstance(value, dict):
-        for key, inner in value.items():
-            if key == "device_id" and isinstance(inner, int):
-                yield inner
-            else:
-                yield from numbers(inner)
-    elif isinstance(value, list):
-        for inner in value:
-            yield from numbers(inner)
-
+system, run, devices = sys.argv[1:4]
 
 found = []
-for name in ("device-stock", "started-disks"):
-    path = os.path.join(system, name)
+for top, name in ((system, "device-stock"), (run, "started-disks")):
+    path = os.path.join(top, name)
     for record in os.listdir(path) if os.path.isdir(path) else []:
         if record.isdigit():
             found.append((int(record), os.path.join(name, record)))
-for name in ("memory-backings", "root-backings"):
-    for parent, _, files in os.walk(os.path.join(system, name)):
-        for record in ("device.json", "worker.lowers.json"):
-            if record not in files:
-                continue
-            path = os.path.join(parent, record)
-            try:
-                with open(path) as handle:
-                    named = set(numbers(json.load(handle)))
-            except (OSError, ValueError):
-                continue
-            found.extend((number, os.path.relpath(path, system)) for number in named)
+for parent, _, files in os.walk(os.path.join(run, "shared")):
+    if "device.json" not in files:
+        continue
+    path = os.path.join(parent, "device.json")
+    try:
+        with open(path) as handle:
+            number = json.load(handle)["device_id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        continue
+    if isinstance(number, int):
+        found.append((number, os.path.relpath(path, run)))
 for number, record in sorted(found):
     if os.path.exists(os.path.join(devices, f"ublkc{number}")):
         print(number, record)

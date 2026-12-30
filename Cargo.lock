@@ -1533,6 +1533,7 @@ dependencies = [
  "agentrun-ublk-sys",
  "agentrun-uffd-sys",
  "ahash",
+ "arc-swap",
  "bytes",
  "ed25519-dalek",
  "hex",
@@ -1541,6 +1542,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "parking_lot",
+ "proptest",
  "prost",
  "rustix",
  "rustls",
@@ -1799,6 +1801,7 @@ dependencies = [
 name = "agentrun-ublk"
 version = "0.1.0"
 dependencies = [
+ "agentrun-block-sys",
  "agentrun-capability",
  "agentrun-error",
  "agentrun-layer-codec",

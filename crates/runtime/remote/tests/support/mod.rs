@@ -21,7 +21,7 @@ use agentrun_remote::channel::server::ChannelSettings;
 use agentrun_remote::process::{ProcessParts, RemoteProcess, bind_socket};
 use agentrun_remote::records::RecordVersion;
 use agentrun_remote::records::backing::{
-    DeviceRecord, DeviceShapeRecord, MemoryBackingSpec, MemoryDeviceSpec, Playback,
+    BackingDevices, DeviceRecord, DeviceShapeRecord, MemoryBackingSpec, MemoryDeviceSpec, Playback,
     RootfsBackingSpec,
 };
 use agentrun_remote::service::ServiceParts;
@@ -84,21 +84,26 @@ impl FileDriver {
     }
 
     fn open(&self, ctx: OpenContext) -> Result<Box<dyn ServedBacking>> {
-        let device_id = match &ctx.resume {
-            Some(record) => {
+        // A device's name here is its ID.
+        let resumed = ctx.resume.as_ref().map(|devices| {
+            let name = devices.device.as_ref().unwrap();
+            name.parse::<u32>().unwrap()
+        });
+        let device_id = match resumed {
+            Some(device) => {
                 let (open, wake) = &*self.gate;
                 let mut open = open.lock();
                 while !*open {
                     wake.wait(&mut open);
                 }
                 drop(open);
-                if self.lost.lock().contains(&record.device_id) {
+                if self.lost.lock().contains(&device) {
                     return Err(RemoteError::refused(
-                        format!("device {} cannot be taken back", record.device_id),
+                        format!("device {device} cannot be taken back"),
                         false,
                     ));
                 }
-                record.device_id
+                device
             }
             None => self.next.fetch_add(1, Ordering::Relaxed),
         };
@@ -106,10 +111,7 @@ impl FileDriver {
         if ctx.resume.is_none() {
             std::fs::write(&path, format!("the bytes of device {device_id}")).unwrap();
         }
-        self.log
-            .lock()
-            .opened
-            .push((ctx.backing, ctx.resume.as_ref().map(|r| r.device_id)));
+        self.log.lock().opened.push((ctx.backing, resumed));
         Ok(Box::new(FileDevice {
             record: DeviceRecord {
                 version: RecordVersion::CURRENT,
@@ -121,6 +123,7 @@ impl FileDriver {
                 },
                 size: 1 << 30,
                 mark: 1,
+                disk_sequence: u64::from(device_id) + 1,
             },
             path,
             log: Arc::clone(&self.log),
@@ -186,6 +189,13 @@ impl ServedBacking for FileDevice {
 
     fn flush_reads(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn devices(&self) -> BackingDevices {
+        BackingDevices {
+            device: Some(self.record.device_id.to_string()),
+            ..BackingDevices::default()
+        }
     }
 
     fn close(self: Box<Self>) -> Result<()> {
@@ -336,7 +346,6 @@ pub fn memory_spec(system: &Path, execution: u64, incarnation: &str) -> MemoryBa
             queues: 4,
             queue_depth: 64,
             max_io_bytes: 256 << 10,
-            resume: None,
             part: None,
             base: None,
         }),

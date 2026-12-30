@@ -19,10 +19,11 @@
 //! - A first open whose shared device another open founds now is answered so by the driver: it
 //!   lets its place and its records go, waits for that founding's end holding no thread (at most
 //!   20 s), and opens again, joining the device by then standing.
-//! - At a start, every backing with records is reopened: memory backings first, then root
-//!   backings. A device that cannot be taken back ends its backing. A record that cannot be read
-//!   stays; a directory that holds a specification and no device record is removed. A root
-//!   backing's lower images are taken back by the device records `worker.lowers.json` keeps.
+//! - At a start every backing with records is given the devices again that its records name
+//!   (`devices.json`): memory backings first, then root backings. It waits for none of them: the
+//!   driver takes the devices back meanwhile, and one that cannot be taken back ends its
+//!   backings, whenever that is known. A record that cannot be read stays; a directory that holds
+//!   a specification and names no device is removed.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
@@ -46,22 +47,22 @@ use crate::driver::shared::{FOUNDING_WAIT, FoundingWait};
 use crate::error::{IoSnafu, RemoteError, Result, TaskSnafu};
 use crate::metrics::METRICS;
 use crate::records::backing::{
-    DeviceRecord, LowerDeviceRecords, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER,
+    BackingDevices, DEVICES, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER,
     MEMORY_PROGRESS, MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PART_DESCRIPTOR,
-    PresentedMemoryDevice, Progress, ROOT_BACKING, ROOT_ERROR, ROOT_LOWERS, ROOT_OWNER,
-    ROOT_PROGRESS, ROOT_SPEC, RootfsBacking, RootfsBackingOwner, RootfsBackingSpec, TakeOver,
+    PresentedMemoryDevice, Progress, ROOT_BACKING, ROOT_ERROR, ROOT_OWNER, ROOT_PROGRESS,
+    ROOT_SPEC, RootfsBacking, RootfsBackingOwner, RootfsBackingSpec, TakeOver,
 };
 use crate::records::{self, Loaded, RecordDir, RecordVersion, RecordWaker, RecordWakes};
 
 /// How long a close waits for a backing's tasks before it abandons them.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
+/// The end of a backing that was closed.
+const CLOSED: &str = "closed";
+
 /// How long a close waits for an open or a close of its backing in progress: a close's own
 /// waits, for its writer and for its device.
 pub const BUSY_WAIT: Duration = Duration::from_secs(20);
-
-/// A backing's device record.
-pub const DEVICE_RECORD: &str = "device.json";
 
 /// What the table needs of its process.
 #[derive(Clone, Debug)]
@@ -85,6 +86,9 @@ struct Entry {
     liveness: Arc<Liveness>,
     waker: RecordWaker,
     writer: Option<tokio::task::JoinHandle<()>>,
+    /// Of a backing that a gone process opened: what writes its end into its records. No
+    /// connection of the control process hears of it.
+    ending: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Entry {
@@ -94,6 +98,14 @@ impl Entry {
         self.liveness.end();
         if let Some(writer) = self.writer.take() {
             let _ = tokio::time::timeout(CLOSE_WAIT, writer).await;
+        }
+    }
+
+    /// Waits for the last word of its end, where that is written: nothing writes into the
+    /// records' directory after this.
+    async fn end_ending(&mut self) {
+        if let Some(ending) = self.ending.take() {
+            let _ = tokio::time::timeout(CLOSE_WAIT, ending).await;
         }
     }
 }
@@ -126,9 +138,9 @@ pub struct Opened {
 /// What a start's reopening came to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recovered {
-    /// Backings served again.
+    /// Backings that have their devices again.
     pub reopened: Vec<BackingKey>,
-    /// Backings whose device could not be taken back: ended.
+    /// Backings whose device is gone or is not taken back: ended.
     pub ended: Vec<BackingKey>,
     /// Directories removed: a specification with no device behind it.
     pub removed: Vec<BackingKey>,
@@ -455,10 +467,8 @@ impl Backings {
                 "the listener is not directly inside the state directory",
             ));
         }
-        if spec.take_over.is_some() || spec.device.as_ref().is_some_and(|d| d.resume.is_some()) {
-            return Err(invalid(
-                "a first open carries no takeover and no device to resume",
-            ));
+        if spec.take_over.is_some() {
+            return Err(invalid("a first open carries no takeover"));
         }
         spec.version = RecordVersion::CURRENT;
         spec.read_admission = self.settings.read_admission.clone();
@@ -485,7 +495,6 @@ impl Backings {
                                 liveness,
                                 events,
                                 resume: None,
-                                lowers: Vec::new(),
                                 place: place.clone(),
                             },
                         )?;
@@ -611,7 +620,6 @@ impl Backings {
                                 liveness,
                                 events,
                                 resume: None,
-                                lowers: Vec::new(),
                                 place: place.clone(),
                             },
                         )?;
@@ -708,7 +716,7 @@ impl Backings {
         served: &dyn ServedBacking,
     ) -> Result<MemoryBackingOwner> {
         if let Some(device) = served.device() {
-            records.write(DEVICE_RECORD, &device.record)?;
+            records.write(DEVICES, &served.devices())?;
             if let (Some(part), Some(map)) = (
                 spec.device.as_ref().and_then(|d| d.part.as_ref()),
                 device.part_map.as_deref(),
@@ -758,18 +766,8 @@ impl Backings {
         let device = served
             .device()
             .ok_or_else(|| RemoteError::refused("a root backing presents no device", true))?;
-        records.write(DEVICE_RECORD, &device.record)?;
-        // Each lower image's device, which a replacement joins or takes back.
+        records.write(DEVICES, &served.devices())?;
         let lowers = served.lowers();
-        if !lowers.is_empty() {
-            records.write(
-                ROOT_LOWERS,
-                &LowerDeviceRecords {
-                    version: RecordVersion::CURRENT,
-                    devices: served.lower_records(),
-                },
-            )?;
-        }
         let owner = RootfsBackingOwner {
             version: RecordVersion::CURRENT,
             backing: id,
@@ -828,6 +826,7 @@ impl Backings {
                 liveness,
                 waker,
                 writer: Some(writer),
+                ending: None,
             },
         );
         opened
@@ -864,8 +863,9 @@ impl Backings {
             return Ok(());
         };
         let begun = tokio::time::Instant::now();
-        entry.events.end("closed");
+        entry.events.end(CLOSED);
         entry.end_writer().await;
+        entry.end_ending().await;
         let writer = begun.elapsed();
         let served = entry.served.lock().take();
         if let Some(served) = served {
@@ -1004,9 +1004,18 @@ impl Backings {
         dirs
     }
 
-    /// Reopens every backing an earlier process left: memory backings, then root backings.
+    /// Gives every backing that an earlier process left its devices again: memory backings, then
+    /// root backings. Answers before the devices are taken back.
     pub async fn recover(self: &Arc<Self>) -> Recovered {
+        let driver = Arc::clone(&self.driver);
+        if tokio::task::spawn_blocking(move || driver.begin_reopen())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the look for a gone process's devices panicked");
+        }
         let mut recovered = Recovered::default();
+        let mut members_unknown = false;
         for kind in [BackingKind::Memory, BackingKind::Rootfs] {
             for (key, dir) in self.record_dirs(kind) {
                 if self.entries.lock().contains_key(&key) {
@@ -1021,27 +1030,37 @@ impl Backings {
                         .map(|placed| placed.value)
                 };
                 match found {
-                    Ok(Reopen::Served(mut entry, progress)) => {
+                    Ok(Reopen::Served(served)) => {
+                        let (mut entry, progress, ending) = *served;
                         let liveness = Arc::clone(&entry.liveness);
                         entry.writer = Some(tokio::spawn(
                             liveness.write_loop(progress, self.settings.liveness_interval),
                         ));
+                        entry.ending =
+                            Some(tokio::spawn(ending.write_at_end(entry.events.subscribe())));
                         self.entries.lock().insert(key.clone(), entry);
                         recovered.reopened.push(key);
                     }
                     Ok(Reopen::Ended(reason)) => {
-                        tracing::warn!(%key, %reason, "a backing could not be taken back; it ended");
+                        tracing::warn!(%key, %reason, "a backing does not get its devices again; it ended");
                         recovered.ended.push(key);
                     }
                     Ok(Reopen::Removed) => recovered.removed.push(key),
                     Ok(Reopen::Left) => recovered.left.push(dir),
+                    Ok(Reopen::Unread) => {
+                        tracing::warn!(%key, "a backing's records cannot be read; the devices of the last process that nobody uses stay");
+                        members_unknown = true;
+                        recovered.left.push(dir);
+                    }
                     Err(error) => {
                         tracing::warn!(%key, %error, "a backing's reopening panicked");
+                        members_unknown = true;
                         recovered.left.push(dir);
                     }
                 }
             }
         }
+        self.driver.end_reopen(members_unknown);
         recovered
     }
 
@@ -1055,27 +1074,25 @@ impl Backings {
     fn reopen_memory(&self, dir: &Path, place: &OpenPlace) -> Reopen {
         let mut spec = match records::load::<MemoryBackingSpec>(&dir.join(MEMORY_SPEC)) {
             Loaded::Record(spec) => spec,
-            Loaded::Absent | Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::Absent => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Unread,
         };
-        let Some(owner) = records::load::<MemoryBackingOwner>(&dir.join(MEMORY_OWNER)).record()
-        else {
-            return remove(dir);
+        let owner = match records::load::<MemoryBackingOwner>(&dir.join(MEMORY_OWNER)) {
+            Loaded::Record(owner) => owner,
+            Loaded::Absent => return remove(dir),
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Unread,
         };
         if owner.ended {
             return Reopen::Left;
         }
-        let device = match records::load::<DeviceRecord>(&dir.join(DEVICE_RECORD)) {
-            Loaded::Record(device) => Some(device),
+        let devices = match records::load::<BackingDevices>(&dir.join(DEVICES)) {
+            Loaded::Record(devices) => Some(devices),
             Loaded::Absent => None,
-            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Unread,
         };
-        match (&spec.device, &device) {
+        match (&spec.device, &devices) {
             (Some(_), None) => return remove(dir),
-            (Some(_), Some(device)) => {
-                if let Some(d) = spec.device.as_mut() {
-                    d.resume = Some(device.device_id);
-                }
-            }
+            (Some(_), Some(_)) => {}
             (None, _) => {
                 let Some(armed) = records::load::<crate::records::backing::ArmedPagerReceipt>(
                     &dir.join(MEMORY_ARMED),
@@ -1101,8 +1118,7 @@ impl Backings {
                 records: records.clone(),
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
-                resume: device,
-                lowers: Vec::new(),
+                resume: devices,
                 place: place.clone(),
             },
         );
@@ -1110,14 +1126,7 @@ impl Backings {
             Ok(served) => served,
             Err(error) => {
                 let reason = crate::error::chain_text(&error);
-                let _ = records::store_bytes(&dir.join(MEMORY_ERROR), reason.as_bytes());
-                let _ = records.write(
-                    MEMORY_OWNER,
-                    &MemoryBackingOwner {
-                        ended: true,
-                        ..owner
-                    },
-                );
+                Ending::Memory { records, owner }.write(&reason);
                 return Reopen::Ended(reason);
             }
         };
@@ -1130,52 +1139,45 @@ impl Backings {
             let _ = served.close();
             return Reopen::Ended(error.to_string());
         }
-        Reopen::Served(
+        Reopen::Served(Box::new((
             Entry {
                 id,
-                incarnation: owner.incarnation,
+                incarnation: owner.incarnation.clone(),
                 served: Arc::new(Mutex::new(Some(served))),
                 events,
                 liveness,
                 waker,
                 writer: None,
+                ending: None,
             },
             progress,
-        )
+            Ending::Memory { records, owner },
+        )))
     }
 
     fn reopen_root(&self, dir: &Path, place: &OpenPlace) -> Reopen {
         let spec = match records::load::<RootfsBackingSpec>(&dir.join(ROOT_SPEC)) {
             Loaded::Record(spec) => spec,
-            Loaded::Absent | Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::Absent => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Unread,
         };
         let owner_name = spec.owner_path.file_name().map_or_else(
             || ROOT_OWNER.to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        let device = match records::load::<DeviceRecord>(&dir.join(DEVICE_RECORD)) {
-            Loaded::Record(device) => device,
+        let devices = match records::load::<BackingDevices>(&dir.join(DEVICES)) {
+            Loaded::Record(devices) => devices,
             Loaded::Absent => return remove(dir),
-            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Unread,
         };
         let owner = match records::load::<RootfsBackingOwner>(&dir.join(&owner_name)) {
             Loaded::Record(owner) => owner,
             Loaded::Absent => return remove(dir),
-            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Unread,
         };
         if owner.ended {
             return Reopen::Left;
         }
-        // Each lower image's device, which the replacement joins or takes back.
-        let lowers = if spec.lowers.is_empty() {
-            Vec::new()
-        } else {
-            match records::load::<LowerDeviceRecords>(&dir.join(ROOT_LOWERS)) {
-                Loaded::Record(lowers) => lowers.devices,
-                Loaded::Absent => Vec::new(),
-                Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
-            }
-        };
         let progress = dir.join(ROOT_PROGRESS);
         let (records, liveness, events, waker) = self.reopen_parts(dir, &progress);
         let id = owner.backing;
@@ -1187,8 +1189,7 @@ impl Backings {
                 records: records.clone(),
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
-                resume: Some(device),
-                lowers,
+                resume: Some(devices),
                 place: place.clone(),
             },
         );
@@ -1196,14 +1197,12 @@ impl Backings {
             Ok(served) => served,
             Err(error) => {
                 let reason = crate::error::chain_text(&error);
-                let _ = records::store_bytes(&dir.join(ROOT_ERROR), reason.as_bytes());
-                let _ = records.write(
-                    &owner_name,
-                    &RootfsBackingOwner {
-                        ended: true,
-                        ..owner
-                    },
-                );
+                let ending = Ending::Root {
+                    records,
+                    owner_name,
+                    owner,
+                };
+                ending.write(&reason);
                 return Reopen::Ended(reason);
             }
         };
@@ -1229,18 +1228,24 @@ impl Backings {
             let _ = served.close();
             return Reopen::Ended(error.to_string());
         }
-        Reopen::Served(
+        Reopen::Served(Box::new((
             Entry {
                 id,
-                incarnation: owner.incarnation,
+                incarnation: owner.incarnation.clone(),
                 served: Arc::new(Mutex::new(Some(served))),
                 events,
                 liveness,
                 waker,
                 writer: None,
+                ending: None,
             },
             progress,
-        )
+            Ending::Root {
+                records,
+                owner_name,
+                owner,
+            },
+        )))
     }
 
     fn reopen_parts(
@@ -1261,19 +1266,32 @@ impl Backings {
         )
     }
 
-    /// The process stops: every backing stops serving and leaves its devices for the next
-    /// process. Its records stay.
-    pub async fn leave_all(&self) {
+    /// The process stops: every backing stops serving, all at once, and their devices are left
+    /// for the next process. The records stay.
+    pub async fn leave_all(self: &Arc<Self>) {
+        self.driver.stopping();
         let entries: Vec<(BackingKey, Entry)> = self.entries.lock().drain().collect();
+        let mut leaving = tokio::task::JoinSet::new();
         for (key, mut entry) in entries {
-            entry.end_writer().await;
-            let served = entry.served.lock().take();
-            if let Some(served) = served {
-                let leaving = self.on_block_file(move |_| served.leave());
-                if tokio::time::timeout(CLOSE_WAIT, leaving).await.is_err() {
-                    tracing::warn!(%key, "a backing did not leave in 10 s");
+            leaving.spawn(async move {
+                if let Some(ending) = entry.ending.take() {
+                    ending.abort();
                 }
-            }
+                entry.end_writer().await;
+                // Nothing here waits for a device: the driver leaves them all at the end.
+                match entry.served.lock().take() {
+                    Some(served) => served.leave(),
+                    None => tracing::debug!(%key, "a backing was closed as the process stops"),
+                }
+            });
+        }
+        while leaving.join_next().await.is_some() {}
+        let driver = Arc::clone(&self.driver);
+        if tokio::task::spawn_blocking(move || driver.leave_devices())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the devices were not left for the next process");
         }
     }
 
@@ -1292,10 +1310,70 @@ impl Backings {
 }
 
 enum Reopen {
-    Served(Entry, PathBuf),
+    /// It has its devices, its liveness record is this one, and its end is written so.
+    Served(Box<(Entry, PathBuf, Ending)>),
     Ended(String),
     Removed,
+    /// It ended before.
     Left,
+    /// Its records do not tell which devices it uses.
+    Unread,
+}
+
+/// How the end of a backing that a gone process opened is written: its reason, then its owner's
+/// record.
+#[derive(Debug)]
+enum Ending {
+    Memory {
+        records: RecordDir,
+        owner: MemoryBackingOwner,
+    },
+    Root {
+        records: RecordDir,
+        owner_name: String,
+        owner: RootfsBackingOwner,
+    },
+}
+
+impl Ending {
+    fn write(self, reason: &str) {
+        let written = match self {
+            Ending::Memory { records, owner } => {
+                let owner = MemoryBackingOwner {
+                    ended: true,
+                    ..owner
+                };
+                records::store_bytes(&records.path(MEMORY_ERROR), reason.as_bytes())
+                    .and(records.write(MEMORY_OWNER, &owner))
+            }
+            Ending::Root {
+                records,
+                owner_name,
+                owner,
+            } => {
+                let owner = RootfsBackingOwner {
+                    ended: true,
+                    ..owner
+                };
+                records::store_bytes(&records.path(ROOT_ERROR), reason.as_bytes())
+                    .and(records.write(&owner_name, &owner))
+            }
+        };
+        if let Err(error) = written {
+            tracing::warn!(%error, reason, "a backing's end was not recorded");
+        }
+    }
+
+    /// Writes it once the backing ends for another reason than its close.
+    async fn write_at_end(self, mut ended: watch::Receiver<Option<String>>) {
+        let reason = match ended.wait_for(Option::is_some).await {
+            Ok(ended) => ended.clone().filter(|reason| reason != CLOSED),
+            Err(_) => None,
+        };
+        if let Some(reason) = reason {
+            let _ = tokio::task::spawn_blocking(move || self.write(&reason)).await;
+        }
+    }
 }
 
 fn remove(dir: &Path) -> Reopen {

@@ -50,7 +50,7 @@ async fn an_open_writes_its_records_before_it_answers() {
         "pager.spec.json",
         "pager.owner.json",
         "pager.device.json",
-        "device.json",
+        "devices.json",
     ] {
         assert!(records_dir.join(name).exists(), "{name} was not written");
     }
@@ -373,6 +373,7 @@ async fn a_process_that_leaves_keeps_its_records_for_the_next() {
         .await
         .unwrap();
     first.leave_all().await;
+    assert!(driver.log.lock().stopping && driver.log.lock().devices_left);
     assert_eq!(driver.log.lock().left.len(), 2);
     assert!(
         driver.log.lock().closed.is_empty(),
@@ -387,6 +388,8 @@ async fn a_process_that_leaves_keeps_its_records_for_the_next() {
         BackingKind::Memory,
         "memory first"
     );
+    // The devices are looked for before the first backing, and nothing goes before the last.
+    assert_eq!(driver.log.lock().reopenings, [None, Some(false)]);
     let resumed: Vec<Option<u32>> = driver
         .log
         .lock()
@@ -437,12 +440,12 @@ async fn a_restart_ends_what_it_cannot_take_back_and_removes_what_has_no_device(
         .unwrap();
     first.leave_all().await;
     let lost_dir = first.paths().dir(&key(BackingKind::Rootfs, 8));
-    let lost: crate::records::backing::DeviceRecord = records::load(&lost_dir.join("device.json"))
+    let lost = records::load::<RootfsBackingOwner>(&lost_dir.join("owner.json"))
         .record()
         .unwrap();
     driver.lock_lost(lost.device_id);
     let orphan = first.paths().dir(&key(BackingKind::Rootfs, 9));
-    std::fs::remove_file(orphan.join("device.json")).unwrap();
+    std::fs::remove_file(orphan.join("devices.json")).unwrap();
     let unreadable = first.paths().dir(&key(BackingKind::Rootfs, 10));
     std::fs::create_dir_all(&unreadable).unwrap();
     std::fs::write(unreadable.join("worker.spec.json"), b"{broken").unwrap();
@@ -452,6 +455,8 @@ async fn a_restart_ends_what_it_cannot_take_back_and_removes_what_has_no_device(
     assert_eq!(recovered.ended, vec![key(BackingKind::Rootfs, 8)]);
     assert_eq!(recovered.removed, vec![key(BackingKind::Rootfs, 9)]);
     assert_eq!(recovered.left, vec![unreadable.clone()]);
+    // Which devices the unreadable one uses is not known.
+    assert_eq!(driver.log.lock().reopenings.last(), Some(&Some(true)));
     assert!(lost_dir.join("worker.error").exists());
     let owner = records::load::<RootfsBackingOwner>(&lost_dir.join("owner.json"))
         .record()
@@ -492,7 +497,6 @@ fn a_part_device_s_descriptor_names_its_part_over_the_base_and_holds_its_map() {
         queues: 1,
         queue_depth: 64,
         max_io_bytes: 256 << 10,
-        resume: None,
         part: Some(part.clone()),
         base: Some("/vm/memory.image".into()),
     });
@@ -531,7 +535,7 @@ fn a_part_device_s_descriptor_names_its_part_over_the_base_and_holds_its_map() {
 }
 
 #[tokio::test]
-async fn a_root_backing_keeps_its_image_devices_records_and_a_replacement_takes_them_back() {
+async fn a_root_backing_records_its_image_devices_and_a_new_process_gives_it_the_same() {
     let dir = tempfile::tempdir().unwrap();
     let driver = FakeDriver::new(&dir.path().join("dev"));
     let first = table(dir.path(), Arc::clone(&driver), 1);
@@ -548,20 +552,23 @@ async fn a_root_backing_keeps_its_image_devices_records_and_a_replacement_takes_
         .await
         .unwrap();
     let records_dir = first.paths().dir(&key(BackingKind::Rootfs, 6));
-    let kept = records::load::<crate::records::backing::LowerDeviceRecords>(
-        &records_dir.join(crate::records::backing::ROOT_LOWERS),
+    let kept = records::load::<crate::records::backing::BackingDevices>(
+        &records_dir.join(crate::records::backing::DEVICES),
     )
     .record()
     .unwrap();
     let owner = records::load::<RootfsBackingOwner>(&records_dir.join("owner.json"))
         .record()
         .unwrap();
-    let ids: Vec<u32> = kept.devices.iter().map(|device| device.device_id).collect();
-    assert_eq!(
-        ids, owner.lower_devices,
-        "one record for each image, in order"
-    );
+    let ids = owner.lower_devices.clone();
     assert_eq!(ids.len(), 2);
+    assert_eq!(
+        kept.images,
+        ids.iter()
+            .map(|id| format!("device-{id}"))
+            .collect::<Vec<_>>(),
+        "one device for each image, in order"
+    );
     assert_eq!(
         owner.lower_bases,
         ids.iter()
@@ -576,20 +583,7 @@ async fn a_root_backing_keeps_its_image_devices_records_and_a_replacement_takes_
     assert_eq!(recovered.reopened.len(), 1, "{recovered:?}");
     let resumed = driver.log.lock().lowers_resumed.clone();
     assert_eq!(resumed.len(), 1);
-    assert_eq!(resumed[0].1, ids, "each image is taken back by its record");
-
-    // A root backing of no image keeps no such record.
-    second
-        .open_rootfs(&serde_json::to_vec(&root_spec(dir.path(), 7, "inc-1")).unwrap())
-        .await
-        .unwrap();
-    assert!(
-        !second
-            .paths()
-            .dir(&key(BackingKind::Rootfs, 7))
-            .join(crate::records::backing::ROOT_LOWERS)
-            .exists()
-    );
+    assert_eq!(resumed[0].1, ids, "each image has its own device again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -656,4 +650,60 @@ async fn an_open_makes_its_records_directory_and_clears_one_an_earlier_open_left
     assert!(crate::metrics::METRICS.backing_opens_total.value() > opens);
     // The thread that opened it is kept for the next job.
     assert!(backings.block_file_pool().threads() >= 1);
+}
+
+#[tokio::test]
+async fn a_reopened_backing_that_ends_later_is_recorded_ended_and_one_that_is_closed_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let first = table(dir.path(), Arc::clone(&driver), 1);
+    let mut dirs = Vec::new();
+    for execution in [1, 2] {
+        let spec = root_spec(dir.path(), execution, "inc-1");
+        first
+            .open_rootfs(&serde_json::to_vec(&spec).unwrap())
+            .await
+            .unwrap();
+        let spec = memory_spec(dir.path(), execution, "inc-1");
+        first
+            .open_memory(&serde_json::to_vec(&spec).unwrap())
+            .await
+            .unwrap();
+        dirs.push([BackingKind::Rootfs, BackingKind::Memory].map(|kind| {
+            let key = key(kind, execution);
+            (key.clone(), first.paths().dir(&key))
+        }));
+    }
+    first.leave_all().await;
+    let second = table(dir.path(), Arc::clone(&driver), 2);
+    assert_eq!(second.recover().await.reopened.len(), 4);
+    // The device of each backing of the first execution is not taken back, which is known
+    // after the reopening answered.
+    let (root, memory) = (&dirs[0][0], &dirs[0][1]);
+    let device = |dir: &Path, name: &str| {
+        let owner = std::fs::read(dir.join(name)).unwrap();
+        let owner: serde_json::Value = serde_json::from_slice(&owner).unwrap();
+        (owner["device_id"].as_u64(), owner["ended"].as_bool())
+    };
+    for events in driver.events.lock().values().take(2) {
+        events.end("the shared device was not taken back in time");
+    }
+    let ended = |dir: &Path, owner: &str, error: &str| {
+        device(dir, owner).1 == Some(true)
+            && std::fs::read_to_string(dir.join(error)).is_ok_and(|text| text.contains("in time"))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(ended(&root.1, "owner.json", "worker.error")
+        && ended(&memory.1, "pager.owner.json", "pager.error"))
+    {
+        assert!(tokio::time::Instant::now() < deadline, "no end was written");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A close takes the records along, and nothing writes there after it.
+    for (key, dir) in dirs.iter().flatten() {
+        second.close(key, None).await.unwrap();
+        assert!(!dir.exists(), "{key}");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(dirs.iter().flatten().all(|(_, dir)| !dir.exists()));
 }

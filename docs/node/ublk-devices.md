@@ -90,11 +90,19 @@ where it cannot mint one.
 2. Every device it adds carries the mark: a random non-zero u64 written into the device's `ublksrv_flags` at `UBLK_CMD_ADD_DEV`, which the kernel
 keeps and reports in `GET_DEV_INFO`.
 
-3. The sweep lists `/sys/class/ublk-char/ublkc<N>`, reads each device's information with `GET_DEV_INFO`, and treats a device as unstarted when its
-state is `UBLK_S_DEV_DEAD` and its `ublksrv_pid` is 0 or less. It deletes an unstarted device only where its mark's file exists **and** its lock can be
-taken, which proves the holder gone, and deletes under that lock. It removes the file once every
-device of the mark is gone. A device whose mark has no file is never touched; a started device is
-never the sweep's.
+3. One thread, `device-sweep`, sweeps what gone processes left. It begins after the process took every device that its
+records name in hand or gave it up ([Recovery by a new remote process](#recovery-by-a-new-remote-process)), and does two
+things one after the other:
+   - **Started devices, by their records** ([Records of started devices](#records-of-started-devices)). A device is stopped
+and deleted only where `GET_DEV_INFO` shows the recorded mark, sysfs shows the recorded disk sequence number, and the
+mark's lock can be taken. Each stop has a thread of its own, and the sweep waits 10 s for it: a delete waits for whatever
+has the device open.
+   - **Unstarted devices, by their marks.** It lists `/sys/class/ublk-char/ublkc<N>`, reads each device's information, and
+treats a device as unstarted when its state is `UBLK_S_DEV_DEAD` and its `ublksrv_pid` is 0 or less. It deletes one only
+where its mark's file exists **and** its lock can be taken, which proves the holder gone, and deletes under that lock.
+
+   It removes a mark's file once no device of the host carries the mark. A device whose mark has no file is never touched, and
+neither is a started device that no record names.
 
 4. Each deletion waits while a start runs and for 100 ms after the last, as a refill does: the driver takes deletions one at a
 time host-wide. A pass waits 5 s for that in all; where the starts never pause, each device left then waits 100 ms at most and is
@@ -104,6 +112,29 @@ by the same rule.
 5. Nothing waits for a lock. While a predecessor's mark is still held (a release of a block device's
 last open can wait for reads only a successor answers), the sweep runs again up to 8 times, 15 s
 apart.
+
+## Records of started devices
+
+A started ublk device that no process serves holds up every `sync` of the host, so **from before `START_DEV` until after
+`DEL_DEV` at least one record names it**. The records are in the node's run directory, which is in memory: a full disk stops
+no recovery, and no record outlives the host's devices.
+
+| Record | Names | A new process |
+|---|---|---|
+| `<run_dir>/shared/<kind>/<name>/device.json`, beside a `spec.json` that says what the device serves | A device that serves members | Takes it back and serves the same bytes |
+| `<run_dir>/started-disks/<id>` | A started device in any other state: `starting`, `waiting` (kept started), `recovering`, `stopping` | Stops and deletes it |
+
+1. A device goes from one record to the other with the new one written first. A process that dies between the two leaves
+both, and the device is then only stopped.
+
+2. **A device is known by more than its ID**, which the kernel gives to the next device it adds. Each record holds the mark
+that the device was added under and its disk's sequence number (`/sys/block/ublkb<N>/diskseq`), which the kernel gives no
+two disks of one boot. A device whose mark or sequence number differs is another's, and the record goes without a command.
+
+3. **An ID has one owner in the process**, from before the first command that can change its device until the device is
+deleted and its record is gone. A start that is given an ID whose last owner still removes its record waits for it, 5 s at most.
+
+4. No device is started, taken back or stopped where its record cannot be written. A stop is tried again each second.
 
 ## The host's room
 
@@ -174,6 +205,15 @@ driver may still copy into the buffer of a tag it holds after the close returns,
 the driver holds a tag keeps its buffers for the rest of the process. A read that panics on the device
 pool is answered `EIO` and raises the device's failure; under user copy the queue goes on.
 
+**An error of the ring.** A ring thread serves queues of many devices, so one error reaches many guests. An error of
+`io_uring_enter` that goes away (`EAGAIN`, `EBUSY`, `ENOMEM`: the kernel had no memory for a request or no room for a
+completion, and took nothing) is waited out: the thread takes the completions that are there and enters again after 1, 2, 4
+and at most 50 ms. Any other error breaks the ring, and so does one that lasts 5 s. `EBADR`, a lost completion, is among them:
+it may have been a guest's request that nobody would ever answer, and a device with such a request cannot be stopped while the
+ring stands. The thread then takes no queue any more, raises the failure of each of its devices with the reason, closes its
+ring, by which the driver takes the requests back, and ends. A panic of the thread ends it in the same way. The next device's
+start puts another thread in its place; no queue moves to it, because the driver binds a queue to the thread that armed it.
+
 ## Batch queues
 
 With the driver's batch commands (Linux 7.0), the ring thread holds the queue's one multishot fetch;
@@ -205,13 +245,11 @@ waits out its grace and leaves the device behind it. A run's VMM is gone before 
 closes its own descriptor of a root device before it asks. Each teardown logs its steps' times (the turn, `STOP_DEV`, the
 queues' joins, `DEL_DEV`) at debug.
 
-**A device's record goes before the device.** The kernel gives a freed ublk ID to the next device it adds, so on every way a
-device stops (a close, a failure, an aborted or panicking backing task, a failed step after the start) the record naming its ID
-is removed **first**, on the thread that stops it, and only then come `STOP_DEV` and `DEL_DEV`: a crash between the two leaks an
-unnamed device and never takes another tenant's. Keeping a disk base started removes the old record, fences the backend, then
-writes the kept record (`started-disks/<id>`) through a record job handed the supervisor, so a cancel cannot recycle the device
-while a record naming it is still being written. A kept device's record goes only **after** the device is gone, so a process that
-dies between the two leaves the record for its successor's sweep. Every start (with its elevator switch), recovery and stop runs
+**The record by which a device is taken back goes before the device.** On every way a device stops (a close, a failure, an
+aborted or panicking backing task, a failed step after the start) the thread that stops it writes the record that the device is
+being stopped, removes the record by which a new process would take it back, and only then sends `STOP_DEV` and `DEL_DEV`. The
+first record goes after the device is gone. A crash anywhere on the way leaves a device that the next process stops, and never
+one that it takes for another tenant's ([Records of started devices](#records-of-started-devices)). Every start (with its elevator switch), recovery and stop runs
 on a dedicated thread, never on the serving runtime's blocking threads: their kernel waits are answered by reads that run there,
 and a pool filled by these calls would deadlock. A device held across awaits between its start and its owner is stopped on its
 own thread if dropped.
@@ -244,8 +282,8 @@ leases end. A start handed one skips `START_DEV` and the elevator switch; the re
 invalidates a concurrent probe. Only a disk base is kept: an overlay image's device stops when its
 last member leaves.
 
-2. Its record becomes a kept-device record under `started-disks/`, naming the mark of the process that
-added it.
+2. Its record becomes one under `<run_dir>/started-disks/` ([Records of started devices](#records-of-started-devices)), and
+the record by which a new process would take it back goes.
 
 3. The backend is **fenced**: every request answers an error, and no read caches the last disk.
 
@@ -307,8 +345,8 @@ start cut a create's device wait from 1.0-1.8 ms to 0.1 ms at the mean (M-301).
 
 7. An idle node that resizes holds 256 started devices, about 0.4 GiB of host memory.
 
-8. A process that ends without a release leaves its kept devices started, with their records, and the next one sweeps
-them: at most 6 passes, 5 s apart, since a killed VMM may still have a device open. A release, which ends the node for
+8. A process that ends without a release leaves its kept devices started, with their records, and the next one's
+`device-sweep` thread stops them. A release, which ends the node for
 good and removes the records that prove whose a device was, stops this process's devices 16 at once and then waits for
 that sweep to end before it answers, so a process that was killed, started and told to release at once leaves none. What
 the sweep could not delete is logged with its device IDs.
@@ -382,24 +420,40 @@ requests that were at the server when it died, which are the guest's writes in f
 would come back having dropped them. A driver that offers both is the `worker_recovery` capability; a
 node without it cannot restart the remote process under its guests.
 
-A new remote process takes a started device back in this order:
+**A new process takes the devices in hand first, then the backings.** Before it reads any backing's record it lists
+`<run_dir>/shared`, looks at every device that a record there names, and enters it in the table of the node's shared devices
+under its recorded name. Each backing then joins its devices by the names in its `devices.json` and waits for none of them. The
+devices are taken back beside each other on at most 64 threads; a device that is not taken back within 60 s, with the open of
+its chain, ends its members, and its keeper ends each VM. A device that no backing named goes once every backing was read; where
+a backing's records cannot be read it stays, because that backing may use it.
 
-1. Read the device's state and wait until it is `QUIESCED` or `DEAD`, at most 12 s in steps of 50 ms: a
-driver may notice a dead server only by a periodic monitor, seconds after its death.
+No step here opens the block device: an open of a device whose server died waits for the next server.
+
+A device is taken back in this order:
+
+1. Read the device's state and wait until it is `QUIESCED` or `DEAD`, in steps of 50 ms, for the device's own request timeout
+(`queue/io_timeout`, 30 s by default) and 10 s more. The driver learns of a dead server at once where it holds a fetch of the
+device; where every tag of a queue was being served it holds none, and learns of it from the block layer's timeout of the
+oldest request.
 
 2. Require the same queue count, depth and largest transfer the device was created with: the kernel keeps
 the descriptor area's layout of its creation, and a replacement that armed another shape would read
 another queue's descriptors.
 
-3. `START_USER_RECOVERY`, retried on `EBUSY` every 20 ms for at most 5 s, while the dead server's ring
+3. Record the device as `recovering`. A device that a process began to take back and did not finish is never taken back again,
+only stopped: a second `START_USER_RECOVERY` of one device can take the host's kernel down (seen on 6.8).
+
+4. `START_USER_RECOVERY`, retried on `EBUSY` every 20 ms for at most 5 s, while the dead server's ring
 still holds the character device.
 
-4. Arm every tag of every queue.
+5. Arm every tag of every queue.
 
-5. `END_USER_RECOVERY` with its own PID; the kernel then reissues the held requests to it.
+6. `END_USER_RECOVERY` with its own PID; the kernel then reissues the held requests to it.
 
-**A failed recovery leaves the device quiesced, never deleted**: deleting it would turn a failed attempt
-into the loss of the guest's disk that recovery exists to prevent. A later attempt may still take it.
+7. Remove the record that says `recovering`.
+
+**A device whose recovery failed is stopped and deleted, after its members were told.** No second attempt could serve it, and a
+started device with no server holds up every `sync` of the host. Its guests end with `backing_lost`.
 
 **Up and down.** A device comes up as: add, publish its parameters, arm every queue, then start. It goes
 down as: stop **while every queue still serves** (the kernel completes the requests in flight before it
@@ -412,8 +466,8 @@ identifier finds it taken.
 
 | Limit | Effect | Where it is tracked |
 |---|---|---|
-| A device a dead process had started (quiesced, its server's pid set) is never swept: a successor that recovers a started device does not take its mark's lock; a kept disk device is the exception | A leak until host reset | [decisions/open-questions.md](../decisions/open-questions.md#started-device-sweep) |
-| A process that dies between removing an immutable device's record and writing its kept record leaves an unrecorded started device | A leak until host reset | The same |
+| A started device that no record of its node names is never swept: the run directory was lost, or its record cannot be read | A leak until the host resets, which holds up the host's `sync` | A sweep by the mark alone would stop a device that a node with an unreadable record still serves |
+| A process that dies between `START_USER_RECOVERY` and the end of the recovery costs the device's guests | They end with `backing_lost` | A second recovery is not safe on the kernels measured |
 | On a driver that does not resize (6.8), a started device fits only its exact shape, so no device is started ahead and the kinds' counts are kept added | Each start starts its device on its path | [decisions/open-questions.md](../decisions/open-questions.md#device-starts-in-a-burst) |
 | Where the driver resizes, no added device of the memory or disk-base shape is stocked from the start | A burst of more than 128 distinct checkpoints or images adds and starts each further device on its path; not measured | The same |
 | A served image device mapped as a pmem device keeps the host's read-ahead | Outside a burst's advice a guest's fault reads that window around itself into the device's page cache; not measured | [decisions/open-questions.md](../decisions/open-questions.md#image-device-read-ahead) |

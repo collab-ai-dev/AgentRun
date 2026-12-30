@@ -389,6 +389,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         Some(plane) => Arc::new(
             DeviceDriver::new(
                 plane,
+                &settings.unit.run_dir,
                 fill_sources,
                 complete,
                 settings.driver,
@@ -506,24 +507,25 @@ pub fn origin_config(origin: &agentrun_node_config::Origin) -> OriginConfig {
 pub enum NoPlane {}
 
 impl DevicePlane for NoPlane {
-    fn mark(&self) -> u64 {
-        match *self {}
-    }
-
     fn bring_up(
         &self,
         _shape: agentrun_ublk::DeviceShape,
         _size: u64,
         _backing: Box<dyn agentrun_ublk::BlockBacking>,
-    ) -> Result<Box<dyn crate::driver::PlaneDevice>> {
+    ) -> std::result::Result<Box<dyn crate::driver::PlaneDevice>, Box<crate::driver::Unserved>>
+    {
         match *self {}
     }
 
-    fn recover(
-        &self,
-        _record: &crate::records::backing::DeviceRecord,
-        _backing: Box<dyn agentrun_ublk::BlockBacking>,
-    ) -> Result<Box<dyn crate::driver::PlaneDevice>> {
+    fn stands(&self, _record: &crate::records::backing::DeviceRecord) -> crate::driver::Stands {
+        match *self {}
+    }
+
+    fn settled(&self, _record: &crate::records::backing::DeviceRecord) -> Result<()> {
+        match *self {}
+    }
+
+    fn reopened(&self) {
         match *self {}
     }
 

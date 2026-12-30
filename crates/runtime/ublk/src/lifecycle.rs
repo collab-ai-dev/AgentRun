@@ -11,15 +11,16 @@ use crate::mark::DeviceMark;
 use crate::shape::DeviceShape;
 
 /// Linux error numbers the control commands answer.
-const EBUSY: i32 = 16;
+const EINTR: i32 = 4;
 const ENOMEM: i32 = 12;
+const EBUSY: i32 = 16;
+const ENODEV: i32 = 19;
 
 /// Times a `START_DEV` that answers `ENOMEM` is asked again.
 pub const START_ENOMEM_RETRIES: u32 = 5;
 /// The first wait before asking again; each later wait is this much longer.
 pub const START_ENOMEM_STEP: Duration = Duration::from_millis(20);
-/// A recovery waits at most this long for its device to be quiesced or dead.
-pub const RECOVERY_QUIESCE_WAIT: Duration = Duration::from_secs(12);
+/// How often a recovery looks whether its device is quiesced or dead.
 pub const RECOVERY_QUIESCE_STEP: Duration = Duration::from_millis(50);
 /// `START_USER_RECOVERY` is asked again on `EBUSY` for at most this long.
 pub const RECOVERY_BUSY_WAIT: Duration = Duration::from_secs(5);
@@ -164,34 +165,36 @@ pub struct RecoveryReport {
     pub busy_retries: u32,
 }
 
-/// Takes a started device back in a new process `pid`:
-///
-/// 1. waits until it is quiesced or dead, at most 12 s in steps of 50 ms (a driver may notice a
-///    dead server only by a periodic monitor);
-/// 2. requires the queue count, depth and largest transfer it was created with (the kernel
-///    keeps the descriptor area's layout of its creation);
-/// 3. `START_USER_RECOVERY`, asked again on `EBUSY` every 20 ms for at most 5 s, while the dead
-///    server's ring still holds the character device;
-/// 4. arms every tag of every queue (`arm`);
-/// 5. `END_USER_RECOVERY`; the kernel then reissues the held requests.
-///
-/// A failed recovery leaves the device quiesced, never deleted: a later attempt may take it.
-pub fn recover_device(
+/// The device that a recovery takes back, and for whom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    /// The device.
+    pub dev_id: u32,
+    /// The shape it was created with.
+    pub expected: DeviceShape,
+    /// The process that serves it from now on.
+    pub pid: i32,
+    /// How long the driver may take to notice that the last server died.
+    pub quiesce: Duration,
+}
+
+/// Waits until the driver noticed that device `dev_id`'s server died (it is quiesced or dead),
+/// looking each 50 ms, at most `most`. Sends no command that changes the device. Answers what the
+/// driver says of it, and how long that took.
+pub fn wait_quiesced(
     control: &dyn ControlCommands,
     clock: &dyn Clock,
     dev_id: u32,
-    expected: DeviceShape,
-    pid: i32,
-    arm: impl FnOnce() -> Result<()>,
-) -> Result<RecoveryReport> {
+    most: Duration,
+) -> Result<(UblkDeviceInfo, Duration)> {
     let begun = clock.now();
-    let info = loop {
+    loop {
         let info = command("GET_DEV_INFO", dev_id, control.info(dev_id))?;
-        if info.state == UBLK_S_DEV_QUIESCED || info.state == UBLK_S_DEV_DEAD {
-            break info;
-        }
         let waited = clock.now().saturating_duration_since(begun);
-        if info.state == UBLK_S_DEV_FAIL_IO || waited >= RECOVERY_QUIESCE_WAIT {
+        if info.state == UBLK_S_DEV_QUIESCED || info.state == UBLK_S_DEV_DEAD {
+            return Ok((info, waited));
+        }
+        if info.state == UBLK_S_DEV_FAIL_IO || waited >= most {
             return NotQuiescedSnafu {
                 dev_id,
                 state: info.state,
@@ -200,8 +203,36 @@ pub fn recover_device(
             .fail();
         }
         clock.sleep(RECOVERY_QUIESCE_STEP);
-    };
-    let quiesce_wait = clock.now().saturating_duration_since(begun);
+    }
+}
+
+/// Takes a started device back in a new process:
+///
+/// 1. waits until it is quiesced or dead ([`wait_quiesced`]);
+/// 2. requires the queue count, depth and largest transfer it was created with (the kernel
+///    keeps the descriptor area's layout of its creation);
+/// 3. `begin`, which records that the device's recovery begins: from the next step on the driver
+///    must not be asked for another one, and it does not tell that one had begun;
+/// 4. `START_USER_RECOVERY`, asked again on `EBUSY` every 20 ms for at most 5 s, while the dead
+///    server's ring still holds the character device;
+/// 5. arms every tag of every queue (`arm`);
+/// 6. `END_USER_RECOVERY`; the kernel then reissues the held requests.
+///
+/// A device whose recovery failed is never taken back later: its owner stops it.
+pub fn recover_device(
+    control: &dyn ControlCommands,
+    clock: &dyn Clock,
+    recovery: Recovery,
+    begin: impl FnOnce() -> Result<()>,
+    arm: impl FnOnce() -> Result<()>,
+) -> Result<RecoveryReport> {
+    let Recovery {
+        dev_id,
+        expected,
+        pid,
+        quiesce,
+    } = recovery;
+    let (info, quiesce_wait) = wait_quiesced(control, clock, dev_id, quiesce)?;
     let actual = DeviceShape::of_info(&info);
     if actual != expected {
         return ShapeMismatchSnafu {
@@ -211,6 +242,7 @@ pub fn recover_device(
         }
         .fail();
     }
+    begin()?;
     let busy_since = clock.now();
     let mut busy_retries = 0;
     loop {
@@ -255,50 +287,47 @@ pub struct TeardownReport {
     pub join: Duration,
     /// `DEL_DEV`, which waits for every open of the block device to close.
     pub delete: Duration,
+    /// What `STOP_DEV` answered where it failed: the device is deleted all the same.
+    pub stop_errno: Option<i32>,
 }
 
-/// Takes a device down: its record goes first (the kernel gives a freed ID to the next device it
-/// adds, so a crash between the two leaks an unnamed device and never takes another tenant's),
-/// then `STOP_DEV` while every queue still serves (the kernel completes the requests in flight
-/// before it aborts the fetches), then the queues are joined, then `DEL_DEV`. Every step runs
-/// even when an earlier one failed; the first failure is answered. Answers each step's time.
+/// Takes a device down: `STOP_DEV` while every queue still serves (the kernel completes the
+/// requests in flight before it aborts the fetches), then `stopped`, which joins the queues and
+/// closes what this process has open, then `DEL_DEV`. Each step runs also where an earlier one
+/// failed. An answer means that the device is gone; an error, that it is still there.
+///
+/// The record by which a new process would take the device back goes before this: the kernel
+/// gives a freed ID to the next device it adds, and the record would then name another guest's.
 pub fn teardown(
     control: &dyn ControlCommands,
     clock: &dyn Clock,
     dev_id: u32,
-    remove_record: impl FnOnce() -> Result<()>,
-    join_queues: impl FnOnce() -> Result<()>,
+    stopped: impl FnOnce(),
 ) -> Result<TeardownReport> {
-    let record = remove_record();
     let begun = clock.now();
-    let stop = command("STOP_DEV", dev_id, control.stop(dev_id));
-    let stopped = clock.now();
-    let join = join_queues();
+    let stop_errno = control.stop(dev_id).err();
+    let stopped_at = clock.now();
+    stopped();
     let joined = clock.now();
-    let delete = command("DEL_DEV", dev_id, control.delete(dev_id));
+    delete_device(control, dev_id)?;
     let deleted = clock.now();
-    record
-        .and(stop)
-        .and(join)
-        .and(delete)
-        .map(|()| TeardownReport {
-            turn: Duration::ZERO,
-            stop: stopped.saturating_duration_since(begun),
-            join: joined.saturating_duration_since(stopped),
-            delete: deleted.saturating_duration_since(joined),
-        })
+    Ok(TeardownReport {
+        turn: Duration::ZERO,
+        stop: stopped_at.saturating_duration_since(begun),
+        join: joined.saturating_duration_since(stopped_at),
+        delete: deleted.saturating_duration_since(joined),
+        stop_errno,
+    })
 }
 
-/// Deletes an added device that never started (a stocked device, a sweep's): its record first,
-/// then `DEL_DEV`, both run.
-pub fn delete_unstarted(
-    control: &dyn ControlCommands,
-    dev_id: u32,
-    remove_record: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let record = remove_record();
-    let delete = command("DEL_DEV", dev_id, control.delete(dev_id));
-    record.and(delete)
+/// `DEL_DEV`, sent once. The driver takes the device away at once and then waits for its last
+/// opener; the ID is free when that one goes, so a second command could meet another device. An
+/// interrupted wait and a device that is not there are therefore both an answer.
+pub fn delete_device(control: &dyn ControlCommands, dev_id: u32) -> Result<()> {
+    match control.delete(dev_id) {
+        Err(EINTR | ENODEV) => Ok(()),
+        answer => command("DEL_DEV", dev_id, answer),
+    }
 }
 
 #[cfg(test)]

@@ -1,54 +1,49 @@
-//! The ublk plane: the process's control ring, its ring threads, and the devices it brings up
-//! or takes back by user recovery.
+//! The ublk plane: the process's control ring, its ring threads, and the devices it starts or
+//! takes back by user recovery. Its devices are added, kept in hand and recorded by
+//! [`super::stocked`].
 
 use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_node_channel::remote::v1::DeviceRecovery;
 use agentrun_ublk::{
     BackendSlot, BlockBacking, ControlCommands, ControlThread, DeviceCapabilities, DeviceShape,
-    DeviceTurns, DiskShape, MarkFile, QueueThread, ReadPool, ServedDevice, SystemClock, add_device,
+    DeviceTurns, DiskShape, HeldMarks, MarkFile, QueueThread, ReadPool, RingThreads, ServedDevice,
+    SystemClock, UblkError, Unmade,
 };
 
 use agentrun_ublk_sys::UblkDeviceInfo;
+use parking_lot::Mutex;
 
 use super::ahead::{AheadPlane, FencedDevice, STARTED_BLOCK};
-use super::stock::{AddedPlane, KernelHost, StockParts};
-use super::{DevicePlane, PlaneDevice};
+use super::hand::{DevicesInHand, STARTED_DIR};
+use super::plane::{PlaneDevice, Unserved};
+use super::read_ahead::Given;
+use super::stock::{KernelHost, StockParts, device_error};
+use super::stocked::AddedPlane;
 use crate::error::{RemoteError, Result};
 use crate::records::backing::DeviceRecord;
-
-fn device_error(source: agentrun_ublk::UblkError) -> RemoteError {
-    RemoteError::Device {
-        source,
-        location: snafu::location!(),
-    }
-}
 
 fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// `rings` ring threads sharing one device I/O pool of `io_threads`.
-fn ring_threads(rings: u32, io_threads: u32) -> Result<Vec<QueueThread>> {
+fn ring_threads(rings: u32, io_threads: u32) -> Result<RingThreads> {
     let pool = ReadPool::start(io_threads as usize).map_err(device_error)?;
-    let mut threads = Vec::with_capacity(rings.max(1) as usize);
-    for n in 0..rings.max(1) {
-        threads.push(
-            QueueThread::spawn(format!("ublk-ring-{n}"), Arc::clone(&pool))
-                .map_err(device_error)?,
-        );
-    }
-    Ok(threads)
+    RingThreads::start(rings as usize, move |n| {
+        QueueThread::spawn(format!("ublk-ring-{n}"), Arc::clone(&pool))
+    })
+    .map_err(device_error)
 }
 
 /// The ublk devices of one process.
 #[derive(Debug)]
 pub struct UblkPlane {
     control: Arc<ControlThread>,
-    rings: Vec<QueueThread>,
+    rings: RingThreads,
     caps: DeviceCapabilities,
     turns: Arc<DeviceTurns>,
     mark: MarkFile,
@@ -146,63 +141,32 @@ impl UblkPlane {
     }
 
     /// What the device stock works with: this plane's control ring, turns, capabilities and
-    /// mark, and the kernel's devices.
-    pub fn stock_parts(&self) -> StockParts {
+    /// mark, the kernel's devices, and the records of the started ones under `run_dir`.
+    pub fn stock_parts(&self, run_dir: &Path) -> StockParts {
+        let mark_dir = self.mark.path().parent().unwrap_or(Path::new("/"));
         StockParts {
             control: Arc::clone(&self.control) as Arc<dyn ControlCommands>,
             turns: Arc::clone(&self.turns),
             caps: self.caps,
-            mark: self.mark.mark(),
-            mark_dir: self
-                .mark
-                .path()
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default(),
+            marks: Arc::new(HeldMarks::new(self.mark.mark(), mark_dir.to_path_buf())),
+            hands: DevicesInHand::new(run_dir.join(STARTED_DIR)),
             host: Arc::new(KernelHost),
         }
     }
-}
 
-impl DevicePlane for UblkPlane {
-    fn mark(&self) -> u64 {
-        self.mark.mark().value()
+    fn device(&self, device: ServedDevice) -> Box<dyn PlaneDevice> {
+        Box::new(UblkDevice::new(device, &self.turns, &self.control))
     }
 
-    fn bring_up(
-        &self,
-        shape: DeviceShape,
-        size: u64,
-        backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
-        let info = add_device(
-            self.control.as_ref(),
-            shape,
-            self.caps.add_flags(),
-            self.mark.mark(),
-        )
-        .map_err(device_error)?;
-        AddedPlane::bring_up_added(self, info, shape, size, backing)
-    }
-
-    fn recover(
-        &self,
-        record: &DeviceRecord,
-        backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
-        AddedPlane::recover(self, record, backing)
-    }
-
-    fn recovery(&self) -> DeviceRecovery {
-        AddedPlane::recovery(self)
+    fn unserved(&self, unmade: Unmade) -> Box<Unserved> {
+        Box::new(Unserved {
+            error: device_error(unmade.error),
+            device: unmade.device.map(|device| self.device(device)),
+        })
     }
 }
 
 impl AddedPlane for UblkPlane {
-    fn mark(&self) -> u64 {
-        self.mark.mark().value()
-    }
-
     fn turns(&self) -> &Arc<DeviceTurns> {
         &self.turns
     }
@@ -213,7 +177,7 @@ impl AddedPlane for UblkPlane {
         shape: DeviceShape,
         size: u64,
         backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
+    ) -> std::result::Result<Box<dyn PlaneDevice>, Box<Unserved>> {
         let (device, report) = ServedDevice::bring_up(
             self.control.as_ref(),
             &SystemClock,
@@ -224,7 +188,7 @@ impl AddedPlane for UblkPlane {
             UblkPlane::disk(shape, size),
             Arc::new(BackendSlot::bound(backing)),
         )
-        .map_err(device_error)?;
+        .map_err(|unmade| self.unserved(*unmade))?;
         let steps = report.steps;
         tracing::info!(
             dev_id = info.dev_id,
@@ -237,38 +201,27 @@ impl AddedPlane for UblkPlane {
             enomem_retries = report.enomem_retries,
             "a ublk device started"
         );
-        Ok(Box::new(UblkDevice {
-            device: Some(device),
-            turns: Arc::clone(&self.turns),
-            control: Arc::clone(&self.control),
-            read_ahead: parking_lot::Mutex::new(None),
-        }))
+        Ok(self.device(device))
     }
 
     fn recover(
         &self,
+        info: UblkDeviceInfo,
         record: &DeviceRecord,
+        begin: &mut dyn FnMut() -> Result<()>,
         backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
-        let info = self
-            .control
-            .as_ref()
-            .info(record.device_id)
-            .map_err(|errno| {
-                RemoteError::refused(
-                    format!(
-                        "device {} cannot be read back: errno {errno}",
-                        record.device_id
-                    ),
-                    false,
-                )
-            })?;
+    ) -> std::result::Result<Box<dyn PlaneDevice>, Box<Unserved>> {
         let shape = DeviceShape {
             queues: record.shape.queues,
             queue_depth: record.shape.queue_depth,
             max_io_bytes: record.shape.max_io_bytes,
         };
-        let (device, _) = ServedDevice::recover(
+        let begin = || {
+            begin().map_err(|error| {
+                UblkError::not_begun(record.device_id, crate::error::chain_text(&error))
+            })
+        };
+        let (device, report) = ServedDevice::recover(
             self.control.as_ref(),
             &SystemClock,
             &self.rings,
@@ -276,14 +229,16 @@ impl AddedPlane for UblkPlane {
             info,
             UblkPlane::disk(shape, record.size),
             Arc::new(BackendSlot::bound(backing)),
+            begin,
         )
-        .map_err(device_error)?;
-        Ok(Box::new(UblkDevice {
-            device: Some(device),
-            turns: Arc::clone(&self.turns),
-            control: Arc::clone(&self.control),
-            read_ahead: parking_lot::Mutex::new(None),
-        }))
+        .map_err(|unmade| self.unserved(*unmade))?;
+        tracing::info!(
+            dev_id = record.device_id,
+            quiesce_ms = millis(report.quiesce_wait),
+            busy_retries = report.busy_retries,
+            "a ublk device is taken back"
+        );
+        Ok(self.device(device))
     }
 
     fn recovery(&self) -> DeviceRecovery {
@@ -301,7 +256,7 @@ impl AheadPlane for UblkPlane {
         info: UblkDeviceInfo,
         shape: DeviceShape,
         size: u64,
-    ) -> Result<Box<dyn FencedDevice>> {
+    ) -> std::result::Result<Box<dyn FencedDevice>, Box<Unserved>> {
         let disk = DiskShape {
             device: shape,
             size,
@@ -319,7 +274,7 @@ impl AheadPlane for UblkPlane {
             disk,
             Arc::new(BackendSlot::fenced()),
         )
-        .map_err(device_error)?;
+        .map_err(|unmade| self.unserved(*unmade))?;
         let steps = report.steps;
         tracing::debug!(
             dev_id = info.dev_id,
@@ -370,17 +325,12 @@ impl FencedDevice for UblkFenced {
             control,
         } = *self;
         device.backend().bind(backing);
-        Box::new(UblkDevice {
-            device: Some(device),
-            turns,
-            control,
-            read_ahead: parking_lot::Mutex::new(None),
-        })
+        Box::new(UblkDevice::new(device, &turns, &control))
     }
 
     fn retire(self: Box<Self>) -> Result<()> {
         self.device
-            .take_down(self.control.as_ref(), &SystemClock, &self.turns, || Ok(()))
+            .take_down(self.control.as_ref(), &SystemClock, &self.turns, || ())
             .map(|_| ())
             .map_err(device_error)
     }
@@ -389,33 +339,45 @@ impl FencedDevice for UblkFenced {
 /// A device of the plane.
 #[derive(Debug)]
 struct UblkDevice {
-    device: Option<ServedDevice>,
+    dev_id: u32,
+    block: PathBuf,
+    /// None once its stop began, or it was left.
+    device: Mutex<Option<ServedDevice>>,
     turns: Arc<DeviceTurns>,
     control: Arc<ControlThread>,
     /// Its read-ahead while it serves, with the open it was set on.
-    read_ahead: parking_lot::Mutex<Option<crate::driver::read_ahead::Given>>,
+    read_ahead: Mutex<Option<Given>>,
+}
+
+impl UblkDevice {
+    fn new(device: ServedDevice, turns: &Arc<DeviceTurns>, control: &Arc<ControlThread>) -> Self {
+        UblkDevice {
+            dev_id: device.dev_id(),
+            block: PathBuf::from(device.block_path()),
+            device: Mutex::new(Some(device)),
+            turns: Arc::clone(turns),
+            control: Arc::clone(control),
+            read_ahead: Mutex::new(None),
+        }
+    }
 }
 
 impl PlaneDevice for UblkDevice {
     fn dev_id(&self) -> u32 {
-        self.device.as_ref().map_or(u32::MAX, ServedDevice::dev_id)
+        self.dev_id
     }
 
     fn block_path(&self) -> PathBuf {
-        PathBuf::from(
-            self.device
-                .as_ref()
-                .map(ServedDevice::block_path)
-                .unwrap_or_default(),
-        )
+        self.block.clone()
     }
 
-    fn failed(&self) -> bool {
-        self.device.as_ref().is_some_and(ServedDevice::failed)
+    fn failure(&self) -> Option<String> {
+        let device = self.device.lock();
+        device.as_ref()?.failure().map(str::to_owned)
     }
 
     fn in_flight(&self) -> u64 {
-        let path = format!("/sys/block/ublkb{}/inflight", self.dev_id());
+        let path = format!("/sys/block/ublkb{}/inflight", self.dev_id);
         std::fs::read_to_string(path)
             .ok()
             .map(|text| {
@@ -427,10 +389,15 @@ impl PlaneDevice for UblkDevice {
     }
 
     fn open_block(&self) -> Result<OwnedFd> {
-        let path = self.block_path();
-        let file = OpenOptions::new().read(true).open(&path).map_err(|error| {
-            RemoteError::refused(format!("cannot open {}: {error}", path.display()), true)
-        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&self.block)
+            .map_err(|error| {
+                RemoteError::refused(
+                    format!("cannot open {}: {error}", self.block.display()),
+                    true,
+                )
+            })?;
         let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
         Ok(OwnedFd::from(file))
     }
@@ -441,37 +408,38 @@ impl PlaneDevice for UblkDevice {
         again: &'static [std::time::Duration],
         runtime: &tokio::runtime::Handle,
     ) -> bool {
-        let given = crate::driver::read_ahead::give(self.dev_id(), sectors, again, runtime);
+        let given = super::read_ahead::give(self.dev_id, sectors, again, runtime);
         let set = given.is_some();
         *self.read_ahead.lock() = given;
         set
     }
 
-    fn take_down(mut self: Box<Self>) -> Result<()> {
-        // The task ends and the open closes before the device stops: its open must not be the
-        // last the close waits for.
-        drop(self.read_ahead.lock().take());
-        let Some(device) = self.device.take() else {
-            return Ok(());
-        };
-        let dev_id = device.dev_id();
+    fn take_down(&self) -> Result<()> {
+        let device = self.device.lock().take();
+        let device = device.ok_or_else(|| {
+            RemoteError::refused(format!("device {} is not served here", self.dev_id), false)
+        })?;
+        // The read-ahead's own open is one that the delete waits for.
+        let given = self.read_ahead.lock().take();
+        let closes = || drop(given);
         let report = device
-            .take_down(self.control.as_ref(), &SystemClock, &self.turns, || Ok(()))
+            .take_down(self.control.as_ref(), &SystemClock, &self.turns, closes)
             .map_err(device_error)?;
         tracing::debug!(
-            dev_id,
+            dev_id = self.dev_id,
             turn_ms = millis(report.turn),
             stop_ms = millis(report.stop),
             join_ms = millis(report.join),
             delete_ms = millis(report.delete),
+            stop_errno = report.stop_errno,
             "a device is taken down"
         );
         Ok(())
     }
 
-    fn leave(mut self: Box<Self>) {
+    fn leave(&self) {
         // The device stays started; the next process takes it back by user recovery.
         drop(self.read_ahead.lock().take());
-        drop(self.device.take());
+        drop(self.device.lock().take());
     }
 }

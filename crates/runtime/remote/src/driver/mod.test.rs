@@ -7,18 +7,23 @@ use std::time::Duration;
 
 use agentrun_remote_reads::{Engine, EngineSettings};
 use agentrun_ublk::{
-    BlockBacking, ControlCommands, DeviceMark, DeviceShape, SystemClock, add_device, recover_device,
+    BlockBacking, ControlCommands, DeviceMark, DeviceShape, Recovery, SystemClock, add_device,
+    recover_device,
 };
 use agentrun_ublk_sys::abi::{UBLK_S_DEV_DEAD, UBLK_S_DEV_LIVE, UBLK_S_DEV_QUIESCED};
 use agentrun_ublk_sys::{UblkDeviceInfo, UblkParams};
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 
-use super::{DeviceDriver, DevicePlane, DriverSettings, PlaneDevice};
+use super::instances::{Asked, Member, SharedDevices, Standing};
+use super::{
+    DeviceDriver, DeviceIdentity, DevicePlane, DriverSettings, LeftDevice, PlaneDevice, Stands,
+    Unserved,
+};
 use crate::backing::{BackingDriver, BackingEvents, Liveness, OpenContext, ServedBacking};
 use crate::error::{RemoteError, Result};
 use crate::fill::FillSources;
-use crate::records::backing::{DevicePart, MemoryDeviceSpec};
+use crate::records::backing::{BackingDevices, DevicePart, DeviceRecord, MemoryDeviceSpec};
 use crate::records::{RecordDir, RecordWaker};
 use crate::testkit::{memory_chain, memory_spec};
 
@@ -35,6 +40,17 @@ impl Kernel {
     fn set_state(&self, dev_id: u32, state: u16) {
         if let Some(info) = self.devices.lock().get_mut(&dev_id) {
             info.state = state;
+        }
+    }
+
+    fn state(&self, dev_id: u32) -> Option<u16> {
+        self.devices.lock().get(&dev_id).map(|info| info.state)
+    }
+
+    /// The process that serves the devices is gone, and they wait for the next one.
+    fn server_died(&self) {
+        for info in self.devices.lock().values_mut() {
+            info.state = UBLK_S_DEV_QUIESCED;
         }
     }
 }
@@ -86,20 +102,9 @@ impl ControlCommands for Kernel {
 }
 
 /// A plane whose devices are a fake kernel's, serving their backings to the test.
+#[derive(Debug)]
 struct Plane {
-    kernel: Arc<Kernel>,
-    dir: PathBuf,
-    served: Served,
-    /// The read-ahead its devices were given: device, sectors, repeats.
-    read_ahead: Arc<parking_lot::Mutex<Vec<(u32, u64, usize)>>>,
-}
-
-impl std::fmt::Debug for Plane {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Plane")
-            .field("kernel", &self.kernel)
-            .finish()
-    }
+    nodes: Nodes,
 }
 
 #[derive(Debug)]
@@ -108,18 +113,25 @@ struct Device {
     path: PathBuf,
     kernel: Arc<Kernel>,
     /// The read-ahead each device was given, by device.
-    read_ahead: Arc<parking_lot::Mutex<Vec<(u32, u64, usize)>>>,
+    read_ahead: ReadAheads,
 }
 
 impl PlaneDevice for Device {
     fn dev_id(&self) -> u32 {
         self.dev_id
     }
+    fn identity(&self) -> DeviceIdentity {
+        DeviceIdentity {
+            mark: 5,
+            disk_sequence: u64::from(self.dev_id) + 1,
+        }
+    }
     fn block_path(&self) -> PathBuf {
         self.path.clone()
     }
-    fn failed(&self) -> bool {
-        self.kernel.failed.lock().contains(&self.dev_id)
+    fn failure(&self) -> Option<String> {
+        let failed = self.kernel.failed.lock().contains(&self.dev_id);
+        failed.then(|| "queue 0 is gone".to_owned())
     }
     fn in_flight(&self) -> u64 {
         0
@@ -138,19 +150,36 @@ impl PlaneDevice for Device {
             .push((self.dev_id, sectors, again.len()));
         true
     }
-    fn take_down(self: Box<Self>) -> Result<()> {
+    fn take_down(&self) -> Result<()> {
         self.kernel.stop(self.dev_id).ok();
         self.kernel.delete(self.dev_id).ok();
         Ok(())
     }
-    fn leave(self: Box<Self>) {}
+    fn leave(&self) {}
 }
 
-impl Plane {
-    fn device(&self, dev_id: u32, backing: Box<dyn BlockBacking>) -> Box<dyn PlaneDevice> {
+/// The parts of a plane that a device it takes back needs.
+#[derive(Clone)]
+struct Nodes {
+    kernel: Arc<Kernel>,
+    dir: PathBuf,
+    served: Served,
+    read_ahead: ReadAheads,
+}
+
+impl std::fmt::Debug for Nodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nodes").finish_non_exhaustive()
+    }
+}
+
+impl Nodes {
+    fn device(&self, dev_id: u32, backing: Option<Box<dyn BlockBacking>>) -> Box<dyn PlaneDevice> {
         let path = self.dir.join(format!("ublkb{dev_id}"));
         std::fs::write(&path, b"device").unwrap();
-        self.served.lock().insert(dev_id, Arc::from(backing));
+        if let Some(backing) = backing {
+            self.served.lock().insert(dev_id, Arc::from(backing));
+        }
         Box::new(Device {
             dev_id,
             path,
@@ -160,65 +189,87 @@ impl Plane {
     }
 }
 
-impl DevicePlane for Plane {
-    fn mark(&self) -> u64 {
-        5
+/// A device of the process before.
+#[derive(Debug)]
+struct Left {
+    nodes: Nodes,
+    record: DeviceRecord,
+}
+
+impl LeftDevice for Left {
+    fn block_path(&self) -> PathBuf {
+        let dev_id = self.record.device_id;
+        self.nodes.dir.join(format!("ublkb{dev_id}"))
     }
+    fn unfinished(&self) -> bool {
+        false
+    }
+    fn take_back(
+        self: Box<Self>,
+        backing: Box<dyn BlockBacking>,
+    ) -> std::result::Result<Box<dyn PlaneDevice>, Box<Unserved>> {
+        let shape = self.record.shape;
+        let recovery = Recovery {
+            dev_id: self.record.device_id,
+            expected: DeviceShape {
+                queues: shape.queues,
+                queue_depth: shape.queue_depth,
+                max_io_bytes: shape.max_io_bytes,
+            },
+            pid: 2,
+            quiesce: Duration::ZERO,
+        };
+        let kernel = self.nodes.kernel.as_ref();
+        recover_device(kernel, &SystemClock, recovery, || Ok(()), || Ok(()))
+            .map_err(super::stock::device_error)?;
+        Ok(self.nodes.device(self.record.device_id, Some(backing)))
+    }
+    fn give_up(self: Box<Self>) -> Box<dyn PlaneDevice> {
+        self.nodes.device(self.record.device_id, None)
+    }
+}
+
+impl DevicePlane for Plane {
     fn bring_up(
         &self,
         shape: DeviceShape,
         _size: u64,
         backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
-        let info = add_device(self.kernel.as_ref(), shape, 0, DeviceMark::new(5).unwrap())
-            .map_err(|source| RemoteError::Device {
-                source,
-                location: snafu::location!(),
-            })?;
-        self.kernel.start(info.dev_id, 1).unwrap();
-        Ok(self.device(info.dev_id, backing))
-    }
-    fn recover(
-        &self,
-        record: &crate::records::backing::DeviceRecord,
-        backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
-        let shape = DeviceShape {
-            queues: record.shape.queues,
-            queue_depth: record.shape.queue_depth,
-            max_io_bytes: record.shape.max_io_bytes,
-        };
-        recover_device(
-            self.kernel.as_ref(),
-            &SystemClock,
-            record.device_id,
+    ) -> std::result::Result<Box<dyn PlaneDevice>, Box<Unserved>> {
+        let info = add_device(
+            self.nodes.kernel.as_ref(),
             shape,
-            2,
-            || Ok(()),
+            0,
+            DeviceMark::new(5).unwrap(),
         )
-        .map_err(|source| RemoteError::Device {
-            source,
-            location: snafu::location!(),
-        })?;
-        Ok(self.device(record.device_id, backing))
+        .map_err(super::stock::device_error)?;
+        self.nodes.kernel.start(info.dev_id, 1).unwrap();
+        Ok(self.nodes.device(info.dev_id, Some(backing)))
+    }
+    fn stands(&self, record: &DeviceRecord) -> Stands {
+        match self.nodes.kernel.state(record.device_id) {
+            Some(_) => Stands::Yes(Box::new(Left {
+                nodes: self.nodes.clone(),
+                record: record.clone(),
+            })),
+            None => Stands::No,
+        }
+    }
+    fn settled(&self, record: &DeviceRecord) -> Result<()> {
+        let state = self.nodes.kernel.state(record.device_id);
+        assert_eq!(state, Some(UBLK_S_DEV_QUIESCED));
+        Ok(())
     }
     fn recovery(&self) -> agentrun_node_channel::remote::v1::DeviceRecovery {
         agentrun_node_channel::remote::v1::DeviceRecovery::ReattachWorker
     }
 }
 
-fn context(
-    dir: &std::path::Path,
-    resume: Option<crate::records::backing::DeviceRecord>,
-) -> OpenContext {
+fn context(dir: &std::path::Path, resume: Option<BackingDevices>) -> OpenContext {
     member(dir, resume, 1)
 }
 
-fn member(
-    dir: &std::path::Path,
-    resume: Option<crate::records::backing::DeviceRecord>,
-    backing: u64,
-) -> OpenContext {
+fn member(dir: &std::path::Path, resume: Option<BackingDevices>, backing: u64) -> OpenContext {
     let (waker, _) = RecordWaker::new();
     let (events, _) = BackingEvents::new();
     OpenContext {
@@ -227,7 +278,6 @@ fn member(
         liveness: Liveness::new(),
         events,
         resume,
-        lowers: Vec::new(),
         place: crate::backing::OpenPlace::none(),
     }
 }
@@ -248,7 +298,7 @@ fn driver_reading(
     settings: DriverSettings,
 ) -> (DeviceDriver<Plane>, Served, ReadAheads) {
     let (driver, served) = driver_with(dir, kernel, settings);
-    let given = Arc::clone(&driver.plane.read_ahead);
+    let given = Arc::clone(&driver.plane.nodes.read_ahead);
     (driver, served, given)
 }
 
@@ -291,7 +341,7 @@ fn driver_on(
     (serving, device_reads): (Handle, Handle),
 ) -> (DeviceDriver<Plane>, Served) {
     let served = Arc::new(Mutex::new(HashMap::new()));
-    let plane = Plane {
+    let nodes = Nodes {
         kernel,
         dir: dir.join("dev"),
         served: Arc::clone(&served),
@@ -299,7 +349,8 @@ fn driver_on(
     };
     std::fs::create_dir_all(dir.join("dev")).unwrap();
     let driver = DeviceDriver::new(
-        plane,
+        Plane { nodes },
+        &dir.join("run"),
         sources,
         vec![dir.join("store")],
         settings,
@@ -307,6 +358,14 @@ fn driver_on(
         device_reads,
     );
     (driver, served)
+}
+
+/// The one device of `devices`, and its members.
+fn only(devices: &SharedDevices) -> (String, Vec<u64>) {
+    let names = devices.names();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let members = devices.members(&names[0]);
+    (names[0].clone(), members)
 }
 
 /// Each of `objects` granted under the test's copy.
@@ -787,7 +846,6 @@ async fn a_part_device_publishes_no_read_record() {
         queues: 1,
         queue_depth: 64,
         max_io_bytes: 256 << 10,
-        resume: None,
         part: Some(DevicePart {
             chain: "c".into(),
             first: 1,
@@ -817,7 +875,6 @@ async fn a_part_device_presents_its_packed_pages() {
         queues: 1,
         queue_depth: 64,
         max_io_bytes: 256 << 10,
-        resume: None,
         part: Some(DevicePart {
             chain: "c".into(),
             first: 1,
@@ -868,7 +925,6 @@ async fn a_part_over_no_base_presents_the_generations_below_it_as_a_device_too()
         queues: 1,
         queue_depth: 64,
         max_io_bytes: 256 << 10,
-        resume: None,
         part: Some(DevicePart {
             chain: "c".into(),
             first: 1,
@@ -916,50 +972,6 @@ async fn a_part_over_no_base_presents_the_generations_below_it_as_a_device_too()
     assert!(again.device().is_some());
     again.close().unwrap();
     mapped.close().unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_replacement_takes_a_quiesced_device_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let chain = memory_chain(32);
-    chain.write_to(&dir.path().join("store"));
-    let kernel = Arc::new(Kernel::default());
-    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
-    let mut spec = memory_spec(dir.path(), 1, "i");
-    spec.manifest = chain.text.clone();
-    let driver = Arc::new(driver);
-    let first = {
-        let (driver, spec, ctx) = (Arc::clone(&driver), spec.clone(), context(dir.path(), None));
-        off_runtime(move || driver.open_memory(&spec, ctx))
-    }
-    .unwrap();
-    let record = first.device().unwrap().record;
-    first.leave();
-    // The process died: the kernel holds the device's requests for a replacement.
-    kernel.set_state(record.device_id, UBLK_S_DEV_QUIESCED);
-    let (replacement, _) = self::driver(dir.path(), Arc::clone(&kernel));
-    let taken = {
-        let (spec, ctx) = (spec.clone(), context(dir.path(), Some(record.clone())));
-        off_runtime(move || replacement.open_memory(&spec, ctx))
-    }
-    .unwrap();
-    assert_eq!(taken.device().unwrap().record, record);
-    assert_eq!(
-        kernel.devices.lock().get(&record.device_id).unwrap().state,
-        UBLK_S_DEV_LIVE
-    );
-    let mut wrong = record.clone();
-    wrong.size += 4096;
-    let (other, _) = self::driver(dir.path(), Arc::clone(&kernel));
-    let refused = {
-        let ctx = context(dir.path(), Some(wrong));
-        off_runtime(move || other.open_memory(&spec, ctx))
-    };
-    assert!(
-        refused.is_err(),
-        "a device of another size is not this chain's"
-    );
-    let _ = Duration::ZERO;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1102,7 +1114,13 @@ async fn a_root_backing_serves_its_images_beside_its_disk_and_takes_every_device
         "the root has its own device"
     );
     assert_eq!(device.record.size, 4 << 20);
-    assert_eq!(backing.lower_records()[0].size, 2 << 20);
+    let image_name = &backing.devices().images[0];
+    let image_dir = driver.image_devices().dir_of(image_name);
+    let path = image_dir.join(crate::records::shared::SHARED_DEVICE);
+    let record = crate::records::load::<DeviceRecord>(&path)
+        .record()
+        .unwrap();
+    assert_eq!((record.device_id, record.size), (lowers[0].0, 2 << 20));
     assert_eq!(kernel.devices.lock().len(), 2);
     let image_device = served.lock().get(&lowers[0].0).cloned().unwrap();
     let mut buf = vec![0u8; 4096];
@@ -1124,7 +1142,7 @@ async fn a_root_backing_serves_its_images_beside_its_disk_and_takes_every_device
         kernel.devices.lock().is_empty(),
         "a close takes every device down"
     );
-    assert!(driver.image_devices().standing().is_empty());
+    assert!(driver.image_devices().names().is_empty());
     // A root whose chain does not open takes the images it served down.
     spec.manifest = "{}".into();
     let refused = {
@@ -1133,8 +1151,9 @@ async fn a_root_backing_serves_its_images_beside_its_disk_and_takes_every_device
         off_runtime(move || driver.open_rootfs(&spec, ctx))
     };
     assert!(refused.is_err());
-    assert!(kernel.devices.lock().is_empty());
-    assert!(driver.image_devices().standing().is_empty());
+    until("its image goes", || {
+        kernel.devices.lock().is_empty() && driver.image_devices().names().is_empty()
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1155,10 +1174,11 @@ async fn executions_over_one_image_share_its_device_until_the_last_leaves() {
         "the second joins the first's device"
     );
     assert_eq!(kernel.devices.lock().len(), 1);
-    let standing = driver.image_devices().standing();
-    assert_eq!(standing.len(), 1);
-    assert_eq!(standing[0].members(), vec![1, 2]);
-    assert!(driver.shared().standing().is_empty(), "no memory device");
+    assert_eq!(only(driver.image_devices()).1, [1, 2]);
+    assert!(
+        driver.memory_devices().names().is_empty(),
+        "no memory device"
+    );
     first.close().unwrap();
     assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
     second.close().unwrap();
@@ -1166,7 +1186,7 @@ async fn executions_over_one_image_share_its_device_until_the_last_leaves() {
         kernel.devices.lock().is_empty(),
         "the last member's leave deletes it"
     );
-    assert!(driver.image_devices().standing().is_empty());
+    assert!(driver.image_devices().names().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1192,13 +1212,8 @@ async fn a_recording_or_decoded_image_gets_a_device_of_its_own() {
         .collect();
     assert_eq!(devices.len(), 3, "each its own device");
     assert_eq!(kernel.devices.lock().len(), 3);
-    let standing = driver.image_devices().standing();
-    assert_eq!(
-        standing.len(),
-        1,
-        "only the shared image's device is the node's"
-    );
-    assert_eq!(standing[0].members(), vec![1]);
+    let joinable = driver.image_devices().joinable();
+    assert_eq!(joinable, 1, "only the shared image's device is joined");
     for backing in [first, second, third] {
         backing.close().unwrap();
     }
@@ -1221,7 +1236,7 @@ async fn another_read_admission_is_another_device() {
     let (second, _) = open_images(&driver, dir.path(), &other, 2);
     let (first, second) = (first.unwrap(), second.unwrap());
     assert_ne!(first.lowers()[0].0, second.lowers()[0].0);
-    assert_eq!(driver.image_devices().standing().len(), 2);
+    assert_eq!(driver.image_devices().names().len(), 2);
     // Another grant of the same image under the same admission joins it.
     let mut granted = one.clone();
     granted.lowers[0].grants = vec![crate::records::backing::Grant {
@@ -1274,7 +1289,7 @@ async fn an_open_past_the_shared_image_device_bound_is_refused_before_it_joins_a
         "{refused}"
     );
     assert_eq!(kernel.devices.lock().len(), 1, "nothing was joined");
-    assert_eq!(driver.image_devices().standing()[0].members(), vec![1]);
+    assert_eq!(only(driver.image_devices()).1, [1]);
     // An open of the image a device serves already joins it, whatever the bound.
     let (joined, _) = open_images(&driver, dir.path(), &one, 3);
     let joined = joined.unwrap();
@@ -1290,7 +1305,7 @@ async fn an_open_past_the_shared_image_device_bound_is_refused_before_it_joins_a
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_open_that_founds_an_image_device_plays_it_back() {
+async fn only_the_open_that_founds_an_image_device_has_what_plays_it_back() {
     let dir = tempfile::tempdir().unwrap();
     let (text, objects) = crate::testkit::disk_chain(4 << 20, &[(0, 4096)]);
     store_layers(dir.path(), &objects);
@@ -1307,9 +1322,11 @@ async fn only_the_open_that_founds_an_image_device_plays_it_back() {
                 .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
                 .unwrap();
             let ctx = member(&records, None, backing);
-            let lowers = driver.serve_lowers(&spec, &broker, &ctx).unwrap();
-            let plays: Vec<bool> = lowers.devices.iter().map(|lower| lower.plays).collect();
-            (plays, lowers)
+            let joined = spec.lowers.iter().map(|lower| {
+                let (joined, founded) = driver.join_image(&spec, lower, &broker, &ctx).unwrap();
+                (founded.is_some(), joined)
+            });
+            joined.unzip::<bool, _, Vec<bool>, Vec<_>>()
         })
     };
     let (founder, founded) = serve(
@@ -1325,126 +1342,12 @@ async fn only_the_open_that_founds_an_image_device_plays_it_back() {
     );
     assert_eq!(
         founder,
-        vec![true, false, true],
-        "the founder plays its shared and its own image back, never a recording one"
+        vec![true, true, true],
+        "the founder has the chain of each device it founded"
     );
     let (joiner, joined) = serve(images_spec(dir.path(), vec![lower(&text, false, None)]), 2);
-    assert_eq!(joiner, vec![false], "a joining open plays nothing");
-    joined.take_down().unwrap();
-    founded.take_down().unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_replacement_takes_a_shared_image_device_back_and_another_member_joins_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[(0, 4096)]);
-    store_layers(dir.path(), &objects);
-    let kernel = Arc::new(Kernel::default());
-    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
-    let driver = Arc::new(driver);
-    let spec = images_spec(dir.path(), vec![lower(&text, false, None)]);
-    let (first, _) = open_images(&driver, dir.path(), &spec, 1);
-    let (second, _) = open_images(&driver, dir.path(), &spec, 2);
-    let (first, second) = (first.unwrap(), second.unwrap());
-    let record = first.lower_records()[0].clone();
-    assert_eq!(second.lower_records(), vec![record.clone()]);
-    first.leave();
-    second.leave();
-    assert_eq!(kernel.devices.lock().len(), 1, "a leave keeps the device");
-    // The process died: the kernel holds the device's requests for a replacement.
-    kernel.set_state(record.device_id, UBLK_S_DEV_QUIESCED);
-    let (replacement, _) = self::driver(dir.path(), Arc::clone(&kernel));
-    let replacement = Arc::new(replacement);
-    let reopen = |backing: u64| {
-        let replacement = Arc::clone(&replacement);
-        let (spec, record) = (spec.clone(), record.clone());
-        let records = dir.path().join(format!("member-{backing}"));
-        off_runtime(move || {
-            let broker = replacement
-                .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
-                .unwrap();
-            // A backing of the images alone names its first image's device as its own.
-            let mut ctx = member(&records, Some(record.clone()), backing);
-            ctx.lowers = vec![record];
-            let lowers = replacement.serve_lowers(&spec, &broker, &ctx).unwrap();
-            let plays: Vec<bool> = lowers.devices.iter().map(|lower| lower.plays).collect();
-            (plays, lowers)
-        })
-    };
-    let (taken_plays, taken) = reopen(1);
-    assert_eq!(taken.devices[0].record, record, "the device is taken back");
-    assert_eq!(
-        kernel.devices.lock().get(&record.device_id).unwrap().state,
-        UBLK_S_DEV_LIVE
-    );
-    let (joined_plays, joined) = reopen(2);
-    assert_eq!(
-        joined.devices[0].record, record,
-        "the second member joins it"
-    );
-    assert_eq!(
-        (taken_plays, joined_plays),
-        (vec![false], vec![false]),
-        "a device taken back plays nothing"
-    );
-    assert_eq!(
-        replacement.image_devices().standing()[0].members(),
-        vec![1, 2]
-    );
-    taken.take_down().unwrap();
-    assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
-    joined.take_down().unwrap();
-    assert!(kernel.devices.lock().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_replacement_takes_no_recording_image_device_back_nor_one_it_keeps_no_record_of() {
-    let dir = tempfile::tempdir().unwrap();
-    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
-    store_layers(dir.path(), &objects);
-    let kernel = Arc::new(Kernel::default());
-    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
-    let driver = Arc::new(driver);
-    let record = crate::records::backing::DeviceRecord {
-        version: crate::records::RecordVersion::CURRENT,
-        device_id: 9,
-        shape: crate::records::backing::DeviceShapeRecord {
-            queues: 1,
-            queue_depth: 64,
-            max_io_bytes: 256 << 10,
-        },
-        size: 4 << 20,
-        mark: 5,
-    };
-    let reopen = |spec: crate::records::backing::RootfsBackingSpec, lowers: usize| {
-        let driver = Arc::clone(&driver);
-        let record = record.clone();
-        let records = dir.path().join("member");
-        std::fs::create_dir_all(&records).unwrap();
-        off_runtime(move || {
-            let mut ctx = member(&records, Some(record.clone()), 1);
-            ctx.lowers = vec![record; lowers];
-            driver.open_rootfs(&spec, ctx)
-        })
-    };
-    let refused = reopen(images_spec(dir.path(), vec![lower(&text, true, None)]), 1).unwrap_err();
-    assert!(!refused.refusal().1, "{refused}");
-    assert!(
-        refused
-            .to_string()
-            .contains("a recording image device is not taken back"),
-        "{refused}"
-    );
-    let refused = reopen(images_spec(dir.path(), vec![lower(&text, false, None)]), 0).unwrap_err();
-    assert!(!refused.refusal().1, "{refused}");
-    assert!(
-        refused
-            .to_string()
-            .contains("a root backing of 1 images keeps the records of 0 devices"),
-        "{refused}"
-    );
-    assert!(kernel.devices.lock().is_empty(), "nothing was taken back");
-    assert!(driver.image_devices().standing().is_empty());
+    assert_eq!(joiner, vec![false], "a joining open has none");
+    drop((joined, founded));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1550,9 +1453,7 @@ async fn opens_of_one_set_of_generations_share_a_device_until_the_last_leaves() 
         "the second start joins the first's device"
     );
     assert_eq!(kernel.devices.lock().len(), 1);
-    let standing = driver.shared().standing();
-    assert_eq!(standing.len(), 1);
-    assert_eq!(standing[0].members(), vec![1, 2]);
+    assert_eq!(only(driver.memory_devices()).1, [1, 2]);
     first.close().unwrap();
     assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
     second.close().unwrap();
@@ -1560,7 +1461,7 @@ async fn opens_of_one_set_of_generations_share_a_device_until_the_last_leaves() 
         kernel.devices.lock().is_empty(),
         "the last member's leave deletes it"
     );
-    assert!(driver.shared().standing().is_empty());
+    assert!(driver.memory_devices().names().is_empty());
     // Another shape of device is another set: its own device.
     let third = open(3, 3).unwrap();
     let mut other = spec.clone();
@@ -1609,7 +1510,7 @@ async fn a_failed_shared_device_ends_its_members_and_the_next_open_founds_anothe
     assert!(second_events.ended().is_some());
     assert_eq!(
         first_events.ended().as_deref(),
-        Some(super::shared::DEVICE_FAILED)
+        Some("the shared device failed: queue 0 is gone")
     );
     // No start joins it: the next open founds another device.
     let (third, third_events) = open(3);
@@ -1698,7 +1599,7 @@ fn open_disk(
     dir: &std::path::Path,
     spec: &crate::records::backing::RootfsBackingSpec,
     backing: u64,
-    resume: Option<crate::records::backing::DeviceRecord>,
+    resume: Option<BackingDevices>,
 ) -> (Result<Box<dyn ServedBacking>>, BackingEvents, PathBuf) {
     let records = dir.join(format!("member-{backing}"));
     std::fs::create_dir_all(&records).unwrap();
@@ -1739,14 +1640,12 @@ async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
     );
     assert_eq!(device.block_device, second.device().unwrap().block_device);
     assert_eq!(kernel.devices.lock().len(), 1, "one device for the chain");
-    let standing = driver.disk_bases().standing();
-    assert_eq!(standing.len(), 1);
-    assert_eq!(standing[0].members(), vec![1, 2]);
-    assert!(driver.shared().standing().is_empty(), "no memory device");
+    assert_eq!(only(driver.disk_bases()).1, [1, 2]);
     assert!(
-        driver.image_devices().standing().is_empty(),
-        "no image device"
+        driver.memory_devices().names().is_empty(),
+        "no memory device"
     );
+    assert!(driver.image_devices().names().is_empty(), "no image device");
     assert!(second.descriptor().unwrap().is_some());
     // A read through the one device; only the founder's flush publishes the record.
     let backing = served
@@ -1776,7 +1675,7 @@ async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
         kernel.devices.lock().is_empty(),
         "the last member's close deletes the base"
     );
-    assert!(driver.disk_bases().standing().is_empty());
+    assert!(driver.disk_bases().names().is_empty());
     // Another read admission is another base.
     let (third, _, _) = open_disk(&driver, dir.path(), &spec, 3, None);
     let mut admitted = spec.clone();
@@ -1792,7 +1691,7 @@ async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
     assert_ne!(ids[0], ids[2], "another source is another base");
     assert_ne!(ids[1], ids[2]);
     assert_eq!(kernel.devices.lock().len(), 3);
-    assert_eq!(driver.disk_bases().standing().len(), 3);
+    assert_eq!(driver.disk_bases().names().len(), 3);
     third.close().unwrap();
     fourth.close().unwrap();
     fifth.close().unwrap();
@@ -1818,11 +1717,11 @@ async fn a_failed_disk_base_ends_every_member_and_the_next_open_founds_another()
     let _ = second.device();
     assert_eq!(
         first_events.ended().as_deref(),
-        Some(super::shared::DEVICE_FAILED)
+        Some("the shared device failed: queue 0 is gone")
     );
     assert_eq!(
         second_events.ended().as_deref(),
-        Some(super::shared::DEVICE_FAILED)
+        Some("the shared device failed: queue 0 is gone")
     );
     let (third, third_events, _) = open_disk(&driver, dir.path(), &spec, 3, None);
     let third = third.unwrap();
@@ -1840,41 +1739,207 @@ async fn a_failed_disk_base_ends_every_member_and_the_next_open_founds_another()
     assert!(kernel.devices.lock().is_empty());
 }
 
+fn until(what: &str, done: impl FnMut() -> bool) {
+    crate::testkit::stock::until(what, done);
+}
+
+/// The next process, once the one of `driver` is killed: it began to take the devices back.
+fn next_process(
+    dir: &std::path::Path,
+    driver: Arc<DeviceDriver<Plane>>,
+) -> (Arc<DeviceDriver<Plane>>, Served, ReadAheads) {
+    let kernel = Arc::clone(&driver.plane.nodes.kernel);
+    driver.stopping();
+    driver.leave_devices();
+    kernel.server_died();
+    let (next, served, given) = driver_reading(dir, kernel, DriverSettings::default());
+    let next = Arc::new(next);
+    let begun = Arc::clone(&next);
+    off_runtime(move || begun.begin_reopen());
+    (next, served, given)
+}
+
+/// Memory backings of a whole chain and of a part with what is below it, and a disk with its
+/// images, one of which only it uses: each has its own devices again in the next process.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_replacement_takes_a_disk_base_back_on_its_first_reopen_and_later_reopens_join_it() {
+async fn a_new_process_gives_every_backing_its_devices_again() {
     let dir = tempfile::tempdir().unwrap();
-    let (text, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let (disk, objects) = crate::testkit::disk_chain(4 << 20, &[]);
     store_layers(dir.path(), &objects);
+    let (image, objects) = crate::testkit::disk_chain(2 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    let decoded = dir.path().join("decoded.img");
+    std::fs::write(&decoded, vec![0x77u8; 2 << 20]).unwrap();
     let kernel = Arc::new(Kernel::default());
     let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
     let driver = Arc::new(driver);
-    let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
-    spec.manifest = text;
-    let (first, _, _) = open_disk(&driver, dir.path(), &spec, 1, None);
-    let (second, _, _) = open_disk(&driver, dir.path(), &spec, 2, None);
-    let (first, second) = (first.unwrap(), second.unwrap());
-    let record = first.device().unwrap().record;
-    first.leave();
-    second.leave();
-    assert_eq!(kernel.devices.lock().len(), 1, "a leave keeps the base");
-    kernel.set_state(record.device_id, UBLK_S_DEV_QUIESCED);
-    let (replacement, _) = self::driver(dir.path(), Arc::clone(&kernel));
-    let replacement = Arc::new(replacement);
-    let (taken, _, _) = open_disk(&replacement, dir.path(), &spec, 1, Some(record.clone()));
-    let taken = taken.unwrap();
-    assert_eq!(taken.device().unwrap().record, record, "taken back");
+    let mut whole = memory_spec(dir.path(), 1, "i");
+    whole.manifest = chain.text.clone();
+    whole.playback = crate::records::backing::Playback::Recorded;
+    whole.playback_budget_pages = 8;
+    let mut paired = whole.clone();
+    if let Some(device) = paired.device.as_mut() {
+        device.part = Some(DevicePart {
+            chain: "c".into(),
+            first: 1,
+            last: 1,
+        });
+    }
+    let mut root = crate::testkit::root_spec(dir.path(), 1, "i");
+    root.manifest = disk;
+    root.lowers = vec![
+        lower(&image, false, None),
+        lower(&image, false, Some(decoded)),
+    ];
+    type Open =
+        Arc<dyn Fn(&Arc<DeviceDriver<Plane>>, u64, Option<BackingDevices>) -> Opened + Send + Sync>;
+    type Opened = (Result<Box<dyn ServedBacking>>, BackingEvents);
+    let records = dir.path().to_path_buf();
+    let open: Open = Arc::new(move |driver, backing, resume| {
+        let records = records.join(format!("member-{backing}"));
+        std::fs::create_dir_all(&records).unwrap();
+        let ctx = member(&records, resume, backing);
+        let events = ctx.events.clone();
+        let driver = Arc::clone(driver);
+        let (whole, paired, root) = (whole.clone(), paired.clone(), root.clone());
+        let opened = off_runtime(move || match backing {
+            1 | 2 => driver.open_memory(&whole, ctx),
+            3 => driver.open_memory(&paired, ctx),
+            _ => driver.open_rootfs(&root, ctx),
+        });
+        (opened, events)
+    });
+    let backings = [1, 2, 3, 4, 5];
+    let opened = backings.map(|backing| open(&driver, backing, None).0.unwrap());
+    let devices = opened.each_ref().map(|backing| backing.devices());
+    let presented = opened.each_ref().map(|backing| backing.device().unwrap());
+    let lowers = opened.each_ref().map(|backing| backing.lowers());
+    assert_eq!(devices[0], devices[1], "one device for both");
+    // The device below the part is one of its own: the whole chain has a generation more.
+    assert!(devices[2].base.is_some() && devices[2].base != devices[0].device);
+    let standing = kernel.devices.lock().len();
+    driver.stopping();
+    opened.into_iter().for_each(|backing| backing.leave());
+    assert_eq!(kernel.devices.lock().len(), standing);
+
+    let (next, served, given) = next_process(dir.path(), driver);
+    let mut again = Vec::new();
+    for (at, backing) in backings.into_iter().enumerate() {
+        let (opened, events) = open(&next, backing, Some(devices[at].clone()));
+        let opened = opened.unwrap();
+        assert_eq!(opened.devices(), devices[at]);
+        assert_eq!(opened.lowers(), lowers[at]);
+        let device = opened.device().unwrap();
+        assert_eq!(device.record, presented[at].record);
+        assert_eq!(device.base_device, presented[at].base_device);
+        again.push((opened, events));
+    }
+    next.end_reopen(false);
+    let kinds = [
+        next.memory_devices(),
+        next.disk_bases(),
+        next.image_devices(),
+    ];
+    until("each is taken back", || {
+        kinds.iter().all(|devices| {
+            let presents = |name| devices.standing(name) == Some(Standing::Presented);
+            devices.names().iter().all(|name| presents(name))
+        })
+    });
+    assert_eq!(kernel.devices.lock().len(), standing);
+    let is_live = |info: &UblkDeviceInfo| info.state == UBLK_S_DEV_LIVE;
+    assert!(kernel.devices.lock().values().all(is_live));
+    // Each serves its own bytes, the memory devices with their read-ahead.
+    let read = |dev_id: u32, offset: u64| {
+        let backing = served.lock().get(&dev_id).cloned().unwrap();
+        let mut page = vec![0u8; 4096];
+        backing.read_at(offset, &mut page).unwrap();
+        page
+    };
     assert_eq!(
-        kernel.devices.lock().get(&record.device_id).unwrap().state,
-        UBLK_S_DEV_LIVE
+        read(presented[0].record.device_id, 4096),
+        chain.image[4096..8192]
     );
-    let (joined, _, _) = open_disk(&replacement, dir.path(), &spec, 2, Some(record.clone()));
-    let joined = joined.unwrap();
-    assert_eq!(joined.device().unwrap().record, record, "joined");
-    assert_eq!(replacement.disk_bases().standing()[0].members(), vec![1, 2]);
-    assert_eq!(kernel.devices.lock().len(), 1);
-    taken.close().unwrap();
-    joined.close().unwrap();
-    assert!(kernel.devices.lock().is_empty());
+    assert_eq!(
+        read(presented[2].record.device_id, 0),
+        chain.image[4096..8192]
+    );
+    assert_eq!(read(presented[3].record.device_id, 1 << 20)[0], 0x22);
+    assert_eq!(read(lowers[3][0].0, 0)[0], 0x11);
+    assert_eq!(read(lowers[3][1].0, 0)[0], 0x77);
+    let mut ahead: Vec<u32> = given.lock().iter().map(|(dev_id, ..)| *dev_id).collect();
+    ahead.sort_unstable();
+    ahead.dedup();
+    assert_eq!(
+        ahead.len(),
+        3,
+        "the whole device, the part's and the one below"
+    );
+    assert!(again.iter().all(|(_, events)| events.ended().is_none()));
+    // A new open joins what was taken back.
+    let (joined, _) = open(&next, 2, None);
+    assert_eq!(joined.unwrap().devices(), devices[1]);
+    for (backing, _) in again {
+        backing.close().unwrap();
+    }
+    until("all of them go", || kernel.devices.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_process_stops_what_it_does_not_take_back_and_ends_its_backings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (disk, objects) = crate::testkit::disk_chain(4 << 20, &[]);
+    let (image, image_objects) = crate::testkit::disk_chain(2 << 20, &[]);
+    store_layers(dir.path(), &objects);
+    store_layers(dir.path(), &image_objects);
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    // Its image's device records the first reads, which are lost with the process.
+    let recording = images_spec(dir.path(), vec![lower(&image, true, None)]);
+    // The layers of its chain are gone by the time that a new process reads them.
+    let mut lost = crate::testkit::root_spec(dir.path(), 2, "i");
+    lost.manifest = disk;
+    // Nobody names its device any more.
+    let unnamed = images_spec(dir.path(), vec![lower(&image, false, None)]);
+    let recording = {
+        let (opened, _) = open_images(&driver, dir.path(), &recording, 1);
+        (recording, opened.unwrap())
+    };
+    let (opened, _, _) = open_disk(&driver, dir.path(), &lost, 2, None);
+    let lost = (lost, opened.unwrap());
+    let (opened, _) = open_images(&driver, dir.path(), &unnamed, 3);
+    assert_eq!(kernel.devices.lock().len(), 3);
+    driver.stopping();
+    let left = [recording, lost].map(|(spec, backing)| {
+        let devices = backing.devices();
+        backing.leave();
+        (spec, devices)
+    });
+    opened.unwrap().leave();
+    for (name, _) in &objects {
+        std::fs::remove_file(dir.path().join("store").join(name.to_string())).unwrap();
+    }
+
+    let (next, _, _) = next_process(dir.path(), driver);
+    let [(recording, first), (lost, second)] = left;
+    let (refused, _, _) = open_disk(&next, dir.path(), &recording, 1, Some(first));
+    let refused = refused.unwrap_err();
+    assert!(refused.to_string().contains("first reads"), "{refused}");
+    // Its records name a device less than it has images.
+    let (refused, _, _) = open_disk(&next, dir.path(), &recording, 1, Some(second.clone()));
+    assert!(refused.is_err());
+    let (reopened, events, _) = open_disk(&next, dir.path(), &lost, 2, Some(second));
+    next.end_reopen(false);
+    until("all three go", || kernel.devices.lock().is_empty());
+    // The backing was told, before it had its device or after.
+    assert!(reopened.is_err() || events.ended().is_some());
+    for devices in [next.disk_bases(), next.image_devices()] {
+        until("their records go", || devices.names().is_empty());
+        assert_eq!(devices.joinable(), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1891,30 +1956,36 @@ async fn a_first_open_whose_base_another_open_founds_is_told_so_and_opens_once_i
     // Another open founds the base and has not ended.
     let (release, released) = std::sync::mpsc::channel::<()>();
     let founding = {
-        let (driver, key) = (Arc::clone(&driver), key.clone());
+        let (driver, key, spec) = (Arc::clone(&driver), key.clone(), spec.clone());
         let records = dir.path().join("founder");
         std::fs::create_dir_all(&records).unwrap();
         let ctx = member(&records, None, 9);
         std::thread::spawn(move || {
-            let member = super::shared::Member {
+            let member = Member {
                 backing: 9,
                 records: ctx.records.clone(),
                 events: ctx.events.clone(),
                 liveness: Arc::clone(&ctx.liveness),
                 place: ctx.place.clone(),
-                first: true,
+            };
+            let asked = Asked {
+                key,
+                shares: true,
+                source: crate::records::shared::SharedSource::Disk {
+                    spec: Box::new(spec),
+                },
             };
             driver
                 .disk_bases()
-                .found_or_join(&key, member, None, || {
+                .found_or_join(asked, member, |_| {
                     released.recv().unwrap();
-                    Err(RemoteError::refused("the founding gave up", true))
+                    Err(RemoteError::refused("the founding gave up", true).into())
                 })
                 .map(drop)
         })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !driver.disk_bases().founding(&key) {
+    while driver.disk_bases().of_key(&key).is_none() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -1979,7 +2050,7 @@ fn a_pooled_disk_read_is_counted_and_recorded_once() {
             reads: Arc::clone(&record),
             block_bytes: 4096,
         }),
-        Arc::clone(&liveness),
+        super::instances::Served::of(&liveness),
         1,
     );
     assert!(hand_as_a_ring_thread(&counted, 8192, 4096));
@@ -2035,7 +2106,7 @@ async fn a_failed_read_is_counted_on_every_path() {
     let liveness = Liveness::new();
     let counted = Arc::new(super::Counted::new(
         Box::new(Broken),
-        Arc::clone(&liveness),
+        super::instances::Served::of(&liveness),
         1,
     ));
     let total = crate::metrics::METRICS.device_read_failures_total.value();

@@ -177,6 +177,15 @@ impl DiskShape {
     }
 }
 
+/// When the read-ahead is set again after a device started for its restore is presented: the
+/// host's tuning may still set a new disk's.
+pub const READ_AHEAD_AGAIN: [Duration; 4] = [
+    Duration::from_millis(25),
+    Duration::from_millis(100),
+    Duration::from_millis(400),
+    Duration::from_millis(1600),
+];
+
 /// The settings of the devices a process serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceSettings {

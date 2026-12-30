@@ -20,7 +20,7 @@ use tokio::sync::watch;
 
 use crate::error::Result;
 use crate::records::RecordDir;
-use crate::records::backing::{DeviceRecord, MemoryBackingSpec, RootfsBackingSpec};
+use crate::records::backing::{BackingDevices, DeviceRecord, MemoryBackingSpec, RootfsBackingSpec};
 
 pub use liveness::{LIVENESS_INTERVAL, Liveness};
 pub use pool::{BLOCK_FILE_PLACES, BlockFilePool, FOUNDING_PLACES, IDLE_END, OpenPlace};
@@ -180,11 +180,8 @@ pub struct OpenContext {
     pub liveness: Arc<Liveness>,
     /// Its end.
     pub events: BackingEvents,
-    /// The device an earlier process served it on, for a replacement to take back.
-    pub resume: Option<DeviceRecord>,
-    /// The device an earlier process served each of its lower images on, in attach order: a
-    /// replacement joins each, or takes it back.
-    pub lowers: Vec<DeviceRecord>,
+    /// The devices an earlier process served it on, for a new process to give it again.
+    pub resume: Option<BackingDevices>,
     /// The block-file place the open holds, which a founding of a shared device trades.
     pub place: pool::OpenPlace,
 }
@@ -213,30 +210,29 @@ pub trait ServedBacking: Send + Sync + fmt::Debug {
         Vec::new()
     }
 
-    /// Each lower image's device record, in attach order, which a replacement takes them back
-    /// by; none for a whole disk.
-    fn lower_records(&self) -> Vec<DeviceRecord> {
-        Vec::new()
+    /// The devices it uses, by which a new process gives it the same ones again.
+    fn devices(&self) -> BackingDevices {
+        BackingDevices::default()
     }
 
-    /// Stops serving and takes its devices down. Blocking.
+    /// Stops serving, and waits for the end of the devices that nobody uses any more. Blocking.
     fn close(self: Box<Self>) -> Result<()>;
 
-    /// Stops serving at the process's stop and leaves its devices for the next process.
-    /// Blocking.
+    /// Stops serving at the process's stop: its devices are left for the next process
+    /// ([`BackingDriver::leave_devices`]).
     fn leave(self: Box<Self>);
 }
 
 /// What serves backings' bytes.
 pub trait BackingDriver: Send + Sync + fmt::Debug {
-    /// Opens a memory backing, or takes one back where `ctx.resume` names its device. Blocking.
+    /// Opens a memory backing, or gives one the devices that `ctx.resume` names. Blocking.
     fn open_memory(
         &self,
         spec: &MemoryBackingSpec,
         ctx: OpenContext,
     ) -> Result<Box<dyn ServedBacking>>;
 
-    /// Opens a root backing, or takes one back where `ctx.resume` names its device. Blocking.
+    /// Opens a root backing, or gives one the devices that `ctx.resume` names. Blocking.
     fn open_rootfs(
         &self,
         spec: &RootfsBackingSpec,
@@ -252,6 +248,24 @@ pub trait BackingDriver: Send + Sync + fmt::Debug {
     /// Ends every shared device that failed, telling its members. Called by the process's
     /// probe and on each look at a backing.
     fn check_devices(&self) {}
+
+    /// Begins to take back the devices that a gone process left: until
+    /// [`BackingDriver::end_reopen`] each backing of it is given its own again, and no device
+    /// goes. Blocking.
+    fn begin_reopen(self: Arc<Self>) {}
+
+    /// Every backing of the gone process has its devices again: those that nobody uses go now,
+    /// and what else gone processes left on the host. `members_unknown`: a backing's records
+    /// could not be read, so a device without a user may have one.
+    fn end_reopen(&self, members_unknown: bool) {
+        let _ = members_unknown;
+    }
+
+    /// The process ends: no device is stopped from now on.
+    fn stopping(&self) {}
+
+    /// Leaves every device started for the next process, once no backing uses one. Blocking.
+    fn leave_devices(&self) {}
 
     /// Whether a start that adds a device would take one of the host's last.
     fn device_room_low(&self) -> bool {

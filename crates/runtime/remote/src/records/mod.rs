@@ -12,6 +12,7 @@
 pub mod backing;
 pub mod jobs;
 pub mod peer;
+pub mod shared;
 
 use std::fs;
 use std::io::{self, Write};

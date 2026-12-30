@@ -133,8 +133,8 @@ impl BoundSettings {
     }
 }
 
-/// The threads that keep devices started ahead: one for each of the two kinds, and one that
-/// sweeps a gone process's devices.
+/// The threads that keep devices started ahead, one for each of the two kinds, and the one that
+/// stops what gone processes left on the host.
 pub const AHEAD_THREADS: u64 = 3;
 
 /// The device stock's refill threads: one a shape, at most two more shapes than the queues a
@@ -171,8 +171,12 @@ impl ThreadBound {
                 refill_threads(settings.device_queues, settings.max_vcpus),
             ),
             (
-                "devices started ahead: one a kind and a sweep",
+                "devices started ahead: one a kind; and the sweep",
                 AHEAD_THREADS,
+            ),
+            (
+                "threads that take a gone process's devices back",
+                crate::driver::RECOVERY_THREADS as u64,
             ),
             ("encode threads", settings.encode_threads),
             (

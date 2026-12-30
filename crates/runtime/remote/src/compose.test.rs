@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 
 use super::{Composition, compose, import_object_dirs, load_or_mint_identity};
 use crate::channel::PeerCheck;
-use crate::driver::{DevicePlane, PlaneDevice};
+use crate::driver::{DevicePlane, PlaneDevice, Stands, Unserved};
 use crate::error::Result;
 use crate::records::backing::DeviceRecord;
 use crate::settings::ProcessSettings;
@@ -42,8 +42,8 @@ impl PlaneDevice for FileDevice {
     fn block_path(&self) -> PathBuf {
         self.path.clone()
     }
-    fn failed(&self) -> bool {
-        false
+    fn failure(&self) -> Option<String> {
+        None
     }
     fn in_flight(&self) -> u64 {
         0
@@ -51,38 +51,30 @@ impl PlaneDevice for FileDevice {
     fn open_block(&self) -> Result<OwnedFd> {
         Ok(OwnedFd::from(std::fs::File::open(&self.path).unwrap()))
     }
-    fn take_down(self: Box<Self>) -> Result<()> {
+    fn take_down(&self) -> Result<()> {
         Ok(())
     }
-    fn leave(self: Box<Self>) {}
+    fn leave(&self) {}
 }
 
 impl DevicePlane for FilePlane {
-    fn mark(&self) -> u64 {
-        9
-    }
     fn bring_up(
         &self,
         _shape: DeviceShape,
         _size: u64,
         backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
+    ) -> std::result::Result<Box<dyn PlaneDevice>, Box<Unserved>> {
         let dev_id = self.next.fetch_add(1, Ordering::Relaxed);
         let path = self.dir.join(format!("ublkb{dev_id}"));
         std::fs::write(&path, b"device").unwrap();
         self.served.lock().push(Arc::from(backing));
         Ok(Box::new(FileDevice { dev_id, path }))
     }
-    fn recover(
-        &self,
-        record: &DeviceRecord,
-        backing: Box<dyn BlockBacking>,
-    ) -> Result<Box<dyn PlaneDevice>> {
-        self.served.lock().push(Arc::from(backing));
-        Ok(Box::new(FileDevice {
-            dev_id: record.device_id,
-            path: self.dir.join(format!("ublkb{}", record.device_id)),
-        }))
+    fn stands(&self, _record: &DeviceRecord) -> Stands {
+        Stands::No
+    }
+    fn settled(&self, _record: &DeviceRecord) -> Result<()> {
+        Ok(())
     }
     fn recovery(&self) -> agentrun_node_channel::remote::v1::DeviceRecovery {
         agentrun_node_channel::remote::v1::DeviceRecovery::ReattachWorker

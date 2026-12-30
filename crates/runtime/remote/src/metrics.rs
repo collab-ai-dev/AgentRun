@@ -85,8 +85,6 @@ pub struct RemoteMetrics {
     pub device_founds_total: Counter,
     /// Microseconds spent founding them.
     pub device_found_micros_total: Counter,
-    /// Microseconds opens waited for their device key's founding lock.
-    pub device_found_lock_micros_total: Counter,
     /// First opens that waited, holding no thread, for another open's founding of their device.
     pub device_found_waits_total: Counter,
     /// Microseconds they waited.

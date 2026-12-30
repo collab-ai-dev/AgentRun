@@ -276,6 +276,11 @@ impl IoRing {
         sq.capacity() - sq.len()
     }
 
+    /// The submissions that the kernel has yet to take.
+    pub fn queued(&mut self) -> usize {
+        self.ring.submission().len()
+    }
+
     /// Submits what is queued and waits for at least `want` completions.
     pub fn submit_and_wait(&mut self, want: usize) -> io::Result<usize> {
         let submitted = loop {
@@ -284,8 +289,9 @@ impl IoRing {
                 other => break other,
             }
         };
-        if submitted.is_ok() {
-            // The kernel holds each submitted request's file now.
+        if submitted.is_ok() && self.queued() == 0 {
+            // The kernel holds each submitted request's file now. Short of memory it takes a
+            // part of them, and the rest still names its files by their numbers.
             self.holds.clear();
         }
         submitted

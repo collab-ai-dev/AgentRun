@@ -45,12 +45,6 @@ Measurement.
 
 The time and provider CPU of a peer read over HTTP/2 on TLS 1.3 are not measured against the transport it replaced. Measurement.
 
-### Started device sweep
-
-A device a dead remote process had started (quiesced, its server's pid set) is never swept, and a process that dies between removing an immutable device's record and writing its
-kept record leaves an unrecorded started device; both leak until a host reset. **Options**: take the mark's lock at recovery of a started device; write the kept record first. Low
-cost; decide at implementation.
-
 ### Egress worker qualification
 
 No flow goes through an egress gateway; worker throughput, latency and density are not qualified, and the 256 KiB socket budget per proxied connection limits throughput on long paths.

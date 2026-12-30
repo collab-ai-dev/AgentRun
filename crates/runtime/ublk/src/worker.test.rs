@@ -28,7 +28,15 @@ pub(crate) struct Driver {
     pub(crate) done: VecDeque<IoCompletion>,
     polls: Vec<u64>,
     /// The ring can no longer be entered.
-    broken: bool,
+    pub(crate) broken: bool,
+    /// The errnos that the next entries of the ring answer.
+    pub(crate) faults: VecDeque<i32>,
+    /// Whether the thread waits in its ring.
+    waits: bool,
+    /// Whether the thread panics as it takes the next completions.
+    pub(crate) panics: bool,
+    /// The rings that were closed.
+    pub(crate) closed: usize,
     /// The errno the next command push answers.
     refuse_push: Option<i32>,
     /// A queue whose descriptors cannot be mapped.
@@ -152,6 +160,10 @@ impl QueueRing for FakeRing {
             .with(|d| d.capacity.map_or(64, |c| c.saturating_sub(d.pending)))
     }
 
+    fn queued(&mut self) -> usize {
+        self.fake.with(|d| d.pending)
+    }
+
     fn push_command(
         &mut self,
         _device: &Arc<OwnedFd>,
@@ -190,7 +202,11 @@ impl QueueRing for FakeRing {
         let (driver, changed) = &*self.fake.0;
         let deadline = Instant::now() + WAIT;
         let mut held = driver.lock();
+        if let Some(errno) = held.faults.pop_front() {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         held.pending = 0;
+        held.waits = want > 0;
         loop {
             if held.broken {
                 return Err(io::Error::from_raw_os_error(EBADF));
@@ -218,7 +234,18 @@ impl QueueRing for FakeRing {
     }
 
     fn reap(&mut self, out: &mut Vec<IoCompletion>) {
-        self.fake.with(|d| out.extend(d.done.drain(..)));
+        let panics = self.fake.with(|d| {
+            d.waits = false;
+            out.extend(d.done.drain(..));
+            std::mem::take(&mut d.panics)
+        });
+        assert!(!panics, "the test ends the ring thread");
+    }
+}
+
+impl Drop for FakeRing {
+    fn drop(&mut self) {
+        self.fake.with(|d| d.closed += 1);
     }
 }
 
@@ -229,7 +256,7 @@ pub(crate) fn ring_thread(fake: &Fake) -> QueueThread {
 }
 
 /// A ring thread over a fake ring that hands its reads to `pool`.
-fn ring_thread_on(fake: &Fake, pool: Arc<ReadPool>) -> QueueThread {
+pub(crate) fn ring_thread_on(fake: &Fake, pool: Arc<ReadPool>) -> QueueThread {
     let (notify, poll) = UnixStream::pair().unwrap();
     notify.set_nonblocking(true).unwrap();
     poll.set_nonblocking(true).unwrap();
@@ -309,7 +336,7 @@ impl BlockBacking for Memory {
     }
 }
 
-const SHAPE: DeviceShape = DeviceShape {
+pub(crate) const SHAPE: DeviceShape = DeviceShape {
     queues: 2,
     queue_depth: 4,
     max_io_bytes: 64 << 10,
@@ -317,7 +344,7 @@ const SHAPE: DeviceShape = DeviceShape {
 
 /// A queue's spec over a character device stood in for by a sparse file: request data moves
 /// through it at each tag's user-copy offset.
-fn spec(device: &Arc<OwnedFd>, q_id: u16, backend: &Arc<BackendSlot>) -> QueueSpec {
+pub(crate) fn spec(device: &Arc<OwnedFd>, q_id: u16, backend: &Arc<BackendSlot>) -> QueueSpec {
     QueueSpec {
         device: Arc::clone(device),
         dev_id: 7,
@@ -330,7 +357,7 @@ fn spec(device: &Arc<OwnedFd>, q_id: u16, backend: &Arc<BackendSlot>) -> QueueSp
     }
 }
 
-fn char_device() -> (tempfile::NamedTempFile, Arc<OwnedFd>) {
+pub(crate) fn char_device() -> (tempfile::NamedTempFile, Arc<OwnedFd>) {
     let file = tempfile::NamedTempFile::new().unwrap();
     let fd = Arc::new(OwnedFd::from(file.reopen().unwrap()));
     (file, fd)
@@ -411,24 +438,21 @@ impl BlockBacking for MemoryRef {
 }
 
 #[test]
-fn queues_of_several_devices_share_a_thread_and_go_to_the_least_loaded() {
+fn queues_of_several_devices_share_a_thread() {
     let fake = Fake::default();
-    let threads = [ring_thread(&fake), ring_thread(&Fake::default())];
+    let thread = ring_thread(&fake);
     let (_file, device) = char_device();
     let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
-    let first = QueueThread::least_loaded(&threads).unwrap();
-    let a = first.serve(spec(&device, 0, &backend)).unwrap();
-    let b = first.serve(spec(&device, 1, &backend)).unwrap();
-    assert_eq!(threads[0].queues(), 2);
-    let next = QueueThread::least_loaded(&threads).unwrap();
-    assert_eq!(next.queues(), 0);
+    let a = thread.serve(spec(&device, 0, &backend)).unwrap();
+    let b = thread.serve(spec(&device, 1, &backend)).unwrap();
+    assert_eq!(thread.queues(), 2);
     // Each queue ends on its own.
     fake.abort_all(SHAPE.queue_depth, &[1]);
     assert_eq!(b.join(WAIT), Some(QueueEnd::Stopped));
     assert_eq!(a.join(Duration::from_millis(20)), None);
     fake.abort_all(SHAPE.queue_depth, &[0]);
     assert_eq!(a.join(WAIT), Some(QueueEnd::Stopped));
-    assert_eq!(threads[0].queues(), 0);
+    assert_eq!(thread.queues(), 0);
 }
 
 #[test]
@@ -471,7 +495,7 @@ fn a_failed_fetch_fails_the_queue_and_raises_the_devices_failure() {
         fake.complete(0, tag, UBLK_IO_RES_ABORT);
     }
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
-    assert!(health.failed());
+    assert!(health.reason().is_some());
 }
 
 #[test]
@@ -487,7 +511,7 @@ fn a_commit_the_ring_refuses_ends_its_tag_and_fails_the_queue() {
     fake.wait_for("every fetch", |d| (d.held.len() == 4).then_some(()));
     fake.with(|d| d.refuse_push = Some(EBADF));
     fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 1));
-    fake.wait_for("the failure", |_| health.failed().then_some(()));
+    fake.wait_for("the failure", |_| health.reason().map(drop));
     for tag in 1..4 {
         fake.complete(0, tag, UBLK_IO_RES_ABORT);
     }
@@ -509,7 +533,7 @@ fn a_backing_that_panics_is_answered_eio_and_fails_the_device() {
     let handle = thread.serve(spec).unwrap();
     fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 1));
     assert_eq!(fake.commit(0, 0, 1), -EIO);
-    assert!(health.failed());
+    assert!(health.reason().is_some());
     // A fenced device answers every request EIO without failing.
     backend.fence();
     fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 1));
@@ -544,18 +568,93 @@ fn a_request_held_past_the_stall_is_found() {
 }
 
 #[test]
-fn a_ring_that_cannot_be_entered_ends_every_queue() {
+fn a_ring_that_cannot_be_entered_fails_every_device_and_closes_before_a_queue_ends() {
     let fake = Fake::default();
     let thread = ring_thread(&fake);
     let (_file, device) = char_device();
     let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
-    let a = thread.serve(spec(&device, 0, &backend)).unwrap();
-    let b = thread.serve(spec(&device, 1, &backend)).unwrap();
+    let specs = [0, 1].map(|q_id| spec(&device, q_id, &backend));
+    let healths = specs.each_ref().map(|spec| Arc::clone(&spec.health));
+    let queues = specs.map(|spec| thread.serve(spec).unwrap());
+    assert!(thread.is_alive());
     fake.with(|d| d.broken = true);
-    assert_eq!(a.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
-    assert_eq!(b.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
+    for (queue, health) in queues.iter().zip(&healths) {
+        assert_eq!(queue.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
+        assert!(
+            health
+                .reason()
+                .is_some_and(|reason| reason.contains("ring failed"))
+        );
+        assert_eq!(
+            fake.with(|d| d.closed),
+            1,
+            "a queue ends with its ring closed"
+        );
+    }
     // The thread is gone: a new queue cannot be handed over.
+    assert!(!thread.is_alive());
     assert!(thread.serve(spec(&device, 0, &backend)).is_err());
+    assert_eq!(thread.queues(), 0);
+}
+
+#[test]
+fn a_ring_thread_that_panics_fails_its_devices() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    let spec = spec(&device, 0, &backend);
+    let health = Arc::clone(&spec.health);
+    let queue = thread.serve(spec).unwrap();
+    fake.with(|d| d.panics = true);
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 1));
+    assert_eq!(queue.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
+    assert!(
+        health
+            .reason()
+            .is_some_and(|reason| reason.contains("panicked"))
+    );
+    assert!(!thread.is_alive());
+}
+
+#[test]
+fn an_error_that_goes_away_costs_no_queue() {
+    static LOCAL: UblkMetrics = UblkMetrics::new();
+    let fake = Fake::default();
+    let thread = ring_thread_on(&fake, ReadPool::start_counted(1, &LOCAL).unwrap());
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    let spec = spec(&device, 0, &backend);
+    let health = Arc::clone(&spec.health);
+    // As the queue is armed, and as it waits for its requests.
+    let (again, busy) = (
+        rustix::io::Errno::AGAIN.raw_os_error(),
+        rustix::io::Errno::BUSY.raw_os_error(),
+    );
+    fake.with(|d| d.faults.extend([again, again]));
+    let queue = thread.serve(spec).unwrap();
+    fake.wait_for("every fetch", |d| (d.held.len() == 4).then_some(()));
+    fake.with(|d| d.faults.extend([again, busy, again]));
+    fake.request(0, 0, desc(UBLK_IO_OP_READ, 0, 1));
+    assert_eq!(fake.commit(0, 0, 1), 512);
+    fake.wait_for("the entries", |d| {
+        (d.faults.is_empty() && d.waits && d.done.is_empty()).then_some(())
+    });
+    // A full submission queue, and the kernel takes nothing as an answer is to be handed over.
+    fake.with(|d| {
+        d.capacity = Some(1);
+        d.pending = 1;
+        d.faults.extend([again, again]);
+    });
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 0, 1));
+    assert_eq!(fake.commit(0, 1, 1), 512, "the answer reaches the driver");
+    fake.with(|d| d.capacity = None);
+    assert!(health.reason().is_none() && thread.is_alive());
+    assert_eq!(LOCAL.enter_retries_of(crate::metrics::EnterRetry::Again), 6);
+    assert_eq!(LOCAL.enter_retries_of(crate::metrics::EnterRetry::Busy), 1);
+    assert_eq!(LOCAL.ring_threads_ended(), 0);
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(queue.join(WAIT), Some(QueueEnd::Stopped));
 }
 
 #[test]
@@ -889,7 +988,7 @@ fn detached_reads_are_answered_when_finished_and_eio_when_dropped() {
     // Dropped unanswered: EIO, and the device has not failed.
     drop(second);
     assert_eq!(fake.commit(0, 1, 1), -EIO);
-    assert!(!health.failed());
+    assert!(health.reason().is_none());
     fake.abort_all(SHAPE.queue_depth, &[0]);
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
 }

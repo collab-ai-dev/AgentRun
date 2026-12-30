@@ -573,6 +573,8 @@ impl RemoteProcess {
     /// started for the next process, closing the block devices it holds within 2 s. Each step
     /// is bounded, so a stop ends within the unit's stop timeout whatever its tasks do.
     pub async fn stop(self) {
+        // First: a member that leaves from here on takes no device with it.
+        self.service.backings().driver().stopping();
         self.stop.cancel();
         end_within(self.tasks, STOP_FETCHES).await;
         self.service.close_stock().await;

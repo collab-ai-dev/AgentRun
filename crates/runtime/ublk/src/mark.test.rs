@@ -143,3 +143,40 @@ fn a_lock_on_a_file_its_name_no_longer_reaches_is_refused() {
         MarkState::Free(_)
     ));
 }
+
+#[test]
+fn a_gone_process_s_mark_is_held_as_long_as_its_devices_are_in_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = MarkFile::create(dir.path()).unwrap();
+    let gone = |_: ()| {
+        let file = MarkFile::create(dir.path()).unwrap();
+        file.mark()
+    };
+    let (swept, served, empty) = (gone(()), gone(()), gone(()));
+    let live = MarkFile::create(dir.path()).unwrap();
+    let marks = HeldMarks::new(own.mark(), dir.path().to_path_buf());
+    let other = HeldMarks::new(live.mark(), dir.path().to_path_buf());
+    let may = |marks: &HeldMarks, mark, keep| marks.may_delete(mark, keep).unwrap();
+    assert_eq!(may(&marks, own.mark(), false), MayDelete::Yes);
+    assert_eq!(may(&marks, live.mark(), false), MayDelete::NotNow);
+    assert_eq!(
+        may(&marks, DeviceMark::new(5).unwrap(), false),
+        MayDelete::Never
+    );
+    assert_eq!(may(&marks, swept, false), MayDelete::Yes);
+    assert_eq!(may(&marks, served, true), MayDelete::Yes);
+    assert_eq!(may(&marks, empty, true), MayDelete::Yes);
+    // Asked again it is still this process's, though its file is locked.
+    assert_eq!(may(&marks, served, false), MayDelete::Yes);
+    assert_eq!(may(&other, swept, false), MayDelete::NotNow);
+
+    // The host could not be read: every file stays, and what was only swept is free again.
+    marks.settle(None);
+    assert!(marks.holds(served) && marks.holds(empty) && !marks.holds(swept));
+    let borne = BTreeSet::from([swept.value(), served.value()]);
+    marks.settle(Some(&borne));
+    assert!(marks.holds(served) && !marks.holds(empty));
+    assert!(!dir.path().join(empty.file_name()).exists());
+    assert_eq!(may(&other, swept, false), MayDelete::Yes);
+    assert_eq!(may(&other, served, false), MayDelete::NotNow);
+}

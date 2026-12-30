@@ -34,6 +34,10 @@ impl QueueRing for IoRing {
         IoRing::room(self)
     }
 
+    fn queued(&mut self) -> usize {
+        IoRing::queued(self)
+    }
+
     fn push_command(
         &mut self,
         device: &Arc<OwnedFd>,

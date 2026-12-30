@@ -10,7 +10,8 @@ fn a_device_serves_its_backing_and_goes_away() {
 
     use agentrun_ublk::{
         BackendSlot, ControlCommands, ControlThread, DeviceMark, DeviceShape, DeviceTurns,
-        DiskShape, QueueThread, ReadPool, ServedDevice, SourceBacking, SystemClock, add_device,
+        DiskShape, QueueThread, ReadPool, RingThreads, ServedDevice, SourceBacking, SystemClock,
+        add_device,
     };
     use agentrun_ublk_sys::abi::{
         UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_USER_COPY,
@@ -59,10 +60,11 @@ fn a_device_serves_its_backing_and_goes_away() {
     let backend = Arc::new(BackendSlot::bound(Box::new(SourceBacking::new(
         bytes.clone(),
     ))));
-    let rings = vec![
-        QueueThread::spawn("ublk-ring-0".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
-        QueueThread::spawn("ublk-ring-1".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
-    ];
+    let pool = ReadPool::start(4).unwrap();
+    let rings = RingThreads::start(2, move |n| {
+        QueueThread::spawn(format!("ublk-ring-{n}"), Arc::clone(&pool))
+    })
+    .unwrap();
     let turns = DeviceTurns::new();
     let (device, _) = ServedDevice::bring_up(
         &control,
@@ -84,7 +86,7 @@ fn a_device_serves_its_backing_and_goes_away() {
     assert!(!device.failed());
     let dev_id = device.dev_id();
     device
-        .take_down(&control, &SystemClock, &turns, || Ok(()))
+        .take_down(&control, &SystemClock, &turns, || ())
         .unwrap();
     // The kernel gives a freed ID to the next device added, which a test running beside this one
     // may add at once: the device this test marked is gone.
@@ -109,7 +111,8 @@ fn a_writable_device_carries_a_filesystem() {
     use agentrun_error::BoxError;
     use agentrun_ublk::{
         BackendSlot, BlockBacking, ControlCommands, ControlThread, DeviceMark, DeviceShape,
-        DeviceTurns, DiskShape, QueueThread, ReadPool, ServedDevice, SystemClock, add_device,
+        DeviceTurns, DiskShape, QueueThread, ReadPool, RingThreads, ServedDevice, SystemClock,
+        add_device,
     };
     use agentrun_ublk_sys::abi::{
         UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_USER_COPY,
@@ -184,10 +187,11 @@ fn a_writable_device_carries_a_filesystem() {
     let backend = Arc::new(BackendSlot::bound(Box::new(Memory(Arc::clone(
         &disk_bytes,
     )))));
-    let rings = vec![
-        QueueThread::spawn("ublk-ring-0".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
-        QueueThread::spawn("ublk-ring-1".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
-    ];
+    let pool = ReadPool::start(4).unwrap();
+    let rings = RingThreads::start(2, move |n| {
+        QueueThread::spawn(format!("ublk-ring-{n}"), Arc::clone(&pool))
+    })
+    .unwrap();
     let turns = DeviceTurns::new();
     let (device, _) = ServedDevice::bring_up(
         &control,
@@ -239,7 +243,7 @@ fn a_writable_device_carries_a_filesystem() {
     })();
     let failed = device.failed();
     device
-        .take_down(&control, &SystemClock, &turns, || Ok(()))
+        .take_down(&control, &SystemClock, &turns, || ())
         .unwrap();
     let read = steps.unwrap();
     assert!(read == written, "the file read back differs");
@@ -264,7 +268,8 @@ fn a_device_whose_consumer_is_gone_is_taken_down_at_once_and_an_open_one_waits()
 
     use agentrun_ublk::{
         BackendSlot, ControlCommands, ControlThread, DeviceMark, DeviceShape, DeviceTurns,
-        DiskShape, QueueThread, ReadPool, ServedDevice, SourceBacking, SystemClock, add_device,
+        DiskShape, QueueThread, ReadPool, RingThreads, ServedDevice, SourceBacking, SystemClock,
+        add_device,
     };
     use agentrun_ublk_sys::abi::{
         UBLK_F_CMD_IOCTL_ENCODE, UBLK_F_NO_AUTO_PART_SCAN, UBLK_F_USER_COPY,
@@ -310,10 +315,11 @@ fn a_device_whose_consumer_is_gone_is_taken_down_at_once_and_an_open_one_waits()
         read_only: true,
         discard: false,
     };
-    let rings = vec![
-        QueueThread::spawn("ublk-ring-0".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
-        QueueThread::spawn("ublk-ring-1".to_owned(), ReadPool::start(4).unwrap()).unwrap(),
-    ];
+    let pool = ReadPool::start(4).unwrap();
+    let rings = RingThreads::start(2, move |n| {
+        QueueThread::spawn(format!("ublk-ring-{n}"), Arc::clone(&pool))
+    })
+    .unwrap();
     let turns = DeviceTurns::new();
     let bring_up = || {
         let info = add_device(&control, shape, flags, DeviceMark::mint().unwrap()).unwrap();
@@ -355,7 +361,7 @@ fn a_device_whose_consumer_is_gone_is_taken_down_at_once_and_an_open_one_waits()
     let dev_id = device.dev_id();
     let begun = Instant::now();
     let report = device
-        .take_down(&control, &SystemClock, &turns, || Ok(()))
+        .take_down(&control, &SystemClock, &turns, || ())
         .unwrap();
     let took = begun.elapsed();
     eprintln!("a device whose consumer is gone: {report:?}, {took:?}");
@@ -367,7 +373,7 @@ fn a_device_whose_consumer_is_gone_is_taken_down_at_once_and_an_open_one_waits()
     let dev_id = device.dev_id();
     let held = std::fs::File::open(device.block_path()).unwrap();
     let report = std::thread::scope(|scope| {
-        let taking = scope.spawn(|| device.take_down(&control, &SystemClock, &turns, || Ok(())));
+        let taking = scope.spawn(|| device.take_down(&control, &SystemClock, &turns, || ()));
         std::thread::sleep(Duration::from_millis(500));
         assert!(!taking.is_finished(), "the delete waits for the open");
         drop(held);

@@ -17,6 +17,7 @@ struct Script {
     starts: Mutex<VecDeque<i32>>,
     recoveries: Mutex<VecDeque<i32>>,
     stop: Option<i32>,
+    delete: Option<i32>,
     shape: Option<DeviceShape>,
 }
 
@@ -87,7 +88,7 @@ impl ControlCommands for Script {
 
     fn delete(&self, dev_id: u32) -> Result<(), i32> {
         self.call(format!("delete {dev_id}"));
-        Ok(())
+        self.delete.map_or(Ok(()), Err)
     }
 
     fn start_recovery(&self, dev_id: u32) -> Result<(), i32> {
@@ -129,6 +130,15 @@ impl Clock for FakeClock {
     fn sleep(&self, duration: Duration) {
         *self.at.lock() += duration;
         self.slept.lock().push(duration);
+    }
+}
+
+fn recovery(pid: i32) -> Recovery {
+    Recovery {
+        dev_id: 5,
+        expected: DeviceShape::DEFAULT,
+        pid,
+        quiesce: Duration::from_secs(40),
     }
 }
 
@@ -183,10 +193,16 @@ fn a_recovery_waits_retries_arms_and_ends() {
     script.recoveries.lock().extend([16, 16, 0]);
     let clock = FakeClock::new();
     let mut armed = false;
-    let report = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 200, || {
-        armed = true;
-        Ok(())
-    })
+    let report = recover_device(
+        &script,
+        &clock,
+        recovery(200),
+        || Ok(()),
+        || {
+            armed = true;
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(armed);
     assert_eq!(report.quiesce_wait, Duration::from_millis(100));
@@ -208,7 +224,7 @@ fn a_dead_device_is_taken_back_too() {
     let script = Script::default();
     script.states.lock().push_back(UBLK_S_DEV_DEAD);
     let clock = FakeClock::new();
-    recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap();
+    recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap();
 }
 
 #[test]
@@ -216,12 +232,12 @@ fn a_device_that_stays_live_is_not_taken() {
     let script = Script::default();
     script.states.lock().push_back(UBLK_S_DEV_LIVE);
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap_err();
+    let err = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap_err();
     assert!(matches!(err, UblkError::NotQuiesced { .. }));
-    assert_eq!(clock.slept.lock().len(), 240);
+    assert_eq!(clock.slept.lock().len(), 800, "40 s in steps of 50 ms");
     let fail_io = Script::default();
     fail_io.states.lock().push_back(UBLK_S_DEV_FAIL_IO);
-    assert!(recover_device(&fail_io, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).is_err());
+    assert!(recover_device(&fail_io, &clock, recovery(1), || Ok(()), || Ok(())).is_err());
 }
 
 #[test]
@@ -234,7 +250,7 @@ fn a_recovery_needs_the_created_shape() {
         ..Script::default()
     };
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap_err();
+    let err = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap_err();
     assert!(matches!(err, UblkError::ShapeMismatch { .. }));
     assert!(
         !script
@@ -249,7 +265,7 @@ fn a_busy_device_past_five_seconds_stays_quiesced() {
     let script = Script::default();
     script.recoveries.lock().extend([16; 400]);
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap_err();
+    let err = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap_err();
     assert_eq!(err.errno(), Some(16));
     assert!(!script.calls().iter().any(|c| c.starts_with("delete")));
 }
@@ -258,70 +274,106 @@ fn a_busy_device_past_five_seconds_stays_quiesced() {
 fn a_failed_arm_ends_no_recovery() {
     let script = Script::default();
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || {
-        SettingsSnafu { reason: "no ring" }.fail()
-    })
+    let err = recover_device(
+        &script,
+        &clock,
+        recovery(1),
+        || Ok(()),
+        || SettingsSnafu { reason: "no ring" }.fail(),
+    )
     .unwrap_err();
     assert!(matches!(err, UblkError::Settings { .. }));
     assert!(!script.calls().iter().any(|c| c.starts_with("end_recovery")));
 }
 
+/// The driver notices a dead server late where every tag of a queue was being served: 30 s after
+/// the oldest request.
+#[test]
+fn a_device_that_is_quiesced_after_half_a_minute_is_taken_back() {
+    let script = Script::default();
+    let mut states = vec![UBLK_S_DEV_LIVE; 31 * 20];
+    states.push(UBLK_S_DEV_QUIESCED);
+    script.states.lock().extend(states);
+    let clock = FakeClock::new();
+    let report = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap();
+    assert_eq!(report.quiesce_wait, Duration::from_secs(31));
+}
+
+#[test]
+fn a_recovery_is_recorded_after_the_wait_and_before_its_first_command() {
+    let script = Script::default();
+    script
+        .states
+        .lock()
+        .extend([UBLK_S_DEV_LIVE, UBLK_S_DEV_QUIESCED]);
+    let clock = FakeClock::new();
+    let begin = || {
+        script.call("recorded".to_owned());
+        Ok(())
+    };
+    recover_device(&script, &clock, recovery(1), begin, || Ok(())).unwrap();
+    assert_eq!(
+        script.calls(),
+        [
+            "info 5",
+            "info 5",
+            "recorded",
+            "start_recovery 5",
+            "end_recovery 5 1"
+        ]
+    );
+    // What cannot be recorded is not begun.
+    let script = Script::default();
+    let begin = || SettingsSnafu { reason: "full" }.fail();
+    assert!(recover_device(&script, &clock, recovery(1), begin, || Ok(())).is_err());
+    assert_eq!(script.calls(), ["info 5"]);
+}
+
 #[test]
 fn a_teardown_runs_every_step_in_order() {
     let script = Script {
-        stop: Some(19),
+        stop: Some(22),
         ..Script::default()
     };
-    let order = Mutex::new(Vec::new());
-    let err = teardown(
-        &script,
-        &FakeClock::new(),
-        5,
-        || {
-            order.lock().push("record");
-            Ok(())
-        },
-        || {
-            order.lock().push("join");
-            Ok(())
-        },
-    )
-    .unwrap_err();
-    assert_eq!(err.errno(), Some(19));
-    assert_eq!(*order.lock(), vec!["record", "join"]);
-    assert_eq!(script.calls(), vec!["stop 5", "delete 5"]);
+    let report = teardown(&script, &FakeClock::new(), 5, || {
+        script.call("stopped".to_owned())
+    })
+    .unwrap();
+    assert_eq!(
+        report.stop_errno,
+        Some(22),
+        "the device is gone all the same"
+    );
+    assert_eq!(script.calls(), vec!["stop 5", "stopped", "delete 5"]);
 }
 
 #[test]
 fn a_teardown_answers_each_step_s_time() {
     let script = Script::default();
     let clock = FakeClock::new();
-    let report = teardown(
-        &script,
-        &clock,
-        5,
-        || Ok(()),
-        || {
-            clock.sleep(Duration::from_millis(30));
-            Ok(())
-        },
-    )
+    let report = teardown(&script, &clock, 5, || {
+        clock.sleep(Duration::from_millis(30))
+    })
     .unwrap();
     assert_eq!(
         report,
         TeardownReport {
-            turn: Duration::ZERO,
-            stop: Duration::ZERO,
             join: Duration::from_millis(30),
-            delete: Duration::ZERO,
+            ..TeardownReport::default()
         }
     );
 }
 
 #[test]
-fn an_unstarted_device_is_deleted_after_its_record() {
-    let script = Script::default();
-    let err = delete_unstarted(&script, 9, || SettingsSnafu { reason: "gone" }.fail());
-    assert!(err.is_err());
-    assert_eq!(script.calls(), vec!["delete 9"]);
+fn a_delete_is_asked_once_and_an_interrupted_wait_is_its_answer() {
+    for (errno, gone) in [(4, true), (19, true), (1, false)] {
+        let script = Script {
+            delete: Some(errno),
+            ..Script::default()
+        };
+        assert_eq!(delete_device(&script, 9).is_ok(), gone, "errno {errno}");
+        assert_eq!(script.calls(), ["delete 9"]);
+        let torn = teardown(&script, &FakeClock::new(), 9, || ());
+        assert_eq!(torn.is_ok(), gone, "errno {errno}");
+    }
 }

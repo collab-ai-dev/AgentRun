@@ -87,7 +87,6 @@ fn memory_spec(system: &Path) -> MemoryBackingSpec {
             queues: 4,
             queue_depth: 64,
             max_io_bytes: 256 << 10,
-            resume: None,
             part: None,
             base: None,
         }),

@@ -56,6 +56,18 @@ pub enum ThreadKind {
     Pool,
 }
 
+/// Why a ring thread enters its ring again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "errno")]
+pub enum EnterRetry {
+    /// `EAGAIN`: no memory for a request.
+    Again,
+    /// `EBUSY`: no room for a completion.
+    Busy,
+    /// `ENOMEM`.
+    NoMemory,
+}
+
 /// The kind of device a stocked shape serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 #[label(name = "shape")]
@@ -105,6 +117,10 @@ pub struct UblkMetrics {
     ublk_busy_seconds_total: ShardedCounter<SHARDS, ThreadKind, { ThreadKind::CARDINALITY }>,
     /// Reads handed to the device I/O pool and not yet taken.
     ublk_pool_queued_tasks: Gauge,
+    /// Entries of a ring that were tried again.
+    ublk_ring_enter_retries_total: Counter<EnterRetry, { EnterRetry::CARDINALITY }>,
+    /// Ring threads that ended with queues or a broken ring: each of their devices failed.
+    ublk_ring_threads_ended_total: Counter,
 }
 
 impl std::fmt::Debug for UblkMetrics {
@@ -211,6 +227,26 @@ impl UblkMetrics {
     pub fn pool_queued(&self, tasks: u64) {
         self.ublk_pool_queued_tasks
             .set(i64::try_from(tasks).unwrap_or(i64::MAX));
+    }
+
+    /// Counts an entry of a ring that is tried again.
+    pub fn enter_retried(&self, why: EnterRetry) {
+        self.ublk_ring_enter_retries_total.with(why).inc();
+    }
+
+    /// The entries of a ring tried again for `why`.
+    pub fn enter_retries_of(&self, why: EnterRetry) -> u64 {
+        self.ublk_ring_enter_retries_total.get(why)
+    }
+
+    /// Counts a ring thread that ended with its ring.
+    pub fn ring_thread_ended(&self) {
+        self.ublk_ring_threads_ended_total.inc();
+    }
+
+    /// The ring threads that ended with their ring.
+    pub fn ring_threads_ended(&self) -> u64 {
+        self.ublk_ring_threads_ended_total.value()
     }
 
     /// Reads answered by `path`, since the process started.

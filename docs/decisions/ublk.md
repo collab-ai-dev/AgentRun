@@ -69,10 +69,10 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Field | Record |
 |---|---|
 | Problem | Devices outlive the process that made them; a sweep must never delete a device another live process serves |
-| Baseline | Each device carries its process's random mark in `ublksrv_flags`; a sweep deletes an unstarted device only under its mark's file lock ([node/ublk-devices.md](../node/ublk-devices.md#device-marks)) |
+| Baseline | Each device carries its process's random mark in `ublksrv_flags`; a sweep deletes a device only under its mark's file lock: an unstarted one by its mark, a started one where a record of the node names its mark and its disk's sequence number ([node/ublk-devices.md](../node/ublk-devices.md#device-marks)) |
 | Alternatives | Sweeping by age or by ID |
-| Cost | One file lock a mark |
-| Failure | A started device of a dead process is never swept (a leak until the host resets) |
+| Cost | One file lock a mark; two small records in memory for each start and stop |
+| Failure | A started device that no readable record names is never swept (a leak until the host resets) |
 | Evidence | DR-330 |
 | Qualification | Sweep tests with two processes |
 | Reversal | None |
@@ -82,7 +82,7 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Field | Record |
 |---|---|
 | Problem | A dying remote process must release what its replacement needs before a block device's last close, which may wait for a read only the replacement answers |
-| Baseline | Block devices sit on the process's lowest descriptors (a dying process releases them last); the node lock is a record lock; a new process takes devices back by the recovery sequence and never deletes one it failed to recover; a teardown stops while queues serve, joins, deletes, and runs every step even after a failure ([node/ublk-devices.md](../node/ublk-devices.md#recovery-by-a-new-remote-process)) |
+| Baseline | Block devices sit on the process's lowest descriptors (a dying process releases them last); the node lock is a record lock; a new process takes devices back by the recovery sequence, sends no device a second recovery, and stops one that it failed to recover after telling its members; a teardown stops while queues serve, joins, deletes, and runs every step even after a failure ([node/ublk-devices.md](../node/ublk-devices.md#recovery-by-a-new-remote-process)) |
 | Alternatives | A helper process that holds descriptors; unsharing the descriptor table; `UBLK_F_USER_RECOVERY_FAIL_IO` (absent on the kernels measured) |
 | Cost | The release order is the kernel's behavior, not a contract |
 | Failure | Without the reissue flag a recovered device drops the guest's writes that were at the dead server |

@@ -122,11 +122,14 @@ fn device_plane(
     settings: &ProcessSettings,
     probes: Option<agentrun_capability::ProbeContext>,
 ) -> Result<
-    Option<agentrun_remote::driver::stock::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>>,
+    Option<
+        agentrun_remote::driver::stocked::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>,
+    >,
 > {
     use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
     use agentrun_remote::driver::ahead::{AheadPlane, AheadSettings, StartedAhead};
-    use agentrun_remote::driver::stock::{PlaneStock, StockSettings, StockedPlane};
+    use agentrun_remote::driver::stock::{PlaneStock, StockSettings};
+    use agentrun_remote::driver::stocked::StockedPlane;
     let Some(probes) = probes else {
         return Ok(None);
     };
@@ -148,19 +151,12 @@ fn device_plane(
     let pool = &configuration.pool.ublk;
     let stock_settings =
         StockSettings::new(pool, configuration.remote_memory.device_queues, settings);
-    let ahead_settings = AheadSettings::new(
-        pool,
-        &stock_settings,
-        &plane.caps(),
-        &settings.unit.system_dir,
-    );
+    let ahead_settings = AheadSettings::new(pool, &stock_settings, &plane.caps());
     let stock = PlaneStock::open(
-        plane.stock_parts(),
+        plane.stock_parts(&settings.unit.run_dir),
         stock_settings.without_started(&ahead_settings),
     );
-    // Opened where a kind is kept, and where a gone process left devices started ahead: only
-    // its sweep stops those, whether or not this node keeps any.
-    let ahead = StartedAhead::open_where_needed(
+    let ahead = StartedAhead::open(
         std::sync::Arc::clone(&plane) as std::sync::Arc<dyn AheadPlane>,
         std::sync::Arc::clone(&stock),
         ahead_settings,

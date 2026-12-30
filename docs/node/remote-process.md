@@ -61,8 +61,8 @@ device is put on it with `dup3`, so every descriptor it opens later is above the
 9. Open the peer endpoint ([contracts/peer-transport.md](../contracts/peer-transport.md)) and the
 durable origin client.
 
-10. Open the device stock, then reopen every backing an earlier process left: memory devices, then
-shared image devices, then backings ([Health and restart](#health-and-restart)).
+10. Open the device stock, take every shared device an earlier process left in hand, then reopen its
+backings ([Health and restart](#health-and-restart)).
 
 11. Serve.
 
@@ -82,7 +82,8 @@ under a churn of restores (inferred, not reproduced: a later churn showed no sta
 | A queue's reads and their decode (polled once inline on the ring thread within a small budget) that wait on no fetch, and those that must block on no fetch: a decoded image's file on a cold page cache | The device I/O pool | `remote.device_io_threads` (64) |
 | A memory device's read the node does not hold every byte of (one it holds is answered on its ring thread): handed off, it waits for room among 256 MiB of such reads' buffers holding no buffer and no thread, makes its buffer only then, fetches and decodes; the ring thread copies the answer out and commits it | A task of the device reads' runtime; only a fetch it joins is the serving runtime's | `remote.device_read_threads` (64), which no fill, fetch or publication shares: a guest's fault waits for this read, and on the serving runtime it waited behind work no guest waits for. Measured: at 1,000 restores of 128 checkpoints a read handed off took 6.6 ms on the serving runtime against 0.37 ms answered inline |
 | A served disk base's or an image device's read whose chain lacks bytes the node does not hold (the frames or ranges no decoded block keeps and no local class holds), as its ring thread tells without opening a file or making a read that may wait (bytes it cannot tell so count as lacking): handed off as a memory device's is, it takes room among the same 256 MiB, warms what its chain lacks through the broker (a warm of bytes held fetches nothing), then decodes on the worker from what is held and from the runs its warms waited for, in the sparse cache yet or not; a read whose warmed bytes went before it read them warms again, at most twice. A read whose warm fails, or whose bytes went a third time, reads on a blocking thread of the serving runtime under a permit of the reads the kernel would make wait (below), waiting for it as a task; that thread makes the read's own looks into the sparse cache and takes no second permit, and the read may fetch again: never on a device I/O pool thread, which no read that may wait on a fetch holds | A task of the device reads' runtime, as a memory device's read; its last resort a blocking thread of the serving runtime | The same runtime and the same room: a read that waits on a fetch holds no thread, and the queues' depth bounds the tasks (each holds its tag). `agentrun_remote_device_reads_waiting{kind}` counts them |
-| Starting devices ahead of demand, and stopping those a gone process started ahead ([ublk-devices.md](ublk-devices.md#devices-started-ahead)) | One thread for each kind kept (memory, disk), one device at a time and only while no start runs, and one sweeping thread that ends when its sweep does | 3 |
+| Starting devices ahead of demand, and stopping what gone processes left ([ublk-devices.md](ublk-devices.md#device-marks)) | One thread for each kind kept (memory, disk), one device at a time and only while no start runs, and one sweeping thread that ends when its sweep does | 3 |
+| Taking the devices of a gone process back at the start ([ublk-devices.md](ublk-devices.md#recovery-by-a-new-remote-process)) | Threads of their own that end with the last recovery | 64 |
 | Opens, closes and takeovers of backings: their records directories and records, their devices, the block devices' descriptors | The block-file pool (threads `remote-block-file-<n>`), made as jobs need them, kept between jobs and ended after 10 s idle. An open, a close or a takeover takes one of 32 places before it is handed a thread and gives it back on that thread as its work ends, not when its answer's task next runs. A founding of a shared device gives its place back for one of 128 founding places where one is free, and keeps it where none is ([Backings and their records](#backings-and-their-records)) | 32 places and 128 founding places: 160 |
 | Device control commands (add, parameters, start, recovery, stop, delete) | One control ring, driven by one thread; the kernel runs its commands on workers of its own | `remote.device_control_workers`: 0 leaves the kernel's bound, the fewer of the ring's depth (4,096) and four for each CPU; set once, before the first command |
 | Closing a queue's ring and unmapping it | One closing thread | 1 |
@@ -107,7 +108,7 @@ Peer imports run 2 at once, peer fetches 2. The process's thread bound is the su
 workers and blocking threads, the background runtime, two threads per ring thread, the device I/O pool, the device reads'
 runtime, the control-ring thread, the closing thread, the control channel's thread and workers, the refill threads (2 + the
 fewer of the queues and `max_vcpus`), the threads that keep devices started ahead (one for each of the two kinds and one
-that sweeps a gone process's: 3), `snapshot.encode_threads`, and the prefault and block-file threads above: 718 threads at
+that sweeps what gone processes left: 3), the threads that take devices back (64), `snapshot.encode_threads`, and the prefault and block-file threads above: 782 threads at
 the defaults.
 
 **The ring loop.** A queue goes to the ring thread that holds the fewest queues; the first queue of a device builds every ring
@@ -148,12 +149,12 @@ read by the remote process at each open.
 |---|---|---|
 | Memory backing | `<system_dir>/memory-backings/<sandbox>-<execution>` | specification, owner, armed (a pager), progress, device, removals |
 | Root backing | `<system_dir>/root-backings/<sandbox>-<execution>` | specification, backing, owner (with immutable base bindings), links to shared progress and read records |
-| Memory device | `<system_dir>/memory-devices/<key>-<instance>` | The device's record; a part device's descriptor |
-| Immutable disk base | `device-bases/disk-devices/<key>-<instance>` under the delta root | Source metadata, the device record, its descriptor and alias, shared progress and read history |
-| Shared image device | `device-bases/lower-devices/<key>-<instance>` under the delta root | The device's record and retained descriptor, with its shape |
+| Shared device: a memory device, a served disk base or an image device | `<run_dir>/shared/<kind>/<name>` | `spec.json`, what it serves and under whose grants; `device.json`, the started device with its mark and its disk's sequence number |
+| Started device that serves nobody | `<run_dir>/started-disks/<id>` | Its mark, its disk's sequence number and what was being done with it |
 | Stocked device | `<system_dir>/device-stock/<id>` | The mark it was added under |
 
-A backing writes its records before it answers ready and removes them at close. No record is synced.
+A backing writes its records before it answers ready and removes them at close. Its `devices.json` names its shared devices,
+by which it has the same ones again in the next process. No record is synced.
 Each record names the channel version that wrote it.
 
 **Opens and foundings.** An open, a close and a takeover run on the block-file pool ([Threads](#threads)). An open makes its
@@ -587,7 +588,7 @@ write-behind rooms, the startup floor).
 
 | Event | Effect |
 |---|---|
-| The process restarts | Every guest with remote memory or a remote root stalls until the new process reopens its backings; no guest ends. The new process takes each ublk device back with the kernel's user-recovery commands, reopens each backing from its records, and serves. A device it cannot take back ends its backing, and the keeper ends the VM. |
+| The process restarts | Every guest with remote memory or a remote root stalls until the new process reopens its backings; no guest ends. The new process takes each ublk device back with the kernel's user-recovery commands ([ublk-devices.md](ublk-devices.md#recovery-by-a-new-remote-process)), reopens each backing from its records beside that, and serves. A device it cannot take back ends its backing, and the keeper ends the VM. |
 | A record it cannot read | Stays; no device number in it is authority to delete anything. A directory that holds a specification and no device record is removed: no device stands behind it. |
 | The control process restarts | Nothing changes for the remote process; the new control process re-learns the backings with `List` |
 
