@@ -15,19 +15,16 @@
 //! restarted meanwhile) encodes the same objects and answers the same chain: the steps keep no
 //! record and no job's fence holds them.
 
-use std::path::{Path, PathBuf};
-
 use agentrun_artifact_format::VmmIdentity;
-use agentrun_chains::DiskChain;
 use agentrun_chains::round_owned::{ROUND_MEMORY_FILE, read_owned};
-use agentrun_cow::delta::ParentKind;
-use agentrun_identity::{ChainIdentity, ContentDigest};
+use agentrun_identity::{ChainIdentity, ContentDigest, ObjectDigest};
 use snafu::ResultExt;
 
-use crate::disk::{DiskEncoder, LocalBase};
+use crate::disk::DiskEncoder;
+use crate::encode::encode_local;
 use crate::error::{IoSnafu, Result};
 use crate::memory::{GenerationOver, encode_over};
-use crate::record::{RoundOrder, StopOrder};
+use crate::record::{LocalDisk, RoundBase, RoundOrder, StopOrder};
 use crate::stop::Stop;
 use crate::store::{PublicationStore, RECLAIM_WAIT};
 
@@ -38,6 +35,8 @@ pub struct EncodedRound {
     pub memory_chain: ChainIdentity,
     /// The root's chain document at the round's cut, where it was cut and encoded.
     pub rootfs_chain: Option<ContentDigest>,
+    /// The layers of that chain that this node does not hold.
+    pub rootfs_base: Option<RoundBase>,
 }
 
 /// Encodes the round `order` names: its pages as one more generation over its parent, leaving
@@ -70,16 +69,16 @@ pub fn encode_round(
         },
         stop,
     )?;
-    let rootfs_chain = match &order.root_cut {
-        Some(sealed) => encode_root(store, order, sealed, producer, stop).unwrap_or_else(|error| {
+    let root = order.root.as_ref().and_then(|root| {
+        encode_root(store, order, root, producer, stop).unwrap_or_else(|error| {
             tracing::warn!(artifact = %order.artifact_id, round = order.round, %error, "a round's root chain was not encoded");
             None
-        }),
-        None => None,
-    };
+        })
+    });
     Ok(EncodedRound {
         memory_chain: memory.identity(),
-        rootfs_chain,
+        rootfs_chain: root.map(|(chain, _)| chain),
+        rootfs_base: root.and_then(|(_, base)| base),
     })
 }
 
@@ -128,47 +127,42 @@ pub fn encode_stop(
     Ok(chain)
 }
 
-/// The root's chain at a round's cut, whose newest sealed delta is `sealed`: each delta encoded
-/// once over the base file the chain stands on. A chain over any other base, or one met by a
-/// reclaim of the store that does not end within [`RECLAIM_WAIT`], is not encoded: the target
+/// The root's chain at a round's cut, and the layers of it that this node does not hold. It is
+/// encoded as the stop encodes it, which then finds each delta of the rounds encoded. One met by a
+/// reclaim of the store that does not end within [`RECLAIM_WAIT`] is not encoded: the target
 /// fetches its disk at the stop.
 fn encode_root(
     store: &PublicationStore,
     order: &RoundOrder,
-    sealed: &Path,
+    root: &LocalDisk,
     producer: &str,
     stop: &Stop,
-) -> Result<Option<ContentDigest>> {
-    let (Some(dir), Some(name)) = (sealed.parent(), sealed.file_name()) else {
-        return Ok(None);
-    };
-    let chain =
-        DiskChain::from_head(dir, &name.to_string_lossy()).context(crate::error::ChainSnafu)?;
-    let base = match chain.base() {
-        (ParentKind::RawFile, base) => dir.join(base),
-        (kind, _) => {
-            tracing::debug!(artifact = %order.artifact_id, ?kind, "a round's root chain stands on no base file; it is not encoded");
-            return Ok(None);
-        }
-    };
-    let deltas: Vec<PathBuf> = chain.sealed().iter().map(|s| dir.join(&s.name)).collect();
+) -> Result<Option<(ContentDigest, Option<RoundBase>)>> {
     // The guest runs while a round is encoded, so a round waits for a reclaim of the store; where
     // that does not end, the next round or the stop encodes the chain.
     let Some(_activity) = store.encoding_within(RECLAIM_WAIT, stop)? else {
         tracing::debug!(artifact = %order.artifact_id, "a round's root chain waits for a reclaim of the store; it is not encoded");
         return Ok(None);
     };
-    let disk = DiskEncoder {
+    let encoder = DiskEncoder {
         store,
-        compression: order.disk_compression,
+        compression: root.compression,
         tenant: order.artifact_id.tenant(),
         producer,
         stop,
-    }
-    .local(LocalBase::Image(&base), &deltas)?;
-    Ok(Some(ContentDigest::from_bytes(
-        *disk.document.identity().as_bytes(),
-    )))
+    };
+    let disk = encode_local(encoder, root)?;
+    let base = (!disk.referenced.is_empty()).then(|| {
+        let mut lowest = disk.document.document().clone();
+        lowest.lowers.truncate(disk.referenced.len());
+        RoundBase {
+            layers: u32::try_from(disk.referenced.len()).unwrap_or(u32::MAX),
+            image: ObjectDigest::from_bytes(*lowest.assembly_digest().as_bytes()),
+            size: lowest.virtual_size,
+        }
+    });
+    let chain = ContentDigest::from_bytes(*disk.document.identity().as_bytes());
+    Ok(Some((chain, base)))
 }
 
 #[cfg(test)]

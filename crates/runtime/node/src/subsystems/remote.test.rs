@@ -190,11 +190,7 @@ fn a_round_is_asked_again_while_the_remote_process_restarts_and_answers_its_chai
     });
     let root = tempfile::tempdir().unwrap();
     let publication = RemotePublication::new(RemoteChannel::new(&path)).with_rounds(
-        super::super::RoundEncoder::new(
-            root.path(),
-            agentrun_publication::Compression::Lz4,
-            agentrun_publication::Compression::Lz4,
-        ),
+        super::super::RoundEncoder::new(root.path(), agentrun_publication::Compression::Lz4),
     );
     let sandbox = crate::testing::sandbox();
     let artifact = ArtifactId::new_v7(false, sandbox.tenant());
@@ -208,7 +204,7 @@ fn a_round_is_asked_again_while_the_remote_process_restarts_and_answers_its_chai
             dir: &round_dir,
             parent: Some(parent),
             lineage: false,
-            root_cut: None,
+            root: None,
         })
         .unwrap();
     assert_eq!(encoded.memory_chain.as_bytes(), chain.as_bytes());

@@ -86,6 +86,7 @@ fn round(artifact: ArtifactId, memory_chain: ContentDigest) -> RoundPrefetch {
         artifact,
         memory_chain,
         rootfs_chain: None,
+        rootfs_base: None,
         holders: vec![source()],
         deadline_unix_millis: u64::MAX,
     }
@@ -127,6 +128,64 @@ fn each_round_fetches_what_the_store_lacks_from_the_source() {
     assert_eq!(asked[1].manifest, second);
     assert_eq!(asked[1].tenant, artifact.tenant());
     assert_eq!(asked[1].source, source());
+}
+
+/// The source is asked for the layers above those that it says it does not hold, which must be the
+/// lowest of the chain.
+#[test]
+fn a_round_s_disk_is_asked_for_above_the_layers_that_its_source_does_not_hold() {
+    let node = FakeNode::new();
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let artifact = ArtifactId::new_v7(false, tenant);
+    let template = DiskChainDocument::decode(crate::testing::image_chain(b"template").as_bytes());
+    let template = template.unwrap().document().clone();
+    let mut disk = template.clone();
+    let above = |name| DiskLayer {
+        name,
+        ..template.lowers[0].clone()
+    };
+    let delta = ObjectDigest::of_bytes(b"a delta");
+    let assigned = agentrun_identity::AssignedName::new_v7(tenant);
+    (disk.lowers).extend([ObjectName::Content(delta), ObjectName::Assigned(assigned)].map(above));
+    let disk = served(&node, disk.freeze().unwrap().bytes());
+    let base = RoundBase {
+        layers: 1,
+        image: ObjectDigest::from_bytes(*template.assembly_digest().as_bytes()),
+        size: template.virtual_size,
+    };
+    let memory = served(&node, &chain(artifact, 1));
+    let of = |rootfs_base| RoundPrefetch {
+        rootfs_chain: Some(disk),
+        rootfs_base,
+        ..round(artifact, memory)
+    };
+    let asked = |rootfs_base| -> Vec<ObjectDigest> {
+        node.engine().prefetch_round(&of(rootfs_base)).unwrap();
+        let fetches = node.remote.peer_fetches.lock();
+        let last = fetches.last().unwrap();
+        assert_eq!(last.manifest, disk);
+        last.objects.iter().map(|object| object.digest).collect()
+    };
+    // No peer serves an object of an assigned name by its content.
+    assert_eq!(asked(Some(base)), [delta]);
+    assert_eq!(asked(None), [ObjectDigest::of_bytes(b"template"), delta]);
+    let wrong = [
+        RoundBase { layers: 2, ..base },
+        RoundBase { layers: 9, ..base },
+        RoundBase { layers: 0, ..base },
+        RoundBase { size: 4096, ..base },
+        RoundBase {
+            image: delta,
+            ..base
+        },
+    ];
+    for base in wrong {
+        let refused = node.engine().prefetch_round(&of(Some(base))).unwrap_err();
+        assert!(
+            matches!(refused, EngineError::InvalidRequest { .. }),
+            "{refused}"
+        );
+    }
 }
 
 #[test]

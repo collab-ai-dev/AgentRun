@@ -296,6 +296,8 @@ pub struct Round {
 /// A root cut: the root's sealed delta and the writer that goes on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootCut {
+    /// The root's index in the device layout.
+    pub drive: u32,
     pub sealed: HostPath,
     pub writer: HostPath,
 }

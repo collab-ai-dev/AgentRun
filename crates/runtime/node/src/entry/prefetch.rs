@@ -5,16 +5,19 @@
 //! target fetches the chain's document whole from the source as its peer, refuses a memory chain
 //! not named for the handoff's checkpoint, and has the remote process fill the hydration store
 //! with the chain's objects it lacks: the memory's objects in one request, the disk's layers in a
-//! request of their own. Objects the store holds already (an earlier round's generations, the
+//! request of their own. The source does not hold a registered template's layers: the round names
+//! how many of the disk chain's lowest layers they are, and they are not asked of it. Objects the store holds already (an earlier round's generations, the
 //! template's) are not fetched again.
 
 use agentrun_artifact_format::{
-    ChainObject, DiskChainDocument, Frozen, GenerationData, MemoryChainDocument, ObjectName,
+    ChainObject, DiskChainDocument, DiskLayer, Frozen, GenerationData, MemoryChainDocument,
+    ObjectName,
 };
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
 use agentrun_node_channel::records::peer::{
     MAX_IMPORT_DOCUMENT_BYTES, PeerDocumentFetch, PeerObjectsFetch, SizedDigest,
 };
+use agentrun_publication::RoundBase;
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Core, Engine};
@@ -30,6 +33,8 @@ pub struct RoundPrefetch {
     pub memory_chain: ContentDigest,
     /// The disk's chain document at the round's cut, where the round cut the disk.
     pub rootfs_chain: Option<ContentDigest>,
+    /// The layers of that chain that the holders do not hold.
+    pub rootfs_base: Option<RoundBase>,
     /// The peers that hold the round, tried in turn: the source.
     pub holders: Vec<NamedPeer>,
     /// When the fetch gives up, Unix milliseconds.
@@ -133,15 +138,18 @@ fn round_from<D: Driver + 'static>(
         let bytes = document(core, holder, source, chain, prefetch)?;
         let disk = DiskChainDocument::decode(&bytes)
             .map_err(|error| EngineError::invalid(format!("the round's disk chain: {error}")))?;
-        objects(
-            core,
-            holder,
-            source,
-            prefetch,
-            chain,
-            disk_objects(disk.document()),
-            &mut fetched,
-        )?;
+        let above = above_base(disk.document(), prefetch.rootfs_base.as_ref())?;
+        let layers = disk_objects(above);
+        if layers.len() < above.len() {
+            tracing::warn!(
+                artifact = %prefetch.artifact,
+                %chain,
+                layers = above.len(),
+                asked = layers.len(),
+                "a round's disk has layers that no peer can be asked for by their content"
+            );
+        }
+        objects(core, holder, source, prefetch, chain, layers, &mut fetched)?;
     }
     Ok((fetched, memory))
 }
@@ -224,14 +232,37 @@ pub(crate) fn memory_objects(chain: &MemoryChainDocument) -> Vec<SizedDigest> {
     )
 }
 
-/// The content-named layers of a disk chain, each once.
-pub(crate) fn disk_objects(chain: &DiskChainDocument) -> Vec<SizedDigest> {
-    sized(
-        chain
-            .lowers
-            .iter()
-            .map(|layer| (&layer.name, layer.encoded_size)),
-    )
+/// The layers of `chain` above those of `base`, which must be the chain's lowest.
+fn above_base<'a>(
+    chain: &'a DiskChainDocument,
+    base: Option<&RoundBase>,
+) -> Result<&'a [DiskLayer]> {
+    let Some(base) = base else {
+        return Ok(&chain.lowers);
+    };
+    let count = usize::try_from(base.layers).unwrap_or(usize::MAX);
+    if count == 0 || count > chain.lowers.len() {
+        return Err(EngineError::invalid(format!(
+            "a base of {count} layers under a disk chain of {}",
+            chain.lowers.len()
+        )));
+    }
+    let mut lowest = chain.clone();
+    lowest.lowers.truncate(count);
+    if lowest.assembly_digest().as_bytes() != base.image.as_bytes()
+        || chain.virtual_size != base.size
+    {
+        return Err(EngineError::invalid(format!(
+            "the {count} lowest layers of a round's disk chain are not the image {} of {} bytes",
+            base.image, base.size
+        )));
+    }
+    Ok(&chain.lowers[count..])
+}
+
+/// The content-named ones of a disk chain's `layers`, each once.
+pub(crate) fn disk_objects(layers: &[DiskLayer]) -> Vec<SizedDigest> {
+    sized(layers.iter().map(|layer| (&layer.name, layer.encoded_size)))
 }
 
 fn sized<'a>(named: impl Iterator<Item = (&'a ObjectName, u64)>) -> Vec<SizedDigest> {

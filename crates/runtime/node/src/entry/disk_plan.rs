@@ -13,10 +13,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use agentrun_chains::{ChainError, DiskChain};
+use agentrun_cow::delta::ParentKind;
 use agentrun_publication::{
-    ArtifactRow, DiskBase, DiskPlan, GrantedCopy, LocalDisk, RegisteredBase,
+    ArtifactRow, DiskBase, DiskPlan, GrantedCopy, LocalDisk, PublicationError, RegisteredBase,
 };
-use agentrun_vmm_driver::Driver;
+use agentrun_vmm_driver::{Driver, RootCut};
 
 use crate::engine::{CheckpointRecord, Core};
 use crate::entry::served_hold::{HeldDisk, HeldServed};
@@ -193,46 +194,20 @@ fn plan_drive<D: Driver + 'static>(
         .map(|sealed| hold.join(&sealed.name))
         .collect();
     let (base, derived_from) = match held.served {
-        Some(served) if served.referenced.is_empty() => {
-            (DiskBase::Chain(served.document.clone()), None)
-        }
-        Some(served) => {
-            let base = RegisteredBase {
-                document: served.document.clone(),
-                copies: served.referenced.clone(),
-                image: None,
-            };
-            (DiskBase::Registered(base), None)
-        }
+        Some(served) => (served_base(served), None),
         None => {
             let image = Path::new(&checkpoint.directory).join(&file);
-            let (registered, how) = registered_base(core, held.drive, size);
+            let (local, how) = local_base(core, held.drive.base.as_deref(), image, &deltas, size)
+                .map_err(|error| {
+                unsupported(format!(
+                    "a publication of drive {drive}, which stands on no registered image that the node knows and holds no ext4 filesystem ({error})"
+                ))
+            })?;
             if let Some(how) = how {
                 crate::METRICS.publication_bases_total.with(how).inc();
                 tracing::debug!(checkpoint = %checkpoint.directory, drive, ?how, "the registered image of a published disk");
             }
-            let derived_from = registered.as_ref().map(|image| image.document.clone());
-            if derived_from.is_none() {
-                agentrun_publication::disk::chain_ext4_profile(&image, &deltas).map_err(
-                    |error| {
-                        unsupported(format!(
-                            "a publication of drive {drive}, which stands on no registered image that the node knows and holds no ext4 filesystem ({error})"
-                        ))
-                    },
-                )?;
-            }
-            let base = match registered {
-                Some(RegisteredImage {
-                    document,
-                    copies: Some(copies),
-                }) => DiskBase::Registered(RegisteredBase {
-                    document,
-                    copies,
-                    image: Some(image),
-                }),
-                _ => DiskBase::Image(image),
-            };
-            (base, derived_from)
+            local
         }
     };
     // The first reads the run recorded of a served disk, which the seal kept in the hold: the
@@ -253,6 +228,98 @@ fn plan_drive<D: Driver + 'static>(
     }))
 }
 
+/// The root of a running guest at `cut`, as its stop will send it: over the same base and with the
+/// same names, so that the stop finds each delta of the cut encoded. `served` is what the guest
+/// stands on where the remote process serves it.
+pub(crate) fn round_disk<D: Driver + 'static>(
+    core: &Core<D>,
+    cut: &RootCut,
+    served: Option<&HeldServed>,
+) -> Result<LocalDisk> {
+    let sealed = cut.sealed.as_path();
+    let (Some(dir), Some(name)) = (sealed.parent(), sealed.file_name()) else {
+        return Err(unavailable(format!(
+            "a cut names no file: {}",
+            sealed.display()
+        )));
+    };
+    let chain = DiskChain::from_head(dir, &name.to_string_lossy()).map_err(|error| {
+        unavailable(format!(
+            "the chain at the cut {}: {error}",
+            sealed.display()
+        ))
+    })?;
+    let deltas: Vec<PathBuf> = (chain.sealed().iter())
+        .map(|sealed| dir.join(&sealed.name))
+        .collect();
+    let (kind, base_name) = chain.base();
+    let (base, derived_from) = if kind == ParentKind::RawFile {
+        let image = dir.join(base_name);
+        let assembly = (std::fs::canonicalize(&image).ok())
+            .and_then(|path| chain_documents::decoded_assembly(&path))
+            .map(|assembly| chain_documents::assembly_text(&assembly));
+        let of = local_base(core, assembly.as_deref(), image, &deltas, chain.size());
+        of.map_err(|error| unsupported(format!("a root with no ext4 filesystem ({error})")))?
+            .0
+    } else {
+        let served = (served.and_then(|served| served.disk(cut.drive))).ok_or_else(|| {
+            unavailable(format!(
+                "the root stands on {base_name}, whose chain is not held"
+            ))
+        })?;
+        (served_base(served), None)
+    };
+    Ok(LocalDisk {
+        file: agentrun_chains::names::image_name(cut.drive),
+        base,
+        deltas,
+        compression: core.settings.rootfs.compression,
+        content_names: true,
+        recorded: None,
+        derived_from,
+    })
+}
+
+/// The base of a disk over the chain `served`.
+fn served_base(served: &HeldDisk) -> DiskBase {
+    if served.referenced.is_empty() {
+        return DiskBase::Chain(served.document.clone());
+    }
+    DiskBase::Registered(RegisteredBase {
+        document: served.document.clone(),
+        copies: served.referenced.clone(),
+        image: None,
+    })
+}
+
+/// How a disk's base is sent, and the document of the registered chain that it is the image of.
+type LocalBase = (DiskBase, Option<PathBuf>);
+
+/// The base of a disk of `size` bytes whose base file `image` is the realization of `assembly`,
+/// where the seal or the run could tell, and what became of the registered image.
+fn local_base<D: Driver + 'static>(
+    core: &Core<D>,
+    assembly: Option<&str>,
+    image: PathBuf,
+    deltas: &[PathBuf],
+    size: u64,
+) -> std::result::Result<(LocalBase, Option<PublishedBase>), PublicationError> {
+    let (registered, how) = registered_base(core, assembly, size);
+    let Some(RegisteredImage { document, copies }) = registered else {
+        agentrun_publication::disk::chain_ext4_profile(&image, deltas)?;
+        return Ok(((DiskBase::Image(image), None), how));
+    };
+    let base = match copies {
+        Some(copies) => DiskBase::Registered(RegisteredBase {
+            document: document.clone(),
+            copies,
+            image: Some(image),
+        }),
+        None => DiskBase::Image(image),
+    };
+    Ok(((base, Some(document)), how))
+}
+
 /// The registered image that a drive's base is.
 struct RegisteredImage {
     /// Where the document of its chain is.
@@ -262,14 +329,14 @@ struct RegisteredImage {
     copies: Option<Vec<GrantedCopy>>,
 }
 
-/// The registered image that the base of `drive` is, as the seal saw it, and how it is sent. None
+/// The registered image that a base is, the realization of `assembly`, and how it is sent. None
 /// for a base that the node was told no chain of `size` bytes for.
 fn registered_base<D: Driver + 'static>(
     core: &Core<D>,
-    drive: &HeldDrive,
+    assembly: Option<&str>,
     size: u64,
 ) -> (Option<RegisteredImage>, Option<PublishedBase>) {
-    let Some(assembly) = (drive.base.as_deref()).and_then(chain_documents::assembly_bytes) else {
+    let Some(assembly) = assembly.and_then(chain_documents::assembly_bytes) else {
         return (None, None);
     };
     let data_dir = &core.settings.data_dir;

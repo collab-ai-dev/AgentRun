@@ -23,7 +23,7 @@ use crate::error::{ArtifactGoneSnafu, FormatSnafu, IoSnafu, Result, refused};
 use crate::memory::{EncodedMemory, SeedInput, encode_seed, extended_chain};
 use crate::metrics::METRICS;
 use crate::record::{
-    ArtifactRow, DiskBase, DiskPlan, EncodeOrder, EncodedContent, MemoryPlan, ToolsDrive,
+    ArtifactRow, DiskBase, DiskPlan, EncodeOrder, EncodedContent, LocalDisk, MemoryPlan, ToolsDrive,
 };
 use crate::stop::Stop;
 use crate::store::{PublicationStore, RECLAIM_WAIT, StoredObject, encoded_name};
@@ -354,55 +354,7 @@ fn encode_within(
             };
             Some(encoder.flat(&laid.dir.join(&flat.blob), base.as_ref())?)
         }
-        Some(DiskPlan::Local(local)) => {
-            let encoder = DiskEncoder {
-                compression: local.compression,
-                ..encoder
-            };
-            let recorded: Option<Vec<Extent>> = local.recorded.as_ref().map(|recorded| {
-                recorded
-                    .iter()
-                    .map(|&[offset, length]| Extent { offset, length })
-                    .collect()
-            });
-            Some(match &local.base {
-                DiskBase::Chain(path) => {
-                    let base = read_document(path)?;
-                    encoder.local_recorded(
-                        LocalBase::Held(&base),
-                        &local.deltas,
-                        local.content_names,
-                        recorded.as_deref(),
-                    )?
-                }
-                DiskBase::Registered(registered) => {
-                    let base = read_document(&registered.document)?;
-                    encoder.local_recorded(
-                        LocalBase::Chain(&base),
-                        &local.deltas,
-                        local.content_names,
-                        recorded.as_deref(),
-                    )?
-                }
-                DiskBase::Image(path) => {
-                    let document = local
-                        .derived_from
-                        .as_deref()
-                        .map(read_document)
-                        .transpose()?;
-                    let base = match &document {
-                        Some(document) => LocalBase::Realized(path, document),
-                        None => LocalBase::Image(path),
-                    };
-                    encoder.local_recorded(
-                        base,
-                        &local.deltas,
-                        local.content_names,
-                        recorded.as_deref(),
-                    )?
-                }
-            })
-        }
+        Some(DiskPlan::Local(local)) => Some(encode_local(encoder, local)?),
         Some(DiskPlan::Cut(cut)) => {
             let encoder = DiskEncoder {
                 compression: cut.compression,
@@ -505,6 +457,35 @@ fn encode_within(
         .stored_objects_total
         .add(record.objects().len() as u64);
     Ok(record)
+}
+
+/// The chain of the disk `local`, encoded into the store of `encoder`.
+pub(crate) fn encode_local(encoder: DiskEncoder<'_>, local: &LocalDisk) -> Result<EncodedDisk> {
+    let encoder = DiskEncoder {
+        compression: local.compression,
+        ..encoder
+    };
+    let recorded: Option<Vec<Extent>> = local.recorded.as_ref().map(|recorded| {
+        recorded
+            .iter()
+            .map(|&[offset, length]| Extent { offset, length })
+            .collect()
+    });
+    let encoded = |base| {
+        let names = local.content_names;
+        encoder.local_recorded(base, &local.deltas, names, recorded.as_deref())
+    };
+    match &local.base {
+        DiskBase::Chain(path) => encoded(LocalBase::Held(&read_document(path)?)),
+        DiskBase::Registered(base) => encoded(LocalBase::Chain(&read_document(&base.document)?)),
+        DiskBase::Image(path) => {
+            let document = local.derived_from.as_deref().map(read_document);
+            match &document.transpose()? {
+                Some(document) => encoded(LocalBase::Realized(path, document)),
+                None => encoded(LocalBase::Image(path)),
+            }
+        }
+    }
 }
 
 /// Reads each blob the publication stores once, names it by its content and puts it in the

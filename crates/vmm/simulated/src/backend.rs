@@ -859,6 +859,7 @@ impl SimBackend {
                 .map_err(|error| DriverError::unsupported(operation, error.to_string()))
         };
         Ok(RootCut {
+            drive: drive.index(),
             sealed: path(&sealed)?,
             writer: path(&writer)?,
         })

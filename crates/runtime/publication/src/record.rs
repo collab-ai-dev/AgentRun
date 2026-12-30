@@ -181,13 +181,25 @@ pub struct RoundOrder {
     /// guest that did not boot.
     #[serde(default)]
     pub lineage: bool,
-    /// The newest sealed delta of the root's chain at the round's cut, where it was cut.
+    /// The root's chain at the round's cut, where it was cut: the plan that the stop's encode has
+    /// of the same deltas, so that each is encoded once.
     #[serde(default)]
-    pub root_cut: Option<PathBuf>,
+    pub root: Option<LocalDisk>,
     /// How the round's pages are stored.
     pub memory_compression: Compression,
-    /// How the root's layers are stored.
-    pub disk_compression: Compression,
+}
+
+/// The layers of a round's root chain that the node encoding it does not hold: the lowest ones,
+/// which are a registered template's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoundBase {
+    /// How many.
+    pub layers: u32,
+    /// The assembly digest of those layers, which names the template's decoded image.
+    pub image: ObjectDigest,
+    /// The image's size.
+    pub size: u64,
 }
 
 impl RoundOrder {
@@ -195,7 +207,8 @@ impl RoundOrder {
         if self.round == 0 {
             return refused("a round numbered 0");
         }
-        if !self.dir.is_absolute() || self.root_cut.as_ref().is_some_and(|cut| !cut.is_absolute()) {
+        let deltas = self.root.iter().flat_map(|root| &root.deltas);
+        if !self.dir.is_absolute() || deltas.into_iter().any(|delta| !delta.is_absolute()) {
             return refused("a round's path that is not absolute");
         }
         if self.lineage && self.parent.is_none() {
@@ -714,6 +727,9 @@ pub enum PublicationOutcome {
         /// The root's chain document at the round's cut, where it was cut and encoded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rootfs_chain: Option<ContentDigest>,
+        /// The layers of that chain that this node does not hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rootfs_base: Option<RoundBase>,
     },
     /// The inputs left the node: a fact, not a retry.
     Gone,

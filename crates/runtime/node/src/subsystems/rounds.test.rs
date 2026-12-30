@@ -6,11 +6,9 @@ use std::path::Path;
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, TenantId};
-use agentrun_publication::Compression;
 use agentrun_publication::memory::{ROUNDS_VMM, sealed_chain, shows_holes};
 use agentrun_publication::store::PublicationStore;
-use agentrun_vmm_driver::RootCut;
-use agentrun_vmm_ir::HostPath;
+use agentrun_publication::{Compression, DiskBase, LocalDisk};
 
 use super::{ROUND_MEMORY, RoundEncoder};
 use crate::subsystems::RoundEncode;
@@ -32,7 +30,7 @@ fn round(dir: &Path, written: &[(u64, u8)]) {
 }
 
 /// A root's chain at a cut: an ext4 base file of 1 MiB and one sealed delta over it.
-fn root_cut(dir: &Path) -> RootCut {
+fn root_cut(dir: &Path) -> LocalDisk {
     fs::create_dir_all(dir).unwrap();
     let base = fs::File::create(dir.join("base.img")).unwrap();
     base.set_len(1 << 20).unwrap();
@@ -50,16 +48,21 @@ fn root_cut(dir: &Path) -> RootCut {
     )
     .unwrap();
     agentrun_chains::writer::seal(&dir.join("d0.cow")).unwrap();
-    RootCut {
-        sealed: HostPath::new(dir.join("d0.cow").display().to_string()).unwrap(),
-        writer: HostPath::new(dir.join("d1.cow").display().to_string()).unwrap(),
+    LocalDisk {
+        file: "drive-0.img".to_owned(),
+        base: DiskBase::Image(dir.join("base.img")),
+        deltas: vec![dir.join("d0.cow")],
+        compression: Compression::Lz4,
+        content_names: true,
+        recorded: None,
+        derived_from: None,
     }
 }
 
 #[test]
 fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each_cut() {
     let root = tempfile::tempdir().unwrap();
-    let encoder = RoundEncoder::new(root.path(), Compression::Lz4, Compression::Lz4);
+    let encoder = RoundEncoder::new(root.path(), Compression::Lz4);
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let artifact = ArtifactId::new_v7(false, tenant());
     let sandbox = crate::testing::sandbox();
@@ -75,7 +78,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
             round: 1,
             dir: &first,
             parent: None,
-            root_cut: Some(&cut),
+            root: Some(&cut),
             lineage: false,
         })
         .unwrap();
@@ -99,7 +102,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
         round: 2,
         dir: &second,
         parent: Some(one.memory_chain),
-        root_cut: None,
+        root: None,
         lineage: false,
     });
     if !shows_holes(&second).unwrap() {
@@ -120,7 +123,7 @@ fn rounds_of_a_backend_that_copies_no_bytes_encode_as_empty_generations() {
     // A simulated guest's memory holds no bytes: each round's file is holes of the image's
     // length, and its set a file beside it.
     let root = tempfile::tempdir().unwrap();
-    let encoder = RoundEncoder::new(root.path(), Compression::Lz4, Compression::Lz4);
+    let encoder = RoundEncoder::new(root.path(), Compression::Lz4);
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let artifact = ArtifactId::new_v7(false, tenant());
     let sandbox = crate::testing::sandbox();
@@ -135,7 +138,7 @@ fn rounds_of_a_backend_that_copies_no_bytes_encode_as_empty_generations() {
             round: number,
             dir: &dir,
             parent,
-            root_cut: None,
+            root: None,
             lineage: false,
         });
         if number > 1 && !shows_holes(&dir).unwrap() {
@@ -160,7 +163,7 @@ fn rounds_that_name_their_runs_extend_the_chain_on_any_filesystem() {
     // The backend names what each copy wrote: no round reads the file's holes, so a second and a
     // third round extend the chain even where the filesystem does not show holes page by page.
     let root = tempfile::tempdir().unwrap();
-    let encoder = RoundEncoder::new(root.path(), Compression::Lz4, Compression::Lz4);
+    let encoder = RoundEncoder::new(root.path(), Compression::Lz4);
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let artifact = ArtifactId::new_v7(false, tenant());
     let sandbox = crate::testing::sandbox();
@@ -182,7 +185,7 @@ fn rounds_that_name_their_runs_extend_the_chain_on_any_filesystem() {
                 round: number,
                 dir: &dir,
                 parent,
-                root_cut: None,
+                root: None,
                 lineage: false,
             })
             .unwrap();
@@ -210,7 +213,7 @@ fn a_first_round_lies_over_a_held_chain_of_another_checkpoint() {
     // A restored guest's first round names only the pages it copied, over the chain its memory
     // stood on; the encoder holds that chain whole before it lays a round over it.
     let root = tempfile::tempdir().unwrap();
-    let encoder = RoundEncoder::new(root.path(), Compression::Lz4, Compression::Lz4);
+    let encoder = RoundEncoder::new(root.path(), Compression::Lz4);
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let sandbox = crate::testing::sandbox();
     // The checkpoint the guest was restored from: a booted guest's chain of its own.
@@ -224,7 +227,7 @@ fn a_first_round_lies_over_a_held_chain_of_another_checkpoint() {
             round: 1,
             dir: &base_dir,
             parent: None,
-            root_cut: None,
+            root: None,
             lineage: false,
         })
         .unwrap();
@@ -247,7 +250,7 @@ fn a_first_round_lies_over_a_held_chain_of_another_checkpoint() {
             parent: Some(agentrun_identity::ContentDigest::from_bytes(
                 *base.as_bytes(),
             )),
-            root_cut: None,
+            root: None,
             lineage,
         })
     };

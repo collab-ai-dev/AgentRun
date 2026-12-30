@@ -758,7 +758,12 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
         artifact: attempt().artifact,
         round: 1,
         memory_chain: chain,
-        rootfs_chain: None,
+        rootfs_chain: Some(chain),
+        rootfs_base: Some(agentrun_node::RoundBase {
+            layers: 2,
+            image: agentrun_identity::ObjectDigest::of_bytes(b"image"),
+            size: 1 << 30,
+        }),
         deadline_ms: 5_000,
     };
     let fetched = archives.handoff_round(&round).unwrap();
@@ -774,6 +779,12 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
     assert_eq!(seen[0]["round"], 1);
     assert_eq!(seen[0]["deadline_at"], 5_000);
     assert_eq!(seen[0]["sandbox_id"], attempt().sandbox.to_string());
+    let base = serde_json::json!({
+        "layers": 2,
+        "image": agentrun_identity::ObjectDigest::of_bytes(b"image").to_string(),
+        "image_size": 1 << 30,
+    });
+    assert_eq!(seen[0]["rootfs_base"], base);
 }
 
 #[test]

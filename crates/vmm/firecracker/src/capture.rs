@@ -1558,6 +1558,7 @@ impl FirecrackerDriver {
                 DriverError::failed(operation, Disposition::Indeterminate, "no disk was cut")
             })?;
         Ok(RootCut {
+            drive: root.drive.index(),
             sealed: cut.sealed,
             writer: cut.writer,
         })

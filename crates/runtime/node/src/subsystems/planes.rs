@@ -931,8 +931,8 @@ pub struct RoundEncode<'a> {
     /// The parent is the chain the guest's memory stands on, another checkpoint's: the first
     /// round of a guest that did not boot.
     pub lineage: bool,
-    /// The root's cut at this round, where it was cut.
-    pub root_cut: Option<&'a agentrun_vmm_driver::RootCut>,
+    /// The root's chain at this round's cut, where it was cut, as the stop will send it.
+    pub root: Option<&'a agentrun_publication::LocalDisk>,
 }
 
 /// An encoded round.
@@ -942,6 +942,8 @@ pub struct EncodedRound {
     pub memory_chain: agentrun_identity::ContentDigest,
     /// The root's chain document at the round's cut, where it was cut and published.
     pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+    /// The layers of that chain that this node does not hold.
+    pub rootfs_base: Option<agentrun_publication::RoundBase>,
 }
 
 /// `archives:handoff-round`: the target of a running handoff is asked to fetch a round.
@@ -959,6 +961,8 @@ pub struct HandoffRound {
     pub memory_chain: agentrun_identity::ContentDigest,
     /// The root's chain at the round's cut.
     pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+    /// The layers of that chain that the source does not hold.
+    pub rootfs_base: Option<agentrun_publication::RoundBase>,
     /// When the target gives the fetch up, Unix milliseconds.
     pub deadline_ms: i64,
 }

@@ -37,18 +37,16 @@ fn holes_probe_dir(dir: &Path) -> &Path {
 pub struct RoundEncoder {
     store: PathBuf,
     memory: Compression,
-    disk: Compression,
     producer: String,
 }
 
 impl RoundEncoder {
     /// The orders into the publication store under `artifact_root`, storing a round's pages
-    /// under `memory` and the root's layers under `disk`.
-    pub fn new(artifact_root: &Path, memory: Compression, disk: Compression) -> Self {
+    /// under `memory`.
+    pub fn new(artifact_root: &Path, memory: Compression) -> Self {
         RoundEncoder {
             store: artifact_root.join(PUBLISHED_DIR),
             memory,
-            disk,
             producer: format!("agentrun-node {}", env!("CARGO_PKG_VERSION")),
         }
     }
@@ -80,11 +78,7 @@ impl RoundEncoder {
             .artifact_root
             .clone()
             .unwrap_or_else(|| settings.data_dir.join("artifacts"));
-        RoundEncoder::new(
-            &root,
-            settings.memory_object_compression,
-            settings.rootfs.compression,
-        )
+        RoundEncoder::new(&root, settings.memory_object_compression)
     }
 
     /// Whether the store holds `chain` whole: a guest whose memory stands on it lays its first
@@ -111,9 +105,8 @@ impl RoundEncoder {
                 .parent
                 .map(|parent| ChainIdentity::from_bytes(*parent.as_bytes())),
             lineage: round.lineage,
-            root_cut: round.root_cut.map(|cut| cut.sealed.as_path().to_path_buf()),
+            root: round.root.cloned(),
             memory_compression: self.memory,
-            disk_compression: self.disk,
         }
     }
 
@@ -157,6 +150,7 @@ impl RoundEncoder {
         Ok(EncodedRound {
             memory_chain: ContentDigest::from_bytes(*encoded.memory_chain.as_bytes()),
             rootfs_chain: encoded.rootfs_chain,
+            rootfs_base: encoded.rootfs_base,
         })
     }
 

@@ -165,6 +165,7 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                         PublicationOutcome::Generation {
                             memory_chain: round.memory_chain,
                             rootfs_chain: round.rootfs_chain,
+                            rootfs_base: round.rootfs_base,
                         }
                     })
                 }
@@ -173,6 +174,7 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                         PublicationOutcome::Generation {
                             memory_chain: chain,
                             rootfs_chain: None,
+                            rootfs_base: None,
                         }
                     })
                 }

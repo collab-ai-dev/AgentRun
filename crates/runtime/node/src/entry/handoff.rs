@@ -657,4 +657,4 @@ impl<D: Driver + 'static> Engine<D> {
 
 #[cfg(test)]
 #[path = "handoff.test.rs"]
-mod tests;
+pub(crate) mod tests;

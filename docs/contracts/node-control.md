@@ -139,7 +139,7 @@ goes first to a node that has that memory decoded.
 | `warm:list` | `tenant_id`, `key` | `sandboxes` (at most 1,024: `sandbox_id`, `ready_age_secs`, `held_for_offer`), `truncated` |
 | `archives:commit` (node to cell) | `sandbox_id`, `operation_id` (or null), `tenancy`, `archive_attempt_id`, `commit_not_after`, `network_policy_content?`, `artifact`, `resume_mode`, `restore_spec`, `expires_at` | `outcome`: `committed`, `superseded`, `deleted`, `abandoned`, `expired` |
 | `archives:handoff` | `commit` (as above), `handoff` (the plan), `peers` (`root`, 1 to 16 `holders`), `source_ms?` | As `archives:commit`, plus `refused`: the target could not hold the checkpoint, and the store was not asked |
-| `archives:handoff-round` | `migration_id`, `sandbox_id`, `artifact_id`, `round` (≥ 1), `memory_chain`, `deadline_at`, `rootfs_chain?`, `rootfs_base?` | As `:prefetch` |
+| `archives:handoff-round` | `migration_id`, `sandbox_id`, `artifact_id`, `round` (≥ 1), `memory_chain`, `deadline_at`, `rootfs_chain?`, `rootfs_base?` (the lowest layers of `rootfs_chain` that the source does not hold: how many, and the digest and size of the image that they make) | As `:prefetch` |
 | `archives:abandon` | `sandbox_id`, `artifact_id`, `tenancy`, `archive_attempt_id`, `commit_not_after` | `outcome`: `abandoned` or `committed` |
 | `replicas:commit` | `sandbox_id`, `tenancy`, `round` (≥ 1), `network_policy_content?`, `artifact`, `resume_mode`, `restore_spec`, `expires_at` | `outcome`: `committed`, `stale`, `pending`, `superseded`, `deleted` |
 

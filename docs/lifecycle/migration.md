@@ -106,13 +106,17 @@ and encodes them as one more generation of a chain named for the handoff's check
 
 2. Each round also cuts the guest's disk while the guest runs: the local writer is sealed and the
 guest moves to a new writer over it, with no freeze and no stop ([node/disks/chains.md](../node/disks/chains.md#cut)).
-The chain the disk is at the cut is published, each layer encoded once.
+The chain the disk is at the cut is encoded in the form the stop's has: over the same base, with layers named by their
+content and stored the same way. Each sealed file is therefore encoded once, by the round that cut it, and the stop encodes
+only what the guest wrote since the last round. A guest over a served disk has its chain extended the same way.
 
 3. After each round the source calls `archives:handoff-round`. The API server checks that the
 caller is the plan's source and the migration has not ended, and asks the target to fetch the
 round (`artifacts/{id}:prefetch`) with the source's range endpoint as the holder. The target
-fills the objects it lacks into its hydration store; with the first round it fetches the layers
-of the disk's base. At most 2 rounds are fetched at once on the target, on blocking threads of their own; a round's
+fills the objects it lacks into its hydration store. Of the disk it asks for the layers above the registered template's: the
+source does not hold those, and the round says how many they are and which image they make (`rootfs_base`). A round whose
+lowest layers are not that image is refused, and a layer that has no content name is left for the restore, with a warning.
+At most 2 rounds are fetched at once on the target, on blocking threads of their own; a round's
 call waits at most 20 s within the budget, and the source first waits up to 500 ms for its remote process. The target
 refuses a chain not named for the checkpoint, takes only memory generations above a pushed template, and asks for disk
 layers in a request of their own. The target fetches each round once: a refusal of the round's documents fails that

@@ -469,7 +469,11 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
             memory_chain: round.memory_chain.to_string(),
             deadline_at: u64::try_from(round.deadline_ms).unwrap_or(0),
             rootfs_chain: round.rootfs_chain.map(|chain| chain.to_string()),
-            rootfs_base: None,
+            rootfs_base: round.rootfs_base.map(|base| internal::RootfsChainBase {
+                layers: base.layers,
+                image: base.image.to_string(),
+                image_size: base.size,
+            }),
         };
         let answer: internal::NodeArtifactPrefetchResult =
             self.call("/internal/v1/archives:handoff-round", &request)?;

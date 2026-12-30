@@ -497,14 +497,15 @@ pub fn cut_drive(
         agentrun_vmm_ir::HostPath::from_path(&dir.join(name)).map_err(|e| e.to_string())
     };
     Ok(agentrun_vmm_driver::RootCut {
+        drive: drive.index(),
         sealed: path(&cut.sealed)?,
         writer: path(&cut.child)?,
     })
 }
 
 /// A cut of a fake VM's root: its chain under `fake-deltas/<backend id>/` of the system
-/// directory, over a sparse base of 1 GiB, made at its first cut; the writer is sealed as a
-/// VMM's engine seals it and the guest moves to a new writer.
+/// directory, over a sparse base of 1 GiB that states an ext4 filesystem, made at its first cut;
+/// the writer is sealed as a VMM's engine seals it and the guest moves to a new writer.
 pub fn fake_cut(
     system_dir: &Path,
     backend: BackendId,
@@ -522,8 +523,14 @@ pub fn fake_cut(
         // A test may lay the base out first: a disk of its own.
         let base = dir.join("base.img");
         if !base.exists() {
+            let mut superblock = [0u8; 1024];
+            superblock[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+            superblock[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
             fs::File::create(&base)
-                .and_then(|file| file.set_len(1 << 30))
+                .and_then(|file| {
+                    file.set_len(1 << 30)?;
+                    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024)
+                })
                 .map_err(|error| error.to_string())?;
         }
         drive
@@ -4259,6 +4266,8 @@ pub struct PublisherState {
     /// one the guest's memory stands on), whether it names its cut, and whether its parent is
     /// another checkpoint's chain.
     pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool, bool)>,
+    /// The root's chain that each of those rounds sends.
+    pub round_roots: Vec<Option<agentrun_publication::LocalDisk>>,
     /// The memory chains the publisher's store holds whole.
     pub held_chains: Vec<agentrun_identity::ChainIdentity>,
     /// The next round encodes fail.
@@ -4419,9 +4428,10 @@ impl crate::subsystems::Publication for FakePublisher {
             round.artifact,
             round.round,
             round.parent,
-            round.root_cut.is_some(),
+            round.root.is_some(),
             round.lineage,
         ));
+        state.round_roots.push(round.root.cloned());
         if state.round_encode_fails > 0 {
             state.round_encode_fails -= 1;
             return Err(BoxError::new(crate::EngineError::RemoteRefused {
@@ -4439,6 +4449,7 @@ impl crate::subsystems::Publication for FakePublisher {
                 format!("{}:{}", round.artifact, round.round).as_bytes(),
             ),
             rootfs_chain: None,
+            rootfs_base: None,
         })
     }
 }

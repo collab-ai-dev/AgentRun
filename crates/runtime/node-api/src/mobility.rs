@@ -402,6 +402,15 @@ fn prefetch_of(
     };
     let memory_chain = chain(&request.memory_chain)?;
     let rootfs_chain = request.rootfs_chain.as_deref().map(chain).transpose()?;
+    let rootfs_base = (request.rootfs_base.as_ref())
+        .map(|base| {
+            Ok::<_, NodeApiError>(agentrun_node::RoundBase {
+                layers: base.layers,
+                image: agentrun_identity::ObjectDigest::from_bytes(*chain(&base.image)?.as_bytes()),
+                size: base.image_size,
+            })
+        })
+        .transpose()?;
     let holders: Vec<_> = request.holders.iter().filter_map(named_peer).collect();
     if holders.is_empty() {
         return Err(NodeApiError::refused(
@@ -419,6 +428,7 @@ fn prefetch_of(
         artifact,
         memory_chain,
         rootfs_chain,
+        rootfs_base,
         holders,
         deadline_unix_millis: request.deadline_at.min(now_ms + PREFETCH_MOST_MS),
     })

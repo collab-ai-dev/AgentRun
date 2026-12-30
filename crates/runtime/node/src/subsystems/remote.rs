@@ -1396,6 +1396,7 @@ impl RemotePublication {
         (
             agentrun_identity::ChainIdentity,
             Option<agentrun_identity::ContentDigest>,
+            Option<agentrun_publication::RoundBase>,
         ),
         BoxError,
     > {
@@ -1432,7 +1433,8 @@ impl RemotePublication {
             Ok(PublicationOutcome::Generation {
                 memory_chain,
                 rootfs_chain,
-            }) => Ok((memory_chain, rootfs_chain)),
+                rootfs_base,
+            }) => Ok((memory_chain, rootfs_chain, rootfs_base)),
             Ok(PublicationOutcome::Failed { reason, .. }) => Err(refused(reason)),
             Ok(other) => Err(refused(format!("answered {other:?}"))),
             Err(error) => Err(refused(format!("an outcome that does not decode: {error}"))),
@@ -1467,10 +1469,12 @@ impl Publication for RemotePublication {
             }));
         };
         let step = agentrun_publication::PublicationStep::Round(Box::new(rounds.order(round)));
-        let (memory_chain, rootfs_chain) = self.generation(u64::from(round.round), &step)?;
+        let (memory_chain, rootfs_chain, rootfs_base) =
+            self.generation(u64::from(round.round), &step)?;
         Ok(super::EncodedRound {
             memory_chain: agentrun_identity::ContentDigest::from_bytes(*memory_chain.as_bytes()),
             rootfs_chain,
+            rootfs_base,
         })
     }
 
@@ -1485,7 +1489,7 @@ impl Publication for RemotePublication {
             }));
         };
         let step = agentrun_publication::PublicationStep::Stop(Box::new(rounds.stop_order(stop)));
-        self.generation(0, &step).map(|(chain, _)| chain)
+        self.generation(0, &step).map(|(chain, ..)| chain)
     }
 
     fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError> {

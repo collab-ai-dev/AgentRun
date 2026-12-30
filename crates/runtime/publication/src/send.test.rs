@@ -11,7 +11,7 @@ use crate::record::{
     Compression, DiskBase, DiskPlan, EncodeOrder, GrantedCopy, LocalDisk, RegisteredBase,
 };
 use crate::target::OriginTarget;
-use crate::testkit::{Checkpoint, Registry};
+use crate::testkit::{Checkpoint, Registry, template_of};
 
 struct Bed {
     root: tempfile::TempDir,
@@ -67,25 +67,6 @@ fn registered_bed() -> (Bed, ObjectName) {
     )
     .unwrap();
     (bed, layer.unwrap())
-}
-
-/// The chain that registers the image under `checkpoint`'s disk, encoded in a store of its own:
-/// its document's file and its one layer.
-fn template_of(root: &Path, checkpoint: &Checkpoint) -> (PathBuf, ObjectName) {
-    let store = PublicationStore::open(&root.join("registrar")).unwrap();
-    let stop = Stop::new();
-    let template = crate::disk::DiskEncoder {
-        store: &store,
-        compression: Compression::Lz4,
-        tenant: checkpoint.artifact.tenant(),
-        producer: "agentrun-test 1",
-        stop: &stop,
-    }
-    .flat(&checkpoint.base, None)
-    .unwrap();
-    let document = root.join("template.json");
-    fs::write(&document, template.document.bytes()).unwrap();
-    (document, template.document.lowers[0].name)
 }
 
 fn bed_of(

@@ -861,16 +861,16 @@ fn open_held(store: &PublicationStore, layer: &DiskLayer) -> Result<OpenLayer<Fi
     })
 }
 
-/// Rewrites `layers` (base first, each an object the store holds whole) into one layer under an
-/// assigned name of `tenant`: each sector from the newest layer that maps it, absences kept
+/// Rewrites `layers` (base first, each an object the store holds whole) into one layer under
+/// `naming`: each sector from the newest layer that maps it, absences kept
 /// absent and explicit zeros kept as zeros, so the layer stands in their place over the same
 /// layers below.
-pub fn fold_layers(
+fn fold_layers(
     store: &PublicationStore,
     layers: &[DiskLayer],
     virtual_size: u64,
     compression: Compression,
-    tenant: TenantId,
+    naming: Naming,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
     if layers.is_empty() {
@@ -883,13 +883,9 @@ pub fn fold_layers(
     let reader = ChainReader::from_layers(virtual_size, opened).context(LayerSnafu {
         what: "the layers a fold reads",
     })?;
-    write_layer(
-        store,
-        virtual_size,
-        compression,
-        Naming::Assigned(tenant),
-        &mut |sink| feed_view(&reader, stop, sink),
-    )
+    write_layer(store, virtual_size, compression, naming, &mut |sink| {
+        feed_view(&reader, stop, sink)
+    })
 }
 
 /// Feeds what the merged view of `reader` maps, in disk order: data read through the view in
@@ -1170,8 +1166,8 @@ impl DiskEncoder<'_> {
             }
         }
         match base {
-            LocalBase::Chain(document) => self.over(document, layers, recorded, false),
-            LocalBase::Held(document) => self.over(document, layers, recorded, true),
+            LocalBase::Chain(document) => self.over(document, layers, recorded, false, naming),
+            LocalBase::Held(document) => self.over(document, layers, recorded, true, naming),
             LocalBase::Image(image) => {
                 let Some(subject) = derived else {
                     return refused("a chain with no layer");
@@ -1245,12 +1241,13 @@ impl DiskEncoder<'_> {
         layers: Vec<EncodedLayer>,
         recorded: Option<&[Extent]>,
         carried: bool,
+        naming: Naming,
     ) -> Result<EncodedDisk> {
         if layers.iter().any(|l| l.virtual_size != base.virtual_size) {
             return refused("a delta of another size than its base's disk");
         }
         let ceiling = depth_ceiling(base.max_layer_depth);
-        let (kept, layers) = self.fold_tail(base, layers, ceiling)?;
+        let (kept, layers) = self.fold_tail(base, layers, ceiling, naming)?;
         let mut lowers = base.lowers[..kept].to_vec();
         let below = if carried {
             self.held_layers(&lowers)?
@@ -1314,6 +1311,7 @@ impl DiskEncoder<'_> {
         base: &Frozen<DiskChainDocument>,
         layers: Vec<EncodedLayer>,
         ceiling: usize,
+        naming: Naming,
     ) -> Result<(usize, Vec<EncodedLayer>)> {
         let total = base.lowers.len() + layers.len();
         if total <= ceiling {
@@ -1335,7 +1333,7 @@ impl DiskEncoder<'_> {
             &tail,
             base.virtual_size,
             self.compression,
-            self.tenant,
+            naming,
             self.stop,
         )?;
         tracing::info!(
@@ -1365,7 +1363,7 @@ impl DiskEncoder<'_> {
             &document.lowers[window.clone()],
             document.virtual_size,
             self.compression,
-            self.tenant,
+            Naming::Assigned(self.tenant),
             self.stop,
         )?;
         let mut lowers = document.lowers[..window.start].to_vec();

@@ -39,9 +39,10 @@ use agentrun_vmm_driver::{Driver, RoundRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Core, HandoffRecord, LiveVm};
+use crate::entry::disk_plan::round_disk;
 use crate::entry::memory_start::{MemoryStart, WrittenOver};
 use crate::entry::pause::PauseRun;
-use crate::entry::served_hold::{Beneath, hold_served, served_by};
+use crate::entry::served_hold::{Beneath, HeldServed, hold_served, served_by};
 use crate::kp;
 use crate::subsystems::{HandoffRound, RoundEncode};
 
@@ -375,28 +376,28 @@ const SERVED_HOLD_BOUND_MS: i64 = 20_000;
 /// Holds the chains of the served closure a guest stands on whole, so its rounds and its stop
 /// lie over what the node can send: a node that cannot hold them refuses the move while the
 /// guest still runs. A guest over no served closure, and one whose closure goes to the origin,
-/// hold nothing here.
+/// hold nothing here. Answers what is held.
 fn hold_beneath<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     artifact: agentrun_identity::ArtifactId,
-) -> crate::error::Result<()> {
+) -> crate::error::Result<Option<HeldServed>> {
     if !core.archives.handoffs_to_peers() {
-        return Ok(());
+        return Ok(None);
     }
     let over = MemoryStart::of(&entry.record).and_then(|start| start.written_over());
     let Some(WrittenOver::Checkpoint(checkpoint)) = over else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(closure) = crate::entry::create::load_checkpoint(core, &checkpoint)
         .ok()
         .and_then(|record| served_by::<D>(&record.directory).ok().flatten())
     else {
-        return Ok(());
+        return Ok(None);
     };
     let deadline = u64::try_from(core.now_ms().saturating_add(SERVED_HOLD_BOUND_MS)).unwrap_or(0);
     let tenant = artifact.tenant();
-    hold_served(core, &closure, Beneath::Carried, tenant, deadline).map(|_| ())
+    hold_served(core, &closure, Beneath::Carried, tenant, deadline).map(Some)
 }
 
 /// Runs a running handoff's rounds; answers how they ended.
@@ -425,12 +426,15 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             );
         }
     }
-    if let Err(error) = hold_beneath(core, entry, run.artifact_id) {
-        tracing::warn!(%sandbox, ?error, "the chains a guest's served closure stands on are not held: the move is refused before the stop");
-        return RoundsOutcome::Refused(format!(
-            "the node can neither send nor reference what the guest's checkpoint lies over: {error}"
-        ));
-    }
+    let held = match hold_beneath(core, entry, run.artifact_id) {
+        Ok(held) => held,
+        Err(error) => {
+            tracing::warn!(%sandbox, ?error, "the chains a guest's served closure stands on are not held: the move is refused before the stop");
+            return RoundsOutcome::Refused(format!(
+                "the node can neither send nor reference what the guest's checkpoint lies over: {error}"
+            ));
+        }
+    };
     let Some(budget) = RoundsBudget::of(handoff) else {
         return RoundsOutcome::None;
     };
@@ -498,6 +502,13 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         } else {
             None
         };
+        let root = cut.as_ref().and_then(|cut| {
+            round_disk(core, cut, held.as_ref())
+                .inspect_err(|error| {
+                    tracing::warn!(%sandbox, round = number, %error, "a round's root cut is not sent; the target takes the disk after the stop");
+                })
+                .ok()
+        });
         let encoded = match core.publication.encode_round(&RoundEncode {
             sandbox,
             artifact: run.artifact_id,
@@ -505,7 +516,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             dir: &round_dir,
             parent: chain.or(base),
             lineage: chain.is_none() && base.is_some(),
-            root_cut: cut.as_ref(),
+            root: root.as_ref(),
         }) {
             Ok(encoded) => encoded,
             Err(error) => {
@@ -520,6 +531,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             round: number,
             memory_chain: encoded.memory_chain,
             rootfs_chain: encoded.rootfs_chain,
+            rootfs_base: encoded.rootfs_base,
             deadline_ms: core.now_ms().saturating_add(
                 i64::try_from(
                     deadline

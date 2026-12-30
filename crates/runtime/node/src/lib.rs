@@ -50,6 +50,7 @@ mod usage_series;
 pub mod versions;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
+pub use agentrun_publication::RoundBase;
 pub use background::{Background, MEMORY_SAMPLE_PERIOD, parse_meminfo};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{

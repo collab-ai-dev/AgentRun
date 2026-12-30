@@ -1475,6 +1475,7 @@ impl Inner {
                 .map_err(|error| DriverError::unsupported("cut_root", error.to_string()))
         };
         Ok(RootCut {
+            drive: drive.index(),
             sealed: path(&cut.sealed)?,
             writer: path(&cut.child)?,
         })

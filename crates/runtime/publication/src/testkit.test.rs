@@ -15,10 +15,12 @@ use agentrun_cow::PositionalIo;
 use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, CopyId, OperationId, TenantId, Uuid};
+use agentrun_publication::disk::DiskEncoder;
+use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::CopyRegistry;
 use agentrun_publication::{
     ArtifactRow, Compression, DiskBase, DiskPlan, EncodeOrder, LayoutEntry, LocalDisk, MemoryImage,
-    MemoryPlan, StepClass,
+    MemoryPlan, StepClass, Stop,
 };
 use parking_lot::Mutex;
 
@@ -121,6 +123,25 @@ pub struct Checkpoint {
     pub base: PathBuf,
     /// The artifact's row.
     pub row: ArtifactRow,
+}
+
+/// The chain that registers the image under `checkpoint`'s disk, encoded in a store of its own:
+/// its document's file and its one layer.
+pub fn template_of(root: &Path, checkpoint: &Checkpoint) -> (PathBuf, ObjectName) {
+    let store = PublicationStore::open(&root.join("registrar")).unwrap();
+    let stop = Stop::new();
+    let template = DiskEncoder {
+        store: &store,
+        compression: Compression::Lz4,
+        tenant: checkpoint.artifact.tenant(),
+        producer: "agentrun-test 1",
+        stop: &stop,
+    }
+    .flat(&checkpoint.base, None)
+    .unwrap();
+    let document = root.join("template.json");
+    fs::write(&document, template.document.bytes()).unwrap();
+    (document, template.document.lowers[0].name)
 }
 
 impl Checkpoint {

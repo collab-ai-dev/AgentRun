@@ -751,7 +751,7 @@ fn a_crash_at_every_point_of_an_abandoned_handoff() {
 
 // ---- the rounds of a running handoff
 
-fn rounds_record(max_rounds: u32, on_timeout: &str) -> HandoffRecord {
+pub(crate) fn rounds_record(max_rounds: u32, on_timeout: &str) -> HandoffRecord {
     HandoffRecord {
         plan: serde_json::json!({
             "migration": "test",

@@ -8,9 +8,10 @@ use agentrun_artifact_format::{
 };
 use agentrun_identity::{ArtifactId, OperationId};
 use agentrun_node_store::NodeState;
-use agentrun_publication::{DiskBase, DiskPlan};
+use agentrun_publication::{DiskBase, DiskPlan, LocalDisk};
 
 use super::{Disks, plan};
+use crate::entry::handoff::tests::rounds_record;
 use crate::entry::pause::tests::guest_writes;
 use crate::entry::publish::tests::{local_node_over, order};
 use crate::error::EngineError;
@@ -194,6 +195,58 @@ fn a_disk_over_a_registered_image_names_its_layers_where_their_copies_are_known(
     chain_documents::tell(&node.settings.data_dir, document.bytes(), held).unwrap();
     let (base, _) = base_of(&node, &checkpoint, PublishedBase::OtherOrigin);
     assert!(matches!(base, DiskBase::Image(_)), "{base:?}");
+}
+
+/// The rounds of a move send the disk over the same base as the stop does, under the same names,
+/// and the files that they sent are the stop's: it has only what was written since to encode.
+#[test]
+fn the_rounds_of_a_move_send_the_disk_as_its_stop_does() {
+    let (node, document) = node_over_a_template(Some("o1"));
+    let copy = agentrun_identity::CopyId::new_v7();
+    let layer = document.lowers[0].name;
+    let copies = std::collections::BTreeMap::from([(layer.to_string(), copy.to_string())]);
+    let held = chain_documents::HeldAt {
+        origin: "o1",
+        copies: &copies,
+    };
+    chain_documents::tell(&node.settings.data_dir, document.bytes(), held).unwrap();
+    node.publisher.state.lock().encodes_rounds = true;
+    (node.archives.peers).store(true, std::sync::atomic::Ordering::SeqCst);
+    node.host.take_rounds(&[4096, 20]);
+    let sandbox = node.create();
+    guest_writes(&node, sandbox, 1 << 20, 7);
+    let paused = node
+        .engine()
+        .handoff_pause(sandbox, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    let artifact = paused.checkpoint().unwrap();
+    let roots = node.publisher.state.lock().round_roots.clone();
+    assert_eq!(roots.len(), 2);
+    let Some(DiskPlan::Local(stop)) = planned(&node, &record(&node, artifact)).unwrap().plan else {
+        panic!("no local plan");
+    };
+    let sealed = |disk: &LocalDisk| -> Vec<u64> {
+        use std::os::unix::fs::MetadataExt as _;
+        (disk.deltas.iter())
+            .map(|delta| std::fs::metadata(delta).map_or(0, |meta| meta.ino()))
+            .collect()
+    };
+    let registered = |disk: &LocalDisk| match &disk.base {
+        DiskBase::Registered(base) => (base.document.clone(), base.copies.clone()),
+        other => panic!("{other:?}"),
+    };
+    for root in roots {
+        let root = root.expect("the root was cut");
+        assert_eq!(registered(&root), registered(&stop));
+        assert_eq!(
+            (&root.file, root.content_names, root.compression),
+            (&stop.file, stop.content_names, stop.compression)
+        );
+        assert_eq!(root.derived_from, stop.derived_from);
+        assert!(root.deltas.len() < stop.deltas.len());
+        // The cut files are still named where the run was, or its hold has them.
+        assert!(sealed(&stop).ends_with(&sealed(&root)) || sealed(&root).contains(&0));
+    }
 }
 
 /// The origin lost a layer that the publication named: the job encodes again, with the image.
