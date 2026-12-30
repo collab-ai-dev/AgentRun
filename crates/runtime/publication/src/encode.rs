@@ -343,6 +343,7 @@ fn encode_within(
         tenant: artifact.tenant(),
         producer,
         stop,
+        reserve: 0,
     };
     let disk = match &order.disk {
         None | Some(DiskPlan::Blob) => None,

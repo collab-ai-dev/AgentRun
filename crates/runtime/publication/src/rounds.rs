@@ -150,6 +150,8 @@ fn encode_root(
         tenant: order.artifact_id.tenant(),
         producer,
         stop,
+        // The stop adds the layer that the guest wrote since, while the guest waits.
+        reserve: 1,
     };
     let disk = encode_local(encoder, root)?;
     let base = (!disk.referenced.is_empty()).then(|| {

@@ -15,6 +15,12 @@ pub struct PublicationMetrics {
     pub layers_encoded_total: Counter,
     /// Disk layers reused from the index of encoded deltas.
     pub layers_reused_total: Counter,
+    /// Tails of disk chains at their depth ceiling that were folded into one layer.
+    pub tail_folds_total: Counter,
+    /// Folded tails that a later encode of the same chain, or of one layer more, took again.
+    pub tail_folds_reused_total: Counter,
+    /// Encoded bytes of the folded tails.
+    pub tail_folded_bytes_total: Counter,
     /// Names found at another size in the publication store and moved aside.
     pub torn_objects_total: Counter,
     /// Bytes a send stored as new copies.

@@ -1278,10 +1278,9 @@ the node holds. **Readings taken**:
     waits for its next pass; a publication's encode and a round's wait up to 10 s for it first (then the step fails
     retryably). A reclaim that finds it held waits for its next pass, and takes it only where something is due.
   - The retirement runs in the maintenance pass and in each lifecycle sweep. An entry of the encode cache is kept for a
-    reuse for an hour; past it, the object it names is recorded as a candidate (where it is not one) and the entry goes.
+    reuse for an hour after its last use; past it, the object it names is recorded as a candidate and the entry goes.
     A candidate older than `lifecycle.orphan_age_guard_secs` that no owner names leaves the store, whatever its name.
-    So an unnamed object leaves an hour and the guard after its encode, and the cache keeps its whole hour of reuse.
-    `.disk-folds` names no cache the node writes; nothing ages it.
+    So an unnamed object leaves an hour and the guard after its last use. `.disk-folds` ages in the same way.
   - A publication's files are reclaimed as one: the objects its copies and its encoded record name and the root it keeps,
     where no other owner names them, then its laid-out closure and the store's records of it. Its manifest leaves the
     held index whole, and its record is marked reclaimed: no gathering names it and no start learns it again.

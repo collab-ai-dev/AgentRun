@@ -377,8 +377,9 @@ from position `ceiling - 2` to its end are rewritten into one layer, keeping abs
 zeros, so the chain is `ceiling - 1` deep and keeps one slot. The base's inherited layers never
 change. A running handoff's round prepares this fold with one slot reserved for the stop's delta, and
 the stop reuses the rewritten layer from the publication store instead of rewriting it: one lookup a
-layer, no directory scan. Each later publication at the ceiling rewrites that tail layer again, so its
-cost grows with what the tail holds. A rewrite costs about 21 ms a MiB of decoded source, and merging
+layer, no directory scan. A fold is remembered in `.disk-folds` by the names of the layers it folded, for the form of name that
+its destination needs, so a chain that did not change, or that has one layer more, is not folded again. The next layer after
+that rewrites the tail, so its cost grows with what the tail holds. A rewrite costs about 21 ms a MiB of decoded source, and merging
 a chain's index at depth 32 costs 28.7 ms (M-35). A background compaction keeps a running chain from reaching the ceiling
 ([Chain compaction](#chain-compaction)).
 

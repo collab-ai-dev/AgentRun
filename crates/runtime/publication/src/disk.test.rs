@@ -19,6 +19,7 @@ fn encoder<'a>(
         tenant: TenantId::parse(TENANT).unwrap(),
         producer: "agentrun-test 1",
         stop,
+        reserve: 0,
     }
 }
 
@@ -244,6 +245,86 @@ fn a_chain_past_its_bases_depth_folds_its_tail() {
     let document = disk.document.document();
     assert_eq!(document.lowers.len(), 3, "it fits: nothing folds");
     assert_eq!(document.lowers[0], base.document.lowers[0]);
+}
+
+#[test]
+fn a_fold_at_the_ceiling_is_made_once_and_leaves_a_place_for_the_stop() {
+    for content_names in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(root.path());
+        let store = PublicationStore::open(&root.path().join("published")).unwrap();
+        let stop = Stop::new();
+        let base = encoder(&store, Compression::Lz4, &stop)
+            .flat(&checkpoint.base, None)
+            .unwrap();
+        // A round, whose chain is as deep as its base allows: the stop will add a layer.
+        let mut two = base.document.document().clone();
+        two.max_layer_depth = 2;
+        let two = two.freeze().unwrap();
+        let round = DiskEncoder {
+            reserve: 1,
+            ..encoder(&store, Compression::Lz4, &stop)
+        };
+        let older = &checkpoint.deltas[1..];
+        let of_round = round
+            .local_named(LocalBase::Chain(&two), older, content_names)
+            .unwrap();
+        let prepared = of_round.document.lowers.clone();
+        assert_eq!(prepared.len(), 1, "it is folded while the guest runs");
+
+        // The stop, and what comes after it with nothing written since, take that fold.
+        let objects = || fs::read_dir(store.objects()).unwrap().count();
+        let mut stood = None;
+        for _ in 0..3 {
+            let disk = encoder(&store, Compression::Lz4, &stop)
+                .local_named(LocalBase::Chain(&two), &checkpoint.deltas, content_names)
+                .unwrap();
+            let lowers = &disk.document.lowers;
+            assert_eq!(lowers.len(), 2);
+            assert_eq!(lowers[0], prepared[0]);
+            assert_eq!(lowers[1].name.content().is_some(), content_names);
+            assert_eq!(
+                read_disk(disk.document.document(), &from_store(&store)),
+                checkpoint.disk_bytes()
+            );
+            let now = objects();
+            assert_eq!(*stood.get_or_insert(now), now, "nothing is encoded again");
+        }
+
+        // A fold whose object is gone is made again.
+        fs::remove_file(store.object_path(&prepared[0].name)).unwrap();
+        let again = round
+            .local_named(LocalBase::Chain(&two), older, content_names)
+            .unwrap();
+        assert!(store.holds(&again.layers[0].name, again.layers[0].size));
+    }
+}
+
+#[test]
+fn an_entry_of_the_encode_cache_lives_on_from_its_use() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let layer = || image_layer(&store, &checkpoint.base, Compression::Lz4, &stop).unwrap();
+    let encoded = layer();
+    let entry = || cache_entries(&store).unwrap().remove(0);
+    let aged = |age: Duration| {
+        let file = File::open(entry().path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        entry().used
+    };
+    // One used a moment ago is not written again.
+    let young = aged(RENEW_AFTER / 2);
+    layer();
+    assert_eq!(entry().used, young);
+    let old = aged(RENEW_AFTER * 10);
+    assert_eq!(layer(), encoded);
+    assert!(entry().used > old + RENEW_AFTER);
+    // An entry that names nothing is known as such.
+    assert!(entry().held);
+    fs::remove_file(store.object_path(&encoded.name)).unwrap();
+    assert!(!entry().held);
 }
 
 #[test]

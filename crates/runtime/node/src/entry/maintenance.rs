@@ -23,8 +23,9 @@
 //! - **Retirement** of candidates older than `lifecycle.orphan_age_guard_secs` that no owner of
 //!   the publication store names and no unfinished cut still owns, whatever their names: each
 //!   leaves the store, and an object named by its content that no other served store holds is
-//!   forgotten by the held index. Before it, each entry of the encode cache older than
-//!   [`CACHE_KEPT`] records its object as a candidate and goes; younger, it is kept for a reuse.
+//!   forgotten by the held index. Before it, each entry of the encode cache that nobody used for
+//!   [`CACHE_KEPT`] records its object as a candidate and goes, and so does one whose object is
+//!   gone; another is kept for a reuse.
 //!
 //! An export and a compaction are background jobs of the maintenance ledger, refused where the
 //! publication store's filesystem has no room for them now and tried again at the next pass: an
@@ -86,8 +87,8 @@ pub const WINDOW_BYTES: u64 = 4 << 30;
 /// The most reclamation candidates one pass reads.
 const RETIRE_BATCH: usize = 256;
 
-/// How long an entry of the encode cache is kept for a reuse; past it, the object it names is a
-/// reclamation candidate and the entry goes.
+/// How long an entry of the encode cache is kept for its next use; past it, the object it names
+/// is a reclamation candidate and the entry goes.
 pub const CACHE_KEPT: Duration = Duration::from_secs(3600);
 
 /// The bound of one object's upload.
@@ -333,6 +334,7 @@ impl<D: Driver + 'static> Engine<D> {
             tenant,
             producer,
             stop,
+            reserve: 0,
         }
     }
 
@@ -962,8 +964,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// Ages the encode cache: each entry older than [`CACHE_KEPT`] records the object it names
-    /// as a candidate (where it is not one already), then goes.
+    /// Ages the encode cache: each entry that nobody used for [`CACHE_KEPT`] records the object it
+    /// names as a candidate (where it is not one already), then goes, and so does one whose object
+    /// is gone.
     fn age_cache(&self, store: &PublicationStore) {
         let core = &self.core;
         let entries = match agentrun_publication::disk::cache_entries(store) {
@@ -1052,9 +1055,10 @@ impl Retirement {
     }
 }
 
-/// Whether an entry of the encode cache was kept for its whole hour.
+/// Whether an entry of the encode cache serves nobody any more: it was kept for its whole hour
+/// with no use, or its object is gone.
 fn is_aged(entry: &agentrun_publication::disk::CacheEntry) -> bool {
-    entry.written.elapsed().is_ok_and(|age| age >= CACHE_KEPT)
+    !entry.held || entry.used.elapsed().is_ok_and(|age| age >= CACHE_KEPT)
 }
 
 /// The names of the objects `heads` hold: each head's own and the lower layers its document

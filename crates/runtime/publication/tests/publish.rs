@@ -257,6 +257,7 @@ async fn a_cut_over_a_registered_chain_references_its_layers() {
         tenant: checkpoint.artifact.tenant(),
         producer: "agentrun-test 1",
         stop: &stop,
+        reserve: 0,
     }
     .flat(&checkpoint.base, None)
     .unwrap();
@@ -330,6 +331,7 @@ async fn a_checkpoint_over_a_chain_only_the_node_holds_is_whole_at_the_origin() 
         tenant: checkpoint.artifact.tenant(),
         producer: "agentrun-test 1",
         stop: &stop,
+        reserve: 0,
     }
     .flat(&checkpoint.base, None)
     .unwrap();

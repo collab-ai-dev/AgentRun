@@ -513,6 +513,7 @@ impl VersionEncoder<'_> {
             tenant: self.tenant,
             producer: self.producer,
             stop: self.stop,
+            reserve: 0,
         };
         let bootstrap = disk.bootstrap(&staying, std::slice::from_ref(&layer), true)?;
         let subject = match below {

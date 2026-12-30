@@ -253,7 +253,7 @@ the encode commits in the store (`<artifact>.encoded.json`) before it lets the l
 what its record names too. The files of ended publications go 32 at a time under one
 hold and one gathering. Reclamation runs only while no other collection runs. The lifecycle sweep
 records the objects of the encode caches (`.delta-layers`, `.disk-folds`) as candidates, takes the candidates recorded more than
-an hour ago, deletes each one no owner names, and prunes cache entries older than that hour. An unfinished cut does not block
+an hour ago, deletes each one no owner names, and prunes the cache entries that nobody used for that hour or whose object is gone. An unfinished cut does not block
 the pass. The owners are the holders of the table [above](#on-the-node) that keep a record, and a record that does not read stops
 the pass, with a warning that names it. `agentrun_object_reclaim_waits_seconds{reason}` counts since when a pass has been due
 without one that ran: more than 10 minutes is worth an alert. Removal deletes the object, its

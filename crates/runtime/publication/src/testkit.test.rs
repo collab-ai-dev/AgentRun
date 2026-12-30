@@ -136,6 +136,7 @@ pub fn template_of(root: &Path, checkpoint: &Checkpoint) -> (PathBuf, ObjectName
         tenant: checkpoint.artifact.tenant(),
         producer: "agentrun-test 1",
         stop: &stop,
+        reserve: 0,
     }
     .flat(&checkpoint.base, None)
     .unwrap();

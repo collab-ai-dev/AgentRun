@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use agentrun_artifact_format::{
     BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, Frozen,
@@ -56,6 +57,10 @@ pub(crate) const MAX_LAYER_DEPTH: u16 = 64;
 const ENCODER_BUILD: &str = env!("CARGO_PKG_VERSION");
 /// The directory of the index of encoded deltas, under the objects.
 const DELTA_LAYERS: &str = ".delta-layers";
+/// The directory of the index of folded tails, under the objects.
+const DISK_FOLDS: &str = ".disk-folds";
+/// How old the time of an index entry grows before a use of the entry renews it.
+const RENEW_AFTER: Duration = Duration::from_secs(300);
 
 /// A byte range of a layer object, as the index of encoded deltas keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -693,18 +698,29 @@ impl OpenedDelta {
     }
 }
 
-fn index_path(store: &PublicationStore, compression: Compression, key: &str) -> PathBuf {
+fn index_path(
+    store: &PublicationStore,
+    index: &str,
+    compression: Compression,
+    key: &str,
+) -> PathBuf {
     store
         .objects()
-        .join(DELTA_LAYERS)
+        .join(index)
         .join(format!("lsmt-{}-{ENCODER_BUILD}", compression.as_str()))
         .join(key)
 }
 
-/// The layer the index names for `key`, where the store still holds its object.
+/// The layer the index names at `path`, where the store still holds its object. The entry lives
+/// on from this use.
 fn indexed(store: &PublicationStore, path: &Path) -> Option<EncodedLayer> {
     match PublicationStore::read_record::<EncodedLayer>(path) {
-        Ok(Some(layer)) if store.holds(&layer.name, layer.encoded_size) => Some(layer),
+        Ok(Some(layer)) if store.holds(&layer.name, layer.encoded_size) => {
+            if let Err(error) = renew(path) {
+                tracing::debug!(path = %path.display(), %error, "an index entry keeps its age");
+            }
+            Some(layer)
+        }
         Ok(_) => None,
         Err(error) => {
             // A lost or damaged entry costs one encode again.
@@ -714,37 +730,61 @@ fn indexed(store: &PublicationStore, path: &Path) -> Option<EncodedLayer> {
     }
 }
 
+/// Renews the time of the index entry at `path`, where it is old enough to be worth a write.
+fn renew(path: &Path) -> io::Result<()> {
+    let entry = File::open(path)?;
+    let now = SystemTime::now();
+    let written = entry.metadata()?.modified()?;
+    match now.duration_since(written) {
+        Ok(age) if age >= RENEW_AFTER => entry.set_modified(now),
+        _ => Ok(()),
+    }
+}
+
 /// One entry of the store's encode cache: where it is, the object it names (none where it does
-/// not read: a lost entry costs one encode again) and when it was written.
+/// not read: a lost entry costs one encode again) and when it was last used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheEntry {
     /// The entry's file.
     pub path: PathBuf,
     /// The layer object it names.
     pub name: Option<ObjectName>,
-    /// When it was written.
-    pub written: std::time::SystemTime,
+    /// Whether the store holds the object whole: an entry whose object is gone serves nobody.
+    pub held: bool,
+    /// When it was written, or used since to within [`RENEW_AFTER`].
+    pub used: SystemTime,
 }
 
-/// Every entry of the store's encode cache, of every compression and encoder build. A store
-/// with no cache has none.
+/// Every entry of the store's encode cache (the layers of deltas and images, and the folded
+/// tails), of every compression and encoder build. A store with no cache has none.
 pub fn cache_entries(store: &PublicationStore) -> Result<Vec<CacheEntry>> {
-    let root = store.objects().join(DELTA_LAYERS);
     let mut entries = Vec::new();
-    let builds = match std::fs::read_dir(&root) {
+    for index in [DELTA_LAYERS, DISK_FOLDS] {
+        index_entries(store, &store.objects().join(index), &mut entries)?;
+    }
+    Ok(entries)
+}
+
+/// Adds every entry of the index at `root` to `entries`.
+fn index_entries(
+    store: &PublicationStore,
+    root: &Path,
+    entries: &mut Vec<CacheEntry>,
+) -> Result<()> {
+    let builds = match std::fs::read_dir(root) {
         Ok(builds) => builds,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(error).context(IoSnafu {
                 op: "list",
-                path: &root,
+                path: root,
             });
         }
     };
     for build in builds {
         let build = build.context(IoSnafu {
             op: "list",
-            path: &root,
+            path: root,
         })?;
         let dir = build.path();
         if !dir.is_dir() {
@@ -765,18 +805,18 @@ pub fn cache_entries(store: &PublicationStore) -> Result<Vec<CacheEntry>> {
             if !meta.is_file() {
                 continue;
             }
-            let name = PublicationStore::read_record::<EncodedLayer>(&path)
-                .ok()
-                .flatten()
-                .map(|layer| layer.name);
+            let layer = PublicationStore::read_record::<EncodedLayer>(&path);
+            let layer = layer.ok().flatten();
+            let is_held = |layer: &EncodedLayer| store.holds(&layer.name, layer.encoded_size);
             entries.push(CacheEntry {
                 path,
-                name,
-                written: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                name: layer.as_ref().map(|layer| layer.name),
+                held: layer.as_ref().is_some_and(is_held),
+                used: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             });
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
 fn remember(path: &Path, layer: &EncodedLayer) -> Result<()> {
@@ -797,7 +837,7 @@ pub fn image_layer(
     compression: Compression,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
-    let index = index_path(store, compression, &file_key(path)?);
+    let index = index_path(store, DELTA_LAYERS, compression, &file_key(path)?);
     if let Some(layer) = indexed(store, &index) {
         METRICS.layers_reused_total.inc();
         return Ok(layer);
@@ -838,7 +878,7 @@ fn named_delta_layer(
         Naming::Assigned(_) => file_key(path)?,
         Naming::Content => format!("{}.content", file_key(path)?),
     };
-    let index = index_path(store, compression, &key);
+    let index = index_path(store, DELTA_LAYERS, compression, &key);
     if let Some(layer) = indexed(store, &index) {
         METRICS.layers_reused_total.inc();
         return Ok(layer);
@@ -900,6 +940,24 @@ fn fold_layers(
     write_layer(store, virtual_size, compression, naming, &mut |sink| {
         feed_view(&reader, stop, sink)
     })
+}
+
+/// The key of the fold of `tail` (base first) under `naming`: a digest of the layers' names, in
+/// their order, and of who the fold is named for.
+fn fold_key(tail: &[DiskLayer], naming: Naming) -> String {
+    let mut names = String::new();
+    for layer in tail {
+        names.push_str(&layer.name.to_string());
+        names.push('\n');
+    }
+    let named_for = match naming {
+        Naming::Assigned(tenant) => tenant.to_string(),
+        Naming::Content => "content".to_owned(),
+    };
+    let digest = ObjectDigest::of_bytes(names.as_bytes());
+    let digest = digest.to_string();
+    let hex = digest.rsplit(':').next().unwrap_or(&digest);
+    format!("{hex}.{named_for}")
 }
 
 /// Feeds what the merged view of `reader` maps, in disk order: data read through the view in
@@ -1101,6 +1159,9 @@ pub struct DiskEncoder<'a> {
     pub producer: &'a str,
     /// The step's stop.
     pub stop: &'a Stop,
+    /// The layers that a later encode is to add to the chain: it keeps as many places below its
+    /// ceiling, so that the later one, which may keep a guest waiting, folds nothing.
+    pub reserve: usize,
 }
 
 impl DiskEncoder<'_> {
@@ -1319,7 +1380,9 @@ impl DiskEncoder<'_> {
     /// Folds the tail of a chain that would pass `ceiling`: the layers from position
     /// `ceiling - 2` to the end (the base's lowers then `layers`) are rewritten into one, so the
     /// chain is `ceiling - 1` deep and keeps one slot. Answers how many of the base's lowers stay
-    /// and the layers that stand above them. The lowers below the fold never change.
+    /// and the layers that stand above them. The lowers below the fold never change. A fold is
+    /// remembered by the names of what it folded, and one of all but the newest layer serves too:
+    /// the slot that it kept is the newest one's.
     fn fold_tail(
         &self,
         base: &Frozen<DiskChainDocument>,
@@ -1328,7 +1391,7 @@ impl DiskEncoder<'_> {
         naming: Naming,
     ) -> Result<(usize, Vec<EncodedLayer>)> {
         let total = base.lowers.len() + layers.len();
-        if total <= ceiling {
+        if total + self.reserve <= ceiling {
             return Ok((base.lowers.len(), layers));
         }
         if ceiling < 2 {
@@ -1342,21 +1405,49 @@ impl DiskEncoder<'_> {
         let mut tail: Vec<DiskLayer> = base.lowers[kept..].to_vec();
         let stay = from.saturating_sub(base.lowers.len());
         tail.extend(layers[stay..].iter().map(EncodedLayer::disk_layer));
-        let folded = fold_layers(
-            self.store,
-            &tail,
-            base.virtual_size,
-            self.compression,
-            naming,
-            self.stop,
-        )?;
-        tracing::info!(
-            folded = tail.len(),
-            ceiling,
-            "a publication at its depth ceiling folded its tail"
-        );
+        let index = |tail: &[DiskLayer]| {
+            let key = fold_key(tail, naming);
+            index_path(self.store, DISK_FOLDS, self.compression, &key)
+        };
+        let whole = index(&tail);
+        let mut newest = None;
+        let mut found = indexed(self.store, &whole);
+        if found.is_none()
+            && self.reserve == 0
+            && let ([below @ .., _], Some(last)) = (&tail[..], layers.last())
+            && below.len() > 1
+        {
+            found = indexed(self.store, &index(below));
+            newest = found.is_some().then(|| last.clone());
+        }
+        let folded = match found {
+            Some(folded) => {
+                METRICS.tail_folds_reused_total.inc();
+                folded
+            }
+            None => {
+                let folded = fold_layers(
+                    self.store,
+                    &tail,
+                    base.virtual_size,
+                    self.compression,
+                    naming,
+                    self.stop,
+                )?;
+                remember(&whole, &folded)?;
+                METRICS.tail_folds_total.inc();
+                METRICS.tail_folded_bytes_total.add(folded.encoded_size);
+                tracing::info!(
+                    folded = tail.len(),
+                    ceiling,
+                    "a publication at its depth ceiling folded its tail"
+                );
+                folded
+            }
+        };
         let mut above: Vec<EncodedLayer> = layers.into_iter().take(stay).collect();
         above.push(folded);
+        above.extend(newest);
         Ok((kept, above))
     }
 
