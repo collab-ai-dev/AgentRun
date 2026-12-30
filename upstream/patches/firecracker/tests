@@ -36,3 +36,4 @@ firecracker api_server::request::memory_read_advice::
 vmm vstate::zero_pages::
 vmm devices::virtio::vsock::csm::
 [aarch64] vmm arch::aarch64::cache_maintenance::
+vmm rate_limiter::

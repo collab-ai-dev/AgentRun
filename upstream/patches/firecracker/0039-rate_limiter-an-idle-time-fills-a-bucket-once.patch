@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 31 Dec 2026 03:20:00 +0800
+Subject: [PATCH] rate_limiter: an idle time fills a bucket once
+
+A bucket was refilled only by a request that found too few tokens. After
+an idle time the first requests took the full bucket, and the next one,
+which did not fit, was given the whole idle time: the bucket was full a
+second time. A guest whose disk sat idle wrote two buckets at full speed
+before its limit held, 60 s of its rate with a bucket of 30 s.
+
+Every request refills first now, and the time that passes over a full
+bucket is credited to nobody.
+
+The time between a snapshot and its restore is idle time too. A snapshot
+kept how long its bucket had been idle and not when, so every copy of a
+snapshot of a guest at its limit began with an empty bucket. It now
+keeps the wall clock of the bucket's last activity, in the place of the
+elapsed time: a copy of an old snapshot starts with a full bucket, and a
+guest that is saved and restored at once wins nothing.
+---
+ src/vmm/src/rate_limiter/idle_credit.rs | 162 ++++++++++++++++++++++++
+ src/vmm/src/rate_limiter/mod.rs         |   9 ++
+ src/vmm/src/rate_limiter/persist.rs     |  13 +-
+ 3 files changed, 175 insertions(+), 9 deletions(-)
+ create mode 100644 src/vmm/src/rate_limiter/idle_credit.rs
+
+diff --git a/src/vmm/src/rate_limiter/idle_credit.rs b/src/vmm/src/rate_limiter/idle_credit.rs
+new file mode 100644
+index 0000000..ce8eb9c
+--- /dev/null
++++ b/src/vmm/src/rate_limiter/idle_credit.rs
+@@ -0,0 +1,162 @@
++// Copyright © 2026 AgentRun contributors
++// SPDX-License-Identifier: Apache-2.0
++
++//! A bucket holds what its rate gives, whatever the pace of its requests: an idle time fills it
++//! once, and no fraction of a token is lost or won.
++//!
++//! The time between a snapshot and its restore is idle time too. A snapshot therefore keeps when
++//! its bucket last saw activity on the host's wall clock, the one clock that goes on across
++//! processes, hosts and boots. A copy of a snapshot taken long ago starts with a full bucket,
++//! whatever the snapshot's own guest had spent; a guest that is saved and restored at once wins
++//! nothing by it.
++
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++use super::TokenBucket;
++
++/// The wall clock in nanoseconds since 1970: a `u64` lasts to the year 2554.
++fn unix_ns_now() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .ok()
++        .and_then(|since| u64::try_from(since.as_nanos()).ok())
++        .unwrap_or(0)
++}
++
++/// The wall clock at `instant`, which has passed.
++pub(super) fn unix_ns_of(instant: Instant) -> u64 {
++    let elapsed = u64::try_from(instant.elapsed().as_nanos()).unwrap_or(u64::MAX);
++    unix_ns_now().saturating_sub(elapsed)
++}
++
++impl TokenBucket {
++    /// Has this bucket last seen activity at `unix_ns` on the wall clock, or now if that is still
++    /// to come. A time that is too long ago for this process's clock leaves the bucket full.
++    pub(super) fn idle_since(&mut self, unix_ns: u64) {
++        let now = Instant::now();
++        let idle = Duration::from_nanos(unix_ns_now().saturating_sub(unix_ns));
++        self.last_update = match now.checked_sub(idle) {
++            Some(last_update) => last_update,
++            None => {
++                self.budget = self.size;
++                now
++            }
++        };
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use utils::time::MockClock;
++
++    use super::*;
++    use crate::rate_limiter::BucketReduction;
++    use crate::snapshot::Persist;
++
++    fn takes(bucket: &mut TokenBucket, tokens: u64) -> bool {
++        bucket.reduce(tokens) == BucketReduction::Success
++    }
++
++    #[test]
++    fn an_idle_time_fills_a_bucket_once() {
++        let clock = MockClock::new();
++        let mut bucket = TokenBucket::new_mocked(100, 0, 1000, &clock).unwrap();
++        clock.advance(Duration::from_secs(30));
++        for _ in 0..10 {
++            assert!(takes(&mut bucket, 10));
++        }
++        assert!(!takes(&mut bucket, 1));
++        clock.advance(Duration::from_millis(10));
++        assert!(takes(&mut bucket, 1));
++        assert!(!takes(&mut bucket, 1));
++    }
++
++    #[test]
++    fn the_time_a_bucket_was_full_is_no_credit() {
++        let clock = MockClock::new();
++        let mut bucket = TokenBucket::new_mocked(100, 0, 1000, &clock).unwrap();
++        assert!(takes(&mut bucket, 40));
++        // The bucket is full again after 400 ms, and idle for 500 more.
++        clock.advance(Duration::from_millis(900));
++        assert!(takes(&mut bucket, 100));
++        assert!(!takes(&mut bucket, 1));
++        clock.advance(Duration::from_millis(9));
++        assert!(!takes(&mut bucket, 1));
++        clock.advance(Duration::from_millis(1));
++        assert!(takes(&mut bucket, 1));
++    }
++
++    #[test]
++    fn a_request_larger_than_the_bucket_waits_from_a_full_one() {
++        let clock = MockClock::new();
++        let mut bucket = TokenBucket::new_mocked(100, 0, 1000, &clock).unwrap();
++        clock.advance(Duration::from_secs(30));
++        assert_eq!(
++            bucket.reduce(150),
++            BucketReduction::OverConsumption(Duration::from_millis(500))
++        );
++        assert!(!takes(&mut bucket, 1));
++    }
++
++    #[test]
++    fn a_steady_demand_gets_the_rate_and_one_bucket() {
++        // A size and a pace that divide nothing evenly.
++        for (size, tokens, pace) in [
++            (100u64, 7u64, 1_300_007u64),
++            (1000, 1, 600_011),
++            (3, 1, 99_991),
++        ] {
++            let clock = MockClock::new();
++            let mut bucket = TokenBucket::new_mocked(size, 0, 1000, &clock).unwrap();
++            let mut taken = 0;
++            let mut passed = Duration::ZERO;
++            let step = Duration::from_nanos(pace);
++            while passed < Duration::from_secs(2) {
++                while takes(&mut bucket, tokens) {
++                    taken += tokens;
++                }
++                clock.advance(step);
++                passed += step;
++            }
++            let given = size + size * 2;
++            assert!(
++                taken <= given && taken + tokens + size / 100 >= given,
++                "{taken} of {given} tokens"
++            );
++        }
++    }
++
++    /// A restore of a bucket saved with nothing left, `ago` after the save.
++    fn restored(refill_ms: u64, ago: Duration) -> TokenBucket {
++        let mut bucket = TokenBucket::new(1_000, 0, refill_ms).unwrap();
++        assert!(takes(&mut bucket, 1_000));
++        bucket.last_update -= ago;
++        TokenBucket::restore((), &bucket.save()).unwrap()
++    }
++
++    #[test]
++    fn a_bucket_restored_long_after_its_save_is_full_once() {
++        let mut bucket = restored(1_000_000, Duration::from_secs(1_000));
++        assert!(takes(&mut bucket, 1_000));
++        assert!(!takes(&mut bucket, 10));
++    }
++
++    #[test]
++    fn a_bucket_restored_at_once_wins_nothing() {
++        let mut bucket = restored(1_000_000, Duration::ZERO);
++        assert!(!takes(&mut bucket, 10));
++        // A tenth of the time to fill it.
++        let mut bucket = restored(1_000_000, Duration::from_secs(100));
++        assert!(!takes(&mut bucket, 110));
++        assert!(takes(&mut bucket, 100));
++    }
++
++    #[test]
++    fn a_time_long_ago_or_still_to_come_is_no_error() {
++        let mut bucket = restored(1_000_000, Duration::ZERO);
++        bucket.idle_since(1);
++        assert!(takes(&mut bucket, 1_000));
++        bucket.idle_since(u64::MAX);
++        assert!(!takes(&mut bucket, 10));
++    }
++}
+diff --git a/src/vmm/src/rate_limiter/mod.rs b/src/vmm/src/rate_limiter/mod.rs
+index a5881db..6f6d24c 100644
+--- a/src/vmm/src/rate_limiter/mod.rs
++++ b/src/vmm/src/rate_limiter/mod.rs
+@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
+ use utils::time::MockClock;
+ use utils::time::{Clock, TimerFd};
+ 
++mod idle_credit;
+ pub mod persist;
+ 
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+@@ -199,6 +200,10 @@ impl TokenBucket {
+ 
+             self.last_update += time_adjustment;
+             self.budget = std::cmp::min(self.budget.saturating_add(tokens), self.size);
++            if self.budget == self.size {
++                // Time that passes over a full bucket is no credit for later.
++                self.last_update = now;
++            }
+         }
+     }
+ 
+@@ -221,6 +226,10 @@ impl TokenBucket {
+             }
+         }
+ 
++        // On each call, and not only where the bucket has too few tokens: the time that a full
++        // bucket sat idle would fill it a second time then.
++        self.auto_replenish();
++
+         if tokens > self.budget {
+             // Hit the bucket bottom, let's auto-replenish and try again.
+             self.auto_replenish();
+diff --git a/src/vmm/src/rate_limiter/persist.rs b/src/vmm/src/rate_limiter/persist.rs
+index 2b08ed1..cc2b931 100644
+--- a/src/vmm/src/rate_limiter/persist.rs
++++ b/src/vmm/src/rate_limiter/persist.rs
+@@ -18,7 +18,8 @@ pub struct TokenBucketState {
+     one_time_burst: u64,
+     refill_time: u64,
+     budget: u64,
+-    elapsed_ns: u64,
++    // The host's wall clock as the bucket last saw activity: see `idle_credit`.
++    last_update_unix_ns: u64,
+ }
+ 
+ impl Persist<'_> for TokenBucket {
+@@ -32,23 +33,17 @@ impl Persist<'_> for TokenBucket {
+             one_time_burst: self.one_time_burst,
+             refill_time: self.refill_time,
+             budget: self.budget,
+-            // This should be safe for a duration of about 584 years.
+-            elapsed_ns: u64::try_from(self.last_update.elapsed().as_nanos()).unwrap(),
++            last_update_unix_ns: idle_credit::unix_ns_of(self.last_update),
+         }
+     }
+ 
+     fn restore(_: Self::ConstructorArgs, state: &Self::State) -> Result<Self, Self::Error> {
+-        let now = Instant::now();
+-        let last_update = now
+-            .checked_sub(Duration::from_nanos(state.elapsed_ns))
+-            .unwrap_or(now);
+-
+         let mut token_bucket =
+             TokenBucket::new(state.size, state.one_time_burst, state.refill_time)
+                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+ 
+         token_bucket.budget = state.budget;
+-        token_bucket.last_update = last_update;
++        token_bucket.idle_since(state.last_update_unix_ns);
+ 
+         Ok(token_bucket)
+     }

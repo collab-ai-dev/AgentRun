@@ -45,3 +45,4 @@ virtio-devices worker_pause --features kvm
 virtio-devices failed_worker --features kvm
 virtio-devices block::local_cow --features kvm,local-cow
 virtio-devices block::guest_flush --features kvm
+rate_limiter exact_rate::

@@ -5,8 +5,8 @@
 //! limiter the sandbox has otherwise than the checkpoint: a bucket the sandbox does not have is
 //! written empty, so a checkpoint's limits never outlive it. Where the checkpoint's bucket is the
 //! sandbox's, or neither has one, it sends no request: Firecracker restores a device's limiter
-//! with the device, its budget as the checkpoint left it. A live change writes every limiter
-//! either side has.
+//! with the device, and its bucket fills for the time since the checkpoint. A live change writes
+//! every limiter either side has.
 
 use agentrun_domain::{SandboxLimits, TokenRate};
 

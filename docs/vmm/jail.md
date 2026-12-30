@@ -205,7 +205,8 @@ takes those of the sandbox it starts.
 ## Limits
 
 A VM's ceilings are token buckets (bytes and operations), each holding `burst_secs` of its rate, from
-the sandbox's limits that every start carries:
+the sandbox's limits that every start carries. A bucket gives its rate whatever the pace of the requests: an idle time
+fills it once, and no fraction of a token is lost between two requests.
 
 | Limit | Device | Boot | Restore |
 |---|---|---|---|
@@ -214,9 +215,11 @@ the sandbox's limits that every start carries:
 
 A restore writes whole each limiter the sandbox has otherwise than the checkpoint; a bucket the sandbox does not have is
 written empty, so a checkpoint's limits never outlive it. Where the checkpoint's bucket is the sandbox's, or neither has a disk
-or an egress bucket, the restore sends no limiter request for it: Firecracker restores a device's limiter with the device, its
-budget as the checkpoint left it, which holds the guest to its rate as a full bucket would after its first burst. A start of a
-template's checkpoint, whose limits are its class's, sends none, two VMM API calls fewer before its vCPUs run. A live change of
+or an egress bucket, the restore sends no limiter request for it: Firecracker restores a device's limiter with the device. The
+time since the checkpoint counts as idle time of its bucket, by the wall clock, so a start of a template's checkpoint has a
+full bucket even where the template's guest had spent its own, and a guest that is paused and resumed at once wins no credit.
+Such a start sends no limiter request, two VMM API calls fewer before its vCPUs run. Cloud Hypervisor makes a disk's limiter
+anew at each restore, full. A live change of
 limits writes every limiter either side has. A node limits the transmit side of a guest's bandwidth only.
 
 ## Seccomp

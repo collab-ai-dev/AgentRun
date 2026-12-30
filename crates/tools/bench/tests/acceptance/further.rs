@@ -801,11 +801,10 @@ async fn timed_write(client: &Client, id: &SandboxId, mib: u64) -> Result<Durati
 }
 
 /// The write that probes a ceiling of `rate` MiB/s with a `burst` s bucket, in MiB. A bucket
-/// starts full with a one-time burst of another, written again by every restore, so two
-/// buckets of credit may pass at once: past them 5 s of writes are left, and the floor
-/// `0.9 * (probe - 2 * rate * burst) / rate` is 4.5 s.
+/// starts full and an idle time fills it once, so one bucket of credit may pass at once: past
+/// it 5 s of writes are left, and the floor `0.9 * (probe - rate * burst) / rate` is 4.5 s.
 const fn ceiling_probe_mib(rate: u64, burst: u64) -> u64 {
-    rate * (2 * burst + 5)
+    rate * (burst + 5)
 }
 
 /// Under a ceiling of `rate` MiB/s and a `burst` s bucket, [`ceiling_probe_mib`] MiB take at
