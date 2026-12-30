@@ -53,7 +53,7 @@ use crate::engine::{
 };
 use crate::entry::registered::{RegisteredRoot, decoded_path};
 use crate::entry::rootfs_cut::read_descriptor;
-use crate::entry::{Command, Mutation, check_accepts, check_run, live_row};
+use crate::entry::{Command, Mutation, check_accepts, check_run, decoded, live_row, pull};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
 use crate::subsystems::{GuestTarget, chain_documents};
@@ -415,7 +415,12 @@ impl<D: Driver + 'static> Engine<D> {
         if order.source_memory {
             return crate::entry::publish_memory::version_of_source(core, order);
         }
-        let source = source_root(&core.settings.data_dir, &order.source)?;
+        // A sandbox restored over served images may run on a node that holds none of them. They
+        // are read while its guest runs, before anything is cut.
+        let data_dir = &core.settings.data_dir;
+        let remote = core.remote.as_ref();
+        pull::hold_registered_images(remote, data_dir, &order.source, order.deadline)?;
+        let source = source_root(data_dir, &order.source)?;
         let compression = ObjectCompression::parse(&order.compression.to_string(), ZFILE_BLOCK_KIB)
             .map_err(builder("read the object compression"))?;
         let work = core
@@ -480,6 +485,7 @@ impl<D: Driver + 'static> Engine<D> {
         let mut layer_digests = Vec::with_capacity(next.layers.len());
         let mut lower_manifests: Vec<serde_json::Value> = Vec::new();
         let mut published_images = Vec::new();
+        let mut built = Vec::new();
         let encode_options = options.clone();
         let encode = |path: &Path, role: RootRole| -> Result<EncodedImage> {
             let profile = RemoteImage::profile(path).map_err(builder("read an image's profile"))?;
@@ -530,6 +536,7 @@ impl<D: Driver + 'static> Engine<D> {
                         Some(order.compression),
                     ));
                     layer_digests.push(digest);
+                    built.push((image.path.as_path(), encoded));
                 }
             }
         }
@@ -560,6 +567,11 @@ impl<D: Driver + 'static> Engine<D> {
             },
         )?;
         let root_copy = uploads.put(&root)?;
+        for (image, encoded) in &built {
+            uploads.adopt(data_dir, image, encoded);
+        }
+        uploads.adopt(data_dir, &next.metadata.path, &metadata);
+        uploads.adopt(data_dir, &upper, &root);
         published_images.push(published_image(
             internal::PublishedImageRole::Upper,
             &root.manifest.digest().to_string(),
@@ -1094,6 +1106,29 @@ impl<'a> Uploads<'a> {
             .map_err(tooling("store an image object"))?;
         self.copies.insert(name.to_owned(), (copy.clone(), true));
         Ok(copy)
+    }
+
+    /// Moves the built `image` into the decoded store of `data_dir`, as what its uploaded document
+    /// decodes to: the start that builds the version's checkpoint, and each after it on this node,
+    /// does not read it from the origin. Where it cannot be moved, that start decodes it.
+    fn adopt(&self, data_dir: &Path, image: &Path, encoded: &EncodedImage) {
+        let copies = self.copies.iter();
+        let copies: BTreeMap<String, String> = copies
+            .map(|(name, (copy, _))| (name.clone(), copy.clone()))
+            .collect();
+        let held = chain_documents::HeldAt {
+            origin: &self.order.origin,
+            copies: &copies,
+        };
+        chain_documents::tell_or_warn(data_dir, encoded.document.bytes(), held);
+        let document = encoded.document.document();
+        let (path, size) = (decoded_path(data_dir, document), document.virtual_size);
+        let placed = decoded::hold(&path, size, Some(self.order.deadline), || {
+            decoded::place(image, &path, size)
+        });
+        if let Err(error) = placed {
+            tracing::warn!(image = %image.display(), %error, "a built image is not kept decoded; the version's first start fetches it");
+        }
     }
 
     fn copies(&self) -> Vec<internal::ObjectCopyRef> {

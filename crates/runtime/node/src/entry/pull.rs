@@ -743,6 +743,30 @@ pub fn hold_registered_files(
     .map(drop)
 }
 
+/// Decodes the images that the registered template `root` names, but not its root, into the
+/// decoded store under `data_dir`, fetched through `remote` before `until`. An image held already
+/// is not fetched again.
+pub(super) fn hold_registered_images(
+    remote: &dyn crate::subsystems::RemoteStore,
+    data_dir: &Path,
+    root: &crate::entry::RegisteredRoot,
+    until: Instant,
+) -> Result<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let left = until.saturating_duration_since(Instant::now());
+    let deadline = now.unwrap_or_default().saturating_add(left).as_millis();
+    let files = PulledFiles {
+        origin: &root.template.origin,
+        disk: &TemplateDisk::Holes,
+        images: &root.images,
+        pool: &[],
+        copies: &root.template.copies,
+        purpose: &FetchPurpose::later_starts(),
+    };
+    let deadline = u64::try_from(deadline).unwrap_or(u64::MAX);
+    hold_files(remote, data_dir, &files, deadline, until).map(drop)
+}
+
 /// Where the origin of `pull` holds what the template names.
 fn held_at(pull: &TemplatePull) -> chain_documents::HeldAt<'_> {
     chain_documents::HeldAt {

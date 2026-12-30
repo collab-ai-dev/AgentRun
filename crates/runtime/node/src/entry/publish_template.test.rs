@@ -5,12 +5,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{
     DiskChainDocument, FilesystemProfile, Manifest, RootRole, VersionImages,
 };
-use agentrun_error::BoxError;
+use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_image_builder::erofs::write_image;
 use agentrun_image_builder::{
@@ -23,10 +24,10 @@ use parking_lot::Mutex;
 use tar::{EntryType, Header};
 
 use super::{GUEST_PENDING, LayerPlan, LayerReport, PublishTools, TemplateOrder};
-use crate::entry::SnapshotRequest;
 use crate::entry::registered::{
     RegisteredRoot, RegisteredTemplate, decoded_path, localize_overlay,
 };
+use crate::entry::{SnapshotRequest, decoded};
 use crate::error::EngineError;
 use crate::kp::{Crash, Point, hook};
 use crate::testing::{FakeNode, TEMPLATE, mutation};
@@ -338,6 +339,43 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
     let upper: serde_json::Value = serde_json::to_value(&published.manifest).unwrap();
     assert_eq!(upper["artifact_id"], order.version.to_string());
 
+    // The node holds each image that it built as its document decodes, so the version's first
+    // start here reads none from the origin.
+    let documents = published.lower_manifests.iter().skip(2).map(|lower| {
+        let lower = serde_json::to_value(lower).unwrap();
+        Manifest::from_json(&lower).unwrap()
+    });
+    let documents = documents.chain([Manifest::from_json(&upper).unwrap()]);
+    for manifest in documents {
+        let mut blobs = manifest.document().blobs.iter();
+        let named = blobs.find(|blob| blob.name == "chain").unwrap().digest;
+        let object = |name: String| {
+            let copy = published.copies.iter().find(|c| c.name == name).unwrap();
+            let file = format!("objects/{name}.{}", copy.copy);
+            node.dir.path().join("origin").join(file)
+        };
+        let chain = fs::read(object(named.to_string())).unwrap();
+        let chain = DiskChainDocument::decode(&chain).unwrap().into_parts().0;
+        let held = decoded_path(&node.settings.data_dir, &chain);
+        let layers = chain.lowers.iter();
+        let layers: Vec<_> = layers.map(|l| object(l.name.to_string())).collect();
+        let again = node.dir.path().join("again");
+        decoded::decode_chain(&chain, &layers, &again).unwrap();
+        // The disk is sparse, with all that it holds at its start.
+        let start = |path: &Path| {
+            let file = fs::File::open(path).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(&file, 1 << 20), &mut bytes)
+                .unwrap();
+            (file.metadata().unwrap().len(), bytes)
+        };
+        assert!(start(&held) == start(&again));
+        fs::remove_file(&again).unwrap();
+    }
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    let work = node.settings.data_dir.join("publications");
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+
     // What it answers is one version as a registration states one: its images name each other, and
     // its copies are of the objects they read and of no other.
     let lowers = published.lower_manifests.iter().map(|lower| {
@@ -369,6 +407,43 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
         .unwrap()
         .unwrap();
     assert_eq!(node.engine().publication_outcome(&entry), Some(published));
+}
+
+#[test]
+fn a_publication_decodes_the_source_s_images_that_its_node_does_not_hold() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let order = order(&node, id);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let layer = DiskChainDocument::decode(&order.source.images[0]).unwrap();
+    let held = decoded_path(&node.settings.data_dir, layer.document());
+    let image = fs::read(&held).unwrap();
+    fs::remove_file(&held).unwrap();
+
+    // The origin does not serve it: the guest is never asked to freeze.
+    let refused = node.engine().publish_template(&order, &tools).unwrap_err();
+    assert_eq!(
+        refused.disposition(),
+        Disposition::NotApplied,
+        "{refused:?}"
+    );
+    assert!(node.guest.script.lock().freezes.is_empty());
+    assert_eq!(cut_rows(&node), 0);
+
+    let name = layer.document().lowers[0].name.to_string();
+    let copy = &order.source.template.copies[&name];
+    let object = find_object(node.dir.path(), &name);
+    let key = format!("objects/{name}.{copy}");
+    node.remote.objects.lock().insert(key, object);
+    node.engine().publish_template(&order, &tools).unwrap();
+    assert!(fs::read(&held).unwrap() == image);
+}
+
+/// The file of the object `name` that [`source`] encoded under `dir`.
+fn find_object(dir: &Path, name: &str) -> PathBuf {
+    let sources = fs::read_dir(dir).unwrap();
+    let mut files = sources.map(|source| source.unwrap().path().join("objects").join(name));
+    files.find(|file| file.is_file()).unwrap()
 }
 
 #[test]

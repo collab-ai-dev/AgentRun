@@ -120,7 +120,8 @@ overlay root is refused before the sweep. The node:
 
 1. 
 
-   Decodes every image of the source version where it has not; a node that cannot refuses as retryable.
+   Decodes every image of the source version where it has not, while the guest runs and before anything is cut; a node that cannot refuses
+as retryable. A sandbox that was restored over served images may run on a node that holds none of them.
 
 2. 
 
@@ -166,7 +167,7 @@ of the guest's `/`; the disk stays sparse.
 
 8. 
 
-   Holds the version as a template, decodes its new images, and builds its startup checkpoint as a prepare does (boot in a build sandbox, wait for
+   Holds the version as a template, its new images kept decoded as they were built, and builds its startup checkpoint as a prepare does (boot in a build sandbox, wait for
 the start, stop the vCPUs; no freeze, because the build sandbox ends at its checkpoint).
 
 9. 
