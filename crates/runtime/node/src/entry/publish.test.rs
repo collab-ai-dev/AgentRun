@@ -1765,34 +1765,126 @@ fn ended_publications_go_in_one_sweep_and_an_object_that_a_later_one_names_stays
 }
 
 #[test]
-fn no_ended_publication_goes_while_another_owes_work_or_an_encoder_writes() {
+fn an_ended_publication_goes_beside_one_that_owes_work_and_not_beside_an_encoder() {
     let node = FakeNode::new();
     let engine = node.engine();
     let artifact = snapshot(&node);
     landed(&node, artifact, digest(7), &[digest(1)]);
     let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
     node.clock.advance(half + 1);
+    let owing = snapshot(&node);
+    engine
+        .ensure_publication(order(owing, OperationId::new_create()))
+        .unwrap();
 
     let published = engine.core.publication_dir();
     let store = agentrun_publication::store::PublicationStore::open(&published).unwrap();
     let encoding = store.encoding().unwrap().unwrap();
     assert_eq!(engine.sweep().ended_reclaimed, 0);
+    assert!(content_file(&node, 1).exists());
     drop(encoding);
 
-    // One that owes its encode: the store is not even held, so that encode waits for nothing.
-    let owing = snapshot(&node);
-    engine
-        .ensure_publication(order(owing, OperationId::new_create()))
-        .unwrap();
-    assert!(super::owes_work(&engine.core).unwrap());
-    let held = store.reclaiming().unwrap().unwrap();
-    let error = super::StoreAlone::take(&engine.core, &Default::default())
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("owes work"), "{error}");
-    drop(held);
-    assert_eq!(engine.sweep().ended_reclaimed, 0);
-    assert!(content_file(&node, 1).exists());
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(!content_file(&node, 1).exists());
+}
+
+/// Lays the object `n` in the publication store and records it as one that nothing names.
+fn loose(node: &FakeNode, name: &agentrun_artifact_format::ObjectName) -> std::path::PathBuf {
+    let core = &node.engine().core;
+    let file = core
+        .publication_dir()
+        .join("objects")
+        .join(name.to_string());
+    std::fs::write(&file, b"bytes").unwrap();
+    crate::entry::maintenance::record_candidates(
+        core,
+        crate::testing::sandbox(),
+        OperationId::new_create(),
+        std::iter::once(name.to_string()),
+    )
+    .unwrap();
+    file
+}
+
+#[test]
+fn a_publication_that_owes_work_keeps_all_that_it_names_and_stops_no_reclaim() {
+    use agentrun_artifact_format::{DiskChainDocument, ObjectName};
+    use agentrun_publication::{DiskBase, DiskPlan, LocalDisk};
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let core = &engine.core;
+    let (disk, _) = node.publish_chain(8 << 20, 1, false);
+    let document = DiskChainDocument::decode(&disk.document).unwrap();
+    let artifact = encoded_over(&node, &disk.document);
+    // What the encode wrote beside the chain is in the record that it left in the store alone.
+    let blob = ObjectName::Content(digest(1));
+    let encoded = serde_json::json!({
+        "artifact_id": artifact,
+        "operation_id": OperationId::new_create(),
+        "manifest": "{}",
+        "manifest_digest": agentrun_identity::ContentDigest::of_bytes(b"m"),
+        "template": "t",
+        "agent_version": "1.0",
+        "manifest_file": "m.json",
+        "blobs": [{ "name": blob.to_string(), "size": 5, "media_type": "application/octet-stream" }],
+        "manifest_object": digest(2).to_string(),
+    });
+    let committed = core
+        .publication_dir()
+        .join(format!("{artifact}.encoded.json"));
+    std::fs::write(&committed, serde_json::to_vec(&encoded).unwrap()).unwrap();
+    // An operator is asked, and may take days.
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(failed(FailureClass::Blocked));
+    node.clock.advance(3_600_000);
+    let blocked = engine.turn_publication(artifact).unwrap();
+    assert_eq!(blocked.phase, JobPhase::Blocked);
+
+    let retired_beside = |kept: &[&ObjectName]| {
+        let stray = loose(&node, &ObjectName::Content(digest(9)));
+        let kept: Vec<_> = kept.iter().map(|name| loose(&node, name)).collect();
+        node.clock.advance(1);
+        engine.sweep();
+        assert!(!stray.exists(), "an object that nothing names goes");
+        kept.iter().map(|file| file.exists()).collect::<Vec<_>>()
+    };
+    let layers = [&document.lowers[0].name, &document.lowers[1].name];
+    assert_eq!(retired_beside(&[&blob, layers[0], layers[1]]), [true; 3]);
+
+    // Before its encode has written anything, the job keeps the chain that the encode reads.
+    let base = node.dir.path().join("base.chain.json");
+    std::fs::write(&base, &disk.document).unwrap();
+    std::fs::remove_file(&committed).unwrap();
+    let mut job = super::read_job(core, &artifact).unwrap().unwrap();
+    job.phase = JobPhase::Encoding;
+    job.record.encoded = None;
+    job.record.next_at_ms = i64::MAX;
+    job.record.encode.disk = Some(DiskPlan::Local(LocalDisk {
+        file: "drive-0.img".to_owned(),
+        base: DiskBase::Chain(base),
+        deltas: Vec::new(),
+        compression: Default::default(),
+        content_names: false,
+        recorded: None,
+        derived_from: None,
+    }));
+    assert!(super::swap(core, JobPhase::Blocked, &job).unwrap());
+    assert_eq!(
+        retired_beside(&[&blob, layers[0], layers[1]]),
+        [false, true, true]
+    );
+
+    // A phase that this build does not know keeps its names too.
+    let mut row = job.row(core.now_ms()).unwrap();
+    row.phase = "of_a_later_build".to_owned();
+    let moved = super::write_job(core, &job.record.operation_id, |txn| {
+        txn.swap_publication_intent(JobPhase::Encoding.as_str(), &row)
+    });
+    assert!(moved.unwrap());
+    assert_eq!(retired_beside(&layers), [true; 2]);
 }
 
 #[test]

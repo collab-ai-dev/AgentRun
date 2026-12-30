@@ -49,6 +49,7 @@ use agentrun_publication::disk::{
 use agentrun_publication::store::{PublicationStore, StoredObject};
 use agentrun_publication::{Compression, Stop};
 use agentrun_vmm_driver::Driver;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
@@ -60,6 +61,7 @@ use crate::entry::rootfs_cut::{
 };
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
 use crate::ledger::{Charge, Need};
+use crate::metrics::ReclaimWait;
 use crate::subsystems::chain_documents;
 
 /// The table a head's record is encoded for.
@@ -811,14 +813,10 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Whether a retirement would have something to do now: a candidate past the orphan guard or
-    /// an aged entry of the encode cache, and no publication or job whose objects are not named
-    /// yet. It is asked before the store is held, so that an encode waits for no pass that takes
-    /// nothing.
+    /// an aged entry of the encode cache. It is asked before the store is held, so that an encode
+    /// waits for no pass that takes nothing.
     fn retirement_is_due(&self, store: &PublicationStore, cutoff: i64) -> Result<bool> {
         let core = &self.core;
-        if !core.ledger.idle() || crate::entry::publish::owes_work(core)? {
-            return Ok(false);
-        }
         let candidates = core
             .store
             .node()
@@ -840,36 +838,29 @@ impl<D: Driver + 'static> Engine<D> {
         let cutoff = core.now_ms().saturating_sub(
             i64::try_from(core.settings.orphan_age_guard.as_millis()).unwrap_or(i64::MAX),
         );
+        let waits = |on: ReclaimWait, why: &str| core.retirement.waits(core.now_ms(), on, why);
+        let failed = |what: &str, error: &dyn std::fmt::Display| {
+            waits(ReclaimWait::Failed, &format!("{what}: {error}"));
+        };
         match self.retirement_is_due(store, cutoff) {
             Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                tracing::warn!(%error, "whether objects are to be retired was not read");
-                return;
-            }
+            Ok(false) => return core.retirement.waits_no_more(),
+            Err(error) => return failed("whether objects are to be retired", &error),
+        }
+        // Asked before the store is held too: a job of the ledger may run for minutes.
+        if !core.ledger.idle() {
+            return waits(ReclaimWait::Maintenance, "a maintenance job runs");
         }
         // No encoder writes an object it has not named yet while this is held.
         let _activity = match store.reclaiming() {
             Ok(Some(activity)) => activity,
-            Ok(None) => {
-                tracing::debug!("the retirement of objects waits for the store's encoders");
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the store's activity lock was not taken");
-                return;
-            }
+            Ok(None) => return waits(ReclaimWait::Encoding, "an encoder holds the store"),
+            Err(error) => return failed("the store's activity lock", &error),
         };
         let owners = match core.gather_owners(Except::Nothing) {
             Ok(Gathered::Owners(owners)) => owners,
-            Ok(Gathered::Waits(why)) => {
-                tracing::debug!(%why, "the retirement of objects waits");
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the owners of the publication store were not gathered");
-                return;
-            }
+            Ok(Gathered::Waits(wait)) => return waits(wait.on, &wait.why),
+            Err(error) => return failed("the owners of the store's objects", &error),
         };
         self.age_cache(store);
         let candidates = match core
@@ -878,11 +869,9 @@ impl<D: Driver + 'static> Engine<D> {
             .read(|view| view.rootfs_objects_before(cutoff, RETIRE_BATCH))
         {
             Ok(candidates) => candidates,
-            Err(error) => {
-                tracing::warn!(%error, "the reclamation candidates were not read");
-                return;
-            }
+            Err(error) => return failed("the candidates", &error),
         };
+        core.retirement.waits_no_more();
         let mut taken = Vec::new();
         for candidate in candidates {
             let path = ObjectName::parse(&candidate.digest)
@@ -948,6 +937,63 @@ impl<D: Driver + 'static> Engine<D> {
             {
                 tracing::warn!(path = %entry.path.display(), %error, "an encode cache entry was not pruned");
             }
+        }
+    }
+}
+
+/// The retirement that is due and does not come to run: since when, and on what it waits. The
+/// store grows by every encode meanwhile, so it is told of at once where an operator has to act.
+#[derive(Debug, Default)]
+pub(crate) struct Retirement {
+    waiting: Mutex<Option<Waiting>>,
+}
+
+#[derive(Debug)]
+struct Waiting {
+    since_ms: i64,
+    why: String,
+}
+
+impl Retirement {
+    /// A pass at `now_ms` took nothing, since it waits on `on`.
+    fn waits(&self, now_ms: i64, on: ReclaimWait, why: &str) {
+        let mut waiting = self.waiting.lock();
+        let is_told = waiting.as_ref().is_some_and(|waiting| waiting.why == why);
+        let since_ms = waiting.as_ref().map_or(now_ms, |waiting| waiting.since_ms);
+        *waiting = Some(Waiting {
+            since_ms,
+            why: why.to_owned(),
+        });
+        let waited = u64::try_from(now_ms.saturating_sub(since_ms)).unwrap_or_default();
+        for reason in ReclaimWait::ALL {
+            let gauge = crate::metrics::METRICS
+                .object_reclaim_waits_seconds
+                .with(reason);
+            let waited = if reason == on { waited } else { 0 };
+            gauge.set_duration(std::time::Duration::from_millis(waited));
+        }
+        match on {
+            // It passes by itself, by the end of what runs.
+            ReclaimWait::Encoding | ReclaimWait::Maintenance => {
+                tracing::debug!(%why, "the retirement of objects waits");
+            }
+            ReclaimWait::Unreadable | ReclaimWait::Failed if is_told => {}
+            ReclaimWait::Unreadable | ReclaimWait::Failed => {
+                tracing::warn!(%why, "no object of the publication store is deleted until this is mended");
+            }
+        }
+    }
+
+    /// A pass ran, or nothing is due.
+    fn waits_no_more(&self) {
+        if self.waiting.lock().take().is_none() {
+            return;
+        }
+        for reason in ReclaimWait::ALL {
+            crate::metrics::METRICS
+                .object_reclaim_waits_seconds
+                .with(reason)
+                .set_duration(std::time::Duration::ZERO);
         }
     }
 }
@@ -1052,7 +1098,7 @@ fn record_cache_candidates<D: Driver + 'static>(
         .context(StoreSnafu)
 }
 
-fn record_candidates<D: Driver + 'static>(
+pub(crate) fn record_candidates<D: Driver + 'static>(
     core: &Core<D>,
     sandbox: SandboxId,
     operation: OperationId,

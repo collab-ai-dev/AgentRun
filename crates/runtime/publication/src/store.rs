@@ -105,6 +105,11 @@ pub struct PublicationStore {
     root: PathBuf,
 }
 
+/// The file name of the record of what `encode` made of `artifact`'s closure.
+pub(crate) fn encoded_name(artifact: &ArtifactId) -> String {
+    format!("{artifact}.encoded.json")
+}
+
 impl PublicationStore {
     /// Opens the store at `root` (`<artifact root>/published`), making its directories.
     pub fn open(root: &Path) -> Result<Self> {
@@ -246,7 +251,7 @@ impl PublicationStore {
 
     /// The record of what `encode` made of `artifact`'s closure.
     pub fn encoded_path(&self, artifact: &ArtifactId) -> PathBuf {
-        self.root.join(format!("{artifact}.encoded.json"))
+        self.root.join(encoded_name(artifact))
     }
 
     fn staging_closure(&self, artifact: &ArtifactId, operation: &OperationId) -> PathBuf {

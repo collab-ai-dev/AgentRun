@@ -530,12 +530,23 @@ fn retirement_and_the_encoders_put_each_other_off() {
         "an encoder holds the store"
     );
     assert!(store.object_path(&loose).exists());
+    let waited = || {
+        let waiting = engine.core.retirement.waiting.lock();
+        waiting
+            .as_ref()
+            .map(|waiting| engine.core.now_ms() - waiting.since_ms)
+    };
+    assert_eq!(waited(), Some(0));
+    node.clock.advance(20_000);
+    engine.maintain(None);
+    assert_eq!(waited(), Some(20_000), "it waits since the first pass");
     drop(encoding);
 
     let reclaiming = store.reclaiming().unwrap().unwrap();
     assert!(store.encoding().unwrap().is_none());
     drop(reclaiming);
     assert_eq!(engine.maintain(None).retired, 1);
+    assert_eq!(waited(), None);
 }
 
 // ---------------------------------------------------------------- roots over a told chain

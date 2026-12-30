@@ -301,6 +301,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) started_ms: i64,
     pub(crate) stock: WarmStock,
     pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
+    /// The retirement of the publication store's objects, where it is due and waits.
+    pub(crate) retirement: crate::entry::maintenance::Retirement,
     /// The templates that the cell's last push names; none until one was heard.
     pub(crate) pushed_templates: Mutex<Option<ahash::AHashSet<String>>>,
     /// The templates whose startup build runs.
@@ -583,6 +585,7 @@ impl<D: Driver + 'static> Engine<D> {
             stock: WarmStock::telling(moves.clone()),
             moves,
             warm_profiles: Mutex::new(Vec::new()),
+            retirement: crate::entry::maintenance::Retirement::default(),
             pushed_templates: Mutex::new(None),
             startup_builds: Mutex::new(AHashSet::new()),
             registering: Mutex::new(AHashSet::new()),

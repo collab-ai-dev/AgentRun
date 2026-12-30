@@ -7,7 +7,7 @@
 //!
 //! - every publication record not evicted: the copies its root binds and the root the store
 //!   keeps for it (a handoff's included, whose record names what its export holds), and, while
-//!   it owes its send, the chains its encode wrote and what they stand on;
+//!   it owes work, the chains its encode reads and every object that encode committed;
 //! - every root-disk cut not finished: the chain its hold stands on;
 //! - every rootfs head: its own objects and the lower layers its document references;
 //! - the served closure of every checkpoint, and the one the directory of every VM keeps of what
@@ -26,10 +26,12 @@
 //! step the other way, a run laid out over a checkpoint that goes, is the asker's to watch
 //! ([`crate::engine::OriginReads`]).
 //!
-//! A reclaim waits while a publication owes work or a maintenance job runs (neither names yet
-//! all it will hold), and stops at a record that does not read; the answer to a condemnation takes
-//! what is named so far, since no object still to be named lies at an origin, and stops at the
-//! same records. A path no holder names is taken; an object taken that no other served store (the
+//! Work that is not finished is a holder and no reason to wait: a job that waits for an operator
+//! keeps its own files, and those alone. What an encoder writes before it commits its record is
+//! covered by the store's activity lock, which a reclaim holds alone. A reclaim waits while a
+//! maintenance job runs, whose output no row names yet, and stops at a record that does not
+//! read; the answer to a condemnation takes what is named so far, since no object still to be
+//! named lies at an origin, and stops at the same records. A path no holder names is taken; an object taken that no other served store (the
 //! other of the two, a hydration directory) holds goes for good and is forgotten by the held index.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,7 +45,7 @@ use snafu::ResultExt;
 
 use crate::engine::Core;
 use crate::error::{EngineError, Result, StoreSnafu};
-use crate::metrics::Holder;
+use crate::metrics::{Holder, ReclaimWait};
 use crate::subsystems::{ServedClosure, chain_documents};
 
 /// What a gathering leaves out: the record whose own names are being taken.
@@ -71,8 +73,6 @@ pub(crate) struct Named {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Holders {
     pub(crate) named: Vec<Named>,
-    /// Why more names are still to come: a reclaim waits for them.
-    pub(crate) unfinished: Option<String>,
 }
 
 /// The paths the owners name.
@@ -123,11 +123,19 @@ pub(crate) fn unreadable(who: String, error: &dyn std::fmt::Display) -> EngineEr
     }
 }
 
+/// Why nothing may be taken now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Wait {
+    pub(crate) on: ReclaimWait,
+    /// What it waits on, for the log.
+    pub(crate) why: String,
+}
+
 /// A gathering: the owners, or why nothing may be taken now.
 #[derive(Clone, Debug)]
 pub(crate) enum Gathered {
     Owners(Owners),
-    Waits(String),
+    Waits(Wait),
 }
 
 /// The path the holders name a toolkit's image by.
@@ -247,18 +255,21 @@ impl<D: Driver + 'static> Core<D> {
     /// Gathers the owners of the publication store's paths, leaving `except` out.
     pub(crate) fn gather_owners(&self, except: Except<'_>) -> Result<Gathered> {
         if !self.ledger.idle() {
-            return Ok(Gathered::Waits("a maintenance job runs".to_owned()));
+            return Ok(Gathered::Waits(Wait {
+                on: ReclaimWait::Maintenance,
+                why: "a maintenance job runs".to_owned(),
+            }));
         }
         let holders = match self.holders(except) {
             Ok(holders) => holders,
             Err(error @ EngineError::HolderUnreadable { .. }) => {
-                return Ok(Gathered::Waits(error.to_string()));
+                return Ok(Gathered::Waits(Wait {
+                    on: ReclaimWait::Unreadable,
+                    why: error.to_string(),
+                }));
             }
             Err(error) => return Err(error),
         };
-        if let Some(reason) = holders.unfinished {
-            return Ok(Gathered::Waits(reason));
-        }
         let mut owners = Owners::default();
         for named in holders.named {
             owners.extend(named.paths);
@@ -311,7 +322,7 @@ impl<D: Driver + 'static> Core<D> {
             Except::Publications(artifacts) => Some(artifacts),
             _ => None,
         };
-        let (published, owed) = crate::entry::publish::publication_owners(self, skip)?;
+        let published = crate::entry::publish::publication_owners(self, skip)?;
         hold(Holder::Publication, published);
         let (attempt, manifest) = match except {
             Except::Import { attempt, manifest } => (Some(attempt), Some(manifest)),
@@ -348,9 +359,6 @@ impl<D: Driver + 'static> Core<D> {
         }
         hold(Holder::Import, kept);
         hold(Holder::DiskVersion, self.version_paths()?);
-        if owed {
-            holders.unfinished = Some("a publication owes work".to_owned());
-        }
         Ok(holders)
     }
 

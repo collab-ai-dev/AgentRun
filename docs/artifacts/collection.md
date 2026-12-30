@@ -149,7 +149,7 @@ claims and every reclaim of the node's own stores ([Node-side collection](#node-
 | `head` | A rootfs head's objects and the layers below them |
 | `image` | The layers of the chain a decoded image is the realization of, which a capture over it references by name |
 | `toolkit` | The toolkit images of the node's sandboxes and checkpoints, and those a start, an export or a move used in the last hour ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#captures-restores-and-moves)) |
-| `publication` | The copies a publication's root binds, the images of its toolkits, its root, and the chains an encode wrote that a send still owes |
+| `publication` | The copies a publication's root binds, the images of its toolkits, its root, and, while it owes work, the chains its encode reads and every object that encode wrote |
 | `custody`, `import` | What an import from a peer installed |
 | `read` | Everything a read of an origin asks for, while it runs: a fetch, a fill, a decode; a start's whole closure, from before its first read until its checkpoint is on record |
 | `file` | An object, a root or a decoded image among the files of the node's own stores: what a node published stays claimed until the sweep takes its files, half of `lifecycle.terminal_retention_secs` after the publication's end |
@@ -245,13 +245,18 @@ two sides with `flock`: every disk encoder (a cut's export, a publication's disk
 encode and its metadata commit; reclamation takes it exclusive and non-blocking, and skips the pass on contention. A
 publication's encode and a round's wait up to 10 s for a reclamation to end, since a step that fails is tried again only after
 7.5 to 22.5 s, and the guest of a handoff is stopped meanwhile; a cut's export and a compaction are put off to the next pass.
-Reclamation looks before it takes the lock, and leaves it alone while nothing is due, a publication owes work or the maintenance
-ledger is busy: gathering the owners reads every record of the node. The files of ended publications go 32 at a time under one
+Reclamation looks before it takes the lock, and leaves it alone while nothing is due or the maintenance ledger is busy:
+gathering the owners reads every record of the node. A publication that owes work is an owner and no reason to wait: one that
+waits for an operator may do so for days, and an origin that is down leaves every node with such jobs just when its disk fills.
+It holds the chains that its encode reads, named by its order, and every object that its encode wrote, named by the record that
+the encode commits in the store (`<artifact>.encoded.json`) before it lets the lock go. A row whose phase no build knows holds
+what its record names too. The files of ended publications go 32 at a time under one
 hold and one gathering. Reclamation runs only while no other collection runs. The lifecycle sweep
 records the objects of the encode caches (`.delta-layers`, `.disk-folds`) as candidates, takes the candidates recorded more than
 an hour ago, deletes each one no owner names, and prunes cache entries older than that hour. An unfinished cut does not block
 the pass. The owners are the holders of the table [above](#on-the-node) that keep a record, and a record that does not read stops
-the pass. Removal deletes the object, its
+the pass, with a warning that names it. `agentrun_object_reclaim_waits_seconds{reason}` counts since when a pass has been due
+without one that ran: more than 10 minutes is worth an alert. Removal deletes the object, its
 `rootfs_objects` row and exactly those entries of the peer inventory; an object is never typed by its file name.
 
 A deleted snapshot's origin node is told once. After the control store moves the record `deleting`, the API server asks the node

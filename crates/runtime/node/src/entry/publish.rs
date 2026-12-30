@@ -326,6 +326,12 @@ impl Job {
         }
     }
 
+    /// Whether the node still owes the job work: a phase no build knows is one an operator looks
+    /// at.
+    fn owes(&self) -> bool {
+        JobPhase::OWED.contains(&self.phase)
+    }
+
     fn of(row: &PublicationIntentRow) -> Result<Job> {
         let record: JobRecord = row.body.decode(TABLE).context(StoreSnafu)?;
         Ok(Job {
@@ -1931,7 +1937,7 @@ fn store_error<D: Driver + 'static>(
 }
 
 /// The publication store held by its reclaim alone, with who owns its files beside the
-/// publications that are reclaimed.
+/// publications that are reclaimed: those that still owe work among them.
 struct StoreAlone {
     store: agentrun_publication::store::PublicationStore,
     owners: crate::entry::owners::Owners,
@@ -1939,16 +1945,11 @@ struct StoreAlone {
 }
 
 impl StoreAlone {
-    /// Refused while a publication owes work, whose objects no record names yet, while an encoder
-    /// holds the store, or while the owners cannot be gathered.
+    /// Refused while an encoder holds the store, or while the owners cannot be gathered.
     fn take<D: Driver + 'static>(
         core: &Core<D>,
         reclaimed: &std::collections::BTreeSet<ArtifactId>,
     ) -> Result<StoreAlone> {
-        // Asked before the store is held: an encode need not wait for a reclaim that takes nothing.
-        if owes_work(core)? {
-            return Err(reclaim_refused("a publication owes work"));
-        }
         let store = agentrun_publication::store::PublicationStore::open(&core.publication_dir())
             .map_err(store_error::<D>("open the publication store"))?;
         let Some(_activity) = store
@@ -1964,7 +1965,7 @@ impl StoreAlone {
                 owners,
                 _activity,
             }),
-            crate::entry::owners::Gathered::Waits(why) => Err(reclaim_refused(why)),
+            crate::entry::owners::Gathered::Waits(wait) => Err(reclaim_refused(wait.why)),
         }
     }
 }
@@ -2075,43 +2076,117 @@ pub(crate) fn orphan_exports<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<
 
 /// The paths, under the publication store, the node's publication records hold, but `skip`'s:
 /// `objects/<name>` of every copy a root binds and `roots/<digest>` of the root the store keeps
-/// for the artifact (a handoff's included); each chain an encode wrote that a send still owes,
-/// with the layers of other publications it stands on; and whether a job still owes work, whose
-/// objects no record names yet.
+/// for the artifact (a handoff's included), and of a job that still owes work what its encode
+/// reads and what it wrote ([`owed_paths`]). A job that never ends holds its own files and
+/// nothing else.
 pub(crate) fn publication_owners<D: Driver + 'static>(
     core: &Core<D>,
     skip: Option<&std::collections::BTreeSet<ArtifactId>>,
-) -> Result<(std::collections::BTreeSet<String>, bool)> {
+) -> Result<std::collections::BTreeSet<String>> {
+    use crate::entry::owners::unreadable;
     let mut names = std::collections::BTreeSet::new();
-    let mut owed = false;
     // The files are read once the store's state is let go.
     let mut roots = Vec::new();
-    let mut chains = Vec::new();
-    each_row(core, &JobPhase::ALL, |_, row| {
-        let job = Job::of(row)?;
-        let owes = JobPhase::OWED.contains(&job.phase);
-        owed |= owes;
-        if skip.is_some_and(|skip| skip.contains(&job.artifact_id)) {
-            return Ok(());
-        }
-        names.extend(stated_paths(&job));
-        roots.push(job.artifact_id);
-        if let Some(content) = &job.record.encoded
-            && owes
-        {
-            for chain in content.memory_chain.iter().chain(&content.rootfs_chain) {
-                let document = agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes());
-                chains.push((job.artifact_id, document));
+    let mut owing = Vec::new();
+    let mut outcome = Ok(());
+    let read = core.store.node().read(|view| {
+        // Whatever its phase says: a row of a phase no build knows holds its files too.
+        view.every_publication_intent(|row| {
+            if skip.is_some_and(|skip| skip.contains(&row.artifact_id)) {
+                return true;
             }
-        }
-        Ok(())
-    })?;
+            let job = match Job::of(&row) {
+                Ok(job) => job,
+                Err(error) => {
+                    let who = format!("the publication of {}", row.artifact_id);
+                    outcome = Err(unreadable(who, &error));
+                    return false;
+                }
+            };
+            names.extend(stated_paths(&job));
+            roots.push(job.artifact_id);
+            if job.owes() {
+                owing.push(job);
+            }
+            true
+        })
+    });
+    read.context(StoreSnafu)?;
+    outcome?;
     let published = core.publication_dir();
     names.extend(roots.iter().filter_map(|id| kept_root(&published, id)));
-    for (artifact, document) in chains {
-        names.extend(encoded_chain(&published, artifact, &document)?);
+    for job in &owing {
+        names.extend(owed_paths(&published, job)?);
     }
-    Ok((names, owed))
+    Ok(names)
+}
+
+/// What the step that `job` still owes reads in the publication store at `published`: the chains
+/// its encode stands on, and, once that encode committed its record there, every object it wrote
+/// with the layers its chains stand on. An encode that has committed nothing yet holds the
+/// store's activity lock while it writes, so no reclaim runs beside it.
+fn owed_paths(
+    published: &std::path::Path,
+    job: &Job,
+) -> Result<std::collections::BTreeSet<String>> {
+    use crate::entry::owners::{chain_paths, object_path, unreadable};
+    use agentrun_publication::{DiskBase, DiskPlan, MemoryPlan};
+    let who = || format!("the publication of {}", job.artifact_id);
+    let mut paths = std::collections::BTreeSet::new();
+    let mut documents = std::collections::BTreeSet::new();
+    let mut chains = |of: [Option<agentrun_identity::ChainIdentity>; 2]| {
+        documents.extend(of.into_iter().flatten().map(|chain| *chain.as_bytes()));
+    };
+
+    let order = &job.record.encode;
+    let row = order.artifact.as_ref();
+    let sealed = match &order.memory {
+        Some(MemoryPlan::Sealed { chain, .. }) => Some(*chain),
+        _ => None,
+    };
+    chains([sealed, row.and_then(|row| row.memory_chain)]);
+    let image_reads = row.and_then(|row| row.image_reads.as_ref());
+    paths.extend(image_reads.map(|object| object_path(&object.name)));
+    let base = match &order.disk {
+        Some(DiskPlan::Local(local)) => match &local.base {
+            DiskBase::Chain(document) => Some(document),
+            DiskBase::Image(_) => None,
+        },
+        Some(DiskPlan::Cut(cut)) => Some(&cut.referenced),
+        _ => None,
+    };
+    if let Some(base) = base {
+        match std::fs::read_to_string(base) {
+            Ok(text) => {
+                let document = agentrun_identity::ObjectDigest::of_bytes(text.as_bytes());
+                let named = chain_paths(&text, &document);
+                paths.extend(named.ok_or_else(|| {
+                    unreadable(who(), &format!("{} does not decode", base.display()))
+                })?);
+            }
+            // The encode finds it gone too, and ends the job.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unreadable(who(), &error)),
+        }
+    }
+
+    if let Some(content) = &job.record.encoded {
+        chains([content.memory_chain, content.rootfs_chain]);
+    }
+    let committed =
+        agentrun_publication::encode::EncodedPublication::read_in(published, &job.artifact_id)
+            .map_err(|error| unreadable(who(), &error))?;
+    if let Some(encoded) = committed {
+        let objects = encoded.objects();
+        paths.extend(objects.iter().map(|object| object_path(&object.name)));
+        let content = encoded.content();
+        chains([content.memory_chain, content.rootfs_chain]);
+    }
+    for document in documents {
+        let document = agentrun_identity::ObjectDigest::from_bytes(document);
+        paths.extend(encoded_chain(published, job.artifact_id, &document)?);
+    }
+    Ok(paths)
 }
 
 /// What the record of `job` names in the publication store at `published`, whatever it still
@@ -2147,20 +2222,7 @@ fn kept_root(published: &std::path::Path, artifact: &ArtifactId) -> Option<Strin
     Some(crate::entry::owners::root_path(&root))
 }
 
-/// Whether a publication still owes work.
-pub(crate) fn owes_work<D: Driver + 'static>(core: &Core<D>) -> Result<bool> {
-    let owed = core.store.node().read(|view| {
-        for phase in JobPhase::OWED {
-            if !view.publication_intents_in(phase.as_str())?.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    });
-    owed.context(StoreSnafu)
-}
-
-/// What the chain document `document`, which the encode of `artifact` left in the publication
+/// What the chain document `document`, which the publication of `artifact` reads or wrote in the
 /// store at `published`, names. A document that is gone went with its publication.
 fn encoded_chain(
     published: &std::path::Path,

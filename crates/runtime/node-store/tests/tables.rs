@@ -455,6 +455,12 @@ fn every_node_table_round_trips() {
                 true
             })?;
             assert_eq!(each, vec![intent.clone()]);
+            each.clear();
+            view.every_publication_intent(|row| {
+                each.push(row);
+                true
+            })?;
+            assert_eq!(each, vec![intent.clone()]);
             assert_eq!(view.rootfs_cut(&operation)?, Some(cut.clone()));
             assert_eq!(view.rootfs_cuts_in("exporting")?, vec![cut.clone()]);
             assert_eq!(view.rootfs_cuts_of(&sandbox)?, vec![cut.clone()]);

@@ -21,7 +21,7 @@
 //! it. Where another import in custody holds the same inode under the name, the name passes to
 //! that import's custody instead, which takes it at its own release. The objects that go for
 //! good (no other served store holds them) leave the import's kept entry and are forgotten by
-//! the held index. A release that would take a name waits while a publication owes work or a
+//! the held index. A release that would take a name waits while an encoder writes or a
 //! maintenance job runs: neither has yet named what it holds.
 
 use std::collections::BTreeSet;
@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentrun_artifact_format::ObjectName;
+use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, OperationId};
 use agentrun_node_channel::records::peer::{CancelPeerImport, IMPORT_CANCELLED};
 use agentrun_node_store::{BodyCodec, CustodyCheckpointRow, CustodyRow, WriterUse};
@@ -429,17 +430,28 @@ impl<D: Driver + 'static> Core<D> {
     ) -> Result<()> {
         let ours = attempt.to_string();
         let manifest = ObjectDigest::from_bytes(*record.manifest.as_bytes());
+        let waits = |why: &str| EngineError::Unsupported {
+            what: format!("the release of import {attempt} now: {why}"),
+            location: snafu::location!(),
+        };
+        // An encoder that runs may stand on what the import linked, and names it at its end.
+        let store = crate::entry::maintenance::publication_store(&self.settings)?;
+        let activity = store.reclaiming().map_err(|error| {
+            Self::subsystem(
+                "publication store",
+                "take the store's activity lock",
+                BoxError::new(error),
+            )
+        })?;
+        let Some(_activity) = activity else {
+            return Err(waits("an encoder holds the publication store"));
+        };
         let kept = match self.gather_owners(Except::Import {
             attempt: &ours,
             manifest,
         })? {
             Gathered::Owners(owners) => owners,
-            Gathered::Waits(why) => {
-                return Err(EngineError::Unsupported {
-                    what: format!("the release of import {attempt} now: {why}"),
-                    location: snafu::location!(),
-                });
-            }
+            Gathered::Waits(wait) => return Err(waits(&wait.why)),
         };
         let rows = self.custody_rows()?;
         let others: Vec<OtherImport> = match dir.parent() {

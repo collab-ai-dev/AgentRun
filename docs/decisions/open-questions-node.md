@@ -1254,8 +1254,8 @@ the node holds. **Readings taken**:
     bound, and a stale `importing` or `cancelling` row it cancels likewise. An adopted release keeps the files.
   - A `deleted` or `abandoned` release takes a linked name only while it is still one inode with the attempt's file, and
     not one a publication's copies, a handoff's kept root or a rootfs head names. A name another import in custody holds
-    as the same inode passes to that import's row. A release that would take names waits while a publication owes work
-    or a maintenance job runs. Objects no hydration directory holds go for good: they leave the import's kept entry and
+    as the same inode passes to that import's row. A release that would take names waits while an encoder holds the
+    publication store or a maintenance job runs. Objects no hydration directory holds go for good: they leave the import's kept entry and
     the held index.
   - A release clears the attempt's directory but for the cancel marker, which stays with the released row; the row is
     dropped after `lifecycle.terminal_retention_secs`, with what is left of the attempt.
@@ -1265,9 +1265,10 @@ the node holds. **Readings taken**:
   (a handoff's export record included, but a record whose files were reclaimed), each rootfs head's objects and the lower
   layers its document references, the served closure of each artifact row (the objects its grants name, and each chain
   document it serves with the objects that document names), the names each import in custody linked, and each import's
-  kept entry. An unfinished cut's objects are kept by their candidate record. A gathering waits while a publication owes
-  work or a maintenance job runs, since neither names yet what it holds, and stops at a served closure whose record does
-  not read. The names hold in both stores the node writes: the publication store (`<artifact root>/published`) and the
+  kept entry. An unfinished cut's objects are kept by their candidate record. A publication that owes work is named
+  with the chains its encode reads and the objects its encode committed; what an encoder has not committed yet the
+  activity lock covers. A gathering waits while a maintenance job runs, whose output no row names yet, and stops at a
+  record that does not read. The names hold in both stores the node writes: the publication store (`<artifact root>/published`) and the
   store imports install into (`<data>/published`).
 - **Reclaiming the publication store.** **Reading taken** (issue 0051):
   - The activity lock is taken by every disk encoder across its encode and its commit: a publication's encode, a round's

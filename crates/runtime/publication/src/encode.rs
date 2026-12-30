@@ -26,7 +26,7 @@ use crate::record::{
     ArtifactRow, DiskBase, DiskPlan, EncodeOrder, EncodedContent, MemoryPlan, ToolsDrive,
 };
 use crate::stop::Stop;
-use crate::store::{PublicationStore, RECLAIM_WAIT, StoredObject};
+use crate::store::{PublicationStore, RECLAIM_WAIT, StoredObject, encoded_name};
 
 /// A chain the root names: its document and the objects the publication stores for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +189,12 @@ impl EncodedPublication {
 
     /// Reads the record `encode` kept for `artifact`.
     pub fn read(store: &PublicationStore, artifact: &ArtifactId) -> Result<Option<Self>> {
-        PublicationStore::read_record(&store.encoded_path(artifact))
+        Self::read_in(store.root(), artifact)
+    }
+
+    /// Reads the record `encode` kept for `artifact` in the store at `root`, which need not stand.
+    pub fn read_in(root: &Path, artifact: &ArtifactId) -> Result<Option<Self>> {
+        PublicationStore::read_record(&root.join(encoded_name(artifact)))
     }
 }
 

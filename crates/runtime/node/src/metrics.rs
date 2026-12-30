@@ -264,6 +264,30 @@ pub enum Holder {
     File,
 }
 
+/// What a due reclaim of the publication store's objects waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum ReclaimWait {
+    /// An encoder writes to the store.
+    Encoding,
+    /// A maintenance job runs, whose output no row names yet.
+    Maintenance,
+    /// A record that names what it holds does not read.
+    Unreadable,
+    /// The store or the node's records did not answer.
+    Failed,
+}
+
+impl ReclaimWait {
+    /// Every one.
+    pub const ALL: [ReclaimWait; 4] = [
+        ReclaimWait::Encoding,
+        ReclaimWait::Maintenance,
+        ReclaimWait::Unreadable,
+        ReclaimWait::Failed,
+    ];
+}
+
 /// How one round of a sandbox's replica ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -693,6 +717,9 @@ pub struct EngineMetrics {
     pub images_decoded_total: Counter,
     /// Decoded images that nothing wanted, taken by the disk guard.
     pub decoded_images_evicted_total: Counter,
+    /// How long the deletion of objects that nothing names has been due and could not run, by
+    /// what it waits on now.
+    pub object_reclaim_waits_seconds: Gauge<ReclaimWait, { ReclaimWait::CARDINALITY }>,
     /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
     /// in time, or had no answer.
     pub capture_steps_unfinished_total: Counter,
