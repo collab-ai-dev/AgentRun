@@ -394,6 +394,55 @@ fn a_read_asks_once_for_each_run_that_one_owner_holds() {
     assert_eq!(bench.memory.0[&9], expected);
 }
 
+/// What a request costs is how often it enters the kernel and with how many operations. A change
+/// of one of these numbers is a decision, and it shows here.
+#[test]
+fn each_request_costs_the_operations_that_it_needs_and_no_more() {
+    let (mut bench, mut engine) = Bench::new();
+    let mut id = 0;
+    let mut cost = |ask: &mut dyn FnMut(&mut Memory, &mut CowEngine, u64)| {
+        id += 1;
+        let before = engine.submit_counts();
+        ask(&mut bench.memory, &mut engine, id);
+        engine.dispatch();
+        engine.drain(Drain::Finish);
+        assert_eq!(ids(&mut engine), [id]);
+        let after = engine.submit_counts();
+        (
+            after.enters - before.enters,
+            after.operations - before.operations,
+        )
+    };
+    let one = WRITE_OPS as u64;
+    // 128 KiB of new blocks from 32 pages of the guest: one vectored write.
+    #[allow(unsafe_code)]
+    let mut scattered = |memory: &mut Memory, engine: &mut CowEngine, id: u64| {
+        let segments = memory.segments(id, vec![3; 32 * B_LEN], &[B_LEN; 31]);
+        // SAFETY: the memory lives in the bench, which is dropped after its engine.
+        let admission = unsafe { engine.enqueue_write(id, 0, segments) }.unwrap();
+        assert_eq!(admission, Admission::Queued);
+    };
+    assert_eq!(cost(&mut scattered), (one, one));
+    // Over blocks that are the writer's already nothing is recorded.
+    assert_eq!(cost(&mut scattered), (1, 1));
+    // A sector of a block of the base: the block is read, then written whole.
+    let mut sector = |memory: &mut Memory, engine: &mut CowEngine, id: u64| {
+        memory.write(engine, id, 40 * B + 512, vec![4; 512]);
+    };
+    assert_eq!(cost(&mut sector), (1 + one, 1 + one));
+    // A zero of a block with data: its record, then the block's space given back.
+    let mut zero = |_: &mut Memory, engine: &mut CowEngine, id: u64| {
+        let admission = engine.enqueue_zero(id, 2 * B, B).unwrap();
+        assert_eq!(admission, Admission::Queued);
+    };
+    assert_eq!(cost(&mut zero), (2, 2));
+    // What reads as zero asks no file.
+    let mut read = |memory: &mut Memory, engine: &mut CowEngine, id: u64| {
+        memory.read(engine, id, 2 * B, B_LEN);
+    };
+    assert_eq!(cost(&mut read), (0, 0));
+}
+
 #[test]
 fn a_short_operation_fails_its_request_alone() {
     let (mut bench, mut engine) = Bench::new();
