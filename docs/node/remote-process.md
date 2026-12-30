@@ -263,7 +263,11 @@ object against its digest only where `hydration.verify_digest` is set.
 entry's data file to staging. The staging name is held under an exclusive lock, which is the cross-process "busy"
 answer, and a busy pass fetches nothing. The root is claimed for the host's incarnation, so a file of the right size
 is adopted unread. An interrupted assembly resumes: the staging file is cut back to whole chunks and, in digest mode,
-its prefix hashed again. A digest mismatch discards the file and withdraws its chunks. A publish is tried 4 times; a
+its prefix hashed again. Only what the assembly wrote is resumed, each byte of it fetched or checked: a copy of the entry
+is marked (`<name>.copying` beside the staging file) from before it begins until its chunks are checked, a claim that
+finds the mark cuts the file to nothing, and a copy whose check finds a damaged chunk is cut to nothing before the pass
+reads the object again, so a pass that stops early (the origin away, the job cancelled, the process killed) leaves no
+unchecked byte that a later pass would take as whole. A digest mismatch discards the file and withdraws its chunks. A publish is tried 4 times; a
 read back is at most 1 MiB. A fill waits at most 60 s for restores still settling the object: a memory device whose
 prefault reads anything holds its chain's data objects from its founding until the prefault ends, and an image device's
 playback its images' layers until it ends; a pass that holds its staging name, and a warm, first wait for the object to

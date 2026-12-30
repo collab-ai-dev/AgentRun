@@ -587,6 +587,14 @@ impl Fills {
             };
         }
         let before = broker.stats().fetched_bytes;
+        // A whole copy writes bytes no record has checked yet: its mark tells a later pass that
+        // the staged file is not to be resumed, where this one ends before the check.
+        let marked = self.sources.cache.is_some();
+        if marked && let Err(error) = staging.mark_copying() {
+            return Fate::Failed {
+                reason: format!("cannot stage {name}: {error}"),
+            };
+        }
         let whole = copy_whole(
             broker,
             self.sources.cache.as_ref(),
@@ -596,6 +604,18 @@ impl Fills {
             stop,
         )
         .await;
+        if matches!(whole, Copied::Spoiled)
+            && let Err(error) = staging.cut()
+        {
+            return Fate::Failed {
+                reason: format!("cannot cut the staged {name}: {error}"),
+            };
+        }
+        if marked && let Err(error) = staging.unmark_copying() {
+            return Fate::Failed {
+                reason: format!("cannot stage {name}: {error}"),
+            };
+        }
         match whole {
             Copied::Whole(hashed) => {
                 staging.whole = size;
@@ -603,7 +623,6 @@ impl Fills {
             }
             copied @ (Copied::Not | Copied::Spoiled) => {
                 if matches!(copied, Copied::Spoiled) {
-                    staging.whole = 0;
                     staging.hasher = verify.then(Sha256::new);
                 }
                 let assembled = assemble(
@@ -722,9 +741,17 @@ enum PublishError {
     Io(io::Error),
 }
 
+/// The mark beside a staged file that a whole copy into it began and was not checked.
+fn copying_mark(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".copying");
+    PathBuf::from(name)
+}
+
 impl Staging {
     /// Claims `path` for an object of `size` bytes; `None` where another pass holds it. An
-    /// interrupted assembly resumes from its whole chunks.
+    /// interrupted assembly resumes from its whole chunks; a whole copy that was not checked
+    /// leaves nothing to resume, its file cut to nothing.
     fn claim(path: &Path, size: u64, verify: bool) -> io::Result<Option<Staging>> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -740,14 +767,21 @@ impl Staging {
             Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
             Err(error) => return Err(error.into()),
         }
+        let copying = copying_mark(path);
+        let unchecked = copying.exists();
         let held = file.metadata()?.len();
-        let whole = if held == size {
+        let whole = if unchecked {
+            0
+        } else if held == size {
             size
         } else {
             (held.min(size) / CHUNK) * CHUNK
         };
         if held != whole {
             file.set_len(whole)?;
+        }
+        if unchecked {
+            std::fs::remove_file(&copying)?;
         }
         let mut staging = Staging {
             file,
@@ -761,6 +795,27 @@ impl Staging {
         }
         METRICS.fill_resumed_bytes_total.add(whole);
         Ok(Some(staging))
+    }
+
+    /// Marks the staged file as one a whole copy writes into, before the copy.
+    fn mark_copying(&self) -> io::Result<()> {
+        File::create(copying_mark(&self.path)).map(drop)
+    }
+
+    /// Removes the mark once the copy is checked, cut or never made.
+    fn unmark_copying(&self) -> io::Result<()> {
+        match std::fs::remove_file(copying_mark(&self.path)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Cuts the staged file to nothing: what a copy that failed its check wrote is trusted by no
+    /// pass, this one's assembly or a later one's.
+    fn cut(&mut self) -> io::Result<()> {
+        self.file.set_len(0)?;
+        self.whole = 0;
+        Ok(())
     }
 
     fn rehash(&mut self) -> io::Result<()> {

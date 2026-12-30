@@ -446,6 +446,105 @@ async fn a_held_entry_is_copied_whole_and_a_chunk_that_fails_is_fetched_again() 
     assert!(source.fetches.load(std::sync::atomic::Ordering::SeqCst) > fetched);
 }
 
+/// A copy that found a damaged chunk leaves no byte a later pass takes as whole: with the
+/// origin away the staged file is cut, a second pass with the origin still away publishes
+/// nothing, and a pass with it back fills the object's own bytes.
+#[tokio::test]
+async fn a_spoiled_copy_leaves_no_staged_bytes_a_later_pass_trusts() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((3 << 20) + 4321, 7);
+    let name = content(&bytes);
+    let source = MemorySource::with([(name, bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), false);
+    let object = object_of(&bytes, Vec::new());
+    let hydrated = dir.path().join("hydrated");
+    let (stored, staged) = (
+        hydrated.join(name.to_string()),
+        hydrated.join(STAGING_DIR).join(name.to_string()),
+    );
+    let fill = |key: &'static str| {
+        let (fills, object) = (Arc::clone(&fills), object.clone());
+        async move {
+            fills
+                .fill(
+                    job(key, JobKind::Rootfs, vec![object]),
+                    FillTarget::Hydration,
+                )
+                .await
+                .unwrap()
+                .objects[0]
+                .fate
+                .clone()
+        }
+    };
+    assert_eq!(fill("spoiled-1").await, Fate::Filled);
+    std::fs::remove_file(&stored).unwrap();
+    corrupt_chunks(dir.path(), &bytes, &[1]);
+    let held = source.take_away(&name).unwrap();
+    assert!(matches!(fill("spoiled-2").await, Fate::Failed { .. }));
+    let left = std::fs::metadata(&staged).map_or(0, |m| m.len());
+    assert!(left <= CHUNK, "the copy was cut: {left} bytes are left");
+    assert!(!staged.with_file_name(format!("{name}.copying")).exists());
+    assert!(
+        matches!(fill("spoiled-3").await, Fate::Failed { .. }),
+        "nothing unchecked is published while the origin is away"
+    );
+    assert!(!stored.exists());
+    source.give_back(name, held);
+    assert_eq!(fill("spoiled-4").await, Fate::Filled);
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+}
+
+/// A whole copy that a pass began and never checked (it was killed) is not resumed: the next
+/// pass starts from nothing and publishes nothing it did not check or fetch.
+#[tokio::test]
+async fn a_whole_copy_that_was_never_checked_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((1 << 20) + 99, 8);
+    let name = content(&bytes);
+    let source = MemorySource::with([(name, bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), false);
+    let staging = dir.path().join("hydrated").join(STAGING_DIR);
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join(name.to_string()), vec![0xee; bytes.len()]).unwrap();
+    std::fs::write(staging.join(format!("{name}.copying")), b"").unwrap();
+    let held = source.take_away(&name).unwrap();
+    let fate = fills
+        .fill(
+            job(
+                "unchecked-1",
+                JobKind::Rootfs,
+                vec![object_of(&bytes, Vec::new())],
+            ),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap()
+        .objects[0]
+        .fate
+        .clone();
+    assert!(matches!(fate, Fate::Failed { .. }), "{fate:?}");
+    assert!(!staging.join(format!("{name}.copying")).exists());
+    source.give_back(name, held);
+    let fate = fills
+        .fill(
+            job(
+                "unchecked-2",
+                JobKind::Rootfs,
+                vec![object_of(&bytes, Vec::new())],
+            ),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap()
+        .objects[0]
+        .fate
+        .clone();
+    assert_eq!(fate, Fate::Filled);
+    let stored = dir.path().join("hydrated").join(name.to_string());
+    assert_eq!(std::fs::read(stored).unwrap(), bytes);
+}
+
 /// The fill's sparse cache and a broker of the Fill class over it.
 fn cache_and_broker(fills: &Fills) -> (Arc<dyn ChunkStore>, agentrun_remote_reads::RangeBroker) {
     let cache = fills.sources.cache.clone().unwrap();

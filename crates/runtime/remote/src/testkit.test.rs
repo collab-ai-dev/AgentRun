@@ -304,6 +304,16 @@ impl MemorySource {
         })
     }
 
+    /// Takes `name` away: a fetch of it fails until it is given back.
+    pub fn take_away(&self, name: &ObjectName) -> Option<Bytes> {
+        self.objects.lock().remove(name)
+    }
+
+    /// Gives `name` back.
+    pub fn give_back(&self, name: ObjectName, bytes: Bytes) {
+        self.objects.lock().insert(name, bytes);
+    }
+
     /// The durable origin holding `objects` under `copy`: a request that names no copy finds
     /// nothing, as the origin answers an object with no known copy.
     pub fn origin(
