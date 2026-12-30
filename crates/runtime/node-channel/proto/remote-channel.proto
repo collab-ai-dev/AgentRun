@@ -426,6 +426,8 @@ message BackingSummary {
   // The devices it reads through, each once, with the requests each answered: what a keeper
   // judges beside the kernel's count of requests in flight.
   repeated DeviceProgress devices = 7;
+  // Why it ended, for the control process's log; empty while it serves.
+  string end_reason = 8;
 }
 
 message DeviceProgress {

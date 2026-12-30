@@ -219,6 +219,7 @@ impl BackingKeepers {
         // Each backing of a running execution of the node is judged; every other is closed.
         // Each device's count in flight is read once, however many backings read through it.
         let mut observed = Vec::new();
+        let mut ends: HashMap<BackingKey, &str> = HashMap::new();
         let mut counts: HashMap<DeviceKey, Option<u64>> = HashMap::new();
         for summary in &listed {
             let (Some(kind), Ok(sandbox)) =
@@ -245,12 +246,16 @@ impl BackingKeepers {
                         answered: device.answered,
                     });
                 }
+                let key = BackingKey {
+                    kind,
+                    sandbox,
+                    execution: summary.execution,
+                };
+                if summary.ended {
+                    ends.insert(key.clone(), &summary.end_reason);
+                }
                 observed.push(Observed {
-                    key: BackingKey {
-                        kind,
-                        sandbox,
-                        execution: summary.execution,
-                    },
+                    key,
                     ended: summary.ended,
                     served: true,
                     devices,
@@ -287,6 +292,15 @@ impl BackingKeepers {
                     answered = hung.answered,
                     unmoved_secs = hung.unmoved.as_secs(),
                     "a device holds its guest's requests and answers none"
+                );
+            }
+            if let Some(why) = ends.get(&key) {
+                tracing::warn!(
+                    sandbox = %key.sandbox,
+                    execution = key.execution,
+                    kind = ?key.kind,
+                    why,
+                    "a backing that a run reads through ended"
                 );
             }
             match engine.end_lost_backing(key.sandbox, key.execution) {

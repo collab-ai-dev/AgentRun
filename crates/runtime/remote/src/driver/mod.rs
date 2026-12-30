@@ -316,6 +316,8 @@ impl Default for DriverSettings {
 /// Device backings over a plane.
 pub struct DeviceDriver<P> {
     plane: P,
+    /// Notified as a device of the plane fails.
+    failures: Arc<tokio::sync::Notify>,
     sources: FillSources,
     /// The complete stores: each backing's broker reads them beside the others.
     complete: Vec<CompleteDirectory>,
@@ -416,8 +418,12 @@ impl<P: DevicePlane> DeviceDriver<P> {
         runtime: Handle,
         device_reads: Handle,
     ) -> Self {
+        let failures = Arc::new(tokio::sync::Notify::new());
+        let failed = Arc::clone(&failures);
+        plane.tell_failures(Box::new(move || failed.notify_one()));
         DeviceDriver {
             plane,
+            failures,
             sources,
             complete: (complete.iter())
                 .map(|dir| CompleteDirectory::new(dir, Naming::Name))
@@ -1266,6 +1272,10 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
 
     fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {
         Some(self.plane.recovery())
+    }
+
+    fn failures(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(Arc::clone(&self.failures))
     }
 
     fn check_devices(&self) {

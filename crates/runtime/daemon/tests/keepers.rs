@@ -97,6 +97,7 @@ fn summary(
         backing: 3,
         ended,
         devices: Vec::new(),
+        end_reason: if ended { "its device failed" } else { "" }.to_owned(),
     }
 }
 

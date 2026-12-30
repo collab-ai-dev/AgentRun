@@ -14,7 +14,7 @@ use rustix::io::Errno;
 
 use crate::error::{Result, SettingsSnafu};
 use crate::metrics::EnterRetry;
-use crate::worker::{QueueHandle, QueueSpec, QueueThread};
+use crate::worker::{Arming, Failures, Place, QueueHandle, QueueSpec, QueueThread};
 
 /// The wait after the first error that goes away; each next one is twice as long.
 const FIRST_PAUSE: Duration = Duration::from_millis(1);
@@ -71,6 +71,7 @@ type Start = Box<dyn Fn(usize) -> Result<QueueThread> + Send + Sync>;
 pub struct RingThreads {
     threads: Mutex<Vec<Arc<QueueThread>>>,
     start: Start,
+    failures: Failures,
 }
 
 impl std::fmt::Debug for RingThreads {
@@ -92,7 +93,13 @@ impl RingThreads {
         Ok(RingThreads {
             threads: Mutex::new(threads.collect::<Result<_>>()?),
             start: Box::new(start),
+            failures: Failures::default(),
         })
+    }
+
+    /// Where the failure of each device that these threads serve is told.
+    pub fn failures(&self) -> &Failures {
+        &self.failures
     }
 
     /// The queues that each thread holds.
@@ -103,12 +110,20 @@ impl RingThreads {
     /// Hands `spec` to the living thread that holds the fewest queues. It arms every tag of the
     /// queue before this answers.
     pub fn serve(&self, spec: QueueSpec) -> Result<QueueHandle> {
-        self.fewest()?.serve(spec)
+        self.begin(spec)?.wait()
+    }
+
+    /// [`RingThreads::serve`] that does not wait for the thread: the queues of a device are armed
+    /// at once, each on its thread.
+    pub fn begin(&self, spec: QueueSpec) -> Result<Arming> {
+        let (thread, place) = self.fewest()?;
+        thread.begin(spec, place)
     }
 
     /// The living thread that holds the fewest queues, once each that ended has another one in
-    /// its place. One that cannot be started leaves the place to the next call.
-    fn fewest(&self) -> Result<Arc<QueueThread>> {
+    /// its place, and a place on it: whoever asks next, before the thread has seen this queue,
+    /// counts it. A thread that cannot be started leaves its place to the next call.
+    fn fewest(&self) -> Result<(Arc<QueueThread>, Place)> {
         let mut ended = Vec::new();
         let fewest = {
             let mut threads = self.threads.lock();
@@ -121,7 +136,8 @@ impl RingThreads {
                 }
             }
             let living = threads.iter().filter(|thread| thread.is_alive());
-            living.min_by_key(|thread| thread.queues()).cloned()
+            let fewest = living.min_by_key(|thread| thread.queues());
+            fewest.map(|thread| (Arc::clone(thread), thread.place()))
         };
         // The last hold of an ended thread waits for it, which holds up no other start here.
         drop(ended);

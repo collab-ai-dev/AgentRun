@@ -162,6 +162,12 @@ pub trait DevicePlane: Send + Sync + fmt::Debug {
     /// What a device does when its server dies.
     fn recovery(&self) -> DeviceRecovery;
 
+    /// Calls `tell` as a device that this plane serves fails, on a thread that may not wait. The
+    /// device's [`PlaneDevice::failure`] says why by then.
+    fn tell_failures(&self, tell: Box<dyn Fn() + Send + Sync>) {
+        let _ = tell;
+    }
+
     /// Whether this process can start, stop and take back no device any more: the next one can.
     fn is_lost(&self) -> bool {
         false

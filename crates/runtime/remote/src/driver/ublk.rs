@@ -248,6 +248,10 @@ impl AddedPlane for UblkPlane {
         }
     }
 
+    fn tell_failures(&self, tell: Box<dyn Fn() + Send + Sync>) {
+        self.rings.failures().tell(tell);
+    }
+
     fn is_lost(&self) -> bool {
         self.control.is_lost()
     }

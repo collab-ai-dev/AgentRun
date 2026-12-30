@@ -115,10 +115,13 @@ fewer of the queues and `max_vcpus`), the threads that keep devices started ahea
 that sweeps what gone processes left: 3), the threads that take devices back (64), `snapshot.encode_threads`, and the prefault and block-file threads above: 798 threads at
 the defaults.
 
-**The ring loop.** A queue goes to the ring thread that holds the fewest queues; the first queue of a device builds every ring
+**The ring loop.** A queue goes to the ring thread that holds the fewest queues, and counts there from that choice on: queues
+that start together spread, and those of one device are armed at once, each on its thread. The first queue of a device builds every ring
 runtime it needs, and a set of rings that cannot be built whole is not kept. A ring thread polls a read's answer inline for
-at most 100 µs of polls, a budget reset each time the thread parks, and takes at most 32 completions of one queue in a pass,
-so one queue's burst never holds the queues beside it. Under the driver's user copy a request borrows a buffer only while
+at most 100 µs of polls, a budget reset each time the thread parks, and serves at most 32 completions of one queue before those of the queues beside it,
+so one queue's burst never holds them. It hands its answers to the driver whenever 32 are queued, so the guest of the first
+answer of a long batch waits for no more than those, and takes at most 64 answers of handed-off reads before it serves
+completions again. Many answers that come while the thread is busy write its wake descriptor once. Under the driver's user copy a request borrows a buffer only while
 its data is in the process: a write's from its take to its store, a read's from the moment its answer is here to its commit.
 Buffers are sized to the request, rounded up to a power of two from 4 KiB to 4 MiB (11 classes; a larger one is made and
 freed at its commit), kept in one shard per ring thread (at most 64) on cache lines of their own, and at most 64 MiB of them

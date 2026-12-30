@@ -89,5 +89,6 @@ pub use turns::{DeviceTurns, MAX_STOPS, StartGuard, StopTurn, TURN_WAIT};
 #[cfg(target_os = "linux")]
 pub use uring::{ElevatorOutcome, HeldReadAhead, set_read_ahead, switch_elevator};
 pub use worker::{
-    DeviceHealth, INLINE_BUDGET, QueueEnd, QueueHandle, QueueRing, QueueSpec, QueueThread, ReadPool,
+    Arming, DeviceHealth, Failures, INLINE_BUDGET, QueueEnd, QueueHandle, QueueRing, QueueSpec,
+    QueueThread, ReadPool,
 };

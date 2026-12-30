@@ -137,8 +137,9 @@ type Answering = Box<dyn FnOnce(Vec<u8>, Answer) + Send>;
 type Inspecting = Box<dyn FnOnce(&Result<(), BoxError>) + Send>;
 
 /// The answer channel of a read handed off a ring thread. Finishing it answers the read, and
-/// its ring thread commits it; one dropped unanswered (a panic in its task, a runtime shutting
-/// down) answers its read `EIO`, so no guest request stays outstanding.
+/// its ring thread commits it; one dropped unanswered (a runtime shutting down, a panic in its
+/// task) answers its read `EIO`, so no guest request stays outstanding. A panic fails the device
+/// too.
 pub struct Detached {
     answering: Option<Answering>,
     first: Option<Inspecting>,
@@ -237,8 +238,15 @@ impl Detached {
 
 impl Drop for Detached {
     fn drop(&mut self) {
+        // Dropped as its task unwinds: the backing panicked, as one that panics in a read of a
+        // ring thread or of the pool does.
+        let answer = if std::thread::panicking() {
+            Answer::Panicked
+        } else {
+            Answer::Failed { errno: errno::EIO }
+        };
         if let Some(answering) = self.answering.take() {
-            answering(Vec::new(), Answer::Failed { errno: errno::EIO });
+            answering(Vec::new(), answer);
         }
     }
 }

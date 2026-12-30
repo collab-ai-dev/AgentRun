@@ -613,9 +613,12 @@ async fn end_within(tasks: Vec<JoinHandle<()>>, wait: Duration) {
 async fn probe(service: Arc<RemoteService>, stop: CancellationToken) {
     let mut every = tokio::time::interval(PROBE_INTERVAL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let failures = service.backings().driver().failures().unwrap_or_default();
     loop {
         tokio::select! {
             _ = every.tick() => {}
+            // A guest whose device failed waits for no tick.
+            () = failures.notified() => {}
             () = stop.cancelled() => return,
         }
         // The probe takes the shared state's locks as a request would, and ends every shared

@@ -25,7 +25,7 @@ use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
 use crate::lifecycle::ControlCommands;
-use crate::wake::{drain, notify};
+use crate::wake::Wake;
 
 /// The errno a command is answered with once the control thread is gone (`ESHUTDOWN`).
 const ESHUTDOWN: i32 = 108;
@@ -172,7 +172,7 @@ impl<T: ControlCall> ControlCommands for ControlClient<T> {
 #[derive(Debug)]
 pub struct ThreadCall {
     requests: Option<Sender<Request>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<Wake>,
     thread: Option<JoinHandle<()>>,
     lost: Arc<AtomicBool>,
 }
@@ -197,7 +197,7 @@ impl ControlCall for ThreadCall {
         if !sent {
             return Err(ESHUTDOWN);
         }
-        notify(&self.wake);
+        self.wake.notify();
         let (result, buffer) = answer.recv().map_err(|_| ESHUTDOWN)?;
         if result < 0 {
             return Err(-result);
@@ -209,7 +209,7 @@ impl ControlCall for ThreadCall {
 impl Drop for ThreadCall {
     fn drop(&mut self) {
         self.requests = None;
-        notify(&self.wake);
+        self.wake.notify();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -232,15 +232,17 @@ impl ControlClient<ThreadCall> {
         let (tx, rx) = mpsc::channel();
         let lost = Arc::new(AtomicBool::new(false));
         let ended = Arc::clone(&lost);
+        let wake = Arc::new(Wake::new(notify, poll));
+        let woken = Arc::clone(&wake);
         let thread = std::thread::Builder::new()
             .name("ublk-control".to_owned())
-            .spawn(move || run(ring, again, rx, poll, &ended))
+            .spawn(move || run(ring, again, rx, &woken, &ended))
             .context(IoSnafu {
                 op: "spawn the ublk control thread",
             })?;
         Ok(ControlClient::over(ThreadCall {
             requests: Some(tx),
-            wake: notify,
+            wake,
             thread: Some(thread),
             lost,
         }))
@@ -290,12 +292,12 @@ fn run<R: ControlRingOps>(
     mut ring: R,
     again: impl FnOnce() -> io::Result<R>,
     requests: Receiver<Request>,
-    wake: Arc<OwnedFd>,
+    wake: &Wake,
     lost: &AtomicBool,
 ) {
     let mut carried = Carried::default();
     let mut again = Some(again);
-    while let Err(error) = carry(&mut ring, &mut carried, &requests, &wake) {
+    while let Err(error) = carry(&mut ring, &mut carried, &requests, wake) {
         tracing::error!(
             %error,
             in_flight = carried.replies.len(),
@@ -330,8 +332,11 @@ fn carry<R: ControlRingOps>(
     ring: &mut R,
     carried: &mut Carried,
     requests: &Receiver<Request>,
-    wake: &Arc<OwnedFd>,
+    wake: &Wake,
 ) -> io::Result<()> {
+    // A wake that the ring before this one took is not lost with it: the requests are looked at
+    // from here on.
+    wake.acknowledge();
     let mut closed = false;
     let mut polling = false;
     loop {
@@ -346,7 +351,7 @@ fn carry<R: ControlRingOps>(
             }
         }
         if !polling {
-            polling = ring.push_poll(wake, WAKE).is_ok();
+            polling = ring.push_poll(wake.poll(), WAKE).is_ok();
         }
         // What the ring has no room for waits here: no caller sees a full ring.
         while !carried.waiting.is_empty() && ring.has_room() {
@@ -379,7 +384,7 @@ fn carry<R: ControlRingOps>(
         while let Some(done) = ring.reap() {
             reaped = true;
             if done.token == WAKE {
-                drain(wake);
+                wake.acknowledge();
                 polling = false;
             } else if let Some(reply) = carried.replies.remove(&done.token) {
                 let _ = reply.send((done.result, done.buffer));

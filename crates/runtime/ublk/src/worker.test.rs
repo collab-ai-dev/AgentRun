@@ -45,6 +45,8 @@ pub(crate) struct Driver {
     capacity: Option<usize>,
     /// Submissions queued since the ring was last entered.
     pending: usize,
+    /// The most that were queued at an entry of the ring.
+    most_pending: usize,
 }
 
 #[derive(Clone, Default)]
@@ -205,6 +207,7 @@ impl QueueRing for FakeRing {
         if let Some(errno) = held.faults.pop_front() {
             return Err(io::Error::from_raw_os_error(errno));
         }
+        held.most_pending = held.most_pending.max(held.pending);
         held.pending = 0;
         held.waits = want > 0;
         loop {
@@ -496,6 +499,130 @@ fn a_failed_fetch_fails_the_queue_and_raises_the_devices_failure() {
     }
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
     assert!(health.reason().is_some());
+}
+
+#[test]
+fn a_queue_that_the_driver_ends_fails_its_device_unless_it_is_stopped() {
+    static LOCAL: UblkMetrics = UblkMetrics::new();
+    let fake = Fake::default();
+    let thread = ring_thread_on(&fake, ReadPool::start_counted(4, &LOCAL).unwrap());
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    let failures = Failures::default();
+    let told = Arc::new(AtomicUsize::new(0));
+    let telling = Arc::clone(&told);
+    failures.tell(Box::new(move || {
+        telling.fetch_add(1, Ordering::SeqCst);
+    }));
+    let end = |stops: bool| {
+        let health = Arc::new(DeviceHealth::telling(&failures));
+        let handle = thread
+            .serve(QueueSpec {
+                health: Arc::clone(&health),
+                ..spec(&device, 0, &backend)
+            })
+            .unwrap();
+        if stops {
+            health.stops();
+        }
+        fake.abort_all(SHAPE.queue_depth, &[0]);
+        assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+        health.reason().map(str::to_owned)
+    };
+    assert_eq!(end(true), None);
+    assert_eq!(LOCAL.queues_ended_unasked(), 0);
+    let reason = end(false).unwrap();
+    assert!(reason.contains("queue 0"), "{reason}");
+    assert_eq!(LOCAL.queues_ended_unasked(), 1);
+    assert_eq!(told.load(Ordering::SeqCst), 1, "told as it happens");
+}
+
+#[test]
+fn a_device_tells_its_failure_once_and_keeps_the_first_reason() {
+    let failures = Failures::default();
+    let health = DeviceHealth::telling(&failures);
+    let told = Arc::new(AtomicUsize::new(0));
+    let telling = Arc::clone(&told);
+    failures.tell(Box::new(move || {
+        telling.fetch_add(1, Ordering::SeqCst);
+    }));
+    health.fail("the first");
+    health.fail("the second");
+    assert_eq!(health.reason(), Some("the first"));
+    assert_eq!(told.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_queue_with_many_requests_holds_up_none_with_one() {
+    let done = |queue: u32, tag: u16| IoCompletion {
+        user_data: command_token(queue, tag),
+        result: UBLK_IO_RES_OK,
+    };
+    let mut completions: Vec<IoCompletion> = (0..100).map(|tag| done(0, tag)).collect();
+    completions.push(done(3, 7));
+    completions.push(IoCompletion {
+        user_data: WAKE,
+        result: 1,
+    });
+    in_turns(&mut completions);
+    let place = |user_data: u64| {
+        let found = completions.iter().position(|c| c.user_data == user_data);
+        found.unwrap()
+    };
+    assert_eq!(completions.len(), 102);
+    assert_eq!(place(command_token(3, 7)), QUEUE_TURN as usize);
+    assert_eq!(place(WAKE), QUEUE_TURN as usize + 1);
+    // Each queue keeps its own order.
+    let first: Vec<u64> = (completions.iter())
+        .map(|c| c.user_data)
+        .filter(|token| *token != WAKE && split_token(*token).0 == 0)
+        .collect();
+    assert_eq!(
+        first,
+        Vec::from_iter((0..100).map(|tag| command_token(0, tag)))
+    );
+}
+
+#[test]
+fn the_answers_of_a_long_batch_reach_the_driver_while_it_is_served() {
+    const DEPTH: u16 = 128;
+    let fake = Fake::default();
+    fake.with(|d| d.capacity = Some(usize::from(DEPTH)));
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let gated = Gated::new(&[], true);
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(gated))));
+    let handle = thread
+        .serve(QueueSpec {
+            shape: DeviceShape {
+                queue_depth: DEPTH,
+                ..SHAPE
+            },
+            ..spec(&device, 0, &backend)
+        })
+        .unwrap();
+    let all = usize::from(DEPTH);
+    fake.wait_for("every fetch", |d| (d.held.len() == all).then_some(()));
+    fake.with(|d| {
+        d.most_pending = 0;
+        for tag in 0..DEPTH {
+            let user_data = d.held.remove(&(0, tag)).unwrap();
+            d.descriptors.insert((0, tag), desc(UBLK_IO_OP_FLUSH, 0, 0));
+            d.done.push_back(IoCompletion {
+                user_data,
+                result: UBLK_IO_RES_OK,
+            });
+        }
+    });
+    for tag in 0..DEPTH {
+        assert_eq!(fake.commit(0, tag, 1), 0);
+    }
+    fake.wait_for("the last entry", |d| (d.pending == 0).then_some(()));
+    let most = fake.with(|d| d.most_pending);
+    // The poll of the wake descriptor may be one of them.
+    assert!(most <= COMMITS_TOGETHER + 1, "{most} waited together");
+    fake.abort_all(DEPTH, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
 }
 
 #[test]
@@ -1008,6 +1135,19 @@ fn detached_reads_are_answered_when_finished_and_eio_when_dropped() {
     drop(second);
     assert_eq!(fake.commit(0, 1, 1), -EIO);
     assert!(health.reason().is_none());
+    // Dropped by a panic of the task that reads it: the device has.
+    fake.request(0, 2, desc(UBLK_IO_OP_READ, 0, 8));
+    let third = fake.wait_for("the third read", |_| {
+        let mut started = detaching.started.lock();
+        started.get_mut(2).and_then(|read| read.2.take())
+    });
+    let panicked = std::thread::spawn(move || {
+        let _third = third;
+        panic!("the backing's task panics");
+    });
+    assert!(panicked.join().is_err());
+    assert_eq!(fake.commit(0, 2, 1), -EIO);
+    assert!(health.reason().is_some_and(|why| why.contains("panicked")));
     fake.abort_all(SHAPE.queue_depth, &[0]);
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
 }

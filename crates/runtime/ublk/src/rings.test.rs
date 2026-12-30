@@ -74,6 +74,37 @@ fn a_queue_goes_to_the_least_loaded_thread_and_never_to_one_that_ended() {
 }
 
 #[test]
+fn queues_that_start_together_are_spread_before_any_thread_has_seen_one() {
+    let fakes = [Fake::default(), Fake::default()];
+    let rings = {
+        let fakes = fakes.clone();
+        RingThreads::start(2, move |n| Ok(ring_thread(&fakes[n]))).unwrap()
+    };
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    let begin = |q_id| rings.begin(spec(&device, q_id, &backend)).unwrap();
+    // Neither thread gets on while its ring is held.
+    let arming: Vec<_> = fakes[0].with(|_| {
+        fakes[1].with(|_| {
+            let begun = (0..4).map(begin).collect();
+            assert_eq!(rings.queues(), [2, 2]);
+            begun
+        })
+    });
+    let queues: Vec<_> = arming
+        .into_iter()
+        .map(|queue| queue.wait().unwrap())
+        .collect();
+    assert_eq!(rings.queues(), [2, 2]);
+    fakes[0].abort_all(SHAPE.queue_depth, &[0, 2]);
+    fakes[1].abort_all(SHAPE.queue_depth, &[1, 3]);
+    for queue in queues {
+        assert_eq!(queue.join(WAIT), Some(QueueEnd::Stopped));
+    }
+    assert_eq!(rings.queues(), [0, 0]);
+}
+
+#[test]
 fn threads_that_cannot_be_started_again_leave_the_others_to_serve() {
     let fakes = [Fake::default(), Fake::default()];
     let started = AtomicUsize::new(0);

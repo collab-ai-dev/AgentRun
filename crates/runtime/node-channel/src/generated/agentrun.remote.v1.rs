@@ -530,6 +530,9 @@ pub struct BackingSummary {
     /// judges beside the kernel's count of requests in flight.
     #[prost(message, repeated, tag = "7")]
     pub devices: ::prost::alloc::vec::Vec<DeviceProgress>,
+    /// Why it ended, for the control process's log; empty while it serves.
+    #[prost(string, tag = "8")]
+    pub end_reason: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeviceProgress {

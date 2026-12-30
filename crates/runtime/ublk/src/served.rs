@@ -212,7 +212,7 @@ impl ServedDevice {
             .set_params(info.dev_id, &disk.parameters())
             .map_err(|errno| command_error("SET_PARAMS", info.dev_id, errno))?;
         let params = clock.now();
-        let mut device = ServedDevice::open(nodes, info, disk, backend)?;
+        let mut device = ServedDevice::open(nodes, rings, info, disk, backend)?;
         let opened = clock.now();
         let pid = std::process::id() as i32;
         let armed = device.arm(rings, caps.clears_admin_to_arm());
@@ -265,7 +265,7 @@ impl ServedDevice {
         // ends, as the kernel's own server does.
         let mut recovered: Option<ServedDevice> = None;
         let arm = || -> Result<()> {
-            let device = recovered.insert(ServedDevice::open(nodes, info, disk, backend)?);
+            let device = recovered.insert(ServedDevice::open(nodes, rings, info, disk, backend)?);
             device.arm(rings, false)
         };
         let report = recover_device(control, clock, recovery, begin, arm);
@@ -282,6 +282,7 @@ impl ServedDevice {
 
     fn open(
         nodes: Arc<dyn DeviceNodes>,
+        rings: &RingThreads,
         info: UblkDeviceInfo,
         disk: DiskShape,
         backend: Arc<BackendSlot>,
@@ -301,14 +302,18 @@ impl ServedDevice {
             char_device: Arc::new(OwnedFd::from(file)),
             queues: Vec::new(),
             backend,
-            health: Arc::new(DeviceHealth::default()),
+            health: Arc::new(DeviceHealth::telling(rings.failures())),
             size: Arc::new(AtomicU64::new(disk.size)),
         })
     }
 
+    /// Arms every queue, all at once. After a failure it holds each queue that was armed, for the
+    /// take-down that follows.
     fn arm(&mut self, rings: &RingThreads, clear_admin: bool) -> Result<()> {
+        let mut armed = Ok(());
+        let mut arming = Vec::with_capacity(usize::from(self.disk.device.queues));
         for q_id in 0..self.disk.device.queues {
-            let handle = rings.serve(QueueSpec {
+            let begun = rings.begin(QueueSpec {
                 device: Arc::clone(&self.char_device),
                 dev_id: self.info.dev_id,
                 q_id,
@@ -317,10 +322,22 @@ impl ServedDevice {
                 backend: Arc::clone(&self.backend),
                 health: Arc::clone(&self.health),
                 clear_admin,
-            })?;
-            self.queues.push(handle);
+            });
+            match begun {
+                Ok(queue) => arming.push(queue),
+                Err(error) => {
+                    armed = Err(error);
+                    break;
+                }
+            }
         }
-        Ok(())
+        for queue in arming {
+            match queue.wait() {
+                Ok(handle) => self.queues.push(handle),
+                Err(error) => armed = armed.and(Err(error)),
+            }
+        }
+        armed
     }
 
     fn check_node(&self) -> Result<()> {
@@ -414,6 +431,8 @@ impl ServedDevice {
         let asked = clock.now();
         let _turn = turns.stop_turn(TURN_WAIT);
         let turn = clock.now().saturating_duration_since(asked);
+        // From here on the driver ends the queues because it was asked to.
+        self.health.stops();
         let ServedDevice {
             info,
             char_device,

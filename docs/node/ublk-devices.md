@@ -271,7 +271,10 @@ whose queue fails, or whose server ends, **tells its members before it stops**: 
 before its record's last write and before the stop, so a member's VMM, which keeps an open of the device
 until it hears, is ended by its keeper (`end_reason: backing_lost`), and **no new start joins a stopping device**. A later end is never
 turned back into `presented`. The delete of the device waits for every open, so telling first is what lets
-the delete finish. A single failed read of a memory device fails that request with an I/O error and the
+the delete finish. **The device's failure is told as it happens**, whatever raised it: a command that failed, a broken ring, a
+panic in a read on the ring thread, in the device I/O pool or in a task that holds no thread, or a queue that the driver ended
+though nobody stopped the device. The first reason is kept, and the control process logs it with the end of each run. The
+remote process ends the device at once; the keepers of the control process look every second. A single failed read of a memory device fails that request with an I/O error and the
 device serves on; a failed read of a served disk answers the guest an I/O error.
 
 ## A paused guest's device

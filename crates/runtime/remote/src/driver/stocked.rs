@@ -62,6 +62,11 @@ pub trait AddedPlane: Send + Sync + fmt::Debug {
     /// As [`DevicePlane::recovery`].
     fn recovery(&self) -> DeviceRecovery;
 
+    /// As [`DevicePlane::tell_failures`].
+    fn tell_failures(&self, tell: Box<dyn Fn() + Send + Sync>) {
+        let _ = tell;
+    }
+
     /// As [`DevicePlane::is_lost`].
     fn is_lost(&self) -> bool {
         false
@@ -552,6 +557,10 @@ impl<P: AddedPlane + 'static> DevicePlane for StockedPlane<P> {
 
     fn recovery(&self) -> DeviceRecovery {
         self.plane.recovery()
+    }
+
+    fn tell_failures(&self, tell: Box<dyn Fn() + Send + Sync>) {
+        self.plane.tell_failures(tell);
     }
 
     fn is_lost(&self) -> bool {

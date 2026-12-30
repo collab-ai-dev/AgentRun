@@ -307,9 +307,9 @@ async fn a_backing_whose_open_runs_is_listed_but_not_ended() {
     let listed = backings.list();
     assert_eq!(listed.len(), 2);
     assert!(
-        listed
-            .iter()
-            .any(|summary| summary.execution == 6 && summary.ended)
+        listed.iter().any(|summary| summary.execution == 6
+            && summary.ended
+            && !summary.end_reason.is_empty())
     );
 }
 

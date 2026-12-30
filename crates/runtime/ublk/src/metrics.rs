@@ -15,6 +15,10 @@ const SHARDS: usize = 64;
 /// and 20 ms.
 const POOL_WAIT_EDGES: [f64; 5] = [0.000_05, 0.000_2, 0.001, 0.005, 0.02];
 
+/// The waits of an answer for its ring's entry a bucket closes at: 20 µs, 100 µs, 500 µs, 1 ms and
+/// 5 ms.
+const COMMIT_WAIT_EDGES: [f64; 5] = [0.000_02, 0.000_1, 0.000_5, 0.001, 0.005];
+
 /// Where a device read was answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 #[label(name = "path")]
@@ -111,6 +115,12 @@ pub struct UblkMetrics {
     ublk_read_step_seconds_total: ShardedCounter<SHARDS, ReadStep, { ReadStep::CARDINALITY }>,
     /// The reads that took each step.
     ublk_read_steps_total: ShardedCounter<SHARDS, ReadStep, { ReadStep::CARDINALITY }>,
+    /// For each entry of a ring that hands answers to the driver, how long the first of them had
+    /// waited for it.
+    #[metric(buckets = COMMIT_WAIT_EDGES)]
+    ublk_commit_wait_seconds: ShardedHistogram<SHARDS, 5>,
+    /// Queues that the driver ended though no stop asked it to: each of their devices failed.
+    ublk_queues_ended_unasked_total: Counter,
     /// The threads of each kind this process runs.
     ublk_threads: Gauge<ThreadKind, { ThreadKind::CARDINALITY }>,
     /// The time those threads spent serving.
@@ -259,6 +269,21 @@ impl UblkMetrics {
     /// The entries of a ring tried again for `why`.
     pub fn enter_retries_of(&self, why: EnterRetry) -> u64 {
         self.ublk_ring_enter_retries_total.get(why)
+    }
+
+    /// Records how long the first of the answers that a ring's entry hands over waited for it.
+    pub fn commit_wait(&self, waited: Duration) {
+        self.ublk_commit_wait_seconds.observe_duration(waited);
+    }
+
+    /// Counts a queue that the driver ended though its device was not being stopped.
+    pub fn queue_ended_unasked(&self) {
+        self.ublk_queues_ended_unasked_total.inc();
+    }
+
+    /// The queues that ended with no stop.
+    pub fn queues_ended_unasked(&self) -> u64 {
+        self.ublk_queues_ended_unasked_total.value()
     }
 
     /// Counts a ring thread that ended with its ring.

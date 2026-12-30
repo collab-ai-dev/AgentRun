@@ -25,6 +25,7 @@ tracing.workspace = true
 rustix = { workspace = true, features = ["event", "thread"] }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
 tempfile.workspace = true
 
 [lints]

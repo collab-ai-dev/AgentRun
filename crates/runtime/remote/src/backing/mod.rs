@@ -252,8 +252,13 @@ pub trait BackingDriver: Send + Sync + fmt::Debug {
     }
 
     /// Ends every shared device that failed, telling its members. Called by the process's
-    /// probe and on each look at a backing.
+    /// probe, on each look at a backing, and as a device fails.
     fn check_devices(&self) {}
+
+    /// Notified as a device fails, for whoever then calls [`BackingDriver::check_devices`].
+    fn failures(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
 
     /// Begins to take back the devices that a gone process left: until
     /// [`BackingDriver::end_reopen`] each backing of it is given its own again, and no device

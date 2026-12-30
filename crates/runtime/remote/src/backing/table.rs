@@ -989,7 +989,10 @@ impl Backings {
                 let Some((incarnation, id, ended)) = summary else {
                     continue;
                 };
-                let ended = ended || self.ended_since(&key, id);
+                let since = self.end_of(&key, id);
+                let recorded = || ended.then(|| "its records say so".to_owned());
+                let end_reason = since.or_else(recorded);
+                let ended = end_reason.is_some();
                 let devices = if ended {
                     Vec::new()
                 } else {
@@ -1006,6 +1009,7 @@ impl Backings {
                     backing: id,
                     ended,
                     devices,
+                    end_reason: end_reason.unwrap_or_default(),
                 });
             }
         }
@@ -1025,17 +1029,17 @@ impl Backings {
         progress.unwrap_or_default()
     }
 
-    /// Whether backing `id` of `key`, whose records were read, ended. The key's lock is looked
+    /// Why backing `id` of `key`, whose records were read, ended, if it did. The key's lock is looked
     /// at before the served backings: an open serves its backing before it lets the lock go, so
     /// an open that runs is never missed by both looks. Records that name no backing yet (0)
     /// ended unless an open of the key runs: no served backing has that number.
-    fn ended_since(&self, key: &BackingKey, id: u64) -> bool {
+    fn end_of(&self, key: &BackingKey, id: u64) -> Option<String> {
         if self.busy.lock().contains(key) {
-            return false;
+            return None;
         }
         match self.entries.lock().get(key) {
-            Some(entry) if entry.id == id => entry.events.ended().is_some(),
-            _ => true,
+            Some(entry) if entry.id == id => entry.events.ended(),
+            _ => Some("no backing of this process has its records".to_owned()),
         }
     }
 
