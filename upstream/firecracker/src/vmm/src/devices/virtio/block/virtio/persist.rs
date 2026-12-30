@@ -137,7 +137,7 @@ impl Persist<'_> for VirtioBlock {
             state.file_engine_type.into(),
             &state.disk_path,
             is_read_only,
-        );
+        )?;
         let mq_offered = state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_MQ) != 0;
         if num_queues > 1 && !mq_offered {
             return Err(VirtioBlockError::Persist(PersistError::InvalidInput));

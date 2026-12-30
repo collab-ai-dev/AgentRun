@@ -166,25 +166,35 @@ impl DeltaDrive {
     }
 }
 
-fn delta_drives(inner: &VmInner, description: &VmDescription) -> Vec<DeltaDrive> {
-    description
-        .layout()
-        .drives()
-        .iter()
-        .filter(|slot| !slot.read_only && is_delta(slot.path.as_path()))
-        .filter_map(|slot| {
-            let dir = slot.path.as_path().parent()?;
-            let index = u32::try_from(slot.index).ok()?;
-            Some(DeltaDrive {
+/// The writable drives of `description` that stand on deltas. One whose file cannot be read is
+/// an error of `operation`, which has changed nothing yet: a capture without that disk would say
+/// that the VM has none.
+fn delta_drives(
+    inner: &VmInner,
+    description: &VmDescription,
+    operation: &'static str,
+) -> Result<Vec<DeltaDrive>> {
+    let mut drives = Vec::new();
+    for slot in description.layout().drives() {
+        let path = slot.path.as_path();
+        if slot.read_only
+            || !is_delta(path)
+                .map_err(|error| backend(operation, Disposition::NotApplied, error))?
+        {
+            continue;
+        }
+        if let (Some(dir), Ok(index)) = (path.parent(), u32::try_from(slot.index)) {
+            drives.push(DeltaDrive {
                 slot: slot.clone(),
                 drive: Drive::new(
                     VmDir::at(dir),
                     index,
                     &inner.run_dir.path().join(plan::drive_link(slot.index)),
                 ),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(drives)
 }
 
 /// Shares with the VMM's group every file of `drive`'s chain directory that is not a writer: at
@@ -228,13 +238,14 @@ fn note_taken(inner: &VmInner, drive: &DeltaDrive) {
     }
 }
 
-fn is_delta(path: &Path) -> bool {
-    use std::io::Read;
-    let mut header = vec![0u8; agentrun_cow::delta::HEADER as usize];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok()
-        && agentrun_cow::DeltaHeader::decode(&header).is_ok()
+/// Whether the file of a writable drive is a delta. A file that does not open or read, and a
+/// damaged delta, are errors: its guest would write over the delta as over a raw disk.
+pub(crate) fn is_delta(path: &Path) -> std::result::Result<bool, FirecrackerError> {
+    let what = || format!("tell what drive {} is", path.display());
+    let file = File::open(path).map_err(|error| FirecrackerError::host(what(), error))?;
+    agentrun_cow::file::delta_header(&file)
+        .map(|header| header.is_some())
+        .map_err(|error| FirecrackerError::host(what(), io::Error::other(error)))
 }
 
 /// Seals the writer of `drive` where it is, its guest paused. Where the run ends with the capture
@@ -624,6 +635,7 @@ impl FirecrackerDriver {
         }
         let description = state.manifest.spec.clone();
         self.ready_chains(inner, &description, form, operation)?;
+        let drives = delta_drives(inner, &description, operation)?;
         let image = image_bytes(&description);
         let name = op.to_string();
         // A held capture taken after rounds is the rest of them: a diff in its own file of the
@@ -798,7 +810,6 @@ impl FirecrackerDriver {
         let _ = self.host.give(&target.file, None);
         let discarded = self.given_back(inner, state, &target, image);
         // The disks, inside the same pause.
-        let drives = delta_drives(inner, &description);
         let mut disks = Vec::new();
         let mut rootfs = None;
         let mut writable = Vec::new();
@@ -1266,6 +1277,7 @@ impl FirecrackerDriver {
         if state.rounds.unsettled {
             self.settle_rounds(inner, &mut state, operation)?;
         }
+        let drives = delta_drives(inner, &description, operation)?;
         if was_running {
             self.pause(inner, operation)?;
         }
@@ -1276,7 +1288,7 @@ impl FirecrackerDriver {
             stood_on: state.manifest.memory.clone(),
             captured_before: state.captured,
         };
-        for drive in delta_drives(inner, &description) {
+        for drive in drives {
             let mut updater = drive.updater(
                 inner.api(),
                 self.config.timeouts.control,
@@ -1517,7 +1529,7 @@ impl FirecrackerDriver {
         if form == CaptureForm::Ends {
             return Ok(());
         }
-        for drive in delta_drives(inner, description) {
+        for drive in delta_drives(inner, description, operation)? {
             if form == CaptureForm::Resumes {
                 // One that is not built costs the engine a layer, and the stop tries once more.
                 match ensure_parent_index(&drive.drive) {
@@ -1557,7 +1569,7 @@ impl FirecrackerDriver {
         operation: &'static str,
     ) -> Result<()> {
         let hold = hold_of_checkpoint(dir).unwrap_or_else(|| inner.backend_id.to_string());
-        for drive in delta_drives(inner, description) {
+        for drive in delta_drives(inner, description, operation)? {
             let mut updater = drive.updater(
                 inner.api(),
                 self.config.timeouts.control,
@@ -1587,7 +1599,7 @@ impl FirecrackerDriver {
         description: &VmDescription,
         operation: &'static str,
     ) -> Result<()> {
-        for drive in delta_drives(inner, description) {
+        for drive in delta_drives(inner, description, operation)? {
             let updater = std::cell::RefCell::new(drive.updater(
                 inner.api(),
                 self.config.timeouts.control,
@@ -1628,7 +1640,7 @@ impl FirecrackerDriver {
     pub(crate) fn cut_root_drive(&self, op: OperationId, inner: &VmInner) -> Result<RootCut> {
         let operation = "cut_root";
         let description = inner.description();
-        let Some(root) = delta_drives(inner, &description)
+        let Some(root) = delta_drives(inner, &description, operation)?
             .into_iter()
             .find(|drive| drive.slot.role == DriveRole::TemplateDisk)
         else {
@@ -1679,7 +1691,7 @@ impl FirecrackerDriver {
         }
         let description = state.manifest.spec.clone();
         self.settle_drives(inner, &description, operation)?;
-        let drives = delta_drives(inner, &description);
+        let drives = delta_drives(inner, &description, operation)?;
         let mut chosen = Vec::with_capacity(cuts.len());
         for (place, cut) in cuts.iter().enumerate() {
             let Some(drive) = drives.iter().find(|drive| drive.slot.index == cut.drive) else {
@@ -1831,7 +1843,7 @@ impl FirecrackerDriver {
     /// give; the guest runs on.
     pub(crate) fn index_writable(&self, inner: &VmInner) -> Result<()> {
         let description = inner.description();
-        for drive in delta_drives(inner, &description) {
+        for drive in delta_drives(inner, &description, "index_disks")? {
             ensure_parent_index(&drive.drive).map_err(|error| {
                 chain_error(
                     "index_disks",

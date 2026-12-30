@@ -11,6 +11,20 @@ fn the_image_is_the_memory_ceiling() {
 }
 
 #[test]
+fn a_file_that_does_not_read_as_a_drive_is_no_raw_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive");
+    is_delta(&path).unwrap_err();
+    std::fs::write(&path, vec![0; 8192]).unwrap();
+    assert!(!is_delta(&path).unwrap());
+    let mut damaged = b"ARCOW001".to_vec();
+    damaged.resize(8192, 0);
+    std::fs::write(&path, damaged).unwrap();
+    let error = is_delta(&path).unwrap_err();
+    assert!(error.to_string().contains("drive"), "{error}");
+}
+
+#[test]
 fn an_empty_file_is_made_at_its_size() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m");

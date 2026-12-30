@@ -11,8 +11,8 @@ const OPTIONS: DriveOptions = DriveOptions {
     disk_queues: 4,
 };
 
-fn deltas(path: &std::path::Path) -> bool {
-    path.to_string_lossy().ends_with(".cow")
+fn deltas(path: &std::path::Path) -> Result<bool> {
+    Ok(path.to_string_lossy().ends_with(".cow"))
 }
 
 fn boot(description: &VmDescription) -> Vec<ApiCall> {
@@ -29,6 +29,21 @@ fn boot(description: &VmDescription) -> Vec<ApiCall> {
         &deltas,
     )
     .unwrap()
+}
+
+#[test]
+fn a_writable_drive_whose_file_cannot_be_told_starts_no_vm() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let inputs = BootInputs {
+        description: &description,
+        kernel: "/kernels/vmlinux",
+        boot_args: "",
+        boot_line: BootLine::default(),
+        cpu_template: None,
+        track_dirty_pages: false,
+        drives: OPTIONS,
+    };
+    boot_calls(inputs, &crate::capture::is_delta).unwrap_err();
 }
 
 #[test]

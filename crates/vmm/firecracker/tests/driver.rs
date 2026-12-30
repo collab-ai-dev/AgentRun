@@ -385,8 +385,16 @@ fn a_create_with_a_nic_passes_its_queue() {
 fn a_vm_started_on_a_pooled_process_records_the_queue_its_run_was_lent() {
     use agentrun_vmm_ir::{JailNetwork, JailShape};
     let node = node();
-    // A VM with no writer of its own is laid out in its process's own directory.
+    // A VM with no writer of its own is laid out in its process's own directory: its root is a
+    // device.
     let mut spec = networked_spec(node.images().to_str().unwrap()).unwrap();
+    if let Root::Block { backing, .. } = &mut spec.root {
+        let size_bytes = backing.size_bytes();
+        *backing = RootBacking::LocalChain {
+            writer: HostPath::new("/dev/null").unwrap(),
+            size_bytes,
+        };
+    }
     spec.cpu_template = derived_set(b"test-cpu").pinned;
     let description = VmDescription::new(spec).unwrap();
     *node.host.jailed.lock() = vec![7];

@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use crate::engine::error::{
     BlockSnafu, FileSnafu, FormatSnafu, IoSnafu, LockedSnafu, PathIoSnafu, Result, ShortSnafu,
 };
 use crate::engine::io::{FileIo, PositionalIo};
-use crate::error::{ChecksumSnafu, Format};
+use crate::error::{ChecksumSnafu, Format, FormatError};
 
 const PAGE: usize = MAP_PAGE as usize;
 /// A sealed map is read at most this many pages after each seek for data.
@@ -67,6 +67,27 @@ pub fn read_header(io: &dyn FileIo) -> Result<DeltaHeader> {
     let mut bytes = vec![0u8; HEADER as usize];
     read_full(io, &mut bytes, 0, "read the delta header")?;
     DeltaHeader::decode(&bytes).context(FormatSnafu)
+}
+
+/// The header of the delta that `file` is; none where it is no delta: no regular file, one
+/// shorter than a header, or one of another magic. A header of this format that does not read or
+/// decode is an error, so a damaged writer is never taken for a raw disk.
+pub fn delta_header(file: &File) -> Result<Option<DeltaHeader>> {
+    let meta = file.metadata().context(IoSnafu {
+        op: "stat the drive's file",
+    })?;
+    if !meta.is_file() || meta.len() < HEADER {
+        return Ok(None);
+    }
+    let mut bytes = vec![0u8; HEADER as usize];
+    file.read_exact_at(&mut bytes, 0).context(IoSnafu {
+        op: "read the delta header",
+    })?;
+    match DeltaHeader::decode(&bytes) {
+        Ok(header) => Ok(Some(header)),
+        Err(FormatError::Magic { .. }) => Ok(None),
+        Err(error) => Err(error).context(FormatSnafu),
+    }
 }
 
 /// Refuses a file whose length is not exactly the one its header makes it.

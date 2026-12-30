@@ -173,13 +173,13 @@ pub(crate) fn host_error(
     )
 }
 
-/// The chain directory of a VM's writable disks: the directory of the first writable drive
-/// whose file is a delta writer.
 /// The data extents of a load's base file, for the driver crate's cache of data runs.
 pub(crate) fn find_extents(file: &std::fs::File, size: u64) -> Option<Vec<std::ops::Range<u64>>> {
     agentrun_block_sys::DataExtents::collect(file, 0..size).ok()
 }
 
+/// The chain directory of a VM's writable disks: the directory of the first writable drive
+/// whose file is a regular one.
 pub(crate) fn chain_dir(description: &VmDescription) -> Option<PathBuf> {
     description
         .layout()
@@ -375,15 +375,6 @@ impl FirecrackerDriver {
         }
         let templates = self.templates.read().map_err(|_| poisoned())?;
         templates.check(&description.spec().cpu_template)
-    }
-
-    fn is_delta(path: &Path) -> bool {
-        use std::io::Read;
-        let mut header = vec![0u8; agentrun_cow::delta::HEADER as usize];
-        fs::File::open(path)
-            .and_then(|mut file| file.read_exact(&mut header))
-            .is_ok()
-            && agentrun_cow::DeltaHeader::decode(&header).is_ok()
     }
 
     fn drive_options(&self) -> DriveOptions {
@@ -895,7 +886,7 @@ impl FirecrackerDriver {
                 track_dirty_pages: self.tracking(false),
                 drives: self.drive_options(),
             },
-            &Self::is_delta,
+            &crate::capture::is_delta,
         )
         .map_err(|error| self.abandon(&Self::parts(&inner), "create", error))?;
         for call in &calls {

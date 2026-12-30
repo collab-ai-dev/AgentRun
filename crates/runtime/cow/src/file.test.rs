@@ -37,6 +37,30 @@ fn open(path: &Path) -> (File, PositionalIo) {
 }
 
 #[test]
+fn a_file_is_a_delta_no_delta_or_a_damaged_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    let file = create_delta(&path, &header).unwrap();
+    assert_eq!(delta_header(&file).unwrap(), Some(header));
+    // A raw disk, whatever its first bytes, and a file shorter than a header.
+    let raw = dir.path().join("raw");
+    fs::write(&raw, vec![7; 8192]).unwrap();
+    assert_eq!(delta_header(&File::open(&raw).unwrap()).unwrap(), None);
+    fs::write(&raw, b"ARCOW001").unwrap();
+    assert_eq!(delta_header(&File::open(&raw).unwrap()).unwrap(), None);
+    assert_eq!(
+        delta_header(&File::open(dir.path()).unwrap()).unwrap(),
+        None
+    );
+    // One bit of the header off, and a version that this build does not know.
+    file.write_all_at(&[0xff], 8).unwrap();
+    delta_header(&file).unwrap_err();
+    file.write_all_at(b"ARCOW999", 0).unwrap();
+    delta_header(&file).unwrap_err();
+}
+
+#[test]
 fn a_new_delta_has_its_header_and_exact_sparse_length() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("w.cow");
