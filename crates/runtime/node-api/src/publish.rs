@@ -301,7 +301,8 @@ fn publish<D: Driver + 'static>(
     };
     let mut published = engine.publish_template(&order, tools)?;
     if source_memory {
-        // The version's one startup checkpoint: the source, captured with its disks.
+        // The version's one startup checkpoint: the source, captured once with its disks. The
+        // version is of the images that the source runs over, as the checkpoint is.
         engine.snapshot_named(
             sandbox,
             SnapshotRequest {

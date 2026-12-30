@@ -7,7 +7,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::{FilesystemProfile, Manifest, RootRole, VersionImages};
+use agentrun_artifact_format::{
+    DiskChainDocument, FilesystemProfile, Manifest, RootRole, VersionImages,
+};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_image_builder::erofs::write_image;
@@ -16,11 +18,15 @@ use agentrun_image_builder::{
     RemoteImage, StagingTree,
 };
 use agentrun_internal_api::models as internal;
+use agentrun_vmm_ir::HostPath;
 use parking_lot::Mutex;
 use tar::{EntryType, Header};
 
 use super::{GUEST_PENDING, LayerPlan, LayerReport, PublishTools, TemplateOrder};
-use crate::entry::registered::{RegisteredRoot, RegisteredTemplate, decoded_path};
+use crate::entry::SnapshotRequest;
+use crate::entry::registered::{
+    RegisteredRoot, RegisteredTemplate, decoded_path, localize_overlay,
+};
 use crate::error::EngineError;
 use crate::kp::{Crash, Point, hook};
 use crate::testing::{FakeNode, TEMPLATE, mutation};
@@ -505,6 +511,148 @@ fn a_publication_with_its_source_s_memory_refuses_a_scratch_disk_untouched() {
     ));
     assert!(!node.host.calls().contains(&"cut_root"));
     assert!(node.guest.script.lock().freezes.is_empty());
+}
+
+/// A running sandbox of `version`, whose guest has the version's images mounted.
+fn create_over(node: &FakeNode, version: &RegisteredRoot) -> SandboxId {
+    use crate::subsystems::StartAssembly as _;
+
+    let mut template = node.assembly.resolve_template(TEMPLATE).unwrap();
+    let artifact = version.template.artifact.clone();
+    template.reference.clone_from(&artifact);
+    template.spec.overlay.as_mut().unwrap().images = (version.images.iter())
+        .map(|bytes| {
+            let image = DiskChainDocument::decode(bytes).unwrap();
+            let image = image.document();
+            agentrun_vmm_ir::ImageFile {
+                path: HostPath::from_path(&decoded_path(&node.settings.data_dir, image)).unwrap(),
+                digest: image.subject,
+                size_bytes: image.virtual_size,
+            }
+        })
+        .collect();
+    node.assembly.pulled.lock().push((template, None));
+    let id = crate::testing::sandbox();
+    let request = node.template_request(id, &artifact);
+    node.engine().create(request).unwrap();
+    id
+}
+
+#[test]
+fn a_version_with_its_source_s_memory_is_of_the_images_that_its_guest_has_mounted() {
+    let node = FakeNode::new();
+    let mut version = source(&node);
+    version.template.artifact = ArtifactId::new_v7(false, crate::testing::tenant()).to_string();
+    let id = create_over(&node, &version);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let order = TemplateOrder {
+        source: version.clone(),
+        source_memory: true,
+        ..order(&node, id)
+    };
+    let before = node.host.calls().len();
+    let published = node.engine().publish_template(&order, &tools).unwrap();
+
+    // The guest ran on: no cut, no freeze, and nothing was encoded or uploaded.
+    assert_eq!(node.host.calls()[before..], [] as [&str; 0]);
+    assert!(node.guest.script.lock().freezes.is_empty());
+    assert!(tools.plans.lock().is_empty() && tools.stored.lock().is_empty());
+
+    // The version is its own, over its source's images and writable disk under the copies that
+    // the source has.
+    let root = serde_json::to_value(&published.manifest).unwrap();
+    assert_eq!(root["artifact_id"], order.version.to_string());
+    assert_ne!(
+        published.manifest_digest,
+        version.template.manifest.to_string()
+    );
+    let lowers: Vec<_> = (published.lower_manifests.iter())
+        .map(|lower| serde_json::to_value(lower).unwrap())
+        .collect();
+    assert_eq!(lowers, version.template.lower_manifests);
+    let copies: BTreeMap<_, _> = (published.copies.iter())
+        .inspect(|copy| assert_eq!(copy.new, Some(false)))
+        .map(|copy| (copy.name.clone(), copy.copy.clone()))
+        .collect();
+    assert_eq!(copies, version.template.copies);
+    assert_eq!(
+        published.durable_location,
+        format!("origin://o/{}", version.template.root_key)
+    );
+    let images = VersionImages::check(
+        Manifest::from_json(&root).unwrap(),
+        &version.root,
+        (lowers.iter())
+            .map(|lower| Manifest::from_json(lower).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(images.digest().to_string(), published.manifest_digest);
+    assert_eq!(images.virtual_size(), published.virtual_size);
+
+    // The one capture is its checkpoint. A node that has never held the template finds each
+    // image that the checkpoint's VM names among the version's: from the device that serves it,
+    // and from its file once it is decoded there.
+    let checkpoint = ArtifactId::new_v7(false, crate::testing::tenant());
+    let request = SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    node.engine()
+        .snapshot_named(id, request, checkpoint)
+        .unwrap();
+    let core = &node.engine().core;
+    let captured = crate::entry::create::load_checkpoint(core, &checkpoint).unwrap();
+    let described = crate::restore::describe(core, Path::new(&captured.directory)).unwrap();
+    let mut overlay = described.spec().overlay.clone().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let text = |bytes: &Vec<u8>| String::from_utf8(bytes.clone()).unwrap();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images: (version.images.iter())
+            .map(|bytes| crate::subsystems::ServedImage {
+                manifest: text(bytes),
+                grants: Vec::new(),
+            })
+            .collect(),
+        image_reads: None,
+    };
+    let served = crate::subsystems::served::images_to_serve(
+        &closure,
+        Some(&overlay),
+        elsewhere.path(),
+        true,
+    );
+    assert_eq!(served.unwrap().unwrap().places, [0]);
+    let layer = DiskChainDocument::decode(&version.images[0]).unwrap();
+    let decoded = decoded_path(elsewhere.path(), layer.document());
+    fs::create_dir_all(decoded.parent().unwrap()).unwrap();
+    fs::write(&decoded, b"decoded").unwrap();
+    let left = localize_overlay(Some(&mut overlay), &[elsewhere.path().to_path_buf()]);
+    assert!(left.is_empty());
+    assert_eq!(overlay.images[0].path.as_path(), decoded);
+}
+
+#[test]
+fn a_sandbox_over_other_images_than_the_version_s_publishes_none_with_its_memory() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let order = TemplateOrder {
+        source_memory: true,
+        ..order(&node, id)
+    };
+    let refused = node.engine().publish_template(&order, &tools).unwrap_err();
+    assert!(
+        matches!(refused, EngineError::InvalidRequest { .. }),
+        "{refused:?}"
+    );
+    assert!(refused.to_string().contains("runs over the images"));
+    assert!(!node.host.calls().contains(&"snapshot"));
 }
 
 #[test]

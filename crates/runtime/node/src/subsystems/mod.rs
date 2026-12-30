@@ -24,7 +24,7 @@ mod published;
 mod remote;
 mod rounds;
 mod runs;
-mod served;
+pub(crate) mod served;
 
 /// The discovery records the remote process states: its provider inventory and its interests.
 pub use agentrun_node_channel::records::discovery::{

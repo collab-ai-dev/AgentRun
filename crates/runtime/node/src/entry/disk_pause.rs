@@ -301,7 +301,10 @@ pub(crate) fn thaw<D: Driver + 'static>(
 }
 
 /// The VM's description: the driver's, else its owner manifest's.
-fn vm_description<D: Driver + 'static>(core: &Core<D>, vm: &D::Vm) -> Result<VmDescription> {
+pub(super) fn vm_description<D: Driver + 'static>(
+    core: &Core<D>,
+    vm: &D::Vm,
+) -> Result<VmDescription> {
     if let Some(description) = core.driver.vm_description(vm) {
         return Ok(description);
     }

@@ -201,7 +201,8 @@ pub struct TemplateOrder {
     pub version: ArtifactId,
     /// The version the sandbox booted: its documents and what its reference names.
     pub source: RegisteredRoot,
-    /// The version's startup checkpoint is a capture of the sandbox itself, with its memory.
+    /// The version's startup checkpoint is a capture of the sandbox itself, with its memory: the
+    /// version is of the images the sandbox runs over, and the caller captures it next.
     pub source_memory: bool,
     /// When the publication gives up.
     pub deadline: Instant,
@@ -386,8 +387,9 @@ fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
 
 impl<D: Driver + 'static> Engine<D> {
     /// Publishes the running sandbox `order` names as a template version's images: the frozen
-    /// cut, the encode of its change, the images built and uploaded. Answers the version as the
-    /// cell registers it, with no startup checkpoint. The outcome is journaled by
+    /// cut, the encode of its change, the images built and uploaded; for a version with its
+    /// source's memory, the images that the sandbox runs over, and no cut. Answers the version as
+    /// the cell registers it, with no startup checkpoint. The outcome is journaled by
     /// [`Engine::record_publication`].
     pub fn publish_template(
         &self,
@@ -431,6 +433,9 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(unsupported(
                 "a publication with its source's memory of a sandbox with a scratch disk",
             ));
+        }
+        if order.source_memory {
+            return crate::entry::publish_memory::version_of_source(core, order);
         }
         let source = source_root(&core.settings.data_dir, &order.source)?;
         let compression = ObjectCompression::parse(&order.compression.to_string(), ZFILE_BLOCK_KIB)

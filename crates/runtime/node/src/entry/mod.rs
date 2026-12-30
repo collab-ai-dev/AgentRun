@@ -49,6 +49,7 @@ mod prefetch;
 mod prepare;
 mod probe;
 pub(crate) mod publish;
+pub(crate) mod publish_memory;
 pub(crate) mod publish_template;
 pub(crate) mod pull;
 pub mod pushed_tools;

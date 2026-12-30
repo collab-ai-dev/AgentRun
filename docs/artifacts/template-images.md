@@ -175,8 +175,13 @@ the start, stop the vCPUs; no freeze, because the build sandbox ends at its chec
    The report states each image's object compression where this publication wrote its objects (the metadata image, the new layer, the writable
    disk) and none for a layer it kept, whose objects are the source's, written as their own publication asked.
 
-With `memory: source`, the source is captured with its disk in one pause, and that capture is the version's one startup checkpoint
-([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)).
+With `memory: source`, none of these steps runs. The source is captured with its disk in one pause, and that capture is the version's one
+startup checkpoint ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)). The guest in it has the source
+version's images mounted, and no other image can take their place under its memory, so the version's root names exactly those: the source's
+layers, its metadata image and its writable disk, each by the manifest and the copy the source has. The version uploads no image; what the
+guest wrote is in the checkpoint, whose publication carries the disk of the same moment as the memory. Before the capture the node compares
+the images its VM runs over with those the source version names, and refuses the publication where they differ: a node that starts the version
+would hold other images than the checkpoint asks for. The node needs no image decoded and no image builder for it.
 
 | Rule | Reason |
 |---|---|
