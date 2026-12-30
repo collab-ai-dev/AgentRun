@@ -260,9 +260,12 @@ each older entry moves up by 1 at each switch (except base and zero), and a shif
 owner pages first and, where they leave a block to the index, the index's owner plus the shift. So a cut costs the pages the
 writer wrote, not the disk's size, and the VMM thread's stall at a cut stays short. It refuses a chain with no index
 or with another chain's. So an attach costs the same at any depth, and every writer over one hold
-reads one copy of the index from the page cache. A capture builds its chain's index once the guest
+reads one copy of the index from the page cache: an engine keeps no page of it, only one bit for each page it checked. The
+first lookup in a page reads the page by a read call and checks its CRC, so a page that cannot be read or does not match
+fails the requests that reach it, and never the VMM by a fault of the mapping. A capture builds its chain's index once the guest
 runs again: from the index of the chain below, which the VM's directory keeps, and the map of the
-delta it sealed. The index is written under a temporary name and renamed in place.
+delta it sealed. The index is written under a temporary name and renamed in place, and never written or cut
+short afterwards: a mapping of it stays whole.
 
 ## Fold
 

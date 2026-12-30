@@ -1,23 +1,27 @@
 //! What lies below a writer: the sealed deltas it stands on, the chain index of its parent, and
 //! the base, and the owner of each block among them.
 //!
-//! An attach reads the index's header and CRC table only; an owner page is read and checked the
-//! first time a lookup reaches it, and a page whose CRC does not match fails only the requests
-//! that reach it. A switch keeps the index: the owners of the writers its switches sealed live in
-//! sparse owner pages above it, holding only the pages those writers wrote.
+//! An attach maps the index and reads its header and CRC table only. The owners are read from the
+//! mapping, so every VM over one chain shares the page cache's one copy of them. An owner page is
+//! read through the engine's own I/O and checked the first time a lookup reaches it: a page that
+//! cannot be read or whose CRC does not match fails only the requests that reach it. A switch
+//! keeps the index: the owners of the writers its switches sealed live in sparse owner pages above
+//! it, holding only the pages those writers wrote.
 
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::error::{
-    BlockSnafu, ChainFullSnafu, FileSnafu, FormatSnafu, IndexSnafu, PathIoSnafu, Result,
+    BlockSnafu, ChainFullSnafu, FileSnafu, FormatSnafu, IndexSnafu, IoSnafu, PathIoSnafu, Result,
 };
 use super::io::{FileIo, FileRole, IoFactory};
 use super::live::LiveMap;
+use super::mapping::Mapping;
 use crate::chain_index::{INDEX_PAGE, IndexHeader, OWNER_ZERO, Owner};
 use crate::delta::{
     BLOCK, MAP_PAGE, MAX_LAYERS, Ownership, Packing, ParentKind, PartKind, check_chain_depth,
@@ -66,17 +70,31 @@ pub(crate) enum Source {
     Base,
 }
 
-/// A chain index read a page at a time.
+/// A chain index, its owner pages checked one at a time. The file never changes: an index is
+/// written under another name and renamed.
 #[derive(Debug)]
 pub(crate) struct LazyIndex {
     header: IndexHeader,
     io: Arc<dyn FileIo>,
-    pages: Box<[OnceLock<Box<[u8]>>]>,
+    mapping: Mapping,
+    /// One bit per owner page that was read and checked.
+    checked: Box<[AtomicU64]>,
 }
 
 impl LazyIndex {
-    /// Attaches the index `io` reads: its header and its CRC table, no owner page.
-    pub(crate) fn attach(io: Arc<dyn FileIo>, file_length: u64) -> Result<Self> {
+    /// Attaches the index `file`, `file_length` bytes, which `factory` wraps: its header and its
+    /// CRC table, no owner page.
+    pub(crate) fn attach(file: File, file_length: u64, factory: &dyn IoFactory) -> Result<Self> {
+        ensure!(
+            file_length >= INDEX_PAGE,
+            IndexSnafu {
+                reason: "the index is shorter than its header",
+            }
+        );
+        let mapping = Mapping::of(&file, file_length).context(IoSnafu {
+            op: "map the chain index",
+        })?;
+        let io = factory.wrap(file, FileRole::Index);
         let mut bytes = vec![0u8; INDEX_PAGE as usize];
         read_full(io.as_ref(), &mut bytes, 0, "read the chain index header")?;
         let mut header = IndexHeader::decode(&bytes).context(FormatSnafu)?;
@@ -97,8 +115,15 @@ impl LazyIndex {
         header
             .attach_crcs(&crcs, file_length)
             .context(FormatSnafu)?;
-        let pages = (0..layout.owner_pages).map(|_| OnceLock::new()).collect();
-        Ok(LazyIndex { header, io, pages })
+        let checked = (0..layout.owner_pages.div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        Ok(LazyIndex {
+            header,
+            io,
+            mapping,
+            checked,
+        })
     }
 
     pub(crate) fn header(&self) -> &IndexHeader {
@@ -112,26 +137,24 @@ impl LazyIndex {
         if !self.header.page_holds_owners(page) {
             return Ok(Owner::Base);
         }
-        let slot = &self.pages[page as usize];
-        let owners = match slot.get() {
-            Some(owners) => owners,
-            None => {
-                let mut owners = vec![0u8; INDEX_PAGE as usize].into_boxed_slice();
-                read_full(
-                    self.io.as_ref(),
-                    &mut owners,
-                    self.header.page_offset(page),
-                    "read a chain index page",
-                )?;
-                self.header.check_page(page, &owners).context(FormatSnafu)?;
-                // A race only reads the page twice.
-                let _ = slot.set(owners);
-                slot.get().map_or(&[][..], |o| &o[..])
-            }
-        };
-        self.header
-            .owner_in_page(block, owners)
-            .context(FormatSnafu)
+        let (word, bit) = (&self.checked[(page / 64) as usize], 1u64 << (page % 64));
+        if word.load(Ordering::Relaxed) & bit == 0 {
+            let mut owners = [0u8; INDEX_PAGE as usize];
+            read_full(
+                self.io.as_ref(),
+                &mut owners,
+                self.header.page_offset(page),
+                "read a chain index page",
+            )?;
+            self.header.check_page(page, &owners).context(FormatSnafu)?;
+            // A race only reads the page twice.
+            word.fetch_or(bit, Ordering::Relaxed);
+        }
+        let at = self.header.page_offset(page) + block % INDEX_PAGE;
+        let owner = self.mapping.byte(at).context(IndexSnafu {
+            reason: "an owner lies past the index",
+        })?;
+        self.header.owner_of(block, owner).context(FormatSnafu)
     }
 }
 
@@ -349,7 +372,7 @@ fn open_index(dir: &Path, name: &str, factory: &dyn IoFactory) -> Result<LazyInd
             path: &path,
         })?
         .len();
-    LazyIndex::attach(factory.wrap(file, FileRole::Index), length)
+    LazyIndex::attach(file, length, factory)
 }
 
 /// Opens the base: a raw file exactly the disk's size, or the read-only device a descriptor

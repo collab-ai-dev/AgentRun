@@ -324,6 +324,11 @@ impl IndexHeader {
             .get((block % INDEX_PAGE) as usize)
             .copied()
             .unwrap_or(u8::MAX - 1);
+        self.owner_of(block, byte)
+    }
+
+    /// The owner of `block`, whose owner byte is `byte`.
+    pub fn owner_of(&self, block: u64, byte: u8) -> Result<Owner> {
         Owner::from_byte(byte, self.count()).ok_or_else(|| {
             ValueSnafu {
                 format: FORMAT,

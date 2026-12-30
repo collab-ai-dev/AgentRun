@@ -17,6 +17,7 @@ pub(crate) mod error;
 mod gate;
 pub mod io;
 mod live;
+mod mapping;
 #[cfg(target_os = "linux")]
 pub mod uring;
 

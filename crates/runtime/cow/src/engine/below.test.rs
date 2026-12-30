@@ -85,7 +85,7 @@ fn index_file(owners: &[u8], inodes: &[u64]) -> (tempfile::TempDir, std::path::P
 fn attach(path: &Path) -> LazyIndex {
     let file = File::open(path).unwrap();
     let length = file.metadata().unwrap().len();
-    LazyIndex::attach(PositionalFactory.wrap(file, FileRole::Index), length).unwrap()
+    LazyIndex::attach(file, length, &PositionalFactory).unwrap()
 }
 
 #[test]
@@ -131,8 +131,27 @@ fn an_index_of_the_wrong_length_is_refused_at_attach() {
     let (_dir, path) = index_file(&owners, &[11]);
     let file = File::open(&path).unwrap();
     let length = file.metadata().unwrap().len();
-    let error = LazyIndex::attach(PositionalFactory.wrap(file, FileRole::Index), length + 1);
+    let error = LazyIndex::attach(file, length + 1, &PositionalFactory);
     assert!(error.is_err());
+}
+
+/// An index another process put in its place by a rename, and one whose name is gone, read as
+/// they were mapped.
+#[test]
+fn an_index_replaced_by_name_reads_as_it_was_attached() {
+    let mut owners = vec![0u8; BLOCKS as usize];
+    owners[3] = 1;
+    let (dir, path) = index_file(&owners, &[11, 12]);
+    let index = attach(&path);
+    owners[3] = 2;
+    let next = dir.path().join("next");
+    let bytes = ChainIndex::encode(BLOCKS * 4096, &[11, 12], &owners).unwrap();
+    fs::write(&next, bytes).unwrap();
+    fs::rename(&next, &path).unwrap();
+    assert_eq!(index.owner(3).unwrap(), Owner::Layer(1));
+    assert_eq!(attach(&path).owner(3).unwrap(), Owner::Layer(2));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(index.owner(3).unwrap(), Owner::Layer(1));
 }
 
 #[test]
