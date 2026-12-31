@@ -14,8 +14,6 @@ use crate::decision::Setting;
 pub enum HostCapability {
     /// `/dev/kvm` opens and exactly one KVM module kind serves it.
     Kvm,
-    /// `/dev/vhost-vsock` opens.
-    VhostVsock,
     /// A VMM account can use the binary, the kernel, `/dev/kvm` and each node directory, and the
     /// kernel protects hard and symbolic links.
     VmmAccounts,
@@ -124,7 +122,6 @@ impl HostCapability {
     /// Every capability, in order.
     pub const ALL: &'static [HostCapability] = &[
         C::Kvm,
-        C::VhostVsock,
         C::VmmAccounts,
         C::Firecracker,
         C::CloudHypervisor,
@@ -228,14 +225,6 @@ impl HostCapability {
                 required,
                 None,
                 "/dev/kvm opens; exactly one KVM module kind: kvm_intel or kvm_amd, or kvm_pvm",
-                "refused",
-                Kernel,
-            ),
-            C::VhostVsock => spec(
-                CONTROL,
-                required,
-                None,
-                "/dev/vhost-vsock opens",
                 "refused",
                 Kernel,
             ),

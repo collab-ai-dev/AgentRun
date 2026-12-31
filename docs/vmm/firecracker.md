@@ -80,7 +80,7 @@ fork or publication closes every vsock connection of the source VM that runs on.
 |---|---|
 | Behavior | The device sends no reset when it saves. A field `reset_on_activate`, not persisted, is set at restore to `activated && !pending_event_ack`. At activation the device sends the reset event before the vCPUs run; a send failure is logged. A snapshot taken while a reset still awaits its acknowledgement keeps that event and gets no second one. |
 | State | Snapshot load and device activation; the snapshot format is unchanged |
-| Proof | A freeze population that checks a source's vsock connections survive a snapshot |
+| Proof | A guest's streams, to its agent and to a port, go on across two snapshots and a fork, and the fork's child begins with none (scenario `further.24-streams-over-checkpoints`) |
 
 ## Anonymous memory for holes
 
@@ -493,10 +493,11 @@ for 16 echoing connections.
 
 | Item | Specification |
 |---|---|
-| Behavior | The vsock backend owns no epoll. It notes each descriptor whose wanted events changed, and the device brings the VMM's event loop to what the backend wants: removals first, then one add or modify per difference, an equal one making no call. A descriptor the backend is done with stays open until the loop has forgotten it, because the loop maps events by descriptor number. A callback of a backend descriptor forwards only the events the backend still wants (and errors and hang-ups). Once the loop has told the device of a turn's end, the device serves its queues, interrupts the guest and updates the loop once per turn; the VMM's loops tell the device after every turn, before any request acts on the VM, so a pause or a snapshot finds no unserved event. A device no turn end reaches serves its queues in each callback |
+| Behavior | The vsock backend owns no epoll. It notes each descriptor whose wanted events changed, and the device brings the VMM's event loop to what the backend wants: removals first, then one add or modify per difference, an equal one making no call. The loop watches the descriptor itself and no copy of it, so a connection takes one. A descriptor the backend is done with stays open until the loop has forgotten it, because the loop maps events by descriptor number; one that the loop never had closes at once. A callback of a backend descriptor forwards only the events the backend still wants (and errors and hang-ups). Once the loop has told the device of a turn's end, the device serves its queues, interrupts the guest and updates the loop once per turn; the VMM's loops tell the device after every turn, before any request acts on the VM, so a pause or a snapshot finds no unserved event. A device no turn end reaches serves its queues in each callback |
+| Dials of the host | A stream that sent a part of its `CONNECT` line is kept until the rest comes; at most 64 are held so, and the oldest goes for a new one. An accept that fails is tried again after a second, or once a descriptor closed, and not at each turn of the loop. The device takes 1,023 connections, and refuses the next |
 | State | No device state or snapshot change; a reset wakes the receive queue so retired descriptors close at the next callback |
-| Failure | A descriptor the loop refuses ends its connection, and the guest gets the connection's reset; a failed removal is logged |
-| Seccomp | None new: the VMM thread already controls its loop's epoll, and the backend no longer creates one |
+| Failure | A descriptor the loop refuses ends its connection in the same turn: the guest gets the connection's reset and the host an end of file; a failed removal is logged. A connection whose shutdown timed out goes at the end of a turn that had vsock work, so an idle VMM is not woken for it |
+| Seccomp | Less than upstream: the VMM thread already controls its loop's epoll, the backend no longer creates one, and the filter of the vCPU threads names no `epoll_ctl` |
 | Cost | Accepted by the owner: with the VMM's threads on two NUMA nodes, bulk vsock transfers are up to a quarter slower; on one NUMA node the loop makes fewer calls and transfers no slower (M-309) |
 
 ## Vsock half-close

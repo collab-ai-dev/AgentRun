@@ -31,8 +31,7 @@ vmm vm::local_cow --features kvm,local-cow
 vmm device_manager::bar_window --features kvm
 virtio-devices pci_device::restore_window --features kvm
 virtio-devices pci_common_config::queue_order --features kvm
-virtio-devices vsock::device::guest_cid --features kvm
-virtio-devices vsock::packet::rx_chain --features kvm
+virtio-devices vsock:: --features kvm
 vmm config::display --features kvm
 vmm vm_config::display --features kvm
 vmm device_manager::display --features kvm

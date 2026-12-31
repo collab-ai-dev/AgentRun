@@ -12,6 +12,7 @@
 mod muxer;
 mod muxer_killq;
 mod muxer_rxq;
+mod owed_resets;
 
 use std::os::unix::net::UnixStream;
 use std::{io, result};

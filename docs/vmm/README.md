@@ -308,8 +308,8 @@ of each VM whose VMM is gone and retires its empty cgroup leaf.
 
 None of these was compared with another value.
 
-**Slow restore steps.** The Firecracker driver watches two steps of a restore: the lending of a layered memory (the open
-of its run table and layers, and the request that lends them) and the snapshot load. Each step registers a watch and drops
+**Slow restore steps.** Both drivers watch the steps of a restore: the snapshot load and, on Firecracker, the lending of a layered memory (the open
+of its run table and layers, and the request that lends them). Each step registers a watch and drops
 it when it answers or fails. One thread, started with the first step, sleeps until the earliest deadline, 500 ms after a
 step began. A step still present then is read once, where the last 60 s held fewer than 16 reads: each VMM thread's state,
 system call, wait channel and kernel stack, the node thread's same, the leaf's `cpu.stat` and `memory.events`, the host's

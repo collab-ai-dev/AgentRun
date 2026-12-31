@@ -15,6 +15,7 @@ mod owner;
 mod path;
 mod restore;
 mod spec;
+mod vsock;
 
 pub use capability::{
     Adoption, Backend, CapabilityMatrix, CpuBaseline, Feature, GuestBlockSizes, HostProofs,
@@ -33,6 +34,7 @@ pub use spec::{
     MAX_OVERLAY_IMAGES, MacAddress, Nic, OverlayStack, OverlayTransport, Root, RootBacking,
     RootLayout, TOOLS_DRIVE_ALIGN_BYTES, ToolsDrive, VmDescription, VmSpec,
 };
+pub use vsock::{VSOCK_CONNECTIONS, VSOCK_NODE_CONNECTIONS, VSOCK_SESSIONS};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

@@ -101,10 +101,10 @@ device is a node in the run directory. A data directory must therefore not be mo
 
 ## Descriptors
 
-The child sets `RLIMIT_NOFILE`, soft and hard, to `network.ingress.max_sandbox_connections` (1,024) plus
-1,024 (a constant: 2,048 in all at the defaults): every owner-ingress session is one connection to the VMM's
-vsock socket, and the rest covers devices, listeners and the node's own agent connections. A VMM sizes
-its descriptor table to its limit as it starts and keeps it in kernel memory for its life, so the
+The child sets `RLIMIT_NOFILE`, soft and hard, to `network.ingress.max_sandbox_connections` (959) plus
+1,024 (a constant: 1,983 in all at the defaults): every owner-ingress session is one connection to the VMM's
+vsock socket, and one descriptor of the VMM; the rest covers devices, listeners, the node's own agent
+connections and the streams that have named no port yet. A VMM sizes its descriptor table to its limit as it starts and keeps it in kernel memory for its life, so the
 limit is never inherited from the control process (whose limit of 1,048,576 would give every VMM an
 8.5 MiB table). A spawn whose limit would not cover a descriptor it gives is refused.
 
@@ -113,7 +113,7 @@ limit is never inherited from the control process (whose limit of 1,048,576 woul
 | Path | Owner | Holds |
 |---|---|---|
 | `vms/<id>/` | user 0, `0711` | The VM's sockets (moved there by the node), `owner.json`, drive symlinks, device nodes, `vmm.log` |
-| `vms/<id>/vmm/` | The VMM's account | Where the VMM makes its API socket and log at start; the node moves each into `vms/<id>` before the guest runs, checks it, and removes `vmm/` |
+| `vms/<id>/vmm/` | The VMM's account | Where the VMM makes its API socket and log at start; the node moves each into `vms/<id>` (Firecracker: before the guest runs; Cloud Hypervisor: when its boot or its restore answers) and removes `vmm/`. Each is checked once it is moved, where the VMM cannot change it any more: a socket, or a regular file with one link, of the VMM's account. Anything else is removed and the VM refused |
 | `vms/<id>/restore.memory-device` | user 0, readable by the VMM's group | Firecracker: a node of the memory device a restore maps |
 | `<delta directory>/capture/` | user 0, `0700`; the VMM's account while a capture's request runs | A capture's outputs. The directory is in the checkpoint's shard, so nothing a capture writes crosses filesystems; a checkpoint on another filesystem refuses the capture before the pause. **Cloud Hypervisor** (`config.json`, `state.json`, and `memory-ranges` where no layer is lent): the VMM makes each itself with `create_new`, so the node can neither make it first nor link one in, and each moves into the checkpoint by a rename. The node takes the directory back to user 0 before it moves anything; a file moves only where it is regular, has one link and is the VMM account's, else the capture fails; each moved file becomes user 0's, and anything else is removed. **Firecracker** (the state file, and the memory file where no layer is lent): the node makes each empty in the checkpoint, gives it to the VMM's account and hard-links it in; the VMM opens each by that name and makes nothing there. When the request answers, the node takes the directory back to user 0, removes the links and gives each file back to user 0 |
 | `<delta directory>/restore.vmstate`, `restore.memory` | The checkpoint's, readable by `account_group` | Firecracker: the checkpoint's state file, and a memory image that is not layered, hard-linked in for `PUT /snapshot/load` (in the checkpoint's shard, so no link crosses filesystems) and removed when it answers |

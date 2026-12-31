@@ -46,7 +46,6 @@ unimplemented when a template names it.
 | Feature | Process | Kind | Probe | Without it |
 |---|---|---|---|---|
 | `kvm` | control | required | `/dev/kvm` opens; exactly one KVM module kind: `kvm_intel` or `kvm_amd`, or `kvm_pvm` | Refused |
-| `vhost_vsock` | control | required | `/dev/vhost-vsock` opens | Refused |
 | `vmm_accounts` | control | required | A VMM account can use the binary, the kernel, `/dev/kvm` and each node directory; `fs.protected_hardlinks` and `fs.protected_symlinks` are on | Refused |
 | `firecracker` / `cloud_hypervisor` | control | required | The binary's version, its snapshot state format, and (Cloud Hypervisor) every required feature of [vmm/cloud-hypervisor.md](cloud-hypervisor.md#shape); none is optional (`vmm.cloud_hv.burst_restores_at` 0 turns the read advice's use off) | Refused |
 | `firecracker_tap_queue` | control | required | A VM starts with an inherited TAP | Refused |

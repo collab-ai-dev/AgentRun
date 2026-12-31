@@ -41,3 +41,5 @@
 0041-block-refuse-to-restore-a-writable-drive-that-cannot.patch
 0042-vmm-memory-that-a-guest-gives-back-leaves-the-host.patch
 0043-tests-the-holes-of-a-restored-memory-take-no-huge-pa.patch
+0044-vmm-vsock-each-connection-takes-one-descriptor-and-i.patch
+0045-tests-a-snapshot-leaves-the-vsock-connections-of-its.patch

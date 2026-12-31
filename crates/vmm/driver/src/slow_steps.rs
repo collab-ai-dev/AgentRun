@@ -12,8 +12,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use agentrun_metrics::{Collection, Counter, LabelSet};
-use agentrun_vmm_driver::spawn::SpawnDiagnostics;
 use parking_lot::{Condvar, Mutex};
+
+use crate::spawn::SpawnDiagnostics;
 
 /// How long a step runs before it is late.
 pub const LATE_AFTER: Duration = Duration::from_millis(500);
@@ -48,22 +49,22 @@ pub struct SlowStepLabels {
     pub result: StepRead,
 }
 
-/// The Firecracker driver's families; the node registers [`METRICS`] in its registry.
+/// The families of the watch; the node registers [`METRICS`] in its registry.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_vmm_")]
-pub struct FirecrackerMetrics {
+pub struct SlowStepMetrics {
     /// Restore steps still running 500 ms after they began, by step and whether they were read.
     pub slow_restore_steps_total: Counter<SlowStepLabels, { SlowStepLabels::CARDINALITY }>,
 }
 
-impl std::fmt::Debug for FirecrackerMetrics {
+impl std::fmt::Debug for SlowStepMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FirecrackerMetrics").finish_non_exhaustive()
+        f.debug_struct("SlowStepMetrics").finish_non_exhaustive()
     }
 }
 
-/// The driver's metrics.
-pub static METRICS: FirecrackerMetrics = FirecrackerMetrics::new();
+/// The metrics of this process's driver.
+pub static METRICS: SlowStepMetrics = SlowStepMetrics::new();
 
 /// What a late step's read names.
 #[derive(Clone, Debug)]
@@ -139,7 +140,7 @@ impl SlowSteps {
         if !steps.thread {
             let weak = Arc::downgrade(&self.inner);
             steps.thread = std::thread::Builder::new()
-                .name("fc-slow-steps".into())
+                .name("vmm-slow-steps".into())
                 .spawn(move || run(&weak))
                 .is_ok();
         }

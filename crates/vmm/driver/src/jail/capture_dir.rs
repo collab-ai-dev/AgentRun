@@ -19,7 +19,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The directory's name in a delta directory.
@@ -66,6 +66,40 @@ pub fn take_back(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
     }
 }
 
+/// What a VMM was to make under a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Made {
+    /// A regular file with no other name.
+    File,
+    /// A socket.
+    Socket,
+}
+
+/// Refuses `path`, which only the node can change now, unless it is what the VMM of user
+/// `made_by` was to make there.
+pub(super) fn check_made(path: &Path, made: Made, made_by: u32) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    let kind = meta.file_type();
+    let as_asked = match made {
+        // Another name of a file would stay the VMM's to write to.
+        Made::File => kind.is_file() && meta.nlink() == 1,
+        Made::Socket => kind.is_socket(),
+    };
+    if as_asked && meta.uid() == made_by {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is not the {made:?} the VMM of user {made_by} was to make (a {kind:?} of user {} \
+             with {} links)",
+            path.display(),
+            meta.uid(),
+            meta.nlink()
+        ),
+    ))
+}
+
 /// Moves each of `names`, which the VMM of user `made_by` made in `dir` (taken back first), into
 /// `into`, which only the node writes, and checks it there: the rename moves the entry the VMM
 /// left, never what a link of it names, and once moved the VMM cannot replace it. A file that
@@ -96,20 +130,7 @@ pub fn take(
                 )
             })?;
             moved.push(to.clone());
-            let meta = fs::symlink_metadata(&to)?;
-            if !meta.file_type().is_file() || meta.nlink() != 1 || meta.uid() != made_by {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{} is not a file the VMM of user {made_by} made (a {:?} of user {} with \
-                         {} links)",
-                        to.display(),
-                        meta.file_type(),
-                        meta.uid(),
-                        meta.nlink()
-                    ),
-                ));
-            }
+            check_made(&to, Made::File, made_by)?;
             if give_back {
                 std::os::unix::fs::chown(&to, Some(0), Some(0))?;
             }

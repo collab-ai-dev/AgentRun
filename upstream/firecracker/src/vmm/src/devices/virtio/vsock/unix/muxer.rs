@@ -50,6 +50,8 @@ use crate::devices::virtio::vsock::packet::{VsockPacketRx, VsockPacketTx};
 use crate::logger::{IncMetric, debug, error, info, warn};
 use crate::vstate::memory::GuestMemoryMmap;
 
+mod dials;
+
 const HOST_PORT_RANGE_START: u32 = 1 << 30;
 const HOST_PORT_RANGE_END: u32 = 1 << 31;
 
@@ -82,6 +84,8 @@ enum EpollListener {
     /// A listener interested in reading host `connect <port>` commands from a freshly
     /// connected host socket.
     LocalStream(UnixStream),
+    /// The timer after which a host socket that could not accept is watched again.
+    AcceptTimer,
 }
 
 /// The vsock connection multiplexer.
@@ -107,6 +111,8 @@ pub struct VsockMuxer {
     pub(crate) host_sock_path: String,
     /// What the muxer wants of the VMM's event loop, which watches each of its descriptors.
     epoll: LoopInterest,
+    /// The host's streams that have named no port yet, and what a failed accept waits for.
+    dials: dials::Dials,
     /// A hash set used to keep track of used host-side (local) ports, in order to assign local
     /// ports to host-initiated connections.
     local_port_set: HashSet<u32>,
@@ -289,7 +295,7 @@ impl VsockEpollListener for VsockMuxer {
 
     /// Notify the muxer about a pending event having occurred under its nested epoll FD.
     fn notify(&mut self, _: EventSet) {
-        let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
+        let mut epoll_events = [EpollEvent::new(EventSet::empty(), 0); 32];
         match self.epoll.wait(0, epoll_events.as_mut_slice()) {
             Ok(ev_cnt) => {
                 for ev in &epoll_events[0..ev_cnt] {
@@ -312,6 +318,7 @@ impl VsockEpollListener for VsockMuxer {
 
 impl VsockBackend for VsockMuxer {
     fn activate(&mut self) -> Result<(), VsockError> {
+        self.watch_accept_timer();
         // Listen on the host-initiated socket, for incoming connections.
         self.add_listener(self.host_sock.as_raw_fd(), EpollListener::HostSock)
             .map_err(VsockError::VsockUdsBackend)
@@ -326,8 +333,9 @@ impl VsockBackend for VsockMuxer {
 
         let fds: Vec<RawFd> = self.listener_map.keys().copied().collect();
         for fd in fds {
-            self.remove_listener(fd);
+            self.retire_listener(fd);
         }
+        self.dials.reset();
 
         self.rxq = MuxerRxQ::new();
         self.killq = MuxerKillQ::new();
@@ -337,6 +345,18 @@ impl VsockBackend for VsockMuxer {
 
     fn loop_interest(&mut self) -> Option<&mut LoopInterest> {
         Some(&mut self.epoll)
+    }
+
+    fn give_up(&mut self, fd: RawFd) {
+        self.end_unwatched(fd);
+    }
+
+    fn closed(&mut self) {
+        self.accept_again();
+    }
+
+    fn sweep(&mut self) -> bool {
+        self.end_expired()
     }
 }
 
@@ -354,6 +374,7 @@ impl VsockMuxer {
             host_sock,
             host_sock_path,
             epoll: LoopInterest::new().map_err(VsockUnixBackendError::EpollFdCreate)?,
+            dials: dials::Dials::new(),
             rxq: MuxerRxQ::new(),
             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
@@ -392,61 +413,13 @@ impl VsockMuxer {
             }
 
             // A new host-initiated connection is ready to be accepted.
-            Some(EpollListener::HostSock) => {
-                if self.conn_map.len() == defs::MAX_CONNECTIONS {
-                    // If we're already maxed-out on connections, we'll just accept and
-                    // immediately discard this potentially new one.
-                    warn!("vsock: connection limit reached; refusing new host connection");
-                    self.host_sock.accept().map(|_| 0).unwrap_or(0);
-                    return;
-                }
-                self.host_sock
-                    .accept()
-                    .map_err(VsockUnixBackendError::UnixAccept)
-                    .and_then(|(stream, _)| {
-                        stream
-                            .set_nonblocking(true)
-                            .map(|_| stream)
-                            .map_err(VsockUnixBackendError::UnixAccept)
-                    })
-                    .and_then(|stream| {
-                        // Before forwarding this connection to a listening AF_VSOCK socket on
-                        // the guest side, we need to know the destination port. We'll read
-                        // that port from a "connect" command received on this socket, so the
-                        // next step is to ask to be notified the moment we can read from it.
-                        self.add_listener(stream.as_raw_fd(), EpollListener::LocalStream(stream))
-                    })
-                    .unwrap_or_else(|err| {
-                        warn!("vsock: unable to accept local connection: {:?}", err);
-                    });
-            }
+            Some(EpollListener::HostSock) => self.accept_dial(),
+
+            Some(EpollListener::AcceptTimer) => self.accept_timer_fired(),
 
             // Data is ready to be read from a host-initiated connection. That would be the
             // "connect" command that we're expecting.
-            Some(EpollListener::LocalStream(_)) => {
-                if let Some(EpollListener::LocalStream(mut stream)) = self.remove_listener(fd) {
-                    Self::read_local_stream_port(&mut stream)
-                        .map(|peer_port| (self.allocate_local_port(), peer_port))
-                        .and_then(|(local_port, peer_port)| {
-                            self.add_connection(
-                                ConnMapKey {
-                                    local_port,
-                                    peer_port,
-                                },
-                                MuxerConnection::new_local_init(
-                                    stream,
-                                    uapi::VSOCK_HOST_CID,
-                                    self.cid,
-                                    local_port,
-                                    peer_port,
-                                ),
-                            )
-                        })
-                        .unwrap_or_else(|err| {
-                            info!("vsock: error adding local-init connection: {:?}", err);
-                        })
-                }
-            }
+            Some(EpollListener::LocalStream(_)) => self.read_dial(fd),
 
             _ => {
                 info!(
@@ -459,7 +432,7 @@ impl VsockMuxer {
     }
 
     /// Parse a host "connect" command, and extract the destination vsock port.
-    fn read_local_stream_port(stream: &mut UnixStream) -> Result<u32, VsockUnixBackendError> {
+    fn read_local_stream_port(stream: &mut impl Read) -> Result<u32, VsockUnixBackendError> {
         let mut buf = [0u8; 32];
 
         // This is the minimum number of bytes that we should be able to read, when parsing a
@@ -525,6 +498,7 @@ impl VsockMuxer {
                 "vsock: muxer connection limit reached ({})",
                 defs::MAX_CONNECTIONS
             );
+            self.epoll.retire(conn);
             return Err(VsockUnixBackendError::TooManyConnections);
         }
 
@@ -551,6 +525,7 @@ impl VsockMuxer {
     fn remove_connection(&mut self, key: ConnMapKey) {
         if let Some(conn) = self.conn_map.remove(&key) {
             self.remove_listener(conn.as_raw_fd());
+            self.epoll.retire(conn);
             METRICS.conns_removed.inc();
         }
         self.free_local_port(key.local_port);
@@ -587,6 +562,7 @@ impl VsockMuxer {
             EpollListener::Connection { evset, .. } => evset,
             EpollListener::LocalStream(_) => EventSet::IN,
             EpollListener::HostSock => EventSet::IN,
+            EpollListener::AcceptTimer => EventSet::IN,
         };
 
         self.epoll

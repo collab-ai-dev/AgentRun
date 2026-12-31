@@ -29,6 +29,7 @@ use vmm_sys_util::epoll::EventSet;
 
 pub use self::defs::VSOCK_DEV_ID;
 pub use self::device::Vsock;
+pub(crate) use self::event_loop::turn_is_owed;
 use self::packet::{VsockPacketRx, VsockPacketTx};
 pub use self::unix::{VsockUnixBackend, VsockUnixBackendError};
 use super::iov_deque::IovDequeError;
@@ -203,5 +204,16 @@ pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
     /// for a backend that owns an epoll.
     fn loop_interest(&mut self) -> Option<&mut unix::LoopInterest> {
         None
+    }
+
+    /// The loop does not watch the descriptor `fd`: what it belongs to ends.
+    fn give_up(&mut self, _fd: std::os::fd::RawFd) {}
+
+    /// Descriptors the backend was done with are closed.
+    fn closed(&mut self) {}
+
+    /// Ends what is past its time, and answers whether the guest is to hear of it.
+    fn sweep(&mut self) -> bool {
+        false
     }
 }

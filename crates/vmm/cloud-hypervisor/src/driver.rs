@@ -133,6 +133,8 @@ pub(crate) struct Inner {
     pub(crate) taken: Mutex<Vec<Taken>>,
     /// What the node's start-up proofs proved: the settings' until they answer.
     pub(crate) proofs: RwLock<agentrun_vmm_ir::HostProofs>,
+    /// The restores' loads, told of where one runs late.
+    pub(crate) slow: agentrun_vmm_driver::slow_steps::SlowSteps,
 }
 
 /// The Cloud Hypervisor driver.
@@ -206,6 +208,7 @@ impl CloudHypervisorDriver {
         Ok(CloudHypervisorDriver {
             inner: Arc::new(Inner {
                 proofs: RwLock::new(config.proofs),
+                slow: agentrun_vmm_driver::slow_steps::SlowSteps::new(),
                 advice: ReadAdvice::new(config.burst_restores_at, config.timeouts.control),
                 failures: agentrun_telemetry::FailureTracker::new(
                     "the VMM stock's refill",
@@ -903,16 +906,18 @@ impl Inner {
     /// Moves the sockets and the log the VMM made in `vmm/` into the run directory and removes
     /// `vmm/`; the API client follows its socket.
     pub(crate) fn take_sockets(&self, taken: &mut Taken, desktop: bool) -> Result<()> {
-        let mut names = vec![API_SOCKET, VSOCK_SOCKET];
-        if taken.run_dir.vmm_dir().join(VMM_LOG_FILE).exists() {
-            names.push(VMM_LOG_FILE);
-        }
+        let mut sockets = vec![API_SOCKET, VSOCK_SOCKET];
         if desktop {
-            names.extend(POINTERS.map(|pointer| pointer.socket));
+            sockets.extend(POINTERS.map(|pointer| pointer.socket));
         }
-        taken.run_dir.take_vmm_files(&names).map_err(|error| {
-            DriverError::io("the VMM's sockets", Disposition::NotApplied, error)
-        })?;
+        let log = taken.run_dir.vmm_dir().join(VMM_LOG_FILE).exists();
+        let files: &[&str] = if log { &[VMM_LOG_FILE] } else { &[] };
+        taken
+            .run_dir
+            .take_vmm_files(&sockets, files)
+            .map_err(|error| {
+                DriverError::io("the VMM's sockets", Disposition::NotApplied, error)
+            })?;
         taken.api.moved(taken.run_dir.api_socket());
         Ok(())
     }

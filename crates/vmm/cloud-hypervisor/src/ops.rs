@@ -17,7 +17,9 @@ use agentrun_error::{BoxError, Disposition};
 use agentrun_vmm_driver::device_burst::device_numbers;
 use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_share;
+use agentrun_vmm_driver::slow_steps::{Step, StepSubject};
 use agentrun_vmm_driver::timeouts::RESIZE_POLL;
+use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, DriverError, MemoryForm,
     MemorySource, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
@@ -651,12 +653,22 @@ impl Inner {
                 let deadline =
                     Instant::now() + self.config.timeouts.snapshot(description.memory_bytes());
                 laps.lap(StartStep::Stage);
+                let late = self.slow.watch(
+                    Step::SnapshotLoad,
+                    StepSubject {
+                        backend_id: taken.backend_id.to_string(),
+                        pid: taken.spawned.process.pid(),
+                        leaf: self.leaf(taken.backend_id).path().to_path_buf(),
+                        log: taken.run_dir.vmm_dir().join(VMM_LOG_FILE),
+                    },
+                );
                 let loaded = taken.api.put(
                     endpoint::RESTORE,
                     &restore.body(),
                     &restore.descriptors(),
                     deadline,
                 );
+                drop(late);
                 laps.lap(StartStep::Load);
                 loaded.map_err(|error| error.into_driver("vm.restore", Disposition::NotApplied))?;
                 Ok(advised)

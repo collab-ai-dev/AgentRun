@@ -13,7 +13,8 @@
 //! - [`exits`]: the one thread that sees every VMM's exit; [`unfinished`] what a spawn that fails
 //!   gives back.
 //! - [`advice`]: the VMMs of a burst that are told to read normally again once it is over.
-//! - [`steps`]: the timed steps of a start inside a driver.
+//! - [`steps`]: the timed steps of a start inside a driver; [`slow_steps`] the watch of those of a
+//!   restore that run late.
 //! - [`data_runs`]: the cache of a base file's data runs, which a restore names to its VMM.
 //! - [`jail`]: the account, ruleset, descriptors, run directory, cgroup leaf, priority and
 //!   seccomp changes that confine one VMM.
@@ -42,6 +43,7 @@ pub mod pool_metrics;
 pub mod proofs;
 pub mod read_ahead;
 pub mod slot_source;
+pub mod slow_steps;
 pub mod spawn;
 pub mod steps;
 pub mod stock;

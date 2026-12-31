@@ -335,7 +335,7 @@ fn end<S>(keeper: &impl StockKeeper<S>, units: Vec<S>) {
 }
 
 /// What a panic said.
-pub(crate) fn text_of(panic: &(dyn Any + Send)) -> &str {
+pub fn text_of(panic: &(dyn Any + Send)) -> &str {
     let text = panic.downcast_ref::<&'static str>().copied();
     text.or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("no text")

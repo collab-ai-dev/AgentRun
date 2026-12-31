@@ -3,19 +3,20 @@
 //! | Path | Owner | Holds |
 //! |---|---|---|
 //! | `vms/<id>/` | user 0, `0711` | The VM's sockets (moved there by the node), `owner.json`, drive symlinks, device nodes, `vmm.log` |
-//! | `vms/<id>/vmm/` | The VMM's account | Where the VMM makes its API socket and log at start; the node moves each into `vms/<id>` before the guest runs, checks it, and removes `vmm/` |
+//! | `vms/<id>/vmm/` | The VMM's account | Where the VMM makes its API socket and log at start; the node moves each into `vms/<id>`, checks it there, and removes `vmm/` |
 //!
 //! A capture's outputs and a restore's staged checkpoint are reached in the VM's delta directory,
 //! on the checkpoint's filesystem, never here: the run directory is on the system directory's.
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use agentrun_identity::BackendId;
 use agentrun_vmm_ir::OWNER_MANIFEST_FILE;
 
+use super::capture_dir::{Made, check_made};
 use crate::pool::POOL_MARKER_FILE;
 use crate::vmm_log::VMM_LOG_FILE;
 
@@ -115,29 +116,33 @@ impl RunDir {
         Ok(())
     }
 
-    /// Moves each file the VMM made in `vmm/` into the run directory before the guest runs,
-    /// checking that each is a socket or a regular file and no link, then removes `vmm/`. A
-    /// socket's `<name>.lock`, which a VMM that locks its socket's path keeps beside it, moves
-    /// with it.
-    pub fn take_vmm_files(&self, names: &[&str]) -> io::Result<()> {
+    /// Moves the sockets and the files the VMM made in `vmm/` into the run directory, then removes
+    /// `vmm/`, which holds nothing else. A socket's `<name>.lock`, which a VMM that locks its
+    /// socket's path keeps beside it, moves with it.
+    ///
+    /// Each is checked once it is moved: `vmm/` is the VMM's, which can put another in its place
+    /// until then. One that is not of its kind, has another name or is another account's is
+    /// removed, and the VM refused.
+    pub fn take_vmm_files(&self, sockets: &[&str], files: &[&str]) -> io::Result<()> {
         let vmm = self.vmm_dir();
-        let take = |name: &str| -> io::Result<()> {
-            let from = vmm.join(name);
-            let kind = fs::symlink_metadata(&from)?.file_type();
-            if !(kind.is_socket() || kind.is_file()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} is neither a socket nor a file", from.display()),
-                ));
-            }
-            fs::rename(&from, self.path.join(name))
+        // The node gave the directory to the VMM's account, and holds it in one of its own.
+        let made_by = fs::symlink_metadata(&vmm)?.uid();
+        let take = |name: &str, made: Made| -> io::Result<()> {
+            let to = self.path.join(name);
+            fs::rename(vmm.join(name), &to)?;
+            check_made(&to, made, made_by).inspect_err(|_| {
+                let _ = fs::remove_file(&to);
+            })
         };
-        for name in names {
-            take(name)?;
+        for name in sockets {
+            take(name, Made::Socket)?;
             let lock = format!("{name}.lock");
             if fs::symlink_metadata(vmm.join(&lock)).is_ok() {
-                take(&lock)?;
+                take(&lock, Made::File)?;
             }
+        }
+        for name in files {
+            take(name, Made::File)?;
         }
         fs::remove_dir(&vmm)
     }

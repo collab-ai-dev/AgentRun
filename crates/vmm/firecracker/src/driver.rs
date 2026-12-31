@@ -39,6 +39,7 @@ use agentrun_vmm_driver::jail::cgroup::owed_share;
 use agentrun_vmm_driver::jail::device_nodes::{alias_as_node, served_aliases};
 use agentrun_vmm_driver::jail::priority::Priority;
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, VMS_DIR, VSOCK_SOCKET};
+use agentrun_vmm_driver::slow_steps::{SlowSteps, Step, StepSubject};
 use agentrun_vmm_driver::unfinished::remove_own_dir;
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
@@ -66,14 +67,13 @@ use crate::plan::{
 };
 use crate::process::{LaunchRequest, Launched, VmmHost, VmmProcess};
 use crate::rounds::{LentSet, Rounds, read_journal};
-use crate::slow_steps::{SlowSteps, Step, StepSubject};
 use crate::vm::{FirecrackerVm, Phase, VmInner, VmState};
 
 /// The owner manifest schema the Firecracker driver writes.
 pub const OWNER_MANIFEST_VERSION: u32 = 1;
-/// The files the VMM makes in `vmm/` that the node moves into the run directory before the guest
-/// runs.
-pub const MOVED_FILES: [&str; 3] = [API_SOCKET, VMM_LOG_FILE, VSOCK_SOCKET];
+/// The sockets the VMM makes in `vmm/` that the node moves, with its log, into the run directory
+/// before the guest runs.
+pub const MOVED_SOCKETS: [&str; 2] = [API_SOCKET, VSOCK_SOCKET];
 
 /// The Firecracker driver.
 #[derive(Debug)]
@@ -594,7 +594,7 @@ impl FirecrackerDriver {
     fn take_vmm_files(&self, inner: &VmInner) -> std::result::Result<(), FirecrackerError> {
         inner
             .run_dir
-            .take_vmm_files(&MOVED_FILES)
+            .take_vmm_files(&MOVED_SOCKETS, &[VMM_LOG_FILE])
             .map_err(|error| {
                 FirecrackerError::host("move the VMM's files into its run directory", error)
             })?;

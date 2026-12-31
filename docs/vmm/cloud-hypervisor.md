@@ -365,6 +365,18 @@ page that cannot be split stays whole, and shared memory still has its file punc
 leaves the pages whole; the node passes it where `machine.given_back_huge_pages` is set. No feature names it: nothing but the
 time at which the memory leaves depends on it.
 
+## Vsock resets that are owed
+
+**Problem.** The device tells a restored guest of each connection of its snapshot by a reset. Upstream puts the resets into a queue of 256
+packets and drops the rest without a word, so a guest with more connections kept the others open for ever.
+
+| Item | Specification |
+|---|---|
+| Behavior | What is owed stands beside the queue, and the queue is filled again from it as the guest takes packets |
+| State | None: no interface, no saved state and no feature string changes |
+| Seccomp | None |
+| Proof | The unit test of the patch restores a device with more connections than its queue holds |
+
 ## Build settings
 
 The binary is built without the time-zone database features of its time library, so a VMM reads no

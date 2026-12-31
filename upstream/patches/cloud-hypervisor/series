@@ -45,3 +45,4 @@
 0044-tests-the-holes-of-a-restored-memory-take-no-huge-pa.patch
 0045-virtio-devices-input-name-the-finger-take-only-a-fre.patch
 0046-vmm-name-the-queue-and-vsock-changes-in-the-feature-.patch
+0047-virtio-devices-vsock-keep-the-resets-that-the-RX-que.patch

@@ -130,6 +130,15 @@ fn a_disagreement_refuses_the_rewrite() {
     let mut engine = saved();
     engine["disks"][1]["image_type"] = json!("Raw");
     assert!(rewrite().apply(&mut engine).is_err());
+    // A guest that nobody can reach.
+    for vsock in [None, Some(Value::Null)] {
+        let mut unreachable = saved();
+        let root = unreachable.as_object_mut().unwrap();
+        root.remove("vsock").unwrap();
+        root.extend(vsock.map(|vsock| ("vsock".to_string(), vsock)));
+        let refused = rewrite().apply(&mut unreachable).unwrap_err().to_string();
+        assert!(refused.contains("no vsock device"), "{refused}");
+    }
     let mut fewer = saved();
     fewer["disks"].as_array_mut().unwrap().pop();
     assert!(rewrite().apply(&mut fewer).is_err());

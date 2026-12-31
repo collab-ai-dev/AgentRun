@@ -53,7 +53,6 @@ pub(super) fn probe(prober: &HostProber, capability: C) -> ProbeOutcome {
     let context = &prober.context;
     match capability {
         C::Kvm => judge::judge_kvm(open_rw(Path::new("/dev/kvm")), &kvm_modules()),
-        C::VhostVsock => opens(Path::new("/dev/vhost-vsock")),
         C::VmmAccounts => vmm_accounts(prober),
         C::Firecracker => firecracker(prober),
         C::CloudHypervisor => {

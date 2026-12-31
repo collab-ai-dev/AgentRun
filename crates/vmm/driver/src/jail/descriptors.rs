@@ -32,11 +32,11 @@ pub const FIRST_SLOT_FD: i32 = 36;
 /// The slots reserved for each thread that can spawn at once.
 pub const SLOTS_PER_SPAWNING_THREAD: usize = 2;
 /// What a VMM's descriptor limit adds to `network.ingress.max_sandbox_connections`: devices,
-/// listeners and the node's own agent connections.
+/// listeners, the node's own agent connections and the streams that have named no port yet.
 pub const NOFILE_EXTRA: u64 = 1024;
 
 /// A VMM's `RLIMIT_NOFILE`, soft and hard: every owner-ingress session is one connection to the
-/// VMM's vsock socket. The limit is never inherited from the control process, whose limit would
+/// VMM's vsock socket, and one descriptor of the VMM. The limit is never inherited from the control process, whose limit would
 /// give every VMM a table of megabytes.
 pub fn nofile_limit(max_sandbox_connections: u64) -> u64 {
     max_sandbox_connections.saturating_add(NOFILE_EXTRA)

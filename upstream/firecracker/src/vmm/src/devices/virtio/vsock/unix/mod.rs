@@ -12,7 +12,9 @@ mod muxer;
 mod muxer_killq;
 mod muxer_rxq;
 
-pub use loop_interest::LoopInterest;
+pub use loop_interest::{LoopInterest, Poller};
+#[cfg(test)]
+pub(crate) use loop_interest::fake::FakeLoop;
 pub use muxer::VsockMuxer as VsockUnixBackend;
 
 use crate::devices::virtio::vsock::csm::VsockConnectionBackend;
