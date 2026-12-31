@@ -1,0 +1,113 @@
+From 113c2963963004ace34e37a72bf836b259e48e0a Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 31 Dec 2026 12:00:00 +0000
+Subject: [PATCH] binder: find the process to freeze in the caller's PID
+ namespace
+
+BINDER_FREEZE and BINDER_GET_FROZEN_INFO take a PID from a process and
+compare it with binder_proc->pid, which is of the initial PID namespace.
+An Android that runs in a PID namespace of its own, as its init needs,
+names its applications by the PIDs that it sees: the driver finds nobody,
+or somebody else. In the second case a system service is frozen, nothing
+thaws it, and Android's system server dies again and again. In the first
+case Android turns its freezer for background applications off, for it
+asks for its own system server at each start.
+
+Look the PID up once with find_get_task_by_vpid(), hold the task for the
+length of the call, and compare tasks: binder_proc->tsk is the leader of
+the thread group that opened the device, and is held as long as the
+binder_proc. A PID that names no process, or a thread that leads none, is
+-EINVAL as before. For a caller in the initial PID namespace nothing
+changes.
+
+CONFIG_ANDROID_BINDER_FREEZE_VPID has no prompt and is on with the driver:
+a node that reads the kernel's configuration sees by it that the kernel
+does this.
+
+Against Amazon Linux kernel6.18-6.18.48-109.150.amzn2023
+(fb0c2f9564186d5d5facfbaf8ea01286b52d76d5).
+
+Signed-off-by: AgentRun <agentrun@invalid>
+---
+ drivers/android/Kconfig  |  7 +++++++
+ drivers/android/binder.c | 14 +++++++++++---
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
+index e2e402c..061ebfe 100644
+--- a/drivers/android/Kconfig
++++ b/drivers/android/Kconfig
+@@ -39,6 +39,13 @@ config ANDROID_BINDERFS
+ 	  It can be used to dynamically allocate new binder IPC devices via
+ 	  ioctls.
+ 
++config ANDROID_BINDER_FREEZE_VPID
++	def_bool ANDROID_BINDER_IPC
++	help
++	  BINDER_FREEZE and BINDER_GET_FROZEN_INFO look their PID up in the PID
++	  namespace of the caller. This option has no prompt: whoever reads a
++	  kernel's configuration sees by it that the driver does so.
++
+ config ANDROID_BINDER_DEVICES
+ 	string "Android Binder devices"
+ 	depends on ANDROID_BINDER_IPC || ANDROID_BINDER_IPC_RUST
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 81f1d92..8b2b6b2 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -5740,6 +5740,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
+ static int binder_ioctl_get_freezer_info(
+ 				struct binder_frozen_status_info *info)
+ {
++	struct task_struct *target_tsk __free(put_task) = NULL;
+ 	struct binder_proc *target_proc;
+ 	bool found = false;
+ 	__u32 txns_pending;
+@@ -5747,9 +5748,12 @@ static int binder_ioctl_get_freezer_info(
+ 	info->sync_recv = 0;
+ 	info->async_recv = 0;
+ 
++	/* The caller's PID, in the caller's PID namespace. */
++	target_tsk = find_get_task_by_vpid(info->pid);
++
+ 	mutex_lock(&binder_procs_lock);
+ 	hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-		if (target_proc->pid == info->pid) {
++		if (target_proc->tsk == target_tsk) {
+ 			found = true;
+ 			binder_inner_proc_lock(target_proc);
+ 			txns_pending = binder_txns_pending_ilocked(target_proc);
+@@ -5893,6 +5897,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	}
+ 	case BINDER_FREEZE: {
+ 		struct binder_freeze_info info;
++		struct task_struct *target_tsk __free(put_task) = NULL;
+ 		struct binder_proc **target_procs = NULL, *target_proc;
+ 		int target_procs_count = 0, i = 0;
+ 
+@@ -5903,9 +5908,12 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 			goto err;
+ 		}
+ 
++		/* The caller's PID, in the caller's PID namespace. */
++		target_tsk = find_get_task_by_vpid(info.pid);
++
+ 		mutex_lock(&binder_procs_lock);
+ 		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-			if (target_proc->pid == info.pid)
++			if (target_proc->tsk == target_tsk)
+ 				target_procs_count++;
+ 		}
+ 
+@@ -5926,7 +5934,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		}
+ 
+ 		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-			if (target_proc->pid != info.pid)
++			if (target_proc->tsk != target_tsk)
+ 				continue;
+ 
+ 			binder_inner_proc_lock(target_proc);
+-- 
+2.53.0
+

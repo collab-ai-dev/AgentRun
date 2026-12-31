@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use agentrun_error::ErrorExt as _;
 use agentrun_vmm_ir::GuestOs;
 
 use super::*;
@@ -23,7 +24,8 @@ fn exited(exit_code: i64, stderr: &str) -> CommandEnd {
 /// The keys of the checks the node ran, each a check of a whole window or of what is left of it.
 fn checks(node: &FakeNode) -> Vec<String> {
     let script = node.guest.script.lock();
-    let checks = (script.execs.iter()).filter(|(_, _, exec)| exec.argv[0] == AGENT_PATH);
+    let checks = (script.execs.iter())
+        .filter(|(_, _, exec)| exec.argv[0] == AGENT_PATH && exec.argv[1] != "--android-serving");
     checks
         .map(|(_, key, exec)| {
             assert_eq!(exec.argv[1..3], ["--android-ready", "--for-ms"]);
@@ -148,6 +150,63 @@ fn a_guest_that_holds_a_booted_android_is_not_waited_for() {
     };
     assert!(engine.fork(id, fork).unwrap().failure.is_none());
     assert_eq!(checks(&node).len(), 2);
+}
+
+#[test]
+fn a_startup_build_looks_at_android_once_more_after_its_wait_and_before_its_trim() {
+    let node = node_of(GuestOs::Android);
+    let size = agentrun_domain::Size::new(1, 512).unwrap();
+    node.engine().build_startup(TEMPLATE, size).unwrap();
+    let script = node.guest.script.lock();
+    let looks = |argv: &[String]| argv == [AGENT_PATH, "--android-serving"];
+    let (last, before) = script.commands.split_last().unwrap();
+    assert!(looks(&last.1), "the last command before the trim: {last:?}");
+    assert!(!before.iter().any(|(_, argv)| looks(argv)), "one look");
+    assert!(!script.reclaims.is_empty(), "the trim followed");
+}
+
+#[test]
+fn an_android_that_lost_a_service_after_its_boot_is_not_captured() {
+    let size = agentrun_domain::Size::new(1, 512).unwrap();
+    for (end, told) in [
+        (
+            exited(1, "the service SurfaceFlinger is not registered\n"),
+            "exit code 1: the service SurfaceFlinger is not registered",
+        ),
+        (exited(2, ""), "exit code 2"),
+        (CommandEnd::TimedOut, "longer than 15 s"),
+        (
+            CommandEnd::Refused {
+                reason: "no such mode".to_owned(),
+            },
+            "refused the look for Android's services: no such mode",
+        ),
+        (
+            CommandEnd::Unseen {
+                reason: "the stream closed".to_owned(),
+            },
+            "was not seen: the stream closed",
+        ),
+    ] {
+        let node = node_of(GuestOs::Android);
+        node.guest.script.lock().android_looks = [end].into();
+        let engine = node.engine();
+        let error = engine.build_startup(TEMPLATE, size).unwrap_err();
+        assert!(
+            matches!(error, EngineError::BuildSpoiled { .. }),
+            "{error:?}"
+        );
+        assert!(error.is_retryable());
+        let detail = error.public_detail().unwrap();
+        assert!(detail.contains(told), "{detail}");
+        // No create finds anything of it, and its guest is gone.
+        assert!(engine.startup_artifact(TEMPLATE).is_err());
+        assert!(node.guest.script.lock().reclaims.is_empty());
+        assert!(node.host.live().is_empty());
+        // The next build boots another guest.
+        engine.build_startup(TEMPLATE, size).unwrap();
+        assert!(engine.startup_artifact(TEMPLATE).is_ok());
+    }
 }
 
 #[test]

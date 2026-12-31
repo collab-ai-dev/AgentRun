@@ -611,7 +611,8 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
         I::BackingFailed => (C::HostFault, N::BackingFailed),
         I::StoreFailed => (C::HostFault, N::StoreFailed),
         I::BudgetExhausted => (C::HostFault, N::BudgetExhausted),
-        I::GuestNotReady | I::WarmNotReady => (C::GuestFault, N::GuestNotReady),
+        // No placed create meets a startup build's own end.
+        I::GuestNotReady | I::WarmNotReady | I::BuildSpoiled => (C::GuestFault, N::GuestNotReady),
         I::StartFailed => (C::GuestFault, N::StartFailed),
         I::Ambiguous | I::ArchiveInFlight | I::ArchiveSettling => (C::Ambiguous, N::Ambiguous),
         I::VmmFailed

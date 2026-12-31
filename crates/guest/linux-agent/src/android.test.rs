@@ -147,6 +147,7 @@ fn booted(link: LinkKind) -> Look {
         ipv6_restarted: false,
         solicited: false,
         default_route: false,
+        serving: true,
     }
 }
 
@@ -194,6 +195,56 @@ fn an_ipv4_guest_is_written_to_once_android_s_own_setup_is_over() {
 }
 
 #[test]
+fn an_android_that_says_booted_is_not_ready_without_its_services() {
+    for link in [LinkKind::None, LinkKind::Ipv4] {
+        let look = Look {
+            default_route: true,
+            serving: false,
+            ..booted(link)
+        };
+        assert_eq!(next_step(&look), Step::Again, "{link:?}");
+    }
+    assert!(is_registered("Service input: found\n", "input"));
+    // The tool exits with 0 for these too.
+    for answer in [
+        "Service input: not found\n",
+        "",
+        "Service activity: found\n",
+    ] {
+        assert!(!is_registered(answer, "input"), "{answer:?}");
+    }
+}
+
+#[test]
+fn an_android_reads_the_guest_s_properties_before_the_image_s() {
+    let image = b"ro.build.id=X\nservice.sf.prime_shader_cache=1\n";
+    let text = String::from_utf8(properties(image, Some("angle"))).unwrap();
+    // The image's line of the same name comes later, and wins.
+    assert_eq!(
+        text,
+        "service.sf.prime_shader_cache=0\nro.hardware.egl=angle\nro.build.id=X\n\
+         service.sf.prime_shader_cache=1\n"
+    );
+    // Where no driver is known, none is named.
+    assert_eq!(
+        properties(b"a=b\n", None),
+        b"service.sf.prime_shader_cache=0\na=b\n"
+    );
+}
+
+#[test]
+fn the_opengl_driver_is_the_one_that_the_image_s_script_takes() {
+    let named = |files: &[&str]| egl_driver(|path| files.contains(&path));
+    let angle = "/vendor/lib64/egl/libEGL_angle.so";
+    let swiftshader = "/vendor/lib64/egl/libEGL_swiftshader.so";
+    assert_eq!(named(&[swiftshader, angle]), Some("angle"));
+    let in_system = "/system/lib64/libEGL_angle.so";
+    assert_eq!(named(&[swiftshader, in_system]), Some("angle"));
+    assert_eq!(named(&[swiftshader]), Some("swiftshader"));
+    assert_eq!(named(&["/vendor/lib64/egl/libEGL_emulation.so"]), None);
+}
+
+#[test]
 fn an_ipv6_only_guest_asks_a_router_before_it_waits_for_the_route() {
     assert_eq!(LinkKind::of(network(V6).as_ref()), LinkKind::Ipv6Only);
     let look = booted(LinkKind::Ipv6Only);
@@ -204,6 +255,12 @@ fn an_ipv6_only_guest_asks_a_router_before_it_waits_for_the_route() {
         ..look
     };
     assert_eq!(next_step(&restarted), Step::Solicit);
+    // It asks as soon as it can: its services take no less time for that.
+    let unserved = |look: Look| Look {
+        serving: false,
+        ..look
+    };
+    assert_eq!(next_step(&unserved(restarted)), Step::Solicit);
     let solicited = Look {
         solicited: true,
         ..restarted
@@ -214,6 +271,7 @@ fn an_ipv6_only_guest_asks_a_router_before_it_waits_for_the_route() {
         ..solicited
     };
     assert_eq!(next_step(&routed), Step::End(Verdict::Ready));
+    assert_eq!(next_step(&unserved(routed)), Step::Again);
     // A route from before the question is not Android's answer to it.
     let early = Look {
         solicited: false,

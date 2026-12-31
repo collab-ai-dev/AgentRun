@@ -124,6 +124,7 @@ worker and nodes ([contracts/node-control.md](node-control.md), [contracts/place
 | `remote_unavailable`, `network_unavailable`, `backing_failed`, `store_failed`, `vmm_failed`, `budget_exhausted` | A host fault with a known outcome | A create: retried on another node, then `capacity_unavailable`; another operation: `capacity_unavailable` |
 | `start_failed` | The template's start command or its readiness probe failed, or a hook declared that its failure aborts the operation: the application's own failure, which another node would start no better | A guest fault: a create fails and is never retried; `invalid_request` (400, not retryable) |
 | `guest_not_ready` | The guest did not become ready | `sandbox_not_ready` |
+| `build_spoiled` | The guest of a startup build was ready and is no longer whole at its capture: nothing was captured, and the next build boots another guest | `capacity_unavailable` |
 | `cancelled` | The attempt was cancelled | `not_found` for a read of it |
 | `conflict` | The state does not accept the command | `lifecycle_conflict` |
 | `idempotency_conflict` | An operation ID replayed with another request digest | `idempotency_conflict` |
@@ -148,7 +149,7 @@ at least 1, on a retryable one. Its HTTP mapping:
 | Archived; a sandbox that resumes only when asked | `explicit_resume_required` | 409 | no |
 | An idempotency conflict | `idempotency_conflict` | 409 | no |
 | A capture that the mounts, disks or devices do not allow | `not_capturable` | 409 | where its reason is a busy holder |
-| Capacity, the warm ceiling, busy, a spent budget, a create's host fault | `capacity_unavailable` | 503 | yes |
+| Capacity, the warm ceiling, busy, a spent budget, a create's host fault, `build_spoiled` | `capacity_unavailable` | 503 | yes |
 | An admission cancelled, expired, fenced | `attempt_cancelled`, `attempt_expired`, `lifecycle_conflict` | 409 | no |
 | A fault, an artifact or remote process unavailable, an origin error other than integrity | `artifact_unavailable` | 503 | yes |
 | Recovering, a take in flight, the network unavailable, mounts not reconciled, an archive settling, a store refusing writes | `owner_unavailable` | 503 | yes |

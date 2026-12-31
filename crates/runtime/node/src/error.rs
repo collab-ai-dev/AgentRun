@@ -125,6 +125,15 @@ pub enum EngineError {
         location: Location,
     },
 
+    /// The guest of a startup build was whole when it was ready, and is not at its capture.
+    #[snafu(display("the guest of the startup build {sandbox} is not captured: {reason}"))]
+    BuildSpoiled {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("template {template} has no startup checkpoint on this node yet"))]
     SnapshotNotReady {
         template: String,
@@ -593,6 +602,7 @@ impl ErrorExt for EngineError {
                 return StatusCode::Public(PublicCode::OwnerUnavailable.answer());
             }
             EngineError::GuestNotReady { .. } => I::GuestNotReady,
+            EngineError::BuildSpoiled { .. } => I::BuildSpoiled,
             EngineError::StartFailed { .. }
             | EngineError::EnvdNotReady { .. }
             | EngineError::EnvdRefused { .. }
@@ -696,6 +706,10 @@ impl ErrorExt for EngineError {
             EngineError::EnvdNotReady { reason, .. } => {
                 Some(format!("the SDK daemon did not come up: {reason}"))
             }
+            EngineError::BuildSpoiled { reason, .. } => Some(format!(
+                "the build's guest was ready and is no longer whole, so nothing was captured: \
+                 {reason}; the next build boots another guest"
+            )),
             EngineError::SdkCommand { reason, .. } => Some(format!(
                 "the SDK could run no command in the template: {reason}"
             )),

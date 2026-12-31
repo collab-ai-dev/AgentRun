@@ -2088,6 +2088,8 @@ pub struct Script {
     pub program_ends: BTreeMap<String, crate::subsystems::CommandEnd>,
     /// How the agent's checks of Android end, in their order; each after them finds it ready.
     pub android_checks: VecDeque<crate::subsystems::CommandEnd>,
+    /// How the looks for Android's services before a capture end; each after them finds them.
+    pub android_looks: VecDeque<crate::subsystems::CommandEnd>,
     /// Every start of an SDK daemon: the sandbox, its key and the metadata document served.
     pub envd_launches: Vec<(SandboxId, String, String)>,
     /// Every initialization of an SDK daemon: the sandbox and its body.
@@ -2628,13 +2630,10 @@ impl GuestAgent for FakeGuest {
         _bound: Duration,
     ) -> Result<crate::subsystems::CommandEnd, GuestError> {
         let mut script = self.script.lock();
-        let checked = match exec
-            .argv
-            .get(1)
-            .is_some_and(|mode| mode == "--android-ready")
-        {
-            true => script.android_checks.pop_front(),
-            false => None,
+        let checked = match exec.argv.get(1).map(String::as_str) {
+            Some("--android-ready") => script.android_checks.pop_front(),
+            Some("--android-serving") => script.android_looks.pop_front(),
+            _ => None,
         };
         let end = checked.or_else(|| {
             (exec.argv.first())

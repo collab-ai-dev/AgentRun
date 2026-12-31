@@ -15,8 +15,9 @@ use crate::backend::BackendKind;
 const PVM_OPTIONS: [&str; 2] = ["CONFIG_PVM_GUEST=y", "CONFIG_X86_PIE=y"];
 
 /// The options an Android guest's kernel needs beside those of every guest.
-const ANDROID_OPTIONS: [&str; 3] = [
+const ANDROID_OPTIONS: [&str; 4] = [
     "CONFIG_ANDROID_BINDERFS=y",
+    "CONFIG_ANDROID_BINDER_FREEZE_VPID=y",
     "CONFIG_MEMFD_ASHMEM_COMPAT=y",
     "CONFIG_BLK_DEV_WRITE_MOUNTED=y",
 ];

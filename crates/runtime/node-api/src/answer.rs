@@ -108,6 +108,8 @@ fn internal_row(
             }
         }
         I::GuestNotReady => (W::OperationOutcomeAmbiguous, 503, true),
+        // Nothing was captured, and the next build boots another guest.
+        I::BuildSpoiled => (W::CapacityUnavailable, 503, true),
         I::Ambiguous => {
             if create {
                 (W::CreateOutcomeAmbiguous, 500, false)

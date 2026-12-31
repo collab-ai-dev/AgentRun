@@ -3,15 +3,21 @@
 //! - `--android-init` runs Android's `/init` as PID 1 of new mount, UTS, IPC, cgroup and PID
 //!   namespaces, with the guest's cgroup2 mount out of its view, under the fixed arguments and the
 //!   guest's IPv4 resolver, and records it in `/run/agentrun-agent/android-init.pid`: its PID and
-//!   when it started. The agent's collector clears the record when it ends.
+//!   when it started. The agent's collector clears the record when it ends. A copy of the image's
+//!   `/system/build.prop` lies over the file there, with what a guest needs before the image's own
+//!   lines ([`properties`]).
 //! - `--android-exec -- PROGRAM [ARG...]` runs a program in those namespaces with the environment
 //!   Android's init gives its services: its own, then the exports of `/init.environ.rc` and of
 //!   `/data/system/environ/classpath`.
 //! - `--android-ready [--for-ms N]` looks every 250 ms (10 s by default) whether Android has
-//!   booted: it reports `sys.boot_completed=1` and, with a network, its table for the link holds a
-//!   default route. It then gives back, once, what Android's network setup took. It exits 0 ready,
-//!   1 not ready yet, 2 when Android's init has not been running for a 5 s grace, 3 when the check
-//!   failed, with its reason on standard error.
+//!   booted: it reports `sys.boot_completed=1`, its services are registered ([`SERVICES`]) and,
+//!   with a network, its table for the link holds a default route. It then gives back, once, what
+//!   Android's network setup took. It exits 0 ready, 1 not ready yet, 2 when Android's init has not
+//!   been running for a 5 s grace, 3 when the check failed, with its reason on standard error.
+//! - `--android-serving` looks once whether an Android that has booted still has its services: its
+//!   property says "booted" also while its system server is gone. It exits 0 when they are there, 1
+//!   when one is missing, 2 when Android's init is not running, 3 when the look failed, and names
+//!   what is missing on standard error.
 //!
 //! Android sets an IPv4 network up by itself, from the link's address. Without IPv4 it takes its
 //! resolver only from a router's advertisement, which the node sends to a guest that asks: the
@@ -40,6 +46,23 @@ pub const INIT_PATH: &str = "/system/bin:/system/xbin";
 pub const GETPROP: &str = "/system/bin/getprop";
 /// Android's route tool.
 pub const IP: &str = "/system/bin/ip";
+/// Android's tool for its registered services.
+pub const SERVICE: &str = "/system/bin/service";
+/// The services without which nothing of Android can be used: its composer, its input and what
+/// starts applications. `sys.boot_completed` stays set when they are gone.
+pub const SERVICES: [&str; 3] = ["SurfaceFlinger", "input", "activity"];
+/// The first property file that Android's init loads.
+pub const BUILD_PROP: &str = "/system/build.prop";
+/// The copy of it that a guest's Android reads.
+pub const PROPERTIES: &str = "/run/agentrun-agent/android-build.prop";
+/// Where an image keeps its OpenGL drivers.
+const EGL_DIRECTORIES: [&str; 2] = ["/vendor/lib64/egl", "/system/lib64"];
+/// The OpenGL drivers of a guest without a graphics processor and the library of each, in the order
+/// in which the image's own script takes them.
+const EGL_DRIVERS: [(&str, &str); 2] = [
+    ("angle", "libEGL_angle.so"),
+    ("swiftshader", "libEGL_swiftshader.so"),
+];
 
 /// The fixed arguments of Android's init.
 pub const FIXED_ARGUMENTS: [&str; 9] = [
@@ -83,6 +106,42 @@ pub fn init_arguments(network: Option<&NetworkArguments>) -> Vec<String> {
         args.push(format!("androidboot.redroid_net_dns1={resolver}"));
     }
     args
+}
+
+/// The OpenGL driver that the image's own script would name, of the files that `exists` finds: none
+/// where the image has neither.
+pub fn egl_driver(exists: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let holds = |library: &str| {
+        EGL_DIRECTORIES
+            .iter()
+            .any(|directory| exists(&format!("{directory}/{library}")))
+    };
+    EGL_DRIVERS
+        .iter()
+        .find(|(_, library)| holds(library))
+        .map(|(driver, _)| *driver)
+}
+
+/// The property file of a guest's Android: two lines, then the `image`'s own. A later line of a name
+/// wins, and so does a later file: what the image sets itself holds.
+///
+/// - The composer compiles no shader ahead. It does so at a real-time priority, for seconds, and
+///   without a graphics processor nothing else runs on that CPU meanwhile. It compiles each when a
+///   picture first needs it.
+/// - The OpenGL `driver` has its name before anything looks for one. The image's script names it a
+///   stage of the boot after the first process that needs it, which ends without and starts again.
+pub fn properties(image: &[u8], driver: Option<&str>) -> Vec<u8> {
+    let mut text = b"service.sf.prime_shader_cache=0\n".to_vec();
+    if let Some(driver) = driver {
+        text.extend_from_slice(format!("ro.hardware.egl={driver}\n").as_bytes());
+    }
+    text.extend_from_slice(image);
+    text
+}
+
+/// Whether Android's tool says in `answer` that `service` is registered. It exits with 0 either way.
+pub fn is_registered(answer: &str, service: &str) -> bool {
+    answer.trim() == format!("Service {service}: found")
 }
 
 /// Which process Android's init is: a PID alone names another process once its own has ended.
@@ -246,6 +305,8 @@ pub struct Look {
     pub solicited: bool,
     /// Android's table for the link holds a default route.
     pub default_route: bool,
+    /// Android's services are registered.
+    pub serving: bool,
 }
 
 /// What follows from one look.
@@ -274,10 +335,12 @@ pub fn next_step(look: &Look) -> Step {
         return Step::Again;
     }
     match look.link {
+        // Its services may come after its network: neither waits for the other.
+        LinkKind::Ipv6Only if !look.solicited && look.ipv6_restarted => Step::Solicit,
+        _ if !look.serving => Step::Again,
         LinkKind::None => Step::End(Verdict::Ready),
         LinkKind::Ipv4 if look.default_route => Step::Restore,
         LinkKind::Ipv6Only if look.solicited && look.default_route => Step::End(Verdict::Ready),
-        LinkKind::Ipv6Only if !look.solicited && look.ipv6_restarted => Step::Solicit,
         LinkKind::Ipv4 | LinkKind::Ipv6Only => Step::Again,
     }
 }
@@ -333,7 +396,7 @@ fn icmpv6_checksum(addresses: &[u8], message: &[u8]) -> u16 {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{ended, exec, init, ready, recorded_pid};
+pub use linux::{ended, exec, init, ready, recorded_pid, serving};
 
 /// The Android modes: this system is no Linux guest.
 #[cfg(not(target_os = "linux"))]
@@ -356,10 +419,18 @@ pub fn ready(_args: &[String]) -> u8 {
     Verdict::Failed as u8
 }
 
+/// The Android modes: this system is no Linux guest.
+#[cfg(not(target_os = "linux"))]
+pub fn serving(_args: &[String]) -> u8 {
+    crate::log::line("--android-serving: this system is no Linux guest");
+    Verdict::Failed as u8
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::Write as _;
     use std::os::fd::AsFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
     use std::time::Instant;
@@ -423,6 +494,7 @@ mod linux {
             mount_bind("/dev/null", IPCONFIGSTORE)
                 .map_err(|error| format!("cannot keep {IPCONFIGSTORE} from Android: {error}"))?;
         }
+        give_properties()?;
         // Left in its view, it is the whole tree, in which Android could leave the workload's
         // cgroup and with it every limit. Nothing mounted there is no error.
         match unmount("/sys/fs/cgroup", UnmountFlags::DETACH) {
@@ -452,6 +524,24 @@ mod linux {
         record
             .write_all(entry.text().as_bytes())
             .map_err(|error| format!("cannot write {PID_FILE}: {error}"))
+    }
+
+    /// Lays the guest's property file over the image's, in this mount namespace alone: nothing is
+    /// written to the sandbox's disk.
+    fn give_properties() -> Result<(), String> {
+        let image = std::fs::read(BUILD_PROP)
+            .map_err(|error| format!("cannot read {BUILD_PROP}: {error}"))?;
+        let driver = egl_driver(|path| std::path::Path::new(path).exists());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(PROPERTIES)
+            .and_then(|mut file| file.write_all(&properties(&image, driver)))
+            .map_err(|error| format!("cannot write {PROPERTIES}: {error}"))?;
+        mount_bind(PROPERTIES, BUILD_PROP)
+            .map_err(|error| format!("cannot lay {PROPERTIES} over {BUILD_PROP}: {error}"))
     }
 
     /// The `stat` of the process `pid` below the open `/proc`.
@@ -599,6 +689,45 @@ mod linux {
         }
     }
 
+    /// `--android-serving`: one look's exit status.
+    pub fn serving(args: &[String]) -> u8 {
+        if !args.is_empty() {
+            log(
+                "serving",
+                &format!("unknown arguments `{}`", args.join(" ")),
+            );
+            return Verdict::Failed as u8;
+        }
+        if android_pid().is_none() {
+            log("serving", "Android's init is not running");
+            return Verdict::NeverCompletes as u8;
+        }
+        match missing_service() {
+            Ok(None) => Verdict::Ready as u8,
+            Ok(Some(service)) => {
+                log(
+                    "serving",
+                    &format!("the service {service} is not registered"),
+                );
+                Verdict::NotYet as u8
+            }
+            Err(why) => {
+                log("serving", &why);
+                Verdict::Failed as u8
+            }
+        }
+    }
+
+    /// The first of Android's services that is not registered.
+    fn missing_service() -> Result<Option<&'static str>, String> {
+        for service in SERVICES {
+            if !is_registered(&in_android(&[SERVICE, "check", service])?, service) {
+                return Ok(Some(service));
+            }
+        }
+        Ok(None)
+    }
+
     fn check(args: &[String]) -> Result<Verdict, String> {
         let window = parse_ready_args(args)?;
         let network = crate::boot_arguments()
@@ -631,6 +760,7 @@ mod linux {
                     && ipv6_restarted(&ipv6_setting("accept_ra"), &ipv6_setting("disable_ipv6")),
                 solicited,
                 default_route: boot_completed && has_default_route(link),
+                serving: boot_completed && missing_service().is_ok_and(|missing| missing.is_none()),
             });
             match step {
                 Step::Again => {}

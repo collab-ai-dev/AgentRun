@@ -9,6 +9,9 @@
 //!   a router's advertisement, which the egress worker sends.
 //! - Each check runs under a key of its own: the agent answers a key that it has seen with what it
 //!   answered first.
+//! - A startup build looks once more right before its capture: Android can lose a service between
+//!   its readiness and that moment, says "booted" all the same, and every sandbox of the version
+//!   would start from it.
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +20,7 @@ use agentrun_identity::{SandboxId, Uuid};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::Core;
-use crate::error::{EngineError, GuestNotReadySnafu};
+use crate::error::{BuildSpoiledSnafu, EngineError, GuestNotReadySnafu};
 use crate::restore::wait_failure;
 use crate::subsystems::{CancelFlag, CommandEnd, GuestError, GuestTarget};
 
@@ -29,6 +32,9 @@ const CHECK_WINDOW: Duration = Duration::from_secs(10);
 const CHECK_SLACK: Duration = Duration::from_secs(5);
 /// The least time from one check to the next, where a check answers sooner than its window.
 const CHECK_PACE: Duration = Duration::from_millis(250);
+
+/// What the look before a startup capture may take.
+const SERVING_BUDGET: Duration = Duration::from_secs(15);
 
 /// The check's exit codes.
 const READY: i64 = 0;
@@ -48,6 +54,40 @@ fn check(window: Duration) -> Vec<String> {
 }
 
 impl<D: Driver + 'static> Core<D> {
+    /// Whether the Android of a startup build, in the guest of `target`, has its services right
+    /// before its capture, asked under `key`. Whatever is not a clean yes fails the build for
+    /// another to be asked for: a guest that is not known to be whole is not captured, and one
+    /// whose services come back would be captured in the middle of its second start.
+    pub(crate) fn android_serves(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+    ) -> Result<(), EngineError> {
+        let look = [AGENT_PATH, "--android-serving"].map(str::to_owned);
+        let reason = match self.guest.run_command(target, key, &look, SERVING_BUDGET) {
+            Ok(CommandEnd::Exited {
+                exit_code: READY, ..
+            }) => return Ok(()),
+            Ok(CommandEnd::Exited { exit_code, stderr }) => format!(
+                "the look for Android's services ended with exit code {exit_code}: {}",
+                stderr.trim_end().escape_debug()
+            ),
+            Ok(CommandEnd::TimedOut) => format!(
+                "the look for Android's services took longer than {} s",
+                SERVING_BUDGET.as_secs()
+            ),
+            Ok(CommandEnd::Refused { reason }) => {
+                format!("the agent refused the look for Android's services: {reason}")
+            }
+            Ok(CommandEnd::Unseen { reason }) => {
+                format!("the end of the look for Android's services was not seen: {reason}")
+            }
+            Err(error) => format!("the look for Android's services has no answer: {error}"),
+        };
+        let sandbox: SandboxId = target.sandbox_id;
+        Err(BuildSpoiledSnafu { sandbox, reason }.build())
+    }
+
     /// Waits until Android is ready in the guest of `target`, which booted: for [`ANDROID_BOOT`],
     /// and no longer than until `deadline`. `waiting` is the start's flag, which the end of its VMM
     /// sets too.

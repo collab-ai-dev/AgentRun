@@ -330,7 +330,7 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// The steps of a startup build between its ready guest `sandbox` and its capture: the SDK's
-    /// command, the settle, the trim, and the shed with the stop of the guest's reclaim, keyed by
+    /// command, the settle, the look at an Android's services, the trim, and the shed with the stop of the guest's reclaim, keyed by
     /// `operation`. A guest whose profile has no reclaim is asked for none of it: a refusal of a
     /// guest whose profile has one means another agent than its template's, and fails the build.
     pub(crate) fn startup_steps(&self, sandbox: SandboxId, operation: OperationId) -> Result<()> {
@@ -384,6 +384,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if let Some(millicores) = self.come_to_rest(&sandbox, plan.settle_wait) {
             tracing::info!(%sandbox, millicores, "what a startup guest still does at rest, every sandbox of its version does");
+        }
+        if core.settings.boots_android() {
+            core.android_serves(&target, &format!("{operation}:android-serving"))?;
         }
         if !profile.reclaim {
             let short = StartupShort::NoReclaim;
