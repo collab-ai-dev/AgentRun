@@ -1,58 +1,165 @@
 //! Network namespaces: the first, and those a process made, each with its helper (a channel and a
 //! cached query socket), its ping range, and its list of shared ports.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::consts::SOCK_DGRAM;
 use crate::fs::fd::OpenFile;
 use crate::lock::Lock;
 use crate::platform::{Errno, Host, HostFd, SysResult};
+use crate::task::nsnum::{NsNumber, TagNumber};
 
-/// The first namespace's ID.
-pub const FIRST_ID: u32 = 0xF000_0000;
 /// The first namespace's ping range: every group.
 pub const FIRST_PING_RANGE: (u32, u32) = (0, 2_147_483_647);
 
-static NEXT_ID: AtomicU32 = AtomicU32::new(FIRST_ID + 1);
+/// The most made namespaces one user without `CAP_SYS_ADMIN` holds: a quarter of the helpers the
+/// maker keeps for the whole sandbox.
+pub const USER_PLACES: u32 = 16;
 
-/// A made namespace's helper: its channel, failed for good after its first failure.
+/// The made namespaces each user holds.
+#[derive(Debug)]
+pub struct Places(Lock<BTreeMap<u32, u32>>);
+
+impl Default for Places {
+    fn default() -> Places {
+        Places(Lock::new(BTreeMap::new()))
+    }
+}
+
+impl Places {
+    /// A place of `user`: `ENOSPC` while the user holds [`USER_PLACES`].
+    pub fn take(self: &Arc<Places>, user: u32) -> SysResult<Place> {
+        let mut held = self.0.lock();
+        let of_user = held.entry(user).or_insert(0);
+        if *of_user >= USER_PLACES {
+            return Err(Errno::ENOSPC);
+        }
+        *of_user += 1;
+        Ok(Place {
+            places: Arc::clone(self),
+            user,
+        })
+    }
+}
+
+/// One user's place, given back when it drops.
+#[derive(Debug)]
+pub struct Place {
+    places: Arc<Places>,
+    user: u32,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut held = self.places.0.lock();
+        if let Some(of_user) = held.get_mut(&self.user) {
+            *of_user -= 1;
+            if *of_user == 0 {
+                held.remove(&self.user);
+            }
+        }
+    }
+}
+
+/// A made namespace's helper: its channel, failed for good after its first failure, and the place
+/// its maker holds.
 struct Helper {
     channel: Lock<Option<HostFd>>,
     failed: AtomicBool,
     query: OnceLock<HostFd>,
+    _place: Option<Place>,
 }
 
-/// One entry of the shared ports of a made namespace.
-#[derive(Debug)]
-struct SharedPort {
-    family: i32,
-    ty: i32,
-    /// The bound address without its port, empty for the wildcard.
-    addr: Vec<u8>,
-    port: u16,
-    owner: u32,
-    sockets: Vec<Weak<OpenFile>>,
+/// The addresses a bound socket covers in each family, all zeros for the wildcard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Covered {
+    v4: Option<[u8; 4]>,
+    v6: Option<[u8; 16]>,
 }
 
-/// A bind of a shared port: the family, the socket type, the bound address without its port
-/// (empty or zero for the wildcard), the port and the owner (the binder's filesystem uid).
-#[derive(Clone, Copy, Debug)]
-pub struct PortBind<'a> {
-    pub family: i32,
+impl Covered {
+    /// The IPv4 address `addr`.
+    pub fn v4(addr: [u8; 4]) -> Covered {
+        Covered {
+            v4: Some(addr),
+            v6: None,
+        }
+    }
+
+    /// The IPv6 address `addr`: a mapped one is IPv4's, and the wildcard is both families' unless
+    /// the socket is of IPv6 alone.
+    pub fn v6(addr: [u8; 16], v6only: bool) -> Covered {
+        const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+        let [head @ .., a, b, c, d] = addr;
+        if head == MAPPED {
+            return Covered::v4([a, b, c, d]);
+        }
+        Covered {
+            v4: (addr == [0; 16] && !v6only).then_some([0; 4]),
+            v6: Some(addr),
+        }
+    }
+
+    /// Whether both cover one address.
+    fn meets(&self, other: &Covered) -> bool {
+        fn one<const N: usize>(a: Option<[u8; N]>, b: Option<[u8; N]>) -> bool {
+            let (Some(a), Some(b)) = (a, b) else {
+                return false;
+            };
+            a == b || a == [0; N] || b == [0; N]
+        }
+        one(self.v4, other.v4) || one(self.v6, other.v6)
+    }
+}
+
+/// A bound socket that shares its port: the socket type, what it covers, the port and the owner
+/// (the binder's filesystem uid).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortBind {
     pub ty: i32,
-    pub addr: &'a [u8],
+    pub covered: Covered,
     pub port: u16,
     pub owner: u32,
 }
 
+/// The shared ports of a made namespace, each with its live sockets.
+#[derive(Debug, Default)]
+pub struct SharedPorts(Vec<(PortBind, Vec<Weak<OpenFile>>)>);
+
+impl SharedPorts {
+    /// Whether the bind `b` meets a live socket of another owner. The entries with no live socket
+    /// go.
+    pub fn others(&mut self, b: &PortBind) -> bool {
+        self.0.retain_mut(|(_, sockets)| {
+            sockets.retain(|w| w.strong_count() > 0);
+            !sockets.is_empty()
+        });
+        self.0.iter().any(|(e, _)| {
+            (e.ty, e.port) == (b.ty, b.port) && e.owner != b.owner && e.covered.meets(&b.covered)
+        })
+    }
+
+    /// The bound socket `file` shares its port.
+    pub fn enter(&mut self, b: PortBind, file: &Arc<OpenFile>) {
+        let weak = Arc::downgrade(file);
+        match self.0.iter_mut().find(|(e, _)| *e == b) {
+            Some((_, sockets)) if sockets.iter().any(|w| w.ptr_eq(&weak)) => {}
+            Some((_, sockets)) => sockets.push(weak),
+            None => self.0.push((b, vec![weak])),
+        }
+    }
+}
+
 /// A network namespace.
 pub struct NetNamespace {
-    id: u32,
+    number: NsNumber,
+    tag: TagNumber,
     helper: Option<Helper>,
     ping_range: Lock<(u32, u32)>,
-    ports: Lock<Vec<SharedPort>>,
+    ports: Lock<SharedPorts>,
     owner: std::sync::OnceLock<crate::task::userns::NsRef>,
 }
 
@@ -70,31 +177,44 @@ impl NetNamespace {
     /// The first namespace: the guest's own.
     pub fn first() -> Arc<NetNamespace> {
         Arc::new(NetNamespace {
-            id: FIRST_ID,
+            number: NsNumber::default(),
+            tag: TagNumber::default(),
             helper: None,
             ping_range: Lock::new(FIRST_PING_RANGE),
-            ports: Lock::new(Vec::new()),
+            ports: Lock::default(),
             owner: std::sync::OnceLock::new(),
         })
     }
 
-    /// A namespace a process made, over its helper's channel: an empty ping range.
-    pub fn made(channel: HostFd) -> Arc<NetNamespace> {
+    /// A namespace a process made, over its helper's channel, with the place it takes of its
+    /// maker's: an empty ping range.
+    pub fn made(channel: HostFd, place: Option<Place>) -> Arc<NetNamespace> {
         Arc::new(NetNamespace {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            number: NsNumber::default(),
+            tag: TagNumber::default(),
             helper: Some(Helper {
                 channel: Lock::new(Some(channel)),
                 failed: AtomicBool::new(false),
                 query: OnceLock::new(),
+                _place: place,
             }),
             ping_range: Lock::new((1, 0)),
-            ports: Lock::new(Vec::new()),
+            ports: Lock::default(),
             owner: std::sync::OnceLock::new(),
         })
     }
 
-    pub fn id(&self) -> u32 {
-        self.id
+    /// The number `/proc/<pid>/ns/net` shows of a namespace a process made.
+    pub fn number(&self) -> u32 {
+        self.number.get()
+    }
+
+    /// The number in the tag of its abstract names: 0 for the first.
+    pub fn tag(&self) -> u32 {
+        match self.is_made() {
+            true => self.tag.get(),
+            false => 0,
+        }
     }
 
     /// Whether a process made it.
@@ -119,7 +239,7 @@ impl NetNamespace {
     }
 
     /// A socket of the namespace: a made one asks its helper under the channel's lock; a helper
-    /// that failed once answers `ENETDOWN` from then on. Unix sockets never come here.
+    /// that ended answers `ENETDOWN` from then on. Unix sockets never come here.
     pub fn socket(
         &self,
         host: &Arc<dyn Host>,
@@ -161,51 +281,18 @@ impl NetNamespace {
         Ok(helper.query.get_or_init(|| fd).clone())
     }
 
-    /// A bind of a shared port: the entries with no live socket go; an entry of the same family,
-    /// type and port whose address meets the new one (equal, or either the wildcard) with another
-    /// owner answers `EADDRINUSE`; else `bind` runs under the lock and the socket joins the entry
-    /// of its address or starts one.
-    pub fn bind_shared(
-        &self,
-        b: PortBind<'_>,
-        file: &Arc<OpenFile>,
-        bind: impl FnOnce() -> SysResult<()>,
-    ) -> SysResult<()> {
-        let mut ports = self.ports.lock();
-        ports.retain_mut(|e| {
-            e.sockets.retain(|w| w.strong_count() > 0);
-            !e.sockets.is_empty()
-        });
-        let wild = |a: &[u8]| a.iter().all(|&x| x == 0);
-        let meets = |a: &[u8]| a == b.addr || wild(a) || wild(b.addr);
-        let same = |e: &SharedPort| e.family == b.family && e.ty == b.ty && e.port == b.port;
-        if ports
-            .iter()
-            .any(|e| same(e) && meets(&e.addr) && e.owner != b.owner)
-        {
-            return Err(Errno::EADDRINUSE);
-        }
-        bind()?;
-        let weak = Arc::downgrade(file);
-        match ports.iter_mut().find(|e| same(e) && e.addr == b.addr) {
-            Some(e) => e.sockets.push(weak),
-            None => ports.push(SharedPort {
-                family: b.family,
-                ty: b.ty,
-                addr: b.addr.to_vec(),
-                port: b.port,
-                owner: b.owner,
-                sockets: vec![weak],
-            }),
-        }
-        Ok(())
+    /// The shared ports, locked: held over a bind, and over every change of an option that says
+    /// whether and with whom a socket shares its port.
+    #[track_caller]
+    pub fn ports(&self) -> crate::lock::Guard<'_, SharedPorts> {
+        self.ports.lock()
     }
 }
 
 impl fmt::Debug for NetNamespace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NetNamespace")
-            .field("id", &format_args!("{:#x}", self.id))
+            .field("number", &self.number)
             .field("made", &self.is_made())
             .finish()
     }

@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use agentrun_aspace_sys::abi::IO_MAX_BYTES;
+
 use super::consts::*;
 use super::*;
 use crate::context::ThreadContext;
@@ -578,14 +580,14 @@ fn options_round_trip_and_refuse_in_order() {
         SO_PRIORITY,
         vec![3, 0, 0, 0]
     )));
-    // A negative length before the descriptor.
+    // The descriptor before a negative length.
     assert_eq!(
         call(
             &mut ctx,
             calls::setsockopt,
             &[999, 1, 2, VAL, u32::MAX as u64]
         ),
-        Err(Errno::EINVAL)
+        Err(Errno::EBADF)
     );
     assert_eq!(
         call(&mut ctx, calls::setsockopt, &[999, 1, 2, VAL, 4]),
@@ -742,7 +744,7 @@ fn abstract_names_of_each_namespace_stay_apart() {
     let world = World::new();
     let mut first = world.context();
     let mut made = context_of(&world, 0);
-    let ns = new_namespace(&world.kernel).unwrap();
+    let ns = new_namespace(&world.kernel, None).unwrap();
     drop(set_namespace(&made.thread, Arc::clone(&ns)));
     let a = socket(&mut first, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
     bind_to(&world, &mut first, a, &abstract_addr(b"same")).unwrap();
@@ -1101,7 +1103,7 @@ fn socket_ioctls_reach_the_guest_or_the_namespaces_helper() {
     assert_eq!(ioctl(&mut ctx, s, 0x8903, VAL), Ok(0));
     assert_eq!(i32_at(&peek(&world, &ctx, VAL, 4), 0), ctx.process.id());
     // A Unix socket of a made namespace asks the namespace's query socket.
-    let ns = new_namespace(&world.kernel).unwrap();
+    let ns = new_namespace(&world.kernel, None).unwrap();
     drop(set_namespace(&ctx.thread, ns));
     let u = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
     let raw = fds::file(&mut ctx, u).unwrap().raw().unwrap();
@@ -1563,7 +1565,7 @@ fn the_ping_range_and_the_ipc_limits_show_read_only() {
         render(&ctx, b"kernel/shmmax"),
         Ok(b"18446744073692774399\n".to_vec())
     );
-    let ns = new_namespace(&world.kernel).unwrap();
+    let ns = new_namespace(&world.kernel, None).unwrap();
     drop(set_namespace(&ctx.thread, ns));
     assert_eq!(
         render(&ctx, b"net/ipv4/ping_group_range"),
@@ -2281,4 +2283,603 @@ fn a_waiting_accept_holds_its_number_until_a_signal_ends_it() {
     ctx.thread.interrupted.store(false, Ordering::SeqCst);
     assert_eq!(tells.recv().unwrap(), Ok(first + 2), "past the held number");
     assert_eq!(socket(&mut ctx, AF_INET, SOCK_DGRAM, 0), Ok(first + 1));
+}
+
+/// A pipe of the process that holds `data`: its two numbers.
+fn pipe_with(world: &World, ctx: &mut ThreadContext, data: &[u8]) -> (i32, i32) {
+    let flags = crate::io::file::O_NONBLOCK as u64;
+    sys(ctx, nr::PIPE2, &[VAL, flags]).unwrap();
+    let p = peek(world, ctx, VAL, 8);
+    let (r, w) = (i32_at(&p, 0), i32_at(&p, 4));
+    poke(world, ctx, DATA, data);
+    let len = data.len() as u64;
+    assert_eq!(sys(ctx, nr::WRITE, &[w as u64, DATA, len]), Ok(len));
+    (r, w)
+}
+
+/// What a read of the pipe takes.
+fn pipe_rest(world: &World, ctx: &mut ThreadContext, r: i32) -> Vec<u8> {
+    match sys(ctx, nr::READ, &[r as u64, DATA, 4096]) {
+        Ok(n) => peek(world, ctx, DATA, n as usize),
+        Err(e) => {
+            assert_eq!(e, Errno::EAGAIN);
+            Vec::new()
+        }
+    }
+}
+
+#[test]
+fn a_splice_leaves_in_the_pipe_what_the_socket_did_not_take() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = pair(&world, &mut ctx, SOCK_STREAM | SOCK_NONBLOCK);
+    // The sentry sends the bytes itself where the peer asks who sent them.
+    let on = 1i32.to_le_bytes();
+    setopt(&world, &mut ctx, b, SOL_SOCKET, SO_PASSCRED, &on).unwrap();
+    let raw = raw_of(&mut ctx, a);
+    let bytes: Vec<u8> = (0..40).collect();
+    let (r, _w) = pipe_with(&world, &mut ctx, &bytes);
+    let splice =
+        |ctx: &mut ThreadContext| sys(ctx, nr::SPLICE, &[r as u64, 0, a as u64, 0, 100, 0]);
+    world.host.set_room(raw, Some(10)).unwrap();
+    assert_eq!(splice(&mut ctx), Ok(10));
+    assert_eq!(splice(&mut ctx), Err(Errno::EAGAIN));
+    world.host.set_room(raw, None).unwrap();
+    assert_eq!(splice(&mut ctx), Ok(30));
+    assert_eq!(splice(&mut ctx), Err(Errno::EAGAIN));
+    let mut got = Vec::new();
+    while let Ok(n @ 1..) = call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 100, 0, 0, 0]) {
+        got.extend(peek(&world, &ctx, DATA, n as usize));
+    }
+    assert_eq!(got, bytes);
+}
+
+#[test]
+fn a_file_or_a_pipe_moves_into_a_datagram_socket_as_bytes() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let udp = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    let ping = socket(&mut ctx, AF_INET, SOCK_DGRAM, IPPROTO_ICMP).unwrap();
+    let udp6 = socket(&mut ctx, AF_INET6, SOCK_DGRAM, 0).unwrap();
+    let tcp = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+    let (unix, _peer) = pair(&world, &mut ctx, SOCK_DGRAM);
+    for (fd, bytes) in [
+        (udp, true),
+        (ping, true),
+        (udp6, true),
+        (tcp, false),
+        (unix, false),
+    ] {
+        let file = fds::file(&mut ctx, fd).unwrap();
+        assert_eq!(calls::moves_take_bytes(&file), bytes, "{fd}");
+        // An echo's first byte is looked at, so even its plain write is a send of the sentry.
+        assert_eq!(calls::write_needs_send(&file), fd == ping, "{fd}");
+    }
+    // The socket names no destination, so its send fails: it was one, and the pipe keeps all.
+    let raw = raw_of(&mut ctx, udp);
+    let (r, _w) = pipe_with(&world, &mut ctx, &[7; 40]);
+    assert_eq!(
+        sys(&mut ctx, nr::SPLICE, &[r as u64, 0, udp as u64, 0, 100, 0]),
+        Err(Errno::ENOTCONN)
+    );
+    assert_eq!(sends_of(&world, raw), vec![40]);
+    assert_eq!(pipe_rest(&world, &mut ctx, r), vec![7; 40]);
+}
+
+#[test]
+fn an_accept_of_a_listener_shut_for_reading_ends() {
+    let world = World::new();
+    let mut ctx = world.context();
+    for (flags, answer) in [(0, Errno::EINVAL), (SOCK_NONBLOCK, Errno::EAGAIN)] {
+        let l = socket(&mut ctx, AF_UNIX, SOCK_STREAM | flags, 0).unwrap();
+        let name = abstract_addr(format!("shut {flags}").as_bytes());
+        bind_to(&world, &mut ctx, l, &name).unwrap();
+        call(&mut ctx, calls::listen, &[l as u64, 4]).unwrap();
+        let how = SHUT_RD as u64;
+        call(&mut ctx, calls::shutdown, &[l as u64, how]).unwrap();
+        assert_eq!(
+            call(&mut ctx, calls::accept, &[l as u64, 0, 0]),
+            Err(answer)
+        );
+    }
+}
+
+#[test]
+fn a_datagram_to_a_full_receiver_waits_for_the_receiver() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let to = abstract_addr(b"full");
+    let r = socket(&mut ctx, AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    bind_to(&world, &mut ctx, r, &to).unwrap();
+    let raw_r = raw_of(&mut ctx, r);
+    world.host.set_queue(raw_r, Some(1)).unwrap();
+    let s = socket(&mut ctx, AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    let raw_s = raw_of(&mut ctx, s);
+    poke(&world, &ctx, NAME, &to);
+    let args = [s as u64, DATA, 8, 0, NAME, to.len() as u64];
+    let send = |ctx: &mut ThreadContext| call(ctx, calls::sendto, &args);
+    assert_eq!(send(&mut ctx), Ok(8));
+    // The sender's own timeout ends the wait, which is one and no loop.
+    let mut tv = 0i64.to_le_bytes().to_vec();
+    tv.extend_from_slice(&30_000i64.to_le_bytes());
+    setopt(&world, &mut ctx, s, SOL_SOCKET, SO_SNDTIMEO, &tv).unwrap();
+    assert_eq!(send(&mut ctx), Err(Errno::EAGAIN));
+    assert_eq!(sends_of(&world, raw_s).len(), 2);
+    // A receive makes room, and the waiting send goes.
+    setopt(&world, &mut ctx, s, SOL_SOCKET, SO_SNDTIMEO, &[0; 16]).unwrap();
+    let host = Arc::clone(&world.host);
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        host.net_recvmsg(raw_r, 64, 0, 0).unwrap();
+    });
+    assert_eq!(send(&mut ctx), Ok(8));
+    reader.join().unwrap();
+    assert!(sends_of(&world, raw_s).len() <= 5);
+    // A receiver that is gone answers the send.
+    assert_eq!(sys(&mut ctx, nr::CLOSE, &[r as u64]), Ok(0));
+    assert!(send(&mut ctx).is_err());
+}
+
+/// Two users of one namespace a process made, and an address of `port` in it.
+fn users_of_a_made_namespace(world: &World) -> (ThreadContext, ThreadContext) {
+    let (one, two) = (context_of(world, 1000), context_of(world, 2000));
+    let ns = new_namespace(&world.kernel, None).unwrap();
+    for c in [&one, &two] {
+        drop(set_namespace(&c.thread, Arc::clone(&ns)));
+    }
+    (one, two)
+}
+
+fn v4(ip: [u8; 4], port: u16) -> Vec<u8> {
+    [&[2, 0][..], &port.to_be_bytes(), &ip, &[0; 8]].concat()
+}
+
+fn v6_any(port: u16) -> Vec<u8> {
+    [&[10, 0][..], &port.to_be_bytes(), &[0; 24]].concat()
+}
+
+#[test]
+fn a_shared_port_of_a_made_namespace_is_one_users() {
+    let world = World::new();
+    let (mut one, mut two) = users_of_a_made_namespace(&world);
+    let on = 1i32.to_le_bytes();
+    let share = |ctx: &mut ThreadContext, fd| {
+        setopt(&world, ctx, fd, SOL_SOCKET, SO_REUSEPORT, &on).unwrap();
+    };
+    // Both families of a socket count, and one of IPv6 alone leaves IPv4 to others.
+    let a = socket(&mut one, AF_INET6, SOCK_STREAM, 0).unwrap();
+    share(&mut one, a);
+    bind_to(&world, &mut one, a, &v6_any(80)).unwrap();
+    let b = socket(&mut two, AF_INET, SOCK_STREAM, 0).unwrap();
+    share(&mut two, b);
+    let refused = Err(Errno::EADDRINUSE);
+    let (any, here) = ([0; 4], [127, 0, 0, 1]);
+    assert_eq!(bind_to(&world, &mut two, b, &v4(here, 80)), refused);
+    let only = socket(&mut one, AF_INET6, SOCK_STREAM, 0).unwrap();
+    share(&mut one, only);
+    setopt(&world, &mut one, only, IPPROTO_IPV6, IPV6_V6ONLY, &on).unwrap();
+    bind_to(&world, &mut one, only, &v6_any(81)).unwrap();
+    assert_eq!(bind_to(&world, &mut two, b, &v4(any, 81)), Ok(0));
+
+    // A port the guest chose, at a bind and at a listen without one.
+    let port_of = |ctx: &mut ThreadContext, fd| {
+        let raw = raw_of(ctx, fd);
+        let name = ctx.host().net_getsockname(raw).unwrap();
+        u16::from_be_bytes([name[2], name[3]])
+    };
+    let c = socket(&mut one, AF_INET, SOCK_STREAM, 0).unwrap();
+    share(&mut one, c);
+    bind_to(&world, &mut one, c, &v4(any, 0)).unwrap();
+    let chosen = port_of(&mut one, c);
+    let d = socket(&mut two, AF_INET, SOCK_STREAM, 0).unwrap();
+    share(&mut two, d);
+    assert_eq!(bind_to(&world, &mut two, d, &v4(any, chosen)), refused);
+    // It shares its port again after the bind, with its owner's sockets.
+    let raw = raw_of(&mut one, c);
+    let mut v = [0; 4];
+    let host = Arc::clone(one.host());
+    host.net_getsockopt(raw, SOL_SOCKET, SO_REUSEPORT, &mut v)
+        .unwrap();
+    assert_eq!(v, on);
+    let e = socket(&mut one, AF_INET, SOCK_STREAM, 0).unwrap();
+    share(&mut one, e);
+    assert_eq!(bind_to(&world, &mut one, e, &v4(any, chosen)), Ok(0));
+
+    // One that shares its port only after its bind.
+    let f = socket(&mut one, AF_INET, SOCK_DGRAM, 0).unwrap();
+    bind_to(&world, &mut one, f, &v4(any, 53)).unwrap();
+    share(&mut one, f);
+    let g = socket(&mut two, AF_INET, SOCK_DGRAM, 0).unwrap();
+    share(&mut two, g);
+    assert_eq!(bind_to(&world, &mut two, g, &v4(here, 53)), refused);
+}
+
+#[test]
+fn fast_open_never_reaches_the_guest() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let t = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+    let u = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    let before = world.host.net.calls().len();
+    let on = 5i32.to_le_bytes();
+    let tcp = IPPROTO_TCP;
+    let short = setopt(&world, &mut ctx, t, tcp, TCP_FASTOPEN, &on[..2]);
+    assert_eq!(short, Err(Errno::EINVAL));
+    assert_eq!(setopt(&world, &mut ctx, t, tcp, TCP_FASTOPEN, &on), Ok(0));
+    assert_eq!(
+        setopt(&world, &mut ctx, t, tcp, TCP_FASTOPEN_CONNECT, &on),
+        Err(Errno::EOPNOTSUPP)
+    );
+    for name in [TCP_FASTOPEN, TCP_FASTOPEN_CONNECT] {
+        assert_eq!(getopt(&world, &mut ctx, t, tcp, name, 4), Ok(vec![0; 4]));
+        assert_eq!(
+            setopt(&world, &mut ctx, u, tcp, name, &on),
+            Err(Errno::ENOPROTOOPT)
+        );
+    }
+    assert_eq!(world.host.net.calls().len(), before);
+    assert_eq!(world.kernel.stats.refusals.kind(RefusalKind::FastOpen), 1);
+}
+
+#[test]
+fn a_unix_socket_of_a_made_namespace_takes_one_name_and_keeps_it() {
+    let world = World::new();
+    let (mut one, mut two) = users_of_a_made_namespace(&world);
+    let name_of = |ctx: &mut ThreadContext, fd: i32| {
+        let raw = raw_of(ctx, fd);
+        ctx.host().net_getsockname(raw).unwrap()
+    };
+    let autobind = AF_UNIX.to_le_bytes();
+    // A second autobind is no error and changes nothing, and neither is one of a named socket.
+    let a = socket(&mut one, AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    assert_eq!(bind_to(&world, &mut one, a, &autobind[..2]), Ok(0));
+    let first = name_of(&mut one, a);
+    assert!(first.len() > 11);
+    assert_eq!(bind_to(&world, &mut one, a, &autobind[..2]), Ok(0));
+    assert_eq!(name_of(&mut one, a), first);
+    let named = socket(&mut one, AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    bind_to(&world, &mut one, named, &abstract_addr(b"given")).unwrap();
+    let given = name_of(&mut one, named);
+    assert_eq!(bind_to(&world, &mut one, named, &autobind[..2]), Ok(0));
+    assert_eq!(name_of(&mut one, named), given);
+
+    // The guest names a socket that asks for credentials as it connects: the sentry does it
+    // first, with the namespace's tag.
+    let on = 1i32.to_le_bytes();
+    let c = socket(&mut two, AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    setopt(&world, &mut two, c, SOL_SOCKET, SO_PASSCRED, &on).unwrap();
+    assert!(name_of(&mut two, c).len() <= 2);
+    connect_to(&world, &mut two, c, &abstract_addr(b"given")).unwrap();
+    let tag = crate::net::addr::tag(namespace_of(&two.kernel, &two.thread).tag());
+    assert_eq!(name_of(&mut two, c)[3..11], tag);
+    // One that does not ask stays without a name.
+    let d = socket(&mut two, AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    connect_to(&world, &mut two, d, &abstract_addr(b"given")).unwrap();
+    assert!(name_of(&mut two, d).len() <= 2);
+}
+
+/// Waits until the thread sleeps; a call that answered before it slept fails here.
+fn asleep<T>(thread: &crate::task::Thread, handle: &std::thread::JoinHandle<T>) {
+    while !thread.waiting() {
+        assert!(!handle.is_finished(), "the call answered before it slept");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn a_blocking_connect_waits_for_room_in_a_full_unix_queue() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let l = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let name = abstract_addr(b"full");
+    bind_to(&world, &mut ctx, l, &name).unwrap();
+    call(&mut ctx, calls::listen, &[l as u64, 0]).unwrap();
+    let held = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    connect_to(&world, &mut ctx, held, &name).unwrap();
+    // One that does not wait hears of it at once, and one with a timeout when it passed.
+    let hurried = socket(&mut ctx, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+    let full = Err(Errno::EAGAIN);
+    assert_eq!(connect_to(&world, &mut ctx, hurried, &name), full);
+    let patient = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let ms = [0i64.to_le_bytes(), 3_000i64.to_le_bytes()].concat();
+    setopt(&world, &mut ctx, patient, SOL_SOCKET, SO_SNDTIMEO, &ms).unwrap();
+    assert_eq!(connect_to(&world, &mut ctx, patient, &name), full);
+
+    let start = |uid: u32| {
+        let mut c = context_of(&world, uid);
+        let s = socket(&mut c, AF_UNIX, SOCK_STREAM, 0).unwrap();
+        poke(&world, &c, NAME, &name);
+        let (thread, len) = (Arc::clone(&c.thread), name.len() as u64);
+        let run = std::thread::spawn(move || call(&mut c, calls::connect, &[s as u64, NAME, len]));
+        asleep(&thread, &run);
+        run
+    };
+    // An accept makes room for one of two, and the next for the other.
+    let (first, second) = (start(1000), start(1001));
+    call(&mut ctx, calls::accept, &[l as u64, 0, 0]).unwrap();
+    call(&mut ctx, calls::accept, &[l as u64, 0, 0]).unwrap();
+    assert_eq!(
+        (first.join().unwrap(), second.join().unwrap()),
+        (Ok(0), Ok(0))
+    );
+    // A listener that was shut refuses one that waits.
+    let third = start(1002);
+    call(&mut ctx, calls::shutdown, &[l as u64, SHUT_RDWR as u64]).ok();
+    assert_eq!(third.join().unwrap(), Err(Errno::ECONNREFUSED));
+}
+
+/// A stream pair whose first end is given `data` in sends of one piece each.
+fn stream_with(world: &World, ctx: &mut ThreadContext, parts: &[&[u8]]) -> (i32, i32) {
+    let (a, b) = pair(world, ctx, SOCK_STREAM);
+    for part in parts {
+        poke(world, ctx, DATA, part);
+        let len = part.len() as u64;
+        assert_eq!(
+            call(ctx, calls::sendto, &[a as u64, DATA, len, 0, 0, 0]),
+            Ok(len)
+        );
+    }
+    (a, b)
+}
+
+#[test]
+fn a_waitall_receive_leaves_a_later_part_with_descriptors_where_it_is() {
+    let world = World::new();
+    let mut ctx = world.context();
+    world.space_moves_sockets(&ctx);
+    let (a, b) = stream_with(&world, &mut ctx, &[b"first", b"second"]);
+    let (inner, _) = pair(&world, &mut ctx, SOCK_STREAM);
+    let rights = cmsg(SOL_SOCKET, SCM_RIGHTS, &inner.to_le_bytes());
+    send_hdr(&world, &ctx, b"carries", None, &rights);
+    assert_eq!(call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]), Ok(7));
+    let all = MSG_WAITALL as u64;
+    let got = call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 64, all, 0, 0]);
+    assert_eq!(got, Ok(11));
+    assert_eq!(peek(&world, &ctx, DATA, 11), b"firstsecond");
+    // Its descriptor comes with its bytes.
+    recv_hdr(&world, &ctx, 64, 64);
+    assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(7));
+    let h = peek(&world, &ctx, HDR, 56);
+    assert_eq!(u64::from_le_bytes(h[40..48].try_into().unwrap()), 24);
+}
+
+#[test]
+fn a_stream_whose_memory_ends_answers_what_landed_and_keeps_the_rest() {
+    let world = World::new();
+    let mut ctx = world.context();
+    world.space_moves_sockets(&ctx);
+    let (_a, b) = stream_with(&world, &mut ctx, &[b"headtail"]);
+    // The second range is no memory of the process.
+    let nowhere = 0x7000_0000_0000u64;
+    world.space_of(&ctx).fault_at(nowhere);
+    let iov: Vec<u8> = [DATA, 4, nowhere, 4]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    poke(&world, &ctx, IOV, &iov);
+    let read = |ctx: &mut ThreadContext| sys(ctx, nr::READV, &[b as u64, IOV, 2]);
+    assert_eq!(read(&mut ctx), Ok(4));
+    assert_eq!(peek(&world, &ctx, DATA, 4), b"head");
+    let rest = call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 8, 0, 0, 0]);
+    assert_eq!(rest, Ok(4));
+    assert_eq!(peek(&world, &ctx, DATA, 4), b"tail");
+}
+
+#[test]
+fn a_blocking_read_of_a_stream_waits_for_the_low_mark() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = stream_with(&world, &mut ctx, &[b"abc"]);
+    let mark = 5i32.to_le_bytes();
+    setopt(&world, &mut ctx, b, SOL_SOCKET, SO_RCVLOWAT, &mark).unwrap();
+    let (raw_a, raw_b) = (raw_of(&mut ctx, a), raw_of(&mut ctx, b));
+    world.host.on_wait(raw_b, move |h| {
+        let msg = OutMsg {
+            name: None,
+            data: b"defg",
+            control: &[],
+            flags: 0,
+        };
+        assert_eq!(h.net_sendmsg(raw_a, &msg), Ok(4));
+    });
+    assert_eq!(sys(&mut ctx, nr::READ, &[b as u64, DATA, 32]), Ok(7));
+    assert_eq!(peek(&world, &ctx, DATA, 7), b"abcdefg");
+    // A receive that does not wait takes what there is.
+    poke(&world, &ctx, DATA, b"h");
+    call(&mut ctx, calls::sendto, &[a as u64, DATA, 1, 0, 0, 0]).unwrap();
+    let now = MSG_DONTWAIT as u64;
+    let got = call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 32, now, 0, 0]);
+    assert_eq!(got, Ok(1));
+}
+
+#[test]
+fn recvmmsg_writes_the_time_left_and_keeps_a_late_error() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = pair(&world, &mut ctx, SOCK_DGRAM);
+    poke(&world, &ctx, DATA, b"one");
+    call(&mut ctx, calls::sendto, &[a as u64, DATA, 3, 0, 0, 0]).unwrap();
+    recv_hdr(&world, &ctx, 8, 0);
+    // A second header whose data is no memory: its fault is the next call's.
+    world.space_of(&ctx).fault_at(0x7000_0000_0000);
+    let bad = [0x7000_0000_0000u64, 8].map(u64::to_le_bytes).concat();
+    poke(&world, &ctx, IOV + 64, &bad);
+    let mut second = vec![0u8; 64];
+    second[16..24].copy_from_slice(&(IOV + 64).to_le_bytes());
+    second[24..32].copy_from_slice(&1u64.to_le_bytes());
+    poke(&world, &ctx, HDR + 64, &second);
+    call(&mut ctx, calls::sendto, &[a as u64, DATA, 3, 0, 0, 0]).unwrap();
+    // The longest time there is does not turn into one that passed.
+    let time = [i64::MAX, 999_999_999].map(i64::to_le_bytes).concat();
+    poke(&world, &ctx, VAL, &time);
+    let got = call(&mut ctx, calls::recvmmsg, &[b as u64, HDR, 2, 0, VAL]);
+    assert_eq!(got, Ok(1));
+    let left = peek(&world, &ctx, VAL, 16);
+    let secs = i64::from_le_bytes(left[..8].try_into().unwrap());
+    assert!(secs > 1_000_000 && left != time, "{secs}");
+    let next = call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 8, 0, 0, 0]);
+    assert_eq!(next, Err(Errno::EFAULT));
+    // A count of none leaves the time alone.
+    poke(&world, &ctx, VAL, &time);
+    assert_eq!(
+        call(&mut ctx, calls::recvmmsg, &[b as u64, HDR, 0, 0, VAL]),
+        Ok(0)
+    );
+    assert_eq!(peek(&world, &ctx, VAL, 16), time);
+}
+
+#[test]
+fn a_ping_socket_sends_plain_echoes_only() {
+    let world = World::new();
+    let mut ctx = world.context();
+    for (family, protocol, plain, extended) in [
+        (AF_INET, IPPROTO_ICMP, 8u8, 42u8),
+        (AF_INET6, IPPROTO_ICMPV6, 128, 160),
+    ] {
+        let s = socket(&mut ctx, family, SOCK_DGRAM, protocol).unwrap();
+        let raw = raw_of(&mut ctx, s);
+        for (ty, goes) in [(plain, true), (extended, false)] {
+            poke(&world, &ctx, DATA, &[ty, 0, 0, 0, 0, 0, 0, 1]);
+            let before = sends_of(&world, raw).len();
+            for answer in [
+                call(&mut ctx, calls::sendto, &[s as u64, DATA, 8, 0, 0, 0]),
+                sys(&mut ctx, nr::WRITE, &[s as u64, DATA, 8]),
+            ] {
+                assert_eq!(
+                    answer == Err(Errno::EINVAL),
+                    !goes,
+                    "{family} {ty} {answer:?}"
+                );
+            }
+            assert_eq!(sends_of(&world, raw).len() > before, goes, "{family} {ty}");
+        }
+    }
+}
+
+#[test]
+fn an_ipv6_stream_keeps_the_options_of_a_packet_to_itself() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let t = socket(&mut ctx, AF_INET6, SOCK_STREAM, 0).unwrap();
+    let u = socket(&mut ctx, AF_INET6, SOCK_DGRAM, 0).unwrap();
+    let six = IPPROTO_IPV6;
+    let on = 7i32.to_le_bytes();
+    let before = world.host.net.calls().len();
+    for name in options::IPV6_PER_PACKET {
+        assert_eq!(getopt(&world, &mut ctx, t, six, name, 4), Ok(vec![0; 4]));
+        assert_eq!(setopt(&world, &mut ctx, t, six, name, &on), Ok(0));
+        assert_eq!(
+            getopt(&world, &mut ctx, t, six, name, 4),
+            Ok(1i32.to_le_bytes().to_vec())
+        );
+        let short = setopt(&world, &mut ctx, t, six, name, &on[..3]);
+        assert_eq!(short, Err(Errno::EINVAL));
+    }
+    assert_eq!(world.host.net.calls().len(), before);
+    setopt(&world, &mut ctx, u, six, options::IPV6_PER_PACKET[0], &on).unwrap();
+    assert_eq!(world.host.net.calls().len(), before + 1);
+}
+
+#[test]
+fn the_end_of_a_process_does_not_wait_for_a_linger() {
+    use crate::testhost::net::NetCall;
+    let world = World::new();
+    let linger = |on: i32, secs: i32| [on.to_le_bytes(), secs.to_le_bytes()].concat();
+    let turned_off = |raw: i32| {
+        world.host.net.calls().contains(&NetCall::Setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_LINGER,
+            vec![0; 8],
+        ))
+    };
+    for (value, ends) in [
+        (linger(1, 30), true),
+        // A linger of no time is a reset, and one that is off waits for nothing.
+        (linger(1, 0), false),
+        (linger(0, 30), false),
+    ] {
+        let mut ctx = context_of(&world, 1000);
+        let t = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+        let raw = raw_of(&mut ctx, t);
+        setopt(&world, &mut ctx, t, SOL_SOCKET, SO_LINGER, &value).unwrap();
+        // A close does wait: the option stays.
+        let c = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+        let closed = raw_of(&mut ctx, c);
+        setopt(&world, &mut ctx, c, SOL_SOCKET, SO_LINGER, &value).unwrap();
+        sys(&mut ctx, nr::CLOSE, &[c as u64]).unwrap();
+        assert!(!turned_off(closed));
+        crate::fs::end_thread_files(&mut ctx);
+        assert_eq!(turned_off(raw), ends, "{value:?}");
+    }
+}
+
+#[test]
+fn setsockopt_looks_the_descriptor_up_before_the_length() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let less = -1i32 as u32 as u64;
+    let bad = call(&mut ctx, calls::setsockopt, &[99, 1, 2, VAL, less]);
+    assert_eq!(bad, Err(Errno::EBADF));
+    let t = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+    let short = call(&mut ctx, calls::setsockopt, &[t as u64, 1, 2, VAL, less]);
+    assert_eq!(short, Err(Errno::EINVAL));
+    // Both numbers of a timeout are one option.
+    let two = [2i64.to_le_bytes(), 0i64.to_le_bytes()].concat();
+    setopt(&world, &mut ctx, t, SOL_SOCKET, SO_RCVTIMEO_NEW, &two).unwrap();
+    assert_eq!(
+        getopt(&world, &mut ctx, t, SOL_SOCKET, SO_RCVTIMEO, 16),
+        Ok(two)
+    );
+}
+
+#[test]
+fn a_tcp_receive_waits_for_its_low_mark_and_a_whole_one_ends_at_the_urgent_mark() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let t = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+    let raw = raw_of(&mut ctx, t);
+    let mark = 4i32.to_le_bytes();
+    setopt(&world, &mut ctx, t, SOL_SOCKET, SO_RCVLOWAT, &mark).unwrap();
+    world.host.deliver(raw, b"ab").unwrap();
+    world
+        .host
+        .on_wait(raw, move |h| h.deliver(raw, b"cdef").unwrap());
+    let receive = |ctx: &mut ThreadContext, len: u64, flags: i32| {
+        let args = [t as u64, DATA, len, flags as u64, 0, 0];
+        call(ctx, calls::recvfrom, &args)
+    };
+    // The guest's two parts are two receives: the first is above no mark any more.
+    assert_eq!(receive(&mut ctx, 32, 0), Ok(2));
+    assert_eq!(world.host.net.receives(raw), 1);
+    assert_eq!(receive(&mut ctx, 32, MSG_DONTWAIT), Ok(4));
+
+    let one = 1i32.to_le_bytes();
+    setopt(&world, &mut ctx, t, SOL_SOCKET, SO_RCVLOWAT, &one).unwrap();
+    world.host.deliver(raw, b"before").unwrap();
+    world.host.deliver(raw, b"Uafter").unwrap();
+    world.host.set_urgent(raw, 6).unwrap();
+    assert_eq!(receive(&mut ctx, 12, MSG_WAITALL), Ok(6));
+    assert_eq!(peek(&world, &ctx, DATA, 6), b"before");
+    assert_eq!(receive(&mut ctx, 6, MSG_WAITALL), Ok(6));
+    assert_eq!(peek(&world, &ctx, DATA, 6), b"Uafter");
+}
+
+#[test]
+fn a_stream_receive_of_many_requests_takes_all_that_waits() {
+    let world = World::new();
+    let mut ctx = world.context();
+    world.space_moves_sockets(&ctx);
+    let t = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+    let raw = raw_of(&mut ctx, t);
+    let piece = IO_MAX_BYTES as usize;
+    // Two whole requests and a part of a third.
+    for len in [piece, piece, 5] {
+        world.host.deliver(raw, &vec![7; len]).unwrap();
+    }
+    let args = [t as u64, DATA, 4 * IO_MAX_BYTES, 0, 0, 0];
+    let got = call(&mut ctx, calls::recvfrom, &args);
+    assert_eq!(got, Ok(2 * IO_MAX_BYTES + 5));
+    // Nothing is left to ask for: the bytes that wait are counted first.
+    assert_eq!(world.host.net.receives(raw), 3);
 }

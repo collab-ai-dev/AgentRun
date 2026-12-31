@@ -3,11 +3,12 @@
 //! sentry's own text, and of those only the listed ones with their arguments.
 //!
 //! The layout, for a text inside one 4 GiB window: 0-2 the architecture; 3-10 the source check;
-//! 11-13 the number and the x32 bit; 14-113 the frequent argument checks; 114-205 the table of 92
-//! numbers; 206 a jump over the allow; 207 the allow; 208-685 the rare checks; 686 the refuse; the
+//! 11-13 the number and the x32 bit; 14-115 the frequent argument checks; 116-207 the table of 92
+//! numbers; 208 a jump over the allow; 209 the allow; 210-685 the rare checks; 686 the refuse; the
 //! tail from 687: the vDSO clock rule (8 instructions) when the vDSO range is known, then kill.
 
 use agentrun_aspace_sys::request;
+use agentrun_sentry_kernel::net::consts::SEND_FLAGS;
 use agentrun_sentry_kernel::net::options::{Call as OptionCall, filter_pairs};
 
 use super::blocks::{SocketKind, no_bit_of, one_of, options, socket};
@@ -65,9 +66,9 @@ pub const TABLE: [u32; 92] = [
     288, 42, 47, 48, 51, 52, 303, 439, 126, 116, 122, 123, // accept4 .. setfsgid
 ];
 
-/// The 44 `ioctl` requests, in their order: 22 of the switcher, then the terminal, file and
+/// The 46 `ioctl` requests, in their order: 22 of the switcher, then the terminal, file and
 /// network reads the sentry makes itself. No request makes an enter.
-pub const IOCTL_REQUESTS: [u32; 44] = [
+pub const IOCTL_REQUESTS: [u32; 46] = [
     request::READ,
     request::WRITE,
     request::MMAP,
@@ -112,6 +113,8 @@ pub const IOCTL_REQUESTS: [u32; 44] = [
     0x8942,
     0x8970,
     0x8912,
+    0x8905,
+    0x894B,
 ];
 
 /// The five `futex` operations: `FUTEX_WAIT | FUTEX_PRIVATE_FLAG` (the park), `FUTEX_WAKE |
@@ -123,8 +126,9 @@ pub const FUTEX_OPS: [u32; 5] = [128, 129, 137, 0, 1];
 /// The 14 `fcntl` commands, in their order.
 pub const FCNTL_COMMANDS: [u32; 14] = [3, 4, 1030, 2, 5, 6, 1031, 1032, 1033, 1034, 1, 0, 15, 10];
 
-/// `MSG_ZEROCOPY`.
-pub const MSG_ZEROCOPY: u32 = 0x400_0000;
+/// The flags no send of the sentry has: all but those the socket calls take. `MSG_ZEROCOPY` and
+/// `MSG_FASTOPEN` are among them, and so is every flag a later kernel adds.
+pub const SEND_REFUSED: u32 = !(SEND_FLAGS as u32);
 /// `PROT_EXEC`.
 pub const PROT_EXEC: u32 = 4;
 /// The `mmap` flags the sentry refuses itself: `MAP_HUGETLB`, `MAP_GROWSDOWN`, `MAP_LOCKED`,
@@ -215,15 +219,15 @@ pub fn program(text: Range, vdso: Option<Range>, refuse: u32) -> Result<Vec<Insn
     b.jump(JSET, X32_BIT, To::Next, To::Label(not_x32));
     b.ret(KILL_PROCESS);
     b.place(not_x32);
-    // 14-113: the frequent checks.
+    // 14-115: the frequent checks.
     one_of(&mut b, nr::IOCTL, 1, u32::MAX, &IOCTL_REQUESTS, refuse);
     one_of(&mut b, nr::FUTEX, 1, u32::MAX, &FUTEX_OPS, refuse);
-    no_bit_of(&mut b, nr::SENDMSG, 2, MSG_ZEROCOPY, refuse);
-    no_bit_of(&mut b, nr::SENDTO, 3, MSG_ZEROCOPY, refuse);
+    no_bit_of(&mut b, nr::SENDMSG, 2, SEND_REFUSED, refuse);
+    no_bit_of(&mut b, nr::SENDTO, 3, SEND_REFUSED, refuse);
     mmap(&mut b, refuse);
     no_bit_of(&mut b, nr::MPROTECT, 2, PROT_EXEC, refuse);
     one_of(&mut b, nr::FCNTL, 1, u32::MAX, &FCNTL_COMMANDS, refuse);
-    // 114-205: the table; 206: over the allow; 207: the allow.
+    // 116-207: the table; 208: over the allow; 209: the allow.
     let allow = b.label();
     let rare = b.label();
     for &n in &TABLE {
@@ -233,7 +237,7 @@ pub fn program(text: Range, vdso: Option<Range>, refuse: u32) -> Result<Vec<Insn
     b.place(allow);
     b.ret(ALLOW);
     b.place(rare);
-    // 208-685: the rare checks.
+    // 210-685: the rare checks.
     one_of(&mut b, nr::CLONE, 0, u32::MAX, &[THREAD_CLONE], refuse);
     one_of(&mut b, nr::SOCKETPAIR, 0, u32::MAX, &[1], refuse);
     one_of(&mut b, nr::MADVISE, 2, u32::MAX, &[4, 8], refuse);

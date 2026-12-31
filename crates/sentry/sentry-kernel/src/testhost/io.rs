@@ -1198,7 +1198,8 @@ impl SpaceIo for TestSpace {
         let host = self.socket_host()?;
         let total: u64 = ranges.iter().map(|r| r.1).sum();
         let mut recv = || {
-            let (n, m) = host.recv_msg(fd, total as usize, control.len(), flags)?;
+            let room = self.room_for(&*host, fd, ranges)?;
+            let (n, m) = host.recv_msg(fd, room, control.len(), flags)?;
             let mut done = 0usize;
             for &(addr, len) in ranges {
                 if done >= m.data.len() {
@@ -1234,6 +1235,33 @@ impl SpaceIo for TestSpace {
 const MSG_DONTWAIT: i32 = 0x40;
 
 impl TestSpace {
+    /// The bytes a receive of socket number `fd` asks for: those of `ranges`; of a stream, which
+    /// gives what fits before memory that faults and keeps the rest, those before the first that
+    /// no write reaches.
+    fn room_for(
+        &self,
+        host: &dyn super::SocketHost,
+        fd: i32,
+        ranges: &[(u64, u64)],
+    ) -> SysResult<usize> {
+        let mut room = 0;
+        for &(addr, len) in ranges {
+            let bad = match host.is_stream(fd) {
+                true => (0..len).find(|&i| self.write_faults(addr + i, 1)),
+                false => None,
+            };
+            room += bad.unwrap_or(len) as usize;
+            if bad.is_some() {
+                return if room == 0 {
+                    Err(Errno::EFAULT)
+                } else {
+                    Ok(room)
+                };
+            }
+        }
+        Ok(room)
+    }
+
     /// An `IO` request against a registry object.
     fn object_io(
         &self,
@@ -1274,7 +1302,6 @@ impl TestSpace {
         ranges: &[(u64, u64)],
         offset: u64,
     ) -> SysResult<u64> {
-        let total: u64 = ranges.iter().map(|r| r.1).sum();
         match op {
             IO_PREAD | IO_PWRITE => Err(Errno::ESPIPE),
             _ if offset != 0 => Err(Errno::EINVAL),
@@ -1289,7 +1316,8 @@ impl TestSpace {
                 host.send_msg(fd, &msg).map(|n| n as u64)
             }
             IO_READ => {
-                let (n, m) = host.recv_msg(fd, total as usize, 0, MSG_DONTWAIT)?;
+                let room = self.room_for(host, fd, ranges)?;
+                let (n, m) = host.recv_msg(fd, room, 0, MSG_DONTWAIT)?;
                 self.scatter(ranges, &m.data)?;
                 Ok(n as u64)
             }

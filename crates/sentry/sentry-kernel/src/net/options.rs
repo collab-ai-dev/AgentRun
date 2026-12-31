@@ -29,6 +29,8 @@ pub const TABLE: [Row; 115] = [
     (SOL_SOCKET, 19, 4),  // SO_SNDLOWAT
     (SOL_SOCKET, 29, 4),  // SO_TIMESTAMP
     (SOL_SOCKET, 35, 4),  // SO_TIMESTAMPNS
+    (SOL_SOCKET, 63, 4),  // SO_TIMESTAMP_NEW
+    (SOL_SOCKET, 64, 4),  // SO_TIMESTAMPNS_NEW
     (SOL_SOCKET, 11, 4),  // SO_NO_CHECK
     (SOL_SOCKET, 27, 4),  // SO_DETACH_FILTER
     (SOL_SOCKET, 44, 4),  // SO_LOCK_FILTER
@@ -57,8 +59,6 @@ pub const TABLE: [Row; 115] = [
     (IPPROTO_TCP, 10, 4),   // TCP_WINDOW_CLAMP
     (IPPROTO_TCP, 25, 4),   // TCP_NOTSENT_LOWAT
     (IPPROTO_TCP, 36, 4),   // TCP_INQ
-    (IPPROTO_TCP, 23, 4),   // TCP_FASTOPEN
-    (IPPROTO_TCP, 30, 4),   // TCP_FASTOPEN_CONNECT
     (IPPROTO_TCP, 11, 512), // TCP_INFO
     (IPPROTO_TCP, 13, 16),  // TCP_CONGESTION
     // IPPROTO_IP.
@@ -139,6 +139,15 @@ pub fn size_of(level: i32, name: i32) -> Option<usize> {
         .map(|&(_, _, s)| s)
 }
 
+/// What an IPv6 socket is asked to keep of each packet it receives.
+pub const IPV6_PER_PACKET: [i32; 5] = [
+    49, // IPV6_RECVPKTINFO
+    51, // IPV6_RECVHOPLIMIT
+    66, // IPV6_RECVTCLASS
+    74, // IPV6_RECVORIGDSTADDR
+    11, // IPV6_FLOWINFO
+];
+
 /// The options that need `CAP_NET_ADMIN` (or `CAP_NET_RAW`), which no sentry thread holds.
 pub const NEEDS_ADMIN: [(i32, i32); 9] = [
     (SOL_SOCKET, 33),   // SO_RCVBUFFORCE
@@ -160,16 +169,12 @@ pub enum Call {
 }
 
 /// The sentry's filter's allowed pairs of a call, by level in ascending order, each level's
-/// options ascending: the table, plus `SO_PEERCRED` for `getsockopt` and the 64-bit timeouts
-/// (66, 67) for `setsockopt`, which the sentry uses itself.
+/// options ascending: the table, plus `SO_PEERCRED` for `getsockopt`, which the sentry uses
+/// itself.
 pub fn filter_pairs(call: Call) -> Vec<(i32, Vec<i32>)> {
     let mut rows: Vec<(i32, i32)> = TABLE.iter().map(|&(l, n, _)| (l, n)).collect();
-    match call {
-        Call::Get => rows.push((SOL_SOCKET, 17)),
-        Call::Set => {
-            rows.push((SOL_SOCKET, 66));
-            rows.push((SOL_SOCKET, 67));
-        }
+    if call == Call::Get {
+        rows.push((SOL_SOCKET, 17));
     }
     rows.sort_unstable();
     rows.dedup();

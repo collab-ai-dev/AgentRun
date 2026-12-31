@@ -1,4 +1,4 @@
-//! Refusals: a call number with no arm, and the nine kinds of the sentry's own rules. Each goes
+//! Refusals: a call number with no arm, and the ten kinds of the sentry's own rules. Each goes
 //! through one function of the thread's context, which counts it and logs the first of its kind.
 //! A refusal is the error path of one call, so the counts share their cache lines and a served
 //! call pays nothing.
@@ -30,10 +30,12 @@ pub enum RefusalKind {
     RouteChange = 7,
     /// A group of route events off the list.
     RouteGroup = 8,
+    /// `TCP_FASTOPEN` of a listener.
+    FastOpen = 9,
 }
 
 /// The number of kinds.
-pub const KINDS: usize = 9;
+pub const KINDS: usize = 10;
 
 impl RefusalKind {
     pub const ALL: [RefusalKind; KINDS] = [
@@ -46,6 +48,7 @@ impl RefusalKind {
         RefusalKind::RouteRead,
         RefusalKind::RouteChange,
         RefusalKind::RouteGroup,
+        RefusalKind::FastOpen,
     ];
 
     /// The kind's index in the counts.
@@ -65,6 +68,7 @@ impl RefusalKind {
             RefusalKind::RouteRead => "route-read",
             RefusalKind::RouteChange => "route-change",
             RefusalKind::RouteGroup => "route-group",
+            RefusalKind::FastOpen => "fast-open",
         }
     }
 }

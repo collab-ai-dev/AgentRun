@@ -21,6 +21,18 @@ impl Kind {
         self.family == AF_UNIX && self.ty == SOCK_STREAM
     }
 
+    /// A byte stream, of either kind.
+    pub fn is_stream(&self) -> bool {
+        self.is_unix_stream() || self.is_tcp()
+    }
+
+    /// A ping socket.
+    pub fn is_ping(&self) -> bool {
+        self.is_ip()
+            && self.ty == SOCK_DGRAM
+            && matches!(self.protocol, IPPROTO_ICMP | IPPROTO_ICMPV6)
+    }
+
     /// Whether the socket is connection-oriented Unix (stream or sequenced packet).
     pub fn is_unix_connected(&self) -> bool {
         self.family == AF_UNIX && (self.ty == SOCK_STREAM || self.ty == SOCK_SEQPACKET)

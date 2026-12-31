@@ -157,14 +157,15 @@ impl Flight {
         self.tokens.is_empty()
     }
 
-    /// Records a token and raises its counts.
-    pub fn add(&mut self, key: Key, token: FileToken) {
+    /// Records a token and raises its counts. A token the key named before is the caller's to
+    /// drop, with the lock released.
+    pub fn add(&mut self, key: Key, token: FileToken) -> Option<FileToken> {
         *self.users.entry(token.uid).or_insert(0) += 1;
         add_count(half_of(&token.file), true);
         add_count(token.queue.upgrade().as_ref(), true);
-        if let Some(old) = self.tokens.insert(key, token) {
-            self.give_back(&old);
-        }
+        let old = self.tokens.insert(key, token)?;
+        self.give_back(&old);
+        Some(old)
     }
 
     fn give_back(&mut self, token: &FileToken) {
@@ -176,6 +177,11 @@ impl Flight {
         }
         add_count(half_of(&token.file), false);
         add_count(token.queue.upgrade().as_ref(), false);
+    }
+
+    /// The files in flight.
+    pub fn files(&self) -> Vec<Arc<OpenFile>> {
+        self.tokens.values().map(|t| Arc::clone(&t.file)).collect()
     }
 
     /// The open file a token names, for a peek, which leaves the token.
