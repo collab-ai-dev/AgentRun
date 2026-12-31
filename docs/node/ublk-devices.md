@@ -84,7 +84,9 @@ process that added it dies. So each remote process proves it lives:
 1. At start, before its first add, the process mints a random mark and creates its file in
 `pool.ublk.mark_directory`, one tmpfs directory for every node of the host: it creates the file
 under another name, locks it with `flock`, and renames it into place without replacing, so no sweep
-finds it unlocked. It holds the lock for life. A process whose host qualifies ublk refuses to start
+finds it unlocked. It holds the lock for life. The process makes the directory with mode 0755, and refuses one that everybody may write: who can lock or
+remove a mark there decides which started devices are deleted. The file states the process's ID, and the path, the device and the inode
+number of the node's system directory, where the records are by which a next process serves its devices again. A process whose host qualifies ublk refuses to start
 where it cannot mint one.
 
 2. Every device it adds carries the mark: a random non-zero u64 written into the device's `ublksrv_flags` at `UBLK_CMD_ADD_DEV`, which the kernel
@@ -93,18 +95,23 @@ compares the flags it asked for with those the driver answers: a device that lac
 deleted and refused. A start reads the parameters back in the same way: size, block size and the read-only attribute.
 
 3. One thread, `device-sweep`, sweeps what gone processes left. It begins after the process took every device that its
-records name in hand or gave it up ([Recovery by a new remote process](#recovery-by-a-new-remote-process)), and does two
+records name in hand or gave it up ([Recovery by a new remote process](#recovery-by-a-new-remote-process)), and does three
 things one after the other:
    - **Started devices, by their records** ([Records of started devices](#records-of-started-devices)). A device is stopped
 and deleted only where `GET_DEV_INFO` shows the recorded mark, sysfs shows the recorded disk sequence number, and the
 mark's lock can be taken. Each stop has a thread of its own, and the sweep waits 10 s for it: a delete waits for whatever
 has the device open.
+   - **Started devices of a node that is gone for good, by their marks.** A cell that is torn down and a node that is retired
+take their records with them. So where a mark's file names a system directory that was removed, and the mark's lock can be
+taken, the sweep of any other node's process stops and deletes every device of the mark. A directory was removed where its filesystem is there and the
+path is free or leads to another inode. A filesystem that is not mounted, and any error, prove nothing: the device stays. This part
+runs again each hour while the process serves, and counts what it finds in `agentrun_remote_gone_nodes_devices_total`.
    - **Unstarted devices, by their marks.** It lists `/sys/class/ublk-char/ublkc<N>`, reads each device's information, and
 treats a device as unstarted when its state is `UBLK_S_DEV_DEAD` and its `ublksrv_pid` is 0 or less. It deletes one only
 where its mark's file exists **and** its lock can be taken, which proves the holder gone, and deletes under that lock.
 
    It removes a mark's file once no device of the host carries the mark. A device whose mark has no file is never touched, and
-neither is a started device that no record names.
+neither is a started device that no record names while its node's directory stands.
 
 4. Each deletion waits while a start runs and for 100 ms after the last, as a refill does: the driver takes deletions one at a
 time host-wide. A pass waits 5 s for that in all; where the starts never pause, each device left then waits 100 ms at most and is
@@ -209,10 +216,11 @@ The start logs each step's time (parameters, open, arm, start, node), its queue 
 ## A queue's end
 
 A queue ends when the driver aborts its fetches as the device stops, when its supervisor ends it, or
-when its ring fails. Every end closes the ring on the process's one closing thread (opening and closing
-a ring wait on the mmap lock; a ring thread that waited there would hold every queue it serves). The
-driver may still copy into the buffer of a tag it holds after the close returns, so a ring closed while
-the driver holds a tag keeps its buffers for the rest of the process. A read that panics on the device
+when its ring fails. What it leaves, the map of its descriptors and its hold on the character device, goes on the process's
+one closing thread, and the thread that starts a device maps the descriptors of its queues: a map and an unmap wait for the
+locks of the process's address space, and a ring thread that waited there would hold every queue it serves. A queue that the
+driver armed only in part fails its device's start; it keeps its place on its ring thread until the stop of the device aborts
+the fetches that the driver has. A read that panics on the device
 pool is answered `EIO` and raises the device's failure; under user copy the queue goes on.
 
 **An error of the ring.** A ring thread serves queues of many devices, so one error reaches many guests. An error of
@@ -289,9 +297,22 @@ number, so a copy past its lease would open another tenant's disk.
 
 ## Disk devices kept started
 
-**Not built**: a disk's device stops after its last guest, because nothing yet proves that no VMM still has it open
-(step 1). What is built is the devices [started ahead of demand](#devices-started-ahead); the node file takes
-`started_high_watermark` and `started_idle_secs`, and nothing reads them. The design:
+**For the same bytes.** The device of a disk base, or of an image that several disks share, stays started when its last member
+leaves: at most `pool.ublk.disk.started_high_watermark` of each of the two kinds, for `pool.ublk.disk.started_idle_secs`
+(0 keeps none), the one unused longest going first. The next open of the same key joins it: no device command, its first
+reads made, its pages in the host's cache. Nothing of another chain can show, so nothing has to be proved about its page
+cache or its openers.
+
+- It reads under the copies its founder was granted. While it has a member, that member's run claims every copy of the
+objects it names; with none, a copy may be deleted. So an open joins an unused device only where it names the same copies,
+and founds one of its own where it does not.
+- It gives way: to a founding that finds its kind full (`remote_block.lower_device.max_devices`), when the host holds nearly
+as many devices as its driver allows, to `ReleaseStock`, and to the end of the process, which stops it first. A process that
+was killed leaves it, and the next one stops it with everything else that no backing names.
+- `agentrun_remote_idle_devices` counts them, `agentrun_remote_idle_devices_joined_total` the opens that joined one.
+
+**For another chain: not built**, because nothing yet proves that no VMM still has the device open (step 1). What is
+built besides is the devices [started ahead of demand](#devices-started-ahead). The design:
 
 An immutable disk device can stay started for another source after all memberships and descriptor
 leases end. A start handed one skips `START_DEV` and the elevator switch; the release before it skips
@@ -359,7 +380,7 @@ more says that the kernel's locks are taken, and the next rests for as long. Sta
 then it starts one device beside them and waits anew (`agentrun_remote_device_ahead_beside_starts_total`), so a node that never
 rests still keeps devices ahead. The thread records the device under the device's own mark before anything that
 can wait, keeps it, and writes the served shapes when they change. With no shape short it looks again after 1 s; after
-a failed start ahead it waits 10 s.
+a failed start ahead it waits 100 ms, twice as long after each failure that follows, and at most 10 s.
 
 6. A take passes over no failure: a kept device whose queue failed while it waited is stopped, and its start adds its
 own (`agentrun_remote_device_ahead_failed_total`), as one whose resize fails is.
@@ -459,17 +480,22 @@ node without it cannot restart the remote process under its guests.
 `<run_dir>/shared`, looks at every device that a record there names, and enters it in the table of the node's shared devices
 under its recorded name. Each backing then joins its devices by the names in its `devices.json` and waits for none of them. The
 devices are taken back beside each other on at most 64 threads; a device that is not taken back within 60 s, with the open of
-its chain, ends its members, and its keeper ends each VM. A device that no backing named goes once every backing was read; where
+its chain, ends its members, and its keeper ends each VM. **A chain that cannot be read for a reason that may pass ends nobody**
+(an origin that is down, a credential that is not there yet: a map, an index or a layer's head that the node does not hold has
+to come from there): the device stays as it is, before any command, and is tried again after 1 s, doubling to 30 s, for at most
+600 s. Its guests stall meanwhile, and the keeper ends one whose requests wait longer than its own bound. An answer that no wait
+changes (no such object, a chain that does not decode, another size) ends the device at once. A device that no backing named goes once every backing was read; where
 a backing's records cannot be read it stays, because that backing may use it.
 
 No step here opens the block device: an open of a device whose server died waits for the next server.
 
 A device is taken back in this order:
 
-1. Read the device's state and wait until it is `QUIESCED` or `DEAD`, in steps of 50 ms, for the device's own request timeout
+1. Read the device's state and wait until it is `QUIESCED`, in steps of 50 ms, for the device's own request timeout
 (`queue/io_timeout`, 30 s by default) and 10 s more. The driver learns of a dead server at once where it holds a fetch of the
 device; where every tag of a queue was being served it holds none, and learns of it from the block layer's timeout of the
-oldest request.
+oldest request. A device that is `DEAD` was stopped or never started, and the driver recovers it on no ask: it is refused at
+once, before any command, and deleted.
 
 2. Require the same queue count, depth and largest transfer the device was created with: the kernel keeps
 the descriptor area's layout of its creation, and a replacement that armed another shape would read
@@ -509,7 +535,7 @@ identifier finds it taken.
 
 | Limit | Effect | Where it is tracked |
 |---|---|---|
-| A started device that no record of its node names is never swept: the run directory was lost, or its record cannot be read | A leak until the host resets, which holds up the host's `sync` | A sweep by the mark alone would stop a device that a node with an unreadable record still serves |
+| A started device that no record of its node names stays while the node's system directory does: the run directory was lost, or its record cannot be read | A leak until that directory goes or the host resets, which holds up the host's `sync` | A sweep by the mark alone would stop a device that a node with an unreadable record still serves |
 | A process that dies between `START_USER_RECOVERY` and the end of the recovery costs the device's guests | They end with `backing_lost` | A second recovery is not safe on the kernels measured |
 | On a driver that does not resize (6.8), a started device fits only its exact shape, so no device is started ahead and the kinds' counts are kept added | Each start starts its device on its path | [decisions/open-questions.md](../decisions/open-questions.md#device-starts-in-a-burst) |
 | Where the driver resizes, no added device of the memory or disk-base shape is stocked from the start | A burst of more than 128 distinct checkpoints or images adds and starts each further device on its path; not measured | The same |

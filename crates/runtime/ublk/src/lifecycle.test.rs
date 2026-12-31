@@ -271,11 +271,14 @@ fn a_recovery_waits_retries_arms_and_ends() {
 }
 
 #[test]
-fn a_dead_device_is_taken_back_too() {
+fn a_dead_device_is_refused_at_once() {
     let script = Script::default();
     script.states.lock().push_back(UBLK_S_DEV_DEAD);
     let clock = FakeClock::new();
-    recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap();
+    let begin = || panic!("the driver recovers no device that was stopped");
+    let err = recover_device(&script, &clock, recovery(1), begin, || Ok(())).unwrap_err();
+    assert!(matches!(err, UblkError::NotQuiesced { .. }));
+    assert!(clock.slept.lock().is_empty());
 }
 
 #[test]

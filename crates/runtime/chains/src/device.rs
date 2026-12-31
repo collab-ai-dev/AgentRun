@@ -10,6 +10,7 @@ use std::path::Path;
 
 use agentrun_block_sys::{BlockIdentity, ExpectedDevice};
 use agentrun_cow::DeviceDescriptor;
+use agentrun_cow::device::DeviceRecord;
 use snafu::{ResultExt, ensure};
 
 use crate::error::{DeviceSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
@@ -114,6 +115,50 @@ pub fn device_stands(vm: &VmDir, name: &str) -> Result<bool> {
             disk_sequence: descriptor.disk_sequence,
         })
         .is_ok())
+}
+
+/// Refuses `base`, open as what the descriptor `name` in `dir` stands for, where it is another
+/// device than the one bound: a number is given to a new device once its last one is gone, and a
+/// reader of the chain would read another disk. A file in the device's place (the decoded copy of
+/// what it serves) is held to its size, and to nothing where the chain is a hold's: a hold keeps
+/// no descriptor, because it is no lease of a device.
+pub(crate) fn check_bound(dir: &Path, name: &str, base: &fs::File) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let path = dir.join(name);
+    let held = base.metadata().context(IoSnafu {
+        op: "read what a chain stands on",
+        path: &path,
+    })?;
+    let is_device = held.file_type().is_block_device();
+    let bytes = match fs::read(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_device => return Ok(()),
+        read => read.context(IoSnafu {
+            op: "read a device descriptor",
+            path: &path,
+        })?,
+    };
+    if !is_device && DeviceRecord::decode(&bytes).is_ok() {
+        return Ok(());
+    }
+    let descriptor = DeviceDescriptor::decode(&bytes).context(FormatSnafu)?;
+    if !is_device {
+        ensure!(
+            held.len() == descriptor.size,
+            RefusedSnafu {
+                reason: "a base of another size than the device it stands for",
+            }
+        );
+        return Ok(());
+    }
+    BlockIdentity::read(base)
+        .and_then(|identity| {
+            identity.verify(&ExpectedDevice {
+                device_number: descriptor.device_number,
+                size: descriptor.size,
+                disk_sequence: descriptor.disk_sequence,
+            })
+        })
+        .context(DeviceSnafu)
 }
 
 /// Opens the device that `alias` leads to; none where it is gone: a link to a node that went with

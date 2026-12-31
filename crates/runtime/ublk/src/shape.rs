@@ -204,8 +204,6 @@ pub const READ_AHEAD_AGAIN: [Duration; 4] = [
 pub struct DeviceSettings {
     /// A served disk's shape (`remote_block.device.*`).
     pub disk: DeviceShape,
-    /// A shared image's device under user copy: deeper queues (`queue_depth` 256 by default).
-    pub lower: DeviceShape,
     /// A memory device's shape (`remote_memory.device_queues` queues of the disk's depth and
     /// transfer).
     pub memory: DeviceShape,
@@ -221,10 +219,6 @@ impl Default for DeviceSettings {
     fn default() -> Self {
         DeviceSettings {
             disk: DeviceShape::DEFAULT,
-            lower: DeviceShape {
-                queue_depth: 256,
-                ..DeviceShape::DEFAULT
-            },
             memory: DeviceShape::DEFAULT,
             worker_stall: Duration::from_secs(120),
             memory_read_ahead_kib: MEMORY_READ_AHEAD_KIB,
@@ -237,7 +231,6 @@ impl DeviceSettings {
     /// Refuses settings out of their bounds.
     pub fn validate(&self) -> Result<()> {
         self.disk.validate()?;
-        self.lower.validate()?;
         self.memory.validate()?;
         let stall = self.worker_stall.as_secs();
         if !(60..=3600).contains(&stall) {

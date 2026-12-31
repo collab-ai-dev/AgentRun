@@ -303,7 +303,8 @@ pub struct ChainReader {
 }
 
 impl ChainReader {
-    /// A reader of `chain`, whose base is the raw file at `base`.
+    /// A reader of `chain`, whose base is at `base`: a raw file, or the served device its
+    /// descriptor binds, which is checked to be that one.
     pub fn open(chain: &DiskChain, base: &Path) -> Result<Self> {
         let mut layers = Vec::new();
         if let Some(writer) = chain.writer() {
@@ -317,6 +318,9 @@ impl ChainReader {
             op: "open the base",
             path: base,
         })?;
+        if let (ParentKind::DeviceDescriptor, name) = chain.base() {
+            crate::device::check_bound(chain.dir(), name, &base)?;
+        }
         Ok(ChainReader {
             layers,
             base,

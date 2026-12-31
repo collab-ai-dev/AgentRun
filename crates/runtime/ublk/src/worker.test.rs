@@ -37,10 +37,9 @@ pub(crate) struct Driver {
     pub(crate) panics: bool,
     /// The rings that were closed.
     pub(crate) closed: usize,
-    /// The errno the next command push answers.
+    /// The errno the next command push answers, after as many pushes that are taken.
     refuse_push: Option<i32>,
-    /// A queue whose descriptors cannot be mapped.
-    unmappable: Option<u16>,
+    refuse_after: usize,
     /// The submissions that fit before the ring is full, if bounded.
     capacity: Option<usize>,
     /// Submissions queued since the ring was last entered.
@@ -49,8 +48,19 @@ pub(crate) struct Driver {
     most_pending: usize,
 }
 
+/// What the threads that map descriptors do, apart from the driver: a queue is mapped by whoever
+/// starts it, which may hold the driver meanwhile.
+#[derive(Default)]
+struct Maps {
+    /// A queue whose descriptors cannot be mapped.
+    unmappable: Option<u16>,
+    /// The threads that mapped a queue's descriptors, and those that unmapped them.
+    mapped_on: Vec<Option<String>>,
+    unmapped_on: Vec<Option<String>>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Fake(Arc<(Mutex<Driver>, Condvar)>);
+pub(crate) struct Fake(Arc<(Mutex<Driver>, Condvar)>, Arc<Mutex<Maps>>);
 
 impl Fake {
     pub(crate) fn with<T>(&self, f: impl FnOnce(&mut Driver) -> T) -> T {
@@ -129,32 +139,39 @@ struct FakeDescriptors {
     depth: u16,
 }
 
-impl QueueRing for FakeRing {
-    type Descriptors = FakeDescriptors;
-
-    fn map_descriptors(
-        &self,
-        _device: &Arc<OwnedFd>,
-        q_id: u16,
-        depth: u16,
-    ) -> io::Result<FakeDescriptors> {
-        if self.fake.with(|d| d.unmappable) == Some(q_id) {
-            return Err(io::Error::from_raw_os_error(EINVAL));
-        }
-        Ok(FakeDescriptors {
-            fake: self.fake.clone(),
-            q_id,
-            depth,
-        })
-    }
-
-    fn descriptor(descriptors: &FakeDescriptors, tag: u16) -> Option<UblkIoDescriptor> {
-        if tag >= descriptors.depth {
+impl Descriptors for FakeDescriptors {
+    fn get(&self, tag: u16) -> Option<UblkIoDescriptor> {
+        if tag >= self.depth {
             return None;
         }
-        descriptors
-            .fake
-            .with(|d| d.descriptors.get(&(descriptors.q_id, tag)).copied())
+        self.fake
+            .with(|d| d.descriptors.get(&(self.q_id, tag)).copied())
+    }
+}
+
+impl Drop for FakeDescriptors {
+    fn drop(&mut self) {
+        let named = std::thread::current().name().map(str::to_owned);
+        self.fake.1.lock().unmapped_on.push(named);
+    }
+}
+
+impl QueueRing for FakeRing {
+    fn maps(&self) -> MapDescriptors {
+        let fake = self.fake.clone();
+        Box::new(move |_device, q_id, depth| {
+            let mut maps = fake.1.lock();
+            if maps.unmappable == Some(q_id) {
+                return Err(io::Error::from_raw_os_error(EINVAL));
+            }
+            let named = std::thread::current().name().map(str::to_owned);
+            maps.mapped_on.push(named);
+            Ok(Box::new(FakeDescriptors {
+                fake: fake.clone(),
+                q_id,
+                depth,
+            }))
+        })
     }
 
     fn room(&mut self) -> usize {
@@ -174,7 +191,9 @@ impl QueueRing for FakeRing {
         user_data: u64,
     ) -> io::Result<()> {
         self.fake.with(|d| {
-            if let Some(errno) = d.refuse_push.take() {
+            if d.refuse_push.is_some() && d.refuse_after > 0 {
+                d.refuse_after -= 1;
+            } else if let Some(errno) = d.refuse_push.take() {
                 return Err(io::Error::from_raw_os_error(errno));
             }
             if d.capacity.is_some_and(|c| d.pending >= c) {
@@ -243,6 +262,10 @@ impl QueueRing for FakeRing {
             std::mem::take(&mut d.panics)
         });
         assert!(!panics, "the test ends the ring thread");
+    }
+
+    fn has_overflowed(&mut self) -> bool {
+        false
     }
 }
 
@@ -647,6 +670,86 @@ fn a_commit_the_ring_refuses_ends_its_tag_and_fails_the_queue() {
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Failed { errno: EBADF }));
 }
 
+/// A queue the driver takes only a part of fails its start. The rest of it ends with the device's
+/// stop, and nothing of it stays on the thread, which serves the next queue.
+#[test]
+fn a_queue_that_is_armed_in_part_leaves_nothing_behind() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    fake.with(|d| (d.refuse_push, d.refuse_after) = (Some(EINVAL), 2));
+    assert!(thread.serve(spec(&device, 0, &backend)).is_err());
+    assert_eq!(thread.queues(), 1, "the driver holds two of its fetches");
+    for tag in 0..2 {
+        fake.complete(0, tag, UBLK_IO_RES_ABORT);
+    }
+    fake.wait_for("its end", |_| (thread.queues() == 0).then_some(()));
+    // One of which the driver took nothing goes at once.
+    fake.with(|d| d.refuse_push = Some(EINVAL));
+    assert!(thread.serve(spec(&device, 1, &backend)).is_err());
+    fake.wait_for("its end", |_| (thread.queues() == 0).then_some(()));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
+/// A map or an unmap waits for locks that the whole process shares: the ring thread makes neither.
+#[test]
+fn a_ring_thread_maps_and_unmaps_nothing() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));
+    let handle = thread.serve(spec(&device, 0, &backend)).unwrap();
+    fake.abort_all(SHAPE.queue_depth, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+    let here = std::thread::current().name().map(str::to_owned);
+    let maps = fake.1.lock();
+    assert_eq!(maps.mapped_on, [here]);
+    assert_eq!(maps.unmapped_on, [Some("ublk-close".to_owned())]);
+}
+
+/// Large answers reach the driver a few at a time: a small one among them waits for no more than
+/// what one entry carries.
+#[test]
+fn the_answers_of_large_reads_are_handed_over_before_many_are_copied() {
+    const DEPTH: u16 = 16;
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let backend = Arc::new(BackendSlot::bound(Box::new(GatedRef(Gated::new(
+        &[],
+        true,
+    )))));
+    let mut spec = spec(&device, 0, &backend);
+    spec.shape.queue_depth = DEPTH;
+    let handle = thread.serve(spec).unwrap();
+    fake.wait_for("every fetch", |d| {
+        (d.held.len() == usize::from(DEPTH)).then_some(())
+    });
+    let length = SHAPE.max_io_bytes;
+    fake.with(|d| {
+        d.most_pending = 0;
+        for tag in 0..DEPTH {
+            let read = desc(UBLK_IO_OP_READ, 0, length / SECTOR as u32);
+            d.descriptors.insert((0, tag), read);
+            let user_data = d.held.remove(&(0, tag)).unwrap();
+            let result = UBLK_IO_RES_OK;
+            d.done.push_back(IoCompletion { user_data, result });
+        }
+    });
+    for tag in 0..DEPTH {
+        assert_eq!(fake.commit(0, tag, 1), length as i32);
+    }
+    fake.wait_for("the last entry", |d| (d.pending == 0).then_some(()));
+    let most = fake.with(|d| d.most_pending);
+    let together = COPIED_TOGETHER / length as usize;
+    assert!(most <= together + 1, "{most} waited together");
+    fake.abort_all(DEPTH, &[0]);
+    assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
+}
+
 #[test]
 fn a_backing_that_panics_is_answered_eio_and_fails_the_device() {
     let fake = Fake::default();
@@ -808,7 +911,7 @@ fn an_error_that_goes_away_costs_no_queue() {
 #[test]
 fn a_queue_whose_descriptors_cannot_be_mapped_is_refused() {
     let fake = Fake::default();
-    fake.with(|d| d.unmappable = Some(1));
+    fake.1.lock().unmappable = Some(1);
     let thread = ring_thread(&fake);
     let (_file, device) = char_device();
     let backend = Arc::new(BackendSlot::bound(Box::new(Memory::new())));

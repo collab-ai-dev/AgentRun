@@ -78,10 +78,104 @@ pub struct MarkFile {
     _file: File,
 }
 
+/// The directory that a process's node keeps its state in, as the process's mark states it. With
+/// that directory the last record goes by which anyone could serve the process's devices again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NodeHome {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl NodeHome {
+    fn of(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let path = fs::canonicalize(path)?;
+        let is = fs::metadata(&path)?;
+        Ok(NodeHome {
+            path,
+            dev: is.dev(),
+            ino: is.ino(),
+        })
+    }
+
+    /// The lines of a mark's file after its first, which is the process's ID.
+    fn text(&self) -> String {
+        format!("{} {}\n{}\n", self.dev, self.ino, self.path.display())
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines().skip(1);
+        let (dev, ino) = lines.next()?.split_once(' ')?;
+        let path = PathBuf::from(lines.next()?);
+        path.is_absolute().then_some(NodeHome {
+            path,
+            dev: dev.parse().ok()?,
+            ino: ino.parse().ok()?,
+        })
+    }
+
+    /// Whether the directory was removed. One that is only out of sight, on a filesystem that is
+    /// not mounted now, was not; and where the host does not say, it was not either.
+    fn is_removed(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let mut at = self.path.as_path();
+        loop {
+            match fs::symlink_metadata(at) {
+                // Its filesystem is there: it is itself, or another one took its name, or its
+                // name is free.
+                Ok(is) if is.dev() == self.dev => {
+                    return at != self.path || is.ino() != self.ino;
+                }
+                Ok(_) => return false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+            let Some(above) = at.parent() else {
+                return false;
+            };
+            at = above;
+        }
+    }
+}
+
+/// Refuses a directory that everybody may write: who can lock or remove a mark there decides which
+/// started devices are deleted.
+fn refuse_shared(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let is = fs::metadata(dir).context(IoSnafu {
+        op: format!("look at {}", dir.display()),
+    })?;
+    if is.mode() & 0o002 == 0 {
+        return Ok(());
+    }
+    MarkSnafu {
+        reason: format!(
+            "{} is writable by everybody (mode {:o})",
+            dir.display(),
+            is.mode() & 0o7777
+        ),
+    }
+    .fail()
+}
+
 impl MarkFile {
     /// Mints this process's mark and creates its file in `dir`: under another name, locked, then
-    /// linked into place without replacing, so no sweep ever finds it unlocked.
-    pub fn create(dir: &Path) -> Result<Self> {
+    /// linked into place without replacing, so no sweep ever finds it unlocked. The file states
+    /// where the process's node keeps its state, in `home` where one is given.
+    pub fn create(dir: &Path, home: Option<&Path>) -> Result<Self> {
+        let home = home.map(|home| {
+            NodeHome::of(home).context(IoSnafu {
+                op: format!("look at {}", home.display()),
+            })
+        });
+        let home = home.transpose()?.map(|home| home.text());
+        refuse_shared(dir)?;
+        let text = format!(
+            "{}\n{}",
+            std::process::id(),
+            home.as_deref().unwrap_or_default()
+        );
         for _ in 0..8 {
             let mark = DeviceMark::mint()?;
             let path = dir.join(mark.file_name());
@@ -95,7 +189,7 @@ impl MarkFile {
                     op: format!("create {}", staging.display()),
                 })?;
             let linked = lock(&file)
-                .and_then(|()| file.write_all(&std::process::id().to_string().into_bytes()))
+                .and_then(|()| file.write_all(text.as_bytes()))
                 .and_then(|()| fs::hard_link(&staging, &path));
             let _ = fs::remove_file(&staging);
             match linked {
@@ -140,6 +234,13 @@ impl MarkFile {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether the node of the process that minted `mark` is gone from the host for good: its mark's
+/// file in `dir` says where the node kept its state, and that directory was removed.
+pub fn node_is_gone(dir: &Path, mark: DeviceMark) -> bool {
+    let text = fs::read_to_string(dir.join(mark.file_name())).unwrap_or_default();
+    NodeHome::parse(&text).is_some_and(|home| home.is_removed())
 }
 
 /// Where a mark's lock stands.

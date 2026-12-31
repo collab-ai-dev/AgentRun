@@ -9,25 +9,29 @@ use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
 use crate::wake::eventfd;
-use crate::worker::{QueueRing, QueueThread, ReadPool};
+use crate::worker::{Descriptors, MapDescriptors, QueueRing, QueueThread, ReadPool};
 
 /// Submissions of a ring thread's ring.
 pub const RING_ENTRIES: u32 = 1024;
 
-impl QueueRing for IoRing {
-    type Descriptors = IoDescriptors;
+/// Completions of a ring thread's ring: each tag of each of its queues may complete at once, as
+/// when many devices stop together. 4,096 devices of 4 queues of 64 tags are as many on each of 64
+/// threads. Past it the kernel allocates a place for each completion, and one it has no memory for
+/// is lost, and with it the ring.
+const RING_COMPLETIONS: u32 = 16_384;
 
-    fn map_descriptors(
-        &self,
-        device: &Arc<OwnedFd>,
-        q_id: u16,
-        depth: u16,
-    ) -> std::io::Result<IoDescriptors> {
-        IoDescriptors::map(device.as_fd(), q_id, depth)
+impl Descriptors for IoDescriptors {
+    fn get(&self, tag: u16) -> Option<UblkIoDescriptor> {
+        IoDescriptors::get(self, tag)
     }
+}
 
-    fn descriptor(descriptors: &IoDescriptors, tag: u16) -> Option<UblkIoDescriptor> {
-        descriptors.get(tag)
+impl QueueRing for IoRing {
+    fn maps(&self) -> MapDescriptors {
+        Box::new(|device, q_id, depth| {
+            let mapped = IoDescriptors::map(device.as_fd(), q_id, depth)?;
+            Ok(Box::new(mapped) as Box<dyn Descriptors>)
+        })
     }
 
     fn room(&mut self) -> usize {
@@ -59,13 +63,17 @@ impl QueueRing for IoRing {
     fn reap(&mut self, out: &mut Vec<IoCompletion>) {
         IoRing::reap(self, out)
     }
+
+    fn has_overflowed(&mut self) -> bool {
+        IoRing::has_overflowed(self)
+    }
 }
 
 impl QueueThread {
     /// Starts a ring thread named `name` over a new ring of its own; reads no backing detaches
     /// go to `pool`.
     pub fn spawn(name: String, pool: Arc<ReadPool>) -> Result<Self> {
-        let ring = IoRing::new(RING_ENTRIES).context(IoSnafu {
+        let ring = IoRing::new(RING_ENTRIES, RING_COMPLETIONS).context(IoSnafu {
             op: "set up a ublk ring",
         })?;
         let wake = Arc::new(eventfd()?);

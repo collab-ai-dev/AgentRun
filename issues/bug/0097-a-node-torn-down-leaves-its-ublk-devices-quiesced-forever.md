@@ -3,7 +3,7 @@ id: 97
 title: "A node removed after its remote process stopped leaves its ublk devices quiesced forever, and every whole-host sync hangs on them"
 type: bug
 labels: [type/bug, area/remote, area/node, platform/x86_64, priority/p2]
-status: open
+status: in-progress
 opened: 2026-12-11
 milestone: M8
 ---
@@ -18,7 +18,8 @@ Branch `feat/kvm`. Found by code reading; the platform does not matter.
 
 ## Steps to reproduce
 
-None recorded: the gap was found by reading the code against the design; no run reproduces it alone.
+Remove a node's directories while its remote process is stopped and its guests' devices are still started. On the lab host such
+devices were left by test runs, and the host's `sync` waits for them.
 
 ## Expected behavior
 
@@ -34,16 +35,24 @@ None: the evidence is the code path the summary names.
 
 ## Analysis
 
-Inferred from code reading; marked as a hypothesis until a run confirms it. Not yet fixed.
+Nothing said that the node of a mark is gone for good, so a sweep could not tell its devices from those that a stopped node comes
+back for.
+
+A mark's file now names the system directory of its process's node. The sweep of any other node's remote process stops and
+deletes the started devices of a mark whose lock is free and whose directory was removed, at its start and each hour
+(`docs/node/ublk-devices.md`, "Device marks", item 3). The unit tests run it against a fake kernel.
+
+Devices whose mark was written before that change name no directory and stay until the host resets.
 
 ## Proposed next steps
 
-- Build or fix what the summary names, in the crate it points to.
-- Remove the fault string that names this issue from the scenario once it holds.
+- Run it once on a real kernel: stop a remote process with a served device, remove the node's directories, start another node,
+  and see the device go.
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] The behaviour holds in a unit test that fails without the fix.
+- [ ] It holds on a real kernel.
 - [ ] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References

@@ -167,6 +167,9 @@ pub struct UblkMetrics {
     ublk_ring_enter_retries_total: Counter<EnterRetry, { EnterRetry::CARDINALITY }>,
     /// Ring threads that ended with queues or a broken ring: each of their devices failed.
     ublk_ring_threads_ended_total: Counter,
+    /// Entries of a ring thread's ring at which completions waited in the kernel, for want of room
+    /// in the ring.
+    ublk_ring_overflows_total: Counter,
 }
 
 impl std::fmt::Debug for UblkMetrics {
@@ -351,6 +354,11 @@ impl UblkMetrics {
     /// Counts a ring thread that ended with its ring.
     pub fn ring_thread_ended(&self) {
         self.ublk_ring_threads_ended_total.inc();
+    }
+
+    /// Counts an entry of a ring that had no room for all its completions.
+    pub fn ring_overflowed(&self) {
+        self.ublk_ring_overflows_total.inc();
     }
 
     /// The ring threads that ended with their ring.

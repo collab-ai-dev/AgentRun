@@ -1,7 +1,7 @@
 use agentrun_block_sys::ExpectedDevice;
 use agentrun_cow::DeviceDescriptor;
 
-use super::{bind_device, device_alias, device_stands, open_present};
+use super::{bind_device, check_bound, device_alias, device_stands, open_present};
 use crate::root::VmDir;
 
 #[test]
@@ -60,4 +60,39 @@ fn a_device_that_went_with_its_run_does_not_stand() {
     assert!(open_present(&vm.file(&device_alias(0))).unwrap().is_some());
     // No descriptor binds it: that is no answer.
     assert!(device_stands(&vm, "drive-1.base").is_err());
+}
+
+/// A chain in a run's directory names its device by a descriptor, one in a hold by a record or not
+/// at all; a file in the device's place is taken by its size.
+#[test]
+fn a_file_in_a_device_s_place_is_held_to_what_its_chain_says_of_the_device() {
+    use agentrun_cow::DeviceRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let vm = VmDir::at(dir.path());
+    let file = |name: &str, size: u64| {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        file.set_len(size).unwrap();
+        file
+    };
+    let (whole, short) = (file("whole", 1 << 20), file("short", 4096));
+    let device = ExpectedDevice {
+        device_number: 7,
+        size: 1 << 20,
+        disk_sequence: 3,
+    };
+    let name = bind_device(&vm, 0, &dir.path().join("ublkb7"), device, [1; 32]).unwrap();
+    assert!(check_bound(dir.path(), &name, &whole).is_ok());
+    let refused = check_bound(dir.path(), &name, &short).unwrap_err();
+    assert!(refused.to_string().contains("another size"), "{refused}");
+    let record = DeviceRecord {
+        size: 1 << 20,
+        content: [1; 32],
+        metadata_len: 0,
+    };
+    std::fs::write(dir.path().join("held.base"), record.encode().unwrap()).unwrap();
+    for held in ["held.base", "nothing.base"] {
+        assert!(check_bound(dir.path(), held, &whole).is_ok(), "{held}");
+    }
+    std::fs::write(dir.path().join("torn.base"), b"torn").unwrap();
+    assert!(check_bound(dir.path(), "torn.base", &whole).is_err());
 }

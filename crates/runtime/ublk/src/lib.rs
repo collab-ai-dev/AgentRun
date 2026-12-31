@@ -64,7 +64,7 @@ pub use lifecycle::{
 pub use mark::{
     DeviceMark, HeldMarks, MARK_LOCK_ATTEMPTS, MARK_LOCK_GAP, MarkFile, MarkState, MarkView,
     MayDelete, ObservedDevice, SWEEP_RETRIES, SWEEP_RETRY_GAP, SweepVerdict, list_devices,
-    probe_mark, sweep_verdict, take_mark,
+    node_is_gone, probe_mark, sweep_verdict, take_mark,
 };
 pub use metrics::{
     DeviceFailure, ElevatorOutcome, METRICS, ReadPath, ReadStep, StockShape, ThreadKind,
@@ -92,6 +92,6 @@ pub use turns::{DeviceTurns, MAX_STOPS, StartGuard, StopTurn, TURN_WAIT};
 #[cfg(target_os = "linux")]
 pub use uring::{HeldReadAhead, set_read_ahead, switch_elevator};
 pub use worker::{
-    Arming, DeviceHealth, Failures, INLINE_BUDGET, QueueEnd, QueueHandle, QueueRing, QueueSpec,
-    QueueThread, ReadPool,
+    Arming, Descriptors, DeviceHealth, Failures, INLINE_BUDGET, MapDescriptors, QueueEnd,
+    QueueHandle, QueueRing, QueueSpec, QueueThread, ReadPool,
 };

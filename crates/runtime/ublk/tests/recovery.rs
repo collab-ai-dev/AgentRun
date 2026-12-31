@@ -363,7 +363,7 @@ fn no_write_is_lost_as_a_server_is_killed() {
 fn devices_that_a_killed_server_never_started_are_swept() {
     if let Some(Role::First(dir)) = role() {
         let host = Host::recovering().unwrap();
-        let mark = MarkFile::create(&dir).unwrap();
+        let mark = MarkFile::create(&dir, None).unwrap();
         say(mark.mark().value());
         for _ in 0..2 {
             say(host.add(disk(1, true), mark.mark()).dev_id);

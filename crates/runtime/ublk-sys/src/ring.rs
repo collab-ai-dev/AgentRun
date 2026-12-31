@@ -217,10 +217,10 @@ impl std::fmt::Debug for IoRing {
 }
 
 impl IoRing {
-    /// A ring of `entries` submissions (twice as many completions).
-    pub fn new(entries: u32) -> io::Result<Self> {
+    /// A ring of `entries` submissions and `completions` completions.
+    pub fn new(entries: u32, completions: u32) -> io::Result<Self> {
         let ring = IoUring::builder()
-            .setup_cqsize(entries.saturating_mul(2))
+            .setup_cqsize(completions)
             .build(entries)?;
         Ok(IoRing {
             ring,
@@ -308,6 +308,11 @@ impl IoRing {
             user_data: cqe.user_data(),
             result: cqe.result(),
         }));
+    }
+
+    /// Whether completions wait in the kernel because the ring had no room for them.
+    pub fn has_overflowed(&mut self) -> bool {
+        self.ring.submission().cq_overflow()
     }
 }
 

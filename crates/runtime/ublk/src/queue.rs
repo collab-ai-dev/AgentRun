@@ -32,11 +32,23 @@ pub enum TagEvent {
     Failed { tag: u16, errno: i32 },
 }
 
-/// The tags of one queue.
+/// No tag: past either end of the list of the tags being served.
+const NO_TAG: u16 = u16::MAX;
+
+/// The tags of one queue. Each request asks when the oldest one arrived and whether the queue
+/// ended, so the tags being served are a list in the order of their arrival, and the ended ones a
+/// count: no answer looks at every tag.
 #[derive(Clone, Debug)]
 pub struct QueueState {
     q_id: u16,
     tags: Vec<TagState>,
+    /// The tags before and after each one that is served.
+    links: Vec<(u16, u16)>,
+    /// The first and the last tag of that list.
+    oldest: u16,
+    newest: u16,
+    serving: usize,
+    ended: usize,
 }
 
 impl QueueState {
@@ -45,7 +57,56 @@ impl QueueState {
         QueueState {
             q_id,
             tags: vec![TagState::Idle; usize::from(depth)],
+            links: vec![(NO_TAG, NO_TAG); usize::from(depth)],
+            oldest: NO_TAG,
+            newest: NO_TAG,
+            serving: 0,
+            ended: 0,
         }
+    }
+
+    /// Tag `tag` is `state` from here on. Tags come to be served in the order of their times.
+    fn set(&mut self, tag: u16, state: TagState) {
+        let Some(old) = self.tags.get_mut(usize::from(tag)) else {
+            return;
+        };
+        match std::mem::replace(old, state) {
+            TagState::Serving { .. } => self.unlink(tag),
+            TagState::Ended => self.ended -= 1,
+            TagState::Idle | TagState::Fetching => {}
+        }
+        match state {
+            TagState::Serving { .. } => self.link(tag),
+            TagState::Ended => self.ended += 1,
+            TagState::Idle | TagState::Fetching => {}
+        }
+    }
+
+    fn link(&mut self, tag: u16) {
+        let before = std::mem::replace(&mut self.newest, tag);
+        if let Some(links) = self.links.get_mut(usize::from(tag)) {
+            *links = (before, NO_TAG);
+        }
+        match self.links.get_mut(usize::from(before)) {
+            Some(links) => links.1 = tag,
+            None => self.oldest = tag,
+        }
+        self.serving += 1;
+    }
+
+    fn unlink(&mut self, tag: u16) {
+        let gone = (NO_TAG, NO_TAG);
+        let (before, after) = (self.links.get_mut(usize::from(tag)))
+            .map_or(gone, |links| std::mem::replace(links, gone));
+        match self.links.get_mut(usize::from(before)) {
+            Some(links) => links.1 = after,
+            None => self.oldest = after,
+        }
+        match self.links.get_mut(usize::from(after)) {
+            Some(links) => links.0 = before,
+            None => self.newest = before,
+        }
+        self.serving -= 1;
     }
 
     /// The queue's ID.
@@ -65,22 +126,27 @@ impl QueueState {
         armed
     }
 
+    /// The driver never got tag `tag`'s fetch, so it answers none: the tag ended.
+    pub fn never_fetched(&mut self, tag: u16) {
+        self.set(tag, TagState::Ended);
+    }
+
     /// The completion of tag `tag`'s fetch or commit with `result`, at `now`.
     pub fn complete(&mut self, tag: u16, result: i32, now: Instant) -> TagEvent {
-        let Some(state) = self.tags.get_mut(usize::from(tag)) else {
+        let Some(state) = self.tag(tag) else {
             return TagEvent::Failed { tag, errno: 22 };
         };
-        match (*state, result) {
+        match (state, result) {
             (TagState::Fetching, UBLK_IO_RES_OK) => {
-                *state = TagState::Serving { since: now };
+                self.set(tag, TagState::Serving { since: now });
                 TagEvent::Request(tag)
             }
             (_, UBLK_IO_RES_ABORT) => {
-                *state = TagState::Ended;
+                self.set(tag, TagState::Ended);
                 TagEvent::Aborted(tag)
             }
             (_, result) => {
-                *state = TagState::Ended;
+                self.set(tag, TagState::Ended);
                 TagEvent::Failed {
                     tag,
                     errno: if result < 0 { -result } else { 22 },
@@ -92,37 +158,26 @@ impl QueueState {
     /// Tag `tag`'s answer is committed with its next fetch; false where the server did not hold
     /// it.
     pub fn answered(&mut self, tag: u16) -> bool {
-        match self.tags.get_mut(usize::from(tag)) {
-            Some(state @ TagState::Serving { .. }) => {
-                *state = TagState::Fetching;
-                true
-            }
-            _ => false,
+        let is_served = matches!(self.tag(tag), Some(TagState::Serving { .. }));
+        if is_served {
+            self.set(tag, TagState::Fetching);
         }
+        is_served
     }
 
-    /// A tag the server has held for `stall` or longer at `now`: the device is judged stuck.
+    /// The oldest tag, where the server has held it for `stall` or longer at `now`: the device is
+    /// judged stuck.
     pub fn stalled(&self, now: Instant, stall: Duration) -> Option<u16> {
-        self.tags
-            .iter()
-            .enumerate()
-            .find_map(|(tag, state)| match state {
-                TagState::Serving { since } if now.saturating_duration_since(*since) >= stall => {
-                    Some(tag as u16)
-                }
-                _ => None,
-            })
+        let since = self.oldest_serving()?;
+        (now.saturating_duration_since(since) >= stall).then_some(self.oldest)
     }
 
     /// When the server's oldest held request arrived, if it holds one.
     pub fn oldest_serving(&self) -> Option<Instant> {
-        self.tags
-            .iter()
-            .filter_map(|state| match state {
-                TagState::Serving { since } => Some(*since),
-                _ => None,
-            })
-            .min()
+        match self.tag(self.oldest)? {
+            TagState::Serving { since } => Some(since),
+            _ => None,
+        }
     }
 
     /// The tags the kernel holds.
@@ -135,15 +190,12 @@ impl QueueState {
 
     /// The tags the server holds.
     pub fn serving(&self) -> usize {
-        self.tags
-            .iter()
-            .filter(|s| matches!(s, TagState::Serving { .. }))
-            .count()
+        self.serving
     }
 
     /// Whether every tag has ended.
     pub fn is_ended(&self) -> bool {
-        self.tags.iter().all(|s| *s == TagState::Ended)
+        self.ended == self.tags.len()
     }
 
     /// Tag `tag`'s state.

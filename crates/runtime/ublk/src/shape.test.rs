@@ -114,7 +114,6 @@ fn the_shape_of_a_device_info() {
 fn settings_have_their_defaults_and_bounds() {
     let s = DeviceSettings::default();
     assert!(s.validate().is_ok());
-    assert_eq!(s.lower.queue_depth, 256);
     assert_eq!(s.memory_read_ahead_sectors(), 256);
     assert_eq!(s.image_read_ahead_sectors(), 8192);
     let zero = DeviceSettings {

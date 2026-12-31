@@ -261,7 +261,8 @@ pub fn wait_quiesced(
 
 /// Takes a started device back in a new process:
 ///
-/// 1. waits until it is quiesced or dead ([`wait_quiesced`]);
+/// 1. waits until it is quiesced ([`wait_quiesced`]); a dead one was stopped, or never started, and
+///    the driver recovers it on no ask;
 /// 2. requires the queue count, depth and largest transfer it was created with (the kernel
 ///    keeps the descriptor area's layout of its creation);
 /// 3. `begin`, which records that the device's recovery begins: from the next step on the driver
@@ -286,6 +287,14 @@ pub fn recover_device(
         quiesce,
     } = recovery;
     let (info, quiesce_wait) = wait_quiesced(control, clock, dev_id, quiesce)?;
+    if info.state == UBLK_S_DEV_DEAD {
+        return NotQuiescedSnafu {
+            dev_id,
+            state: info.state,
+            waited: quiesce_wait,
+        }
+        .fail();
+    }
     let actual = DeviceShape::of_info(&info);
     if actual != expected {
         return ShapeMismatchSnafu {
