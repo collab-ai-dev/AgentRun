@@ -123,6 +123,13 @@ pub trait ProcessControl: Send + Sync + 'static {
     /// Releases the leader once its output drained.
     fn reap(&self);
 
+    /// Ends what the process left running, after its leader was reaped: what is still of its
+    /// group, and of the session of one that led a session. Answers whether it ended anything.
+    /// A platform that cannot tell them from another's processes ends nothing.
+    fn end_left(&self) -> bool {
+        false
+    }
+
     /// Whether the leader ended for memory as `ended`: by the kernel, whose log may tell it after
     /// the end is seen, or by the platform itself (a process the sentry ended for memory). Asked
     /// once the leader ended, before its end is told and before it is reaped.

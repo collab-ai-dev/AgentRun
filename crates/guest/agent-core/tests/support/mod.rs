@@ -62,6 +62,8 @@ pub struct Record {
     pub signals: Mutex<Vec<(u32, Signal)>>,
     pub resizes: Mutex<Vec<(u32, u16, u16)>>,
     pub reaped: Mutex<Vec<u32>>,
+    /// The processes that left something running after their end.
+    pub left: Mutex<std::collections::HashSet<u32>>,
     /// Signals sent to a process that was reaped.
     pub after_reap: AtomicU32,
     pub blocking: Mutex<Vec<(String, String)>>,
@@ -136,6 +138,10 @@ impl ProcessControl for FakeControl {
 
     fn reap(&self) {
         self.record.reaped.lock().push(self.pid);
+    }
+
+    fn end_left(&self) -> bool {
+        self.record.left.lock().remove(&self.pid)
     }
 }
 

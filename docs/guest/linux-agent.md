@@ -166,8 +166,11 @@ its bytes are accepted, so an accepted byte is always queued. Past the input bou
 execution answers `InputRefused` with the offset where room ended; a session a retryable `resource_exhausted` naming it.
 
 5. `KillExecution` signals the whole process group. `CloseSession` ends every process of a PTY's session, also the background jobs
-to which an interactive shell gave groups of their own; a program that began a session of its own runs on. Nothing is signalled
-once the leader is reaped, for its PID may be another process's by then. A kill with `grace_ms` sends SIGTERM first and kills
+to which an interactive shell gave groups of their own; a program that began a session of its own runs on. **Both also end what a
+process left running after its own end**, for as long as the agent keeps its record (item 6): the leader is reaped by then and its PID may
+be another process's, so the agent signals only the members of a group or session of that number while no process has the number. The kernel gives
+a number out again only once no process, group or session has it. A process that left nothing when it was reaped is never looked for. Nothing
+is ended only because its parent ended, and inside a sentry a kill after the end reaches nothing. A kill with `grace_ms` sends SIGTERM first and kills
 once the leader ends or the grace (at most 60 s) passes; from the later of the leader's end and the kill, its streams get 2 s to end.
 **An execution that nobody killed exits once every stream has ended.** In `sh -c "worker & echo started"` the leader ends at once and
 `worker` holds the pipe: its later output arrives, it is never cut off by a closed pipe, and the exit comes after it. A client that

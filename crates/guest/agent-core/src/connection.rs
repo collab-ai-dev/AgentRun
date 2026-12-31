@@ -946,10 +946,15 @@ async fn handle<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, Failure> {
                 .lock()
                 .get(session)
                 .ok_or_else(|| not_found(format!("no session {}", close.session_id)))?;
-            let closed = process.finished().is_none() && !process.killed();
-            if closed {
-                process.kill(None);
-            }
+            let closed = if process.finished().is_some() {
+                process.end_left()
+            } else {
+                let first = !process.killed();
+                if first {
+                    process.kill(None);
+                }
+                first
+            };
             Ok(Handled::answer(AgentResponse::SessionClosed(
                 CloseSessionResponse { closed },
             )))

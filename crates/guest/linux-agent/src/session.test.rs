@@ -9,8 +9,11 @@ fn process(proc_dir: &Path, pid: i32, name: &str, state: char, group: i32, sessi
 
 #[test]
 fn a_process_s_session_is_read_past_any_name() {
-    assert_eq!(session_of("7 (sh) S 1 7 7 34816 7 4194304"), Some(('S', 7)));
-    assert_eq!(session_of("8 (a) R 1 2 3) R 1 8 7 0"), Some(('R', 7)));
+    assert_eq!(
+        session_of("7 (sh) S 1 7 7 34816 7 4194304"),
+        Some(('S', 7, 7))
+    );
+    assert_eq!(session_of("8 (a) R 1 2 3) R 1 8 7 0"), Some(('R', 8, 7)));
     assert_eq!(session_of("8 (sh) S 1 8"), None);
     assert_eq!(session_of(""), None);
 }
@@ -38,4 +41,22 @@ fn every_process_of_the_session_is_ended_with_those_born_meanwhile() {
     // One that cannot be ended is not looked at for ever.
     assert_eq!(end_members(proc_dir, 10, |_| false), 0);
     assert_eq!(end_members(&proc_dir.join("none"), 7, |_| true), 0);
+}
+
+#[test]
+fn what_a_command_left_in_its_group_is_found_and_a_number_that_was_given_again_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_dir = dir.path();
+    // The leader 20 is gone; its group lies in the agent's session.
+    process(proc_dir, 21, "server", 'S', 20, 1);
+    process(proc_dir, 22, "beside", 'S', 22, 1);
+    assert!(is_free(proc_dir, 20));
+    let mut order = Vec::new();
+    end_members(proc_dir, 20, |pid| {
+        order.push(pid);
+        true
+    });
+    assert_eq!(order, [21]);
+    process(proc_dir, 20, "another", 'S', 20, 1);
+    assert!(!is_free(proc_dir, 20));
 }

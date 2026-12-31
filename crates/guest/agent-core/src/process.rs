@@ -299,15 +299,19 @@ impl Process {
     }
 
     /// Signals the group: SIGKILL at once, or SIGTERM and SIGKILL once the leader ends or the
-    /// grace (at most 60 s) passes.
+    /// grace (at most 60 s) passes. Of a process that ended, it ends what that left running.
     pub(crate) fn kill(self: &Arc<Self>, grace: Option<Duration>) {
-        {
+        let finished = {
             let mut state = self.state.lock();
-            if state.finished.is_some() {
-                return;
+            if state.finished.is_none() {
+                state.killed = true;
+                state.kill_due = grace.is_some();
             }
-            state.killed = true;
-            state.kill_due = grace.is_some();
+            state.finished.is_some()
+        };
+        if finished {
+            self.end_left();
+            return;
         }
         // A leader that ended already waits for its streams: they have their time from now.
         self.bump();
@@ -335,6 +339,11 @@ impl Process {
                 });
             }
         }
+    }
+
+    /// Ends what this process left running after its end. Answers whether there was anything.
+    pub(crate) fn end_left(&self) -> bool {
+        self.control.end_left()
     }
 
     /// Ends what a kill with a grace left of the group, once.

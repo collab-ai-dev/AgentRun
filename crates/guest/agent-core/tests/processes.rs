@@ -860,3 +860,43 @@ async fn what_a_graceful_kill_leaves_is_ended_before_the_leader_is_reaped() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sent().len(), 2);
 }
+
+#[tokio::test]
+async fn a_kill_and_a_close_after_the_end_end_what_was_left_running() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("e", "execute", exec(&["exit", "0"])).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    client.until_exit().await;
+    let request = json!({"kind": "shell", "argv": ["exit", "0"]});
+    let id = client.request("s", "create_session", Some(request)).await;
+    let session: CreateSessionResponse =
+        serde_json::from_value(client.answer(id).await.payload.unwrap()).unwrap();
+    client.until_exit().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while record.reaped.lock().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended: Vec<u32> = record.reaped.lock().clone();
+    record.left.lock().extend(ended);
+
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: Some(5_000),
+        }))
+        .await;
+    for (key, closed) in [("c", true), ("c2", false)] {
+        let close = json!({"session_id": session.session_id});
+        let id = client.request(key, "close_session", Some(close)).await;
+        let answer: CloseSessionResponse =
+            serde_json::from_value(client.answer(id).await.payload.unwrap()).unwrap();
+        assert_eq!(answer.closed, closed);
+    }
+    assert!(record.left.lock().is_empty());
+    assert_eq!(record.after_reap.load(Ordering::Acquire), 0);
+}

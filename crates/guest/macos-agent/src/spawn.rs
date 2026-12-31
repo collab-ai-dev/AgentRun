@@ -155,7 +155,11 @@ mod macos {
     use agentrun_guest_wire::operations::OutputStream;
     use parking_lot::Mutex;
     use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
-    use rustix::process::{Pid, WaitId, WaitIdOptions, WaitOptions, waitid, waitpid};
+    use rustix::io::Errno;
+    use rustix::process::{
+        Pid, WaitId, WaitIdOptions, WaitOptions, kill_process_group, test_kill_process,
+        test_kill_process_group, waitid, waitpid,
+    };
     use tokio::io::unix::AsyncFd;
     use tokio::sync::oneshot;
 
@@ -349,6 +353,7 @@ mod macos {
             let control = Box::new(MacProcess {
                 pid,
                 exit: Mutex::new(Some(exit)),
+                left: Mutex::new(None),
             });
             let stream = |fd: Option<OwnedFd>| -> Result<FdStream, SpawnError> {
                 let fd = fd.ok_or_else(|| undriven(std::io::ErrorKind::NotFound.into()))?;
@@ -384,6 +389,9 @@ mod macos {
     struct MacProcess {
         pid: u32,
         exit: Mutex<Option<oneshot::Receiver<ExitInfo>>>,
+        /// Whether the leader left something in its group when it was reaped, and nobody ended
+        /// it since; none while the leader is unreaped.
+        left: Mutex<Option<bool>>,
     }
 
     impl MacProcess {
@@ -401,7 +409,7 @@ mod macos {
                 Signal::Terminate => rustix::process::Signal::TERM,
                 Signal::Kill => rustix::process::Signal::KILL,
             };
-            rustix::process::kill_process_group(self.group()?, signal).map_err(Into::into)
+            kill_process_group(self.group()?, signal).map_err(Into::into)
         }
 
         fn resize(&self, _rows: u16, _columns: u16) -> std::io::Result<()> {
@@ -419,9 +427,30 @@ mod macos {
         }
 
         fn reap(&self) {
+            let mut left = self.left.lock();
+            let mut found = false;
             if let Ok(pid) = self.group() {
                 let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+                found = test_kill_process_group(pid).is_ok();
             }
+            *left = Some(found);
+        }
+
+        fn end_left(&self) -> bool {
+            let mut left = self.left.lock();
+            let Ok(group) = self.group() else {
+                return false;
+            };
+            // The kernel gives a number out again only once no group has it: where nobody is the
+            // leader and the group has a member, the group is the one that the leader left.
+            let is_ours = match *left {
+                None => true,
+                Some(found) => {
+                    *left = Some(false);
+                    found && test_kill_process(group) == Err(Errno::SRCH)
+                }
+            };
+            is_ours && kill_process_group(group, rustix::process::Signal::KILL).is_ok()
         }
     }
 }

@@ -320,22 +320,7 @@ async fn the_kill_of_a_pty_ends_the_jobs_its_shell_left_in_the_background() {
     let mut process = start(&launcher, spec(&["/bin/sh", "-c", script], kind))
         .await
         .unwrap();
-    let mut output = process.outputs.pop().unwrap().1;
-    let mut text = String::new();
-    let job: i32 = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut piece = [0u8; 256];
-        loop {
-            let read = output.read(&mut piece).await.unwrap();
-            text.push_str(&String::from_utf8_lossy(&piece[..read]));
-            if let Some((_, after)) = text.split_once("job=")
-                && let Some((job, _)) = after.split_once(['\r', '\n'])
-            {
-                return job.parse().unwrap();
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let job = job_of(&mut process.outputs[0].1).await;
     let runs = || {
         std::fs::read_to_string(format!("/proc/{job}/stat"))
             .is_ok_and(|stat| !stat.rsplit_once(')').unwrap().1.starts_with(" Z"))
@@ -394,4 +379,80 @@ async fn an_end_by_sigkill_asks_the_kernel_s_log_whether_it_was_for_memory() {
     assert!(!process.control.oom_killed(&own));
     assert!(process.control.oom_killed(&exit));
     process.control.reap();
+}
+
+/// The PID that a script printed as `job=PID`.
+#[cfg(target_os = "linux")]
+async fn job_of(output: &mut ProcessOutput) -> i32 {
+    let mut text = String::new();
+    let mut piece = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let read = output.read(&mut piece).await.unwrap();
+            text.push_str(&String::from_utf8_lossy(&piece[..read]));
+            if let Some((_, after)) = text.split_once("job=")
+                && let Some((job, _)) = after.split_once(['\r', '\n'])
+            {
+                return job.parse().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// Only Linux tells a group's members, in `/proc`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_a_leader_left_is_ended_after_the_leader_was_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = launcher(dir.path());
+    let quiet = "sleep 300 < /dev/null > /dev/null 2>&1 & echo job=$!";
+    // With job control the terminal's job has a group of its own.
+    let with_jobs = format!("set -m; {quiet}");
+    let terminal = LaunchKind::Pty {
+        rows: 24,
+        columns: 80,
+    };
+    for (script, kind) in [(quiet, LaunchKind::Pipes), (&with_jobs, terminal)] {
+        let mut process = start(&launcher, spec(&["/bin/sh", "-c", script], kind))
+            .await
+            .unwrap();
+        let job = job_of(&mut process.outputs[0].1).await;
+        let runs = || {
+            std::fs::read_to_string(format!("/proc/{job}/stat"))
+                .is_ok_and(|stat| !stat.rsplit_once(')').unwrap().1.starts_with(" Z"))
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(10), process.control.exited())
+            .await
+            .unwrap();
+        assert_eq!(ended.code, 0);
+        process.control.reap();
+        assert!(runs(), "{script}: the job outlives its leader");
+        assert!(process.control.signal(Signal::Kill).is_err());
+        assert!(runs(), "{script}: a signal names the leader, which is gone");
+        assert!(process.control.end_left(), "{script}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runs() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!process.control.end_left(), "{script}: nothing is left");
+    }
+}
+
+#[tokio::test]
+async fn a_leader_that_left_nothing_has_nothing_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = launcher(dir.path());
+    let process = start(&launcher, spec(&["/bin/sh", "-c", ":"], LaunchKind::Pipes))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process.control.exited())
+        .await
+        .unwrap();
+    process.control.reap();
+    assert!(!process.control.end_left());
 }

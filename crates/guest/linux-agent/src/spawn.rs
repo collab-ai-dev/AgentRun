@@ -613,7 +613,7 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
             child: Mutex::new(Some(child)),
             watch: Mutex::new(Some(watch)),
             pty,
-            reaped: Mutex::new(false),
+            leader: Mutex::new(Leader::Held),
             born,
             oom,
         }),
@@ -692,28 +692,37 @@ impl ExitWatch {
     }
 }
 
+/// What is known of a process's leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leader {
+    /// It runs, or ended and was not reaped: its PID is its own.
+    Held,
+    /// Its PID may be another process's.
+    Reaped {
+        /// Whether something was left in its group or its session at that moment, and nobody
+        /// ended it since.
+        left: bool,
+    },
+}
+
 /// A started process's handle.
 struct LinuxProcess {
     pid: u32,
     child: Mutex<Option<std::process::Child>>,
     watch: Mutex<Option<ExitWatch>>,
     pty: Option<OwnedFd>,
-    /// Whether the leader was reaped. Held over each signal: once the leader is reaped, its PID
-    /// may be another process's.
-    reaped: Mutex<bool>,
+    /// Held over each signal: once the leader is reaped, its PID may be another process's.
+    leader: Mutex<Leader>,
     /// Before the leader was forked.
     born: Instant,
     oom: Arc<OomRecord>,
 }
 
-impl ProcessControl for LinuxProcess {
-    fn signal(&self, signal: Signal) -> std::io::Result<()> {
+impl LinuxProcess {
+    /// Signals the unreaped leader's group, and its session where it leads one.
+    fn signal_held(&self, signal: Signal) -> std::io::Result<()> {
         let pid = rustix::process::Pid::from_raw(self.pid as i32)
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let reaped = self.reaped.lock();
-        if *reaped {
-            return Err(rustix::io::Errno::SRCH.into());
-        }
         let sent = rustix::process::kill_process_group(
             pid,
             match signal {
@@ -726,6 +735,16 @@ impl ProcessControl for LinuxProcess {
             return Ok(());
         }
         sent.map_err(Into::into)
+    }
+}
+
+impl ProcessControl for LinuxProcess {
+    fn signal(&self, signal: Signal) -> std::io::Result<()> {
+        let leader = self.leader.lock();
+        match *leader {
+            Leader::Held => self.signal_held(signal),
+            Leader::Reaped { .. } => Err(rustix::io::Errno::SRCH.into()),
+        }
     }
 
     fn resize(&self, rows: u16, columns: u16) -> std::io::Result<()> {
@@ -756,13 +775,30 @@ impl ProcessControl for LinuxProcess {
     }
 
     fn reap(&self) {
-        *self.reaped.lock() = true;
-        #[cfg(target_os = "linux")]
+        let mut leader = self.leader.lock();
+        let mut left = false;
         if let Some(pid) = rustix::process::Pid::from_raw(self.pid as i32) {
+            #[cfg(target_os = "linux")]
             let _ = rustix::process::waitid(
                 rustix::process::WaitId::Pid(pid),
                 rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOHANG,
             );
+            // One call for a command. The jobs of a terminal have groups of their own.
+            left = rustix::process::test_kill_process_group(pid).is_ok()
+                || (self.pty.is_some() && crate::session::has_left(pid));
+        }
+        *leader = Leader::Reaped { left };
+    }
+
+    fn end_left(&self) -> bool {
+        let mut leader = self.leader.lock();
+        match *leader {
+            Leader::Held => self.signal_held(Signal::Kill).is_ok(),
+            Leader::Reaped { left } => {
+                *leader = Leader::Reaped { left: false };
+                left && rustix::process::Pid::from_raw(self.pid as i32)
+                    .is_some_and(|pid| crate::session::kill_left(pid) > 0)
+            }
         }
     }
 }
