@@ -131,8 +131,8 @@ A replacement process's reopen joins the device another member already took back
 [artifacts/remote-reads.md](../artifacts/remote-reads.md#holders-a-restore-is-told) seeds the manifest's digest and each chain
 document's, while discovery answers holders by the digest of the object read. **Reading taken**: a backing's broker finds holders by its
 specification's `source` (the checkpoint's manifest digest, which the seed names) for every object of its chain, and reads them through
-the peer client after its local sources and origins; a broker of no backing finds each object by its own digest. Fills and the closure's
-file fetches still read no peer.
+the peer client after its local sources and origins; a broker of no backing finds each object by its own digest. The files a restore
+lays out are read the same way, by the manifest's digest. A template's files are read from the origin alone.
 
 ### Served memory beside a published disk the node does not serve
 

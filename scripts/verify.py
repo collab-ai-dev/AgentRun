@@ -858,8 +858,6 @@ def gate_documented_settings():
 # A node file's settings that no program reads for what they say, and why each may stay. One that
 # is read after all, or that is gone, leaves this list.
 SETTINGS_NOT_READ = {
-    "started_high_watermark": "no disk device is kept after its last guest yet",
-    "started_idle_secs": "no disk device is kept after its last guest yet",
     "build_fill_stall_secs": "no startup build waits for a fill yet",
     "playback_install": "no node starts a pager yet",
     "prefetch_pages": "no node starts a pager yet",

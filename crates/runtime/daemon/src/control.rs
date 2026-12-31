@@ -2028,7 +2028,8 @@ impl<B: Backend> ControlProcess<B> {
         // The keepers judge the remote process's backings every second.
         tokio::spawn(crate::keepers::keep(
             crate::keepers::BackingKeepers::new(
-                RemoteChannel::new(node.run_dir.join("remote.sock")),
+                RemoteChannel::new(node.run_dir.join("remote.sock"))
+                    .with_health(Arc::clone(&health)),
                 agentrun_remote::keeper::KeeperSettings {
                     worker_stall: Duration::from_secs(
                         configuration.remote_block.device.worker_stall_secs,

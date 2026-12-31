@@ -1142,8 +1142,8 @@ entry "that holds less than half of what it brought in". **Readings taken**:
   hour, so the next fill measures what the cache still holds: when that fill finds less than half held, the entry is lost. A
   lost entry leaves the ledger without a withdrawal: the cache's own eviction already took most of it.
 - **Idleness.** "Its template has not started" counts a start on this node of the template (a boot or a startup restore) or
-  of the checkpoint itself. Where neither has started since the control process's first pass, the span counts from that pass,
-  so a restart keeps the node's hot data for `hydration.hot_idle_days`.
+  of the checkpoint itself. Where neither has started since the entry's first fill, the span counts from that fill, which a
+  later fill does not renew: a template pushed to a process that is weeks old has the whole of `hydration.hot_idle_days`.
 - **Room.** A key the ledger does not hold is allowed only when the ledger's bytes plus the job's cap fit
   `hydration.hot_budget_bytes`. Each pass that leaves a hot job waiting for room counts one in
   `agentrun_hot_skipped_for_budget_total`.

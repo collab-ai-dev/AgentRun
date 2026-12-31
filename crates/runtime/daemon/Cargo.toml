@@ -73,6 +73,7 @@ tar.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-cow.workspace = true
 # The NIC's address that the agents know their NIC by.

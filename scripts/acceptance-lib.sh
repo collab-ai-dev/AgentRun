@@ -2931,6 +2931,8 @@ acc_pool_stock() {
   acc_toml_set "${config}" pool.ublk high_watermark "${devices}"
   acc_toml_set "${config}" pool.ublk.disk low_watermark "$(( devices / 2 ))"
   acc_toml_set "${config}" pool.ublk.disk started_high_watermark "$(( devices / 2 ))"
+  # A drill counts the host's devices once its guests are gone.
+  acc_toml_set "${config}" pool.ublk.disk started_idle_secs 0
   acc_toml_set "${config}" pool.ublk.memory low_watermark "$(( devices / 2 ))"
   # A smaller depth the drill chose (none, to count its VMMs) stays.
   for key in low_watermark high_watermark ready_leaves; do

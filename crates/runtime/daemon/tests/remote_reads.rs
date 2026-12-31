@@ -308,7 +308,7 @@ fn start_as<P: agentrun_remote::driver::DevicePlane + 'static>(
     let process = runtime.block_on(async {
         let composed = compose(&settings, composition, plane).await.unwrap();
         let listener = bind_socket(&settings.unit.socket()).unwrap();
-        RemoteProcess::start(composed.parts, listener, || {})
+        RemoteProcess::start(composed.parts, listener, |_| {})
             .await
             .unwrap()
     });

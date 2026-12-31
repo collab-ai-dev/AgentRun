@@ -2,8 +2,10 @@
 //! asks the remote process who serves and which backings it holds, with the devices each reads
 //! through and the requests each answered, reads the kernel's count of requests in flight of
 //! each device once, judges them by the keepers' rules ([`agentrun_remote::Keeper`]) and ends
-//! each VM whose backing was lost (`backing_lost`). The pass also closes the backings no running
-//! execution of the node holds: the closes a crash or a lost answer left.
+//! each VM whose backing was lost (`backing_lost`), a backing that the process lists no longer
+//! among them. Beside the passes, so that a slow close holds up no judgement, the closes that failed
+//! are asked again, and the backings a crash left over are closed: those of which the node's rows
+//! prove that no VM of theirs can run ([`Engine::is_left_over`]).
 //!
 //! A remote process that does not serve (down, hung, recovering, another major) has its guests
 //! stalled, not lost: nothing is judged and nothing is closed. A list that is not answered
@@ -12,12 +14,14 @@
 //! While it serves, the pass also tells it the manifests the node holds: the whole index to a
 //! process not yet told, then the step of what was learned since.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use agentrun_identity::SandboxId;
@@ -41,8 +45,8 @@ pub struct KeeperPass {
     pub serving: bool,
     /// The runs ended, and why.
     pub ended: Vec<(SandboxId, u64, EndReason)>,
-    /// The backings closed that no running execution holds.
-    pub closed: Vec<(BackingKind, SandboxId, u64)>,
+    /// The backings closed since the last pass: those whose close was owed, and those left over.
+    pub closed: Vec<Closed>,
     /// The held manifests told, where the pass told any.
     pub told_held: Option<usize>,
     /// The longest a device held requests without answering one.
@@ -115,12 +119,50 @@ impl InFlight for SysfsInFlight {
     }
 }
 
+/// A backing that was closed.
+pub type Closed = (BackingKind, SandboxId, u64);
+
+/// The closes of backings left over that run side by side.
+const CLOSES_AT_ONCE: usize = 8;
+
 /// The keepers: their memory across passes and the channel they ask.
 #[derive(Debug)]
 pub struct BackingKeepers {
     channel: RemoteChannel,
     keeper: Keeper,
     in_flight: Box<dyn InFlight>,
+    /// The closes that run beside the passes, one round of them at a time.
+    closes: Option<JoinHandle<Vec<Closed>>>,
+}
+
+/// One backing that no run's VM can stand on any more.
+#[derive(Debug)]
+struct LeftOver {
+    kind: BackingKind,
+    sandbox: SandboxId,
+    execution: u64,
+    backing: u64,
+}
+
+/// Closes `left`, [`CLOSES_AT_ONCE`] of them side by side; answers those closed. Blocking.
+fn close_all(channel: &RemoteChannel, left: &[LeftOver]) -> Vec<Closed> {
+    let (next, closed) = (AtomicUsize::new(0), parking_lot::Mutex::new(Vec::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..left.len().min(CLOSES_AT_ONCE) {
+            scope.spawn(|| {
+                while let Some(one) = left.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let (sandbox, execution) = (one.sandbox, one.execution);
+                    match channel.close(wire_kind(one.kind), sandbox, execution, Some(one.backing)) {
+                        Ok(()) => closed.lock().push((one.kind, sandbox, execution)),
+                        Err(error) => {
+                            tracing::warn!(%sandbox, execution, %error, "a backing left over was not closed");
+                        }
+                    }
+                }
+            });
+        }
+    });
+    closed.into_inner()
 }
 
 fn backing_end(reason: EndReason) -> BackingEnd {
@@ -136,6 +178,13 @@ fn kind_of(kind: i32) -> Option<BackingKind> {
         Ok(wire::BackingKind::Memory) => Some(BackingKind::Memory),
         Ok(wire::BackingKind::Rootfs) => Some(BackingKind::Rootfs),
         _ => None,
+    }
+}
+
+fn judged_kind(kind: agentrun_node::subsystems::BackingKind) -> BackingKind {
+    match kind {
+        agentrun_node::subsystems::BackingKind::Memory => BackingKind::Memory,
+        agentrun_node::subsystems::BackingKind::Rootfs => BackingKind::Rootfs,
     }
 }
 
@@ -164,6 +213,43 @@ impl BackingKeepers {
             channel,
             keeper: Keeper::new(settings),
             in_flight,
+            closes: None,
+        }
+    }
+
+    /// Waits for the closes that run and answers what they closed. Blocking.
+    pub fn finish_closes(&mut self) -> Vec<Closed> {
+        let Some(closes) = self.closes.take() else {
+            return Vec::new();
+        };
+        closes.join().unwrap_or_else(|_| {
+            tracing::error!("the closes of a keeper pass panicked; the next pass asks again");
+            Vec::new()
+        })
+    }
+
+    /// Asks again for the closes that `engine` owes and closes `left`, beside the passes. One round
+    /// runs at a time: what it does not come to is found by the pass after it.
+    fn start_closes<D: Driver + 'static>(&mut self, engine: &Engine<D>, left: Vec<LeftOver>) {
+        if self.closes.is_some() || (left.is_empty() && !engine.owes_closes()) {
+            return;
+        }
+        let (engine, channel) = (engine.clone(), self.channel.clone());
+        let closes = std::thread::Builder::new()
+            .name("backing-closes".to_owned())
+            .spawn(move || {
+                let mut closed = close_all(&channel, &left);
+                let owed = engine.close_owed_backings().into_iter();
+                closed.extend(
+                    owed.map(|(kind, sandbox, execution)| (judged_kind(kind), sandbox, execution)),
+                );
+                closed
+            });
+        match closes {
+            Ok(closes) => self.closes = Some(closes),
+            Err(error) => {
+                tracing::warn!(%error, "no thread closes the backings left over; the next pass asks again");
+            }
         }
     }
 
@@ -174,6 +260,9 @@ impl BackingKeepers {
         now: tokio::time::Instant,
     ) -> KeeperPass {
         let mut report = KeeperPass::default();
+        if self.closes.as_ref().is_some_and(JoinHandle::is_finished) {
+            report.closed = self.finish_closes();
+        }
         let process = match self.channel.hello() {
             Ok(status) if status.phase == wire::Phase::Serving as i32 => ProcessState::Serving {
                 pid: status.pid,
@@ -217,9 +306,11 @@ impl BackingKeepers {
             }
             report.told_held = Some(entries);
         }
-        // Each backing of a running execution of the node is judged; every other is closed.
+        // Each backing of a running execution of the node is judged; one left over is closed.
         // Each device's count in flight is read once, however many backings read through it.
         let mut observed = Vec::new();
+        let mut left_over = Vec::new();
+        let mut named: HashSet<BackingKey> = HashSet::with_capacity(listed.len());
         let mut ends: HashMap<BackingKey, &str> = HashMap::new();
         let mut counts: HashMap<DeviceKey, Option<u64>> = HashMap::new();
         for summary in &listed {
@@ -228,6 +319,11 @@ impl BackingKeepers {
             else {
                 continue;
             };
+            named.insert(BackingKey {
+                kind,
+                sandbox,
+                execution: summary.execution,
+            });
             // A start or a restore holds its backings before its row runs: its VM may run on
             // them already.
             let held = engine.holds_backings(sandbox, summary.execution);
@@ -261,19 +357,24 @@ impl BackingKeepers {
                     served: true,
                     devices,
                 });
-            } else if report.serving {
-                match self.channel.close(
-                    wire_kind(kind),
+            } else if report.serving && engine.is_left_over(sandbox, summary.execution) {
+                left_over.push(LeftOver {
+                    kind,
                     sandbox,
-                    summary.execution,
-                    Some(summary.backing),
-                ) {
-                    Ok(()) => report.closed.push((kind, sandbox, summary.execution)),
-                    Err(error) => {
-                        tracing::warn!(%sandbox, execution = summary.execution, %error, "an unheld backing was not closed");
-                    }
-                }
+                    execution: summary.execution,
+                    backing: summary.backing,
+                });
             }
+        }
+        let stands = |key: &BackingKey| engine.stands_on_backings(key.sandbox, key.execution);
+        for key in self.keeper.missing(process, &named, stands) {
+            ends.insert(key.clone(), "the remote process holds no record of it");
+            observed.push(Observed {
+                key,
+                ended: false,
+                served: false,
+                devices: Vec::new(),
+            });
         }
         self.in_flight.keep_only(&counts);
         let verdicts = self.keeper.pass(now, process, &observed);
@@ -314,6 +415,9 @@ impl BackingKeepers {
                     tracing::warn!(sandbox = %key.sandbox, execution = key.execution, %error, "a run whose backing was lost did not end");
                 }
             }
+        }
+        if report.serving {
+            self.start_closes(engine, left_over);
         }
         report
     }

@@ -533,7 +533,13 @@ async fn a_management_socket_has_one_worker() {
     );
     std::os::unix::net::UnixStream::connect(&socket).unwrap();
     drop(first);
-    super::bind_management(&socket).unwrap();
+    // A program that another test starts at this moment holds the lock until it runs: it has every
+    // open file until then.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Err(error) = super::bind_management(&socket) {
+        assert!(std::time::Instant::now() < deadline, "{error}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 #[test]

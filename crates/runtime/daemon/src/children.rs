@@ -253,9 +253,16 @@ pub struct EncodeReport {
 /// A disk cut read through its chain, at any offset.
 #[derive(Debug)]
 struct CutSource {
-    chain: Option<agentrun_chains::ChainReader>,
-    base: std::fs::File,
+    blocks: CutBlocks,
     size: u64,
+}
+
+/// What a cut's blocks are read from.
+#[derive(Debug)]
+enum CutBlocks {
+    Chain(agentrun_chains::ChainReader),
+    /// A disk of one file.
+    File(std::fs::File),
 }
 
 impl agentrun_layer_codec::ByteSource for CutSource {
@@ -275,12 +282,12 @@ impl agentrun_layer_codec::ByteSource for CutSource {
         let last = end.div_ceil(BLOCK);
         let mut block = vec![0u8; BLOCK as usize];
         for index in first..last {
-            match &self.chain {
-                Some(chain) => chain
+            match &self.blocks {
+                CutBlocks::Chain(chain) => chain
                     .read_block(index, &mut block)
                     .map_err(|error| DaemonError::refused(format!("the cut: {error}")))?,
-                None => {
-                    std::os::unix::fs::FileExt::read_exact_at(&self.base, &mut block, index * BLOCK)
+                CutBlocks::File(base) => {
+                    std::os::unix::fs::FileExt::read_exact_at(base, &mut block, index * BLOCK)
                         .map_err(|error| DaemonError::refused(format!("the base: {error}")))?
                 }
             }
@@ -312,24 +319,24 @@ pub fn open_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeF
         .map_err(|error| DaemonError::refused(format!("the plan {}: {error}", plan.display())))?;
     let plan: EncodePlan = serde_json::from_slice(&text)
         .map_err(|error| DaemonError::refused(format!("the plan: {error}")))?;
-    let base = std::fs::File::open(&plan.disk.base).map_err(|error| {
-        DaemonError::refused(format!("the base {}: {error}", plan.disk.base.display()))
-    })?;
-    let (chain, size) = match &plan.disk.head {
+    let (blocks, size) = match &plan.disk.head {
         Some(head) => {
             let chain = agentrun_chains::DiskChain::from_head(&plan.disk.dir, head)
                 .map_err(|error| DaemonError::refused(format!("the cut's chain: {error}")))?;
             let reader = agentrun_chains::ChainReader::open(&chain, &plan.disk.base)
                 .map_err(|error| DaemonError::refused(format!("the cut's chain: {error}")))?;
             let size = reader.size();
-            (Some(reader), size)
+            (CutBlocks::Chain(reader), size)
         }
         None => {
+            let base = std::fs::File::open(&plan.disk.base).map_err(|error| {
+                DaemonError::refused(format!("the base {}: {error}", plan.disk.base.display()))
+            })?;
             let size = base
                 .metadata()
                 .map_err(|error| DaemonError::refused(format!("the base: {error}")))?
                 .len();
-            (None, size)
+            (CutBlocks::File(base), size)
         }
     };
     let image = |path: &PathBuf| {
@@ -346,7 +353,7 @@ pub fn open_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeF
             .map_err(|error| DaemonError::refused(format!("{}: {error}", path.display())))
     };
     Ok(EncodeFiles {
-        cut: CutSource { chain, base, size },
+        cut: CutSource { blocks, size },
         lower,
         devices,
         max_entries: plan.max_entries,

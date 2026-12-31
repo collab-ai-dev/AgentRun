@@ -83,7 +83,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | P4 | CP | Pause, step 14 between the two commits | shard commit | Node database record that no row stands on is dropped by the reconcile; the row's seal is finished as P3 (`node/store.md#write-path` rules 5, 6) | BP after the node database commit |
 | P5 | CP | Pause, after step 14 | — | `paused`; a replay answers `200` with the record | BP after the commit of use "seal" |
 | P6 | VMM | Pause, step 11 | VMM answer | The capture failure table by disposition; `gone`: `quarantined`, `operation_outcome_ambiguous` (`snapshot-fork.md#capture-failure`) | `SIGKILL` the VMM at BP in `checkpoint` after the request |
-| P7 | GA | Pause, step 8 hook | — | Bounded by the smaller of `hook_timeout_ms` and the hook's own; an abort is `not_applied`, the guest runs on | `SIGSTOP` the agent; or a hook that exits non-zero |
+| P7 | GA | Pause, step 8a hook | — | Bounded by the smaller of `hook_timeout_ms` and the hook's own; an abort is `not_applied`, the guest runs on | `SIGSTOP` the agent; or a hook that exits non-zero |
 | P8 | RP | Pause or snapshot of a device-served guest, `FlushMemory` | read record | Sealed without a read record: the record of first reads costs only the hint (`snapshot-fork.md#capture-failure`) | `SIGKILL` the RP at `FlushMemory` |
 | S1 | CP | Snapshot, steps 3 to 4 | driver `snapshot` | Gated until its launch is held again, then captured again (`snapshot-fork.md#transition-table`) | BP at `snapshot` entry |
 | S2 | CP | Snapshot, after `snapshot` returns | seal commit | The writer holds the pages; recovery runs the fork source again under the same operation (`capture.md#what-a-failed-capture-leaves`) | BP at `snapshot` return |

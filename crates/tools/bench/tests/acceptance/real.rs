@@ -352,6 +352,7 @@ high_watermark = 32
 [pool.ublk.disk]
 low_watermark = 0
 started_high_watermark = 8
+started_idle_secs = 0
 
 [pool.ublk.memory]
 low_watermark = 0

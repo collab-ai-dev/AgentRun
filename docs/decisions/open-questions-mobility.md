@@ -83,8 +83,10 @@ rounds' chain ([where the rounds are encoded](#where-the-rounds-are-encoded)).
 
 ### Smaller readings of the rounds
 
-- The rounds run after the guest's `before_checkpoint` hook and before the `pausing` commit, so the hook's writes are in the
-  rounds; rounds that abort run `source_resumed`, as an aborted hook does.
+- The rounds run before the guest's `before_checkpoint` hook: an application that holds its writes for the hook would else stand
+  still for all the rounds, which last up to minutes. What the hook writes is in the stop, and a hook that writes more than a round
+  lengthens it. Rounds that abort asked the guest for nothing, so no `source_resumed` runs. **Option not taken**: the hook first and
+  one more round after it, which would shorten the stop of a hook that writes much and lengthen the standstill of every other.
 - A round's target fetch that fails (the cell or the target refused it, or no answer came) is no round that failed: its generation
   stays in the chain, and the next round's fetch brings it. Only the last round decides: where the target refused that one, every
   round is given back and the move fails before its stop, whatever `on_timeout` says, since a stop would wait for a target that

@@ -37,6 +37,7 @@ use agentrun_node_api::{
 };
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
+use ahash::AHashSet;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
@@ -45,6 +46,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DaemonError, Result};
@@ -805,28 +807,43 @@ pub fn peer_endpoint(
     let bytes = std::fs::read(record).ok()?;
     let record: agentrun_node_channel::records::peer::PeerEndpointRecord =
         serde_json::from_slice(&bytes).ok()?;
+    let stated = |addresses| internal::NodePeerEndpoint {
+        endpoint_id: record.endpoint.clone(),
+        direct_addresses: addresses,
+    };
     let address = if record.bound.ip().is_unspecified() {
         let host = advertised
             .split_once("://")
             .map_or(advertised, |(_, rest)| rest);
         let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
-        let ip: std::net::IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
-        if ip.is_unspecified() {
-            return None;
-        }
+        let ip = (host.trim_matches(['[', ']']).parse::<std::net::IpAddr>())
+            .ok()
+            .filter(|ip| !ip.is_unspecified());
+        let Some(ip) = ip else {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                tracing::warn!(
+                    advertised,
+                    bound = %record.bound,
+                    "no peer can read from this node: its data plane's address is no IP address, and its peer endpoint is bound to every address; bind the endpoint to one"
+                );
+            });
+            // Its key is stated all the same: a provider serves only the members it knows.
+            return Some(stated(Vec::new()));
+        };
         std::net::SocketAddr::new(ip, record.bound.port())
     } else {
         record.bound
     };
-    Some(internal::NodePeerEndpoint {
-        endpoint_id: record.endpoint,
-        direct_addresses: vec![address.to_string()],
-    })
+    Some(stated(vec![address.to_string()]))
 }
 
 /// How often a managed node reads its cell's range members, give or take a tenth: a node posts to
 /// discovery every 2 s, so a peer that joined the cell is admitted by the providers within seconds.
 pub const MEMBERS_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The least time between two asks for digests that were just noted.
+pub const INTERESTS_APART: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// How far ahead of their earliest expiry the same members are written again: half the 120 s
 /// the cell gives an entry, well within the 125 s a member entry may hold.
@@ -1088,8 +1105,10 @@ async fn read_members(
 /// (`remote.range-interests.json`). It names the members it holds, so a cell where nothing moved
 /// answers none. It writes the members, when they changed or each minute, where the remote process
 /// reloads them (`remote.range-members.json`), so a peer of the cell reads what this node holds;
-/// and the hints answered, when they changed, beside them (`remote.range-hints.json`). A node with
-/// no peer endpoint yet asks nothing, and one whose cell does not answer asks less often.
+/// and the hints answered, when they changed, beside them (`remote.range-hints.json`). A digest the
+/// remote process records that was not posted last is asked about at once, [`INTERESTS_APART`]
+/// apart: a restore reads its checkpoint now. A node with no peer endpoint yet asks nothing, and
+/// one whose cell does not answer asks less often.
 pub async fn keep_members(
     client: CellClient,
     endpoint: agentrun_node_api::PeerEndpointSource,
@@ -1104,23 +1123,49 @@ pub async fn keep_members(
     let hints_path = run_dir.join("remote.range-hints.json");
     let mut hints_written: Option<serde_json::Value> = None;
     let mut failed = 0u32;
+    let mut noted = agentrun_remote::wake::DirWake::new(
+        &run_dir,
+        &[agentrun_node_channel::records::discovery::INTERESTS_RECORD],
+    );
+    let mut posted: AHashSet<String> = AHashSet::new();
     // The nodes of a cell that starts ask one after the other.
-    let mut pause = agentrun_fact_wire::follow::spread(MEMBERS_EVERY / 2, 1.0);
+    let mut due = Instant::now() + agentrun_fact_wire::follow::spread(MEMBERS_EVERY / 2, 1.0);
+    let mut next_at = Instant::now();
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
+        let woken = tokio::select! {
+            () = tokio::time::sleep_until(due) => false,
+            () = noted.woken(), if failed == 0 => true,
             () = stop.cancelled() => return,
+        };
+        if woken {
+            tokio::select! {
+                () = tokio::time::sleep_until(next_at) => {}
+                () = stop.cancelled() => return,
+            }
         }
-        pause = members_pause(0);
-        let Some(own) = endpoint.get() else { continue };
+        let Some(own) = endpoint.get() else {
+            if !woken {
+                due = Instant::now() + members_pause(0);
+            }
+            continue;
+        };
         let interests = {
             let run_dir = run_dir.clone();
             tokio::task::spawn_blocking(move || posted_interests(&run_dir))
                 .await
                 .unwrap_or_default()
         };
+        // The record changes too when a digest was answered.
+        if woken && (interests.iter()).all(|interest| posted.contains(&interest.manifest_digest)) {
+            continue;
+        }
+        posted = (interests.iter())
+            .map(|interest| interest.manifest_digest.clone())
+            .collect();
+        next_at = Instant::now() + INTERESTS_APART;
         let (covered, read) =
             read_members(&client, &own.endpoint_id, held.generation(), interests).await;
+        due = Instant::now() + members_pause(0);
         // The hints of the answered interests, written when they changed.
         if let Some(covered) = covered.filter(|covered| !covered.is_empty()) {
             let record = hints_record(&covered);
@@ -1133,7 +1178,7 @@ pub async fn keep_members(
         }
         let Some(read) = read else {
             failed = failed.saturating_add(1);
-            pause = members_pause(failed);
+            due = Instant::now() + members_pause(failed);
             continue;
         };
         failed = 0;
