@@ -29,6 +29,7 @@ struct NsState {
 
 /// One PID namespace.
 pub struct PidNamespace {
+    number: super::nsnum::NsNumber,
     level: u32,
     parent: Option<Arc<PidNamespace>>,
     state: Lock<NsState>,
@@ -50,6 +51,7 @@ impl PidNamespace {
     /// The first namespace: its IDs are the table's.
     pub fn first() -> Arc<PidNamespace> {
         Arc::new(PidNamespace {
+            number: Default::default(),
             level: 0,
             parent: None,
             state: Lock::new(NsState {
@@ -81,6 +83,7 @@ impl PidNamespace {
             return Err(Errno::ENOSPC);
         }
         Ok(Arc::new(PidNamespace {
+            number: Default::default(),
             level: parent.level + 1,
             parent: Some(Arc::clone(parent)),
             state: Lock::new(NsState {
@@ -92,6 +95,11 @@ impl PidNamespace {
             live: Some(Arc::clone(live)),
             owner: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// The number `/proc/<pid>/ns/pid` shows of a namespace a process made.
+    pub fn number(&self) -> u32 {
+        self.number.get()
     }
 
     /// The level below the first (0 for the first).

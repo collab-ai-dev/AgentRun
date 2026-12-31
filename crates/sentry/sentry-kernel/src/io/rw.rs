@@ -312,13 +312,13 @@ pub fn read_file(
     match file.kind {
         FileKind::Directory => Err(Errno::EISDIR),
         FileKind::MessageQueue => crate::ipc::mq::read_status(ctx, file, vectors),
-        // A message that one request of the guest would cut.
+        // A message that one request of the guest would cut, or a read the sentry waits for.
         FileKind::Socket
             if crate::net::calls::write_is_one_message(
                 file,
                 vectors.total,
                 vectors.ranges.len(),
-            ) =>
+            ) || crate::net::calls::read_is_receive(file) =>
         {
             crate::net::calls::read_as_recv(ctx, file, &vectors.ranges, vectors.total)
         }

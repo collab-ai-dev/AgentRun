@@ -840,6 +840,7 @@ impl Drop for Pin {
 /// A view (a mount namespace).
 pub struct View {
     id: u64,
+    number: crate::task::nsnum::NsNumber,
     /// The user namespace whose `CAP_SYS_ADMIN` changes the table.
     owner: u64,
     /// The top-link hints, an allocation of their own so no write of another field shares a
@@ -883,6 +884,7 @@ impl View {
         table.recompute();
         View {
             id,
+            number: Default::default(),
             owner: FIRST_USERNS,
             top: Box::default(),
             table: RwLock::new(table),
@@ -897,8 +899,14 @@ impl View {
         let _ = self.kept.set(value);
     }
 
+    /// Its place in the order in which views were made.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The number `/proc/<pid>/ns/mnt` shows of a view a process made.
+    pub fn number(&self) -> u32 {
+        self.number.get()
     }
 
     /// The top-link hints.

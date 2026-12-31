@@ -127,6 +127,21 @@ impl ReadyWait {
         }
     }
 
+    /// Waits for the same event of another socket, whose room is what this call lacks, within the
+    /// time of the call.
+    pub fn wait_beside(
+        &mut self,
+        ctx: &ThreadContext,
+        fd: i32,
+        timeout: impl FnOnce() -> Option<Timeout>,
+    ) -> SysResult<()> {
+        let mut beside = ReadyWait::of_socket(self.events);
+        beside.end = self.end;
+        let answer = beside.wait(ctx, fd, timeout);
+        self.end = beside.end;
+        answer
+    }
+
     /// What the last wait saw; 0 before the first, and after [`ReadyWait::took`].
     pub fn found(&self) -> i16 {
         self.found

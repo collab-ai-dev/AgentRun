@@ -875,7 +875,7 @@ pub fn end_thread_files(ctx: &mut ThreadContext) {
     // The last thread whose table it was ends it, whatever other references remain (a cache, a
     // `/proc` reader, the cache of a thread ended in its place).
     if old.left() {
-        fd::end_table(&ctx.kernel, &ctx.process, &old);
+        fd::end_table(&ctx.kernel, &ctx.process, &old, true);
     }
 }
 

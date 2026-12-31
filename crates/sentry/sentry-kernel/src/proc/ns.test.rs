@@ -248,3 +248,28 @@ fn namespaces_made_with_a_user_namespace_are_owned_by_it() {
     let first = ipc::namespace_of(&world.kernel, &other.thread);
     assert!(first.owner().is_none());
 }
+
+#[test]
+fn a_thread_that_ended_holds_no_namespace() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let flags = CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWPID;
+    assert_eq!(sys(&mut ctx, unshare, [flags, 0, 0, 0, 0, 0]), Ok(0));
+    let net = Arc::downgrade(&net::namespace_of(&world.kernel, &ctx.thread));
+    let ipc = Arc::downgrade(&ipc::namespace_of(&world.kernel, &ctx.thread));
+    let uts = Arc::downgrade(&uts_of(&ctx.thread).unwrap_or_else(|| panic!("no namespace")));
+    let cgroup = Arc::downgrade(&cgroup_of(&ctx.thread).unwrap_or_else(|| panic!("none")));
+    let children = Arc::downgrade(&pidns_for_children(&ctx.process, &ctx.thread));
+    crate::proc::thread_end(&mut ctx);
+    // The context that made the end still holds the thread.
+    assert!(!net::namespace_of(&world.kernel, &ctx.thread).is_made());
+    let held = [
+        net.strong_count(),
+        ipc.strong_count(),
+        uts.strong_count(),
+        cgroup.strong_count(),
+        children.strong_count(),
+    ];
+    assert_eq!(held, [0; 5]);
+    assert_eq!(uts_live(&world.kernel).load(Ordering::SeqCst), 0);
+}

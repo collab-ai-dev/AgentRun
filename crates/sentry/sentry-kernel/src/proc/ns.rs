@@ -7,7 +7,7 @@
 //! namespace a call makes is made before any change, so a refusal leaves the caller as it was.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::clone::{
     CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
@@ -25,6 +25,7 @@ use crate::platform::{Errno, SysResult};
 use crate::signals::PidfdTarget;
 use crate::sys::{CallTable, nr};
 use crate::task::cred::{CAP_SYS_ADMIN, CAP_SYS_CHROOT};
+use crate::task::nsnum::NsNumber;
 use crate::task::userns::NsRef as UserNsRef;
 use crate::task::{PidNamespace, Process, Thread};
 use crate::{fs, ipc, net};
@@ -60,12 +61,10 @@ pub(super) fn register(table: &mut CallTable) {
     table.handle(nr::SETDOMAINNAME, setdomainname);
 }
 
-static NEXT_UTS: AtomicU64 = AtomicU64::new(1);
-
 /// A UTS namespace a process made: its host and domain names, and its place among the live ones.
 #[derive(Debug)]
 pub struct UtsNamespace {
-    id: u64,
+    number: NsNumber,
     names: Lock<(Vec<u8>, Vec<u8>)>,
     live: Arc<AtomicUsize>,
     /// The user namespace that owns it.
@@ -93,15 +92,16 @@ impl UtsNamespace {
             return Err(Errno::ENOSPC);
         }
         Ok(Arc::new(UtsNamespace {
-            id: NEXT_UTS.fetch_add(1, Ordering::Relaxed),
+            number: NsNumber::default(),
             names: Lock::with_class(names, "proc::ns uts names"),
             live: Arc::clone(live),
             owner,
         }))
     }
 
-    pub fn id(&self) -> u64 {
-        self.id
+    /// The number `/proc/<pid>/ns/uts` shows.
+    pub fn number(&self) -> u32 {
+        self.number.get()
     }
 
     pub fn owner(&self) -> &UserNsRef {
@@ -113,7 +113,7 @@ impl UtsNamespace {
 /// path; it holds its place among the live ones and its owner.
 #[derive(Debug)]
 pub struct CgroupNamespace {
-    id: u64,
+    number: NsNumber,
     live: Arc<AtomicUsize>,
     owner: UserNsRef,
 }
@@ -130,14 +130,15 @@ impl CgroupNamespace {
             return Err(Errno::ENOSPC);
         }
         Ok(Arc::new(CgroupNamespace {
-            id: NEXT_UTS.fetch_add(1, Ordering::Relaxed),
+            number: NsNumber::default(),
             live: Arc::clone(live),
             owner,
         }))
     }
 
-    pub fn id(&self) -> u64 {
-        self.id
+    /// The number `/proc/<pid>/ns/cgroup` shows.
+    pub fn number(&self) -> u32 {
+        self.number.get()
     }
 
     pub fn owner(&self) -> &UserNsRef {
@@ -212,6 +213,16 @@ pub fn pidns_for_children(process: &Process, thread: &Thread) -> Arc<PidNamespac
         .unwrap_or_else(|| Arc::clone(process.pidns()))
 }
 
+/// Takes a thread that ended out of the namespaces it held, with no lock held. Each kind has a
+/// bound for the whole sandbox, and whoever hears of the end may make the next one.
+pub fn leave(thread: &Thread) {
+    drop(net::leave_namespace(thread));
+    drop(ipc::leave_namespace(thread));
+    drop(thread.proc.uts.swap(None));
+    drop(thread.proc.cgroup.swap(None));
+    drop(thread.proc.pidns_children.swap(None));
+}
+
 /// What one namespace file names.
 #[derive(Clone, Debug)]
 pub enum NsRef {
@@ -241,28 +252,32 @@ impl NsRef {
         }
     }
 
-    /// The link text `/proc/<pid>/ns/<name>` shows: `<type>:[<id>]`, the first namespaces' IDs as
-    /// the kernel numbers its initial ones, a made one's above them.
-    pub fn link(&self, kernel: &Kernel) -> Vec<u8> {
-        const BASE: u64 = 4_026_531_835;
-        const MADE: u64 = 4_026_532_000;
-        let (kind, id) = match self {
+    /// The kind's name and the namespace's number: the first namespaces' as the kernel numbers its
+    /// initial ones, a made one's above them.
+    fn shown(&self, kernel: &Kernel) -> (&'static str, u32) {
+        const BASE: u32 = 0xEFFF_FFFB;
+        match self {
             NsRef::Cgroup(None) => ("cgroup", BASE),
-            NsRef::Cgroup(Some(ns)) => ("cgroup", MADE + 0x70_0000 + ns.id()),
+            NsRef::Cgroup(Some(ns)) => ("cgroup", ns.number()),
             NsRef::Pid(ns) if ns.is_first() => ("pid", BASE + 1),
-            NsRef::Pid(ns) => ("pid", MADE + 0x10_0000 + u64::from(ns.level()) * 0x1000),
+            NsRef::Pid(ns) => ("pid", ns.number()),
             NsRef::User(None) => ("user", BASE + 2),
-            NsRef::User(Some(ns)) => ("user", MADE + 0x60_0000 + (ns.id() & 0xf_ffff)),
+            NsRef::User(Some(ns)) => ("user", ns.number()),
             NsRef::Uts(None) => ("uts", BASE + 3),
-            NsRef::Uts(Some(ns)) => ("uts", MADE + 0x20_0000 + ns.id()),
+            NsRef::Uts(Some(ns)) => ("uts", ns.number()),
             NsRef::Ipc(ns) if ns.is_first() => ("ipc", BASE + 4),
-            NsRef::Ipc(ns) => ("ipc", MADE + 0x30_0000 + ns.id()),
+            NsRef::Ipc(ns) => ("ipc", ns.number()),
             NsRef::Net(ns) if Arc::ptr_eq(ns, &kernel.net.first) => ("net", BASE + 5),
-            NsRef::Net(ns) => ("net", MADE + 0x40_0000 + u64::from(ns.id() & 0xffff)),
+            NsRef::Net(ns) => ("net", ns.number()),
             NsRef::Mnt(v) if v.id() == kernel.fs.first_view.id() => ("mnt", BASE + 6),
-            NsRef::Mnt(v) => ("mnt", MADE + 0x50_0000 + (v.id() & 0xf_ffff)),
-        };
-        format!("{kind}:[{id}]").into_bytes()
+            NsRef::Mnt(v) => ("mnt", v.number()),
+        }
+    }
+
+    /// The link text `/proc/<pid>/ns/<name>` shows: `<type>:[<number>]`.
+    pub fn link(&self, kernel: &Kernel) -> Vec<u8> {
+        let (kind, number) = self.shown(kernel);
+        format!("{kind}:[{number}]").into_bytes()
     }
 }
 
@@ -304,13 +319,14 @@ pub const NS_GET_OWNER_UID: u32 = 0xb704;
 #[derive(Debug)]
 pub struct NsFile {
     pub ns: NsRef,
+    number: u32,
     link: Vec<u8>,
 }
 
 impl NsFile {
     pub fn new(kernel: &Kernel, ns: NsRef) -> NsFile {
-        let link = ns.link(kernel);
-        NsFile { ns, link }
+        let (link, (_, number)) = (ns.link(kernel), ns.shown(kernel));
+        NsFile { ns, number, link }
     }
 }
 
@@ -371,9 +387,7 @@ impl SentryFile for NsFile {
     fn stat(&self) -> SysResult<Stat> {
         Ok(Stat {
             dev: crate::fs::types::make_dev(0, 4),
-            ino: self.link.iter().fold(0u64, |h, &b| {
-                h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b)
-            }),
+            ino: u64::from(self.number),
             mode: crate::fs::types::S_IFREG | 0o444,
             nlink: 1,
             blksize: 4096,
@@ -475,7 +489,10 @@ pub fn make_namespaces_in(
         )?);
     }
     if flags & CLONE_NEWNET != 0 {
-        let ns = net::new_namespace(&ctx.kernel)?;
+        let creds = ctx.creds();
+        let all = creds.capable_over(&None, CAP_SYS_ADMIN);
+        let user = (!all).then_some(creds.euid);
+        let ns = net::new_namespace(&ctx.kernel, user)?;
         ns.set_owner(owner.clone());
         made.net = Some(ns);
     }

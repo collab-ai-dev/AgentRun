@@ -23,6 +23,8 @@ pub use crate::fs::types::{
 /// `POLLRDNORM` and `POLLWRNORM`.
 pub const POLLRDNORM: i16 = 0x40;
 pub const POLLWRNORM: i16 = 0x100;
+pub const POLLRDBAND: i16 = 0x80;
+pub const POLLWRBAND: i16 = 0x200;
 /// The kernel's default mask of a file with nothing to poll.
 pub const DEFAULT_POLLMASK: i16 = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
 

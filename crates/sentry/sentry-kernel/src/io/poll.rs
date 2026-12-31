@@ -8,7 +8,9 @@
 
 use crate::context::ThreadContext;
 use crate::fs::FileKind;
-use crate::io::file::{FileRef, POLLRDNORM, POLLWRNORM, PollSource, poll_source, sentry_of};
+use crate::io::file::{
+    FileRef, POLLRDBAND, POLLRDNORM, POLLWRBAND, POLLWRNORM, PollSource, poll_source, sentry_of,
+};
 use crate::io::sig::{restore_mask, swap_mask};
 use crate::io::user::{land, read, read_u64};
 use crate::platform::{
@@ -438,9 +440,9 @@ fn sys_ppoll(ctx: &mut ThreadContext) -> SysResult<u64> {
 }
 
 /// The events a `select` set asks: read `IN | HUP | ERR`, write `OUT | ERR`, except `PRI`.
-const SELECT_IN: i16 = POLLIN | POLLRDNORM | POLLHUP | POLLERR;
-const SELECT_OUT: i16 = POLLOUT | POLLWRNORM | POLLERR;
-const SELECT_EX: i16 = POLLPRI;
+const SELECT_IN: i16 = POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR | POLLNVAL;
+const SELECT_OUT: i16 = POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR | POLLNVAL;
+const SELECT_EX: i16 = POLLPRI | POLLNVAL;
 
 fn read_set(ctx: &ThreadContext, addr: u64, bytes: usize) -> SysResult<Option<Vec<u8>>> {
     if addr == 0 {
@@ -485,7 +487,8 @@ fn select(
         let mut events = 0;
         for (i, ev) in [SELECT_IN, SELECT_OUT, SELECT_EX].into_iter().enumerate() {
             if given[i].as_ref().is_some_and(|s| bit(s, fd)) {
-                events |= ev;
+                // A number that is none is an answer, never a question.
+                events |= ev & !POLLNVAL;
             }
         }
         if events == 0 {

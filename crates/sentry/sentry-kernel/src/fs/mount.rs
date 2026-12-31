@@ -939,7 +939,7 @@ fn new_mount(
         "ramfs" => ramfs(ctx, kept, &data)?,
         "proc" => {
             tree_options(&data, true)?;
-            if !admin_over(ctx, view.owner()) {
+            if !admin_over(ctx, instance_owner(ctx, Shown::Processes)) {
                 return Err(Errno::EPERM);
             }
             let mut m = tree_mount(Tree::Proc, kept);
@@ -947,7 +947,7 @@ fn new_mount(
             m
         }
         "sysfs" => {
-            if !admin_over(ctx, view.owner()) {
+            if !admin_over(ctx, instance_owner(ctx, Shown::Network)) {
                 return Err(Errno::EPERM);
             }
             tree_options(&data, false)?;
@@ -957,7 +957,7 @@ fn new_mount(
         }
         "mqueue" => {
             tree_options(&data, false)?;
-            if !admin_over(ctx, view.owner()) {
+            if !admin_over(ctx, instance_owner(ctx, Shown::Ipc)) {
                 return Err(Errno::EPERM);
             }
             tree_mount(Tree::Mqueue, kept)
@@ -1135,6 +1135,28 @@ pub(super) fn owner_in(ctx: &ThreadContext, owner: NamedOwner) -> SysResult<Name
 /// The user namespace of the caller, which owns what it makes.
 pub(super) fn path_owner(ctx: &ThreadContext) -> u64 {
     crate::proc::userns::thread_userns_id(&ctx.thread)
+}
+
+/// The namespace of the caller that a new instance of a file system shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// `proc`.
+    Processes,
+    /// `sysfs`.
+    Network,
+    /// `mqueue`.
+    Ipc,
+}
+
+/// The user namespace whose `CAP_SYS_ADMIN` such an instance needs: the owner of the namespace it
+/// shows, whoever owns the mount namespace it goes into.
+pub(super) fn instance_owner(ctx: &ThreadContext, shown: Shown) -> u64 {
+    let owner = match shown {
+        Shown::Processes => ctx.process.pidns().owner(),
+        Shown::Network => crate::net::namespace_of(&ctx.kernel, &ctx.thread).owner(),
+        Shown::Ipc => crate::ipc::namespace_of(&ctx.kernel, &ctx.thread).owner(),
+    };
+    crate::task::userns::id_of(&owner)
 }
 
 /// The time mode of flags as `mount_setattr` attributes: `relatime` 0, `noatime` `0x10`,

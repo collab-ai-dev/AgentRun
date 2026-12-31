@@ -4,6 +4,7 @@
 //! `state.proc`, ...), defined in its own module.
 
 pub mod cred;
+pub mod nsnum;
 pub mod oldspace;
 pub mod pending;
 pub mod pidns;

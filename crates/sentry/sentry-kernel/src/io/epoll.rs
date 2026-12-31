@@ -8,6 +8,7 @@
 //! whose number is its key. A terminal's output is watched through its room mirror, in the room
 //! table, which is always taken after the interest table.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -92,18 +93,115 @@ struct Interest {
     dup: Option<HostFd>,
     /// The duplicate that carries the room key.
     room_dup: Option<HostFd>,
+    /// The mask the guest watches the key with.
+    mask: u32,
+    /// A one-shot interest of a terminal that reported: neither of its keys reports again before
+    /// the next `EPOLL_CTL_MOD`.
+    spent: Cell<bool>,
 }
 
 impl Interest {
     fn alive(&self) -> bool {
         self.file.strong_count() > 0
     }
+
+    /// Whether it holds a duplicate of a real descriptor.
+    fn holds(&self) -> bool {
+        self.dup.is_some() || self.room_dup.is_some()
+    }
 }
 
+/// The interests from which a table is first looked through for dead ones.
+const FIRST_SWEEP: usize = 64;
+
 /// The interest table, by key.
+///
+/// The interest of a file that died stays until its key is asked for again, an event of it comes,
+/// or the table has doubled since it was last looked through: a call that adds, changes or takes
+/// out one interest costs the same however many there are. One that holds a duplicate goes at the
+/// next call, for the duplicate keeps what the file was open.
 #[derive(Debug)]
 struct Interests {
     map: FastMap<i32, Interest>,
+    /// The key of each interest by the tenant's number and the open file's address, which no
+    /// other file takes while the interest refers to it.
+    named: FastMap<(i32, usize), i32>,
+    /// The number each terminal is watched under: a second one is refused.
+    terminals: FastMap<usize, i32>,
+    /// The keys of the interests that hold a duplicate.
+    holding: Vec<i32>,
+    /// The size at which the table is looked through again.
+    sweep_at: usize,
+}
+
+impl Interests {
+    fn new() -> Interests {
+        Interests {
+            map: fast_map(),
+            named: fast_map(),
+            terminals: fast_map(),
+            holding: Vec::new(),
+            sweep_at: FIRST_SWEEP,
+        }
+    }
+
+    /// The key of the interest of `file` under the tenant's `number`.
+    fn key_of(&self, number: i32, file: &Arc<OpenFile>) -> Option<i32> {
+        self.named.get(&(number, address(file))).copied()
+    }
+
+    /// Whether the terminal `file` is watched under another number than `number`.
+    fn watched_elsewhere(&self, number: i32, file: &Arc<OpenFile>) -> bool {
+        self.terminals
+            .get(&address(file))
+            .is_some_and(|n| *n != number)
+    }
+
+    /// Records an interest under a key that no other holds.
+    fn insert(&mut self, key: i32, interest: Interest) {
+        let file = interest.file.as_ptr() as usize;
+        self.named.insert((interest.number, file), key);
+        if matches!(interest.shape, Shape::Terminal { .. }) {
+            self.terminals.insert(file, interest.number);
+        }
+        self.map.insert(key, interest);
+        self.note_holding(key);
+    }
+
+    /// Notes whether the interest of `key` holds a duplicate.
+    fn note_holding(&mut self, key: i32) {
+        let holds = self.map.get(&key).is_some_and(Interest::holds);
+        match self.holding.iter().position(|k| *k == key) {
+            Some(at) if !holds => {
+                self.holding.swap_remove(at);
+            }
+            None if holds => self.holding.push(key),
+            _ => {}
+        }
+    }
+
+    fn remove(&mut self, key: i32) -> Option<Interest> {
+        let interest = self.map.remove(&key)?;
+        let file = interest.file.as_ptr() as usize;
+        self.named.remove(&(interest.number, file));
+        if matches!(interest.shape, Shape::Terminal { .. }) {
+            self.terminals.remove(&file);
+        }
+        if interest.holds() {
+            self.holding.retain(|k| *k != key);
+        }
+        Some(interest)
+    }
+
+    /// Whether `key` is that of an interest whose file died.
+    fn is_dead(&self, key: i32) -> bool {
+        self.map.get(&key).is_some_and(|i| !i.alive())
+    }
+}
+
+/// An open file's address, which names it while something refers to it.
+fn address(file: &Arc<OpenFile>) -> usize {
+    Arc::as_ptr(file) as usize
 }
 
 /// The room table: a room mirror's key to its interest's key.
@@ -120,7 +218,7 @@ pub struct Epoll {
     rooms: Lock<Rooms>,
     /// Set before a room mirror joins.
     has_rooms: AtomicBool,
-    /// The count of interests, stored under both locks.
+    /// The keys the guest watches, the room mirrors' among them, stored under both locks.
     count: AtomicUsize,
 }
 
@@ -128,7 +226,7 @@ impl Epoll {
     fn new(real: HostFd) -> Epoll {
         Epoll {
             real,
-            interests: Lock::with_class(Interests { map: fast_map() }, "io::epoll interests"),
+            interests: Lock::with_class(Interests::new(), "io::epoll interests"),
             rooms: Lock::with_class(Rooms { map: fast_map() }, "io::epoll rooms"),
             has_rooms: AtomicBool::new(false),
             count: AtomicUsize::new(0),
@@ -140,7 +238,7 @@ impl Epoll {
         self.real.raw()
     }
 
-    /// The interests now.
+    /// The keys watched now: an event of each fits a take of this many.
     pub fn len(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
@@ -284,27 +382,81 @@ fn sys_epoll_ctl(ctx: &mut ThreadContext) -> SysResult<u64> {
     Ok(0)
 }
 
-/// Drops the interests whose file died and the room mirrors whose interest is gone; answers the
-/// keys to delete from the real `epoll` and the duplicates to drop, with no lock held.
-fn sweep(interests: &mut Interests, rooms: &mut Rooms) -> Vec<(i32, Option<HostFd>)> {
-    let dead: Vec<i32> = interests
-        .map
-        .iter()
-        .filter(|(_, i)| !i.alive())
-        .map(|(k, _)| *k)
-        .collect();
-    let mut gone = Vec::new();
-    for k in dead {
-        if let Some(i) = interests.map.remove(&k) {
-            if let Shape::Terminal { room: Some(r) } = i.shape {
-                rooms.map.remove(&r);
-                gone.push((r, i.room_dup));
-            }
-            gone.push((k, i.dup));
+/// Both tables under their locks, with the real `epoll` and what goes once they are free: the
+/// last hold of a duplicate closes it.
+struct Tables<'a> {
+    host: &'a dyn crate::platform::Host,
+    real: i32,
+    interests: &'a mut Interests,
+    rooms: &'a mut Rooms,
+    gone: Vec<Interest>,
+}
+
+impl Tables<'_> {
+    /// Takes the interest of `key` out, its keys out of the real `epoll` with it.
+    fn end(&mut self, key: i32) {
+        let Some(interest) = self.interests.remove(key) else {
+            return;
+        };
+        let _ = self.host.epoll_ctl(self.real, EPOLL_CTL_DEL, key, 0, 0);
+        if let Shape::Terminal { room: Some(room) } = interest.shape {
+            self.rooms.map.remove(&room);
+            let _ = self.host.epoll_ctl(self.real, EPOLL_CTL_DEL, room, 0, 0);
+        }
+        self.gone.push(interest);
+    }
+
+    /// Ends the interest that holds `number` as a key, of its file or of its room, where its file
+    /// died: the number is another file's now.
+    fn free(&mut self, number: i32) {
+        if self.interests.is_dead(number) {
+            self.end(number);
+        }
+        if let Some(&key) = self.rooms.map.get(&number)
+            && self.interests.is_dead(key)
+        {
+            self.end(key);
         }
     }
-    rooms.map.retain(|_, k| interests.map.contains_key(k));
-    gone
+
+    /// Ends every interest whose file died and that must not wait: the ones that hold a
+    /// duplicate, and all of them once the table has doubled.
+    fn sweep(&mut self) {
+        if self.interests.map.len() >= self.interests.sweep_at {
+            self.sweep_all();
+            return;
+        }
+        let dead: Vec<i32> = self
+            .interests
+            .holding
+            .iter()
+            .copied()
+            .filter(|k| self.interests.is_dead(*k))
+            .collect();
+        for key in dead {
+            self.end(key);
+        }
+    }
+
+    /// Ends every interest whose file died.
+    fn sweep_all(&mut self) {
+        let dead: Vec<i32> = self
+            .interests
+            .map
+            .iter()
+            .filter(|(_, i)| !i.alive())
+            .map(|(k, _)| *k)
+            .collect();
+        for key in dead {
+            self.end(key);
+        }
+        self.interests.sweep_at = FIRST_SWEEP.max(2 * self.interests.map.len());
+    }
+
+    /// The keys the guest watches.
+    fn watched(&self) -> usize {
+        self.interests.map.len() + self.rooms.map.len()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -323,30 +475,26 @@ fn ctl(
     let host = Arc::clone(ctx.kernel.host());
     let mut interests = epoll.interests.lock();
     let mut rooms = epoll.rooms.lock();
+    let mut tables = Tables {
+        host: &*host,
+        real: epoll.raw(),
+        interests: &mut interests,
+        rooms: &mut rooms,
+        gone: Vec::new(),
+    };
     // 1. Dead interests and their room mirrors go.
-    let gone = sweep(&mut interests, &mut rooms);
-    for (k, _) in &gone {
-        let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_DEL, *k, 0, 0);
-    }
+    tables.sweep();
     // 2. The interest of this (number, file).
-    let found = interests
-        .map
-        .iter()
-        .find(|(_, i)| i.number == number && i.file.as_ptr() == Arc::as_ptr(file))
-        .map(|(k, _)| *k);
-    let terminal_elsewhere = matches!(shape, Shape::Terminal { .. })
-        && interests
-            .map
-            .values()
-            .any(|i| i.number != number && i.file.as_ptr() == Arc::as_ptr(file));
+    let found = tables.interests.key_of(number, file);
     let answer = match (op, found) {
         (EPOLL_CTL_ADD, Some(_)) => Err(Errno::EEXIST),
-        (EPOLL_CTL_ADD, None) if terminal_elsewhere => Err(Errno::EEXIST),
+        (EPOLL_CTL_ADD, None) if tables.interests.watched_elsewhere(number, file) => {
+            Err(Errno::EEXIST)
+        }
         (EPOLL_CTL_ADD, None) => add(
             ctx,
             epoll,
-            &mut interests,
-            &mut rooms,
+            &mut tables,
             number,
             file,
             key_source,
@@ -359,8 +507,7 @@ fn ctl(
         (EPOLL_CTL_MOD, Some(key)) => modify(
             ctx,
             epoll,
-            &mut interests,
-            &mut rooms,
+            &mut tables,
             key,
             file,
             room_source,
@@ -368,22 +515,13 @@ fn ctl(
             data,
         ),
         (EPOLL_CTL_DEL, Some(key)) => {
-            let i = interests.map.remove(&key);
-            let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_DEL, key, 0, 0);
-            if let Some(Interest {
-                shape: Shape::Terminal { room: Some(r) },
-                ..
-            }) = &i
-            {
-                rooms.map.remove(r);
-                let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_DEL, *r, 0, 0);
-            }
-            drop(i);
+            tables.end(key);
             Ok(())
         }
         _ => Err(Errno::EINVAL),
     };
-    epoll.count.store(interests.map.len(), Ordering::Release);
+    epoll.count.store(tables.watched(), Ordering::Release);
+    let gone = tables.gone;
     drop(rooms);
     drop(interests);
     drop(gone);
@@ -391,18 +529,19 @@ fn ctl(
 }
 
 /// The key of a new interest of `source`: the source itself, or a duplicate when another
-/// interest of this `epoll` holds it already.
+/// interest of this `epoll` holds it already. A dead interest gives its key up.
 fn key_for(
     ctx: &ThreadContext,
-    interests: &Interests,
-    rooms: &Rooms,
+    tables: &mut Tables<'_>,
     source: i32,
 ) -> SysResult<(i32, Option<HostFd>)> {
-    if !interests.map.contains_key(&source) && !rooms.map.contains_key(&source) {
+    tables.free(source);
+    if !tables.interests.map.contains_key(&source) && !tables.rooms.map.contains_key(&source) {
         return Ok((source, None));
     }
     let host = Arc::clone(ctx.kernel.host());
     let raw = host.io_dup(source)?;
+    tables.free(raw);
     Ok((raw, Some(HostFd::new(raw, host))))
 }
 
@@ -410,8 +549,7 @@ fn key_for(
 fn add(
     ctx: &ThreadContext,
     epoll: &Epoll,
-    interests: &mut Interests,
-    rooms: &mut Rooms,
+    tables: &mut Tables<'_>,
     number: i32,
     file: &Arc<OpenFile>,
     source: i32,
@@ -421,14 +559,9 @@ fn add(
     data: u64,
 ) -> SysResult<()> {
     let host = Arc::clone(ctx.kernel.host());
-    let (key, dup) = key_for(ctx, interests, rooms, source)?;
-    host.epoll_ctl(
-        epoll.raw(),
-        EPOLL_CTL_ADD,
-        key,
-        guest_mask(file, shape, events),
-        key as u64,
-    )?;
+    let (key, dup) = key_for(ctx, tables, source)?;
+    let mask = guest_mask(file, shape, events);
+    host.epoll_ctl(epoll.raw(), EPOLL_CTL_ADD, key, mask, key as u64)?;
     let mut interest = Interest {
         file: Arc::downgrade(file),
         number,
@@ -437,12 +570,14 @@ fn add(
         shape,
         dup,
         room_dup: None,
+        mask,
+        spent: Cell::new(false),
     };
     if let (Shape::Terminal { .. }, Some(room)) = (shape, room_source)
         && events & (EPOLLOUT | EPOLLWRNORM) != 0
     {
         epoll.has_rooms.store(true, Ordering::Release);
-        let joined = key_for(ctx, interests, rooms, room).and_then(|(rkey, rdup)| {
+        let joined = key_for(ctx, tables, room).and_then(|(rkey, rdup)| {
             host.epoll_ctl(
                 epoll.raw(),
                 EPOLL_CTL_ADD,
@@ -456,7 +591,7 @@ fn add(
             Ok((rkey, rdup)) => {
                 interest.shape = Shape::Terminal { room: Some(rkey) };
                 interest.room_dup = rdup;
-                rooms.map.insert(rkey, key);
+                tables.rooms.map.insert(rkey, key);
             }
             Err(e) => {
                 // A failed room change leaves the `epoll` as it was.
@@ -465,7 +600,7 @@ fn add(
             }
         }
     }
-    interests.map.insert(key, interest);
+    tables.interests.insert(key, interest);
     Ok(())
 }
 
@@ -473,8 +608,7 @@ fn add(
 fn modify(
     ctx: &ThreadContext,
     epoll: &Epoll,
-    interests: &mut Interests,
-    rooms: &mut Rooms,
+    tables: &mut Tables<'_>,
     key: i32,
     file: &Arc<OpenFile>,
     room_source: Option<i32>,
@@ -482,47 +616,41 @@ fn modify(
     data: u64,
 ) -> SysResult<()> {
     let host = Arc::clone(ctx.kernel.host());
-    let Some((shape, old_events)) = interests.map.get(&key).map(|i| (i.shape, i.events)) else {
+    // The mask the guest has now: none where a one-shot interest reported.
+    let Some((shape, old_mask)) = tables
+        .interests
+        .map
+        .get(&key)
+        .map(|i| (i.shape, if i.spent.get() { 0 } else { i.mask }))
+    else {
         return Err(Errno::ENOENT);
     };
-    host.epoll_ctl(
-        epoll.raw(),
-        EPOLL_CTL_MOD,
-        key,
-        guest_mask(file, shape, events),
-        key as u64,
-    )?;
+    let mask = guest_mask(file, shape, events);
+    host.epoll_ctl(epoll.raw(), EPOLL_CTL_MOD, key, mask, key as u64)?;
     let mut new_shape = shape;
     let mut new_room_dup = None;
     let mut drop_room_dup = false;
     if let (Shape::Terminal { room }, Some(room_source)) = (shape, room_source) {
         let wants = events & (EPOLLOUT | EPOLLWRNORM) != 0;
         let restore = |host: &Arc<dyn crate::platform::Host>| {
-            let _ = host.epoll_ctl(
-                epoll.raw(),
-                EPOLL_CTL_MOD,
-                key,
-                guest_mask(file, shape, old_events),
-                key as u64,
-            );
+            let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_MOD, key, old_mask, key as u64);
         };
         match (room, wants) {
             (None, true) => {
                 epoll.has_rooms.store(true, Ordering::Release);
-                let joined =
-                    key_for(ctx, interests, rooms, room_source).and_then(|(rkey, rdup)| {
-                        host.epoll_ctl(
-                            epoll.raw(),
-                            EPOLL_CTL_ADD,
-                            rkey,
-                            EPOLLIN | (events & FLAGS),
-                            rkey as u64,
-                        )
-                        .map(|()| (rkey, rdup))
-                    });
+                let joined = key_for(ctx, tables, room_source).and_then(|(rkey, rdup)| {
+                    host.epoll_ctl(
+                        epoll.raw(),
+                        EPOLL_CTL_ADD,
+                        rkey,
+                        EPOLLIN | (events & FLAGS),
+                        rkey as u64,
+                    )
+                    .map(|()| (rkey, rdup))
+                });
                 match joined {
                     Ok((rkey, rdup)) => {
-                        rooms.map.insert(rkey, key);
+                        tables.rooms.map.insert(rkey, key);
                         new_shape = Shape::Terminal { room: Some(rkey) };
                         new_room_dup = rdup;
                     }
@@ -546,17 +674,19 @@ fn modify(
             }
             (Some(rkey), false) => {
                 let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_DEL, rkey, 0, 0);
-                rooms.map.remove(&rkey);
+                tables.rooms.map.remove(&rkey);
                 new_shape = Shape::Terminal { room: None };
                 drop_room_dup = true;
             }
             (None, false) => {}
         }
     }
-    if let Some(i) = interests.map.get_mut(&key) {
+    if let Some(i) = tables.interests.map.get_mut(&key) {
         i.events = events;
         i.data = data;
         i.shape = new_shape;
+        i.mask = mask;
+        i.spent.set(false);
         if new_room_dup.is_some() {
             i.room_dup = new_room_dup;
         }
@@ -564,6 +694,7 @@ fn modify(
             i.room_dup = None;
         }
     }
+    tables.interests.note_holding(key);
     Ok(())
 }
 
@@ -578,6 +709,9 @@ fn map_events(
     out.clear();
     let mut stale = Vec::new();
     let mut count = 0usize;
+    // The files looked at. A close elsewhere may leave the last reference here, and the end of a
+    // file takes locks of its own: they go with no lock held.
+    let mut looked: Vec<Arc<OpenFile>> = Vec::new();
     let interests = epoll.interests.lock();
     let rooms = epoll
         .has_rooms
@@ -599,7 +733,10 @@ fn map_events(
                 // reports nothing.
                 Shape::SignalFd => {
                     let stale_mirror = i.file.upgrade().is_some_and(|f| {
-                        object_as::<crate::signals::SignalFd>(&f).is_some_and(|s| s.stale(host))
+                        let stale = object_as::<crate::signals::SignalFd>(&f)
+                            .is_some_and(|s| s.stale(host));
+                        looked.push(f);
+                        stale
                     });
                     if stale_mirror { 0 } else { ev }
                 }
@@ -615,9 +752,11 @@ fn map_events(
                 // A change answers once: its events, `EPOLLERR` always among them.
                 Shape::Change => {
                     let taken = i.file.upgrade().is_some_and(|f| {
-                        crate::io::file::sentry_of(&f)
+                        let taken = crate::io::file::sentry_of(&f)
                             .and_then(|o| o.change_watch())
-                            .is_some_and(|w| w.take())
+                            .is_some_and(|w| w.take());
+                        looked.push(f);
+                        taken
                     });
                     if taken {
                         crate::change::CHANGED as u32 & (i.events | EPOLLERR | EPOLLHUP)
@@ -641,22 +780,41 @@ fn map_events(
         };
         // The interest was found once.
         let (interest_key, i) = i;
+        let one_shot = i.events & EPOLLONESHOT != 0;
         if bits == 0 {
+            // The guest disarmed the key for an event the application does not get.
+            if one_shot && !i.spent.get() {
+                let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_MOD, key, i.mask, key as u64);
+            }
             continue;
         }
-        if let Shape::Terminal { room: Some(_) } = i.shape {
+        if let Shape::Terminal { room: Some(room) } = i.shape {
             if let Some(&(_, at)) = merged.iter().find(|(k, _)| *k == interest_key) {
                 let off = at * EVENT_SIZE;
                 let old = u32::from_ne_bytes([out[off], out[off + 1], out[off + 2], out[off + 3]]);
                 out[off..off + 4].copy_from_slice(&(old | bits).to_ne_bytes());
                 continue;
             }
+            // The other side's event, taken by a wait that came later.
+            if i.spent.get() {
+                continue;
+            }
+            if one_shot {
+                let other = if key == room { interest_key } else { room };
+                let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_MOD, other, 0, other as u64);
+            }
             merged.push((interest_key, count));
+        }
+        if one_shot && matches!(i.shape, Shape::Terminal { .. }) {
+            i.spent.set(true);
         }
         out.extend_from_slice(&bits.to_ne_bytes());
         out.extend_from_slice(&i.data.to_ne_bytes());
         count += 1;
     }
+    drop(rooms);
+    drop(interests);
+    drop(looked);
     (count, stale)
 }
 
@@ -666,16 +824,21 @@ fn end_stale(ctx: &ThreadContext, epoll: &Epoll, stale: &[i32]) {
     let host = Arc::clone(ctx.kernel.host());
     let mut interests = epoll.interests.lock();
     let mut rooms = epoll.rooms.lock();
-    let gone = sweep(&mut interests, &mut rooms);
+    let mut tables = Tables {
+        host: &*host,
+        real: epoll.raw(),
+        interests: &mut interests,
+        rooms: &mut rooms,
+        gone: Vec::new(),
+    };
+    tables.sweep_all();
     for &k in stale {
-        if !interests.map.contains_key(&k) && !rooms.map.contains_key(&k) {
+        if !tables.interests.map.contains_key(&k) && !tables.rooms.map.contains_key(&k) {
             let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_DEL, k, 0, 0);
         }
     }
-    for (k, _) in &gone {
-        let _ = host.epoll_ctl(epoll.raw(), EPOLL_CTL_DEL, *k, 0, 0);
-    }
-    epoll.count.store(interests.map.len(), Ordering::Release);
+    epoll.count.store(tables.watched(), Ordering::Release);
+    let gone = tables.gone;
     drop(rooms);
     drop(interests);
     drop(gone);

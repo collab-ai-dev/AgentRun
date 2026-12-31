@@ -136,22 +136,34 @@ fn confine(userns: bool) -> SysResult<()> {
 
 /// The broker's loop, until its channel ends; answers its status.
 pub fn run(channel: i32, userns: Option<i32>) -> i32 {
-    if confine(userns.is_some()).is_err() {
-        return 1;
-    }
+    let confined = confine(userns.is_some());
     #[allow(unsafe_code)]
     // SAFETY: descriptor 3 is the channel the sentry gave the broker alone.
     let channel = unsafe { OwnedFd::from_raw_fd(channel) };
+    // The sentry waits for this word before it runs a program.
+    let word = status(confined.err().map_or(0, |e| e.0));
+    if send(channel.as_fd(), &word, &[]).is_err() || confined.is_err() {
+        return 1;
+    }
     let mut floors: BTreeMap<u64, Floor> = BTreeMap::new();
     let mut helpers = 0usize;
     let mut buf = vec![0u8; MAX_MESSAGE];
     loop {
-        // 1. The ended helpers, without waiting.
+        // 1. A request.
+        let received = receive(channel.as_fd(), &mut buf);
+        // 2. The helpers that ended before it came.
         helpers = helpers.saturating_sub(reap());
-        // 2. A request.
-        let (n, fds) = match receive(channel.as_fd(), &mut buf) {
-            Ok((0, _)) | Err(_) => return 0,
+        let (n, fds) = match received {
+            Ok((0, _)) => return 0,
             Ok(r) => r,
+            // The broker's table had no number for a descriptor of the request.
+            Err(e) if e == Errno::EMFILE => {
+                if send(channel.as_fd(), &status(e.0), &[]).is_err() {
+                    return 0;
+                }
+                continue;
+            }
+            Err(_) => return 0,
         };
         let msg = &buf[..n];
         let answer = if msg == MAKE {
@@ -685,7 +697,8 @@ fn setattr_with(fd: i32, set: u64, clear: u64, propagation: u64, userns: u64) ->
     .map(drop)
 }
 
-/// One message with up to 16 descriptors; extras are closed with their message.
+/// One message with up to 16 descriptors; extras are closed with their message. `EMFILE` for a
+/// message whose descriptors did not all find a number: it is taken, and those that did are closed.
 pub fn receive(fd: BorrowedFd<'_>, buf: &mut [u8]) -> SysResult<(usize, Vec<OwnedFd>)> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RECEIVE_FDS))];
     loop {
@@ -701,6 +714,9 @@ pub fn receive(fd: BorrowedFd<'_>, buf: &mut [u8]) -> SysResult<(usize, Vec<Owne
                     if let RecvAncillaryMessage::ScmRights(rights) = m {
                         fds.extend(rights);
                     }
+                }
+                if msg.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
+                    return Err(Errno::EMFILE);
                 }
                 return Ok((msg.bytes, fds));
             }

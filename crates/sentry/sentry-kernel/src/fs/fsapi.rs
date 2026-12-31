@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::fd::{self, FileKind, OpenFile, OpenFileInit};
 use super::mount::{
-    self, Place, admin_over, check_bound, copies_below, move_tree, option_id, path_owner,
-    read_string, time_mode, tree_mount, walk_at,
+    self, Place, Shown, admin_over, check_bound, copies_below, instance_owner, move_tree,
+    option_id, path_owner, read_string, time_mode, tree_mount, walk_at,
 };
 use super::path;
 use super::trees::Tree;
@@ -169,7 +169,13 @@ pub fn sys_fsopen(ctx: &mut ThreadContext) -> SysResult<u64> {
         }
         None => return Err(Errno::ENODEV),
     };
-    let userns = path_owner(ctx);
+    // The create checks the capability over this owner.
+    let userns = match ty {
+        FsType::Proc => instance_owner(ctx, Shown::Processes),
+        FsType::Sysfs => instance_owner(ctx, Shown::Network),
+        FsType::Mqueue => instance_owner(ctx, Shown::Ipc),
+        FsType::Tmpfs | FsType::Ramfs | FsType::Devpts => path_owner(ctx),
+    };
     if ty == FsType::Sysfs && !admin_over(ctx, userns) {
         return Err(Errno::EPERM);
     }

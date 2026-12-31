@@ -1401,6 +1401,35 @@ fn an_open_that_would_create_a_file_that_is_there_below_a_read_only_bind() {
 }
 
 #[test]
+fn a_fresh_instance_needs_the_right_over_what_it_shows() {
+    use crate::proc::clone::{CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUSER};
+    let mut c = world();
+    // Its mount namespace is its own; the network, the processes and the queues are not.
+    let flags = CLONE_NEWUSER | CLONE_NEWNS;
+    assert_eq!(c.call(nr::UNSHARE, &[flags]), Ok(0));
+    let kept = u64::from(MS_NOSUID | MS_NODEV | MS_NOEXEC);
+    for fs in [&b"proc"[..], b"sysfs", b"mqueue"] {
+        assert_eq!(
+            mount(&mut c, b"s", b"/mnt", fs, kept, b""),
+            Err(Errno::EPERM),
+            "{fs:?}"
+        );
+    }
+    assert_eq!(c.call(nr::UNSHARE, &[CLONE_NEWNET | CLONE_NEWIPC]), Ok(0));
+    for (fs, answer) in [
+        (&b"sysfs"[..], Ok(0)),
+        (b"mqueue", Ok(0)),
+        (b"proc", Err(Errno::EPERM)),
+    ] {
+        assert_eq!(
+            mount(&mut c, b"s", b"/mnt", fs, kept, b""),
+            answer,
+            "{fs:?}"
+        );
+    }
+}
+
+#[test]
 fn a_fresh_sysfs_of_a_child_user_namespace_sees_past_a_mount_on_its_cgroup_place() {
     for (place, answer) in [
         (&b"/sys/fs/cgroup"[..], Ok(0)),
