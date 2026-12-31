@@ -226,7 +226,16 @@ impl Resize {
             Some(workload) => {
                 let limit = crate::guard::workload_limit(mem_total);
                 let limits = crate::cgroup::limits(limit, self.sentry);
-                std::fs::write(workload.join("memory.max"), limits.max.to_string())
+                let max = workload.join("memory.max");
+                // What a rescue raised stays until the guard took the new base: a lower limit
+                // here would end a process for memory the guard had just found room for.
+                let raised = guard
+                    .rescued
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .then(|| std::fs::read_to_string(&max).ok()?.trim().parse().ok())
+                    .flatten()
+                    .unwrap_or(0);
+                std::fs::write(&max, limits.max.max(raised).to_string())
                     .map_err(|error| internal("write the workload's memory.max", error))?;
                 if let Some(high) = limits.high {
                     std::fs::write(workload.join("memory.high"), high.to_string())

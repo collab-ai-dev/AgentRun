@@ -98,6 +98,15 @@ fn a_resize_writes_the_workload_limit_again_and_tells_the_guard() {
     assert_eq!(*guard.resized.lock(), Some((limit, 1 << 30)));
     // No DAMON context runs: no range is committed.
     assert_eq!(applied.reclaim_ranges, 0);
+    // While a rescue stands, the raised limit is the guard's to lower.
+    let max = dir.path().join("user/memory.max");
+    let raised = limit + (16 << 20);
+    std::fs::write(&max, format!("{raised}\n")).unwrap();
+    guard
+        .rescued
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(resize.apply(&guard).unwrap().limit, Some(limit));
+    assert_eq!(std::fs::read_to_string(&max).unwrap(), raised.to_string());
 }
 
 #[test]

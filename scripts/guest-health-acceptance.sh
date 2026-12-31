@@ -573,6 +573,14 @@ acc_expect "a guard told to end nothing made no early kill" True "$(sandbox_usag
   | pick 'not any(k.get("scope") == "early" for k in j["guest"].get("recent_oom_kills", []))')"
 acc_expect "a stored sample's guard.early_kill is False" True "$(sandbox_diagnostics "${unguarded}" \
   | pick 'any(s["sample"]["guard"]["early_kill"] is False for s in j["samples"])')"
+# The kernel ends the one process that holds the memory by itself: the guard, which may end
+# nothing here, sees that there is one, and gives none of its reserve away.
+answer="$(oom_exec "${unguarded}" 'exec tail /dev/zero')"
+printf '%s\n' "${answer}" >> "${report_dir}/cli.log"
+acc_expect "the kernel ends a process that the guard may not" True "$(pick 'j["oom_killed"]' <<< "${answer}")"
+sleep 3
+acc_expect "and the guard gave nothing of its reserve for it" 0 "$(sandbox_diagnostics "${unguarded}" \
+  | pick 'max(s["sample"]["guard"]["rescues"] for s in j["samples"])')"
 sandbox_diagnostics "${unguarded}" > "${report_dir}/unguarded-diagnostics.json"
 sandbox_usage "${unguarded}" > "${report_dir}/unguarded-usage.json"
 [[ -n "${unguarded}" ]] && succeeds "delete ${unguarded}" tenant delete "${unguarded}"

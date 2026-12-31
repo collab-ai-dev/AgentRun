@@ -274,9 +274,11 @@ An execute with a name may carry a supervision (at most 32 names):
 | Liveness | Every `period_ms` from `initial_delay_ms` after each start: a TCP connect to 127.0.0.1 or an HTTP `GET` that answers 2xx, within `timeout_ms` |
 | A failed liveness | `failure_threshold` failures in a row end the execution: SIGTERM to its group, SIGKILL after a 10 s grace |
 | Restart | `never`, `on_failure` (an exit other than 0, or a liveness end), `always`; a pause of 10 s, doubled after each start, up to 300 s; a run of at least 600 s resets it |
-| Freeze | No check runs from a quiesce until the thaw |
+| Freeze, workload hold | No check runs from a quiesce until the thaw, nor while a hold stops the workload |
 | Hook hold | No check runs from the start of a `before_checkpoint` hook until an `after_restore` request, a restore's seed, or the hook's wait plus a hold of 600 s passes |
 | Restore | Each check waits out its initial delay again, with no failure counted |
+| A hold within a check | A check that failed counts only where no freeze, workload hold, hook or restore began or stood between its begin and its end: each is counted as it begins, since a short one may come and go inside one check |
+| What a run leaves | Once a leader that was told to end has exited, what is left of its group is killed before the leader is reaped, so the next run finds its port free |
 
 A supervision needs a name, and a liveness a process on the guest's network: a sandbox with a private network is refused. A client
 stops a supervised name by killing it. The application owns `template-start`, supervised only where it declares liveness or a
@@ -295,12 +297,23 @@ the limit; it then looks at most once per look interval.
 | A killed process that still exits, the kernel's or its own | Waits, at most 10 s from the kill: another end would take a second process. A kill of the kernel's during the guard's walk is one too: the guard reads the count again before it ends a process |
 | No process worth ending | Raises the limit by half the reserve, up to a rescue cap, never into the kernel's floor |
 | The workload let go during a rescue | Lowers the limit again |
+| A resize during a rescue | Keeps the raise within the new memory's cap while the workload holds more than the new base less a margin; else the base again |
 
 The guard chooses as the kernel does (resident pages plus the adjustment as a share of the limit), leaves PID 1 and a process with a
 negative adjustment alone, takes one at -1000 last, and passes over one that would free less than the margin. A create may turn early
 kills off (`memory_guard.early_kill`; without it they are on), and the node then sends `SetMemoryGuard`
-once the guest is ready; off, the guard ends nothing but still rescues. The guard allocates nothing once it runs, apart from a kill's
-record; it costs 256 KiB and one thread.
+once the guest is ready; off, the guard ends nothing: where a process is worth ending it leaves it to the kernel, with the reserve still
+whole, and it rescues where there is none. The guard allocates nothing once it runs, apart from a kill's record.
+
+**Nothing is needed first when memory is short.** Before the agent enters `user`, the guard's thread does once all that a look does: it
+reads both files, walks `/proc` and writes the limit. The pages of its stack and buffers and the kernel's own behind the walk are then
+charged to the root, not to the workload. The agent waits at most 1 s for that look.
+
+**A kill goes through a descriptor of the process** (`pidfd_open`), and the guard reads the process again under it: a number that another
+process took since the walk ends nobody. A second thread, `agentrun-agent-release`, then has the kernel give the memory back at once
+(`process_mrelease`), since a victim that is stuck in the kernel keeps its memory until its last thread has ended; the call may wait for
+the victim's memory map, so the guard does not make it itself. Where no descriptor can be had the signal goes by the number, and a kernel
+without the call gives the memory back at the process's end. The two threads have stacks of 256 KiB and 64 KiB.
 
 **In a sentry guest the guard ends no process.** Every process of the workload but the agent is the sentry or one of its helpers, whose
 end would end every tenant process. The sentry's memory watch ends one tenant process instead, at the soft limit
@@ -331,7 +344,10 @@ A create may ask the node to record its guest; a guest whose create did not ask 
 the recording and renews its lease; with no request the guest stops sampling; a restore forgets it. A thread looks every period from a
 random point: a guest below the watermark (`diagnostics.watermark_percent` of the node, or the create's) with no new kill ends the look
 there, taking no sample. Past the watermark it samples memory, online CPUs, use, load, the workload cgroup, what the guard did and the
-largest and busiest processes into a bounded ring; an OOM event samples whatever the watermark says. Each answer holds what no request has
+largest and busiest processes into a bounded ring; an OOM event samples whatever the watermark says. A kill, the kernel's or the guard's,
+wakes the thread at once, since a period later the victim is gone and the memory free; two looks that kills ask for are at least 1 s apart.
+The sample of an event carries the 32 largest rows of the table of processes that the kernel logs before it chooses (`kernel_tasks`, each at most
+256 bytes), once for each kill that logged one. Each answer holds what no request has
 confirmed and names an offer; the next request confirms it, so a guest that answers late loses nothing. A process's command line is
 sampled only where the create asks. Bounds: the ring covers 90 s in 8 to 64 slots; a sample scans at most 4,096 processes; a command line is at most
 256 bytes; an answer at most 512 KiB. The memory guard's walk of the workload reads at most 4,096 processes within 500 ms and

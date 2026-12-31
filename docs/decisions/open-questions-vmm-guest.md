@@ -255,7 +255,7 @@ and the initial delay again after a restore's seed; a liveness end counts as a f
   vCPUs x max(32, 2 x vCPUs) pages a counter (0.25 MiB at 2 vCPUs, 32 MiB at 64). A row keeps the `stat` count where its process
   ended before the second read. `smaps_rollup` is not read, for its cost on a process of many mappings.
 - An answer that drains the sentries keeps 128 KiB for samples (512 KiB less the drain's 384 KiB); one that does not keeps 508 KiB.
-  `kernel_tasks` is not sampled.
+  `kernel_tasks` counts as a sample's other parts do; its rows are given to one event sample and then forgotten.
 - The answer's offer also names where each sentry's log was read to; one sequence of offers serves both, and a restore forgets the
   samples and offers but keeps the log cursors.
 - The OCI runtime's index is parsed and listed by `SentryIndex` of `agentrun-sentry-control`, which the agent's diagnostics and
