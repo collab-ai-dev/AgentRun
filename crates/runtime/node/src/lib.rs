@@ -35,6 +35,7 @@ mod entry;
 mod envd;
 mod error;
 pub mod flat;
+mod guest_settings;
 mod hot;
 mod hydrated;
 mod kp;
@@ -113,6 +114,7 @@ pub use envd::{
     CapturedEnvd, CommandAnswer, EnvdDefaults, EnvdRun, QUALIFIED_DAEMONS, check_release,
 };
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
+pub use guest_settings::GuestSettings;
 pub use kp::{Crash, Point};
 pub use metrics::{
     BackingEnd, CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed,

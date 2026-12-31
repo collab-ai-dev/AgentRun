@@ -242,13 +242,13 @@ fn the_warm_fraction_is_in_zero_to_one() {
 }
 
 #[test]
-fn reclaim_steps_never_name_fstrim_or_stop_reclaim() {
+fn a_pause_s_steps_never_name_fstrim_a_compaction_or_the_stop_of_the_reclaim() {
     let mut reclaim = ReclaimSettings {
         steps: vec!["sync".into(), "drop_caches".into()],
         ..ReclaimSettings::default()
     };
     assert!(keys(|c| reclaim.check(c)).is_empty());
-    for step in ["fstrim", "stop_reclaim", ""] {
+    for step in ["fstrim", "stop_reclaim", "compact_memory", ""] {
         reclaim.steps = vec![step.into()];
         assert_eq!(keys(|c| reclaim.check(c)), ["reclaim.steps"], "{step:?}");
     }

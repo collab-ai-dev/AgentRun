@@ -43,6 +43,8 @@ fn hello(seed: Option<&str>) -> HostFrame {
             wall_clock_unix_nanos: 1,
         }),
         reclaim_min_age_ms: None,
+        trim_free_lists_secs: None,
+        idle_reclaim: None,
     })
 }
 
@@ -143,6 +145,8 @@ fn another_major_is_answered_and_refused() {
             wire: GuestWireVersion { major: 2, minor: 0 },
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         }),
     );
     assert!(matches!(recv(&mut reader), GuestFrame::HelloAck(_)));

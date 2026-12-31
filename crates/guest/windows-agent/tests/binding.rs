@@ -7,7 +7,7 @@
 mod support;
 
 use agentrun_guest_wire::operations::{
-    AgentResponse, GuestFrame, Hello, HostFrame, RestoreSeed, RootfsTransport,
+    AgentResponse, GuestFrame, Hello, HostFrame, IdleReclaim, RestoreSeed, RootfsTransport,
 };
 use agentrun_guest_wire::{AgentErrorCode, GuestWireVersion};
 use agentrun_windows_agent::Port;
@@ -76,6 +76,8 @@ fn a_request_before_hello_and_another_major_are_refused() {
         wire: GuestWireVersion { major: 2, minor: 0 },
         restore: None,
         reclaim_min_age_ms: None,
+        trim_free_lists_secs: None,
+        idle_reclaim: None,
     }));
     assert!(matches!(
         other.next(),
@@ -86,6 +88,35 @@ fn a_request_before_hello_and_another_major_are_refused() {
     };
     assert_eq!(error.error.code, AgentErrorCode::Unsupported);
     assert!(other.closed());
+}
+
+#[test]
+fn a_resting_guest_is_refused_what_it_is_asked_and_starts_where_nothing_is_asked() {
+    let (agent, _client) = ready();
+    let ask = IdleReclaim {
+        after_secs: 60,
+        ..IdleReclaim::OFF
+    };
+    let mut other = connect(&agent, Port::Agent);
+    other.send(&HostFrame::Hello(Hello::fresh().resting(None, Some(ask))));
+    assert!(matches!(
+        other.next(),
+        Some(Received::Control(GuestFrame::HelloAck(_)))
+    ));
+    let Some(Received::Control(GuestFrame::Error(error))) = other.next() else {
+        panic!("no refusal");
+    };
+    assert_eq!(error.error.code, AgentErrorCode::Unsupported);
+    assert!(other.closed());
+    // The node's word to every guest, and an ask for nothing.
+    for hello in [
+        Hello::fresh().resting(Some(10), None),
+        Hello::fresh().resting(None, Some(IdleReclaim::OFF)),
+    ] {
+        let mut client = connect(&agent, Port::Agent);
+        let (_, ready) = client.hello_with(hello);
+        ready.unwrap();
+    }
 }
 
 #[test]

@@ -600,6 +600,52 @@ fn create(args: &[&str]) -> Result<CreateArgs, clap::Error> {
 }
 
 #[test]
+fn a_create_names_when_its_guest_gives_its_caches_back() {
+    let asked = |options: &[&str]| {
+        let args = create(&[&["--template", "base"], options].concat())?;
+        Ok::<_, clap::Error>(args.request().unwrap().unwrap().idle_reclaim)
+    };
+    assert_eq!(asked(&[]).unwrap(), None);
+    let idle = asked(&["--idle-reclaim-after-secs", "60"])
+        .unwrap()
+        .unwrap();
+    assert_eq!((idle.after_secs, idle.min_growth_mib), (60, None));
+    let idle = asked(&[
+        "--idle-reclaim-after-secs",
+        "60",
+        "--idle-reclaim-min-growth-mib",
+        "8",
+        "--idle-reclaim-max-cpu-millicores",
+        "20",
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(idle.min_growth_mib, Some(8));
+    assert_eq!(idle.max_cpu_millicores, Some(20));
+    for refused in [
+        &["--idle-reclaim-after-secs", "86401"][..],
+        &["--idle-reclaim-min-growth-mib", "8"],
+        &[
+            "--idle-reclaim-after-secs",
+            "60",
+            "--idle-reclaim-min-growth-mib",
+            "0",
+        ],
+    ] {
+        assert!(asked(refused).is_err(), "{refused:?}");
+    }
+    let file = ["--request", "create.json"];
+    assert!(create(&file).is_ok());
+    for with in [
+        &["--idle-reclaim-after-secs", "60"][..],
+        &["--root-versions"],
+        &["--root-from-version", "dv1-x"],
+    ] {
+        assert!(create(&[&file, with].concat()).is_err(), "{with:?}");
+    }
+}
+
+#[test]
 fn a_create_names_its_data_disk_its_version_and_its_rules() {
     let version = format!("dv1-{SANDBOX}-0123456789abcdef0123456789abcdef");
     let args = create(&[

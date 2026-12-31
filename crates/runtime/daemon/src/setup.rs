@@ -156,6 +156,10 @@ pub const CONNTRACK_PER_SLOT: u64 = 512;
 /// length of a bucket, whatever the maximum says.
 pub const CONNTRACK_MOST: u64 = 2_097_152;
 
+/// The mappings one process may hold: enough for a guest of 227 GiB on Firecracker, and for one of
+/// 8 GiB that reports its free memory in blocks of 16 KiB with half of them to spare.
+pub const MAP_COUNT: u64 = 1_048_576;
+
 /// The kernel limits of every node: memory layers map many runs, the hub keeps one neighbour
 /// entry per guest address, every listener asks for a backlog of 4,096, and a connection to an
 /// origin for a receive buffer of 4 MiB, which the kernel cuts to its limit without an error. Past
@@ -163,7 +167,7 @@ pub const CONNTRACK_MOST: u64 = 2_097_152;
 /// `tcp_tw_reuse` a closed connection keeps its port a minute, and all guests of a host together
 /// open about 470 a second to one address and port.
 pub const LIMITS: &[Limit] = &[
-    limit("vm.max_map_count", 1_048_576),
+    limit("vm.max_map_count", MAP_COUNT),
     limit("net.ipv4.neigh.default.gc_thresh1", 4_096),
     limit("net.ipv4.neigh.default.gc_thresh2", 16_384),
     limit("net.ipv4.neigh.default.gc_thresh3", 32_768),

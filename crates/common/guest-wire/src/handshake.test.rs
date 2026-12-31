@@ -1,4 +1,5 @@
-use crate::operations::{BootMarks, RootfsLowerState, RootfsState, RootfsTransport};
+use crate::control::{decode_control_json, encode_control};
+use crate::operations::{BootMarks, HostFrame, RootfsLowerState, RootfsState, RootfsTransport};
 
 use super::*;
 
@@ -175,5 +176,30 @@ fn a_guest_without_a_generation_device_is_refused_where_one_is_required() {
         let mut not_required = overlay_expected();
         not_required.generation_device = false;
         assert_eq!(ready.refusal(&not_required), None);
+    }
+}
+
+/// The hello is closed: an agent below the wire that knows the settings refuses one that names
+/// them, so only such a hello needs that wire.
+#[test]
+fn a_hello_needs_the_wire_of_what_it_says() {
+    let old = GuestWireVersion { major: 1, minor: 0 };
+    let seed = RestoreSeed {
+        machine_id: "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978".to_owned(),
+        wall_clock_unix_nanos: 1,
+    };
+    assert_eq!(Hello::fresh().required_wire(), old);
+    assert_eq!(Hello::restore(seed, Some(5_000)).required_wire(), old);
+    assert_eq!(Hello::fresh().resting(None, None).required_wire(), old);
+    // Never is said, not left out: absent leaves the guest as it is.
+    for hello in [
+        Hello::fresh().resting(Some(0), None),
+        Hello::fresh().resting(None, Some(IdleReclaim::OFF)),
+    ] {
+        assert_eq!(hello.required_wire(), GuestWireVersion::RESTING_SETTINGS);
+        let frame = HostFrame::Hello(hello);
+        encode_control(&frame).unwrap();
+        let json = serde_json::to_vec(&frame).unwrap();
+        assert_eq!(decode_control_json::<HostFrame>(&json).unwrap(), frame);
     }
 }

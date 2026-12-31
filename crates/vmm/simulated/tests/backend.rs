@@ -194,6 +194,8 @@ impl Agent {
                 wall_clock_unix_nanos: 42,
             }),
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         }));
         self.recv()
     }

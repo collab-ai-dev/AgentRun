@@ -37,7 +37,7 @@ agentrun-sentry-memory.workspace = true
 bytes.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process", "pty", "stdio", "termios", "time", "system", "thread", "pipe"] }
+rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process", "pty", "stdio", "termios", "time", "system", "thread", "pipe", "param"] }
 serde.workspace = true
 snafu.workspace = true
 tokio.workspace = true

@@ -73,6 +73,7 @@ state accepts.
 | `data_disk`, `disk_versions` | A disk of its own that keeps disk versions, and their rules ([Disk versions](#disk-versions)) |
 | `diagnostics` | `{enabled, period_secs?, top_n?, watermark_percent?, include_cmdline?}` |
 | `memory_guard.early_kill` | Absent: the node's default |
+| `idle_reclaim` | `{after_secs, min_growth_mib?, max_cpu_millicores?}`: once the workload rested for `after_secs` (1 to 86,400; 0 is never, as where the field is absent), using at most `max_cpu_millicores` (50; 1 to 1,000,000), the guest gives back what its kernel cached for it since, where that is at least `min_growth_mib` (32; 1 to 1,048,576). The next command that reads the same files is slower. A resume, a rollback and a fork's child keep it; a restore of a snapshot has its own create's. Warm stock serves it. A Windows or macOS guest, or one whose tools image is older than the field, is `unsupported_combination` ([guest/linux-agent.md](../../guest/linux-agent.md#a-resting-guest)) |
 | `source_policy` | Refused, `unsupported_combination`: no node keeps a start off a class of source. A snapshot restore's `remote_memory` and `root` name the backends it may use: each must be one the tenant may use (`400` names the one that is not), and on any other source they are `400` |
 
 | Answer | When |

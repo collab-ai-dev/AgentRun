@@ -134,6 +134,38 @@ fn a_pause_of_the_disks_alone_seals_them_and_a_cold_boot_resumes_over_them() {
     reads_back(&node, id);
 }
 
+/// A new kernel and a new agent know nothing of what the paused guest was told.
+#[test]
+fn a_cold_boot_tells_its_guest_what_the_row_asks() {
+    let node = FakeNode::local();
+    let ask = agentrun_domain::IdleReclaimAsk::checked(60, None, None).unwrap();
+    for (early_kill, idle_reclaim) in [(None, None), (Some(false), ask)] {
+        let id = crate::testing::sandbox();
+        let options = crate::StartOptions {
+            early_kill,
+            idle_reclaim,
+            ..crate::StartOptions::default()
+        };
+        node.engine()
+            .create_with_options(node.boot_request(id), options)
+            .unwrap();
+        node.engine().pause(id, pause_disks()).unwrap();
+        node.engine().run_chores();
+        node.guest.script.lock().guards.clear();
+        node.guest.script.lock().settings.clear();
+        let resumed = node.engine().resume(id, mutation()).unwrap();
+        assert_eq!(resumed.entry().record.early_kill, early_kill);
+        let script = node.guest.script.lock();
+        let guards: Vec<_> = early_kill.map(|early| (id, early)).into_iter().collect();
+        assert_eq!(script.guards, guards);
+        assert_eq!(script.settings.len(), 1);
+        let settings = script.settings[0].1;
+        assert_eq!(settings.trim_free_lists_secs, Some(10));
+        let after = settings.idle_reclaim.map(|idle| idle.after_secs);
+        assert_eq!(after, idle_reclaim.map(|ask| ask.after_secs()));
+    }
+}
+
 #[test]
 fn a_memory_pause_after_a_cold_boot_restores_its_memory() {
     let node = FakeNode::local();

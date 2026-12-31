@@ -650,6 +650,8 @@ fn materialize_request(
         resources: parent.resources.clone(),
         class: parent.class,
         limits: parent.limits.clone(),
+        memory_guard: parent.memory_guard.clone(),
+        idle_reclaim: parent.idle_reclaim.clone(),
         effective_lifecycle: parent.effective_lifecycle.clone(),
         network: child_network(parent, &sources.sealed, authority),
         labels: child

@@ -12,6 +12,12 @@
 //! `Ready` must name the seed's machine ID; a hello retried on a fresh connection carries the
 //! same seed.
 //!
+//! A start's hello also says what the guest gives back while it rests: how often it empties its
+//! CPUs' free lists, and when it drops its kernel's caches. The agent takes each one that is
+//! there, with a seed or without, and keeps what it was told where one is absent: every later
+//! connection says a hello with neither. A guest that keeps no such lists starts as well; one
+//! that cannot drop its caches when it is asked to refuses the hello.
+//!
 //! `Ready` also shows the guest's root and whether its kernel bound a VM generation device; the
 //! host holds them to what the guest's specification lays out ([`ReadyExpectation`]) and refuses
 //! a guest that differs.
@@ -19,7 +25,7 @@
 use std::time::Duration;
 
 use crate::operations::{
-    Hello, Ready, RestoreSeed, RootfsLowerState, RootfsState, RootfsTransport,
+    Hello, IdleReclaim, Ready, RestoreSeed, RootfsLowerState, RootfsState, RootfsTransport,
 };
 use crate::version::GuestWireVersion;
 
@@ -44,6 +50,21 @@ pub fn retry_gap(waited: Duration) -> Duration {
     (waited / 8).clamp(MIN_RETRY_GAP, MAX_RETRY_GAP)
 }
 
+impl IdleReclaim {
+    /// The caches' least growth that is worth a reclaim, where the caller names none.
+    pub const MIN_GROWTH_MIB: u32 = 32;
+
+    /// The most CPU a resting workload uses, where the caller names none.
+    pub const MAX_CPU_MILLICORES: u32 = 50;
+
+    /// The guest never reclaims by itself, whatever it was told before.
+    pub const OFF: IdleReclaim = IdleReclaim {
+        after_secs: 0,
+        min_growth_mib: Self::MIN_GROWTH_MIB,
+        max_cpu_millicores: Self::MAX_CPU_MILLICORES,
+    };
+}
+
 impl Hello {
     /// The hello of a fresh boot: this build's wire, no seed.
     pub fn fresh() -> Hello {
@@ -51,6 +72,8 @@ impl Hello {
             wire: GuestWireVersion::CURRENT,
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         }
     }
 
@@ -61,6 +84,32 @@ impl Hello {
             wire: GuestWireVersion::CURRENT,
             restore: Some(seed),
             reclaim_min_age_ms,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
+        }
+    }
+
+    /// This hello, which also says how often the guest empties its CPUs' free lists and when it
+    /// gives back its caches. Each that is absent leaves the guest as it is.
+    pub fn resting(
+        self,
+        trim_free_lists_secs: Option<u32>,
+        idle_reclaim: Option<IdleReclaim>,
+    ) -> Hello {
+        Hello {
+            trim_free_lists_secs,
+            idle_reclaim,
+            ..self
+        }
+    }
+
+    /// The least wire an agent speaks to read this hello: it is closed, so an older agent
+    /// refuses a field it does not know.
+    pub fn required_wire(&self) -> GuestWireVersion {
+        if self.trim_free_lists_secs.is_some() || self.idle_reclaim.is_some() {
+            GuestWireVersion::RESTING_SETTINGS
+        } else {
+            GuestWireVersion { major: 1, minor: 0 }
         }
     }
 }

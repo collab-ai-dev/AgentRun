@@ -45,6 +45,7 @@ use crate::entry::{
 use crate::error::{
     AmbiguousSnafu, EndedSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu,
 };
+use crate::guest_settings::{GuestSettings, RunStart};
 use crate::kp;
 use crate::metrics::{OperationLabel, PhaseLabel, Timeline, record_ready, record_steps};
 use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm, wait_failure};
@@ -1028,6 +1029,12 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             },
         )?;
+        let settings = GuestSettings::of_start(
+            RunStart::Boot,
+            preflight.spec(),
+            core.settings.trim_free_lists_secs,
+            options.idle_reclaim,
+        )?;
         // What the boot asks of disk versions is settled before the sandbox has a row; stock
         // keeps none.
         let disk_versions = match warm {
@@ -1074,6 +1081,8 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        record.idle_reclaim = options.idle_reclaim;
+        record.early_kill = options.early_kill;
         record.disk_versions = match &disk_versions {
             Some(kept) => section(kept)?,
             None => None,
@@ -1337,7 +1346,7 @@ impl<D: Driver + 'static> Engine<D> {
         let expected =
             crate::subsystems::ready_expectation(&laid, core.driver.capabilities().backend);
         let finished = self.finish_start(
-            &admitted, live, started, None, &expected, &mounted, timeline,
+            &admitted, live, started, settings, &expected, &mounted, timeline,
         );
         let live = match finished {
             Ok(live) => live,
@@ -1537,6 +1546,13 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         super::versioned::check_restore(options)?;
+        // An ask that the checkpoint's guest cannot meet is refused before the sandbox has a row.
+        GuestSettings::of_start(
+            RunStart::Restore,
+            saved.spec(),
+            core.settings.trim_free_lists_secs,
+            options.idle_reclaim,
+        )?;
         // The scratch disks are the checkpoint's drives, fresh over their bases: those the start
         // names, or else those its capture dropped.
         let carrying;
@@ -1597,6 +1613,8 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        record.idle_reclaim = options.idle_reclaim;
+        record.early_kill = options.early_kill;
         self.envd_of(
             sandbox,
             options,
@@ -1686,6 +1704,7 @@ impl<D: Driver + 'static> Engine<D> {
             class: Some(request.class),
             limits: Some(request.limits),
             part: template_part,
+            idle_reclaim: options.idle_reclaim,
         };
         let restored = match &disks {
             Some(disks) => {
@@ -1978,7 +1997,7 @@ impl<D: Driver + 'static> Engine<D> {
         admitted: &Admitted<'_>,
         live: LiveVm<D::Vm>,
         started: &Started<'_>,
-        seed: Option<crate::subsystems::RestoreHello<'_>>,
+        settings: GuestSettings,
         expected: &agentrun_guest_wire::ReadyExpectation,
         mounted: &MountedLive,
         timeline: &mut Timeline<'_>,
@@ -2005,9 +2024,13 @@ impl<D: Driver + 'static> Engine<D> {
         let waiting = attempt
             .cancel_flag()
             .or_exit(core.driver.when_ended(&live.vm));
+        let hello = crate::subsystems::GuestHello {
+            restore: None,
+            settings,
+        };
         let ready =
             core.guest
-                .wait_ready_timed(&target, seed, expected, attempt.deadline(), &waiting);
+                .wait_ready_timed(&target, hello, expected, attempt.deadline(), &waiting);
         let waited = timeline.lap(PhaseLabel::Readiness);
         match ready {
             Ok((_, parts)) => record_ready(timeline, waited, &parts),
@@ -2583,6 +2606,8 @@ fn new_record<D: Driver + 'static>(
         archive_after_secs: None,
         replica_period_secs: None,
         diagnostics: None,
+        early_kill: None,
+        idle_reclaim: None,
         network: None,
         mounts: None,
         toolkits: None,

@@ -79,7 +79,8 @@ have the guest mount the live mounts, then the toolkits; bind labels, lifecycle,
 from the take.
 
 6. Run the owed `after_restore` hook on every take of stock restored from a checkpoint, with or without a restart
-([lifecycle/create.md](../lifecycle/create.md#take)); an abort destroys the taken sandbox. With an
+([lifecycle/create.md](../lifecycle/create.md#take)); an abort destroys the taken sandbox. Tell the guest the create's
+`memory_guard` and `idle_reclaim`, where it names them (the restore of frozen stock said the second in its hello). With an
 environment and no `restart_application`, record the configuration intent in the live row (no sync), then overlay the caller's
 variables on the map that the guest holds and hand the ready SDK daemon the whole map: what starts from then on sees them, and what runs
 already does not, as after a restore. The API server asks this only where a create without stock shows the same: a restore, or a boot of

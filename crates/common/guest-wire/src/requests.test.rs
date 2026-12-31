@@ -124,7 +124,7 @@ fn a_cached_mount_s_bounds_and_replaced_servers_need_wire_1_4() {
     let root = AgentRequest::WriteBackBlock(crate::operations::WriteBackBlockRequest::default());
     assert_eq!(root.required_wire(), six);
     assert!(five.require(six, "write_back_block").is_err());
-    assert_eq!(six, GuestWireVersion::CURRENT);
+    assert!(six < GuestWireVersion::CURRENT);
     assert!(
         GuestWireVersion { major: 1, minor: 3 }
             .require(four, "mount_nfs")

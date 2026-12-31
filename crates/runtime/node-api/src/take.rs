@@ -99,6 +99,7 @@ pub(crate) async fn run<D: Driver + 'static>(
             take.export_path.as_ref(),
         ),
         early_kill: take.memory_guard.as_ref().map(|guard| guard.early_kill),
+        idle_reclaim: crate::start::idle_reclaim_of(take.idle_reclaim.as_ref())?,
         diagnostics,
         replica_period_secs: take.replica_period_secs,
         ..StartOptions::default()

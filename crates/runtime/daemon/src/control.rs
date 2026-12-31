@@ -36,7 +36,9 @@ use agentrun_node_config::{
 use agentrun_node_store::{NodeStore, RowObserver, StoreConfig, StoreIdentity};
 use agentrun_ticket::{IssuerKey, KeyId, TicketIssuer};
 use agentrun_tls::{HopIdentity, HopListener, IdentityFiles, ListenerMode, ListenerSettings};
+use agentrun_vmm_driver::PageReporting;
 use agentrun_vmm_driver::cpu_template::{CatalogFile, CpuTemplateCatalog};
+use agentrun_vmm_driver::mappings::mapping_bound_mib;
 use snafu::IntoError as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -567,24 +569,32 @@ pub fn thread_bound(
     }
 }
 
-/// The largest guest this host's `vm.max_map_count` holds, in MiB, as the kernel has it now and
-/// not as a setup wrote it. `None` where the kernel states no count or no VMM maps a guest.
-fn mapping_bound(configuration: &NodeConfiguration, kind: BackendKind) -> Option<u64> {
-    let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?;
-    let limit = limit.trim().parse().ok()?;
-    let order = agentrun_vmm_driver::boot_line::DEFAULT_PAGE_REPORTING_ORDER;
-    let reported = match kind {
-        BackendKind::Simulated => return None,
+/// The mappings a process of this host may hold, as the kernel has it now and not as a setup
+/// wrote it. `None` where the kernel states no count.
+fn map_count() -> Option<u64> {
+    let count = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?;
+    count.trim().parse().ok()
+}
+
+/// Has `settings` follow what `count` mappings hold: the largest guest, and the blocks that a
+/// guest reports where the node file names no order.
+fn settle_mappings(
+    settings: &mut EngineSettings,
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+    count: u64,
+) {
+    if settings.page_reporting == PageReporting::BySize(None) {
+        settings.page_reporting = PageReporting::BySize(Some(count));
+    }
+    let reports = match kind {
         // Firecracker maps a zero block in the place of each that its guest gives back.
-        BackendKind::Firecracker => configuration
-            .machine
-            .balloon_free_page_reporting
-            .then_some(4096 << order),
-        BackendKind::CloudHypervisor => None,
+        BackendKind::Firecracker => {
+            (configuration.machine.balloon_free_page_reporting).then_some(settings.page_reporting)
+        }
+        BackendKind::CloudHypervisor | BackendKind::Simulated => None,
     };
-    Some(agentrun_node::subsystems::mapping_bound_mib(
-        limit, reported,
-    ))
+    settings.mapping_bound_mib = mapping_bound_mib(count, reports);
 }
 
 /// The lanes of `configuration` on this host, as the engine resolves them.
@@ -757,6 +767,20 @@ fn apply_disk_settings(
         agentrun_chains::writer::allocate_ahead_shift(cow.allocate_ahead_kib)?;
     local.fold = agentrun_chains::FoldPolicy::new(cow.fold_fanin as usize, cow.hold_most as usize)?;
     Ok(())
+}
+
+/// The settings that a guest's memory depends on, in one line with their values: the density
+/// bench copies it from the node's log into its report, where it proves what ran.
+fn memory_settings(configuration: &NodeConfiguration, lower_dax: bool) -> String {
+    let machine = &configuration.machine;
+    let order = (machine.page_reporting_order)
+        .map_or_else(|| "by_size".to_owned(), |order| order.to_string());
+    format!(
+        "what a guest's memory depends on: machine.page_reporting_order={order} \
+         machine.trim_free_lists_secs={} machine.given_back_huge_pages={} \
+         remote_block.lower_dax={lower_dax}",
+        machine.trim_free_lists_secs, machine.given_back_huge_pages
+    )
 }
 
 /// How a restore opens the memory that the remote process serves: a device of the shape that
@@ -1342,8 +1366,20 @@ impl<B: Backend> ControlProcess<B> {
             .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
         let mut settings = EngineSettings::from_control(&configuration.control(), cpus, ceiling)
             .map_err(boxed("settle the engine's settings"))?;
-        if let Some(bound) = mapping_bound(&configuration, B::KIND) {
-            settings.mapping_bound_mib = bound;
+        // A simulated guest maps nothing.
+        let count = (B::KIND != BackendKind::Simulated)
+            .then(map_count)
+            .flatten();
+        if let Some(count) = count {
+            settle_mappings(&mut settings, &configuration, B::KIND, count);
+            let bound = settings.mapping_bound_mib;
+            if count < crate::setup::MAP_COUNT {
+                tracing::warn!(
+                    count,
+                    wanted = crate::setup::MAP_COUNT,
+                    "vm.max_map_count is below what the host setup writes: guests give back less memory, and one that booted on a node with the whole count may not run here"
+                );
+            }
             if bound < machine.max_mem_mib {
                 tracing::warn!(
                     mapping_bound_mib = bound,
@@ -1480,6 +1516,7 @@ impl<B: Backend> ControlProcess<B> {
         // A template's overlay images are pmem devices mounted with DAX where the node decided
         // `lower_dax`: the VMM attaches pmem and the node holds each image decoded.
         settings.lower_dax = qualified.capabilities.is_enabled(HostCapability::LowerDax);
+        tracing::info!("{}", memory_settings(&configuration, settings.lower_dax));
 
         progress.enter("read the credentials, resolve the instance, load the owner lease key");
         let node_id = NodeId::parse(if node.node_id.is_empty() {

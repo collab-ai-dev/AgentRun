@@ -530,8 +530,10 @@ impl SnapshotSettings {
     }
 }
 
-/// The steps reclaim may never name among a pause's steps.
-const RESERVED_RECLAIM_STEPS: [&str; 2] = ["fstrim", "stop_reclaim"];
+/// The steps reclaim may never name among a pause's steps. A compaction moves pages to new
+/// addresses: each it moves is one more that this guest no longer shares with the others of its
+/// image, and one more in its capture. A startup build, which makes the image, may name it.
+const RESERVED_RECLAIM_STEPS: [&str; 3] = ["fstrim", "stop_reclaim", "compact_memory"];
 
 /// The `[reclaim]` section: a pause's guest reclaim.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

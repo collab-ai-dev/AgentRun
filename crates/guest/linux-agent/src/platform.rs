@@ -12,7 +12,8 @@ use agentrun_agent_core::{
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
-    AgentRequest, AgentResponse, BootMarks, FileStatRequest, FileStatResponse, RootfsState,
+    AgentRequest, AgentResponse, BootMarks, FileStatRequest, FileStatResponse, IdleReclaim,
+    RootfsState,
 };
 use parking_lot::Mutex;
 
@@ -83,6 +84,10 @@ pub struct LinuxGuest {
     pub resize: crate::memory::Resize,
     /// The reclaim steps before a capture.
     pub reclaim: crate::reclaim::Reclaim,
+    /// The CPUs' free lists, which a resting guest empties.
+    pub free_lists: Arc<crate::free_lists::FreeLists>,
+    /// The kernel's caches, which a resting guest gives back where it is told to.
+    pub idle_caches: Arc<crate::idle_caches::IdleCaches>,
     /// The diagnostics recorder.
     pub diagnostics: crate::diagnostics::Recorder,
     /// The agent's own sentry, in a sentry guest: every execution and session runs in it.
@@ -251,6 +256,16 @@ impl GuestPlatform for LinuxGuest {
             self.diagnostics.forget();
         }
         Ok(())
+    }
+
+    fn trim_free_lists_every(&self, secs: u32) {
+        self.free_lists.look_every(secs);
+    }
+
+    fn reclaim_idle_caches(&self, when: IdleReclaim) -> Result<(), AgentError> {
+        self.idle_caches
+            .tell(when)
+            .map_err(agentrun_agent_core::unsupported)
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {

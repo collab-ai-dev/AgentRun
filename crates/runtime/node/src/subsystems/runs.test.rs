@@ -5,7 +5,7 @@ use std::ops::Range;
 use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap};
 use agentrun_cow::{RunSource, RunTable};
 
-use super::{VMM_MAPPINGS, derive, mapping_bound_mib, run_cap};
+use super::derive;
 
 const SIZE: u64 = 16 * BLOCK;
 
@@ -109,14 +109,6 @@ fn a_layer_owns_its_zeros_between_its_data_and_zero_runs_join_over_base_holes() 
         Some(&blocks(8, 9)),
     );
     assert_eq!(runs_of(&data).len(), 3);
-}
-
-#[test]
-fn the_run_cap_is_a_function_of_the_memory_size() {
-    assert_eq!(super::run_cap(512 << 20), 1024);
-    assert_eq!(super::run_cap(4 << 30), 1024);
-    assert_eq!(super::run_cap(8 << 30), 2048);
-    assert_eq!(super::run_cap(64 << 30), 16_384);
 }
 
 /// Applies `plan` to `writer` as a seal does: copies made data, zero marks made zero.
@@ -552,25 +544,5 @@ fn a_guest_restored_by_the_table_has_the_memory_that_it_was_captured_with() {
                 "seed {seed} step {step}"
             );
         }
-    }
-}
-
-#[test]
-fn the_mapping_bound_is_the_largest_guest_whose_mappings_fit() {
-    const REPORTED: Option<u64> = Some(256 << 10);
-    // The count a node's sysctl sets, and the kernel's own.
-    assert_eq!(mapping_bound_mib(1_048_576, REPORTED) / 1024, 227);
-    assert_eq!(mapping_bound_mib(65_530, REPORTED) / 1024, 13);
-    // A VMM that gives memory back with no mapping of its own holds larger ones.
-    assert_eq!(
-        mapping_bound_mib(65_530, None),
-        4 * ((65_530 - VMM_MAPPINGS) / 2) + 3
-    );
-    // Below what the smallest guest's runs need, none fits.
-    assert_eq!(mapping_bound_mib(3 * VMM_MAPPINGS - 1, None), 0);
-    for limit in [10_000, 65_530, 1_048_576] {
-        let bound = mapping_bound_mib(limit, REPORTED);
-        let need = |mib: u64| VMM_MAPPINGS + 2 * run_cap(mib << 20) + 4 * mib;
-        assert!(need(bound) <= limit && need(bound + 1) > limit);
     }
 }

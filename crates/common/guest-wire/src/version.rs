@@ -31,8 +31,13 @@ pub const VERSION_LINE_END: char = ';';
 impl GuestWireVersion {
     /// The wire this build speaks: minor 3 adds the reclaim step `stop_reclaim`; minor 4 a
     /// cached NFS mount's bounds, `cache_secs` and `cache_lookups`; minor 5 the write-back of
-    /// one disk, `write_back_block`.
-    pub const CURRENT: GuestWireVersion = GuestWireVersion { major: 1, minor: 6 };
+    /// one disk, `write_back_block`; minor 6 one without a name, which means the root; minor 7
+    /// what a hello says of a resting guest, `trim_free_lists_secs` and `idle_reclaim`.
+    pub const CURRENT: GuestWireVersion = GuestWireVersion { major: 1, minor: 7 };
+
+    /// The first wire whose hello names what a resting guest gives back. An agent below it
+    /// refuses a hello that does.
+    pub const RESTING_SETTINGS: GuestWireVersion = GuestWireVersion { major: 1, minor: 7 };
 
     /// The majors whose host side this build carries, which a node advertises.
     pub const SPOKEN_MAJORS: [u32; 1] = [1];

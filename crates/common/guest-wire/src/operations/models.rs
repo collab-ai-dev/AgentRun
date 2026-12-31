@@ -1572,6 +1572,19 @@ pub struct Hello {
         skip_serializing_if = "Option::is_none"
     )]
     pub reclaim_min_age_ms: Option<u64>,
+    /// How often the guest looks at its CPUs' free lists, in seconds, and gives back what a resting guest holds on them; 0 is never. Absent leaves the guest as it is. Added in 1.7.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub trim_free_lists_secs: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idle_reclaim: Option<IdleReclaim>,
 }
 
 /// The `hello_ack` member of [`GuestFrame`].
@@ -1888,6 +1901,15 @@ pub struct HttpHookAction {
 pub struct HttpLivenessProbe {
     pub port: u32,
     pub path: String,
+}
+
+/// When a resting guest gives back what its kernel caches: the names and inodes of the files it walked, and the pages of the files it read. A reclaim comes after the workload used at most `max_cpu_millicores` of CPU for `after_secs`, where the caches grew by at least `min_growth_mib` since the guest was told or last reclaimed. `after_secs` 0 is never. Absent in a hello leaves the guest as it is. Added in 1.7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleReclaim {
+    pub after_secs: u32,
+    pub min_growth_mib: u32,
+    pub max_cpu_millicores: u32,
 }
 
 /// The `input_refused` member of [`GuestFrame`].

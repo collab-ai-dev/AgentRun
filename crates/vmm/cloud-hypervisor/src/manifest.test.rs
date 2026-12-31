@@ -20,7 +20,7 @@ fn manifest() -> SandboxManifest {
         )
         .unwrap(),
         template: "t/base:1".to_string(),
-        agent_version: "1.3".to_string(),
+        agent_version: "1.7".to_string(),
         snapshot_dir: "cp".to_string(),
         shape: CompatibilityShape::of(&spec),
         rootfs_backing: RootfsBacking::Block {
@@ -79,7 +79,7 @@ fn the_first_difference_is_named() {
     theirs.disk_atime = DiskAtime::Relatime;
     assert_eq!(ours.first_difference(&theirs), Some("metadata_service"));
     assert_eq!(ours.rootfs.kind, RootKind::LocalChain);
-    assert_eq!(ours.tools.agent_wire, "1.3");
+    assert_eq!(ours.tools.agent_wire, "1.7");
     assert_eq!(
         MemoryForm::from(MemoryFormText::Layered),
         MemoryForm::Layered

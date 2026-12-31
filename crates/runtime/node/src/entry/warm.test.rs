@@ -1333,6 +1333,89 @@ fn a_take_that_names_none_of_them_leaves_the_stock_as_built() {
     );
 }
 
+fn resting(after_secs: u32) -> crate::StartOptions {
+    crate::StartOptions {
+        idle_reclaim: agentrun_domain::IdleReclaimAsk::checked(after_secs, None, None).unwrap(),
+        ..crate::StartOptions::default()
+    }
+}
+
+#[test]
+fn a_take_tells_the_guest_when_to_give_its_caches_back_only_where_it_asks() {
+    let node = FakeNode::new();
+    build(&node);
+    build(&node);
+    let plain = (node.engine())
+        .take_with(take(KEY), crate::StartOptions::default())
+        .unwrap();
+    assert_eq!(plain.sandbox.entry().record.idle_reclaim, None);
+    assert!(node.guest.script.lock().told.is_empty());
+    let request = take(KEY);
+    let asked = node
+        .engine()
+        .take_with(request.clone(), resting(60))
+        .unwrap();
+    let id = asked.sandbox.sandbox_id();
+    assert_eq!(
+        asked.sandbox.entry().record.idle_reclaim,
+        resting(60).idle_reclaim
+    );
+    assert!(
+        node.engine()
+            .take_with(request, resting(60))
+            .unwrap()
+            .replayed
+    );
+    let script = node.guest.script.lock();
+    let [(told, settings)] = script.told[..] else {
+        panic!("{:?}", script.told);
+    };
+    assert_eq!(told, id);
+    // Its interval it has since it was built.
+    assert_eq!(settings.trim_free_lists_secs, None);
+    let idle = settings.idle_reclaim.unwrap();
+    assert_eq!(
+        [
+            idle.after_secs,
+            idle.min_growth_mib,
+            idle.max_cpu_millicores
+        ],
+        [60, 32, 50]
+    );
+}
+
+#[test]
+fn a_take_whose_guest_cannot_give_its_caches_back_hands_nothing_over() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    node.guest.script.lock().refuses_settings = true;
+    let error = node.engine().take_with(take(KEY), resting(60)).unwrap_err();
+    assert!(
+        error.to_string().contains("reclaims from no cgroup"),
+        "{error}"
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+/// The restore of the stock says it: the guest of a take is asked nothing more.
+#[test]
+fn frozen_stock_is_told_by_the_restore_of_its_take() {
+    let node = FakeNode::new();
+    build_frozen(&node);
+    let taken = node.engine().take_with(take(FROZEN), resting(60)).unwrap();
+    let id = taken.sandbox.sandbox_id();
+    let script = node.guest.script.lock();
+    assert!(script.told.is_empty(), "{:?}", script.told);
+    let (_, settings) = (script.settings.iter().rev())
+        .find(|(told, _)| *told == id)
+        .unwrap();
+    assert_eq!(settings.idle_reclaim.unwrap().after_secs, 60);
+    assert_eq!(
+        taken.sandbox.entry().record.idle_reclaim,
+        resting(60).idle_reclaim
+    );
+}
+
 #[test]
 fn a_take_logs_one_line_of_its_phases() {
     let node = FakeNode::new();

@@ -147,5 +147,43 @@
         }
       }
     }
+  },
+  {
+    "name": "the hello of a restore that says both settings of a resting guest (wire 1.7)",
+    "direction": "host",
+    "bytes_hex": "000001060a83027b2269646c655f7265636c61696d223a7b2261667465725f73656373223a302c226d61785f6370755f6d696c6c69636f726573223a35302c226d696e5f67726f7774685f6d6962223a33327d2c226f70223a2268656c6c6f222c227265636c61696d5f6d696e5f6167655f6d73223a353030302c22726573746f7265223a7b226d616368696e655f6964223a223466326330613965386237643463336139663165326433633462356136393738222c2277616c6c5f636c6f636b5f756e69785f6e616e6f73223a313736373232353630303030303030303030307d2c227472696d5f667265655f6c697374735f73656373223a31302c2277697265223a22312e37227d",
+    "expect": {
+      "frame": {
+        "op": "hello",
+        "wire": "1.7",
+        "restore": {
+          "machine_id": "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978",
+          "wall_clock_unix_nanos": 1767225600000000000
+        },
+        "reclaim_min_age_ms": 5000,
+        "trim_free_lists_secs": 10,
+        "idle_reclaim": {
+          "after_secs": 0,
+          "min_growth_mib": 32,
+          "max_cpu_millicores": 50
+        }
+      }
+    }
+  },
+  {
+    "name": "the hello of a take of stock that asks for its caches back (wire 1.7)",
+    "direction": "host",
+    "bytes_hex": "0000006b0a697b2269646c655f7265636c61696d223a7b2261667465725f73656373223a3132302c226d61785f6370755f6d696c6c69636f726573223a35302c226d696e5f67726f7774685f6d6962223a33327d2c226f70223a2268656c6c6f222c2277697265223a22312e37227d",
+    "expect": {
+      "frame": {
+        "op": "hello",
+        "wire": "1.7",
+        "idle_reclaim": {
+          "after_secs": 120,
+          "min_growth_mib": 32,
+          "max_cpu_millicores": 50
+        }
+      }
+    }
   }
 ]

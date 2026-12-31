@@ -24,7 +24,7 @@ pub const BLOCKING_THREADS: usize = 16;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use agentrun_agent_core::{Agent, ForwardTimings, Forwarder, GuestPlatform};
@@ -186,11 +186,7 @@ mod linux {
                 sentry: sentry.clone(),
             },
         )));
-        let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold {
-            held: Arc::new(AtomicBool::new(false)),
-            floor: AtomicU64::new(0),
-            module: AtomicBool::new(false),
-        });
+        let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold::default());
         let reclaim_age = Arc::new(Mutex::new(boot.reclaim_min_age_ms));
         // In a sentry guest every path a request names is the tenant's.
         let places = match &boot.sentry {
@@ -202,6 +198,16 @@ mod linux {
         let hold = Arc::new(crate::hold::WorkloadHold::new(
             Arc::new(crate::hold::KernelHold::of_guest(places.clone())),
             births.clone(),
+        ));
+        let free_lists = Arc::new(crate::free_lists::FreeLists::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            crate::free_lists::FreeListPaths::of_guest(),
+            u64::try_from(rustix::param::page_size()).unwrap_or(4096),
+        ));
+        let idle_caches = Arc::new(crate::idle_caches::IdleCaches::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            Arc::new(crate::idle_caches::KernelClock),
+            crate::idle_caches::IdlePaths::of(std::path::Path::new(cgroup::WORKLOAD)),
         ));
         let guest = Arc::new(LinuxGuest {
             rootfs,
@@ -227,6 +233,7 @@ mod linux {
                 pid1,
                 boot.sentry.is_some(),
                 boot.dev_shm_mib.is_some(),
+                Arc::clone(&reclaim_hold),
             ),
             application,
             seed: SeedTaker {
@@ -242,6 +249,8 @@ mod linux {
                 crate::reclaim::ReclaimPaths::of_guest(),
                 Arc::clone(&reclaim_hold),
             ),
+            free_lists: Arc::clone(&free_lists),
+            idle_caches: Arc::clone(&idle_caches),
             diagnostics: crate::diagnostics::Recorder::new(
                 crate::diagnostics::DiagnosticsPaths::of_guest(pid1),
                 Arc::clone(&guard_shared),
@@ -272,6 +281,7 @@ mod linux {
             .store(uptime_us(started), Ordering::Release);
         if pid1 {
             start_reclaim(reclaim_hold, reclaim_age);
+            start_free_lists(free_lists);
         }
         if pid1 {
             let meminfo = std::fs::read_to_string("/proc/meminfo")
@@ -303,6 +313,8 @@ mod linux {
                 log::line(&format!("cannot read the SDK daemon ahead: {error}"));
             }
             cgroup::enter()?;
+            // Its figures are the workload's cgroup's, which stands now.
+            start_idle_caches(idle_caches);
             // Before the orphan collector, which would reap the mode's process first.
             if boot.android {
                 start_android();
@@ -384,6 +396,48 @@ mod linux {
                 {
                     log::line("the reclaim pacer stopped");
                     return;
+                }
+            }
+        });
+    }
+
+    /// Starts the looks at the CPUs' free lists, on the blocking pool: each waits for every CPU of
+    /// the guest.
+    fn start_free_lists(lists: Arc<crate::free_lists::FreeLists>) {
+        let began = Instant::now();
+        tokio::spawn(async move {
+            loop {
+                lists.due().await;
+                let of_look = Arc::clone(&lists);
+                let look = tokio::task::spawn_blocking(move || of_look.look(began.elapsed()));
+                if look.await.is_err() {
+                    log::line("the looks at the free lists stopped");
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Starts the looks at the caches of the resting workload, on the blocking pool: none until
+    /// the guest is told to give them back.
+    fn start_idle_caches(caches: Arc<crate::idle_caches::IdleCaches>) {
+        tokio::spawn(async move {
+            let mut due = None;
+            loop {
+                match due {
+                    None => caches.told().await,
+                    Some(wait) => tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = caches.told() => {}
+                    },
+                }
+                let of_look = Arc::clone(&caches);
+                match tokio::task::spawn_blocking(move || of_look.look()).await {
+                    Ok(next) => due = next,
+                    Err(_) => {
+                        log::line("the looks at the resting workload's caches stopped");
+                        return;
+                    }
                 }
             }
         });

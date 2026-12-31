@@ -23,7 +23,7 @@ use crate::subsystems::guest::STDERR_KEPT;
 use crate::subsystems::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
     EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
-    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, RestoreHello,
+    GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, HttpAnswer,
 };
 
 /// How long a command ended past its bound has to report its end.
@@ -84,10 +84,20 @@ impl LinkedGuest {
 
     /// Dials and handshakes once, within `bound`.
     fn connect(&self, target: &GuestTarget, bound: Duration) -> Result<Connected, GuestError> {
+        self.connect_with(target, &Hello::fresh(), bound)
+    }
+
+    /// Dials and says `hello` once, within `bound`.
+    fn connect_with(
+        &self,
+        target: &GuestTarget,
+        hello: &Hello,
+        bound: Duration,
+    ) -> Result<Connected, GuestError> {
         let link = self.link(target);
         let deadline = tokio::time::Instant::now() + bound;
         self.runtime
-            .block_on(async move { link.wait_ready(&Hello::fresh(), deadline).await })
+            .block_on(link.wait_ready(hello, deadline))
             .map_err(classify)
     }
 
@@ -191,6 +201,14 @@ fn classify(error: LinkError) -> GuestError {
         LinkError::WireTooOld { source, .. } => GuestError::Unsupported {
             reason: source.to_string(),
         },
+        // The agent answered that it cannot: a guest as sound as before the ask.
+        LinkError::Refused { refusal, .. }
+            if refusal.code == agentrun_guest_wire::AgentErrorCode::Unsupported =>
+        {
+            GuestError::Unsupported {
+                reason: refusal.message,
+            }
+        }
         error if error.disqualifies() => GuestError::Disqualified {
             reason: error.to_string(),
         },
@@ -237,13 +255,15 @@ fn http_success(head: &[u8]) -> bool {
             .is_some_and(|code| code.len() == 3 && code.starts_with('2'))
 }
 
-/// The hello of a readiness wait: a fresh boot's, or a restore's with its seed and the reclaim
-/// age a restored best-effort guest takes.
-fn hello_of(restore: Option<RestoreHello<'_>>) -> Hello {
-    match restore {
-        Some(restore) => Hello::restore(restore.seed.clone(), restore.reclaim_min_age_ms),
+/// The hello of a readiness wait: a fresh boot's, or a restore's with its seed and its class's
+/// reclaim age; and in either what the guest does while it rests.
+fn hello_of(says: GuestHello<'_>) -> Hello {
+    let hello = match says.restore {
+        Some(restore) => Hello::restore(restore.seed.clone(), Some(restore.reclaim_min_age_ms)),
         None => Hello::fresh(),
-    }
+    };
+    let settings = says.settings;
+    hello.resting(settings.trim_free_lists_secs, settings.idle_reclaim)
 }
 
 /// A bound in whole milliseconds a wire field holds.
@@ -686,25 +706,25 @@ impl GuestAgent for LinkedGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
-        self.wait_ready_timed(target, restore, expected, deadline, cancel)
+        self.wait_ready_timed(target, hello, expected, deadline, cancel)
             .map(|(ack, _)| ack)
     }
 
     fn wait_ready_timed(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<(HelloAck, crate::subsystems::ReadyParts), GuestError> {
         let link = self.link(target).expecting(expected.clone());
-        let hello = hello_of(restore);
+        let hello = hello_of(hello);
         let deadline = tokio::time::Instant::from_std(deadline);
         let cancel = cancel.clone();
         let waited = self.runtime.block_on(async move {
@@ -1079,6 +1099,20 @@ impl GuestAgent for LinkedGuest {
             AgentResponse::MemoryGuardSet => Ok(()),
             other => Err(unexpected(&other)),
         }
+    }
+
+    fn tell_settings(
+        &self,
+        target: &GuestTarget,
+        settings: crate::GuestSettings,
+        bound: Duration,
+    ) -> Result<(), GuestError> {
+        let hello = hello_of(GuestHello {
+            restore: None,
+            settings,
+        });
+        self.connect_with(target, &hello, bound)?.session.close();
+        Ok(())
     }
 
     fn set_hooks(

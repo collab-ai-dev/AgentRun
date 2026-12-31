@@ -831,8 +831,8 @@ that digest to a chain document. **Reading taken**:
 
 ### A take's recording and protection
 
-[contracts/node-control.md](../contracts/node-control.md) gives a take `diagnostics`, `memory_guard` and
-`replica_period_secs`. **Reading taken**: a take with a memory guard tells the guest after the owed
+[contracts/node-control.md](../contracts/node-control.md) gives a take `diagnostics`, `memory_guard`, `idle_reclaim` and
+`replica_period_secs`. **Reading taken**: a take with a memory guard or an idle reclaim tells the guest after the owed
 `after_restore` hook and before an application restart; its replica period and its recording bind on the `running` commit, so the
 replica rounds and the diagnostics drain pick the run up as they do a create's. A row keeps no class, so a taken run's recording names
 `latency_sensitive`.

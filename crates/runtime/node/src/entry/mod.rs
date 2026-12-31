@@ -409,6 +409,8 @@ pub struct StartOptions {
     /// A guest told otherwise is told once it is ready.
     pub early_kill: Option<bool>,
     /// A restore replaces the template's application once its guest is ready, under the
+    /// When the guest gives back its caches while its workload rests; none is never.
+    pub idle_reclaim: Option<agentrun_domain::IdleReclaimAsk>,
     /// start's environment: a replacement that is not ready fails the start.
     pub restart_application: bool,
     /// The period of the run's replica rounds; none protects the run by no replica.
@@ -509,6 +511,7 @@ impl StartOptions {
             && self.archive_after_secs.is_none()
             && self.early_kill.is_none()
             && !self.restart_application
+            && self.idle_reclaim.is_none()
             && self.diagnostics.is_none()
             && self.disk_versions.is_none()
             && self.toolkits.is_empty()

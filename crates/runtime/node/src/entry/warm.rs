@@ -40,6 +40,7 @@ use crate::entry::{
     running_deadline,
 };
 use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu, TakeFailedSnafu};
+use crate::guest_settings::GuestSettings;
 use crate::kp;
 use crate::metrics::{METRICS, NoWarmReason, OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
@@ -625,6 +626,7 @@ impl<D: Driver + 'static> Engine<D> {
         mounted: &MountedLive,
         generation: agentrun_identity::ExecutionGeneration,
         deadline: Instant,
+        how: TakenStock,
     ) -> std::result::Result<Arc<SandboxEntry>, TakeFailure> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
@@ -733,6 +735,16 @@ impl<D: Driver + 'static> Engine<D> {
             let bound = deadline.saturating_duration_since(Instant::now());
             core.guest
                 .set_memory_guard(&target, early_kill, bound)
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+        }
+        // Stock was told never, or nothing, at its own start: a take that asks nothing says
+        // nothing. Stock that the take restored was told by the restore.
+        if let Some(ask) = options.idle_reclaim
+            && how == TakenStock::Ran
+        {
+            let bound = deadline.saturating_duration_since(Instant::now());
+            core.guest
+                .tell_settings(&target, GuestSettings::of_take(ask), bound)
                 .map_err(|error| destroy(guest_failure(sandbox, error)))?;
         }
         if !request.restart_application && options.environment.is_empty() {
@@ -969,7 +981,8 @@ impl<D: Driver + 'static> Engine<D> {
         let generation = entry.record.execution_generation;
         let mounted = self.take_mounts(entry, request.operation_id, options, generation)?;
         timeline.lap(PhaseLabel::Mount);
-        let bound = self.bind_take(entry, request, options, &mounted, generation, deadline)?;
+        let ran = TakenStock::Ran;
+        let bound = self.bind_take(entry, request, options, &mounted, generation, deadline, ran)?;
         timeline.lap(PhaseLabel::CreateGuestSetup);
         let committed = self.commit_take(&bound, request, options, None, deadline);
         timeline.lap(PhaseLabel::RunningCommit);
@@ -1070,6 +1083,8 @@ impl<D: Driver + 'static> Engine<D> {
             // The stock's build limits.
             limits: Some(resuming.record.limits()),
             part: None,
+            // The take's own: what the restore says needs no second connection.
+            idle_reclaim: options.idle_reclaim,
         };
         let live = match restore_vm(core, &input, guard, timeline) {
             Ok(live) => live,
@@ -1089,7 +1104,10 @@ impl<D: Driver + 'static> Engine<D> {
         core.file(sandbox, live);
         let mounted = self.take_mounts(&resuming, operation, options, generation)?;
         timeline.lap(PhaseLabel::Mount);
-        let bound = self.bind_take(&resuming, request, options, &mounted, generation, deadline)?;
+        let restored = TakenStock::Restored;
+        let bound = self.bind_take(
+            &resuming, request, options, &mounted, generation, deadline, restored,
+        )?;
         timeline.lap(PhaseLabel::CreateGuestSetup);
         let committed = self.commit_take(
             &bound,
@@ -1607,9 +1625,19 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
-/// Binds what a take names of the run's protection and recording: its replica period, the
-/// recording of the guest's diagnostics, and its source policy. Stock carries none of them, so
-/// a take that names none leaves the stock's as built.
+/// How the stock of a take came to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakenStock {
+    /// It ran idle since it was built.
+    Ran,
+    /// The take restored it.
+    Restored,
+}
+
+/// Binds what a take names of the run's protection, its recording and its guest: its replica
+/// period, the recording of the guest's diagnostics, the memory guard's choice and the reclaim
+/// of idle caches. Stock carries none of them, so a take that names none leaves the stock's as
+/// built.
 fn bind_protection<D: Driver + 'static>(
     core: &Core<D>,
     record: &mut agentrun_node_store::SandboxRecord,
@@ -1618,6 +1646,8 @@ fn bind_protection<D: Driver + 'static>(
     if let Some(period) = options.replica_period_secs {
         record.replica_period_secs = Some(period);
     }
+    record.early_kill = options.early_kill.or(record.early_kill);
+    record.idle_reclaim = options.idle_reclaim.or(record.idle_reclaim);
     if let Some(ask) = &options.diagnostics {
         let template = record.start.template_version.clone().unwrap_or_default();
         let sentry = core

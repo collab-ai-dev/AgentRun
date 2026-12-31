@@ -708,6 +708,42 @@ pub(crate) fn check_env(env: &std::collections::HashMap<String, String>) -> Resu
     Ok(())
 }
 
+/// When the guest gives back its idle caches, as the node is asked it: checked, its figures
+/// filled, and absent where the create asks for nothing.
+fn idle_reclaim_of(
+    asked: Option<&public::SandboxIdleReclaimRequest>,
+) -> Result<Option<internal::SandboxIdleReclaimRequest>> {
+    let Some(asked) = asked else {
+        return Ok(None);
+    };
+    let checked = agentrun_domain::IdleReclaimAsk::checked(
+        asked.after_secs,
+        asked.min_growth_mib,
+        asked.max_cpu_millicores,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    Ok(checked.map(|ask| internal::SandboxIdleReclaimRequest {
+        after_secs: ask.after_secs(),
+        min_growth_mib: Some(ask.min_growth_mib()),
+        max_cpu_millicores: Some(ask.max_cpu_millicores()),
+    }))
+}
+
+/// Refuses an ask for a guest's idle caches where the guests of `runtime` give none back: the
+/// node's refusal, which comes back through the placement, would name no field.
+fn check_guest_rests(runtime: Option<&internal::TemplateRuntime>) -> Result<()> {
+    use internal::template_platform::Os;
+    let Some(runtime) = runtime else {
+        return Ok(());
+    };
+    match runtime.platform.os {
+        Os::Linux | Os::Android => Ok(()),
+        Os::Windows | Os::Macos => Err(unsupported(
+            "idle_reclaim: a Windows or macOS guest gives back no caches while it rests",
+        )),
+    }
+}
+
 /// Why a cell refuses a data disk and the calls of disk versions.
 /// Every rule of a create that its request alone decides, before anything is read or charged. A
 /// refusal names the field.
@@ -737,6 +773,8 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
         // Carried to the node, which checks them.
         diagnostics: _,
         memory_guard: _,
+        // Read by `idle_reclaim_of`, and carried to the node.
+        idle_reclaim: _,
         source_policy,
         // Bound by `data_disk::of_request`, with the tenant's policy.
         data_disk: _,
@@ -1059,6 +1097,11 @@ impl CreateBoundary {
                 .map_err(|_| no_time_left())
         };
         let (mut budget, mut spent_ms) = time_left()?;
+        let idle_reclaim = idle_reclaim_of(request.idle_reclaim.as_ref())?;
+        let runtime = (start.template.as_deref()).and_then(|record| record.runtime.as_ref());
+        if idle_reclaim.is_some() {
+            check_guest_rests(runtime)?;
+        }
         let mut workload = internal::NodeWorkload {
             restart_application: request.restart_application,
             tenant_id: caller.tenant.to_string(),
@@ -1081,6 +1124,7 @@ impl CreateBoundary {
                 .as_ref()
                 .map(|m| same_shape("memory guard", m))
                 .transpose()?,
+            idle_reclaim,
             remote_memory,
             rootfs,
             // A disk that keeps versions stays on its node: nothing of the sandbox is archived,
@@ -1880,6 +1924,7 @@ impl CreateBoundary {
             limits,
             diagnostics: None,
             memory_guard: None,
+            idle_reclaim: None,
             // The build's recorder restores over a memory device, as every start of the
             // checkpoint may: the tenant's backends, as a create carries them.
             remote_memory: policy.remote_memory.clone(),

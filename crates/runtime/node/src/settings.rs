@@ -9,7 +9,7 @@ use agentrun_launch::{
     Overhead, PressureThresholds,
 };
 use agentrun_node_config::ControlSection;
-use agentrun_vmm_driver::{BootLine, KernelFeatures};
+use agentrun_vmm_driver::{BootLine, KernelFeatures, PageReporting};
 use snafu::ResultExt;
 
 use crate::error::{EngineError, LaunchSnafu, Result};
@@ -281,6 +281,11 @@ pub struct EngineSettings {
     pub launch_profile: BackendProfile,
     /// The largest guest whose mappings fit the host's map count, in MiB.
     pub mapping_bound_mib: u64,
+    /// How the order of the free blocks that a guest reports is picked.
+    pub page_reporting: PageReporting,
+    /// `machine.trim_free_lists_secs`: how often a guest gives back what its CPUs' free lists
+    /// hold; 0 is never.
+    pub trim_free_lists_secs: u32,
     /// `warm.max_fraction`: idle and building stock's share of the vCPUs and memory the node
     /// sells.
     pub warm_max_fraction: f64,
@@ -473,6 +478,8 @@ impl EngineSettings {
                 ..BackendProfile::default()
             },
             mapping_bound_mib: u64::MAX,
+            page_reporting: PageReporting::default(),
+            trim_free_lists_secs: 10,
             warm_max_fraction: 0.25,
             warm_probe_period: Duration::from_secs(30),
             warm_probe_bound: Duration::from_secs(5),
@@ -526,6 +533,10 @@ impl EngineSettings {
         settings.managed = node.managed;
         settings.max_sandboxes = node.max_sandboxes.min(MAX_SANDBOXES_LIMIT);
         settings.max_concurrent_restores = node.max_concurrent_restores.max(1);
+        if let Some(order) = control.machine.page_reporting_order {
+            settings.page_reporting = PageReporting::Fixed(order);
+        }
+        settings.trim_free_lists_secs = control.machine.trim_free_lists_secs;
         settings.progress_stall = Duration::from_secs(node.progress_stall_secs);
         if control.network.native.enabled {
             settings.max_network_slots = control.admission.max_network_slots;
@@ -672,8 +683,8 @@ impl EngineSettings {
     }
 
     /// What a cold boot of a sandbox of `class` takes on its line after the layout's words: the
-    /// class's reclaim age and the node's kernel features (none kept where the node has no
-    /// guest base). The guest link is the network plane's, which the engine adds.
+    /// class's reclaim age, the node's rule for the blocks a guest reports and the node's kernel
+    /// features (none kept where the node has no guest base). The guest link is the network plane's, which the engine adds.
     pub fn boot_line(&self, class: SandboxClass) -> BootLine {
         let kernel_features = match (&self.guest_base, &self.guest) {
             (Some(base), _) => base.kernel_features,
@@ -683,15 +694,16 @@ impl EngineSettings {
         BootLine {
             reclaim_min_age_ms: self.classes.of(class).reclaim_min_age_ms,
             kernel_features,
+            page_reporting: self.page_reporting,
             network: None,
         }
     }
 
-    /// The reclaim age a restored guest of `class` takes in its hello: a best-effort guest's
-    /// class's age, and none for a latency-sensitive guest, which keeps the age its line booted
-    /// with.
-    pub fn restored_reclaim_age(&self, class: SandboxClass) -> Option<u64> {
-        (class == SandboxClass::BestEffort).then(|| self.classes.of(class).reclaim_min_age_ms)
+    /// The reclaim age that the hello of a restore says to a guest of `class`: its class's. The
+    /// guest's memory holds the age of the guest that was captured, which may have been of
+    /// another class or on a node of another age.
+    pub fn restored_reclaim_age(&self, class: SandboxClass) -> u64 {
+        self.classes.of(class).reclaim_min_age_ms
     }
 }
 

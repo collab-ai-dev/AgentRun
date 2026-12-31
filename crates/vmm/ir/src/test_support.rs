@@ -44,7 +44,7 @@ pub fn linux_spec(dir: &str) -> Result<VmSpec> {
         },
         tools: ToolsDrive {
             image: image(&format!("{dir}/tools.erofs"), 1, 64 << 20)?,
-            agent_wire: AgentVersion { major: 1, minor: 3 },
+            agent_wire: AgentVersion { major: 1, minor: 7 },
             envd: None,
         },
         overlay: Some(OverlayStack {

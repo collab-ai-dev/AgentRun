@@ -188,6 +188,8 @@ pub struct Resize {
     pub shm: Option<PathBuf>,
     /// DAMON's sysfs administration directory.
     pub damon: PathBuf,
+    /// What the pacer and a capture's stop share: no two of them write the context at once.
+    pub reclaim: std::sync::Arc<crate::reclaim::ReclaimHold>,
     /// Whether this is a sentry guest, which also writes the soft limit.
     pub sentry: bool,
 }
@@ -195,13 +197,19 @@ pub struct Resize {
 impl Resize {
     /// The guest's own files: the workload cgroup only where the agent is process 1 (it made
     /// it), `/dev/shm` only where the command line named no size.
-    pub fn of_guest(pid1: bool, sentry: bool, shm_named: bool) -> Resize {
+    pub fn of_guest(
+        pid1: bool,
+        sentry: bool,
+        shm_named: bool,
+        reclaim: std::sync::Arc<crate::reclaim::ReclaimHold>,
+    ) -> Resize {
         Resize {
             meminfo: "/proc/meminfo".into(),
             iomem: IOMEM.into(),
             workload: pid1.then(|| crate::cgroup::WORKLOAD.into()),
             shm: (!shm_named).then(|| "/dev/shm".into()),
             damon: "/sys/kernel/mm/damon/admin".into(),
+            reclaim,
             sentry,
         }
     }
@@ -256,6 +264,7 @@ impl Resize {
     /// context runs: a stopped one starts again over the regions as they are written. Answers
     /// how many were written (0 where the agent has no context or a write fails).
     fn commit_ranges(&self, ranges: &[(u64, u64)]) -> u32 {
+        let _switching = self.reclaim.switching.lock();
         let kdamonds = self.damon.join("kdamonds");
         let exists = std::fs::read_to_string(kdamonds.join("nr_kdamonds"))
             .is_ok_and(|text| text.trim().parse::<u32>().is_ok_and(|n| n >= 1));

@@ -601,6 +601,16 @@ impl<P: Platform> Reader<P> {
                 return Err(());
             }
         };
+        // A Windows guest has neither mechanism. It keeps no lists that a node would have it
+        // empty, and that its caches are never given back it can promise.
+        if hello.idle_reclaim.is_some_and(|when| when.after_secs != 0) {
+            self.send(&ack)?;
+            self.send(&frames::error(
+                None,
+                unsupported("a Windows guest gives back no caches while it rests"),
+            ))?;
+            return Err(());
+        }
         let ready = GuestFrame::Ready(Ready {
             boot: boot_marks(
                 shared.started_uptime_us,

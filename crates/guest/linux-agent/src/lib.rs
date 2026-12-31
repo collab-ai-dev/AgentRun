@@ -14,9 +14,11 @@ pub mod diagnostics;
 pub mod env_exec;
 pub mod env_file;
 pub mod error;
+pub mod free_lists;
 pub mod freeze;
 pub mod guard;
 pub mod hold;
+pub mod idle_caches;
 pub mod log;
 pub mod memory;
 pub mod metadata;
@@ -42,7 +44,7 @@ pub mod within;
 
 /// The wire version line the binary's bytes carry; a tools build reads it from the bytes, so it
 /// works for an agent of another architecture.
-pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.6;";
+pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.7;";
 
 /// Milliseconds since the Unix epoch, by the guest's clock.
 pub fn unix_ms() -> u64 {

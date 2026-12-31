@@ -608,6 +608,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         class: row.record.class,
         limits: row.record.class.map(|_| row.record.limits()),
         part: None,
+        idle_reclaim: row.record.idle_reclaim,
     };
     let mut timeline = crate::metrics::timeline(crate::metrics::OperationLabel::SandboxRestore);
     let live = match restore_vm(core, &input, guard, &mut timeline) {

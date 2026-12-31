@@ -49,8 +49,8 @@ pub use backings::{
 pub use guest::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
     EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
-    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, ReadyParts, RestoreHello,
-    ready_expectation,
+    GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, HttpAnswer, ReadyParts,
+    RestoreHello, ready_expectation,
 };
 pub use health::{BEAT, HUNG_AFTER, Health, MISSED_BEATS, RemoteHealth, UNANSWERED_HUNG};
 pub use link::LinkedGuest;
@@ -82,5 +82,5 @@ pub use remote::{
     RemoteWatch, RootRead, StatedObject, StoredObjects,
 };
 pub use rounds::{ROUND_MEMORY, RoundEncoder};
-pub use runs::{derive as derive_run_table, mapping_bound_mib};
+pub use runs::derive as derive_run_table;
 pub use served::MemoryOpen;

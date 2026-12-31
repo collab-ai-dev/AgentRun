@@ -1383,6 +1383,8 @@ async fn restore<D: Driver + 'static>(
         created_at_ms: Some(spec.created_at),
         restart_application,
         diagnostics,
+        early_kill: spec.memory_guard.as_ref().map(|guard| guard.early_kill),
+        idle_reclaim: crate::start::idle_reclaim_of(spec.idle_reclaim.as_ref())?,
         roots: crate::start::root_set(&request.rootfs),
         envd: spec.envd.clone().map(|daemon| agentrun_node::EnvdDefaults {
             user: daemon.user,
@@ -2127,6 +2129,8 @@ async fn materialize_inner<D: Driver + 'static>(
             archive_after_secs: request.archive_after_secs,
             replica_period_secs: request.replica_period_secs,
             fork_child: true,
+            early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
+            idle_reclaim: crate::start::idle_reclaim_of(request.idle_reclaim.as_ref())?,
             roots: crate::start::root_set(&request.rootfs),
             ..StartOptions::default()
         },

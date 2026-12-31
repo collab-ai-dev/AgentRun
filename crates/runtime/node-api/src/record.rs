@@ -359,7 +359,16 @@ pub(crate) fn node_record(
         },
         limits: same_shape("limits", &record.limits())?,
         diagnostics: agentrun_node::row_diagnostics(entry).map(diagnostics),
-        memory_guard: None,
+        memory_guard: record
+            .early_kill
+            .map(|early_kill| internal::SandboxMemoryGuardRequest { early_kill }),
+        idle_reclaim: record
+            .idle_reclaim
+            .map(|ask| internal::SandboxIdleReclaimRequest {
+                after_secs: ask.after_secs(),
+                min_growth_mib: Some(ask.min_growth_mib()),
+                max_cpu_millicores: Some(ask.max_cpu_millicores()),
+            }),
         labels: record.labels.clone().into_iter().collect::<HashMap<_, _>>(),
         effective_lifecycle: lifecycle(&record.lifecycle),
         effective_network: effective_network(entry)?,

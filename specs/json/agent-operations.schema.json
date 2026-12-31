@@ -3148,6 +3148,15 @@
      "type": "integer",
      "minimum": 0,
      "maximum": 18446744073709551615
+    },
+    "trim_free_lists_secs": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 3600,
+     "description": "How often the guest looks at its CPUs' free lists, in seconds, and gives back what a resting guest holds on them; 0 is never. Absent leaves the guest as it is. Added in 1.7."
+    },
+    "idle_reclaim": {
+     "$ref": "#/$defs/IdleReclaim"
     }
    },
    "required": [
@@ -3365,6 +3374,15 @@
        "type": "integer",
        "minimum": 0,
        "maximum": 18446744073709551615
+      },
+      "trim_free_lists_secs": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 3600,
+       "description": "How often the guest looks at its CPUs' free lists, in seconds, and gives back what a resting guest holds on them; 0 is never. Absent leaves the guest as it is. Added in 1.7."
+      },
+      "idle_reclaim": {
+       "$ref": "#/$defs/IdleReclaim"
       }
      },
      "required": [
@@ -3523,6 +3541,33 @@
      "maxLength": 2048
     }
    }
+  },
+  "IdleReclaim": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "When a resting guest gives back what its kernel caches: the names and inodes of the files it walked, and the pages of the files it read. A reclaim comes after the workload used at most `max_cpu_millicores` of CPU for `after_secs`, where the caches grew by at least `min_growth_mib` since the guest was told or last reclaimed. `after_secs` 0 is never. Absent in a hello leaves the guest as it is. Added in 1.7.",
+   "properties": {
+    "after_secs": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 86400
+    },
+    "min_growth_mib": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 1048576
+    },
+    "max_cpu_millicores": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 1000000
+    }
+   },
+   "required": [
+    "after_secs",
+    "min_growth_mib",
+    "max_cpu_millicores"
+   ]
   },
   "KernelConfinement": {
    "type": "object",

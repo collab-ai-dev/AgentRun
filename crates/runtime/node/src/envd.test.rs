@@ -20,7 +20,7 @@ use super::{
 use crate::error::EngineError;
 use crate::subsystems::{
     CancelFlag, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd, GuestAgent, GuestEnvironment,
-    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, RestoreHello, TemplateHooks,
+    GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, HttpAnswer, TemplateHooks,
 };
 use crate::testing::{FakeNode, mutation, sandbox};
 
@@ -192,7 +192,7 @@ impl GuestAgent for ScriptedAgent {
     fn wait_ready(
         &self,
         _target: &GuestTarget,
-        _restore: Option<RestoreHello<'_>>,
+        _hello: GuestHello<'_>,
         _expected: &ReadyExpectation,
         _deadline: Instant,
         _cancel: &CancelFlag,

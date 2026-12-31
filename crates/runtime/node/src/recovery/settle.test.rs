@@ -104,6 +104,54 @@ fn the_node_serves_at_its_deadline_where_an_ask_hangs() {
     );
 }
 
+/// A mechanism that an operator turns off for a fault of it must end in the guests that run.
+#[test]
+fn an_adopted_guest_is_told_the_interval_in_force_and_keeps_what_its_sandbox_asked() {
+    let mut node = FakeNode::new();
+    let id = crate::testing::sandbox();
+    let options = crate::StartOptions {
+        idle_reclaim: agentrun_domain::IdleReclaimAsk::checked(60, None, None).unwrap(),
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    node.guest.script.lock().settings.clear();
+    node.settings.trim_free_lists_secs = 0;
+    node.restart();
+    let told = crate::GuestSettings {
+        trim_free_lists_secs: Some(0),
+        idle_reclaim: None,
+    };
+    assert_eq!(node.guest.script.lock().settings, [(id, told)]);
+}
+
+/// The threads that ask are few: one that waited out its bound at a guest without a VMM would hold
+/// up the guests behind it.
+#[test]
+fn an_ask_ends_when_the_vmm_of_its_guest_exits() {
+    let mut node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.agent_probe_check_bound = Duration::from_secs(60);
+        settings.settle_deadline = Duration::from_millis(100);
+    });
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    node.crash();
+    node.host.set_silent(backend, true);
+    node.boot();
+    let engine = node.engine();
+    assert_eq!(engine.phase(), Phase::Serving);
+    let asked = |now| engine.stalled_at(now).map(|stall| stall.name);
+    let later = Instant::now() + Duration::from_secs(3_600);
+    assert_eq!(asked(later), Some(crate::progress::SETTLING));
+    node.host.crash(backend, false);
+    let give_up = Instant::now() + Duration::from_secs(20);
+    while asked(later).is_some() {
+        assert!(Instant::now() < give_up, "the ask ended with the VMM");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_disqualified_guest_whose_row_cannot_be_written_stays_gated() {
     let mut node = FakeNode::new();

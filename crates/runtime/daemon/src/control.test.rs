@@ -6,13 +6,15 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_node::Phase;
+use agentrun_launch::Charge;
+use agentrun_node::{EngineSettings, Phase};
 use agentrun_node_config::{DevProfile, MemoryProtection, NodeConfiguration, PlacementSettings};
+use agentrun_vmm_driver::PageReporting;
 use agentrun_vmm_simulated::SimBackend;
 
 use super::{
-    ControlProcess, confined_work, cpu_catalog, descriptor_need, host_boot, load,
-    protection_mismatches, read_protection, spawn_threads,
+    ControlProcess, confined_work, cpu_catalog, descriptor_need, host_boot, load, memory_settings,
+    protection_mismatches, read_protection, settle_mappings, spawn_threads,
 };
 use crate::backend::BackendKind;
 use crate::systemd::{Manager, Notifier, NotifyAddress};
@@ -963,4 +965,53 @@ fn the_threads_of_the_process_are_counted_and_the_lanes_never_wait_for_one() {
     let bound = super::thread_bound(&configuration, &raised, 32);
     let error = bound.check(&[("pids.max".to_owned(), 1_000)]).unwrap_err();
     assert!(error.to_string().contains("pids.max is 1000"), "{error}");
+}
+
+#[test]
+fn the_map_count_settles_the_largest_guest_and_the_blocks_guests_report() {
+    let settled = |configuration: &NodeConfiguration, kind| {
+        let control = configuration.control();
+        let mut settings = EngineSettings::from_control(&control, 4, Charge::ZERO).unwrap();
+        settle_mappings(&mut settings, configuration, kind, 65_530);
+        (settings.page_reporting, settings.mapping_bound_mib / 1024)
+    };
+    let mut configuration = NodeConfiguration::default();
+    let counted = PageReporting::BySize(Some(65_530));
+    assert_eq!(
+        settled(&configuration, BackendKind::Firecracker),
+        (counted, 13)
+    );
+    // Cloud Hypervisor drops a block in place, and so does a Firecracker that is given none.
+    let (_, cloud_hypervisor) = settled(&configuration, BackendKind::CloudHypervisor);
+    assert!(cloud_hypervisor > 100, "{cloud_hypervisor}");
+    configuration.machine.page_reporting_order = Some(9);
+    let (order, bound) = settled(&configuration, BackendKind::Firecracker);
+    assert_eq!(order, PageReporting::Fixed(9));
+    assert!(bound > 13, "{bound}");
+    configuration.machine.balloon_free_page_reporting = false;
+    let (_, bound) = settled(&configuration, BackendKind::Firecracker);
+    assert_eq!(bound, cloud_hypervisor);
+}
+
+#[test]
+fn the_settings_that_a_guest_s_memory_depends_on_are_said_in_one_line() {
+    let mut configuration = NodeConfiguration::default();
+    assert_eq!(
+        memory_settings(&configuration, true),
+        "what a guest's memory depends on: machine.page_reporting_order=by_size \
+         machine.trim_free_lists_secs=10 machine.given_back_huge_pages=false \
+         remote_block.lower_dax=true"
+    );
+    configuration.machine.page_reporting_order = Some(6);
+    configuration.machine.trim_free_lists_secs = 0;
+    configuration.machine.given_back_huge_pages = true;
+    let said = memory_settings(&configuration, false);
+    for part in [
+        "order=6 ",
+        "lists_secs=0 ",
+        "huge_pages=true ",
+        "lower_dax=false",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
 }

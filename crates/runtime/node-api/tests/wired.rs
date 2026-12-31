@@ -318,6 +318,8 @@ async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
             "archive_target": "object_storage",
             "archive_after_secs": 90,
             "replica_period_secs": 60,
+            "memory_guard": {"early_kill": false},
+            "idle_reclaim": {"after_secs": 60, "min_growth_mib": 32, "max_cpu_millicores": 50},
         })
     };
     for (virt, outcome) in [("pvm", "rejected"), ("hardware", "ready"), ("any", "ready")] {
@@ -335,6 +337,10 @@ async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
             assert_eq!(record.replica_period_secs, Some(60));
             assert_eq!(record.archive_after_secs, Some(90));
             assert_eq!(record.archive_target.as_deref(), Some("object_storage"));
+            // Its guest is guarded and rests as its parent's.
+            assert_eq!(record.early_kill, Some(false));
+            let rests = record.idle_reclaim.map(|ask| ask.after_secs());
+            assert_eq!(rests, Some(60));
         }
     }
     // Asked for again, a child that ended says so, and its coordinator waits for it no longer.

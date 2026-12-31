@@ -109,6 +109,7 @@ pub(crate) fn record(
         limits: internal::SandboxLimits::default(),
         diagnostics: None,
         memory_guard: None,
+        idle_reclaim: None,
         labels: HashMap::new(),
         effective_lifecycle: internal::LifecyclePolicy {
             ttl_secs: Some(3_600),

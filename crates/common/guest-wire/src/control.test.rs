@@ -29,6 +29,8 @@ fn each_frame_encodes_canonically_and_decodes_back() {
                 wall_clock_unix_nanos: u64::MAX,
             }),
             reclaim_min_age_ms: Some(0),
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         }),
         HostFrame::Request(RequestFrame {
             request_id: 9,
@@ -54,6 +56,19 @@ fn every_object_refuses_an_unknown_field() {
     assert!(host(json!({"op": "keepalive"})).is_ok());
     assert!(host(json!({"op": "keepalive", "x": 1})).is_err());
     assert!(host(json!({"op": "hello", "wire": "1.3", "x": 1})).is_err());
+    let hello = |when: Value| host(json!({"op": "hello", "wire": "1.7", "idle_reclaim": when}));
+    let when = json!({"after_secs": 0, "min_growth_mib": 1, "max_cpu_millicores": 1});
+    assert!(hello(when.clone()).is_ok());
+    for (field, value) in [
+        ("x", 1),
+        ("after_secs", 86_401),
+        ("min_growth_mib", 0),
+        ("max_cpu_millicores", 1_000_001),
+    ] {
+        let mut wrong = when.clone();
+        wrong[field] = value.into();
+        assert!(hello(wrong).is_err(), "{field}");
+    }
     assert!(
         host(json!({"op": "hello", "wire": "1.3",
             "restore": {"machine_id": "m", "wall_clock_unix_nanos": 1, "x": 1}}))

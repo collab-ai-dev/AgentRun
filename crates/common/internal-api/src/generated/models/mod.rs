@@ -885,6 +885,8 @@ pub mod sandbox_guest_usage;
 pub use self::sandbox_guest_usage::SandboxGuestUsage;
 pub mod sandbox_host_usage;
 pub use self::sandbox_host_usage::SandboxHostUsage;
+pub mod sandbox_idle_reclaim_request;
+pub use self::sandbox_idle_reclaim_request::SandboxIdleReclaimRequest;
 pub mod sandbox_limits;
 pub use self::sandbox_limits::SandboxLimits;
 pub mod sandbox_memory_guard_request;

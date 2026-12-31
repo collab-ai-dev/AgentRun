@@ -26,9 +26,10 @@ use agentrun_vmm_ir::VmDescription;
 
 use crate::engine::{Core, LiveVm, StartGuard, random_bytes};
 use crate::error::{EngineError, GuestNotReadySnafu};
+use crate::guest_settings::{GuestSettings, RunStart};
 use crate::metrics::{PhaseLabel, Timeline, record_ready, record_steps};
 use crate::subsystems::{
-    CancelFlag, GuestError, GuestTarget, HookOutcome, HookPoint, RestoreHello,
+    CancelFlag, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, RestoreHello,
 };
 
 /// What a restore starts.
@@ -57,6 +58,8 @@ pub(crate) struct RestoreInput<'a> {
     /// device of the generations below it that the part's device presents: a chain over a
     /// template pushed here.
     pub part: Option<crate::flat::RemotePart>,
+    /// When the sandbox has its guest give back its caches; none is never.
+    pub idle_reclaim: Option<agentrun_domain::IdleReclaimAsk>,
 }
 
 /// A restore that failed.
@@ -126,6 +129,13 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             location: snafu::location!(),
         })
     })?;
+    let settings = GuestSettings::of_start(
+        RunStart::Restore,
+        saved.spec(),
+        core.settings.trim_free_lists_secs,
+        input.idle_reclaim,
+    )
+    .map_err(not_started)?;
     crate::entry::disk_plan::check_held(core, input.disk_chain).map_err(not_started)?;
     if let Err(error) = core.driver.validate_snapshot(input.checkpoint) {
         return Err(not_started(EngineError::Driver {
@@ -441,15 +451,18 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         gateway: core.network.gateway(),
     };
     let class = input.class.unwrap_or(saved.spec().priority);
-    let hello = RestoreHello {
-        seed: &seed,
-        reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
+    let hello = GuestHello {
+        restore: Some(RestoreHello {
+            seed: &seed,
+            reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
+        }),
+        settings,
     };
     timeline.lap(PhaseLabel::CreateResume);
     let waiting = input.cancel.or_exit(core.driver.when_ended(&live.vm));
     let ready = core.guest.wait_ready_timed(
         &target,
-        Some(hello),
+        hello,
         &crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend),
         input.deadline,
         &waiting,

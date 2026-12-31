@@ -21,6 +21,8 @@ use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, SandboxId, 
 use agentrun_mounts::live::GuestLiveMount;
 use agentrun_vmm_driver::{ExitStatus, ExitWatch};
 
+use crate::guest_settings::GuestSettings;
+
 /// The flag by which a call learns that its attempt was cancelled. Cloning it shares it.
 #[derive(Clone, Default)]
 pub struct CancelFlag {
@@ -94,14 +96,23 @@ impl fmt::Debug for CancelFlag {
     }
 }
 
-/// What a restored guest's hello carries: the restore's seed, and the reclaim age of a
-/// restored best-effort guest (a latency-sensitive guest keeps the age its line booted with).
+/// What a restored guest's hello carries: the restore's seed, and its class's reclaim age.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestoreHello<'a> {
     /// The restore's seed.
     pub seed: &'a RestoreSeed,
-    /// The class's reclaim age, in milliseconds, where the guest takes one.
-    pub reclaim_min_age_ms: Option<u64>,
+    /// The class's reclaim age, in milliseconds.
+    pub reclaim_min_age_ms: u64,
+}
+
+/// What the first hello of a run says, in one value, so that no start forgets a part of it. The
+/// default says nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestHello<'a> {
+    /// What a restored guest takes; none for a boot.
+    pub restore: Option<RestoreHello<'a>>,
+    /// What the guest does while it rests.
+    pub settings: GuestSettings,
 }
 
 /// The run of a guest the engine addresses: the agent answers only the run it is bound to.
@@ -337,14 +348,13 @@ pub struct ReadyParts {
 }
 
 pub trait GuestAgent: Send + Sync {
-    /// Waits until the agent answers the opening exchange bound to `target`, with the restore's
-    /// seed and reclaim age where the start restored a checkpoint, before `deadline`, polling
-    /// `cancel`.
+    /// Waits until the agent answers the opening exchange bound to `target`, which says `hello`,
+    /// before `deadline`, polling `cancel`.
     /// A `Ready` that differs from `expected` disqualifies the guest.
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         expected: &ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
@@ -355,12 +365,12 @@ pub trait GuestAgent: Send + Sync {
     fn wait_ready_timed(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         expected: &ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<(HelloAck, ReadyParts), GuestError> {
-        self.wait_ready(target, restore, expected, deadline, cancel)
+        self.wait_ready(target, hello, expected, deadline, cancel)
             .map(|ack| (ack, ReadyParts::default()))
     }
 
@@ -792,6 +802,19 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<(), GuestError> {
         Err(GuestError::Unanswered {
             reason: "the agent link sets no memory guard".to_owned(),
+        })
+    }
+
+    /// Tells the running guest of `target` its `settings`, bounded by `bound`: a hello on a
+    /// connection of its own, since every other connection says a hello that changes nothing.
+    fn tell_settings(
+        &self,
+        _target: &GuestTarget,
+        _settings: GuestSettings,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link tells no settings".to_owned(),
         })
     }
 

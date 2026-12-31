@@ -6,7 +6,8 @@ use agentrun_internal_api::models::{
     NetworkPolicyPin, NetworkPolicyReference, NodeCancelCreateOutcome, NodeForkSourceRequest,
     NodeForkSourceSealed, NodeNetworkRequirement, NodePublicationPhase, NodePublicationStatus,
     NodeSandboxRecord, NodeToolkitBuild, NodeToolkitBuildState, OperationKind,
-    OperationUpdateRequest, RestoreFormat, TenantVirt,
+    OperationUpdateRequest, RestoreFormat, SandboxIdleReclaimRequest, SandboxMemoryGuardRequest,
+    TenantVirt,
 };
 
 use super::*;
@@ -508,7 +509,14 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
     );
     assert!(rig.nodes.state.lock().materialized.is_empty());
 
-    sealed_source(&rig);
+    let guard = SandboxMemoryGuardRequest { early_kill: false };
+    let idle = SandboxIdleReclaimRequest::new(60);
+    let mut sealed = capture(true);
+    let parent = sealed.sandbox.as_mut().unwrap();
+    parent.memory_guard = Some(guard.clone());
+    parent.idle_reclaim = Some(idle.clone());
+    let source = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(500));
+    rig.nodes.state.lock().dispositions.insert(source, sealed);
     rig.nodes.state.lock().materialize.insert(
         ("n1".to_owned(), 1),
         vec![refusal(InternalErrorCode::CapacityUnavailable)],
@@ -524,6 +532,11 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
         .map(|(_, r)| r.sandbox_id.clone())
         .collect();
     assert_ne!(ids[0], ids[1], "each slot has its own child ID");
+    // The children are guarded and rest as their parent does.
+    for (_, sent) in &nodes.materialized {
+        assert_eq!(sent.memory_guard.as_ref(), Some(&guard));
+        assert_eq!(sent.idle_reclaim.as_ref(), Some(&idle));
+    }
     assert!(nodes.materialized.iter().all(|(_, r)| {
         r.network.policy.mandatory_epoch == 4 && r.network.policy.ceiling == Some(pin("ceiling", 2))
     }));

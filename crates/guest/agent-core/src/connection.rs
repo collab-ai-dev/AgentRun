@@ -415,6 +415,16 @@ impl<P: GuestPlatform> Connection<P> {
                 Some(seed.machine_id.clone())
             }
         };
+        // With a seed or without: a boot and a take of stock carry none.
+        if let Err(error) = self.take_resting(&hello) {
+            shared.platform.note(&format!(
+                "cannot take what the hello says of a resting guest: {}",
+                error.message
+            ));
+            self.send(&ack)?;
+            self.send(&error_frame(None, error))?;
+            return Ok(Flow::Close);
+        }
         let evidence = shared.platform.ready_evidence();
         let ready = GuestFrame::Ready(Ready {
             boot: evidence.boot,
@@ -433,6 +443,19 @@ impl<P: GuestPlatform> Connection<P> {
         self.hello = Some(version);
         self.keepalive.store(true, Ordering::Release);
         Ok(Flow::Continue)
+    }
+
+    /// Takes what `hello` says of a resting guest. What it does not name stays as it is: every
+    /// connection after a start's says a hello with neither.
+    fn take_resting(&self, hello: &Hello) -> Result<(), AgentError> {
+        let platform = &self.context.shared.platform;
+        if let Some(secs) = hello.trim_free_lists_secs {
+            platform.trim_free_lists_every(secs);
+        }
+        if let Some(when) = hello.idle_reclaim {
+            platform.reclaim_idle_caches(when)?;
+        }
+        Ok(())
     }
 
     fn request(&mut self, frame: RequestFrame) -> Result<Flow, crate::error::Error> {

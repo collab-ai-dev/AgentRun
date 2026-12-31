@@ -7,7 +7,7 @@ use agentrun_guest_wire::operations::AgentRequest;
 use agentrun_guest_wire::operations::validate::validate;
 
 use super::{STDERR_KEPT, Tail, hello_of, reclaim_request};
-use crate::subsystems::RestoreHello;
+use crate::subsystems::{GuestHello, RestoreHello};
 
 fn checked(request: super::ReclaimGuestRequest) {
     let value = serde_json::to_value(AgentRequest::ReclaimGuest(request)).unwrap();
@@ -37,24 +37,38 @@ fn a_shed_before_a_capture_is_a_request_the_agent_wire_takes() {
 }
 
 #[test]
-fn a_restores_hello_carries_its_seed_and_the_age_it_was_given() {
+fn a_restores_hello_carries_its_seed_its_age_and_what_the_guest_does_at_rest() {
+    use agentrun_guest_wire::operations::IdleReclaim;
     let seed = agentrun_guest_wire::RestoreSeed {
         machine_id: "0123456789abcdef0123456789abcdef".to_owned(),
         wall_clock_unix_nanos: 1,
     };
-    let best_effort = hello_of(Some(RestoreHello {
-        seed: &seed,
-        reclaim_min_age_ms: Some(5_000),
-    }));
-    assert_eq!(best_effort.restore.as_ref(), Some(&seed));
-    assert_eq!(best_effort.reclaim_min_age_ms, Some(5_000));
-    let latency_sensitive = hello_of(Some(RestoreHello {
-        seed: &seed,
-        reclaim_min_age_ms: None,
-    }));
-    assert_eq!(latency_sensitive.reclaim_min_age_ms, None);
-    let fresh = hello_of(None);
-    assert!(fresh.restore.is_none() && fresh.reclaim_min_age_ms.is_none());
+    let settings = crate::GuestSettings {
+        trim_free_lists_secs: Some(0),
+        idle_reclaim: Some(IdleReclaim::OFF),
+    };
+    let restored = hello_of(GuestHello {
+        restore: Some(RestoreHello {
+            seed: &seed,
+            reclaim_min_age_ms: 5_000,
+        }),
+        settings,
+    });
+    assert_eq!(restored.restore.as_ref(), Some(&seed));
+    assert_eq!(restored.reclaim_min_age_ms, Some(5_000));
+    let booted = hello_of(GuestHello {
+        restore: None,
+        settings,
+    });
+    assert!(booted.restore.is_none() && booted.reclaim_min_age_ms.is_none());
+    for hello in [restored, booted] {
+        assert_eq!(hello.trim_free_lists_secs, Some(0));
+        assert_eq!(hello.idle_reclaim, Some(IdleReclaim::OFF));
+    }
+    assert_eq!(
+        hello_of(GuestHello::default()),
+        agentrun_guest_wire::operations::Hello::fresh()
+    );
 }
 
 #[test]

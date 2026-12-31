@@ -138,7 +138,7 @@ never a quiet command.
 ### The restore seed
 
 On a restore, `Hello` carries a **restore seed**: a fresh machine ID, which also names the restore; the host's wall
-clock; and, for a best-effort guest, its class's reclaim age. The agent takes the seed before it answers: it first
+clock; and its class's reclaim age, for the guest's memory holds the age of the guest that was captured. The agent takes the seed before it answers: it first
 releases a reclaim that the capture's `stop_reclaim` holds stopped, with one store (the reclaim pacer then starts the
 reclaim only when the guest's file pages grow, [guest/linux-agent.md](../guest/linux-agent.md#start)); it thaws
 what a capture froze, sets the realtime clock unless a hello of the same restore set a later one, writes the machine
@@ -146,6 +146,24 @@ ID **once for each seed**, and writes the reclaim age where the kernel runs DAMO
 the capture held run again, so no process of it sees the old clock or machine ID. The reader takes the seed
 itself, with no thread: the steps are system calls that wait on no device. `Ready` must name the seed's machine ID; a
 guest that cannot take it answers `Error`. A hello retried on a fresh connection carries the same seed.
+
+### What a resting guest gives back
+
+A start's `Hello` may carry two settings of a guest that rests, **with a seed or without**: a boot and a take of stock
+carry none.
+
+| Field | Meaning |
+|---|---|
+| `trim_free_lists_secs` | How often the guest looks at its CPUs' free lists and gives back what they hold, 0 to 3,600 s; 0 is never |
+| `idle_reclaim` | When the guest gives back what its kernel caches for the workload: `after_secs` of rest (0 to 86,400; 0 is never), `min_growth_mib` that the caches grew by (1 to 1,048,576), `max_cpu_millicores` that still counts as rest (1 to 1,000,000) |
+
+**An absent field leaves the guest as it is**: it is neither "never" nor a default, because every later connection (a
+request, a probe, an SDK's) says a hello with neither. So "never" is said, not left out. The node says both on every
+restore: a restored guest's memory is the captured guest's, which may have been told something else. The agent takes each
+field before it answers `Ready`, the same one any number of times. `trim_free_lists_secs` is the node's word to every
+guest: one that keeps no such lists has nothing to do, and starts as well. `idle_reclaim` is what a sandbox asked for: a
+guest that cannot do it answers `Error` (`unsupported`) in place of `Ready`, as Windows and macOS guests do, except to
+never. What the agent does then is [guest/linux-agent.md](../guest/linux-agent.md#a-resting-guest).
 
 An agent service (Windows, macOS) is first bound on the management port with `ServiceBootstrap` (the VM instance,
 the sandbox, the native network, the node's wall clock taken again at each send); until it holds a binding, the agent
@@ -202,14 +220,16 @@ taken before the request starts.
 The wire has a major and a minor. Its recorded digest covers the four executable files above and every hand-written
 source of the wire crate; the crate's test fails when the encoding changes and the recorded digest does not. A change
 raises the minor where it only adds a frame, a field or a value, and the major otherwise. A change of an input's text
-that changes no frame, field or value records the digest again and keeps the version. The contract is **1.6**: minor 3
+that changes no frame, field or value records the digest again and keeps the version. The contract is **1.7**: minor 3
 adds the reclaim step `stop_reclaim`; minor 4 adds a cached NFS mount's bounds, `cache_secs` and `cache_lookups`;
-minor 5 adds the write-back of one disk, `write_back_block`.
+minor 5 adds the write-back of one disk, `write_back_block`; minor 6 one without a name, which writes the root back;
+minor 7 what a hello says of a resting guest, `trim_free_lists_secs` and `idle_reclaim`.
 
 | Rule | Holder |
 |---|---|
 | One major talks at any minor; each end sends only what the lower minor of the two defines | Both ends |
 | An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent; a mount of NFS that names a cached mount's bound needs minor 1.4, and one that names none mounts on any minor; the write-back of a disk needs minor 1.5, and one without a name, which writes the root back, minor 1.6; a guest that lacks it is never cut for a disk version: the cut would lack the guest's last seconds, and nobody could tell | The node |
+| The hello is closed, and it comes before the agent names its version: the node says the two settings of a resting guest only where the description of the VM it starts names an agent of 1.7 or later, and refuses a start that asks for `idle_reclaim` of an older one (`unsupported`) | The node |
 | A node speaks the majors whose host side it carries, and advertises them in its inventory | The node |
 | Placement compares majors | The scheduler |
 | A checkpoint records its agent's wire; a node refuses a checkpoint of a major it does not speak before anything is fetched (from its descriptor, or right after its closure is laid out for a published checkpoint) | The node |
@@ -238,8 +258,9 @@ Every tools image carries a manifest; a node refuses an image whose manifest doe
 
 `vectors/guest-wire/` holds single frames with their expected decodes: `Hello`, a `Hello` with a restore seed,
 `HelloAck`, a probe request, an alive response, a refusal at admission, a keepalive and a startup build's reclaim stop (wire
-1.3); and refusals: an unknown op, an idempotency key of 129 bytes, a `Hello` with no wire, an unknown field, a zero length and
-a length over 1 MiB. Exchanges (the handshake of each minor, an idempotent replay, a conflicting replay, a frame before
+1.3), the write-back of a disk and of the root (wire 1.5 and 1.6), a restore's `Hello` with both settings of a resting guest and
+a take's with one (wire 1.7); and refusals: an unknown op, an idempotency key of 129 bytes, a `Hello` with no wire or with an unknown
+field, an idle reclaim with no growth, a look at the free lists past an hour, an unknown field, a zero length and a length over 1 MiB. Exchanges (the handshake of each minor, an idempotent replay, a conflicting replay, a frame before
 `Hello`) are agent conformance tests, not vectors.
 The wire scenario list (idempotency and bounded retention, replay by offset, input taken once by offset, transfer
 credit and atomic commit) runs against every agent: Linux, Windows and macOS.

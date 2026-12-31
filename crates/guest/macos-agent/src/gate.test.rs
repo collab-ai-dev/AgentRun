@@ -38,6 +38,8 @@ fn hello() -> Vec<u8> {
         wire: GuestWireVersion::CURRENT,
         restore: None,
         reclaim_min_age_ms: None,
+        trim_free_lists_secs: None,
+        idle_reclaim: None,
     }))
     .unwrap()
 }

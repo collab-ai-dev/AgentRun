@@ -3164,7 +3164,7 @@ impl LocalAssembly {
             &below,
             base,
             blocks,
-            runs::run_cap(size),
+            agentrun_vmm_driver::mappings::run_cap(size),
             join,
             given_back,
         );

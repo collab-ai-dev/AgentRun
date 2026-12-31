@@ -724,6 +724,7 @@ impl CreateBoundary {
             exports: _,
             diagnostics: _,
             memory_guard: _,
+            idle_reclaim: _,
             source_policy: _,
         } = request;
         if delivery
@@ -1309,6 +1310,7 @@ impl CreateBoundary {
             replica_period_secs: workload.replica_period_secs,
             diagnostics: workload.diagnostics.clone(),
             memory_guard: workload.memory_guard.clone(),
+            idle_reclaim: workload.idle_reclaim.clone(),
             mounts,
             live_fs,
             toolkit_mounts,

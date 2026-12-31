@@ -321,7 +321,8 @@ if [ "${os}" = Linux ]; then
             record WARN "${key}" "unreadable"
         elif [ "${value}" -lt "${recommended}" ]; then
             if [ "${key}" = vm.max_map_count ]; then
-                record WARN "${key}" "${value} maps a guest of at most $(( value > 1024 ? (value - 1024) / 4096 : 0 )) GiB privately; ${recommended} is what agentrund --setup-host sets (or: sysctl -w ${key}=${recommended})"
+                # A GiB takes 4,096 blocks of 256 KiB and twice the 256 runs of its run cap.
+                record WARN "${key}" "${value} maps a guest of at most $(( value > 1024 ? (value - 1024) / 4608 : 0 )) GiB privately, and guests give back less memory; ${recommended} is what agentrund --setup-host sets on every node of a cell (or: sysctl -w ${key}=${recommended})"
             else
                 record WARN "${key}" "${value} is below the ${recommended} the node's sysctl file sets (agentrund --setup-host)"
             fi

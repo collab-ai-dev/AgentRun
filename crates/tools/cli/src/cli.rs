@@ -358,11 +358,24 @@ pub struct CreateArgs {
     pub root_from_version: Option<String>,
     #[command(flatten)]
     pub rules: RulesArgs,
+    /// The guest gives back what its kernel caches once its workload rested for this many
+    /// seconds; 0 never.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=86_400))]
+    pub idle_reclaim_after_secs: Option<u32>,
+    /// What the caches must have grown by first, in MiB.
+    #[arg(long, requires = "idle_reclaim_after_secs",
+        value_parser = clap::value_parser!(u32).range(1..=1_048_576))]
+    pub idle_reclaim_min_growth_mib: Option<u32>,
+    /// The CPU, in thousandths of one, that a resting workload uses at most.
+    #[arg(long, requires = "idle_reclaim_after_secs",
+        value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    pub idle_reclaim_max_cpu_millicores: Option<u32>,
     /// The whole create request as a JSON file, in place of every other option.
     #[arg(long, conflicts_with_all = ["template", "snapshot", "startup", "vcpus", "mem_mib",
         "warm", "labels", "env", "ttl_secs", "on_expiry", "class", "ready_timeout_secs",
-        "data_disk", "data_disk_gib", "from_version", "keep_last_count", "keep_last_secs",
-        "versions_max_bytes"])]
+        "data_disk", "data_disk_gib", "from_version", "root_versions", "root_from_version",
+        "keep_last_count", "keep_last_secs", "versions_max_bytes", "idle_reclaim_after_secs",
+        "idle_reclaim_min_growth_mib", "idle_reclaim_max_cpu_millicores"])]
     pub request: Option<PathBuf>,
 }
 
@@ -459,6 +472,12 @@ impl CreateArgs {
             Class::BestEffort => models::SandboxClass::BestEffort,
         });
         request.timeout_secs = self.ready_timeout_secs;
+        request.idle_reclaim =
+            (self.idle_reclaim_after_secs).map(|after_secs| models::SandboxIdleReclaimRequest {
+                after_secs,
+                min_growth_mib: self.idle_reclaim_min_growth_mib,
+                max_cpu_millicores: self.idle_reclaim_max_cpu_millicores,
+            });
         let roots = self.root_versions || self.root_from_version.is_some();
         match (&self.data_disk, self.data_disk_gib) {
             (Some(path), Some(size_gib)) => {

@@ -2237,6 +2237,8 @@ mod restore {
         let mut request = startup_restore();
         request["env"] = json!({"A": "1"});
         request["restart_application"] = json!(true);
+        request["memory_guard"] = json!({"early_kill": false});
+        request["idle_reclaim"] = json!({"after_secs": 60});
         let sandbox = fixture
             .boundary
             .create(&fixture.caller, create(request))
@@ -2255,6 +2257,9 @@ mod restore {
         assert_eq!(take.operation_id, placed.operation.uuid());
         assert_eq!(take.tenant_id, TENANT);
         assert!(take.env.is_some());
+        // What the guest does is no part of the key that names the stock.
+        assert_eq!(take.memory_guard.map(|guard| guard.early_kill), Some(false));
+        assert_eq!(take.idle_reclaim.map(|idle| idle.after_secs), Some(60));
         assert_eq!(take.expected_instance, None);
         assert_eq!(take.budget_ms, None);
 

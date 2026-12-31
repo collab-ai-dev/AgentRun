@@ -52,6 +52,16 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             crate::reclaim::ReclaimPaths::of_guest(),
             Arc::new(crate::reclaim::ReclaimHold::default()),
         ),
+        free_lists: Arc::new(crate::free_lists::FreeLists::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            crate::free_lists::FreeListPaths::of_guest(),
+            4096,
+        )),
+        idle_caches: Arc::new(crate::idle_caches::IdleCaches::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            Arc::new(crate::idle_caches::KernelClock),
+            crate::idle_caches::IdlePaths::of(&dir.join("user")),
+        )),
         seed: SeedTaker {
             machine_id_file: dir.join("machine-id"),
             reclaim_hold: Arc::new(AtomicBool::new(true)),
@@ -93,6 +103,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             workload: None,
             shm: None,
             damon: dir.join("damon"),
+            reclaim: Arc::default(),
             sentry: false,
         },
         sentry: None,
@@ -146,12 +157,19 @@ impl Host {
     }
 
     async fn hello(&mut self, restore: Option<RestoreSeed>) -> GuestFrame {
-        self.send(&HostFrame::Hello(Hello {
+        self.say(Hello {
             wire: GuestWireVersion::CURRENT,
             restore,
             reclaim_min_age_ms: None,
-        }))
-        .await;
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
+        })
+        .await
+    }
+
+    /// Says `hello`: what the agent answers after its version.
+    async fn say(&mut self, hello: Hello) -> GuestFrame {
+        self.send(&HostFrame::Hello(hello)).await;
         assert!(matches!(self.control().await, GuestFrame::HelloAck(_)));
         self.control().await
     }
@@ -235,6 +253,54 @@ async fn an_exec_of_sh_answers_ok() {
         }
     }
     assert_eq!(stdout, b"ok\n");
+}
+
+/// Every connection after the start's says a hello that names no interval.
+#[tokio::test]
+async fn a_hello_sets_how_often_the_free_lists_are_looked_at_and_an_absent_one_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(guest(dir.path()));
+    let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
+    let secs = |secs| Some(std::time::Duration::from_secs(secs));
+    assert_eq!(platform.free_lists.every(), secs(10));
+    for (said, then) in [
+        (Some(0), None),
+        (None, None),
+        (Some(60), secs(60)),
+        (None, secs(60)),
+    ] {
+        let mut host = Host::connect(&agent);
+        let answer = host.say(Hello::fresh().resting(said, None)).await;
+        assert!(matches!(answer, GuestFrame::Ready(_)), "{answer:?}");
+        assert_eq!(platform.free_lists.every(), then, "{said:?}");
+    }
+}
+
+/// The guest's kernel has the file that a reclaim writes, or the ask is refused.
+#[tokio::test]
+async fn a_guest_whose_kernel_reclaims_from_no_cgroup_refuses_the_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::new(Arc::new(guest(dir.path())), AgentBounds::DEFAULT);
+    let ask = IdleReclaim {
+        after_secs: 60,
+        ..IdleReclaim::OFF
+    };
+    let refused = Host::connect(&agent)
+        .say(Hello::fresh().resting(None, Some(ask)))
+        .await;
+    assert!(
+        matches!(&refused, GuestFrame::Error(error)
+            if error.error.code == agentrun_guest_wire::AgentErrorCode::Unsupported),
+        "{refused:?}"
+    );
+    std::fs::create_dir(dir.path().join("user")).unwrap();
+    std::fs::write(dir.path().join("user/memory.reclaim"), "").unwrap();
+    for said in [ask, IdleReclaim::OFF] {
+        let answer = Host::connect(&agent)
+            .say(Hello::fresh().resting(None, Some(said)))
+            .await;
+        assert!(matches!(answer, GuestFrame::Ready(_)), "{answer:?}");
+    }
 }
 
 #[tokio::test]

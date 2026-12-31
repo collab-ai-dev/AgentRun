@@ -19,8 +19,8 @@ use agentrun_guest_wire::agent::v1::{
 };
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks, FileStatRequest,
-    FileStatResponse, GuestFrame, HostFrame, MemoryMetricScope, MetricsResponse, OutputStream,
-    QuiesceGuestResponse, Ready, RootfsState, RootfsTransport, ThawGuestResponse,
+    FileStatResponse, GuestFrame, HostFrame, IdleReclaim, MemoryMetricScope, MetricsResponse,
+    OutputStream, QuiesceGuestResponse, Ready, RootfsState, RootfsTransport, ThawGuestResponse,
 };
 use agentrun_guest_wire::{
     AgentError, AgentErrorCode, GuestWireVersion, Hello, HelloAck, RestoreSeed, encode_control,
@@ -65,6 +65,8 @@ pub struct Record {
     /// Signals sent to a process that was reaped.
     pub after_reap: AtomicU32,
     pub blocking: Mutex<Vec<(String, String)>>,
+    /// What hellos said of a resting guest, in their order.
+    pub resting: Mutex<Vec<String>>,
 }
 
 /// The scripted guest.
@@ -77,6 +79,8 @@ pub struct FakePlatform {
     pub write_backs_go: parking_lot::Condvar,
     /// The sandbox's environment.
     pub environment: Mutex<Vec<(String, String)>>,
+    /// Whether the guest takes what a hello says of its rest.
+    pub rests: AtomicBool,
     next_pid: AtomicU32,
 }
 
@@ -89,6 +93,7 @@ impl FakePlatform {
             write_backs_hang: Mutex::new(false),
             write_backs_go: parking_lot::Condvar::new(),
             environment: Mutex::default(),
+            rests: AtomicBool::new(true),
             next_pid: AtomicU32::new(100),
         }
     }
@@ -246,6 +251,19 @@ impl GuestPlatform for FakePlatform {
             return Err(agentrun_agent_core::internal("the clock cannot be set"));
         }
         self.record.seeds.lock().push(plan.clone());
+        Ok(())
+    }
+
+    fn trim_free_lists_every(&self, secs: u32) {
+        self.record.resting.lock().push(format!("lists {secs}"));
+    }
+
+    fn reclaim_idle_caches(&self, when: IdleReclaim) -> Result<(), AgentError> {
+        if when.after_secs != 0 && !self.rests.load(Ordering::Acquire) {
+            return Err(agentrun_agent_core::unsupported("no caches"));
+        }
+        let mut resting = self.record.resting.lock();
+        resting.push(format!("caches {}", when.after_secs));
         Ok(())
     }
 
@@ -515,6 +533,8 @@ impl Client {
                 wire: GuestWireVersion::CURRENT,
                 restore: None,
                 reclaim_min_age_ms: None,
+                trim_free_lists_secs: None,
+                idle_reclaim: None,
             })
             .await;
         match ready {
@@ -535,6 +555,8 @@ impl Client {
                 wall_clock_unix_nanos: clock,
             }),
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         })
         .await
     }

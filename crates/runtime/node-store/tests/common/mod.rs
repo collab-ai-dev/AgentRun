@@ -98,6 +98,8 @@ pub fn record() -> SandboxRecord {
         archive_after_secs: None,
         replica_period_secs: None,
         diagnostics: None,
+        early_kill: None,
+        idle_reclaim: None,
         network: Section::new(serde_json::json!({"slot": 7, "slot_generation": 1})),
         mounts: None,
         toolkits: None,

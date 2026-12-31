@@ -98,6 +98,13 @@ fn the_node_file_s_mark_range_is_the_node_s_admission_marks() {
 fn a_cold_boot_takes_its_class_age_and_the_nodes_kernel_features() {
     let mut configuration = NodeConfiguration::default();
     configuration.classes.best_effort.reclaim_min_age_ms = 4_000;
+    let set = {
+        let mut configuration = configuration.clone();
+        configuration.machine.page_reporting_order = Some(4);
+        EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap()
+    };
+    let line = set.boot_line(SandboxClass::BestEffort);
+    assert_eq!(line.page_reporting, PageReporting::Fixed(4));
     configuration
         .vmm
         .firecracker
@@ -110,6 +117,7 @@ fn a_cold_boot_takes_its_class_age_and_the_nodes_kernel_features() {
         BootLine {
             reclaim_min_age_ms: 30_000,
             kernel_features: KernelFeatures::default(),
+            page_reporting: PageReporting::BySize(None),
             network: None,
         }
     );
@@ -128,17 +136,17 @@ fn a_cold_boot_takes_its_class_age_and_the_nodes_kernel_features() {
 }
 
 #[test]
-fn only_a_restored_best_effort_guest_is_told_its_age() {
+fn a_restored_guest_is_told_its_class_s_age_and_every_guest_how_often_it_looks() {
     let configuration = NodeConfiguration::default();
     let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
-    assert_eq!(
-        settings.restored_reclaim_age(SandboxClass::BestEffort),
-        Some(5_000)
-    );
-    assert_eq!(
-        settings.restored_reclaim_age(SandboxClass::LatencySensitive),
-        None
-    );
+    let age = |class| settings.restored_reclaim_age(class);
+    assert_eq!(age(SandboxClass::BestEffort), 5_000);
+    assert_eq!(age(SandboxClass::LatencySensitive), 30_000);
+    assert_eq!(settings.trim_free_lists_secs, 10);
+    let mut configuration = NodeConfiguration::default();
+    configuration.machine.trim_free_lists_secs = 0;
+    let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
+    assert_eq!(settings.trim_free_lists_secs, 0);
 }
 
 #[test]

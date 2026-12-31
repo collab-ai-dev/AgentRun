@@ -41,8 +41,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::subsystems::{
-    CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint, LaidOutRestore,
-    ResolvedTemplate, RestoreHello, RestoreMemory, StartAssembly, TemplateHooks,
+    CancelFlag, GuestAgent, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint,
+    LaidOutRestore, ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
 };
 use crate::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, ManualClock, Mutation,
@@ -1867,7 +1867,13 @@ pub struct Script {
     /// Every seed a restore's guest took.
     pub seeds: Vec<(SandboxId, String)>,
     /// The reclaim age each restore's hello carried.
-    pub reclaim_ages: Vec<(SandboxId, Option<u64>)>,
+    pub reclaim_ages: Vec<(SandboxId, u64)>,
+    /// What the hello of each start, and of each ask of an adopted guest, said of a guest's rest.
+    pub settings: Vec<(SandboxId, crate::GuestSettings)>,
+    /// What running guests were told of it on a connection of its own.
+    pub told: Vec<(SandboxId, crate::GuestSettings)>,
+    /// The guests' kernels cannot give back what a hello asks.
+    pub refuses_settings: bool,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
     /// Every live mount a guest mounted: the sandbox and the mount's gateway port.
@@ -2337,11 +2343,12 @@ impl GuestAgent for FakeGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         _expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
+        let restore = hello.restore;
         if restore.is_none() {
             let booted = (target.sandbox_id, fake_epoch(target));
             self.script.lock().booted.insert(booted);
@@ -2357,6 +2364,8 @@ impl GuestAgent for FakeGuest {
                 });
             }
             if self.host.answers(target.backend_id) {
+                let said = (target.sandbox_id, hello.settings);
+                self.script.lock().settings.push(said);
                 if let Some(restore) = restore {
                     let mut script = self.script.lock();
                     script
@@ -3111,6 +3120,22 @@ impl GuestAgent for FakeGuest {
             .lock()
             .guards
             .push((target.sandbox_id, early_kill));
+        Ok(())
+    }
+
+    fn tell_settings(
+        &self,
+        target: &GuestTarget,
+        settings: crate::GuestSettings,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        if script.refuses_settings {
+            return Err(GuestError::Unsupported {
+                reason: "the kernel reclaims from no cgroup".to_owned(),
+            });
+        }
+        script.told.push((target.sandbox_id, settings));
         Ok(())
     }
 

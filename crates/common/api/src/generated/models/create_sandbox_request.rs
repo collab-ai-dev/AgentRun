@@ -51,6 +51,8 @@ pub struct CreateSandboxRequest {
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
     #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
     pub memory_guard: Option<models::SandboxMemoryGuardRequest>,
+    #[serde(rename = "idle_reclaim", skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<models::SandboxIdleReclaimRequest>,
     #[serde(rename = "source_policy", skip_serializing_if = "Option::is_none")]
     pub source_policy: Option<models::SourcePolicy>,
 }
@@ -76,6 +78,7 @@ impl std::fmt::Debug for CreateSandboxRequest {
             .field("disk_versions", &self.disk_versions)
             .field("diagnostics", &self.diagnostics)
             .field("memory_guard", &self.memory_guard)
+            .field("idle_reclaim", &self.idle_reclaim)
             .field("source_policy", &self.source_policy)
             .finish()
     }
@@ -103,6 +106,7 @@ impl CreateSandboxRequest {
             disk_versions: None,
             diagnostics: None,
             memory_guard: None,
+            idle_reclaim: None,
             source_policy: None,
         }
     }

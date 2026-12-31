@@ -1073,19 +1073,28 @@ def guest_wire_vectors():
             "request": {"operation": "reclaim_guest", "payload": {"generation": 1, "steps": ["stop_reclaim"], "step_budget_ms": 5000}}}
     back = {"op": "request", "request_id": 3, "idempotency_key": "op-2:write-back",
             "request": {"operation": "write_back_block", "payload": {"name": "data"}}}
+    off = {"after_secs": 0, "min_growth_mib": 32, "max_cpu_millicores": 50}
+    asked = {"after_secs": 120, "min_growth_mib": 32, "max_cpu_millicores": 50}
+    rests = dict(seed, wire="1.7", reclaim_min_age_ms=5000, trim_free_lists_secs=10, idle_reclaim=off)
+    told = {"op": "hello", "wire": "1.7", "idle_reclaim": asked}
     root = {"op": "request", "request_id": 4, "idempotency_key": "op-3:write-back", "request": {"operation": "write_back_block", "payload": {}}}
     valid = []
     for name, d, f in (("hello", "host", hello), ("hello with a restore seed", "host", seed), ("hello_ack", "guest", ack),
                        ("probe request", "host", ping), ("alive response", "guest", alive), ("a refusal at admission", "guest", err),
                        ("keepalive", "host", keep), ("a startup build's reclaim stop (wire 1.3)", "host", shed),
                        ("the write-back of the data disk (wire 1.5)", "host", back),
-                       ("the write-back of the root (wire 1.6)", "host", root)):
+                       ("the write-back of the root (wire 1.6)", "host", root),
+                       ("the hello of a restore that says both settings of a resting guest (wire 1.7)", "host", rests),
+                       ("the hello of a take of stock that asks for its caches back (wire 1.7)", "host", told)):
         valid.append({"name": name, "direction": d, "bytes_hex": guest_frame_bytes(f).hex(), "expect": {"frame": f}})
     bad_key = dict(ping, idempotency_key="k" * 129)
     invalid = [
         {"name": "an unknown op", "direction": "host", "bytes_hex": guest_frame_bytes({"op": "reboot"}).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "an idempotency key of 129 bytes", "direction": "host", "bytes_hex": guest_frame_bytes(bad_key).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "hello with no wire", "direction": "host", "bytes_hex": guest_frame_bytes({"op": "hello"}).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an idle reclaim with no growth", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, idle_reclaim=dict(asked, min_growth_mib=0))).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "a look at the free lists past an hour", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, trim_free_lists_secs=3601)).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an unknown field in a hello", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, extra=1)).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "an unknown field", "direction": "guest", "bytes_hex": guest_frame_bytes(dict(alive, extra=1)).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "a zero length", "direction": "host", "bytes_hex": "00000000", "expect": {"refused": "frame_length"}},
         {"name": "a length over 1 MiB", "direction": "host", "bytes_hex": "00100001" + "0a", "expect": {"refused": "frame_length"}},

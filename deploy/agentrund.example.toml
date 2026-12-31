@@ -143,6 +143,16 @@ max_vcpus = 16
 min_mem_mib = 128
 max_mem_mib = 32768
 balloon_free_page_reporting = true
+# The free blocks that every guest reports, as a power of two of 4 KiB pages (1 to 10). Unset, each
+# guest reports the finest that its size and the host's `vm.max_map_count` allow, 16 to 256 KiB.
+# page_reporting_order = 6
+# Leaves the host's huge pages whole in memory that guests give back: quicker to fill again, but the
+# host holds it until it runs short. It matters only where the host's transparent huge pages are
+# `always`.
+# given_back_huge_pages = false
+# How often, in seconds, a guest at rest gives back what its kernel keeps on each CPU's list of free
+# pages, which reach over 100 MiB in a busy guest of two CPUs; 0 is never.
+# trim_free_lists_secs = 10
 
 # The diagnostics store: how long a record is kept, its most MiB (held to a quarter of
 # `capacity.disk.node_reserve_mib`), and the samples and events kept for each sandbox.

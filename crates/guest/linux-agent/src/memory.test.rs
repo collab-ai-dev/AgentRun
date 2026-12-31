@@ -74,6 +74,7 @@ fn resize_dirs(sentry: bool, damon: bool) -> (tempfile::TempDir, Resize) {
         workload: Some(root.join("user")),
         shm: None,
         damon: root.join("damon"),
+        reclaim: std::sync::Arc::default(),
         sentry,
     };
     (dir, resize)

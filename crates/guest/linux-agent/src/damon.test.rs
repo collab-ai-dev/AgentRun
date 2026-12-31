@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use super::*;
 
@@ -111,11 +110,7 @@ struct Paced {
 fn paced(fake: Fake, age: Option<u64>) -> Paced {
     let fake = Arc::new(fake);
     fake.set("/proc/iomem", IOMEM);
-    let hold = Arc::new(ReclaimHold {
-        held: Arc::new(AtomicBool::new(false)),
-        floor: AtomicU64::new(0),
-        module: AtomicBool::new(false),
-    });
+    let hold = Arc::new(ReclaimHold::default());
     let age = Arc::new(Mutex::new(age));
     let pacer = Pacer::new(
         Arc::clone(&fake) as Arc<dyn ReclaimSystem>,
@@ -170,6 +165,16 @@ fn the_context_pages_out_old_file_pages_over_the_joined_ram_ranges() {
     assert_eq!(fake.get(scheme.join("action")).unwrap(), "pageout");
     // 30 s is 300 aggregation intervals.
     assert_eq!(fake.get(AGE).unwrap(), "300");
+    // Every size of a region: a scheme that states none matches nothing.
+    let pattern = scheme.join("access_pattern");
+    assert_eq!(fake.get(pattern.join("sz/min")).unwrap(), "4096");
+    assert_eq!(
+        fake.get(pattern.join("sz/max")).unwrap(),
+        "18446744073709551615"
+    );
+    let weights = ["sz_permil", "nr_accesses_permil", "age_permil"]
+        .map(|name| fake.get(scheme.join("quotas/weights").join(name)).unwrap());
+    assert_eq!(weights, ["0", "0", "1"]);
     assert_eq!(fake.get(scheme.join("quotas/ms")).unwrap(), "20");
     assert_eq!(fake.get(scheme.join("quotas/bytes")).unwrap(), "1073741824");
     assert_eq!(fake.get(scheme.join("watermarks/low")).unwrap(), "200");
@@ -193,8 +198,23 @@ fn a_kernel_without_damon_or_a_boot_without_an_age_runs_no_context() {
 }
 
 #[test]
-fn a_reclaim_that_gives_back_little_stops_after_its_age_and_two_quiet_looks() {
-    // A 30 s age: the stop comes at the third look at the soonest.
+fn a_context_the_kernel_refuses_in_the_middle_leaves_none_behind() {
+    let run = paced(with_damon(), Some(30_000));
+    run.fake.refuse.lock().push("anon");
+    assert!(!run.pacer.start());
+    assert_eq!(run.fake.get("/damon/kdamonds/nr_kdamonds").unwrap(), "0");
+    assert!(run.fake.written(STATE).is_empty());
+}
+
+#[test]
+fn an_age_below_one_interval_is_one_interval() {
+    // An age of none would match the pages in use.
+    assert_eq!([0, 99, 100, 250].map(age_intervals), [1, 1, 1, 2]);
+}
+
+#[test]
+fn a_reclaim_that_gives_back_little_stops_after_two_ages_and_two_quiet_looks() {
+    // A 30 s age: the stop comes at the fourth look at the soonest.
     let run = paced(with_damon(), Some(30_000));
     assert!(run.pacer.start());
     let fake = &run.fake;
@@ -219,9 +239,9 @@ fn a_reclaim_that_gives_back_little_stops_after_its_age_and_two_quiet_looks() {
 }
 
 #[test]
-fn a_quiet_reclaim_runs_at_least_its_age_and_two_looks() {
-    // A 120 s age: two quiet looks are not enough before six looks.
-    let run = paced(with_damon(), Some(120_000));
+fn a_quiet_reclaim_runs_at_least_two_ages_and_two_looks() {
+    // A 60 s age: two quiet looks are not enough before six looks.
+    let run = paced(with_damon(), Some(60_000));
     assert!(run.pacer.start());
     let fake = &run.fake;
     fake.file_pages(200 * MIB);
@@ -231,6 +251,21 @@ fn a_quiet_reclaim_runs_at_least_its_age_and_two_looks() {
         let state = fake.get(STATE).unwrap();
         assert_eq!(state == "off", look == 6, "look {look}");
     }
+}
+
+/// The agent's own pages turn cold between two looks, go, and are read again.
+#[test]
+fn a_reclaim_that_takes_the_same_few_pages_again_and_again_stops() {
+    let run = paced(with_damon(), Some(5_000));
+    assert!(run.pacer.start());
+    let fake = &run.fake;
+    fake.file_pages(4 * MIB);
+    for look in 1..=3 {
+        fake.set(APPLIED, &(look * 11 * MIB).to_string());
+        run.pacer.look();
+    }
+    assert_eq!(fake.get(STATE).unwrap(), "off");
+    assert_eq!(run.hold.floor.load(Ordering::Relaxed), 4 * MIB);
 }
 
 #[test]
@@ -318,9 +353,14 @@ fn the_module_is_paced_where_it_is_enabled_and_no_context_runs() {
         run.pacer.look();
     }
     assert_eq!(fake.get("/module/enabled").unwrap(), "N");
-    fake.file_pages(117 * MIB);
-    run.pacer.look();
-    assert_eq!(fake.get("/module/enabled").unwrap(), "Y");
+    // A capture that comes now finds nothing to stop, and holds what the pacer stopped.
+    assert!(run.hold.module.load(Ordering::Relaxed));
+    // This kernel runs no context, and the module never starts a second time.
+    for _ in 0..2 {
+        fake.file_pages(117 * MIB);
+        run.pacer.look();
+        assert_eq!(fake.get("/module/enabled").unwrap(), "N");
+    }
 }
 
 #[test]
@@ -340,6 +380,8 @@ fn stopped_module() -> Paced {
     let fake = with_damon();
     fake.set("/module/enabled", "N\n");
     fake.set("/module/min_age", "30000000\n");
+    fake.set("/module/monitor_region_start", "1048576\n");
+    fake.set("/module/monitor_region_end", "3221225472\n");
     let run = paced(fake, None);
     run.hold.module.store(true, Ordering::Relaxed);
     run.hold.floor.store(100 * MIB, Ordering::Relaxed);
@@ -348,15 +390,43 @@ fn stopped_module() -> Paced {
 }
 
 #[test]
-fn a_module_a_capture_stopped_is_paced_and_starts_again_above_its_floor() {
+fn a_context_takes_the_place_of_a_module_a_capture_stopped_above_its_floor() {
     let run = stopped_module();
     let fake = &run.fake;
     fake.file_pages(110 * MIB);
     run.pacer.look();
-    assert_eq!(fake.get("/module/enabled").unwrap(), "N\n");
+    assert!(fake.written(STATE).is_empty());
     fake.file_pages(116 * MIB);
     run.pacer.look();
-    assert_eq!(fake.get("/module/enabled").unwrap(), "Y");
+    assert_eq!(fake.get(STATE).unwrap(), "on");
+    // The module's one range and its age; the module itself stays off for good.
+    let regions = Path::new("/damon/kdamonds/0/contexts/0/targets/0/regions");
+    assert_eq!(fake.get(regions.join("nr_regions")).unwrap(), "1");
+    assert_eq!(fake.get(regions.join("0/start")).unwrap(), "1048576");
+    assert_eq!(fake.get(regions.join("0/end")).unwrap(), "3221225472");
+    assert_eq!(fake.get(AGE).unwrap(), "300");
+    assert!(fake.written("/module/enabled").is_empty());
+    // From here on it is the context that stops, and that a seed's age goes to.
+    *run.age.lock() = Some(5_000);
+    for _ in 0..4 {
+        fake.set(APPLIED, "0");
+        run.pacer.look();
+    }
+    assert_eq!(fake.get(AGE).unwrap(), "50");
+    assert_eq!(fake.get(STATE).unwrap(), "off");
+    assert!(fake.written("/module/enabled").is_empty());
+}
+
+#[test]
+fn a_module_of_no_range_gives_its_place_to_a_context_over_the_guest_s_memory() {
+    let run = stopped_module();
+    run.fake.set("/module/monitor_region_start", "0\n");
+    run.fake.set("/module/monitor_region_end", "0\n");
+    run.fake.file_pages(116 * MIB);
+    run.pacer.look();
+    let regions = Path::new("/damon/kdamonds/0/contexts/0/targets/0/regions");
+    assert_eq!(run.fake.get(regions.join("0/start")).unwrap(), "4096");
+    assert_eq!(run.fake.get(STATE).unwrap(), "on");
 }
 
 #[test]
@@ -366,6 +436,7 @@ fn a_module_a_capture_stopped_stays_stopped_while_the_stop_holds_it() {
     run.fake.file_pages(500 * MIB);
     run.pacer.look();
     assert_eq!(run.fake.get("/module/enabled").unwrap(), "N\n");
+    assert!(run.fake.written(STATE).is_empty());
 }
 
 #[test]

@@ -44,21 +44,32 @@ start where it cannot. An agent whose kernel has no pidfd refuses to start.
 `/sys/kernel/mm/damon/admin`: page out file pages untouched for that age, anonymous pages left alone, over every
 `System RAM` range of `/proc/iomem`, at any depth of the map (ranges at most 1 GiB apart taken as one), with the node's quotas and watermarks
 and the reclaim module's own intervals (sample 5 ms, aggregate 100 ms, update 1 s; 50 ms / 1 s and 200 ms / 4 s stored
-4 to 6 % fewer pages and were judged no help). A kernel without DAMON sysfs runs no reclaim, and the agent starts. Then
+4 to 6 % fewer pages and were judged no help). The scheme states every bound of its pattern: a new scheme's bounds are 0,
+and one that names no region size matches no region. The quota's weights are 0 for size, 0 for accesses and 1 for age, so
+a pass that has more than its quota takes the longest untouched first. A write the kernel refuses leaves no context: half
+of one would read as a stopped one, and may lack the filter for anonymous pages. A kernel without DAMON sysfs runs no
+reclaim, and the agent starts. Then
 start the **reclaim pacer**. It takes whichever reclaim runs: this context where one runs, otherwise the kernel's
-reclaim module where it is enabled or where a `stop_reclaim` of this agent stopped it (a capture may stop the module
-before the pacer's first look, and the restored guest's pacer has then never seen it run: the stop's mark travels in
-the snapshot beside the floor). A module the agent never saw run and never stopped is left as the kernel's command
-line set it. It looks every 30 s on the blocking pool, off every request's path. A running
-reclaim stops once it has run for at least its minimum age plus two looks, and two looks in a row each gave back
-less than 8 MiB (the context's reclaimed bytes, or the scheme's applied bytes after a stats update). A stopped
+reclaim module where it is enabled, or where the pacer or a `stop_reclaim` of this agent stopped it (a capture may stop
+the module before the pacer's first look, and the restored guest's pacer has then never seen it run: the stop's mark
+travels in the snapshot beside the floor). A module the agent never saw run and never stopped is left as the kernel's
+command line set it. It looks every 30 s on the blocking pool, off every request's path. A look is **quiet** where the
+reclaim gave back less than 8 MiB since the last one (the context's applied bytes after a stats update, or the module's
+reclaimed bytes), or where the guest holds less than 16 MiB of file pages: what goes and comes back then is the agent's
+own program. A running reclaim stops after two quiet looks in a row, once it ran for at least twice its minimum age plus
+two looks: the first pass over a page only marks it, and the one an age later takes it. A stopped
 reclaim keeps its **floor**, the lowest `Active(file) + Inactive(file)` of `/proc/meminfo` seen since the stop, and
-starts again when file pages reach 16 MiB above the floor, unless a `stop_reclaim` holds it. A stop or start that
-fails changes nothing, and the next look tries again; the agent logs the first failure once. A stopped reclaim keeps
+starts again when file pages reach 16 MiB above the floor, unless a `stop_reclaim` holds it. **A module never starts a
+second time**: the kernel keeps its scheme, and with it the place where its quota ended the last pass; the run after it
+waits for a target that is gone, reads as enabled and takes nothing until the guest boots again, and a snapshot carries
+that to every restored guest. A context starts in its place, over the module's range (the guest's memory where that is
+empty) with the module's age, and the pacer goes on with the context. A stop or start that
+fails changes nothing, and the next look tries again; the agent logs the first failure once. A stopped context keeps
 its configuration: an age or a range given to it meanwhile is written and takes effect at its start. A restore
 seed's age goes to the reclaim the pacer takes: the context's scheme, committed while it runs, or the module's
 `min_age`, committed with `commit_inputs` while it runs; a seed's age starts a context only where no reclaim was
-taken. The pacer's
+taken. A look, a `stop_reclaim` and the ranges of a guest that grows wait for each other: each writes many files of one
+context, and a look that saw no hold must not start a reclaim between a capture's stop and its cut. The pacer's
 state lives in guest memory, so a snapshot carries it to every restored guest. Measured (M-55): the third idle pause's memory layer 41.0 to 31.0 MiB and 21.7 to
 11.7 MiB; a stop costs 0.6 to 1.1 ms, a start 51 to 63 us.
 
@@ -110,7 +121,8 @@ does not consume the status. **A leader stays a zombie until its output drains**
 process.
 
 3. An idle agent runs no timer except the reclaim pacer's look every 30 s (in every Linux guest, even one with no reclaim),
-each connection's keepalive and the checks of supervised executions.
+the looks at [what a resting guest gives back](#a-resting-guest), each connection's keepalive and the checks of supervised
+executions.
 
 | Cap (design goals, not measured) | Default |
 |---|---|
@@ -337,6 +349,48 @@ leader `oom_killed` and counts as an OOM kill of the cgroup's scope with its res
 
 The thresholds are design goals, not compared with others; the behavior was measured: at about 660,000 file pages a second of churn
 the guard ended `dd` 4 s after the churn began (M-103).
+
+## A resting guest
+
+A guest is alone with its memory, so what its kernel keeps for speed stays until the guest itself lets it go. The agent gives
+two such stocks back, on the blocking pool, as the start's `Hello` told it
+([contracts/guest-wire.md](../contracts/guest-wire.md#what-a-resting-guest-gives-back)); an agent that was told nothing
+since its guest booted runs neither.
+
+**The CPUs' free lists**, in every Linux guest, every `machine.trim_free_lists_secs` (10; 0 is never). The kernel keeps
+what a CPU frees on a list of that CPU, which free page reporting does not see: over 100 MiB in a busy guest of two CPUs,
+and the kernel stops shrinking the list of an idle CPU after some seconds. Where the guest used less than half of one CPU
+since the last look, its lists hold at least 4 MiB for each CPU and `/proc/sys/vm/percpu_pagelist_high_fraction` reads 0
+(any other value is somebody's own floor, and theirs), the agent writes 1,000,000 there, which lowers the floor to the
+kernel's least, and writes `/proc/sys/vm/stat_refresh` eight times a round, at most four rounds, each write taking an
+eighth of every list (at most 8 MiB of it), until less than 2 MiB is left for each CPU or a round takes nothing. Then it
+writes 0 back, whatever happened: a pipe and short-lived memory are up to two fifths slower under the low floor. The
+agent logs the first failure once.
+
+**The caches of the workload**, only in the guest of a sandbox that asks for it (`idle_reclaim` of the create,
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)). A command that walks many files leaves their names and
+inodes in the kernel, which DAMON never takes, and the pages of what it read. The next such command reads them again,
+so nobody is given this unasked. The agent reads the workload's cgroup every 10 s, or every `after_secs` where that is
+less:
+
+1. The first look after the guest was told keeps what the caches hold as their **floor**: `slab_reclaimable`, and
+`active_file` with `inactive_file`, of `memory.stat`. Most of what a restored guest holds then is shared with every guest of its
+template. A later look lowers the floor to what it finds, never raises it.
+
+2. A workload that used more than `max_cpu_millicores` (50) since the last look works, and its rest begins anew.
+
+3. Once it rested for `after_secs` and the caches hold at least `min_growth_mib` (32) above the floor, the agent writes `2` to
+`drop_caches`, then `16777216 swappiness=0` to the cgroup's `memory.reclaim`, again and again, until the file pages are within
+16 MiB of the floor, the kernel gives no more, the guest is told something else, or others in the guest used more CPU
+than 10 ms and half of the time the reclaim took. Names do not go through `memory.reclaim`: the kernel does not count freed slab
+as reclaimed from a cgroup, and would go over its lists again and again. The processes' own memory is not touched.
+
+4. What the caches hold then is the new floor, also after a failure: a kernel that refuses is not asked again at every look. The
+agent logs the first failure once.
+
+What both looks compare with lies in guest memory, and their clocks stand still in a snapshot, so the first look after a
+restore compares like with like. A kernel with no `memory.reclaim` takes no `idle_reclaim` but "never": the hello is refused, and
+the start with it.
 
 ## Diagnostics
 

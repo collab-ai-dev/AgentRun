@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agentrun_agent_state::AgentBounds;
 use agentrun_guest_wire::operations::{
-    AgentRequest, GuestFrame, HostFrame, RequestFrame, RootfsTransport,
+    AgentRequest, GuestFrame, HostFrame, IdleReclaim, RequestFrame, RestoreSeed, RootfsTransport,
 };
 use agentrun_guest_wire::{AgentErrorCode, GuestWireVersion, Hello, IdempotencyKey, Keepalive};
 use serde_json::json;
@@ -27,6 +27,8 @@ async fn a_hello_is_answered_with_hello_ack_and_ready() {
             wire: GuestWireVersion { major: 1, minor: 2 },
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         })
         .await;
     assert_eq!(ack.wire, GuestWireVersion::CURRENT);
@@ -52,6 +54,8 @@ async fn a_host_of_another_major_hears_unsupported_and_the_agent_closes() {
             wire: GuestWireVersion { major: 2, minor: 0 },
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         })
         .await;
     assert_eq!(ack.wire, GuestWireVersion::CURRENT);
@@ -86,6 +90,8 @@ async fn a_second_hello_answers_conflict() {
             wire: GuestWireVersion::CURRENT,
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         }))
         .await;
     match client.next().await {
@@ -144,6 +150,59 @@ async fn a_guest_that_cannot_take_its_seed_answers_an_error_in_place_of_ready() 
     let mut client = Client::connect(&agent);
     let (_, then) = client.seeded_hello("not-a-machine-id", 1).await;
     assert!(matches!(then, Some(GuestFrame::Error(_))));
+}
+
+/// A boot and a take of stock carry no seed, and are told what a restore is told. Every other
+/// connection says a hello that names neither setting, and changes nothing.
+#[tokio::test]
+async fn what_a_hello_says_of_a_resting_guest_is_taken_with_a_seed_and_without() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let ask = IdleReclaim {
+        after_secs: 60,
+        ..IdleReclaim::OFF
+    };
+    let seed = RestoreSeed {
+        machine_id: MACHINE.to_owned(),
+        wall_clock_unix_nanos: 1,
+    };
+    for (hello, taken) in [
+        (
+            Hello::restore(seed, None).resting(Some(10), Some(IdleReclaim::OFF)),
+            vec!["lists 10", "caches 0"],
+        ),
+        (Hello::fresh().resting(None, Some(ask)), vec!["caches 60"]),
+        (Hello::fresh().resting(Some(0), None), vec!["lists 0"]),
+        (Hello::fresh(), vec![]),
+    ] {
+        let (_, ready) = Client::connect(&agent).hello_with(hello).await;
+        assert!(matches!(ready, Some(GuestFrame::Ready(_))), "{ready:?}");
+        assert_eq!(std::mem::take(&mut *record.resting.lock()), taken);
+    }
+    assert_eq!(record.seeds.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn what_a_guest_cannot_do_at_rest_is_an_answer_and_never_is_no_ask() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    agent.platform().rests.store(false, Ordering::Release);
+    let ask = IdleReclaim {
+        after_secs: 60,
+        ..IdleReclaim::OFF
+    };
+    let mut client = Client::connect(&agent);
+    let (ack, then) = client
+        .hello_with(Hello::fresh().resting(None, Some(ask)))
+        .await;
+    assert_eq!(ack.wire, GuestWireVersion::CURRENT);
+    let Some(GuestFrame::Error(error)) = then else {
+        panic!("no error: {then:?}");
+    };
+    assert_eq!(error.error.code, AgentErrorCode::Unsupported);
+    assert_eq!(client.next().await, None);
+    let (_, ready) = Client::connect(&agent)
+        .hello_with(Hello::fresh().resting(None, Some(IdleReclaim::OFF)))
+        .await;
+    assert!(matches!(ready, Some(GuestFrame::Ready(_))), "{ready:?}");
 }
 
 #[tokio::test]

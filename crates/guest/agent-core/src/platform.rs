@@ -9,7 +9,7 @@ use std::pin::Pin;
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, Confinement, FileStatRequest, FileStatResponse,
-    HookPoints, OutputStream, RootfsState, RunAs, TransferCommit,
+    HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, TransferCommit,
 };
 use agentrun_guest_wire::{AgentError, IdempotencyKey};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -230,6 +230,20 @@ pub trait GuestPlatform: Send + Sync + 'static {
 
     /// Takes a restore seed: system calls that wait on no device, made by the reader itself.
     fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError>;
+
+    /// Has the resting guest give back what its CPUs' free lists hold every `secs` seconds; 0 is
+    /// never. The node says it to every guest and no sandbox asks for it, so a guest that keeps no
+    /// such lists has nothing to do and starts as well. The reader calls it, so it waits for nothing.
+    fn trim_free_lists_every(&self, _secs: u32) {}
+
+    /// Says when the resting guest gives back what its kernel caches; `after_secs` 0 is never.
+    /// The reader calls it, so it waits for nothing.
+    fn reclaim_idle_caches(&self, when: IdleReclaim) -> Result<(), AgentError> {
+        if when.after_secs == 0 {
+            return Ok(());
+        }
+        Err(unsupported("this guest gives back no caches"))
+    }
 
     /// Starts a process.
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>>;

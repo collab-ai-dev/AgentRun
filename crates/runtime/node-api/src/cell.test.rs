@@ -178,6 +178,8 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
         created_at: 5,
         expires_at: 9,
         diagnostics: Some(internal::SandboxDiagnosticsRequest::new(true)),
+        memory_guard: Some(internal::SandboxMemoryGuardRequest { early_kill: false }),
+        idle_reclaim: Some(internal::SandboxIdleReclaimRequest::new(60)),
         envd: Some(internal::SandboxSdkDaemon {
             user: Some("user".into()),
             cwd: None,
@@ -195,6 +197,9 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
         spec.diagnostics,
         Some(internal::SandboxDiagnosticsRequest::new(true))
     );
+    // Its guest is guarded and rests as it did.
+    assert_eq!(spec.memory_guard, record.memory_guard);
+    assert_eq!(spec.idle_reclaim, record.idle_reclaim);
 }
 
 #[test]

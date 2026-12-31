@@ -206,7 +206,7 @@ the claim, and a best-effort VM's at its claim; until then the leaf holds `cpu.w
 runs before guests that already answered; the OOM score on the claimed
 process, on the create's path, only where it differs from the one its stock's build gave it (500), since each write takes one lock
 of the whole kernel; the reclaim age on a cold boot's
-command line, or in a restored best-effort guest's hello. A best-effort VMM raises the run-queue wait
+command line, and in the hello of every restored guest. A best-effort VMM raises the run-queue wait
 of processes outside the node's tree on a kernel that preempts lazily, so the control process warns at
 start of such a kernel, names `preempt=full` as the repair, and exports the mode (`host_preemption{mode}`); `scripts/doctor.sh`
 says the same. It refuses nothing: the cost is latency. The priority and the limits are outside a checkpoint's compatibility: a restore

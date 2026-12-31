@@ -285,6 +285,7 @@ fn a_start_carries_its_environment_guard_and_archive_timer_beside_the_create() {
         &workload(|w| {
             w["env"] = json!({"A": "1", "B": ""});
             w["memory_guard"] = json!({"early_kill": false});
+            w["idle_reclaim"] = json!({"after_secs": 60, "max_cpu_millicores": 20});
             w["diagnostics"] = json!({"enabled": false});
             w["archive_target"] = json!("object_storage");
             w["archive_after_secs"] = json!(300);
@@ -298,6 +299,8 @@ fn a_start_carries_its_environment_guard_and_archive_timer_beside_the_create() {
     let options = start.options;
     assert_eq!(options.environment.len(), 2);
     assert_eq!(options.early_kill, Some(false));
+    let idle = agentrun_domain::IdleReclaimAsk::checked(60, None, Some(20)).unwrap();
+    assert_eq!(options.idle_reclaim, idle);
     assert_eq!(options.archive_target.as_deref(), Some("object_storage"));
     assert_eq!(options.archive_after_secs, Some(300));
     assert!(!options.restart_application);

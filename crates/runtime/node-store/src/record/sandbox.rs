@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use agentrun_domain::{BootShape, MemResize, SandboxClass, SandboxLimits, Size};
+use agentrun_domain::{BootShape, IdleReclaimAsk, MemResize, SandboxClass, SandboxLimits, Size};
 use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, RosterSequence,
     SandboxId, SemanticDigest, Tenancy, TenantId,
@@ -171,6 +171,12 @@ pub struct SandboxRecord {
     /// The recording of the guest's diagnostics the create asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Section>,
+    /// Whether the guest's memory guard ends processes early, where the create said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_kill: Option<bool>,
+    /// When the guest gives back its caches while its workload rests; none is never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<IdleReclaimAsk>,
     /// The policy digest, slot, slot generation and admission mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Section>,

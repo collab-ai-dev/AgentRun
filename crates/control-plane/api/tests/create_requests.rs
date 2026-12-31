@@ -92,6 +92,12 @@ async fn a_create_nobody_can_serve_takes_no_quota_and_no_place() {
         boot(&json!({"diagnostics": {"enabled": true, "period_secs": 0}})),
         boot(&json!({"diagnostics": {"enabled": true, "top_n": 33}})),
         boot(&json!({"diagnostics": {"enabled": true, "watermark_percent": 101}})),
+        boot(&json!({"idle_reclaim": {}})),
+        boot(&json!({"idle_reclaim": {"after_secs": 86_401}})),
+        boot(&json!({"idle_reclaim": {"after_secs": 60, "min_growth_mib": 0}})),
+        boot(&json!({"idle_reclaim": {"after_secs": 60, "min_growth_mib": 1_048_577}})),
+        boot(&json!({"idle_reclaim": {"after_secs": 60, "max_cpu_millicores": 1_000_001}})),
+        boot(&json!({"idle_reclaim": {"after_secs": 60, "swappiness": 0}})),
     ];
     for body in refused {
         let reply = create(&cell, OTHER_TOKEN, body.clone()).await;
@@ -283,6 +289,24 @@ async fn a_recording_is_the_one_asked_for() {
     assert!(create(json!({})).await.is_null());
     let asked = json!({"enabled": true, "period_secs": 5, "top_n": 10, "watermark_percent": 80});
     assert_eq!(create(json!({"diagnostics": asked.clone()})).await, asked);
+}
+
+#[tokio::test]
+async fn a_reclaim_of_idle_caches_is_the_one_asked_for_with_its_figures_filled() {
+    let cell = Cell::new().await;
+    let create = async |more: Value| {
+        let reply = create(&cell, TENANT_TOKEN, boot(&more)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        asked(&cell).1["idle_reclaim"].clone()
+    };
+    assert!(create(json!({})).await.is_null());
+    let off = json!({"after_secs": 0, "min_growth_mib": 8});
+    assert!(create(json!({"idle_reclaim": off})).await.is_null());
+    let asked = create(json!({"idle_reclaim": {"after_secs": 120, "max_cpu_millicores": 20}}));
+    assert_eq!(
+        asked.await,
+        json!({"after_secs": 120, "min_growth_mib": 32, "max_cpu_millicores": 20})
+    );
 }
 
 /// A node's own template is known to the node alone: nothing about it is asked of the store, so a

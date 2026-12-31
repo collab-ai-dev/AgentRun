@@ -43,9 +43,12 @@ use crate::entry::capture::{CaptureFate, fate, prepare_staging};
 use crate::entry::environment::EnvironmentView;
 use crate::entry::pause::{PauseRun, Room, capture_failed, runs_on, seal_and_end, take_back};
 use crate::error::{EngineError, Result};
+use crate::guest_settings::{GuestSettings, RunStart};
 use crate::kp;
 use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
-use crate::subsystems::{CancelFlag, EnvironmentDelivery, GuestTarget, ResolvedTemplate};
+use crate::subsystems::{
+    CancelFlag, EnvironmentDelivery, GuestHello, GuestTarget, ResolvedTemplate,
+};
 
 /// The memory form of a checkpoint of the disks alone, as the row records it.
 pub(crate) const FILESYSTEM_ONLY: &str = "filesystem_only";
@@ -301,7 +304,7 @@ pub(crate) fn thaw<D: Driver + 'static>(
 }
 
 /// The VM's description: the driver's, else its owner manifest's.
-pub(super) fn vm_description<D: Driver + 'static>(
+pub(crate) fn vm_description<D: Driver + 'static>(
     core: &Core<D>,
     vm: &D::Vm,
 ) -> Result<VmDescription> {
@@ -550,6 +553,13 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
     .map_err(not_started)?;
     let saved = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
+    let settings = GuestSettings::of_start(
+        RunStart::Boot,
+        saved.spec(),
+        core.settings.trim_free_lists_secs,
+        row.record.idle_reclaim,
+    )
+    .map_err(not_started)?;
     // A filesystem's daemon serves one connection: one the paused run's device ended starts
     // again before the boot connects to it.
     if !saved.spec().filesystems.is_empty() {
@@ -692,9 +702,13 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
     let waiting = CancelFlag::new().or_exit(core.driver.when_ended(&live.vm));
     let expected =
         crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend);
+    let hello = GuestHello {
+        restore: None,
+        settings,
+    };
     if let Err(error) = core
         .guest
-        .wait_ready(&target, None, &expected, boot.deadline, &waiting)
+        .wait_ready(&target, hello, &expected, boot.deadline, &waiting)
     {
         let error = wait_failure(sandbox, error, &waiting);
         return Err(end_after_failure(core, boot.operation, live, error));
@@ -743,6 +757,14 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         }
         None => None,
     };
+    // A new agent guards as it does by default: the sandbox's own choice is told again.
+    if let Some(early_kill) = row.record.early_kill {
+        let bound = boot.deadline.saturating_duration_since(Instant::now());
+        if let Err(error) = core.guest.set_memory_guard(&target, early_kill, bound) {
+            let error = crate::restore::guest_failure(row.sandbox_id, error);
+            return Err(end_after_failure(core, boot.operation, live, error));
+        }
+    }
     if let Some(hooks) = record.hooks.as_ref()
         && let Err(error) =
             crate::entry::create::set_hooks(core, &target, boot.operation, hooks, boot.deadline)

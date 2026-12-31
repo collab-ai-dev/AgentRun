@@ -16,10 +16,11 @@ use agentrun_node_store::{NodeState, WriterUse};
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 
-use crate::engine::{Access, Engine, FenceReason, GateState, Phase};
+use crate::engine::{Access, Core, Engine, FenceReason, GateState, Phase};
+use crate::guest_settings::{GuestSettings, RunStart};
 use crate::metrics::METRICS;
 use crate::progress::RECOVERY;
-use crate::subsystems::{CancelFlag, GuestError, GuestTarget};
+use crate::subsystems::{CancelFlag, GuestError, GuestHello, GuestTarget};
 
 /// What the settling phase found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,15 +145,31 @@ impl<D: Driver + 'static> Engine<D> {
                 return;
             };
             let sandbox = target.sandbox_id;
+            // A guest whose VMM is gone answers nobody: its exit ends the ask, not the bound.
+            let exit = core
+                .live
+                .with(&sandbox, |live| core.driver.when_ended(&live.vm));
+            // The interval in force reaches a guest that ran on; what its sandbox asked it keeps.
+            let settings = core
+                .live
+                .with(&sandbox, |live| adopted_settings(core, &live.vm))
+                .unwrap_or_default();
+            let waiting = match exit {
+                Some(exit) => CancelFlag::new().or_exit(exit),
+                None => CancelFlag::new(),
+            };
             let answer = core
                 .guest
                 // The node gated this guest when it started it.
                 .wait_ready(
                     &target,
-                    None,
+                    GuestHello {
+                        restore: None,
+                        settings,
+                    },
                     &agentrun_guest_wire::ReadyExpectation::default(),
                     Instant::now() + core.settings.agent_probe_check_bound,
-                    &CancelFlag::new(),
+                    &waiting,
                 );
             let mut one = SettleReport::default();
             match answer {
@@ -230,6 +247,18 @@ impl<D: Driver + 'static> Engine<D> {
             .sandboxes_unfinished
             .set(gauge(GateState::Unfinished));
     }
+}
+
+/// What the settling pass says to a guest that ran on: the interval in force. Its idle caches
+/// stay as its sandbox asked, so nothing is said of them; a guest whose description does not
+/// read is told nothing.
+fn adopted_settings<D: Driver + 'static>(core: &Core<D>, vm: &D::Vm) -> GuestSettings {
+    let every = core.settings.trim_free_lists_secs;
+    crate::entry::disk_pause::vm_description(core, vm)
+        .and_then(|description| {
+            GuestSettings::of_start(RunStart::Boot, description.spec(), every, None)
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ mod error;
 mod exit;
 pub mod exits;
 pub mod jail;
+pub mod mappings;
 pub mod pool;
 pub mod pool_metrics;
 pub mod proofs;
@@ -64,6 +65,7 @@ pub use endpoint::{
 };
 pub use error::{DriverError, Result};
 pub use exit::{ExitSignal, ExitStatus, ExitWatch};
+pub use mappings::PageReporting;
 pub use slot_source::{PooledSlot, SlotSource, TakenSlot};
 pub use steps::{StartStep, StartSteps, StepLaps};
 pub use stop::{RESUME_TRIES, resume_after_stop};

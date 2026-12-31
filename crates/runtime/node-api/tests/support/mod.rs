@@ -39,8 +39,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use agentrun_node::subsystems::{
-    CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint, LaidOutRestore,
-    ResolvedTemplate, RestoreHello, RestoreMemory, StartAssembly, TemplateHooks,
+    CancelFlag, GuestAgent, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint,
+    LaidOutRestore, ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
 };
 use agentrun_node::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, NodeIdentity, StartSource,
@@ -801,6 +801,8 @@ pub struct Script {
     pub sizes: Vec<(SandboxId, u32, u64)>,
     /// Every seed a restore's guest took.
     pub seeds: Vec<(SandboxId, String)>,
+    /// What the hello of each start said of a guest's rest.
+    pub settings: Vec<(SandboxId, agentrun_node::GuestSettings)>,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
     /// Guests that do not answer when an environment is delivered.
@@ -822,7 +824,7 @@ impl GuestAgent for FakeGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         _expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
@@ -837,7 +839,9 @@ impl GuestAgent for FakeGuest {
                 });
             }
             if self.host.answers(target.backend_id) {
-                if let Some(restore) = restore {
+                let said = (target.sandbox_id, hello.settings);
+                self.script.lock().settings.push(said);
+                if let Some(restore) = hello.restore {
                     self.script
                         .lock()
                         .seeds

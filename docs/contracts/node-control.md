@@ -90,7 +90,7 @@ says: request objects refuse unknown fields, integers only, times in Unix millis
 | `remote_memory`, `rootfs` | arrays of enum | The memory backends and root realizations the start accepts |
 | `archive_target` | `none` or an origin | Where a pause archives |
 | `restart_application` | bool, default false | Replace the application of a restore. A boot starts it once with the workload's environment, so the flag changes nothing there; a template that declares none is refused |
-| `diagnostics`, `memory_guard` | object, optional | As the create named them |
+| `diagnostics`, `memory_guard`, `idle_reclaim` | object, optional | As the create named them; `idle_reclaim` with all three figures, and absent where it is never |
 | `archive_after_secs`, `replica_period_secs` | int, optional | Pause and protection timers |
 | `env` | map text → text, optional | The environment ([guest/linux-agent.md](../guest/linux-agent.md)) |
 | `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path` | optional | Mount declarations ([node/mounts.md](../node/mounts.md)) |
@@ -102,12 +102,12 @@ template start's shape: the node fills it from its configuration's template; a r
 **NodeTake** (the placement protocol's `take`): `request_id`, `expected_instance` (absent in a take the placement protocol carries, whose request
 names the node and the incarnation; required on the HTTP route), `operation_id`, `tenant_id`, `key` (the warm key), `resources`,
 `effective_lifecycle`, `network`, `labels`; optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
-`diagnostics`, `memory_guard`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
+`diagnostics`, `memory_guard`, `idle_reclaim`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
 `rejected`, `failed`), `sandbox` (a NodeRecord, or null), `stock` (of `failed` alone: the `sandbox_id` of the stock that is gone with the
 take, and `ended`, whether its end is proven), `error` (or null). A repeat of a failed take answers the same and picks no other stock.
 
 **NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `envd?`, `backend`, `cpu_template`, `state`,
-`tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,
+`tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `idle_reclaim?`, `labels`,
 `effective_lifecycle`, `effective_network`, `pause_kind` (or null), `resume_mode` (or null), `checkpoint_artifact_id` (or null), `memory_base?`,
 `application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `kept_versions?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
 `exports?`, `created_at`, `updated_at`, `expires_at`.
@@ -131,8 +131,8 @@ goes first to a node that has that memory decoded.
 
 | Call | Request | Answer |
 |---|---|---|
-| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec` (`envd` in it says that the sandbox ran the SDK daemon, and with which user and directory: the restored one runs it again, under a credential of its own), `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox` (a NodeRecord, as the node runs it now), `resume_mode` (how it was brought back), `data_plane` |
-| `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `virt`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?` | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
+| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec` (`envd` in it says that the sandbox ran the SDK daemon, and with which user and directory: the restored one runs it again, under a credential of its own; `memory_guard` and `idle_reclaim` are the sandbox's, told to its guest again), `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox` (a NodeRecord, as the node runs it now), `resume_mode` (how it was brought back), `data_plane` |
+| `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `virt`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?`, `memory_guard?` and `idle_reclaim?` (the parent's) | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
 | `artifacts/{id}:prefetch` | `migration_id`, `sandbox_id`, `memory_chain`, `holders` (1 to 16 peers), `deadline_at`, `rootfs_chain?`, `rootfs_base?`, `rootfs_drive?` | `objects`, `bytes`, `fetched_bytes` |
 | `artifacts/{id}:hold` | `migration_id`, `sandbox_id`, `tenancy`, `held` (the artifact descriptor), `deadline_at` | `artifact_id`, `already_held`, `objects`, `bytes` |
 | `warm:kill` | `tenant_id`, `sandbox_id` | `outcome` (`killed`, `taken`, `held_for_offer`, `busy`, `not_found`), `sandbox` (or null) |
