@@ -240,6 +240,7 @@ fn route(n: u128) -> Result<wire::Route, Failure> {
         data_plane: DataPlane::Open as i32,
         auto_resume: None,
         desktop: None,
+        desktop_system: 0,
     })
 }
 

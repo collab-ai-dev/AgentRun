@@ -9,7 +9,7 @@ use std::sync::Arc;
 use agentrun_identity::{ExecutionId, Run, SandboxId, Tenancy, Uuid};
 use agentrun_node_channel::net::v1 as wire;
 
-pub use wire::{DataPlane, Lifecycle, ResumeMode};
+pub use wire::{DataPlane, DesktopSystem, Lifecycle, ResumeMode};
 
 use crate::desktop::DesktopPaths;
 
@@ -65,6 +65,8 @@ pub struct Route {
     pub data_plane: DataPlane,
     /// The display and pointer devices of a desktop guest's VMM, while one serves it.
     pub desktop: Option<DesktopPaths>,
+    /// Whose desktop the guest shows, in every state; `Unspecified` for none.
+    pub desktop_system: DesktopSystem,
 }
 
 /// Why a projected route is refused.
@@ -123,8 +125,9 @@ impl Route {
             desktop: route.desktop.map(|desktop| DesktopPaths {
                 framebuffer: path_of(desktop.framebuffer),
                 tablet: path_of(desktop.tablet),
-                mouse: path_of(desktop.mouse),
             }),
+            desktop_system: DesktopSystem::try_from(route.desktop_system)
+                .unwrap_or(DesktopSystem::Unspecified),
         })
     }
 
@@ -150,8 +153,8 @@ impl Route {
             desktop: self.desktop.as_ref().map(|desktop| wire::DesktopDevices {
                 framebuffer: bytes_of(&desktop.framebuffer),
                 tablet: bytes_of(&desktop.tablet),
-                mouse: bytes_of(&desktop.mouse),
             }),
+            desktop_system: self.desktop_system as i32,
         }
     }
 

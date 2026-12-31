@@ -26,6 +26,7 @@ pub enum AnswerCode {
     ExplicitResumeRequired,
     OwnerUnresolved,
     Unsupported,
+    GuestRefused,
     Gone,
     ConnectionLimit,
     Restoring,
@@ -47,6 +48,7 @@ impl From<DataPlaneCode> for AnswerCode {
             DataPlaneCode::ExplicitResumeRequired => AnswerCode::ExplicitResumeRequired,
             DataPlaneCode::OwnerUnresolved => AnswerCode::OwnerUnresolved,
             DataPlaneCode::Unsupported => AnswerCode::Unsupported,
+            DataPlaneCode::GuestRefused => AnswerCode::GuestRefused,
             DataPlaneCode::Gone => AnswerCode::Gone,
             DataPlaneCode::ConnectionLimit => AnswerCode::ConnectionLimit,
             DataPlaneCode::Restoring => AnswerCode::Restoring,
@@ -85,7 +87,8 @@ impl From<AnswerCode> for SdkOutcome {
             | AnswerCode::CapabilityScopeDenied
             | AnswerCode::SdkPortNeedsSdkOrigin
             | AnswerCode::ExplicitResumeRequired
-            | AnswerCode::Unsupported => SdkOutcome::RefusedCall,
+            | AnswerCode::Unsupported
+            | AnswerCode::GuestRefused => SdkOutcome::RefusedCall,
             AnswerCode::NotFound
             | AnswerCode::Gone
             | AnswerCode::OwnerUnresolved

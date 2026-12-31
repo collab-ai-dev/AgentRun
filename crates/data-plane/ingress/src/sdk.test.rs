@@ -39,7 +39,7 @@ async fn each_code_is_said_in_the_sdks_words() {
                 (403, json!("permission_denied"), "why")
             }
             C::InvalidIngressRequest => (400, json!("invalid_argument"), "why"),
-            C::Unsupported => (409, json!("failed_precondition"), "why"),
+            C::Unsupported | C::GuestRefused => (409, json!("failed_precondition"), "why"),
         };
         assert_eq!((status, &body["code"]), (expected, &spoken), "{code}");
         assert!(body["message"].as_str().unwrap().starts_with(begins));

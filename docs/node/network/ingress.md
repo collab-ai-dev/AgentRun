@@ -52,8 +52,9 @@ hint; a wrong hint costs one `not_here` and a retry.
 | `GET /v1/sandboxes/{id}/agent`, `Upgrade: agentrun-vsock` | `connect` | `Authorization: Bearer` | The guest agent's vsock port (1024) |
 | `GET /v1/sandboxes/{id}/ports/{port}`, `Upgrade: agentrun-vsock` | `connect` | `Authorization: Bearer` | Guest `127.0.0.1:<port>` through the agent's forwarder (vsock 1025); the owner answers `101` only after the agent's `OK`, and an `ERR` answers `503` |
 | `/internal/v1/ingress/{id}/{port}/{path}` | `ingress` for that port | Capability header and sealed forwarded metadata | The same forwarder, as HTTP/1.1 or WebSocket |
-| `GET /v1/sandboxes/{id}/screen` | `connect` | `Authorization: Bearer` | The display framebuffer, answered as PNG |
-| `POST /v1/sandboxes/{id}/pointer` | `connect` | `Authorization: Bearer` | The VM's tablet and mouse sockets |
+| `GET /v1/sandboxes/{id}/screen` | `connect` | `Authorization: Bearer` | The display, answered as PNG: the VM's framebuffer (macOS), or what the guest's `screencap` writes (Android) |
+| `POST /v1/sandboxes/{id}/pointer` | `connect` | `Authorization: Bearer` | The VM's tablet socket, and the guest's desktop helper for the wheel (macOS); the guest's `input` (Android) |
+| `POST /v1/sandboxes/{id}/accessibility` | `connect` | `Authorization: Bearer` | The guest's desktop helper (macOS) |
 
 ## The order of checks
 
@@ -208,19 +209,24 @@ activity for the idle pause.
 
 ## Desktop routes
 
-The screen and pointer routes serve a desktop guest from the VM's devices, with no guest service and no session.
-The owner checks the ticket and the route table as for the agent route, needs a running sandbox (a paused one is
-refused as unavailable and not woken), and refuses a VM with no display as `unsupported` (409). A request that it takes counts as use of the
-sandbox: the idle pause counts from its end, as from the end of a session.
+The route of a sandbox names the system whose desktop its guest shows (`desktop_system` of the channel: macOS, Android or none), in every state. The owner
+checks the ticket and the route table as for the agent route, and refuses a guest without that desktop as `unsupported` (409).
 
-| Route | What the network process does |
-|---|---|
-| Screen | Reads the frame one row at a time on its blocking pool, converts BGRX rows to RGB, and encodes PNG with the Up filter and deflate's fastest level; it holds one row and the image. The answer's `ETag` names the picture, and `If-None-Match` with it answers `304` where the screen is still the same: the frame is read and not encoded |
-| Pointer | Checks every action of the request, then sends each as datagrams of 8-byte events to the tablet or mouse socket with the waits its plan needs |
+| Route | What the network process does | A session, and a paused sandbox |
+|---|---|---|
+| Screen | Reads the picture's rows on its blocking pool, converts them to RGB, and encodes PNG with the Up filter and deflate's fastest level. The answer's `ETag` names the picture, and `If-None-Match` with it answers `304` where the screen is still the same: it is read and not encoded | No session, but use of the sandbox: the idle pause counts from its end. A paused sandbox is refused `owner_unavailable` and not woken: who only looks wakes nobody |
+| Pointer | Checks every action of the request, then does them in order with the waits that each needs | As the screen |
+| Accessibility | Checks the request (at most 8,192 bytes) against the guest's system and the bounds of [guest/desktop-services.md](../../guest/desktop-services.md#macos), **then** wakes a paused sandbox, runs the helper with the request on its standard input, and answers its JSON | A session, as an agent connection |
+
+**A macOS guest's screen and pointer are the VM's own devices**, so they work in a guest whose agent does not. What needs the guest runs a program there: the
+network process opens a connection of its own to the guest's agent, starts the program with the wire's `execute`, sends its input with the end of it, and reads it to its exit.
+A program that is past its time or writes more than it may is killed. **An Android guest has no display device**: `screencap` writes the raw pixels and the node encodes
+them, for the guest's processor is the tenant's, and touches are one line of a shell in Android, so the time between two of them is not the network's.
 
 **What bounds a screen.** One sandbox's screen is read once at a time, and requests that wait for a read share the next one, so many clients that poll
 one screen cost one encode and none of them gets a picture older than its request. The node reads as many screens at once as a quarter of its CPUs, at least one;
-past that a request is refused `connection_limit` with `Retry-After: 1`. The framebuffer is the file that the run directory's link names: a regular file of the display's
+past that a request is refused `connection_limit` with `Retry-After: 1`. It asks four times as many Android guests at once, each for at most 20 s, and takes a picture of at most
+2,048 pixels on a side whose length is exactly what its header says. The framebuffer is the file that the run directory's link names: a regular file of the display's
 size, and nothing else is read as a screen.
 
 **A pointer plan.** A display pixel is `pixel * 32767 / (pixels - 1)` on the tablet's axis, so the last pixel is the axis's end. macOS moves its pointer
@@ -231,13 +237,49 @@ only under a finger and takes a finger that stays for a long press, so every act
 | Touch | `ABS_X`, `ABS_Y`, `BTN_TOOL_FINGER` 1, `BTN_TOUCH` 1, 50 ms |
 | Lift | `BTN_TOUCH` 0, `BTN_TOOL_FINGER` 0, 50 ms |
 | Move | Touch, lift |
-| Tap | Touch, the button down 80 ms, up 50 ms, lift |
-| Drag | Touch at the start, the left button down 50 ms, 20 points on the line 10 ms apart, up 50 ms, lift |
-| Wheel | Touch, lift, `REL_WHEEL` on the mouse, 50 ms |
+| Tap | Touch, the button down for `hold_ms`, at least 80 ms, up 50 ms, lift |
+| Drag | Touch at the start, the left button down 50 ms, points on the line 10 ms apart for `duration_ms` (200 ms without it; past 200 points they are further apart), up 50 ms, lift |
+| Wheel | Touch, lift; then the helper turns the wheel by 50 pixels a notch, up and down or across. Evidence (sandbox-lab): macOS scrolls a tenth of a line for a turn of the VM's own mouse |
 
-A sandbox does one pointer request at a time; a second one is refused `connection_limit`, and so is one whose guest has not taken earlier events. Nothing was sent then, and the same
-request may be sent again. A plan runs to its end when its client goes away, so no button stays down. One that stops in the middle, for a full device or the end of the run, releases every button once and answers
-`outcome_unknown`: a repeat would do its first part twice.
+On Android a tap is `input tap`, or a swipe on one point for its `hold_ms`; a drag is `input swipe` and a wheel `input mouse scroll`, with 50 ms between two actions. The screen has no pointer to
+move and no second button: both are refused, and so is a point past 1,279 on either axis (Android turns its display of 720x1280 with its application).
+
+A sandbox does one pointer request at a time; a second one is refused `connection_limit`. A plan runs to its end when its client goes away, so no button stays down, and one that stops in the middle releases every button once.
+
+**What a failure says decides whether a click is done twice.** Until its first press or turn of the wheel a request has done nothing, for a pointer that only moved can be moved again:
+
+| The end | Answer |
+|---|---|
+| The guest has not taken earlier events, and nothing was pressed or turned | `429 connection_limit`, to send again |
+| The guest's agent, or Android, cannot be reached now, and nothing was pressed or turned | `503 owner_unavailable`, to send again |
+| Something was pressed or turned, or may have been: a full device or the end of the run in the middle, a line that Android ended with an error, a program whose end is not known | `504 outcome_unknown`, never to send again |
+| The guest has no such program, or its helper may post no events | `409 unsupported` |
+
+**Accessibility.** One request of a sandbox runs at a time, so what one presses is there for the next to read; the others wait, and each has 60 s in all.
+
+| The helper | A read (`tree`, `element_at`) | An action |
+|---|---|---|
+| Status 0 with an answer that fits the request | `200` | `200` |
+| Status 1: the element is gone or is another one now, or a grant is missing | `409 guest_refused` with its words | the same |
+| Status 75: the application did not answer | `503 owner_unavailable`, to send again | `504 outcome_unknown`: it may have obeyed |
+| Its start was not answered: without its request it does nothing | `503 owner_unavailable`, to send again | the same |
+| Any other end | `504 outcome_unknown`, to send again | `504 outcome_unknown`, never to send again |
+
+Counted in `agentrun_net_desktop_screens_total`, `agentrun_net_desktop_pointers_total` and `agentrun_net_desktop_accessibility_total`, each by its outcome.
+
+## What a pause and a restart do to a stream
+
+| | A pause | A restart of the control process | A restart of the network process |
+|---|---|---|---|
+| A command, a PTY | Its connection ends with the VMM; its session stays in the guest's memory, and goes on after the resume | Goes on | Its connection ends, its session stays; the next connection reads on from its offset |
+| The desktop helper in the guest | It is in the checkpoint: after the resume it finds its input at an end | Goes on | It serves one request and ends with it |
+| A read of the screen or the elements | Fails, and may be asked again | Goes on | Fails, and may be asked again |
+| A pointer request, an action on an element | Its outcome is [unknown](#desktop-routes) once it began | Goes on | Its outcome is unknown once it began |
+
+**A pause waits for none of them**, and a stream never holds one up. A request that finds the sandbox paused is judged by what it does: a screen and a pointer request are
+refused `503`, retryable, and wake nothing, for whoever only looks never wakes a sandbox; a command and a request for elements wake it where the sandbox's policy lets traffic do
+that. So a terminal that connects again by itself after its connection ended undoes the pause. A snapshot, a fork and a route that is held for a moment end no stream of the
+sandbox that runs on.
 
 ## Hot upgrade
 

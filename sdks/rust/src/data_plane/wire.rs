@@ -68,6 +68,18 @@ pub struct ExecRequest {
 }
 
 impl ExecRequest {
+    /// A request to run `argv` in the Android of an Android sandbox, with the environment that
+    /// Android's init gives its services: a request's own `env`, `cwd` and `run_as` do not reach it.
+    /// A command of [`ExecRequest::new`] runs beside Android.
+    pub fn in_android<I, S>(argv: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let enter = agentrun_guest_wire::boot::IN_ANDROID.map(str::to_owned);
+        ExecRequest::new(enter.into_iter().chain(argv.into_iter().map(Into::into)))
+    }
+
     /// A request to run `argv`.
     pub fn new<I, S>(argv: I) -> Self
     where

@@ -78,7 +78,7 @@ pub struct Ingress<D> {
     pub(crate) config: IngressConfig,
     pub(crate) stops: Stops,
     pub(crate) stalls: Arc<StallTable>,
-    screens: Screens,
+    pub(crate) screens: Screens,
 }
 
 impl<D> std::fmt::Debug for Ingress<D> {
@@ -265,10 +265,17 @@ impl<D: GuestDial> Ingress<D> {
             _ => self.config.stream_idle_timeout,
         };
 
-        // Desktop routes reach the VM's devices with no session; they mark the sandbox in use.
-        if parsed.target.is_desktop() {
-            return crate::desktop::serve(request, &parsed, &slot, &self.screens).await;
+        // Who looks or points opens no session; the request marks the sandbox in use.
+        if parsed.target.only_looks_or_points() {
+            return crate::desktop::serve(self, request, &parsed, &slot).await;
         }
+        // What an accessibility request asks is checked before it wakes anybody.
+        let question = match parsed.target {
+            Target::Accessibility => {
+                Some(crate::desktop::question(self, &mut request, &slot.route).await?)
+            }
+            _ => None,
+        };
 
         // 5. A session.
         let counts = if asks_health {
@@ -368,9 +375,10 @@ impl<D: GuestDial> Ingress<D> {
                 )
                 .await
             }
-            Target::Screen | Target::Pointer => {
-                Err(Refusal::invalid("a desktop route takes no session"))
-            }
+            Target::Accessibility | Target::Screen | Target::Pointer => match question {
+                Some(question) => crate::desktop::answer(self, &slot, question, permit).await,
+                None => Err(Refusal::invalid("the route takes no session")),
+            },
         }
     }
 
@@ -463,7 +471,8 @@ impl<D: GuestDial> Ingress<D> {
         }
     }
 
-    async fn dial_port(&self, route: &Route, port: u32) -> Result<D::Stream, Refusal> {
+    /// A stream to vsock `port` of the guest behind `route`.
+    pub(crate) async fn dial_port(&self, route: &Route, port: u32) -> Result<D::Stream, Refusal> {
         self.within(self.dial.dial(vsock_of(route)?, port)).await
     }
 
@@ -573,10 +582,12 @@ fn not_here(target: &Target) -> Refusal {
 fn admit_state(route: &Route, target: &Target) -> Result<Option<agentrun_identity::Run>, Refusal> {
     match route.meets() {
         Meets::Reach => Ok(None),
-        Meets::Wake(_) | Meets::ExplicitResume if target.is_desktop() => Err(Refusal::unavailable(
-            RefusalReason::State,
-            "a paused desktop guest is not woken by its screen or pointer",
-        )),
+        Meets::Wake(_) | Meets::ExplicitResume if target.only_looks_or_points() => {
+            Err(Refusal::unavailable(
+                RefusalReason::State,
+                "a paused desktop guest is not woken by its screen or pointer",
+            ))
+        }
         Meets::Wake(run) => Ok(Some(run)),
         Meets::ExplicitResume => Err(Refusal::code(
             DataPlaneCode::ExplicitResumeRequired,

@@ -557,6 +557,7 @@ fn an_accessibility_tree_is_a_line_for_each_element_and_obeys_no_guest() {
             indexes,
             role: "AXButton".to_string(),
         },
+        identifier: (title == "Top").then(|| "main\u{1b}[1m".to_string()),
         subrole: None,
         title: Some(title.to_string()),
         description: None,
@@ -583,7 +584,7 @@ fn an_accessibility_tree_is_a_line_for_each_element_and_obeys_no_guest() {
     assert_eq!(
         tree.render(Format::Text),
         "process 412 Finder\n\
-         / AXButton title=\"Top\" at 10,20.5 100x30\n    \
+         / AXButton id=\"main [1m\" title=\"Top\" at 10,20.5 100x30\n    \
          /0/3 AXButton title=\"a [2J\" at 10,20.5 100x30\n\
          (there is more)"
     );

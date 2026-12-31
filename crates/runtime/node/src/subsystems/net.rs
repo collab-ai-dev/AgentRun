@@ -30,12 +30,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 
+use agentrun_artifact_format::{Bootstrap, GuestProfile};
 use agentrun_error::BoxError;
 use agentrun_identity::SandboxId;
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
 use agentrun_node_store::{NodeState, RowChange, RowObserver, SandboxEntry};
-use agentrun_vmm_driver::jail::run_dir::{FRAMEBUFFER_LINK, MOUSE_SOCKET, RunDir, TABLET_SOCKET};
+use agentrun_vmm_driver::jail::run_dir::{FRAMEBUFFER_LINK, RunDir, TABLET_SOCKET};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use prost::Message;
@@ -223,12 +224,12 @@ fn data_plane(held: bool) -> i32 {
 
 /// The route of a row, or none where the row is not routed. The row says all of it: nothing here
 /// asks the file system, for a commit's observer calls it under its shard's writer.
-pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<wire::Route> {
+pub fn route_of(guests: &Guests, entry: &SandboxEntry, held: bool) -> Option<wire::Route> {
     let state = lifecycle(entry.state)?;
     let record = &entry.record;
     let run_dir = record
         .backend_id
-        .map(|backend| RunDir::new(system_dir, backend));
+        .map(|backend| RunDir::new(&guests.system_dir, backend));
     let vsock = run_dir
         .as_ref()
         .map(|dir| dir.vsock_socket().into_os_string().into_encoded_bytes());
@@ -238,7 +239,6 @@ pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<w
         .map(|dir| wire::DesktopDevices {
             framebuffer: device(dir, FRAMEBUFFER_LINK),
             tablet: device(dir, TABLET_SOCKET),
-            mouse: device(dir, MOUSE_SOCKET),
         });
     let resume_mode = matches!(entry.state, NodeState::Paused | NodeState::Archiving).then(|| {
         let cold = record
@@ -265,7 +265,36 @@ pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<w
         data_plane: data_plane(held),
         auto_resume: Some(record.lifecycle.auto_resume),
         desktop,
+        desktop_system: guests.desktop as i32,
     })
+}
+
+/// What a node's routes say of every guest alike.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guests {
+    /// Where the VMMs' run directories are.
+    pub system_dir: PathBuf,
+    /// Whose desktop the guests show.
+    pub desktop: wire::DesktopSystem,
+}
+
+impl Guests {
+    /// The guests of `profile`, whose VMMs' run directories are under `system_dir`.
+    pub fn new(system_dir: impl Into<PathBuf>, profile: &GuestProfile) -> Self {
+        Guests {
+            system_dir: system_dir.into(),
+            desktop: desktop_of(profile),
+        }
+    }
+}
+
+/// Whose desktop a guest of `profile` shows.
+fn desktop_of(profile: &GuestProfile) -> wire::DesktopSystem {
+    match profile.bootstrap {
+        Bootstrap::AndroidInit => wire::DesktopSystem::Android,
+        _ if profile.desktop => wire::DesktopSystem::Macos,
+        _ => wire::DesktopSystem::Unspecified,
+    }
 }
 
 /// A sandbox's sessions, as the beats report them.
@@ -387,7 +416,7 @@ pub type DrainedHook = Box<dyn Fn(SandboxId, u64) + Send + Sync>;
 /// Its routes change and are sent under one lock, so a connection hears each route's changes in
 /// the order they were made, and nothing between its first statement and the changes after it.
 pub struct NetPlane {
-    system_dir: PathBuf,
+    guests: Guests,
     /// Where admissions go where they are not the network process's: the egress workers'
     /// feeds.
     admissions_to: Mutex<Option<Arc<dyn NetLink>>>,
@@ -416,16 +445,22 @@ impl std::fmt::Debug for NetPlane {
 }
 
 impl NetPlane {
-    /// The plane of a node whose VMMs' run directories are under `system_dir`, sending on
-    /// `link`.
+    /// The plane of a node of Linux guests whose VMMs' run directories are under `system_dir`,
+    /// sending on `link`.
     pub fn new(system_dir: impl Into<PathBuf>, link: Arc<dyn NetLink>) -> Self {
         NetPlane {
-            system_dir: system_dir.into(),
+            guests: Guests::new(system_dir, &agentrun_artifact_format::profile::LINUX),
             admissions_to: Mutex::new(None),
             state: Mutex::new(PlaneState::over(link)),
             sdk_drained: std::sync::RwLock::new(None),
             served: Mutex::new(None),
         }
+    }
+
+    /// The same plane of a node whose guests are of `profile`.
+    pub fn of_guests(mut self, profile: &GuestProfile) -> Self {
+        self.guests.desktop = desktop_of(profile);
+        self
     }
 
     /// Sends on `link` from now on; a new connection states everything first, then each
@@ -590,7 +625,7 @@ impl NetPlane {
         let mut state = self.state.lock();
         for row in rows {
             let held = state.held.contains(&row.sandbox_id);
-            if let Some(route) = route_of(&self.system_dir, row, held) {
+            if let Some(route) = route_of(&self.guests, row, held) {
                 state.routes.insert(row.sandbox_id, route);
                 state.rows.insert(row.sandbox_id, Arc::clone(row));
             }
@@ -662,7 +697,7 @@ impl NetPlane {
             state.held.remove(&sandbox);
         }
         if let Some(entry) = state.rows.get(&sandbox).cloned() {
-            let route = route_of(&self.system_dir, &entry, held);
+            let route = route_of(&self.guests, &entry, held);
             NetPlane::reroute(&mut state, sandbox, Some(entry), route);
         }
     }
@@ -754,8 +789,7 @@ impl NetPlane {
 impl RowObserver for NetPlane {
     fn committed(&self, change: &RowChange) {
         // Before the lock, which the commits of every shard take.
-        let route =
-            (change.after.as_ref()).and_then(|entry| route_of(&self.system_dir, entry, false));
+        let route = (change.after.as_ref()).and_then(|entry| route_of(&self.guests, entry, false));
         let mut state = self.state.lock();
         NetPlane::reroute(&mut state, change.sandbox_id, change.after.clone(), route);
     }

@@ -73,7 +73,7 @@ impl Refused {
                 connect(403, "permission_denied")
             }
             C::InvalidIngressRequest => connect(400, "invalid_argument"),
-            C::Unsupported => connect(409, "failed_precondition"),
+            C::Unsupported | C::GuestRefused => connect(409, "failed_precondition"),
         }
     }
 

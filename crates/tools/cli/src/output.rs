@@ -146,6 +146,7 @@ fn accessibility_text(answer: &AccessibilityAnswer) -> String {
             one_line(&element.path.role)
         );
         for (name, text) in [
+            ("id", &element.identifier),
             ("title", &element.title),
             ("description", &element.description),
             ("value", &element.value),

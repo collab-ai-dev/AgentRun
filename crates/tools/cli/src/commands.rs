@@ -456,13 +456,8 @@ async fn exec(
 }
 
 async fn pty(client: &Client, args: &crate::cli::PtyArgs) -> Result<Outcome, CliError> {
-    let argv = if args.argv.is_empty() {
-        vec!["/bin/sh".to_string()]
-    } else {
-        args.argv.clone()
-    };
     let (rows, cols) = terminal::initial_size(args.rows, args.cols, terminal::size());
-    let mut request = SessionRequest::pty(argv, rows, cols);
+    let mut request = SessionRequest::pty(args.program(), rows, cols);
     request.run_as = args
         .user
         .clone()

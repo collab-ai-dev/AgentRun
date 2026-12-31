@@ -42,6 +42,8 @@ pub(crate) struct SandboxSessions {
     pub(crate) screen: ScreenTurns,
     /// Whether a pointer request runs.
     is_pointed: AtomicBool,
+    /// The turn of the desktop helper: what one request presses is there for the next to read.
+    pub(crate) helper: tokio::sync::Mutex<()>,
     /// The way to the sandbox's SDK daemon.
     pub(crate) sdk: Arc<SdkGate>,
 }
@@ -61,6 +63,7 @@ impl SandboxSessions {
             last_closed: AtomicI64::new(0),
             screen: ScreenTurns::default(),
             is_pointed: AtomicBool::new(false),
+            helper: tokio::sync::Mutex::new(()),
             sdk: Arc::default(),
         }
     }

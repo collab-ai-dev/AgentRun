@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 
 use agentrun_desktop_protocol::bounds::{
-    MAX_SECTION_ERROR_CHARS, MAX_SECTION_OUTPUT_CHARS, MAX_TREE_DEPTH, MAX_TREE_ELEMENTS,
-    MAX_WHEEL_NOTCHES, POINTER_ACTIONS, WINDOWS_DIAGNOSTIC_SECTIONS,
+    DRAG_MS, HOLD_MS, MAX_SCROLL_PIXELS, MAX_SECTION_ERROR_CHARS, MAX_SECTION_OUTPUT_CHARS,
+    MAX_TREE_DEPTH, MAX_TREE_ELEMENTS, MAX_WHEEL_NOTCHES, POINTER_ACTIONS,
+    WINDOWS_DIAGNOSTIC_SECTIONS,
 };
 use agentrun_desktop_protocol::{
     AccessibilityAnswer, AccessibilityRequest, Application, BrowserDesktop, CertificateDescriptor,
@@ -98,6 +99,7 @@ impl Validator {
                         .count()
                         == 1
                 }
+                "anyOf" => (rule.as_array().unwrap().iter()).any(|sub| self.check(sub, value)),
                 "not" => !self.check(rule, value),
                 "const" => value == rule,
                 "enum" => rule.as_array().unwrap().contains(value),
@@ -161,6 +163,7 @@ fn path() -> ElementPath {
 fn element() -> Element {
     Element {
         path: path(),
+        identifier: Some("_XCUI:CloseWindow".to_string()),
         subrole: Some("AXCloseButton".to_string()),
         title: None,
         description: Some("close".to_string()),
@@ -296,6 +299,13 @@ fn every_frame_the_crate_writes_validates_against_its_schema() {
             }),
         ),
         (
+            "AccessibilityRequest",
+            value_of(&AccessibilityRequest::Scroll {
+                up: 0,
+                right: -MAX_SCROLL_PIXELS,
+            }),
+        ),
+        (
             "AccessibilityAnswer",
             value_of(&AccessibilityAnswer::Tree {
                 application: Application {
@@ -324,14 +334,17 @@ fn every_frame_the_crate_writes_validates_against_its_schema() {
                     PointerAction::Tap {
                         at: ScreenPoint { x: 1919, y: 1079 },
                         button: PointerButton::Middle,
+                        hold_ms: Some(*HOLD_MS.end()),
                     },
                     PointerAction::Drag {
                         from: ScreenPoint { x: 1, y: 1 },
                         to: ScreenPoint { x: 65535, y: 65535 },
+                        duration_ms: Some(*DRAG_MS.start()),
                     },
                     PointerAction::Wheel {
                         at: ScreenPoint { x: 5, y: 5 },
                         notches: -MAX_WHEEL_NOTCHES,
+                        notches_right: 0,
                     },
                 ],
             }),
@@ -597,7 +610,15 @@ fn every_named_value_of_the_schema_is_the_crates() {
         .collect();
     assert_eq!(
         operations,
-        ["tree", "element_at", "press", "set_value", "focus", "keys"]
+        [
+            "tree",
+            "element_at",
+            "press",
+            "set_value",
+            "focus",
+            "keys",
+            "scroll"
+        ]
     );
     let operations: Vec<&str> = defs["DesktopRequest"]["oneOf"]
         .as_array()

@@ -22,6 +22,7 @@ use agentrun_macos_sys::core_graphics::{
 };
 
 use super::cf::{self, CfObject};
+use super::session;
 use crate::error::{AccessibilitySnafu, BusySnafu, ElementSnafu, Error, NoGrantSnafu};
 use crate::serve::{Accessibility, Attributes, Window};
 
@@ -30,7 +31,7 @@ const MESSAGING_TIMEOUT_SECONDS: f32 = 3.0;
 
 /// The attributes of an element's batched read, in the order [`MacAccessibility::read`] takes
 /// them.
-const BATCH: [&str; 10] = [
+const BATCH: [&str; 11] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -41,6 +42,7 @@ const BATCH: [&str; 10] = [
     "AXEnabled",
     "AXFocused",
     "AXChildren",
+    "AXIdentifier",
 ];
 
 /// The names the helper passes, made once.
@@ -267,6 +269,10 @@ impl Accessibility for MacAccessibility {
             .collect())
     }
 
+    fn locked(&self) -> bool {
+        session::on_screen_is_locked()
+    }
+
     fn elapsed(&self) -> Duration {
         self.made.elapsed()
     }
@@ -317,6 +323,7 @@ impl Accessibility for MacAccessibility {
             .and_then(|value| wrapped::<CGSize>(value, kAXValueTypeCGSize));
         Ok(Attributes {
             role: text(0),
+            identifier: text(10),
             subrole: text(1),
             title: text(2),
             description: text(3),

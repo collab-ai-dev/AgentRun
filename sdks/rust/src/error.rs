@@ -274,6 +274,7 @@ pub(crate) fn data_plane_public(code: DataPlaneCode) -> PublicCode {
         DataPlaneCode::ExplicitResumeRequired => PublicCode::ExplicitResumeRequired,
         DataPlaneCode::OwnerUnresolved => PublicCode::LifecycleConflict,
         DataPlaneCode::Unsupported => PublicCode::UnsupportedCombination,
+        DataPlaneCode::GuestRefused => PublicCode::LifecycleConflict,
         DataPlaneCode::Gone => PublicCode::Gone,
         DataPlaneCode::ConnectionLimit => PublicCode::RateLimited,
         DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {

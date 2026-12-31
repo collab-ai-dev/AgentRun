@@ -587,6 +587,10 @@ pub struct ExecArgs {
     /// The user to run as: a name or a uid the guest lists.
     #[arg(long)]
     pub user: Option<String>,
+    /// Runs the command in the Android of an Android sandbox, not beside it: with the environment
+    /// that Android gives its services.
+    #[arg(long, conflicts_with_all = ["cwd", "env", "user"])]
+    pub android: bool,
     /// Sends this process's standard input to the command.
     #[arg(long, short)]
     pub interactive: bool,
@@ -597,6 +601,9 @@ pub struct ExecArgs {
 
 impl ExecArgs {
     pub fn request(&self) -> agentrun_sdk::data_plane::ExecRequest {
+        if self.android {
+            return agentrun_sdk::data_plane::ExecRequest::in_android(&self.argv);
+        }
         agentrun_sdk::data_plane::ExecRequest {
             argv: self.argv.clone(),
             cwd: self.cwd.clone(),
@@ -624,9 +631,31 @@ pub struct PtyArgs {
     /// The user to run as.
     #[arg(long)]
     pub user: Option<String>,
-    /// The program; `/bin/sh` by default.
+    /// Runs the program in the Android of an Android sandbox, not beside it.
+    #[arg(long, conflicts_with = "user")]
+    pub android: bool,
+    /// The program; a shell by default.
     #[arg(last = true)]
     pub argv: Vec<String>,
+}
+
+impl PtyArgs {
+    /// The program that the terminal runs.
+    pub fn program(&self) -> Vec<String> {
+        let shell = if self.android {
+            "/system/bin/sh"
+        } else {
+            "/bin/sh"
+        };
+        let argv = match self.argv.is_empty() {
+            true => vec![shell.to_owned()],
+            false => self.argv.clone(),
+        };
+        match self.android {
+            true => agentrun_sdk::data_plane::ExecRequest::in_android(argv).argv,
+            false => argv,
+        }
+    }
 }
 
 /// How a sandbox pauses.
@@ -1025,12 +1054,14 @@ pub enum DesktopCommand {
         #[arg(long)]
         actions: PathBuf,
     },
-    /// Asks a macOS desktop one thing of its accessibility tree and prints the answer.
+    /// Asks a macOS desktop one thing of its accessibility tree and prints the answer. It wakes a
+    /// paused sandbox.
     Accessibility {
         #[arg(value_parser = parse_sandbox)]
         id: SandboxId,
         /// A JSON file such as `{"operation":"tree","application":null,"depth":8,"elements":500}`;
-        /// the operations are `tree`, `element_at`, `press`, `set_value`, `focus` and `keys`.
+        /// the operations are `tree`, `element_at`, `press`, `set_value`, `focus`, `keys` and
+        /// `scroll`.
         #[arg(long)]
         request: PathBuf,
     },

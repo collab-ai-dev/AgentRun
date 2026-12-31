@@ -44,7 +44,7 @@ maps each sandbox-lab package, unit, manifest, image, contract and issue to thes
 | Cloud Hypervisor backend with its carried changes | R3 | [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) |
 | Hosts without hardware virtualization (PVM) | R3 | [vmm/host-qualification.md](../vmm/host-qualification.md#hosts-without-hardware-virtualization) |
 | Windows guests and their desktop service | R4 | [guest/windows.md](../guest/windows.md) |
-| **macOS guests** with their desktop (screen, pointer, keys, accessibility) | R4 | [guest/macos.md](../guest/macos.md) |
+| **macOS guests** with their desktop (screen, pointer, wheel, keys, accessibility) | R4 | [guest/macos.md](../guest/macos.md) |
 | **Desktop gateway** (browser RDP bridge) | R4 | [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md) |
 | Android guests (a mode of the Linux agent) | R4 | [guest/linux-agent.md](../guest/linux-agent.md#android-mode) |
 | **Sentry** (user-space guest kernel) with the address space switcher | R4 | [sentry/README.md](../sentry/README.md) |

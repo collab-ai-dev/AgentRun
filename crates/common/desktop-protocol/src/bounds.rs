@@ -52,8 +52,23 @@ pub const KEY_INTERVAL: Duration = Duration::from_millis(30);
 /// How many actions one pointer request carries.
 pub const POINTER_ACTIONS: RangeInclusive<usize> = 1..=32;
 
-/// The most notches one wheel action turns, either way.
+/// The most notches one wheel action turns, each way.
 pub const MAX_WHEEL_NOTCHES: i8 = 20;
+
+/// What one notch of the wheel scrolls in a macOS guest, in pixels.
+pub const WHEEL_NOTCH_PIXELS: i32 = 50;
+
+/// The most pixels one turn of the wheel scrolls, each way.
+pub const MAX_SCROLL_PIXELS: i32 = MAX_WHEEL_NOTCHES as i32 * WHEEL_NOTCH_PIXELS;
+
+/// How long a tap may ask to hold its button, in milliseconds.
+pub const HOLD_MS: RangeInclusive<u16> = 0..=10_000;
+
+/// How long a drag may ask to take from its start to its end, in milliseconds.
+pub const DRAG_MS: RangeInclusive<u16> = 50..=10_000;
+
+/// How long a drag takes that does not say it, in milliseconds.
+pub const DEFAULT_DRAG_MS: u16 = 200;
 
 /// The display of a desktop guest, in pixels (one pixel a point).
 pub const DISPLAY_WIDTH: u16 = 1_920;

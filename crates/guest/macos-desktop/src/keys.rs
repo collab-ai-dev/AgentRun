@@ -8,6 +8,11 @@
 //! A chord's character maps to its key on the ANSI layout where it has one, so a shortcut such as
 //! Command-C reaches the application as that key; any other character goes as a Unicode event
 //! with the chord's modifiers.
+//!
+//! **An event says every flag it has, also when it has none.** The system makes a new event with
+//! the flags of the last one that any program posted: after an arrow without its flags said, a
+//! Command-A would be another shortcut, and a text after a Command-A a row of shortcuts. So a key
+//! goes down with the chord's modifiers and the marks of its own, and up with none.
 
 use agentrun_desktop_protocol::{Chord, Key, Modifier, NamedKey};
 
@@ -45,11 +50,54 @@ pub enum StrokeKey {
     Text { code: u16, units: Vec<u16> },
 }
 
+/// The marks that a key's own events carry, beside the modifiers held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Marks {
+    /// The key belongs to the keypad's group, as the arrows do.
+    pub keypad: bool,
+    /// The key is a function key.
+    pub function: bool,
+}
+
 /// One key down and up.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Stroke {
     pub key: StrokeKey,
     pub modifiers: Modifiers,
+}
+
+impl Stroke {
+    /// The flags of the stroke's event `down` or up.
+    pub fn flags(&self, down: bool) -> (Modifiers, Marks) {
+        if !down {
+            return (Modifiers::default(), Marks::default());
+        }
+        let marks = match self.key {
+            StrokeKey::Code(code) => marks(code),
+            StrokeKey::Text { .. } => Marks::default(),
+        };
+        (self.modifiers, marks)
+    }
+}
+
+/// The marks of the key of `code`.
+fn marks(code: u16) -> Marks {
+    let is = |keys: &[NamedKey]| keys.iter().any(|key| named_code(*key) == code);
+    let keypad = is(&[
+        NamedKey::Left,
+        NamedKey::Right,
+        NamedKey::Down,
+        NamedKey::Up,
+    ]);
+    let function = keypad
+        || is(&[
+            NamedKey::Home,
+            NamedKey::End,
+            NamedKey::PageUp,
+            NamedKey::PageDown,
+            NamedKey::ForwardDelete,
+        ]);
+    Marks { keypad, function }
 }
 
 /// The strokes of a `keys` request, in order: each character of `text`, then each chord.

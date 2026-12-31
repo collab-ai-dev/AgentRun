@@ -62,7 +62,8 @@ pub async fn run(client: &Client, command: &DesktopCommand) -> Result<Outcome, C
         }
         DesktopCommand::Accessibility { id, request } => {
             let request: AccessibilityRequest = read_json(request, "accessibility request")?;
-            let answer = client.accessibility(id, &request).await?;
+            let mut target = client.data_plane(id).await?;
+            let answer = client.accessibility(&mut target, &request).await?;
             return print(Output::Accessibility(Box::new(answer)));
         }
         DesktopCommand::Diagnose { id, output } => {

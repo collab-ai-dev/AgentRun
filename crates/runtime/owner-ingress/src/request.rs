@@ -36,6 +36,8 @@ pub enum Target {
     Screen,
     /// A desktop guest's pointer.
     Pointer,
+    /// The elements and keys of a desktop guest's applications.
+    Accessibility,
 }
 
 impl Target {
@@ -47,6 +49,7 @@ impl Target {
             Target::Internal { port, .. } => Access::Ingress(*port),
             Target::Screen => Access::Screen,
             Target::Pointer => Access::Pointer,
+            Target::Accessibility => Access::Accessibility,
         }
     }
 
@@ -55,8 +58,9 @@ impl Target {
         matches!(self, Target::Internal { .. })
     }
 
-    /// Whether the request is a desktop route.
-    pub fn is_desktop(&self) -> bool {
+    /// Whether the request only looks at a desktop or points at it: it opens no session, and
+    /// wakes nobody.
+    pub fn only_looks_or_points(&self) -> bool {
         matches!(self, Target::Screen | Target::Pointer)
     }
 }
@@ -135,6 +139,7 @@ pub fn parse<B>(request: &Request<B>) -> Result<Parsed, Refusal> {
             (Some("ports"), Some(port), None) => Target::Port(port_of(port)?),
             (Some("screen"), None, None) => Target::Screen,
             (Some("pointer"), None, None) => Target::Pointer,
+            (Some("accessibility"), None, None) => Target::Accessibility,
             _ => return Err(malformed()),
         };
         (id, target)
@@ -175,9 +180,11 @@ pub fn parse<B>(request: &Request<B>) -> Result<Parsed, Refusal> {
                 return Err(Refusal::invalid("the screen route takes a plain GET"));
             }
         }
-        Target::Pointer => {
+        Target::Pointer | Target::Accessibility => {
             if method != Method::POST || upgrade.is_some() {
-                return Err(Refusal::invalid("the pointer route takes a plain POST"));
+                return Err(Refusal::invalid(
+                    "the pointer and accessibility routes take a plain POST",
+                ));
             }
         }
         Target::Internal { .. } => {

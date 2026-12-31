@@ -60,7 +60,7 @@ checks the same profile again.
 | Memory checkpoints, pause, resume, fork | Yes | Yes (local only) | Yes | [macos.md](macos.md) |
 | Archive, moves, replicas, rollback | Yes | No | [windows.md](windows.md) | [macos.md](macos.md) |
 | Disk snapshots, template publication, warm stock, resize, mounts | Yes (per backend) | No | [windows.md](windows.md) | [macos.md](macos.md) |
-| Desktop (screen, pointer) | Optional | No; Android's own `screencap` and `input` | Over its network (RDP), no display device | A framebuffer, a tablet and a mouse |
+| Desktop (screen, pointer) | Optional | No display device; the node runs Android's own `screencap` and `input` | Over its network (RDP), no display device | A framebuffer, a tablet and a mouse |
 
 The pages of each system own its exact admission table; this table is a summary. Apple's licence permits macOS virtual machines
 only on Apple-branded hardware; the node does not check it, and the operator decides where to run the macOS profile. On aarch64

@@ -1,6 +1,6 @@
 [package]
 name = "agentrun-macos-sys"
-description = "Raw macOS bindings of the desktop helper: Core Foundation's types, the Accessibility API's AXUIElement and AXValue, and Core Graphics keyboard events; empty off macOS"
+description = "Raw macOS bindings of the desktop helper: Core Foundation's types, the Accessibility API's AXUIElement and AXValue, Core Graphics keyboard events and the I/O registry's root; empty off macOS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

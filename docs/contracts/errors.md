@@ -198,19 +198,20 @@ answers `503 owner_unavailable`; it never reaches a client.
 | 404 | `not_found` | no | No such sandbox |
 | 409 | `explicit_resume_required` | no | A paused sandbox that traffic may not wake |
 | 409 | `owner_unresolved` | no | Archived, as an API server answered |
-| 409 | `unsupported` | no | A screen or pointer route on a VM with no display |
+| 409 | `unsupported` | no | A desktop route on a guest that has no such desktop, or no program for it |
+| 409 | `guest_refused` | no | A desktop's helper refused the request: the element is gone or is another one now. The message is the guest's |
 | 410 | `gone` | no | Deleted, as an API server or the owner answered |
 | 429 | `connection_limit` | yes | A replica's, a node's or a sandbox's connection bound |
 | 503 | `restoring` | yes | A restore of the sandbox is on its way, as an API server answered; `Retry-After` is the server's |
 | 503 | `owner_unavailable` | yes | The owner or the guest cannot be reached, or drains; `Retry-After: 1`, or what an API server said |
 | 503 | `route_closed` | yes | The SDK route is closed while the daemon starts; `Retry-After: 1` |
-| 504 | `outcome_unknown` | yes for `GET`, `HEAD`, `OPTIONS` and `TRACE`, with `Retry-After: 1`; no for every other method | The request went to the owner, or from the owner to the guest, and no answer head came: it may have run |
+| 504 | `outcome_unknown` | yes for `GET`, `HEAD`, `OPTIONS` and `TRACE` and for a read of a desktop's elements, with `Retry-After: 1`; no for every other request | The request went to the owner, or from the owner to the guest, and no answer head came: it may have run |
 
 On the SDK origin the public ingress says these errors in the SDK's words, with the native code beside
 ([contracts/e2b-facade.md](e2b-facade.md#errors-on-the-sdk-origin)).
 
 **`owner_unavailable` says that nothing of the request reached a guest**, so every method may be sent again; a request that may have
-run is never answered with it. The SDK maps `outcome_unknown` to `operation_outcome_ambiguous`.
+run is never answered with it. The SDK maps `outcome_unknown` to `operation_outcome_ambiguous`, and `guest_refused` to `lifecycle_conflict`.
 
 ## Vectors
 

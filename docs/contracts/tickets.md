@@ -16,7 +16,7 @@ of the canonical JSON claims, and of an Ed25519 signature over exactly those pay
 |---|---|
 | `ver` | Claims version, 1; another version is refused by number |
 | `kid` | The signing key's ID: 1 to 128 characters of `[A-Za-z0-9._-]` |
-| `profile` | `connect`: the agent stream, every port, and a desktop guest's screen and pointer; `ingress`: one port through the path ingress; `port`: a raw stream to one guest port and nothing else, for what leaves the caller's hands, such as a browser's desktop link |
+| `profile` | `connect`: the agent stream, every port, and a desktop guest's screen, pointer and elements; `ingress`: one port through the path ingress; `port`: a raw stream to one guest port and nothing else, for what leaves the caller's hands, such as a browser's desktop link |
 | `tenant` | Must equal the tenant the `sandbox_id` encodes |
 | `sandbox_id` | The one sandbox granted |
 | `port` | Present on an `ingress` and a `port` ticket only, 1 to 65535 |

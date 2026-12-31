@@ -1,4 +1,4 @@
-//! The six operations over an accessibility API and a keyboard, the same on every system so they
+//! The seven operations over an accessibility API and a keyboard, the same on every system so they
 //! are tested against a scripted tree.
 //!
 //! - `tree` reads an application's elements depth first, one batched attribute read per
@@ -10,7 +10,8 @@
 //!   application, and each one's index among its parent's children.
 //! - `press`, `set_value` and `focus` resolve the element again from its path, refuse it where the
 //!   element there has another role than the path says, and act.
-//! - `keys` posts the text, then each chord, and waits one interval after each stroke.
+//! - `keys` posts the text, then each chord, and waits one interval after each stroke. `scroll`
+//!   turns the wheel where the pointer is, and waits as long.
 //!
 //! Without the grant an operation needs, the helper refuses before it reads or posts anything.
 
@@ -58,6 +59,7 @@ pub struct Window {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Attributes<N> {
     pub role: Option<String>,
+    pub identifier: Option<String>,
     pub subrole: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
@@ -82,6 +84,9 @@ pub trait Accessibility {
 
     /// The windows on the screen, front to back.
     fn windows(&self) -> Result<Vec<Window>, Error>;
+
+    /// Whether the session on the screen is locked, as far as the system says.
+    fn locked(&self) -> bool;
 
     /// How long the request has been served.
     fn elapsed(&self) -> Duration;
@@ -124,13 +129,16 @@ pub trait Accessibility {
     fn set_focused(&self, node: &Self::Node) -> Result<(), Error>;
 }
 
-/// A keyboard that posts strokes.
+/// A keyboard and a wheel that post their events.
 pub trait Keyboard {
     /// Whether this process holds the PostEvent grant.
     fn allowed(&self) -> bool;
 
     /// Posts one stroke: its key down and key up.
     fn post(&self, stroke: &Stroke) -> Result<(), Error>;
+
+    /// Posts one turn of the wheel, in pixels towards the top and the right.
+    fn scroll(&self, up: i32, right: i32) -> Result<(), Error>;
 
     /// Waits after a stroke.
     fn pause(&self, interval: Duration);
@@ -146,14 +154,28 @@ where
     A: Accessibility,
     K: Keyboard,
 {
-    if let AccessibilityRequest::Keys { text, chords } = request {
+    // What is posted needs another grant than what is asked of an application.
+    let allowed = || {
         ensure!(keyboard.allowed(), NoGrantSnafu { grant: "PostEvent" });
-        for stroke in plan(text, chords) {
-            keyboard.post(&stroke)?;
-            // After the last one too: the caller's next click must not overtake it.
-            keyboard.pause(KEY_INTERVAL);
+        Ok::<_, Error>(())
+    };
+    match request {
+        AccessibilityRequest::Keys { text, chords } => {
+            allowed()?;
+            for stroke in plan(text, chords) {
+                keyboard.post(&stroke)?;
+                // After the last one too: the caller's next click must not overtake it.
+                keyboard.pause(KEY_INTERVAL);
+            }
+            return Ok(AccessibilityAnswer::Done {});
         }
-        return Ok(AccessibilityAnswer::Done {});
+        AccessibilityRequest::Scroll { up, right } => {
+            allowed()?;
+            keyboard.scroll(*up, *right)?;
+            keyboard.pause(KEY_INTERVAL);
+            return Ok(AccessibilityAnswer::Done {});
+        }
+        _ => {}
     }
     ensure!(
         accessibility.trusted(),
@@ -183,7 +205,9 @@ where
             ax.set_focused(&node)?;
             Ok(AccessibilityAnswer::Done {})
         }
-        AccessibilityRequest::Keys { .. } => Ok(AccessibilityAnswer::Done {}),
+        AccessibilityRequest::Keys { .. } | AccessibilityRequest::Scroll { .. } => {
+            Ok(AccessibilityAnswer::Done {})
+        }
     }
 }
 
@@ -196,6 +220,7 @@ fn element<N>(
 ) -> (Element, Vec<Option<N>>) {
     let Attributes {
         role,
+        identifier,
         subrole,
         title,
         description,
@@ -211,6 +236,7 @@ fn element<N>(
             indexes,
             role: role.unwrap_or_else(|| UNKNOWN_ROLE.to_string()),
         },
+        identifier,
         subrole,
         title,
         description,
@@ -293,15 +319,19 @@ impl<A: Accessibility> Walk<'_, A> {
 ///
 /// The system-wide element's focused application is not asked: that call answers a process
 /// outside a user's session, as this one is, with an error every time.
+///
+/// A locked session shows no application's window either. That is an answer of its own: there may
+/// well be an open one, and keys, which still go to the login window, can unlock the session.
 fn frontmost<A: Accessibility>(ax: &A) -> Result<Window, Error> {
     ax.windows()?
         .into_iter()
         .find(|window| window.layer == WINDOW_LAYER)
         .ok_or_else(|| {
-            ElementSnafu {
-                reason: "no application has a window on the screen: open one, or name a process",
-            }
-            .build()
+            let reason = match ax.locked() {
+                true => "the session on the screen is locked: its password unlocks it",
+                false => "no application has a window on the screen: open one, or name a process",
+            };
+            ElementSnafu { reason }.build()
         })
 }
 

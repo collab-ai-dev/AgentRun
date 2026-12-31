@@ -4,7 +4,7 @@
 //! status that says whether to retry.
 //!
 //! - [`request`]: the request read with its deadline and decoded against its bounds.
-//! - [`serve`]: the six operations over an [`Accessibility`] API and a [`Keyboard`]: a tree read
+//! - [`serve`]: the seven operations over an [`Accessibility`] API and a [`Keyboard`]: a tree read
 //!   depth first under a depth and an element count (a child that is one of its own ancestors is
 //!   left out), the element at a point and its path, `AXPress`, `AXValue`, focus, and keys. A
 //!   request's element is resolved again from its path and refused where its role changed.

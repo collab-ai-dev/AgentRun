@@ -21,8 +21,10 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::guest::{AGENT_PORT, read_line};
 use crate::headers::CAPABILITY_HEADER;
-use crate::route::{Lifecycle, ResumeMode, SdkRoute};
-use crate::support::{connect_ticket, in_state, ingress_ticket, issuer, run, running, sandbox};
+use crate::route::{DesktopSystem, Lifecycle, ResumeMode, SdkRoute};
+use crate::support::{
+    Play, Programs, connect_ticket, in_state, ingress_ticket, issuer, run, running, sandbox,
+};
 
 const FORWARDING_KEY: [u8; 32] = [5; 32];
 
@@ -40,6 +42,8 @@ pub(crate) struct FakeGuest {
     pub(crate) hold: Option<Arc<tokio::sync::Semaphore>>,
     /// The path and the daemon's credential of each request that reached the guest.
     pub(crate) reached: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+    /// Runs programs on the agent port, which echoes without it.
+    pub(crate) programs: Option<Arc<Programs>>,
 }
 
 impl GuestDial for FakeGuest {
@@ -54,6 +58,10 @@ impl GuestDial for FakeGuest {
             hold.acquire().await.unwrap().forget();
         }
         let (host, guest) = duplex(64 * 1024);
+        if let Some(programs) = self.programs.clone().filter(|_| port == AGENT_PORT) {
+            tokio::spawn(programs.serve(guest));
+            return Ok(host);
+        }
         tokio::spawn(guest_side(
             guest,
             port,
@@ -809,6 +817,160 @@ async fn a_desktop_route_without_a_display_is_unsupported_and_a_paused_one_unava
         0,
         "a desktop route wakes nothing"
     );
+}
+
+fn desktop_request(token: &str, route: &str, body: &str) -> Request<Full<Bytes>> {
+    let method = if route == "screen" {
+        Method::GET
+    } else {
+        Method::POST
+    };
+    Request::builder()
+        .method(method)
+        .uri(format!("/v1/sandboxes/{}/{route}", sandbox(1)))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+        .unwrap()
+}
+
+/// A node whose one guest shows the desktop of `system` and runs programs as `plays` say.
+fn desktop_node(
+    system: DesktopSystem,
+    plays: impl IntoIterator<Item = Play>,
+) -> (Harness, Arc<Programs>, Route) {
+    let programs = Programs::playing(plays);
+    let guest = FakeGuest {
+        programs: Some(Arc::clone(&programs)),
+        ..FakeGuest::default()
+    };
+    let h = harness_with(IngressConfig::default(), guest);
+    let mut route = running(sandbox(1), run(1, 1));
+    route.desktop_system = system;
+    state(&h, vec![route.clone()]);
+    (h, programs, route)
+}
+
+const TREE: &str = r#"{"operation":"tree","application":null,"depth":3,"elements":10}"#;
+const TREE_READ: &str =
+    r#"{"answer":"tree","application":{"pid":1,"name":"Finder"},"elements":[],"truncated":false}"#;
+
+#[tokio::test]
+async fn the_elements_of_a_paused_desktop_are_read_after_a_wake_and_a_wrong_request_wakes_nobody() {
+    let (mut h, programs, route) = desktop_node(DesktopSystem::Macos, [Play::answers(TREE_READ)]);
+    let paused = in_state(route.clone(), Lifecycle::PausedLocalReady);
+    state(&h, vec![paused]);
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    for (body, expected) in [
+        ("{}", StatusCode::BAD_REQUEST),
+        (
+            r#"{"operation":"tree","application":null,"depth":65,"elements":1}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let request = desktop_request(&token, "accessibility", body);
+        let (status, ..) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert_eq!(h.ingress.wakes.in_flight(), 0);
+
+    let ingress = Arc::clone(&h.ingress);
+    let request = desktop_request(&token, "accessibility", TREE);
+    let asked = tokio::spawn(async move { ingress.handle(request).await });
+    let ask = loop {
+        if let Some(wire::from_net::Message::Resume(resume)) =
+            h.control.recv().await.unwrap().message
+        {
+            break resume;
+        }
+    };
+    let mut woken = route;
+    woken.run = Some(run(2, 2));
+    h.ingress.table.upsert(woken);
+    h.ingress.wakes.resumed(wire::Resumed {
+        ask: ask.ask,
+        outcome: Some(wire::resumed::Outcome::Resumed(wire::ResumedTo {
+            tenancy: 2,
+            execution_id: vec![2; 16],
+        })),
+    });
+    let (status, headers, answer) = text_of(asked.await.unwrap()).await;
+    assert_eq!((status, answer.as_str()), (StatusCode::OK, TREE_READ));
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(programs.asked.lock()[0].1, TREE.as_bytes());
+    no_session(&h).await;
+}
+
+#[tokio::test]
+async fn only_a_desktop_of_macos_has_elements_and_its_ticket_opens_no_port() {
+    let (h, programs, _) = desktop_node(DesktopSystem::Android, []);
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let request = desktop_request(&token, "accessibility", TREE);
+    let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::CONFLICT, Some("unsupported"))
+    );
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    for route in ["accessibility", "pointer", "screen"] {
+        let request = desktop_request(&token, route, TREE);
+        let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+        assert_eq!(
+            (status, code.as_deref()),
+            (StatusCode::FORBIDDEN, Some("capability_scope_denied")),
+            "{route}"
+        );
+    }
+    assert!(programs.asked.lock().is_empty());
+}
+
+#[tokio::test]
+async fn an_android_guest_shows_its_screen_and_is_touched_through_its_own_programs() {
+    let mut screen: Vec<u8> = [2u32, 1, 1, 1]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    screen.extend([1, 2, 3, 255, 4, 5, 6, 255]);
+    let (h, programs, _) = desktop_node(
+        DesktopSystem::Android,
+        [
+            Play::answers(screen.clone()),
+            Play::answers(screen),
+            Play::answers(""),
+            Play::ends(125, "", "Android does not run"),
+            Play::ends(1, "", ""),
+        ],
+    );
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let request = desktop_request(&token, "screen", "");
+    let response = Arc::clone(&h.ingress).handle(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tag = response.headers()["etag"].clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let mut request = desktop_request(&token, "screen", "");
+    request.headers_mut().insert("if-none-match", tag);
+    let response = Arc::clone(&h.ingress).handle(request).await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+    let tap = r#"{"actions":[{"kind":"tap","at":{"x":3,"y":4}}]}"#;
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        let request = desktop_request(&token, "pointer", tap);
+        let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+        answers.push((status.as_u16(), code.unwrap_or_default()));
+    }
+    let expected = [
+        (204, ""),
+        (503, "owner_unavailable"),
+        (504, "outcome_unknown"),
+    ];
+    assert_eq!(
+        answers,
+        expected.map(|(status, code)| (status, code.to_owned()))
+    );
+    let asked = programs.asked.lock();
+    assert_eq!(asked[0].0.last().unwrap(), "/system/bin/screencap");
+    assert_eq!(asked[2].0.last().unwrap(), "cmd input tap 3 4");
 }
 
 #[tokio::test]

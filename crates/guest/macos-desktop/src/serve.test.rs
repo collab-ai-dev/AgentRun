@@ -27,6 +27,7 @@ struct FakeTree {
     at_point: Option<usize>,
     log: RefCell<Vec<String>>,
     windows: Vec<Window>,
+    locked: bool,
     /// The time served, and what each read adds to it.
     elapsed: Cell<Duration>,
     read_takes: Duration,
@@ -94,6 +95,7 @@ impl FakeTree {
                 window(42, 0, "The Finder"),
                 window(9, 0, "Terminal"),
             ],
+            locked: false,
             elapsed: Cell::default(),
             read_takes: Duration::ZERO,
         }
@@ -132,6 +134,10 @@ impl Accessibility for FakeTree {
         Ok(self.windows.clone())
     }
 
+    fn locked(&self) -> bool {
+        self.locked
+    }
+
     fn elapsed(&self) -> Duration {
         self.elapsed.get()
     }
@@ -144,6 +150,7 @@ impl Accessibility for FakeTree {
         Ok(Attributes {
             role: (!element.role.is_empty()).then(|| element.role.to_string()),
             title: element.title.clone(),
+            identifier: element.title.as_ref().map(|title| format!("id-{title}")),
             enabled: (element.role == "AXButton").then_some(false),
             frame: Some(Frame {
                 x: 1.0,
@@ -228,6 +235,7 @@ impl Accessibility for FakeTree {
 struct FakeKeyboard {
     denied: bool,
     strokes: RefCell<Vec<Stroke>>,
+    turns: RefCell<Vec<(i32, i32)>>,
     pauses: RefCell<Vec<Duration>>,
 }
 
@@ -238,6 +246,11 @@ impl Keyboard for FakeKeyboard {
 
     fn post(&self, stroke: &Stroke) -> Result<(), Error> {
         self.strokes.borrow_mut().push(stroke.clone());
+        Ok(())
+    }
+
+    fn scroll(&self, up: i32, right: i32) -> Result<(), Error> {
+        self.turns.borrow_mut().push((up, right));
         Ok(())
     }
 
@@ -363,6 +376,8 @@ fn a_read_of_no_named_application_reads_the_one_in_front() {
     let (application, ..) = tree_of(serve(&request, &tree, &keyboard).unwrap());
     assert_eq!(application.pid, 42);
     assert_eq!(application.name.as_deref(), Some("The Finder"));
+    let (_, elements, _) = tree_of(serve(&request, &tree, &keyboard).unwrap());
+    assert_eq!(elements[0].identifier.as_deref(), Some("id-Finder"));
 
     // A desktop that has just started draws its background and has no window yet.
     tree.windows.truncate(2);
@@ -373,6 +388,18 @@ fn a_read_of_no_named_application_reads_the_one_in_front() {
         "{error}"
     );
     assert_eq!(error.exit(), HelperExitAlias::Refused, "not to be retried");
+
+    // A locked session has none either, and says so.
+    tree.locked = true;
+    let error = serve(&request, &tree, &keyboard).unwrap_err();
+    assert!(error.to_string().contains("is locked"), "{error}");
+    assert_eq!(error.exit(), HelperExitAlias::Refused, "not to be retried");
+    // Whoever knows the password can still type it.
+    let keys = AccessibilityRequest::Keys {
+        text: "password".to_string(),
+        chords: Vec::new(),
+    };
+    serve(&keys, &tree, &keyboard).unwrap();
 }
 
 /// A page that redraws, or a menu that closes, while it is read.
@@ -611,6 +638,30 @@ fn keys_post_the_text_then_each_chord_one_stroke_per_interval() {
     // The last one too: a click that follows the answer must find the text typed.
     assert_eq!(*keyboard.pauses.borrow(), vec![KEY_INTERVAL; 4]);
     assert!(tree.log.borrow().is_empty(), "keys read no element");
+}
+
+#[test]
+fn a_scroll_is_one_turn_of_the_wheel_and_its_pause() {
+    // The wheel asks no application, and needs no grant for it.
+    let mut tree = FakeTree::new();
+    tree.trusted = false;
+    let keyboard = FakeKeyboard::default();
+    let request = AccessibilityRequest::Scroll {
+        up: 50,
+        right: -100,
+    };
+    assert_eq!(
+        serve(&request, &tree, &keyboard).unwrap(),
+        AccessibilityAnswer::Done {}
+    );
+    assert_eq!(*keyboard.turns.borrow(), [(50, -100)]);
+    assert_eq!(*keyboard.pauses.borrow(), [KEY_INTERVAL]);
+    let denied = FakeKeyboard {
+        denied: true,
+        ..FakeKeyboard::default()
+    };
+    assert!(serve(&request, &tree, &denied).is_err());
+    assert!(denied.turns.borrow().is_empty());
 }
 
 #[test]

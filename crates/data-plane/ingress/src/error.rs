@@ -241,6 +241,7 @@ impl ErrorExt for RequestError {
                 PublicCode::ExplicitResumeRequired.answer()
             }
             DataPlaneCode::Unsupported => PublicCode::UnsupportedCombination.answer(),
+            DataPlaneCode::GuestRefused => PublicCode::LifecycleConflict.answer(),
             DataPlaneCode::Gone => PublicCode::Gone.answer(),
             DataPlaneCode::ConnectionLimit => PublicCode::RateLimited.answer(),
             DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {

@@ -46,9 +46,7 @@ pub use client::{
     AmbiguousCreate, Client, ClientBuilder, IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER,
     REQUEST_ID_HEADER,
 };
-pub use desktop::{
-    ACCESSIBILITY_TIMEOUT, DIAGNOSTICS_TIMEOUT, DesktopLink, HELPER_TIMEOUT, new_desktop_grant,
-};
+pub use desktop::{DIAGNOSTICS_TIMEOUT, DesktopLink, HELPER_TIMEOUT, new_desktop_grant};
 pub use disk_versions::DiskVersionQuery;
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};

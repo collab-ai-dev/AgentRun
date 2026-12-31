@@ -1,4 +1,4 @@
-//! Core Graphics: keyboard events posted at the HID event tap, the geometry an `AXValue` wraps,
+//! Core Graphics: keyboard and wheel events posted at the HID event tap, the geometry an `AXValue` wraps,
 //! the windows on the screen, and the process's PostEvent grant.
 
 use core::ffi::c_ulong;
@@ -15,6 +15,8 @@ pub type CGEventFlags = u64;
 pub type CGEventTapLocation = u32;
 /// The state an event source keeps.
 pub type CGEventSourceStateID = i32;
+/// What a turn of the wheel is counted in.
+pub type CGScrollEventUnit = u32;
 /// A UTF-16 unit.
 pub type UniChar = u16;
 /// A count of UTF-16 units.
@@ -51,6 +53,9 @@ pub const kCGHIDEventTap: CGEventTapLocation = 0;
 /// A source whose state is the HID system's.
 pub const kCGEventSourceStateHIDSystemState: CGEventSourceStateID = 1;
 
+/// A turn of the wheel in pixels.
+pub const kCGScrollEventUnitPixel: CGScrollEventUnit = 0;
+
 /// No window: a list is relative to none.
 pub const kCGNullWindowID: CGWindowID = 0;
 /// The windows on the screen, front to back.
@@ -62,6 +67,8 @@ pub const kCGEventFlagMaskShift: CGEventFlags = 0x0002_0000;
 pub const kCGEventFlagMaskControl: CGEventFlags = 0x0004_0000;
 pub const kCGEventFlagMaskAlternate: CGEventFlags = 0x0008_0000;
 pub const kCGEventFlagMaskCommand: CGEventFlags = 0x0010_0000;
+pub const kCGEventFlagMaskNumericPad: CGEventFlags = 0x0020_0000;
+pub const kCGEventFlagMaskSecondaryFn: CGEventFlags = 0x0080_0000;
 
 #[allow(unsafe_code)]
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -82,6 +89,16 @@ unsafe extern "C" {
         stringLength: UniCharCount,
         unicodeString: *const UniChar,
     );
+    /// An event of `wheelCount` wheels where the pointer is (Create rule); `source` may be null.
+    /// The first wheel's positive turn is towards the top, the second's towards the left.
+    pub fn CGEventCreateScrollWheelEvent2(
+        source: CGEventSourceRef,
+        units: CGScrollEventUnit,
+        wheelCount: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> CGEventRef;
     pub fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
     pub fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
 

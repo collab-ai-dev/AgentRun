@@ -77,10 +77,24 @@ pub enum ScreenOutcome {
 pub enum PointerOutcome {
     /// Every action was done.
     Done,
-    /// Nothing was done: another request of the sandbox ran, or the guest took no events.
+    /// Nothing was done: another request of the sandbox ran, or the guest took none now.
     Busy,
     /// No device, or one that stopped in the middle.
     Failed,
+}
+
+/// How a request to a guest's desktop helper ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum HelperOutcome {
+    /// The helper answered.
+    Done,
+    /// The guest refused it, or has no helper.
+    Refused,
+    /// Nothing was done, and it may be asked again.
+    Busy,
+    /// Nobody knows whether it was done.
+    Unknown,
 }
 
 /// The edges of a screen's encode, in seconds.
@@ -147,6 +161,8 @@ pub struct IngressMetrics {
     pub desktop_screen_encode_seconds: Histogram<8>,
     /// Pointer requests of desktop guests, by how they ended.
     pub desktop_pointers_total: Counter<PointerOutcome, { PointerOutcome::CARDINALITY }>,
+    /// Requests for the elements and keys of desktop guests, by how they ended.
+    pub desktop_accessibility_total: Counter<HelperOutcome, { HelperOutcome::CARDINALITY }>,
     /// Network channel connections the process refused or ended for a broken rule.
     pub channel_refusals_total: Counter,
 }

@@ -63,6 +63,7 @@ data_plane_codes! {
     ExplicitResumeRequired => "explicit_resume_required", 409, false;
     OwnerUnresolved => "owner_unresolved", 409, false;
     Unsupported => "unsupported", 409, false;
+    GuestRefused => "guest_refused", 409, false;
     Gone => "gone", 410, false;
     ConnectionLimit => "connection_limit", 429, true;
     Restoring => "restoring", 503, true;

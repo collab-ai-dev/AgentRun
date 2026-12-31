@@ -640,7 +640,9 @@ fn serve(node: &FakeNode, id: SandboxId) {
 
 fn sdk_of(node: &FakeNode, id: SandboxId) -> Option<agentrun_node_channel::net::v1::SdkRoute> {
     let entry = node.engine().core.row(&id).unwrap();
-    crate::subsystems::route_of(node.dir.path(), &entry, false).and_then(|route| route.sdk)
+    let guests =
+        crate::subsystems::Guests::new(node.dir.path(), &agentrun_artifact_format::profile::LINUX);
+    crate::subsystems::route_of(&guests, &entry, false).and_then(|route| route.sdk)
 }
 
 #[test]

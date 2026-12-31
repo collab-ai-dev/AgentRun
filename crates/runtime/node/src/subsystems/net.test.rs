@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame, frame_length};
-use agentrun_node_store::RowObserver;
+use agentrun_node_store::{NodeState, RowObserver};
 use prost::Message;
 
 use super::{KeptLink, NetConnection, NetPlane};
@@ -526,9 +526,32 @@ fn a_route_says_what_the_row_says_and_asks_no_file() {
     let node = FakeNode::new();
     let id = node.create();
     let row = node.engine().store().row(&id).unwrap();
-    let nowhere = std::path::Path::new("/nowhere");
+    let guests = |profile| super::Guests::new("/nowhere", profile);
+    let nowhere = &guests(&agentrun_artifact_format::profile::LINUX);
     let route = super::route_of(nowhere, &row, false).unwrap();
     assert_eq!(route.desktop, None);
+    assert_eq!(route.desktop_system(), wire::DesktopSystem::Unspecified);
+    // Whose desktop it is, the route of a paused sandbox says too.
+    let mut rests = (*row).clone();
+    rests.state = NodeState::Paused;
+    for (profile, system) in [
+        (
+            &agentrun_artifact_format::profile::MACOS,
+            wire::DesktopSystem::Macos,
+        ),
+        (
+            &agentrun_artifact_format::profile::ANDROID,
+            wire::DesktopSystem::Android,
+        ),
+        // A Windows desktop is a service of the guest's network.
+        (
+            &agentrun_artifact_format::profile::WINDOWS,
+            wire::DesktopSystem::Unspecified,
+        ),
+    ] {
+        let route = super::route_of(&guests(profile), &rests, false).unwrap();
+        assert_eq!(route.desktop_system(), system, "{}", profile.name);
+    }
     let mut shows = (*row).clone();
     shows.record.display = true;
     let desktop = super::route_of(nowhere, &shows, false).unwrap().desktop;

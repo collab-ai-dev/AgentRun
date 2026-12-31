@@ -30,7 +30,7 @@ pub use agent::{
     SessionEvent, SessionEvents, SessionInputHandle, agent_key,
 };
 pub use agentrun_guest_wire::{AgentError, AgentErrorCode, GuestWireVersion, IdempotencyKey};
-pub use desktop::Screen;
+pub use desktop::{ACCESSIBILITY_TIMEOUT, Screen};
 pub use port::PortStream;
 pub use wire::{
     DownloadOptions, ExecAccepted, ExecRequest, ExecResult, FileKind, FileStat, HttpLivenessProbe,
@@ -204,6 +204,8 @@ struct Call<'a> {
     body: Bytes,
     /// Whether it may be sent again once the owner may have it.
     replay: Replay,
+    /// How long the owner may take for what is asked, beside the time of any request.
+    takes: Duration,
 }
 
 /// The owner's answer to a request that it took.
@@ -328,6 +330,7 @@ impl Client {
             headers,
             body: Bytes::new(),
             replay: Replay::Safe,
+            takes: Duration::ZERO,
         };
         match self.exchange(target, &call).await? {
             Answer::Stream(io) => Ok(io),
@@ -402,7 +405,7 @@ impl Client {
     async fn exchange_once(&self, target: &DataPlaneTarget, call: &Call<'_>) -> Result<Answer> {
         let uri = target.endpoint.uri(call.path, "")?;
         let authority = target.endpoint.authority().to_string();
-        let timeout = self.inner.request_timeout;
+        let timeout = self.inner.request_timeout + call.takes;
         let exchange = async {
             let io = self.inner.transport.dial(&uri).await?;
             let (mut sender, connection) = hyper::client::conn::http1::handshake(io)

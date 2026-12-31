@@ -11,11 +11,13 @@ fn every_action_round_trips() {
     let json = actions(&[
         &format!(r#"{{"kind":"move","at":{POINT}}}"#),
         &format!(r#"{{"kind":"tap","at":{POINT},"button":"right"}}"#),
+        &format!(r#"{{"kind":"tap","at":{POINT},"button":"left","hold_ms":10000}}"#),
         &format!(r#"{{"kind":"drag","from":{POINT},"to":{{"x":65535,"y":0}}}}"#),
-        &format!(r#"{{"kind":"wheel","at":{POINT},"notches":-20}}"#),
+        &format!(r#"{{"kind":"drag","from":{POINT},"to":{POINT},"duration_ms":50}}"#),
+        &format!(r#"{{"kind":"wheel","at":{POINT},"notches":-20,"notches_right":20}}"#),
     ]);
     let request = PointerRequest::decode(json.as_bytes()).unwrap();
-    assert_eq!(request.actions.len(), 4);
+    assert_eq!(request.actions.len(), 6);
     assert_eq!(request.encode().unwrap(), json.as_bytes());
 }
 
@@ -28,8 +30,21 @@ fn a_tap_defaults_to_the_left_button() {
         PointerAction::Tap {
             at: ScreenPoint { x: 10, y: 20 },
             button: PointerButton::Left,
+            hold_ms: None,
         }
     );
+}
+
+#[test]
+fn a_hold_and_a_drag_have_their_longest_and_a_drag_its_shortest_time() {
+    let tap = |ms: u32| format!(r#"{{"kind":"tap","at":{POINT},"hold_ms":{ms}}}"#);
+    let drag =
+        |ms: u32| format!(r#"{{"kind":"drag","from":{POINT},"to":{POINT},"duration_ms":{ms}}}"#);
+    let admits = |action: String| PointerRequest::decode(actions(&[&action]).as_bytes()).is_ok();
+    assert!(admits(tap(0)) && admits(tap(10_000)));
+    assert!(!admits(tap(10_001)) && !admits(tap(65_536)));
+    assert!(admits(drag(50)) && admits(drag(10_000)));
+    assert!(!admits(drag(49)) && !admits(drag(10_001)));
 }
 
 #[test]
@@ -53,14 +68,21 @@ fn a_wheel_turns_1_to_20_notches_either_way() {
         assert!(PointerRequest::decode(json.as_bytes()).is_ok(), "{notches}");
     }
     for notches in ["0", "21", "-21", "128", "1.5"] {
-        let json = actions(&[&format!(
-            r#"{{"kind":"wheel","at":{POINT},"notches":{notches}}}"#
-        )]);
-        assert!(
-            PointerRequest::decode(json.as_bytes()).is_err(),
-            "{notches}"
-        );
+        for turn in ["notches", "notches_right"] {
+            let json = actions(&[&format!(
+                r#"{{"kind":"wheel","at":{POINT},"{turn}":{notches}}}"#
+            )]);
+            assert!(
+                PointerRequest::decode(json.as_bytes()).is_err(),
+                "{turn} {notches}"
+            );
+        }
     }
+    // Sideways alone, and never past the bound beside a turn that is within it.
+    let right = r#"{"kind":"wheel","at":{"x":1,"y":1},"notches_right":-1}"#;
+    assert!(PointerRequest::decode(actions(&[right]).as_bytes()).is_ok());
+    let both = r#"{"kind":"wheel","at":{"x":1,"y":1},"notches":1,"notches_right":21}"#;
+    assert!(PointerRequest::decode(actions(&[both]).as_bytes()).is_err());
 }
 
 #[test]

@@ -276,6 +276,20 @@ message Route {
   // The display and pointer devices of the VMM serving a desktop guest,
   // while one does; absent for a VM with no display. Added in 1.1.
   optional DesktopDevices desktop = 12;
+  // Whose desktop the guest shows, in every state: a request is refused for
+  // the wrong system before it wakes a paused sandbox.
+  DesktopSystem desktop_system = 13;
+}
+
+// The systems whose desktop the network process serves.
+enum DesktopSystem {
+  // None: a Linux guest, or a Windows one, whose desktop is a service of its
+  // network.
+  DESKTOP_SYSTEM_UNSPECIFIED = 0;
+  // The VM's display and tablet, and the desktop helper in the guest.
+  DESKTOP_SYSTEM_MACOS = 1;
+  // Android's own programs.
+  DESKTOP_SYSTEM_ANDROID = 2;
 }
 
 // A desktop VM's devices, as paths beside its VMM.
@@ -284,8 +298,8 @@ message DesktopDevices {
   bytes framebuffer = 1;
   // The tablet's datagram socket: absolute moves, buttons, touch.
   bytes tablet = 2;
-  // The mouse's datagram socket: relative moves, buttons, the wheel.
-  bytes mouse = 3;
+  // The mouse's socket: a desktop's wheel is the helper's.
+  reserved 3;
 }
 
 enum DataPlane {

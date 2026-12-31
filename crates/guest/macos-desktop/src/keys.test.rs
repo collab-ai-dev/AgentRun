@@ -62,6 +62,38 @@ fn a_chord_presses_its_key_with_its_modifiers() {
     assert!(strokes[2].modifiers.shift);
 }
 
+/// The system begins a new event with the flags of the last one that any program posted.
+#[test]
+fn each_event_says_its_own_flags_and_the_last_of_a_chord_says_none() {
+    let press = |key: NamedKey, modifiers: Vec<Modifier>| {
+        let chord = Chord {
+            key: Key::Named(key),
+            modifiers,
+        };
+        plan("", &[chord]).remove(0)
+    };
+    let marks = |keypad, function| Marks { keypad, function };
+    let none = Modifiers::default();
+    for (key, own) in [
+        (NamedKey::Right, marks(true, true)),
+        (NamedKey::Up, marks(true, true)),
+        (NamedKey::Home, marks(false, true)),
+        (NamedKey::PageDown, marks(false, true)),
+        (NamedKey::ForwardDelete, marks(false, true)),
+        (NamedKey::Return, Marks::default()),
+        (NamedKey::Delete, Marks::default()),
+    ] {
+        let stroke = press(key, vec![]);
+        assert_eq!(stroke.flags(true), (none, own), "{key:?}");
+        assert_eq!(stroke.flags(false), (none, Marks::default()), "{key:?}");
+    }
+    let held = press(NamedKey::Left, vec![Modifier::Shift]);
+    assert!(held.flags(true).0.shift && held.flags(true).1.keypad);
+    assert_eq!(held.flags(false), (none, Marks::default()));
+    let typed = plan("a", &[]).remove(0);
+    assert_eq!(typed.flags(true), (none, Marks::default()));
+}
+
 #[test]
 fn every_named_key_and_ansi_character_has_its_own_code() {
     let named = [

@@ -1666,7 +1666,10 @@ impl<B: Backend> ControlProcess<B> {
                 .map_err(|error| DaemonError::component("open the local assembly", error))?
                 .with_backings(Arc::new(backings)),
         );
-        let net = Arc::new(NetPlane::new(&settings.system_dir, Arc::new(NoLink)));
+        let net = Arc::new(
+            NetPlane::new(&settings.system_dir, Arc::new(NoLink))
+                .of_guests(settings.guest_profile()),
+        );
         net.seed(&store.live_rows());
         store.observe(Arc::clone(&net) as Arc<dyn RowObserver>);
         let remote = RemoteChannel::new(&remote_socket).with_health(Arc::clone(&health));

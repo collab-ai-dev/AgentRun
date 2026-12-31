@@ -63,6 +63,7 @@ fn a_connect_ticket_covers_every_connect_operation_of_its_sandbox() {
         Access::PortStream(8080),
         Access::Screen,
         Access::Pointer,
+        Access::Accessibility,
     ] {
         t.authorize(&sandbox(SANDBOX), access).unwrap();
     }
@@ -98,6 +99,7 @@ fn an_ingress_ticket_covers_one_port_through_the_ingress() {
         Access::PortStream(8080),
         Access::Screen,
         Access::Pointer,
+        Access::Accessibility,
     ] {
         assert_eq!(mismatch(SANDBOX, access), Some(ScopeMismatch::Profile));
     }
@@ -126,6 +128,7 @@ fn a_port_ticket_covers_a_stream_to_one_port_and_nothing_else() {
         Access::Agent,
         Access::Screen,
         Access::Pointer,
+        Access::Accessibility,
         Access::Ingress(3389),
     ] {
         assert_eq!(mismatch(SANDBOX, access), Some(ScopeMismatch::Profile));

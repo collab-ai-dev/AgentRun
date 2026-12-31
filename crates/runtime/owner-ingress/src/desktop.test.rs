@@ -14,7 +14,6 @@ fn slot(dir: &std::path::Path) -> (Slot, DesktopPaths) {
     let paths = DesktopPaths {
         framebuffer: dir.join("framebuffer"),
         tablet: dir.join("tablet.sock"),
-        mouse: dir.join("mouse.sock"),
     };
     let route = Route {
         desktop: Some(paths.clone()),
@@ -28,9 +27,22 @@ fn slot(dir: &std::path::Path) -> (Slot, DesktopPaths) {
     (slot, paths)
 }
 
-fn drag() -> Vec<pointer::Step> {
+/// A wheel that nothing here turns.
+struct NoWheel;
+
+impl pointer::Wheel for NoWheel {
+    async fn turn(&self, _up: i32, _right: i32) -> Result<(), Stopped> {
+        Err(Stopped::Never("no wheel".to_owned()))
+    }
+}
+
+/// A drag as the pointer route does it.
+async fn drag(paths: &DesktopPaths, slot: &Slot) -> Result<Response<Body>, Refusal> {
     let body = br#"{"actions":[{"kind":"drag","from":{"x":1,"y":1},"to":{"x":90,"y":90}}]}"#;
-    pointer::plan_of(body).unwrap()
+    let plan = pointer::plan_of(body).unwrap();
+    let (paths, ended) = (paths.clone(), slot.sessions.bind(slot.route.run));
+    let work = async move { pointer::send_plan(&plan, &paths, &ended, &NoWheel).await };
+    at_turn(slot, work).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -42,11 +54,11 @@ async fn a_client_that_leaves_in_a_drag_still_has_its_button_released() {
     assert!(slot.sessions.activity().is_none());
     {
         // The request is dropped in the middle of its plan, as a connection that breaks drops it.
-        let request = point(drag(), paths.clone(), &slot);
+        let request = drag(&paths, &slot);
         let left = tokio::time::timeout(pointer::SETTLE * 3, request).await;
         assert!(left.is_err());
         // Another request does not come between: its clicks would be part of the drag.
-        let refused = point(drag(), paths.clone(), &slot).await.unwrap_err();
+        let refused = drag(&paths, &slot).await.unwrap_err();
         assert_eq!(
             refused.data_plane_code(),
             Some(DataPlaneCode::ConnectionLimit)
@@ -61,6 +73,6 @@ async fn a_client_that_leaves_in_a_drag_still_has_its_button_released() {
     }
     assert_eq!(all.len(), 24, "the whole drag, its release the last of it");
     // The place is free, and the sandbox was in use though no session opened.
-    point(drag(), paths, &slot).await.unwrap();
+    drag(&paths, &slot).await.unwrap();
     assert!(matches!(slot.sessions.activity(), Some(Err(at)) if at > 0));
 }

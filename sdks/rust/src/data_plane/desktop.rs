@@ -1,9 +1,13 @@
-//! A desktop guest's screen and pointer, which its node serves from the VM's own devices: they
-//! work in a guest whose agent does not.
+//! A desktop guest's screen, its pointer, and the elements and keys of its applications, which its
+//! node serves. A macOS guest's screen and pointer are the VM's own devices: they work in a guest
+//! whose agent does not.
 
 use std::fmt;
+use std::time::Duration;
 
-use agentrun_desktop_protocol::PointerRequest;
+use agentrun_desktop_protocol::{
+    AccessibilityAnswer, AccessibilityRequest, HelperAnswer, HelperRequest, PointerRequest,
+};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -13,6 +17,10 @@ use super::{Answer, Call, DataPlaneTarget};
 use crate::client::Client;
 use crate::error::{DesktopSnafu, Result, UnexpectedAnswerSnafu};
 use crate::retry::Replay;
+
+/// The most that a node takes for one accessibility request: a tree read gives up after 30 seconds,
+/// and may wait for the request before it.
+pub const ACCESSIBILITY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How every PNG begins.
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -74,6 +82,7 @@ impl Client {
             headers,
             body: Bytes::new(),
             replay: Replay::Safe,
+            takes: Duration::ZERO,
         };
         let answer = self.exchange(target, &call).await?;
         let Answer::Whole {
@@ -118,10 +127,49 @@ impl Client {
             headers,
             body: request.encode().context(DesktopSnafu)?.into(),
             replay: Replay::Unsent,
+            takes: request.asked_time(),
         };
         match self.exchange(target, &call).await? {
             Answer::Whole { .. } => Ok(()),
             Answer::Stream(_) => switched(),
+        }
+    }
+
+    /// Asks the accessibility helper of `target`'s macOS desktop one thing: an application's
+    /// elements, the element at a point, a press, a value, the focus, or keys. It wakes a paused
+    /// sandbox. A read is sent again after any failure that may pass; an action only after a
+    /// refusal that says so, for an application that did not answer may have obeyed.
+    pub async fn accessibility(
+        &self,
+        target: &mut DataPlaneTarget,
+        request: &AccessibilityRequest,
+    ) -> Result<AccessibilityAnswer> {
+        let path = format!("/v1/sandboxes/{}/accessibility", target.sandbox_id);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let asked = HelperRequest::MacOs(request.clone());
+        let call = Call {
+            method: Method::POST,
+            path: &path,
+            headers,
+            body: asked.encode().context(DesktopSnafu)?.into(),
+            replay: if request.is_read() {
+                Replay::Safe
+            } else {
+                Replay::Unsent
+            },
+            takes: ACCESSIBILITY_TIMEOUT,
+        };
+        let Answer::Whole { status, body, .. } = self.exchange(target, &call).await? else {
+            return switched();
+        };
+        match asked.decode_answer(&body).context(DesktopSnafu)? {
+            HelperAnswer::Accessibility(answer) => Ok(answer),
+            HelperAnswer::Descriptor(_) => UnexpectedAnswerSnafu {
+                status: status.as_u16(),
+                text: "it is another helper's answer",
+            }
+            .fail(),
         }
     }
 }

@@ -301,7 +301,7 @@ fn pty_defaults_its_program_and_size() {
     let SandboxCommand::Pty(args) = sandbox_command(&["pty", SANDBOX]) else {
         panic!("pty");
     };
-    assert!(args.argv.is_empty());
+    assert_eq!(args.program(), ["/bin/sh"]);
     assert!(args.rows.is_none() && args.cols.is_none());
     let SandboxCommand::Pty(args) = sandbox_command(&[
         "pty", SANDBOX, "--rows", "40", "--cols", "100", "--", "bash", "-l",
@@ -310,6 +310,50 @@ fn pty_defaults_its_program_and_size() {
     };
     assert_eq!(args.argv, vec!["bash", "-l"]);
     assert_eq!((args.rows, args.cols), (Some(40), Some(100)));
+}
+
+#[test]
+fn a_command_in_android_goes_through_the_agent_s_own_program() {
+    const ENTER: [&str; 3] = [
+        "/run/agentrun-tools/bin/agentrun-agent",
+        "--android-exec",
+        "--",
+    ];
+    let SandboxCommand::Exec(args) = sandbox_command(&[
+        "exec",
+        SANDBOX,
+        "--android",
+        "--",
+        "getprop",
+        "sys.boot_completed",
+    ]) else {
+        panic!("exec");
+    };
+    let request = args.request();
+    assert_eq!(request.argv[..3], ENTER);
+    assert_eq!(request.argv[3..], ["getprop", "sys.boot_completed"]);
+    let SandboxCommand::Pty(args) = sandbox_command(&["pty", SANDBOX, "--android"]) else {
+        panic!("pty");
+    };
+    assert_eq!(args.program()[..3], ENTER);
+    assert_eq!(args.program()[3..], ["/system/bin/sh"]);
+    // What does not reach a command in Android is refused, not dropped.
+    for option in ["--user", "--cwd", "--env"] {
+        assert_eq!(
+            refuse(&[
+                "sandbox",
+                "exec",
+                SANDBOX,
+                "--android",
+                option,
+                "A=1",
+                "--",
+                "id"
+            ]),
+            ErrorKind::ArgumentConflict,
+            "{option}"
+        );
+    }
 }
 
 #[test]

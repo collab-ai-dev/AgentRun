@@ -15,8 +15,8 @@ fn a_route_survives_the_wire() {
     route.desktop = Some(crate::desktop::DesktopPaths {
         framebuffer: "/run/vm/display.fb".into(),
         tablet: "/run/vm/tablet.sock".into(),
-        mouse: "/run/vm/mouse.sock".into(),
     });
+    route.desktop_system = DesktopSystem::Macos;
     let wire = route.to_wire();
     assert_eq!(wire.auto_resume, None);
     assert_eq!(

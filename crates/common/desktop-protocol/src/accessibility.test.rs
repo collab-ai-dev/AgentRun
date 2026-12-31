@@ -20,6 +20,7 @@ fn element(pid: i32, indexes: Vec<u32>) -> Element {
             indexes,
             role: "AXButton".to_string(),
         },
+        identifier: Some("confirm".to_string()),
         subrole: None,
         title: Some("OK".to_string()),
         description: None,
@@ -47,10 +48,26 @@ fn every_request_round_trips() {
         r#"{"operation":"set_value","element":{"application":42,"indexes":[],"role":"AXTextField"},"value":"hello"}"#,
         r#"{"operation":"focus","element":{"application":-1,"indexes":[4294967295],"role":"AXWindow"}}"#,
         r#"{"operation":"keys","text":"héllo","chords":[{"key":"return","modifiers":[]},{"key":{"character":"c"},"modifiers":["command","shift"]}]}"#,
+        r#"{"operation":"scroll","up":-1000,"right":0}"#,
     ] {
         let decoded = request(json).unwrap();
         assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        // What reads may be asked again when its answer is lost.
+        let reads = ["tree", "element_at"].contains(&decoded.operation());
+        assert_eq!(decoded.is_read(), reads, "{json}");
     }
+}
+
+#[test]
+fn a_scroll_turns_and_stays_within_its_bound() {
+    let scroll = |up: i32, right: i32| {
+        request(&format!(
+            r#"{{"operation":"scroll","up":{up},"right":{right}}}"#
+        ))
+        .is_ok()
+    };
+    assert!(scroll(50, 0) && scroll(0, -1_000) && scroll(1_000, 1_000));
+    assert!(!scroll(0, 0) && !scroll(1_001, 0) && !scroll(1, i32::MIN));
 }
 
 #[test]

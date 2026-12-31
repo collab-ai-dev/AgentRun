@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use agentrun_desktop_protocol::WindowsDiagnostics;
-use agentrun_desktop_protocol::bounds::{MACOS_HELPER_PATH, WINDOWS_HELPER_PATH};
+use agentrun_desktop_protocol::bounds::WINDOWS_HELPER_PATH;
 use agentrun_guest_wire::agent::v1::{
     ExecutionOutput, FileCredit, FileOutput, GuestEnvelope, HostEnvelope, OutputStream,
     SessionOutput, guest_envelope, host_envelope,
@@ -296,7 +296,6 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                     }
                     program
                         if program == WINDOWS_HELPER_PATH
-                            || program == MACOS_HELPER_PATH
                             || argv == WindowsDiagnostics::COMMAND =>
                     {
                         self.helpers.insert(id, Vec::new());

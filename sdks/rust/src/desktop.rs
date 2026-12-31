@@ -1,18 +1,17 @@
-//! What a desktop guest's one-shot programs answer, run through authenticated exec.
+//! What a Windows guest's one-shot programs answer, run through authenticated exec.
 //!
 //! - **Windows desktops** open on demand: the client saves a [`DesktopGrant`], the guest's helper
 //!   sets up the account and the RDP listener that the grant names, and answers with the
 //!   certificate's digest, which every client compares before it sends the password.
-//! - **macOS desktops** are read and worked through their accessibility tree, one request at a time.
 //! - **Windows diagnostics** are collected on request, for a login or a service that failed.
 
 use std::time::Duration;
 
 use agentrun_desktop_protocol::bounds::MAX_HELPER_ANSWER_BYTES;
 use agentrun_desktop_protocol::{
-    AccessibilityAnswer, AccessibilityRequest, BrowserDesktop, BrowserOrigin,
-    CertificateDescriptor, DesktopGrant, DesktopPassword, DesktopProxyAccess, DesktopRequest,
-    GrantId, Helper, HelperAnswer, HelperExit, HelperRequest, Secret, WindowsDiagnostics,
+    BrowserDesktop, BrowserOrigin, CertificateDescriptor, DesktopGrant, DesktopPassword,
+    DesktopProxyAccess, DesktopRequest, GrantId, Helper, HelperAnswer, HelperExit, HelperRequest,
+    Secret, WindowsDiagnostics,
 };
 use agentrun_identity::SandboxId;
 use snafu::ResultExt;
@@ -25,10 +24,6 @@ use crate::error::{DesktopSnafu, Error, HelperSnafu, Result, TimeoutSnafu, TlsSn
 /// The bound of one helper call: a first open creates an account and a certificate, a close waits
 /// for the user's programs.
 pub const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
-
-/// The bound of one accessibility request, where the client's bound of a helper is not shorter: a
-/// tree read gives up after 30 seconds.
-pub const ACCESSIBILITY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The bound of the Windows diagnostics, where the client's bound of a helper is not shorter.
 pub const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(90);
@@ -151,22 +146,6 @@ impl Client {
         })
     }
 
-    /// Asks the accessibility helper of a macOS guest one thing: an application's elements, the
-    /// element at a point, a press, a value, the focus, or keys. A refusal that `is_retryable` is
-    /// an application that did not answer in time; it may have done an action all the same.
-    pub async fn accessibility(
-        &self,
-        sandbox: &SandboxId,
-        request: &AccessibilityRequest,
-    ) -> Result<AccessibilityAnswer> {
-        let request = HelperRequest::MacOs(request.clone());
-        let output = self.helper(sandbox, &request).await?;
-        match request.decode_answer(&output).context(DesktopSnafu)? {
-            HelperAnswer::Accessibility(answer) => Ok(answer),
-            HelperAnswer::Descriptor(_) => other_system(Helper::MacOs),
-        }
-    }
-
     /// Collects what a Windows guest says of its services, sessions, network, devices and last
     /// events. It holds the tenant's data: keep it where only its reader can read it.
     pub async fn windows_diagnostics(&self, sandbox: &SandboxId) -> Result<WindowsDiagnostics> {
@@ -188,23 +167,21 @@ impl Client {
         request: DesktopRequest,
     ) -> Result<CertificateDescriptor> {
         let request = HelperRequest::Windows(request);
-        let output = self.helper(sandbox, &request).await?;
+        let input = request.encode().context(DesktopSnafu)?;
+        let program = ExecRequest::new([Helper::Windows.path()]);
+        let bound = self.inner.helper_timeout;
+        let output = self
+            .one_shot(sandbox, Helper::Windows.name(), &program, input, bound)
+            .await?;
         match request.decode_answer(&output).context(DesktopSnafu)? {
             HelperAnswer::Descriptor(descriptor) => Ok(descriptor),
-            HelperAnswer::Accessibility(_) => other_system(Helper::Windows),
+            HelperAnswer::Accessibility(_) => HelperSnafu {
+                helper: Helper::Windows.name(),
+                exit: Some(HelperExit::Answered),
+                message: "it answered for another system".to_string(),
+            }
+            .fail(),
         }
-    }
-
-    async fn helper(&self, sandbox: &SandboxId, request: &HelperRequest) -> Result<Vec<u8>> {
-        let helper = request.helper();
-        let bound = match helper {
-            Helper::Windows => self.inner.helper_timeout,
-            Helper::MacOs => self.inner.helper_timeout.min(ACCESSIBILITY_TIMEOUT),
-        };
-        let input = request.encode().context(DesktopSnafu)?;
-        let program = ExecRequest::new([helper.path()]);
-        self.one_shot(sandbox, helper.name(), &program, input, bound)
-            .await
     }
 
     /// Runs a program of the guest through authenticated exec to its end, `input` on its standard
@@ -243,15 +220,6 @@ impl Client {
             }
         }
     }
-}
-
-fn other_system<T>(helper: Helper) -> Result<T> {
-    HelperSnafu {
-        helper: helper.name(),
-        exit: Some(HelperExit::Answered),
-        message: "it answered for another system".to_string(),
-    }
-    .fail()
 }
 
 /// How a helper ended.
