@@ -8,6 +8,7 @@ fn status(code: u16) -> OriginError {
         what: "a read",
         status: code,
         code: None::<String>,
+        request: None::<String>,
     }
     .build()
 }
@@ -72,6 +73,7 @@ fn only_the_answer_that_names_the_key_says_that_the_object_is_not_there() {
             what: "a ranged read",
             status,
             code: code.map(str::to_owned),
+            request: None::<String>,
         }
         .build()
     };

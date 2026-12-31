@@ -387,7 +387,7 @@ pub struct ReadBounds {
 #[derive(Debug)]
 pub enum RangeStream {
     /// A response body.
-    Http(RangeBody),
+    Http(Box<RangeBody>),
     /// Bytes a local backend read whole.
     Local(Option<Bytes>),
 }
@@ -398,6 +398,14 @@ impl RangeStream {
         match self {
             RangeStream::Http(body) => crate::s3::metadata_of(body.headers()),
             RangeStream::Local(_) => Metadata::new(),
+        }
+    }
+
+    /// The size of the object that it reads, where the store named one.
+    pub fn total(&self) -> Option<u64> {
+        match self {
+            RangeStream::Http(body) => body.total(),
+            RangeStream::Local(_) => None,
         }
     }
 

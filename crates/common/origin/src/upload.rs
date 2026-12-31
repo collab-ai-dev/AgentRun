@@ -1,6 +1,7 @@
 //! Uploads: one object stored as a new physical copy.
 //!
-//! - A stat first: an equal size answers already present.
+//! - A stat first: an equal size answers already present. A copy whose ID was made for this very
+//!   store is not asked for: nothing can stand under it.
 //! - An object of at most one part is one put; a larger one is a multipart upload whose part size
 //!   is raised to `ceil(size / 10,000)`, with at most `max_concurrent_parts` parts in flight.
 //! - A content name's SHA-256 is computed while the object is read, in order, and a mismatch is
@@ -18,6 +19,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -29,7 +31,8 @@ use snafu::{IntoError, ResultExt};
 use tokio::task::JoinSet;
 
 use crate::error::{
-    IntegritySnafu, IoSnafu, OriginError, Result, TaskSnafu, UploadStoppedSnafu, VanishedSnafu,
+    GivenUpSnafu, IntegritySnafu, IoSnafu, OriginError, Result, TaskSnafu, UploadStoppedSnafu,
+    VanishedSnafu,
 };
 use crate::key::PhysicalCopy;
 use crate::metrics::METRICS;
@@ -164,6 +167,9 @@ pub struct Upload<'a> {
     pub size: u64,
     /// The upload the job's row kept from an earlier attempt.
     pub resume: Option<OpenUpload>,
+    /// Whether the copy's ID was made for this store, so that no earlier attempt used it: the
+    /// origin is not asked first whether it holds the copy.
+    pub minted: bool,
 }
 
 impl Upload<'_> {
@@ -173,6 +179,20 @@ impl Upload<'_> {
         body: Arc<B>,
         permits: Arc<P>,
     ) -> Result<UploadReport> {
+        self.send_until(body, permits, std::future::pending()).await
+    }
+
+    /// [`Upload::send`] until `given_up` ends: what is on its way is dropped then, and the error
+    /// names the open upload where there is one ([`OriginError::resumable_upload`]). The request
+    /// that opens an upload and the one that completes it run to their end, so none is open that
+    /// nobody knows of.
+    pub async fn send_until<B: UploadBody, P: PartPermits>(
+        &self,
+        body: Arc<B>,
+        permits: Arc<P>,
+        given_up: impl Future<Output = ()> + Send,
+    ) -> Result<UploadReport> {
+        let mut given_up = std::pin::pin!(given_up);
         let key = self.copy.key();
         if body.size() != self.size {
             return IntegritySnafu {
@@ -185,7 +205,16 @@ impl Upload<'_> {
             }
             .fail();
         }
-        if let Some(meta) = self.origin.head(&key).await? {
+        let stored = if self.minted {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                () = given_up.as_mut() => return Err(self.given_up()),
+                stored = self.origin.head(&key) => stored?,
+            }
+        };
+        if let Some(meta) = stored {
             if meta.size != self.size {
                 return IntegritySnafu {
                     reason: format!("{key} is stored at {} bytes, not {}", meta.size, self.size),
@@ -209,7 +238,11 @@ impl Upload<'_> {
             None => part_size(settings.part_bytes, self.size),
         };
         if self.size <= part_bytes {
-            return self.single(&key, body, permits).await;
+            return tokio::select! {
+                biased;
+                () = given_up.as_mut() => Err(self.given_up()),
+                sent = self.single(&key, body, permits) => sent,
+            };
         }
         self.multipart(
             &key,
@@ -217,8 +250,18 @@ impl Upload<'_> {
             permits,
             part_bytes,
             settings.max_concurrent_parts.max(1),
+            given_up,
         )
         .await
+    }
+
+    /// The error of an upload that its caller gave up: it names the upload that it resumed.
+    fn given_up(&self) -> OriginError {
+        let error = GivenUpSnafu.build();
+        match &self.resume {
+            Some(upload) => stopped(upload.clone(), error),
+            None => error,
+        }
     }
 
     async fn single<B: UploadBody, P: PartPermits>(
@@ -258,12 +301,18 @@ impl Upload<'_> {
         permits: Arc<P>,
         part_bytes: u64,
         concurrency: usize,
+        mut given_up: Pin<&mut (impl Future<Output = ()> + Send)>,
     ) -> Result<UploadReport> {
         let mut held: HashMap<u32, (u64, String)> = HashMap::new();
         let stopped = |id: &str, error| stopped(OpenUpload::new(part_bytes, id), error);
         let upload = match &self.resume {
             Some(OpenUpload { id: upload, .. }) => {
-                match self.origin.list_parts(key, upload).await {
+                let listed = tokio::select! {
+                    biased;
+                    () = given_up.as_mut() => return Err(self.given_up()),
+                    listed = self.origin.list_parts(key, upload) => listed,
+                };
+                match listed {
                     Ok(Some(parts)) => {
                         held = parts
                             .into_iter()
@@ -283,7 +332,7 @@ impl Upload<'_> {
         let mut in_flight: JoinSet<(u32, Result<String>)> = JoinSet::new();
         let mut sent = 0u32;
         let mut reused = 0u32;
-        let outcome: Result<()> = async {
+        let parts_sent = async {
             for index in 0..parts {
                 let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
                 let offset = index * part_bytes;
@@ -327,11 +376,16 @@ impl Upload<'_> {
             while !in_flight.is_empty() {
                 join_one(&mut in_flight, &mut tags).await?;
             }
-            Ok(())
-        }
-        .await;
+            Ok::<(), OriginError>(())
+        };
+        let outcome: Result<()> = tokio::select! {
+            biased;
+            () = given_up => GivenUpSnafu.fail(),
+            outcome = parts_sent => outcome,
+        };
         if let Err(error) = outcome {
-            in_flight.abort_all();
+            // The parts on their way go with it.
+            in_flight.shutdown().await;
             return Err(stopped(&upload, error));
         }
         if let Err(error) = named.check() {

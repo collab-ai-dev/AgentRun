@@ -82,6 +82,7 @@ async fn a_small_object_is_one_put_and_a_second_upload_finds_it() {
         copy,
         size: 1000,
         resume: None,
+        minted: false,
     };
     let report = upload
         .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
@@ -108,6 +109,7 @@ async fn a_large_object_goes_up_in_parts_with_bounded_places() {
         copy,
         size: bytes.len() as u64,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(bytes.clone()), Arc::clone(&permits))
     .await
@@ -137,6 +139,7 @@ async fn a_mismatched_content_name_is_refused_and_nothing_is_stored() {
             copy,
             size: size as u64,
             resume: None,
+            minted: false,
         }
         .send(Arc::new(bytes), Arc::new(NoPermits))
         .await
@@ -161,6 +164,7 @@ async fn an_assigned_name_is_held_to_its_size() {
         copy,
         size: 2999,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await;
@@ -170,6 +174,7 @@ async fn an_assigned_name_is_held_to_its_size() {
         copy,
         size: 3000,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await
@@ -203,6 +208,7 @@ async fn a_resume_reuses_parts_whose_number_and_length_match() {
         copy,
         size: 4500,
         resume: Some(OpenUpload::new(1000, upload.clone())),
+        minted: false,
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await
@@ -250,6 +256,7 @@ async fn a_resume_reads_a_part_the_origin_holds_only_to_check_a_content_name() {
             copy,
             size: 4500,
             resume: Some(OpenUpload::new(1000, upload)),
+            minted: false,
         }
         .send(Arc::clone(&body), Arc::new(NoPermits))
         .await
@@ -270,6 +277,7 @@ async fn a_vanished_upload_opens_a_new_one() {
         copy,
         size: 2500,
         resume: Some(OpenUpload::new(1000, "0192f1c0a0b07000800000000000dead")),
+        minted: false,
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await
@@ -295,6 +303,7 @@ async fn an_object_already_present_aborts_the_resumed_upload() {
         copy,
         size: 2500,
         resume: Some(OpenUpload::new(1000, upload.clone())),
+        minted: false,
     }
     .send(Arc::new(bytes), Arc::new(NoPermits))
     .await
@@ -314,6 +323,7 @@ async fn a_copy_stored_at_another_size_is_refused() {
         copy,
         size: 100,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(bytes), Arc::new(NoPermits))
     .await
@@ -344,6 +354,7 @@ async fn many_small_parts_complete_in_order() {
         copy,
         size: 700,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await
@@ -365,6 +376,7 @@ async fn a_file_body_uploads() {
         copy,
         size: 3333,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(file), Arc::new(NoPermits))
     .await
@@ -392,6 +404,7 @@ async fn a_resume_cuts_the_object_as_the_upload_did() {
         copy,
         size: 5000,
         resume: Some(OpenUpload::new(2000, upload)),
+        minted: false,
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await

@@ -726,8 +726,8 @@ async fn transient_failures_are_retried_up_to_four_attempts() {
     let error = origin.head(&copy.key()).await.unwrap_err();
     assert_eq!(error.fault(), Fault::NotNow);
     assert_eq!(fake.server.count(), 3 + 4);
-    // 100 + 200 + 400 ms between the four attempts.
-    assert!(started.elapsed() >= Duration::from_millis(700));
+    // At least the half of 100 + 200 + 400 ms between the four attempts.
+    assert!(started.elapsed() >= Duration::from_millis(350));
 }
 
 #[tokio::test]
@@ -1073,6 +1073,7 @@ async fn a_multipart_upload_with_odd_upload_ids_and_paged_parts() {
         copy,
         size: body.len() as u64,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(body.clone()), Arc::new(NoPermits))
     .await
@@ -1104,6 +1105,7 @@ async fn a_resumed_upload_sends_only_the_missing_parts() {
         copy,
         size: body.len() as u64,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(body.clone()), Arc::new(NoPermits))
     .await
@@ -1117,6 +1119,7 @@ async fn a_resumed_upload_sends_only_the_missing_parts() {
         copy,
         size: body.len() as u64,
         resume: Some(upload.clone()),
+        minted: false,
     }
     .send(Arc::new(body.clone()), Arc::new(NoPermits))
     .await
@@ -1132,6 +1135,67 @@ async fn a_resumed_upload_sends_only_the_missing_parts() {
     assert!(sent.contains(&"3".to_owned()));
     assert!(!sent.contains(&"1".to_owned()));
     assert_eq!(fake.store.lock().objects[&key], body.to_vec());
+}
+
+#[tokio::test]
+async fn an_upload_given_up_ends_at_once_and_goes_on_later_from_its_parts() {
+    let fake = fake().await;
+    let mut config = config(&fake, "");
+    config.part_bytes = 5 * MIB as u64;
+    let origin = open(&config);
+    let body = pattern(16 * MIB, 9);
+    let copy = copy_of(&body);
+    // The store holds the answer to every send of part 3 back.
+    fake.store.lock().intercept = Some(Box::new(|r| {
+        (r.query_value("partNumber").as_deref() == Some("3")).then(|| {
+            let mut late = error(503, "SlowDown");
+            late.delay = Duration::from_secs(20);
+            late
+        })
+    }));
+    let upload = |resume| Upload {
+        origin: &origin,
+        copy,
+        size: body.len() as u64,
+        resume,
+        minted: false,
+    };
+    let started = std::time::Instant::now();
+    let given_up = async {
+        // Once part 3 is on its way.
+        loop {
+            let asked = (fake.server.log.lock().iter())
+                .any(|r| r.query_value("partNumber").as_deref() == Some("3"));
+            if asked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let error = upload(None)
+        .send_until(Arc::new(body.clone()), Arc::new(NoPermits), given_up)
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(error.fault(), Fault::NotNow);
+    let left = error.resumable_upload().unwrap().clone();
+    fake.store.lock().intercept = None;
+    // One that is given up before it asks anything names the upload it was to go on with.
+    let error = upload(Some(left.clone()))
+        .send_until(
+            Arc::new(body.clone()),
+            Arc::new(NoPermits),
+            std::future::ready(()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.resumable_upload(), Some(&left));
+    let report = upload(Some(left.clone()))
+        .send(Arc::new(body.clone()), Arc::new(NoPermits))
+        .await
+        .unwrap();
+    assert_eq!(report.upload_id.as_ref(), Some(&left.id));
+    assert_eq!(fake.store.lock().objects[&copy.key()], body.to_vec());
 }
 
 #[tokio::test]
@@ -1155,6 +1219,7 @@ async fn a_completion_that_answers_an_error_inside_a_200_is_retried() {
         copy,
         size: body.len() as u64,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(body.clone()), Arc::new(NoPermits))
     .await
@@ -1179,6 +1244,7 @@ async fn a_lost_completion_reply_finds_the_object_stored() {
         copy,
         size: body.len() as u64,
         resume: None,
+        minted: false,
     }
     .send(Arc::new(body.clone()), Arc::new(NoPermits))
     .await
@@ -1220,4 +1286,42 @@ async fn a_stalled_ranged_read_is_given_up() {
     let error = range.collect().await.unwrap_err();
     assert!(agentrun_origin::is_stall(&error), "{error:?}");
     assert!(started.elapsed() < Duration::from_millis(1900));
+}
+
+#[tokio::test]
+async fn a_stat_without_a_size_is_an_error_and_not_an_empty_object() {
+    let fake = fake().await;
+    let origin = open(&config(&fake, ""));
+    let copy = copy_of(b"x");
+    origin
+        .put(&copy.key(), Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    // An answer in chunks declares no length.
+    fake.store.lock().intercept = Some(Box::new(|request: &Request| {
+        (request.method == "HEAD").then(|| Response::new(200).plan(BodyPlan::Chunked))
+    }));
+    let error = origin.head(&copy.key()).await.unwrap_err();
+    assert!(error.to_string().contains("no size"), "{error}");
+}
+
+#[tokio::test]
+async fn a_listed_part_without_a_size_is_left_out() {
+    let fake = fake().await;
+    let origin = s3(&fake, "");
+    fake.store.lock().intercept = Some(Box::new(|request: &Request| {
+        let listing = request.method == "GET" && request.query_value("uploadId").is_some();
+        listing.then(|| {
+            Response::new(200).body(
+                "<ListPartsResult>\
+                 <Part><PartNumber>1</PartNumber><ETag>\"a\"</ETag><Size>7</Size></Part>\
+                 <Part><PartNumber>2</PartNumber><ETag>\"b\"</ETag></Part>\
+                 <Part><PartNumber>3</PartNumber><ETag>\"c\"</ETag><Size>9</Size></Part>\
+                 <IsTruncated>false</IsTruncated></ListPartsResult>",
+            )
+        })
+    }));
+    let parts = origin.list_parts("k", "u").await.unwrap().unwrap();
+    let told: Vec<_> = parts.iter().map(|part| (part.number, part.size)).collect();
+    assert_eq!(told, [(1, 7), (3, 9)]);
 }

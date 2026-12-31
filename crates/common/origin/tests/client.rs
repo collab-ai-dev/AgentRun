@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_origin::{
@@ -165,7 +166,7 @@ async fn a_200_to_a_ranged_read_is_refused_before_its_body() {
 }
 
 #[tokio::test]
-async fn a_content_range_for_another_interval_is_refused_and_an_absent_one_accepted() {
+async fn an_answer_that_does_not_name_the_interval_asked_is_refused() {
     let body = data(100);
     let wrong = body.clone();
     let server = Server::start(move |r| {
@@ -177,32 +178,38 @@ async fn a_content_range_for_another_interval_is_refused_and_an_absent_one_accep
     })
     .await;
     let client = client();
-    let error = client
-        .get_range(
-            get(&server.url("/wrong"), Duration::from_secs(2)),
-            0,
-            20,
-            None,
-        )
+    for path in ["/wrong", "/absent"] {
+        let request = get(&server.url(path), Duration::from_secs(2));
+        let error = client.get_range(request, 0, 20, None).await.unwrap_err();
+        assert_eq!(error.fault(), Fault::NotHere, "{path}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_names_its_request_and_waits_for_no_slow_body() {
+    let server = Server::start(|_| {
+        Response::new(503)
+            .header("x-amz-request-id", "4442587FB7D0A2F9".to_owned())
+            .body(data(1000))
+            .plan(BodyPlan::StallAfter { sent: 10 })
+    })
+    .await;
+    let started = Instant::now();
+    let error = client()
+        .get_range(get(&server.url("/k"), Duration::from_secs(5)), 0, 10, None)
         .await
         .unwrap_err();
-    assert_eq!(error.fault(), Fault::NotHere);
-    let mut absent = client
-        .get_range(
-            get(&server.url("/absent"), Duration::from_secs(2)),
-            0,
-            20,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(&absent.collect().await.unwrap()[..], &body[0..20]);
+    assert_eq!(error.status(), Some(503));
+    assert!(error.to_string().contains("4442587FB7D0A2F9"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]
 async fn a_clean_body_of_the_wrong_length_is_refused() {
     let server = Server::start(|r| {
-        let resp = Response::new(206).body(data(15));
+        let resp = Response::new(206)
+            .header("content-range", "bytes 0-19/20")
+            .body(data(15));
         if r.path() == "/declared" {
             resp
         } else {
@@ -238,12 +245,9 @@ async fn a_clean_body_of_the_wrong_length_is_refused() {
 
 #[tokio::test]
 async fn an_early_end_of_body_is_not_now() {
-    let server = Server::start(|_| {
-        Response::new(206)
-            .body(data(1000))
-            .plan(BodyPlan::CloseAfter { sent: 300 })
-    })
-    .await;
+    let server =
+        Server::start(|_| ranged(&data(1000), 0, 1000).plan(BodyPlan::CloseAfter { sent: 300 }))
+            .await;
     let mut range = client()
         .get_range(
             get(&server.url("/k"), Duration::from_secs(2)),
@@ -290,12 +294,9 @@ async fn a_range_read_to_its_last_byte_keeps_its_connection() {
 #[tokio::test]
 async fn a_stalled_body_is_given_up_at_half_the_timeout() {
     let given_up = METRICS.stalled_bodies_total.value();
-    let server = Server::start(|_| {
-        Response::new(206)
-            .body(data(1000))
-            .plan(BodyPlan::StallAfter { sent: 100 })
-    })
-    .await;
+    let server =
+        Server::start(|_| ranged(&data(1000), 0, 1000).plan(BodyPlan::StallAfter { sent: 100 }))
+            .await;
     let client = client();
     let tokens = client.stall_tokens();
     let started = Instant::now();
@@ -325,12 +326,9 @@ async fn a_stalled_body_is_given_up_at_half_the_timeout() {
 
 #[tokio::test]
 async fn with_no_stall_token_a_stall_waits_for_its_timeout() {
-    let server = Server::start(|_| {
-        Response::new(206)
-            .body(data(1000))
-            .plan(BodyPlan::StallAfter { sent: 10 })
-    })
-    .await;
+    let server =
+        Server::start(|_| ranged(&data(1000), 0, 1000).plan(BodyPlan::StallAfter { sent: 10 }))
+            .await;
     let client = client();
     // Eight stalls at once spend every token.
     let mut stalls = Vec::new();
@@ -370,12 +368,10 @@ async fn with_no_stall_token_a_stall_waits_for_its_timeout() {
 async fn a_slow_body_that_keeps_arriving_is_never_given_up() {
     // Each frame arrives within the stall bound; the whole body takes longer than the timeout.
     let server = Server::start(|_| {
-        Response::new(206)
-            .body(data(6 * 1024))
-            .plan(BodyPlan::Paced {
-                piece: 1024,
-                delay: Duration::from_millis(500),
-            })
+        ranged(&data(6 * 1024), 0, 6 * 1024).plan(BodyPlan::Paced {
+            piece: 1024,
+            delay: Duration::from_millis(500),
+        })
     })
     .await;
     let client = client();
@@ -444,6 +440,28 @@ async fn redirects_keep_the_credential_only_on_their_origin() {
         Some("Bearer t")
     );
     assert_eq!(elsewhere.count(), 1);
+}
+
+#[tokio::test]
+async fn a_way_back_from_another_host_carries_no_credential() {
+    let home = Arc::new(parking_lot::Mutex::new(String::new()));
+    let back = Arc::clone(&home);
+    let elsewhere =
+        Server::start(move |_| Response::new(307).header("location", back.lock().clone())).await;
+    let target = elsewhere.url("/turn");
+    let server = Server::start(move |r| match r.path() {
+        "/start" => Response::new(307).header("location", target.clone()),
+        _ => {
+            assert!(r.header("authorization").is_none(), "{r:?}");
+            Response::new(200).body("back")
+        }
+    })
+    .await;
+    *home.lock() = server.url("/chosen-elsewhere");
+    let auth = StaticAuthorization::new("Bearer t").unwrap();
+    let request = get(&server.url("/start"), Duration::from_secs(2));
+    let mut response = client().send(request, Some(&auth)).await.unwrap();
+    assert_eq!(&response.body.collect().await.unwrap()[..], b"back");
 }
 
 #[tokio::test]

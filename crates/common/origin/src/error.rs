@@ -119,11 +119,13 @@ pub enum OriginError {
         location: Location,
     },
 
-    #[snafu(display("the origin answered {status} to {what}{}", code.as_deref().map(|c| format!(" ({c})")).unwrap_or_default()))]
+    #[snafu(display("the origin answered {status} to {what}{}{}", code.as_deref().map(|c| format!(" ({c})")).unwrap_or_default(), request.as_deref().map(|id| format!(", its request {id}")).unwrap_or_default()))]
     Status {
         what: &'static str,
         status: u16,
         code: Option<String>,
+        /// The name the store gave the request, where it gave one.
+        request: Option<String>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -183,6 +185,12 @@ pub enum OriginError {
         location: Location,
     },
 
+    #[snafu(display("the upload was given up by its caller"))]
+    GivenUp {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("upload {upload_id} vanished before its completion"))]
     Vanished {
         upload_id: String,
@@ -223,6 +231,7 @@ impl OriginError {
             | OriginError::Timeout { .. }
             | OriginError::Stalled { .. }
             | OriginError::Vanished { .. }
+            | OriginError::GivenUp { .. }
             | OriginError::Task { .. } => Fault::NotNow,
             OriginError::Status { status, .. } => Fault::of_status(*status),
             OriginError::Refused { .. } => Fault::NotHere,

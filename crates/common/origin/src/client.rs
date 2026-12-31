@@ -58,6 +58,9 @@ const STALL_TOKEN_EARNED: u32 = 5;
 /// The longest error body read for its code.
 const MAX_ERROR_BODY: u64 = 64 << 10;
 
+/// The longest an error body is waited for.
+const ERROR_BODY_WAIT: Duration = Duration::from_millis(250);
+
 /// The most a process may ask for as a socket's receive buffer, read once.
 static RECV_BUFFER_LIMIT: LazyLock<Option<usize>> = LazyLock::new(|| {
     let limit = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
@@ -311,7 +314,9 @@ impl OriginClient {
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(settings.pool_idle_timeout)
-            .retry_canceled_requests(false)
+            // A kept connection that the origin closed as the request was given to it carried
+            // nothing of it: the request goes on another one and costs no attempt.
+            .retry_canceled_requests(true)
             .build(connector);
         Ok(OriginClient {
             inner: Arc::new(ClientInner {
@@ -373,8 +378,11 @@ impl OriginClient {
         } = request;
         let origin = OriginOf::of(&uri)?;
         let mut redirects = 0;
+        // Once a redirect named another host, that host chose the way: the credential is not sent
+        // again, wherever the way leads.
+        let mut same_origin = true;
         loop {
-            let same_origin = OriginOf::of(&uri)? == origin;
+            same_origin &= OriginOf::of(&uri)? == origin;
             if let Some(filter) = &self.inner.filter {
                 filter.check(&uri)?;
             }
@@ -484,7 +492,8 @@ impl OriginClient {
     }
 
     /// Sends a ranged GET for `length` bytes at `offset` and checks its head: only a `206` whose
-    /// `Content-Range` (if any) names exactly the interval asked.
+    /// `Content-Range` names exactly the interval asked. One without it may carry any bytes, and
+    /// they would reach a reader before their length is known.
     pub async fn get_range(
         &self,
         mut request: OriginRequest,
@@ -525,17 +534,15 @@ impl OriginClient {
             200 => return refused(what, "a 200 to a ranged read"),
             status => return response.fail(status).await,
         }
-        if let Some(value) = response.headers.get(CONTENT_RANGE) {
-            let Some((first, end, _total)) = value.to_str().ok().and_then(parse_content_range)
-            else {
-                return refused(what, "an unreadable Content-Range");
-            };
-            if first != offset || end != last {
-                return refused(
-                    what,
-                    format!("Content-Range {first}-{end} for the asked {offset}-{last}"),
-                );
-            }
+        let named = response.header(CONTENT_RANGE.as_str());
+        let Some((first, end, total)) = named.and_then(parse_content_range) else {
+            return refused(what, "a 206 with no readable Content-Range");
+        };
+        if first != offset || end != last {
+            return refused(
+                what,
+                format!("Content-Range {first}-{end} for the asked {offset}-{last}"),
+            );
         }
         if let Some(declared) = response.content_length()
             && declared != length
@@ -548,6 +555,7 @@ impl OriginClient {
         Ok(RangeBody {
             body: response.body,
             expected: length,
+            total,
             headers: response.headers,
         })
     }
@@ -660,9 +668,11 @@ impl OriginResponse {
     }
 
     /// Fails with this response's status, reading an XML error body's `<Code>` if a short one
-    /// arrives within the timeout.
+    /// arrives within [`ERROR_BODY_WAIT`]: a guest's next attempt waits for it.
     pub async fn fail<T>(mut self, status: u16) -> Result<T> {
         self.body.limit = MAX_ERROR_BODY;
+        let until = Instant::now() + ERROR_BODY_WAIT;
+        self.body.deadline = Some(self.body.deadline.map_or(until, |by| by.min(until)));
         let code = match self.body.collect().await {
             Ok(bytes) => std::str::from_utf8(&bytes)
                 .ok()
@@ -676,9 +686,18 @@ impl OriginResponse {
             what: self.what,
             status,
             code,
+            request: request_id(&self.headers),
         }
         .fail()
     }
+}
+
+/// The name that the store gave the request, which its operators find it by.
+pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
+    let named = ["x-amz-request-id", "x-request-id"];
+    let id = named.iter().find_map(|name| headers.get(*name))?;
+    let id = id.to_str().ok()?.trim();
+    (!id.is_empty()).then(|| id.chars().take(64).collect())
 }
 
 /// A response body, read frame by frame under the request's timeout and stall bound.
@@ -742,8 +761,11 @@ impl ResponseBody {
                         }
                         if let Some(stall) = self.stall
                             && waited >= stall
-                            && self.client.stall_tokens.spend()
                         {
+                            if !self.client.stall_tokens.spend() {
+                                crate::metrics::METRICS.stalls_waited_total.inc();
+                                continue;
+                            }
                             // Dropping the body closes the connection: the origin stops sending.
                             self.incoming = None;
                             crate::metrics::METRICS.stalled_bodies_total.inc();
@@ -799,6 +821,7 @@ impl ResponseBody {
 pub struct RangeBody {
     body: ResponseBody,
     expected: u64,
+    total: Option<u64>,
     headers: HeaderMap,
 }
 
@@ -806,6 +829,11 @@ impl RangeBody {
     /// The bytes asked.
     pub fn expected(&self) -> u64 {
         self.expected
+    }
+
+    /// The size of the object that the answer names, where it names one.
+    pub fn total(&self) -> Option<u64> {
+        self.total
     }
 
     /// The headers of the answer.

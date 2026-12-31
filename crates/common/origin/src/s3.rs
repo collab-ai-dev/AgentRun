@@ -2,7 +2,7 @@
 //!
 //! Every request is signed (SigV4); a body is signed over plain HTTP and sent unsigned over TLS
 //! (`UNSIGNED-PAYLOAD`). Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4
-//! attempts at 100, 200 and 400 ms (no jitter); a refused credential is refreshed and the request
+//! attempts after up to 100, 200 and 400 ms, half of each drawn; a refused credential is refreshed and the request
 //! sent once more without spending an attempt.
 
 mod copy;
@@ -18,8 +18,8 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::client::{Authorize, OriginClient, OriginRequest};
-use crate::credentials::{Credentials, CredentialsProvider};
+use crate::client::{Authorize, OriginClient, OriginRequest, request_id};
+use crate::credentials::{Credentials, CredentialsProvider, jitter};
 use crate::error::{
     CredentialAwaitedSnafu, OriginError, RequestSnafu, Result, StatusSnafu, config, config_error,
     refused,
@@ -44,6 +44,14 @@ pub const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(200),
     Duration::from_millis(400),
 ];
+
+/// The wait before attempt `attempt + 1`: its delay, the upper half drawn, so that the requests of a
+/// node that failed together do not come back together.
+fn retry_delay(attempt: u32) -> Duration {
+    let last = RETRY_DELAYS.len() - 1;
+    let longest = RETRY_DELAYS[(attempt as usize).saturating_sub(1).min(last)];
+    longest.mul_f64(0.5 + jitter() / 2.0)
+}
 /// How long a request waits for the credential that a refused one is replaced by.
 const RENEWAL_WAIT: Duration = Duration::from_secs(10);
 /// Keys per listing page asked.
@@ -238,6 +246,7 @@ impl Answer {
             what,
             status: self.status.as_u16(),
             code: self.error_code(),
+            request: request_id(&self.headers),
         }
         .fail()
     }
@@ -517,8 +526,7 @@ impl S3Origin {
                 };
             }
             METRICS.retries_total.inc();
-            let delay = RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)];
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(retry_delay(attempt)).await;
         }
     }
 
@@ -536,10 +544,10 @@ impl S3Origin {
             .await?;
         match answer.status.as_u16() {
             200 => Ok(Some(ObjectMeta {
-                size: answer
-                    .header(CONTENT_LENGTH)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
+                size: match answer.header(CONTENT_LENGTH).and_then(|v| v.parse().ok()) {
+                    Some(size) => size,
+                    None => return refused("a stat", "no size"),
+                },
                 etag: answer.header(ETAG).map(str::to_owned),
                 last_modified: answer.header(LAST_MODIFIED).and_then(parse_http_date),
                 metadata: metadata_of(&answer.headers),
@@ -583,7 +591,7 @@ impl S3Origin {
             .get_range(request, offset, length, Some(&auth))
             .await
         {
-            Ok(body) => Ok(RangeStream::Http(body)),
+            Ok(body) => Ok(RangeStream::Http(Box::new(body))),
             Err(error) => self.awaiting(&auth.credentials, error),
         }
     }
@@ -763,8 +771,10 @@ impl S3Origin {
                 let number = xml::text(part, "PartNumber").and_then(|n| n.parse().ok());
                 let size = xml::text(part, "Size").and_then(|n| n.parse().ok());
                 let tag = xml::text(part, "ETag");
+                // A part that the store does not describe is no part to build on: it is sent again.
                 let (Some(number), Some(size), Some(tag)) = (number, size, tag) else {
-                    return refused("a part listing", "a part without number, size or ETag");
+                    tracing::warn!(key, upload, "a listed part has no number, size or ETag");
+                    continue;
                 };
                 parts.push(PartInfo {
                     number,
@@ -869,12 +879,12 @@ impl S3Origin {
                     what: "an upload's completion",
                     status: 500u16,
                     code: answer.error_code(),
+                    request: request_id(&answer.headers),
                 }
                 .fail();
             }
             METRICS.retries_total.inc();
-            tokio::time::sleep(RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)])
-                .await;
+            tokio::time::sleep(retry_delay(attempt)).await;
         }
     }
 
@@ -969,6 +979,7 @@ impl S3Origin {
                 xml::text(entry, "Key"),
                 xml::text(entry, "Size").and_then(|s| s.parse().ok()),
             ) else {
+                // A collection that did not see a root would take its objects for nobody's.
                 return refused("a listing", "an entry without key or size");
             };
             let Some(relative) = key.strip_prefix(self.inner.prefix.as_str()) else {

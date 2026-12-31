@@ -81,10 +81,18 @@ Each step runs under the job's **fence**: a request for the step already running
 request below the fence is refused; a request above it stops the running step first. The remote
 process records each outcome under its state directory before it answers, and answers that outcome to
 the next request for the same step, so an outcome reached while the control process was down is not
-lost. A failure the remote process calls permanent blocks the job for an operator, who is asked
+lost. **The node acknowledges only an outcome that it heard**: the acknowledgement of a send that ended drops the send's plan, and
+a send without its plan stores every object a second time under other names
+(test `a_lost_answer_and_a_restart_leave_one_whole_publication`). Its records (an outcome, a send's plan, what an encode laid out) are renamed into place and not synced: one that a power
+loss left empty or cut short is taken for none, and what it said is made again. A send that finds nothing laid out so has the
+checkpoint encoded once more; a second such send, or an encode that finds the checkpoint gone, ends the job.
+
+A failure the remote process calls permanent blocks the job for an operator, who is asked
 again every `publication.reprobe_after_secs` (300) and at once on a daemon restart; every other
 failure retries after `publication.retry_after_secs` (15), jittered so the nodes of a cell that lost
-one origin do not come back to it at once (design goals, not measured).
+one origin do not come back to it at once (design goals, not measured). A failure of the node's own files is judged by its
+cause, wherever in an encoder it shows: a full disk, a failed read or no free descriptor retries, and a file or a filesystem
+that may not be written blocks.
 
 A closure that changed since its seal (a file gone, added or of another length), or a sealed artifact the node no longer
 holds, fails the `encode` step with the class `terminal`, which no wait and no operator can change. A `terminal` failure ends
@@ -177,7 +185,7 @@ two kinds. Unknown fields refuse the configuration.
 
 **Conditional create.** `conditional_create` is `{header, value, on_multipart}`: the header the store honors to refuse an
 overwrite (`if-none-match: *` on S3; `x-oss-forbid-overwrite` or `x-tos-forbid-overwrite` on stores that spell it so), and
-whether the store honors it when it completes a multipart upload. When it is unset no header is sent: names are content
+whether the store honors it when it completes a multipart upload. The configuration accepts these three names alone. When it is unset no header is sent: names are content
 names or assigned UUIDv7 names, so an overwrite writes the same bytes, and the header is only an optimization. A store whose
 header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 
@@ -226,17 +234,23 @@ when it stops: its ID and its part size (`<part bytes>/<upload ID>`). The job's 
 missing parts, cut as the upload cut them, also where the setting has changed since. The plan of a send that failed or did not
 answer stays on disk for the next one, so what is stored under a copy is never sent under another; it goes with the outcome that ends the sends,
 or with the job's cancel.
-`AbortUploads` aborts the uploads a cancelled job left.
+- A stop of a send ends the objects on their way at once, and the send answers the uploads they leave open. A send that takes its
+place goes on with them, also where the job never heard of them. A cancel waits up to 20 s for the step, and aborts what it left
+and what the job's row names once it has ended, never beside a step that still sends: the origin would keep a part that comes after
+the abort. A job that failed for good and a job that starts again abort what they left too (`AbortUploads`).
+- What nobody could abort (a step that did not stop in time, a process that was killed) is left to the bucket. Give the bucket one
+lifecycle rule: abort incomplete multipart uploads after 7 days. Their parts are billed and no listing of objects shows them.
 
 - **Integrity and resume.** A content name's SHA-256 is computed while the object is read for upload, and a mismatch is
-refused; an assigned name is held to its size, and its bytes are not hashed. No caller hashes an object before it hands it over. A stat first: an equal size answers already present. With a
+refused; an assigned name is held to its size, and its bytes are not hashed. No caller hashes an object before it hands it over. A stat first: an equal size answers
+already present; an object under a copy ID that this publication made itself, which nothing can hold yet, is sent without one. With a
 conditional-create header configured, a `412` answers already present. A resume lists the open upload's parts and reuses a part only if both
 its number and its length match (such a part is read only to hash an object with a content name); a vanished upload ID opens a new upload. The part
 size is raised to ceil(size / 10,000). A completion whose `200` carries `<Error>` is retried; an object already present at
 completion aborts the upload. Every part takes a Publish-class place in the remote scheduler.
 
-- **Retries and timeouts.** Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4 attempts at 100, 200 and
-400 ms (no jitter); a refused credential is fetched again and the request sent once more, after at most 10 s, without
+- **Retries and timeouts.** Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4 attempts, after up to 100, 200 and
+400 ms, the upper half of each drawn; a refused credential is fetched again and the request sent once more, after at most 10 s, without
 spending an attempt. The 60 s
 timeout bounds the response head and **each body frame**, not the request end to end.
 
@@ -301,7 +315,8 @@ not hold is not detected there. A restore that then finds an object missing fail
 
 ## Peer exports
 
-A handoff publishes to no origin. Its job lays out the closure that a send would store in the node's
+A handoff publishes to no origin, and a node that has none hands its guests over all the same: only a send to the origin is refused
+there, until its configuration names one. Its job lays out the closure that a send would store in the node's
 publication store, and keeps the canonical root where the node's range provider looks for roots
 ([lifecycle/migration.md](../lifecycle/migration.md#5-the-stop-and-hold-before-commit)). Of the disk
 chain it carries the layers the node holds whole and references the template's registered layers; of

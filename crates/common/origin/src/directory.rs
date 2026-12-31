@@ -238,6 +238,7 @@ impl DirectoryOrigin {
                         what: "a ranged read",
                         status: 416u16,
                         code: Some("InvalidRange".to_owned()),
+                        request: None::<String>,
                     }
                     .fail();
                 }
@@ -298,6 +299,7 @@ impl DirectoryOrigin {
                 what: "a part",
                 status: 400u16,
                 code: Some("InvalidArgument".to_owned()),
+                request: None::<String>,
             }
             .fail();
         }
@@ -369,6 +371,7 @@ impl DirectoryOrigin {
                         what: "an upload's completion",
                         status: 400u16,
                         code: Some("InvalidPart".to_owned()),
+                        request: None::<String>,
                     }
                     .fail();
                 };
@@ -497,6 +500,7 @@ fn no_such<T>(what: &'static str, code: &str) -> Result<T> {
         what,
         status: 404u16,
         code: Some(code.to_owned()),
+        request: None::<String>,
     }
     .fail()
 }

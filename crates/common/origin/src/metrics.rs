@@ -45,6 +45,8 @@ pub struct OriginMetrics {
     /// Bodies given up because the origin fell silent in the middle of one, each with its
     /// connection.
     pub stalled_bodies_total: Counter,
+    /// Bodies as silent as those, waited for all the same: too many had been given up of late.
+    pub stalls_waited_total: Counter,
     /// Bytes stored on a durable origin.
     pub uploaded_bytes_total: Counter,
     /// Objects found already present, so not stored again.
