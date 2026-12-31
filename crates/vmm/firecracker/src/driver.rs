@@ -87,7 +87,7 @@ pub struct FirecrackerDriver {
     data_runs: DataRunCache,
     unanswered: Arc<AtomicU32>,
     /// The unanswered restores mapping each memory device.
-    bursts: crate::burst::DeviceBursts,
+    bursts: agentrun_vmm_driver::device_burst::DeviceBursts,
     /// The read-ahead of the flat memory images restores map.
     read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
     /// The VMMs of restore bursts still to be told to read normally.
@@ -191,7 +191,7 @@ impl FirecrackerDriver {
             format_key,
             data_runs: DataRunCache::new(find_extents),
             unanswered,
-            bursts: crate::burst::DeviceBursts::new(),
+            bursts: agentrun_vmm_driver::device_burst::DeviceBursts::new(),
             read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(config.burst_restores_at),
             slow: SlowSteps::new(),
             proofs: RwLock::new(config.features.proofs),
@@ -1037,7 +1037,9 @@ impl FirecrackerDriver {
             MemorySource::LocalImage { .. } | MemorySource::Pager { .. } => Vec::new(),
         };
         let counted = crate::burst::Counted::begin(&self.unanswered);
-        let slot = self.bursts.begin(&crate::burst::device_numbers(mapped));
+        let slot = self
+            .bursts
+            .begin(&agentrun_vmm_driver::device_burst::device_numbers(mapped));
         let advice = (self.config.features.read_advice
             && self.config.burst_restores_at > 0
             && counted.restores() >= self.config.burst_restores_at

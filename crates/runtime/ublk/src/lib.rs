@@ -90,7 +90,7 @@ pub use spares::{SPARE_BYTES, SPARES, SpareShard, Spares};
 pub use stock::{DeviceStock, RefillContext, RefillDecision, StockPolicy};
 pub use turns::{DeviceTurns, MAX_STOPS, StartGuard, StopTurn, TURN_WAIT};
 #[cfg(target_os = "linux")]
-pub use uring::{HeldReadAhead, set_read_ahead, switch_elevator};
+pub use uring::{HeldReadAhead, switch_elevator};
 pub use worker::{
     Arming, Descriptors, DeviceHealth, Failures, INLINE_BUDGET, MapDescriptors, QueueEnd,
     QueueHandle, QueueRing, QueueSpec, QueueThread, ReadPool,

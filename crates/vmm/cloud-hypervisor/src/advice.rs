@@ -1,12 +1,12 @@
 //! The memory read advice of a burst of restores, and the driver's metrics.
 //!
-//! A restore that maps its memory from local files is advised `random` before `vm.restore` while
-//! at least `burst_restores_at` restores of this driver are unanswered, itself included: the guest
-//! then reads a page at a time instead of around each fault. Each such VMM is told `normal` once
-//! its guest answered and the burst is over ([`NormalAdvice`]). A VMM that cannot be told keeps
-//! `random` for its life and is counted. A threshold of 0 turns the advice off; a memory a device
-//! serves takes none, nor does a layered memory with a device under it. A restore is unanswered
-//! until its guest answers or its VM ends.
+//! A restore is advised `random` before `vm.restore` while at least `burst_restores_at` restores of
+//! this driver are unanswered, itself included, and every block device that its memory maps is
+//! crowded ([`agentrun_vmm_driver::device_burst`]): the guest then reads a page at a time instead of
+//! around each fault. Each such VMM is told `normal` once its guest answered and the burst is over
+//! ([`NormalAdvice`]). A VMM that cannot be told keeps `random` for its life and is counted. A
+//! threshold of 0 turns the advice off. A restore is unanswered until its guest answers or its VM
+//! ends.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_metrics::{Collection, Counter, LabelSet};
 use agentrun_vmm_driver::advice::NormalAdvice;
+use agentrun_vmm_driver::device_burst::DeviceBursts;
 
 use crate::api::model::{MemoryReadAdviceBody, ReadAdvice as Advice};
 use crate::api::{ApiClient, endpoint};
@@ -82,6 +83,8 @@ pub static METRICS: ChMetrics = ChMetrics::new();
 pub struct ReadAdvice {
     threshold: u32,
     unanswered: Arc<AtomicU32>,
+    /// The unanswered restores mapping each memory device.
+    bursts: Arc<DeviceBursts>,
     normal: Arc<NormalAdvice<ApiClient>>,
 }
 
@@ -90,6 +93,9 @@ pub struct ReadAdvice {
 #[derive(Debug)]
 pub struct BurstSlot {
     unanswered: Arc<AtomicU32>,
+    bursts: Arc<DeviceBursts>,
+    /// The numbers of the block devices that its memory maps.
+    devices: Vec<u64>,
     random: bool,
 }
 
@@ -103,6 +109,7 @@ impl BurstSlot {
 impl Drop for BurstSlot {
     fn drop(&mut self) {
         self.unanswered.fetch_sub(1, Ordering::AcqRel);
+        self.bursts.end(&self.devices);
     }
 }
 
@@ -115,6 +122,7 @@ impl ReadAdvice {
         ReadAdvice {
             threshold,
             unanswered,
+            bursts: Arc::default(),
             normal: NormalAdvice::new(
                 "ch-read-advice",
                 Box::new(move || threshold > 0 && count.load(Ordering::Acquire) >= threshold),
@@ -134,13 +142,18 @@ impl ReadAdvice {
         }
     }
 
-    /// Counts a restore until its answer; it is advised `random` where it maps local files and
-    /// at least the threshold of restores are unanswered, itself included.
-    pub fn begin(&self, local_files: bool) -> BurstSlot {
+    /// Counts a restore whose memory maps the block devices of these numbers until its answer; it
+    /// is advised `random` where at least the threshold of restores are unanswered, itself
+    /// included, and each of its devices is crowded.
+    pub fn begin(&self, devices: &[u64]) -> BurstSlot {
         let unanswered = self.unanswered.fetch_add(1, Ordering::AcqRel) + 1;
+        let slot = self.bursts.begin(devices);
+        let random = self.threshold > 0 && unanswered >= self.threshold && slot.crowded();
         BurstSlot {
             unanswered: Arc::clone(&self.unanswered),
-            random: local_files && self.threshold > 0 && unanswered >= self.threshold,
+            devices: slot.keep(),
+            bursts: Arc::clone(&self.bursts),
+            random,
         }
     }
 

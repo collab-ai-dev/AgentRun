@@ -14,6 +14,7 @@ use agentrun_chains::root::VmDir;
 use agentrun_chains::round_owned::ROUND_MEMORY_FILE;
 use agentrun_cow::{DriveUpdate, RunTable};
 use agentrun_error::{BoxError, Disposition};
+use agentrun_vmm_driver::device_burst::device_numbers;
 use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::owed_share;
 use agentrun_vmm_driver::timeouts::RESIZE_POLL;
@@ -395,7 +396,7 @@ impl Inner {
         };
         let private = mode == MemoryRestoreMode::CopyOnWrite;
         // What the restore lends and stages, opened before a VMM is taken.
-        let (staged, local_files, memory_state, runs, chained_device) = match &request.memory {
+        let (staged, devices, memory_state, runs, chained_device) = match &request.memory {
             MemorySource::LocalImage { path, .. } => {
                 let runs = if private {
                     MemoryRuns::cached(&self.data_runs, path)?
@@ -413,7 +414,7 @@ impl Inner {
                     } else {
                         StagedMemory::Linked(path)
                     },
-                    true,
+                    Vec::new(),
                     MemoryState::Booted {
                         base: HostPath::from_path(path).ok(),
                         top: None,
@@ -431,7 +432,7 @@ impl Inner {
                 };
                 (
                     StagedMemory::Linked(path),
-                    false,
+                    device_numbers([path]),
                     MemoryState::Layered {
                         base: HostPath::from_path(path).map_err(|error| {
                             DriverError::unsupported("restore", error.to_string())
@@ -452,12 +453,10 @@ impl Inner {
                 } else {
                     None
                 };
-                // Local files only where no block device serves the base or a layer (a part
-                // device over the empty base): a memory a device serves takes no advice.
-                let local_files = local_files(base, layers);
+                let mapped = std::iter::once(*base).chain(layers.iter().map(PathBuf::as_path));
                 (
                     StagedMemory::Linked(base),
-                    local_files,
+                    device_numbers(mapped),
                     MemoryState::Layered {
                         base: HostPath::from_path(base).map_err(|error| {
                             DriverError::unsupported("restore", error.to_string())
@@ -510,7 +509,7 @@ impl Inner {
             }
             _ => (None, Vec::new()),
         };
-        let burst = self.advice.begin(local_files);
+        let burst = self.advice.begin(&devices);
         laps.lap(StartStep::Prepare);
         let mut taken = self.take(&description, start.process)?;
         let result = (|| -> Result<PreparedRestore> {
@@ -633,7 +632,7 @@ impl Inner {
                 };
                 restore.check()?;
                 let mut advised = false;
-                if burst.random() && !chained_device {
+                if burst.random() {
                     let told = taken.api.put(
                         endpoint::MEMORY_READ_ADVICE,
                         &MemoryReadAdviceBody {
@@ -1984,20 +1983,3 @@ pub(crate) struct PreparedRestore {
     pub(crate) owner: agentrun_vmm_ir::OwnerManifest,
     pub(crate) advised: bool,
 }
-
-/// Whether a layered memory is local files alone: no block device serves its base or a layer.
-fn local_files(base: &Path, layers: &[PathBuf]) -> bool {
-    !std::iter::once(base)
-        .chain(layers.iter().map(PathBuf::as_path))
-        .any(is_block_device)
-}
-
-/// Whether `path` names a block device, following links.
-fn is_block_device(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
-    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
-}
-
-#[cfg(test)]
-#[path = "ops.test.rs"]
-mod tests;

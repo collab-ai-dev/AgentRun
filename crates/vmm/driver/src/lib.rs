@@ -28,6 +28,7 @@ pub mod advice;
 pub mod boot_line;
 pub mod cpu_template;
 pub mod data_runs;
+pub mod device_burst;
 pub mod discovery;
 mod driver;
 pub mod endpoint;

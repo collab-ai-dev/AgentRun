@@ -414,7 +414,8 @@ for nothing; a write of the device's `queue/read_ahead_kb` freezes its queue on 
 makes it. The call needs `CAP_SYS_ADMIN`.
 
 3. The process opens the device for this on one of its reserved block-device descriptors, and sets the read-ahead inside
-that open, before any caller holds the open, on a thread that runs opens. A device that refuses is closed again.
+that open, before any caller holds the open, on a thread that runs opens. A device that refuses is kept open all the same:
+a block device whose last open closes loses its page cache, and with it what was read ahead of the VMM's own open.
 
 4. A device the process started for this restore is new to the host, whose tuning may still set it, so the process sets it
 again 25, 100, 400 and 1,600 ms after it presented the device. A device started ahead of demand was added long before,
