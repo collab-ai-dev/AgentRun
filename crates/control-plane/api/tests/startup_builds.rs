@@ -151,6 +151,34 @@ async fn whoever_reads_that_a_build_is_complete_restores_what_it_made() {
     assert_eq!(restored().await, made);
 }
 
+/// A replica that holds a version without its checkpoint refuses no create for it once the store
+/// has one, whichever replica prepared it.
+#[tokio::test]
+async fn a_pinned_version_is_refused_on_the_store_s_word_alone() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let version = register_template(&cell.store, owner, "python", 1).await;
+    let create = async || {
+        let from = json!({"kind": "restore", "from": {"kind": "startup"},
+            "template": format!("{owner}/python@1")});
+        let body = Some(json!({"source": from}));
+        cell.call(Method::POST, "/v1/sandboxes", Some(TENANT_TOKEN), body)
+            .await
+    };
+    let refused = create().await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["code"], "snapshot_not_ready");
+    let small = Checkpoint {
+        n: 1,
+        vcpus: 1,
+        mem_mib: 512,
+        revision: 1,
+    };
+    prepare(&cell.store, owner, &version, small).await;
+    let made = create().await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+}
+
 /// A node of the version's guests is not always the one with the most room.
 #[tokio::test]
 async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {

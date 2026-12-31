@@ -1643,12 +1643,19 @@ impl CreateBoundary {
         pin: &agentrun_domain::RegisteredPin,
     ) -> Result<Start> {
         let shape = guest_shape(wanted)?;
-        let record = self.startup_version(caller.tenant, pin).await?;
+        let mut record = self.startup_version(caller.tenant, pin).await?;
         let virt = crate::policy::virt_of(&caller.policy);
         let stock = |startup: &_| self.stock_restored_from(caller, startup);
         let facts = || self.placer.node_facts();
-        let (startup, ready) = pick_startup(&record, &shape, virt, facts, stock)
-            .map_err(|none| none.refusal(&record))?;
+        let mut picked = pick_startup(&record, &shape, virt, facts, stock);
+        if matches!(picked, Err(NoStartup::Shape { .. } | NoStartup::Kind(_))) {
+            record = self
+                .catalog
+                .stored(caller.tenant, pin.name(), &record)
+                .await?;
+            picked = pick_startup(&record, &shape, virt, facts, stock);
+        }
+        let (startup, ready) = picked.map_err(|none| none.refusal(&record))?;
         let needs = Needs {
             template: Some(artifact_of(&record)?),
             origin: targets::one_origin(Some(&ready), Some(&record))?,
@@ -1687,7 +1694,8 @@ impl CreateBoundary {
 
     /// The version a startup restore of `pin` takes: the version it names, else the highest
     /// version with a ready startup checkpoint `reader` may read. A name with none prepared is
-    /// refused with its latest version, the one to prepare.
+    /// refused with its latest version, the one to prepare. That a version has none is final for the
+    /// caller, so the store says it and not what this replica holds.
     async fn startup_version(
         &self,
         reader: TenantId,
@@ -1699,9 +1707,16 @@ impl CreateBoundary {
             }
             agentrun_domain::RegisteredPin::Version(_) => None,
         };
+        let is_pinned = matches!(pin, agentrun_domain::RegisteredPin::Version(_));
         let record = match prepared {
             Some(record) => record,
-            None => self.catalog.template(reader, pin).await?,
+            None => {
+                let held = self.catalog.template(reader, pin).await?;
+                match is_pinned && !has_ready_startup(&held) {
+                    true => self.catalog.stored(reader, pin.name(), &held).await?,
+                    false => held,
+                }
+            }
         };
         match has_ready_startup(&record) {
             true => Ok(record),

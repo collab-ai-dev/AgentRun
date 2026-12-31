@@ -194,6 +194,10 @@ build goes on (a sentry guest whose tenant has no root refuses these commands, w
 not see fails the build, because the checkpoint could hold it running. Measured (M-60): a restored agent's wait 4.2-7.4 ms to
 3.7-4.0 ms with the wait, and a first command after a restore 45.8-53.5 ms to 32.6-37.7 ms with the commands.
 
+   An Android guest is then asked once more for its services, within 15 s ([guest/linux-agent.md](../guest/linux-agent.md#android-mode)): it
+may have lost one since it was ready, and says "booted" all the same. Whatever is not a clean yes fails the build with a retryable
+`capacity_unavailable`; no wait follows for them to come back, because the guest would be captured in the middle of its second start.
+
    4. **Trim.** The guest trims its disks within `reclaim.trim_budget_ms` (1,000), as before every capture
 ([node/memory/capture.md](../node/memory/capture.md)); the trim comes before the shed, so the shed drops the block bitmaps the
 trim read.
@@ -366,7 +370,8 @@ pinned is asked for again after 15 minutes, because an older version can be dele
 
 **No time ends what a replica holds, only a higher generation.** So creates of registered templates go on through an outage of the store and of
 Redis, however long it lasts. That there is no such template only the store says, and that answer is not kept, so a template registered a
-moment ago is found at once.
+moment ago is found at once. That a version has no startup checkpoint for a create is final for its caller (`409 snapshot_not_ready`, or the wrong guest network),
+so the store says that too: a create that would be refused by what the replica holds asks for the version once more. A create that finds its checkpoint asks for nothing.
 
 ### Read-back of a write
 

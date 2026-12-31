@@ -119,6 +119,25 @@ async fn an_older_version_a_reader_pinned_is_asked_for_again_after_a_while() {
     );
 }
 
+#[tokio::test]
+async fn a_version_that_is_asked_of_the_store_again_is_what_a_pin_reads_next() {
+    let rig = rig();
+    let path = format!("{LATEST}&version=3");
+    rig.answers(&path, stored(3));
+    let pinned = pin("tenant01/base@3");
+    let held = rig.catalog.template(tenant(), &pinned).await.unwrap();
+    let mut prepared = stored(3);
+    prepared["virtual_size"] = (2u64 << 30).into();
+    rig.answers(&path, prepared);
+    // What is held says nothing of a write that this replica has not heard of.
+    let again = rig.catalog.template(tenant(), &pinned).await.unwrap();
+    assert_eq!((again.virtual_size, rig.reads(&path)), (1 << 30, 1));
+    let now = rig.catalog.stored(tenant(), &base(), &held).await.unwrap();
+    assert_eq!((now.virtual_size, rig.reads(&path)), (2 << 30, 2));
+    let next = rig.catalog.template(tenant(), &pinned).await.unwrap();
+    assert_eq!((next.virtual_size, rig.reads(&path)), (2 << 30, 2));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_read_that_left_the_store_before_a_write_is_not_kept() {
     let rig = rig();
