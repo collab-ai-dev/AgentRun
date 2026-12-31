@@ -449,8 +449,8 @@ async fn a_hook_runs_as_a_process_of_the_guest_with_the_sandbox_environment() {
     };
     assert_eq!(ran.exit_code, Some(2), "{ran:?}");
     assert_eq!(ran.stderr_tail.as_deref(), Some("failing\n"));
-    // A freeze holds the supervised checks.
-    assert!(!platform.checks_held());
+    // Neither a freeze nor a hold of the workload holds the supervised checks.
+    assert!(!platform.check_holds().held);
 }
 
 #[tokio::test]

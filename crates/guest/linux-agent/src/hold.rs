@@ -57,6 +57,7 @@ pub struct WorkloadHold {
     system: Arc<dyn HoldSystem>,
     births: Births,
     standing: Mutex<Standing>,
+    checks: agentrun_agent_core::HoldCount,
 }
 
 #[derive(Debug, Default)]
@@ -95,12 +96,19 @@ impl WorkloadHold {
             system,
             births,
             standing: Mutex::default(),
+            checks: agentrun_agent_core::HoldCount::default(),
         }
     }
 
-    /// Whether a hold stands.
+    /// Whether a hold stands, or begins: it waits for none that does.
     pub fn is_held(&self) -> bool {
-        self.standing.lock().held
+        self.checks.now().held
+    }
+
+    /// What holds of the workload hold of the liveness checks: a process that is stopped answers
+    /// none.
+    pub fn check_holds(&self) -> agentrun_agent_core::CheckHolds {
+        self.checks.now()
     }
 
     /// Stops the workload and writes back what it stored at the request's paths. An error leaves
@@ -110,7 +118,9 @@ impl WorkloadHold {
         let deadline = started + Duration::from_millis(u64::from(request.budget_ms.max(1)));
         let mut standing = self.standing.lock();
         if !standing.held {
+            self.checks.begin();
             if !self.births.pause(deadline) {
+                self.checks.end();
                 return Err(refused("births_busy", "a process start did not end", true));
             }
             standing.held = true;
@@ -221,6 +231,7 @@ impl WorkloadHold {
             })?;
         self.births.resume();
         standing.held = false;
+        self.checks.end();
         Ok(())
     }
 }

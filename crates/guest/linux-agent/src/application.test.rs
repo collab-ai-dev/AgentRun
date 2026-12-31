@@ -120,6 +120,8 @@ struct Fake {
     immortal: std::sync::atomic::AtomicBool,
     /// Whether the application's launches are refused.
     refuses: std::sync::atomic::AtomicBool,
+    /// A hold that comes and goes within each check.
+    cut: Mutex<Option<Arc<Held>>>,
     /// Every launch of the application: its ID and its exit.
     runs: Mutex<Vec<(u64, watch::Receiver<Option<i64>>)>>,
 }
@@ -191,19 +193,23 @@ impl AppHost for Fake {
         self.checks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let alive = self.alive.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(gate) = &*self.cut.lock() {
+            gate.holds.begin();
+            gate.holds.end();
+        }
         Box::pin(async move { alive })
     }
 }
 
 /// A gate held or not, and a restore count.
 struct Held {
-    held: std::sync::atomic::AtomicBool,
+    holds: agentrun_agent_core::HoldCount,
     restores: watch::Sender<u64>,
 }
 
 impl CheckGate for Held {
-    fn held(&self) -> bool {
-        self.held.load(std::sync::atomic::Ordering::SeqCst)
+    fn holds(&self) -> agentrun_agent_core::CheckHolds {
+        self.holds.now()
     }
 
     fn restores(&self) -> watch::Receiver<u64> {
@@ -358,9 +364,10 @@ async fn no_check_runs_while_the_checks_are_held() {
     let host = Arc::new(Fake::default());
     let application = Application::new(Arc::clone(&host));
     let gate = Arc::new(Held {
-        held: std::sync::atomic::AtomicBool::new(true),
+        holds: agentrun_agent_core::HoldCount::default(),
         restores: watch::channel(0).0,
     });
+    gate.holds.begin();
     application.attach_checks(Arc::clone(&gate) as Arc<dyn CheckGate>);
     let environment = Environment::new(EPOCH.to_owned());
     application
@@ -374,13 +381,38 @@ async fn no_check_runs_while_the_checks_are_held() {
         ApplicationPhase::Running
     );
     // Released: the dead application ends, and its restart policy counts the end a failure.
-    gate.held.store(false, std::sync::atomic::Ordering::SeqCst);
+    gate.holds.end();
     settle().await;
     assert_eq!(*host.signals.lock(), vec![false]);
     assert_eq!(
         application.status(&environment).phase,
         ApplicationPhase::Running
     );
+}
+
+#[tokio::test]
+async fn a_check_that_a_hold_cut_through_counts_no_failure() {
+    let host = Arc::new(Fake::default());
+    let application = Application::new(Arc::clone(&host));
+    let gate = Arc::new(Held {
+        holds: agentrun_agent_core::HoldCount::default(),
+        restores: watch::channel(0).0,
+    });
+    *host.cut.lock() = Some(Arc::clone(&gate));
+    application.attach_checks(Arc::clone(&gate) as Arc<dyn CheckGate>);
+    let environment = Environment::new(EPOCH.to_owned());
+    application
+        .start(declared(None), &environment)
+        .await
+        .unwrap();
+    // It answers no check, and a hold came and went within each one.
+    settle().await;
+    assert!(host.checks.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    assert!(host.signals.lock().is_empty());
+    // Without one its failures count.
+    *host.cut.lock() = None;
+    settle().await;
+    assert_eq!(*host.signals.lock(), vec![false]);
 }
 
 fn replacing(

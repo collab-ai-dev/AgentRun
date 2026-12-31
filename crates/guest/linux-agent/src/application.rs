@@ -327,15 +327,15 @@ async fn run_to_end<H: AppHost>(
 
 /// What holds the application's liveness checks, as it holds a named execution's.
 pub trait CheckGate: Send + Sync + 'static {
-    /// Whether every liveness check is held now.
-    fn held(&self) -> bool;
+    /// What holds every liveness check.
+    fn holds(&self) -> agentrun_agent_core::CheckHolds;
     /// Moves at each restore's seed: a check then waits out its initial delay again.
     fn restores(&self) -> watch::Receiver<u64>;
 }
 
 impl<P: agentrun_agent_core::GuestPlatform> CheckGate for agentrun_agent_core::Agent<P> {
-    fn held(&self) -> bool {
-        self.checks_held()
+    fn holds(&self) -> agentrun_agent_core::CheckHolds {
+        self.check_holds()
     }
 
     fn restores(&self) -> watch::Receiver<u64> {
@@ -385,7 +385,8 @@ async fn until_end<H: AppHost>(
             }
             () = tokio::time::sleep_until(next), if !ended => {
                 next = tokio::time::Instant::now() + period;
-                if gate.lock().as_ref().is_some_and(|gate| gate.held()) {
+                let holds = holds_of(gate);
+                if holds.held {
                     continue;
                 }
                 if host
@@ -393,6 +394,10 @@ async fn until_end<H: AppHost>(
                     .await
                 {
                     failures = 0;
+                    continue;
+                }
+                // A hold that cut through the check says nothing of the application.
+                if !holds.tells(holds_of(gate)) {
                     continue;
                 }
                 failures += 1;
@@ -410,6 +415,12 @@ async fn until_end<H: AppHost>(
             }
         }
     }
+}
+
+/// What holds the checks; nothing where no gate is attached.
+fn holds_of(gate: &Gate) -> agentrun_agent_core::CheckHolds {
+    let gate = gate.lock().clone();
+    gate.map(|gate| gate.holds()).unwrap_or_default()
 }
 
 /// Answers at each restore's seed; never where no gate is attached.
@@ -1067,8 +1078,15 @@ impl AppHost for LinuxAppHost {
             let control: Arc<dyn agentrun_agent_core::ProcessControl> = Arc::from(spawned.control);
             let (ended, exit) = watch::channel(None);
             let waited = Arc::clone(&control);
+            let ends = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let is_ended = Arc::clone(&ends);
             tokio::spawn(async move {
                 let info = waited.exited().await;
+                // What is left of a group that was told to end goes with its leader: the next run
+                // needs its port. Before the reap, while the group's ID is still its own.
+                if is_ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = waited.signal(Signal::Kill);
+                }
                 waited.reap();
                 let _ = ended.send(Some(info.code));
             });
@@ -1076,6 +1094,7 @@ impl AppHost for LinuxAppHost {
             Ok(Launched {
                 id,
                 signal: Box::new(move |kill| {
+                    ends.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = control.signal(if kill {
                         Signal::Kill
                     } else {

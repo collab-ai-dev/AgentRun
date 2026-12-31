@@ -96,7 +96,9 @@ fn a_freeze_answers_what_it_froze_and_a_thaw_walks_it_back() {
     let fake = Fake::new(TABLE);
     let calls = Arc::clone(&fake.calls);
     let freezer = Freezer::new(Box::new(fake));
+    let before = freezer.check_holds();
     let quiesced = freezer.quiesce().unwrap();
+    assert!(freezer.check_holds().held);
     assert_eq!(
         quiesced.frozen,
         vec!["/mnt/scratch", "/run/agentrun-storage/root"]
@@ -113,6 +115,9 @@ fn a_freeze_answers_what_it_froze_and_a_thaw_walks_it_back() {
     );
     assert_eq!(calls.lock().thawed, thawed.thawed);
     assert!(!freezer.holds());
+    // A check that failed across it tells nothing, though nothing holds it any more.
+    let after = freezer.check_holds();
+    assert!(!after.held && !before.tells(after));
     // A thaw with nothing frozen answers at once.
     assert!(freezer.thaw().unwrap().thawed.is_empty());
 }

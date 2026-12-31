@@ -177,10 +177,10 @@ impl<P: GuestPlatform> Agent<P> {
         Ok(())
     }
 
-    /// Whether every supervised liveness check is held now: the guest's filesystems are frozen,
-    /// or a `before_checkpoint` hook holds the checks.
-    pub fn checks_held(&self) -> bool {
-        self.shared.platform.checks_held() || self.shared.hooks.holds_checks()
+    /// What holds every supervised liveness check: the guest's filesystems are frozen, its
+    /// workload is stopped, a `before_checkpoint` hook runs, or it was restored in between.
+    pub fn check_holds(&self) -> crate::CheckHolds {
+        crate::supervise::check_holds(&self.shared)
     }
 
     /// Moves at each restore's seed the agent takes: a liveness check then waits out its initial

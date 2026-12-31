@@ -25,6 +25,7 @@ mod error;
 pub mod files;
 mod forward;
 mod frames;
+mod holds;
 mod hooks;
 mod operations;
 mod platform;
@@ -41,6 +42,7 @@ pub use error::{
     Error, conflict, exhausted, indeterminate, internal, invalid, not_found, refusal, unsupported,
 };
 pub use forward::{ForwardTimings, Forwarder, dial, read_prelude, serve_forward};
+pub use holds::{CheckHolds, HoldCount};
 pub use platform::{
     BoxFuture, DownloadSource, ExitInfo, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation,
     ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence, Signal, SpawnError, SpawnedProcess,

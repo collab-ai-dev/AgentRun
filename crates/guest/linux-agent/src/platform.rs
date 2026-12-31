@@ -464,8 +464,11 @@ impl GuestPlatform for LinuxGuest {
         self.environment.get().entries.into_iter().collect()
     }
 
-    fn checks_held(&self) -> bool {
-        self.seed.freezer.holds()
+    fn check_holds(&self) -> agentrun_agent_core::CheckHolds {
+        self.seed
+            .freezer
+            .check_holds()
+            .and(self.seed.hold.check_holds())
     }
 
     fn note(&self, line: &str) {

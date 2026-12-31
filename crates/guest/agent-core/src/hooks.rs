@@ -63,6 +63,8 @@ pub(crate) struct Hooks {
     held: Mutex<Option<Arc<SetHooksRequest>>>,
     runs: Mutex<(u64, [VecDeque<Kept>; 2])>,
     hold_until: Mutex<Option<Instant>>,
+    /// The runs that held the checks so far.
+    holds_begun: std::sync::atomic::AtomicU64,
     keys: Mutex<VecDeque<String>>,
 }
 
@@ -191,11 +193,13 @@ impl Hooks {
             .collect()
     }
 
-    /// Whether a `before_checkpoint` run holds the supervised checks now.
-    pub(crate) fn holds_checks(&self) -> bool {
-        self.hold_until
-            .lock()
-            .is_some_and(|until| Instant::now() < until)
+    /// What `before_checkpoint` runs hold of the supervised checks.
+    pub(crate) fn check_holds(&self) -> crate::CheckHolds {
+        let until = *self.hold_until.lock();
+        crate::CheckHolds {
+            held: until.is_some_and(|until| Instant::now() < until),
+            begun: self.holds_begun.load(std::sync::atomic::Ordering::SeqCst),
+        }
     }
 
     /// A run answered under `key`: the key is forgotten at the next restore.
@@ -267,6 +271,8 @@ impl Hooks {
         let wait = Duration::from_millis(u64::from(request.wait_ms));
         if request.point == HookPoint::BeforeCheckpoint {
             *self.hold_until.lock() = Some(Instant::now() + wait + HOLD_PAST_WAIT);
+            self.holds_begun
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let mut time = wait.min(Duration::from_millis(u64::from(hook.timeout_ms)));
         if request.point == HookPoint::AfterRestore {

@@ -341,6 +341,17 @@ async fn start<P: GuestPlatform>(
     }
 }
 
+/// What holds the liveness checks now. A restore counts as one that is over: a check that it cut
+/// through asked a guest of another time.
+pub(crate) fn check_holds<P: GuestPlatform>(shared: &Shared<P>) -> crate::CheckHolds {
+    let restores = crate::CheckHolds {
+        held: false,
+        begun: *shared.supervisor.restores.borrow(),
+    };
+    let own = shared.platform.check_holds();
+    own.and(shared.hooks.check_holds()).and(restores)
+}
+
 /// Waits for the process's end, checking its liveness; answers whether a liveness end ended it.
 async fn until_end<P: GuestPlatform>(
     shared: &Arc<Shared<P>>,
@@ -377,7 +388,8 @@ async fn until_end<P: GuestPlatform>(
             }
             () = sleep_until(next), if !ended => {
                 next = Instant::now() + period;
-                if shared.platform.checks_held() || shared.hooks.holds_checks() {
+                let holds = check_holds(shared);
+                if holds.held {
                     continue;
                 }
                 // A daemon that rests was healthy when it was stopped: nothing is asked of it.
@@ -389,6 +401,10 @@ async fn until_end<P: GuestPlatform>(
                 drop(check);
                 if healthy {
                     failures = 0;
+                    continue;
+                }
+                // A hold that cut through the check says nothing of the process.
+                if !holds.tells(check_holds(shared)) {
                     continue;
                 }
                 failures += 1;

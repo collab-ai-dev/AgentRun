@@ -133,7 +133,7 @@ fn the_last_eight_runs_of_each_point_are_kept() {
 fn a_restore_ends_the_hold_and_gives_back_the_keys() {
     let hooks = Hooks::default();
     *hooks.hold_until.lock() = Some(Instant::now() + Duration::from_secs(60));
-    assert!(hooks.holds_checks());
+    assert!(hooks.check_holds().held);
     hooks.answered("op:before_checkpoint");
     hooks.answered("op:before_checkpoint");
     hooks.answered("op:source_resumed");
@@ -144,7 +144,7 @@ fn a_restore_ends_the_hold_and_gives_back_the_keys() {
             "op:source_resumed".to_string()
         ]
     );
-    assert!(!hooks.holds_checks());
+    assert!(!hooks.check_holds().held);
     assert!(hooks.restored().is_empty());
 }
 
@@ -152,7 +152,7 @@ fn a_restore_ends_the_hold_and_gives_back_the_keys() {
 fn a_hold_past_its_bound_holds_nothing() {
     let hooks = Hooks::default();
     *hooks.hold_until.lock() = Some(Instant::now());
-    assert!(!hooks.holds_checks());
+    assert!(!hooks.check_holds().held);
 }
 
 #[test]

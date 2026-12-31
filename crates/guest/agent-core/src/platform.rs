@@ -266,10 +266,10 @@ pub trait GuestPlatform: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Whether the guest's own state holds every supervised liveness check now: its
-    /// filesystems are frozen.
-    fn checks_held(&self) -> bool {
-        false
+    /// What the guest's own state holds of every supervised liveness check: its filesystems are
+    /// frozen, or its workload is stopped. It waits for nothing.
+    fn check_holds(&self) -> crate::CheckHolds {
+        crate::CheckHolds::default()
     }
 
     /// The group that holds the SDK daemon, where the guest can stop one. Asked once.
