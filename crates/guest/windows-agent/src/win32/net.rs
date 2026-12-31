@@ -1,27 +1,26 @@
-//! The native network over IP Helper: the one NIC chosen from the interface table, DHCP checked
-//! disabled, the earlier addresses and default routes removed, then the MTU, each family's
-//! address, the gateway as a permanent neighbour, the default route and the resolver installed.
+//! The native network over IP Helper: the node's NIC chosen from the interface table, the DHCP
+//! client checked disabled, the earlier addresses and default routes removed, then the MTU, each
+//! family's address, the gateway as a permanent neighbour, the default route and the resolver
+//! installed.
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
 
 use agentrun_guest_wire::AgentError;
 use windows_sys::Win32::Foundation::{
-    ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, CreateIpForwardEntry2, CreateIpNetEntry2,
     CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
     DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
-    FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, GetIfTable2, GetIpForwardTable2, GetIpInterfaceEntry,
-    GetUnicastIpAddressTable, IF_TYPE_ETHERNET_CSMACD, IP_ADAPTER_ADDRESSES_LH,
-    IP_ADAPTER_DHCP_ENABLED, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+    FreeMibTable, GetIfTable2, GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressTable,
+    IF_TYPE_ETHERNET_CSMACD, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
     InitializeUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2,
     MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_IPNET_ROW2, MIB_UNICASTIPADDRESS_ROW,
-    MIB_UNICASTIPADDRESS_TABLE, SetInterfaceDnsSettings, SetIpInterfaceEntry, SetIpNetEntry2,
+    MIB_UNICASTIPADDRESS_TABLE, SetInterfaceDnsSettings, SetIpForwardEntry2, SetIpInterfaceEntry,
+    SetIpNetEntry2, SetUnicastIpAddressEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusNotPresent, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{
@@ -30,14 +29,17 @@ use windows_sys::Win32::Networking::WinSock::{
     SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
 };
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
-    SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOPPED,
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW,
+    QueryServiceStatus, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_DISABLED, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOPPED,
 };
 use windows_sys::core::GUID;
 
 use crate::command_line::wide;
-use crate::network::{Adapter, NetworkPlan, check_dhcp_disabled, choose_adapter};
-use crate::refusal::{conflict, internal};
+use crate::network::{
+    Adapter, DhcpClient, IpFamily, NetworkPlan, check_dhcp_client, choose_adapter, resolvers,
+};
+use crate::refusal::internal;
 
 /// The interface table's flags: a hardware interface, a filter interface.
 const HARDWARE_INTERFACE: u8 = 0b01;
@@ -64,55 +66,9 @@ impl Drop for MibTable {
     }
 }
 
-/// The interface indexes with DHCPv4 enabled.
-#[allow(unsafe_code)]
-fn dhcp_interfaces() -> Result<HashSet<u32>, AgentError> {
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size = 16u32 << 10;
-    let mut buffer: Vec<u64>;
-    loop {
-        buffer = vec![0u64; (size as usize).div_ceil(8)];
-        // SAFETY: the buffer holds `size` bytes, aligned for the adapter list.
-        let status = unsafe {
-            GetAdaptersAddresses(
-                u32::from(AF_UNSPEC),
-                flags,
-                null(),
-                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut size,
-            )
-        };
-        match status {
-            NO_ERROR => break,
-            ERROR_BUFFER_OVERFLOW => continue,
-            other => return Err(failed("list the adapters", other)),
-        }
-    }
-    let mut dhcp = HashSet::new();
-    let mut next = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    while !next.is_null() {
-        // SAFETY: `next` points into the list GetAdaptersAddresses wrote into the buffer,
-        // which outlives the walk; each entry links the next or null.
-        let adapter = unsafe { &*next };
-        // SAFETY: both union members are plain integers covering the same bits.
-        let (index, flags) = unsafe {
-            (
-                adapter.Anonymous1.Anonymous.IfIndex,
-                adapter.Anonymous2.Flags,
-            )
-        };
-        if flags & IP_ADAPTER_DHCP_ENABLED != 0 {
-            dhcp.insert(index);
-        }
-        next = adapter.Next;
-    }
-    Ok(dhcp)
-}
-
 /// Every interface, as the network's choice reads it.
 #[allow(unsafe_code)]
 fn adapters() -> Result<Vec<Adapter>, AgentError> {
-    let dhcp = dhcp_interfaces()?;
     let mut table: *mut MIB_IF_TABLE2 = null_mut();
     // SAFETY: the out pointer is a valid local; the table is freed by its guard.
     let status = unsafe { GetIfTable2(&mut table) };
@@ -140,7 +96,6 @@ fn adapters() -> Result<Vec<Adapter>, AgentError> {
                 ethernet: row.Type == IF_TYPE_ETHERNET_CSMACD,
                 filter: bits & FILTER_INTERFACE != 0,
                 present: bits & HARDWARE_INTERFACE != 0 && row.OperStatus != IfOperStatusNotPresent,
-                dhcp: dhcp.contains(&row.InterfaceIndex),
             }
         })
         .collect())
@@ -257,7 +212,9 @@ fn remove_default_routes(nic: u64) -> Result<(), AgentError> {
     Ok(())
 }
 
-/// Sets the MTU of one family; IPv6 takes no router advertisement and no duplicate detection.
+/// Sets one family of the interface: its MTU, no router discovery, no DHCP that a router's
+/// message would start, and no duplicate detection, which leaves an address unusable for some
+/// seconds.
 #[allow(unsafe_code)]
 fn set_interface(nic: u64, family: ADDRESS_FAMILY, mtu: u32) -> Result<(), AgentError> {
     let mut row = MIB_IPINTERFACE_ROW::default();
@@ -272,14 +229,14 @@ fn set_interface(nic: u64, family: ADDRESS_FAMILY, mtu: u32) -> Result<(), Agent
     }
     row.NlMtu = mtu;
     row.SitePrefixLength = 0;
-    if family == AF_INET6 {
-        row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
-        row.DadTransmits = 0;
-    }
+    row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+    row.ManagedAddressConfigurationSupported = false;
+    row.OtherStatefulConfigurationSupported = false;
+    row.DadTransmits = 0;
     // SAFETY: the row was read back and changed in place.
     let status = unsafe { SetIpInterfaceEntry(&mut row) };
     if status != NO_ERROR {
-        return Err(failed("set the MTU", status));
+        return Err(failed("set the interface", status));
     }
     Ok(())
 }
@@ -294,8 +251,12 @@ fn add_address(nic: u64, address: IpAddr, prefix_len: u8) -> Result<(), AgentErr
     row.OnLinkPrefixLength = prefix_len;
     row.DadState = IpDadStatePreferred;
     // SAFETY: the row is initialized and filled.
-    let status = unsafe { CreateUnicastIpAddressEntry(&row) };
-    if status != NO_ERROR && status != ERROR_OBJECT_ALREADY_EXISTS {
+    let mut status = unsafe { CreateUnicastIpAddressEntry(&row) };
+    if status == ERROR_OBJECT_ALREADY_EXISTS {
+        // SAFETY: as above.
+        status = unsafe { SetUnicastIpAddressEntry(&row) };
+    }
+    if status != NO_ERROR {
         return Err(failed("add the address", status));
     }
     Ok(())
@@ -341,15 +302,20 @@ fn add_default_route(nic: u64, gateway: IpAddr) -> Result<(), AgentError> {
     row.Protocol = MIB_IPPROTO_NETMGMT;
     row.Metric = 0;
     // SAFETY: the row is initialized and filled.
-    let status = unsafe { CreateIpForwardEntry2(&row) };
-    if status != NO_ERROR && status != ERROR_OBJECT_ALREADY_EXISTS {
+    let mut status = unsafe { CreateIpForwardEntry2(&row) };
+    if status == ERROR_OBJECT_ALREADY_EXISTS {
+        // SAFETY: as above.
+        status = unsafe { SetIpForwardEntry2(&row) };
+    }
+    if status != NO_ERROR {
         return Err(failed("add the default route", status));
     }
     Ok(())
 }
 
+/// Sets the resolver of one family of the interface; an empty `server` takes it away.
 #[allow(unsafe_code)]
-fn set_resolver(nic: u64, dns: IpAddr) -> Result<(), AgentError> {
+fn set_resolver(nic: u64, family: IpFamily, server: &str) -> Result<(), AgentError> {
     let mut guid = GUID::from_u128(0);
     let id = luid(nic);
     // SAFETY: both pointers are valid locals.
@@ -357,8 +323,12 @@ fn set_resolver(nic: u64, dns: IpAddr) -> Result<(), AgentError> {
     if status != NO_ERROR {
         return Err(failed("name the interface", status));
     }
-    let mut server = wide(&dns.to_string());
-    let family = if dns.is_ipv6() { DNS_SETTING_IPV6 } else { 0 };
+    let clears = server.is_empty();
+    let mut server = wide(server);
+    let family = match family {
+        IpFamily::V4 => 0,
+        IpFamily::V6 => DNS_SETTING_IPV6,
+    };
     let settings = DNS_INTERFACE_SETTINGS {
         Version: DNS_INTERFACE_SETTINGS_VERSION1,
         Flags: u64::from(DNS_SETTING_NAMESERVER | family),
@@ -367,7 +337,9 @@ fn set_resolver(nic: u64, dns: IpAddr) -> Result<(), AgentError> {
     };
     // SAFETY: the settings and the server text they point to outlive the call.
     let status = unsafe { SetInterfaceDnsSettings(guid, &settings) };
-    if status != NO_ERROR {
+    // An interface without the family has no resolver of it to take away.
+    let absent = clears && matches!(status, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND);
+    if status != NO_ERROR && !absent {
         return Err(failed("set the resolver", status));
     }
     Ok(())
@@ -384,47 +356,64 @@ impl Drop for ScHandle {
     }
 }
 
-/// Refuses a running DHCP client: the prepared image disables and stops it.
+/// The DHCP client's service. One that is missing is an error: nothing says then what else keeps
+/// the addresses.
 #[allow(unsafe_code)]
-fn check_dhcp_stopped() -> Result<(), AgentError> {
+fn dhcp_client() -> Result<DhcpClient, AgentError> {
+    let failed = |what: &str| {
+        internal(format!(
+            "cannot {what}: {}",
+            std::io::Error::last_os_error()
+        ))
+    };
     // SAFETY: the local manager's active database; null names are the defaults.
     let manager = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     if manager.is_null() {
-        return Err(internal(format!(
-            "cannot open the service manager: {}",
-            std::io::Error::last_os_error()
-        )));
+        return Err(failed("open the service manager"));
     }
     let manager = ScHandle(manager);
     let name = wide("Dhcp");
+    let access = SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG;
     // SAFETY: the manager is open and the name NUL-ended; a missing service answers null.
-    let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
+    let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), access) };
     if service.is_null() {
-        return Ok(());
+        return Err(failed("open the DHCP client's service"));
     }
     let service = ScHandle(service);
     let mut status = SERVICE_STATUS::default();
     // SAFETY: the service is open and `status` a valid out pointer.
     if unsafe { QueryServiceStatus(service.0, &mut status) } == 0 {
-        return Err(internal(format!(
-            "cannot read the DHCP client's state: {}",
-            std::io::Error::last_os_error()
-        )));
+        return Err(failed("read the DHCP client's state"));
     }
-    if status.dwCurrentState != SERVICE_STOPPED {
-        return Err(conflict(
-            "the DHCP client runs; the prepared image disables and stops it",
-        ));
+    // The configuration is at most 8 KiB, its texts included.
+    let mut buffer = vec![0u64; 1024];
+    let mut needed = 0u32;
+    // SAFETY: the service is open; the buffer holds the size it is said to, aligned for the
+    // structure at its start.
+    let read = unsafe {
+        QueryServiceConfigW(
+            service.0,
+            buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+            (buffer.len() * size_of::<u64>()) as u32,
+            &mut needed,
+        )
+    };
+    if read == 0 {
+        return Err(failed("read the DHCP client's configuration"));
     }
-    Ok(())
+    // SAFETY: the call succeeded, so the buffer starts with the structure.
+    let start = unsafe { (*buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()).dwStartType };
+    Ok(DhcpClient {
+        disabled: start == SERVICE_DISABLED,
+        stopped: status.dwCurrentState == SERVICE_STOPPED,
+    })
 }
 
 /// Applies a native network to the guest's one NIC.
 pub fn apply(plan: &NetworkPlan) -> Result<(), AgentError> {
     let adapters = adapters()?;
     let nic = choose_adapter(&adapters)?;
-    check_dhcp_disabled(nic)?;
-    check_dhcp_stopped()?;
+    check_dhcp_client(dhcp_client()?)?;
     let id = nic.luid;
     remove_addresses(id)?;
     remove_default_routes(id)?;
@@ -440,8 +429,8 @@ pub fn apply(plan: &NetworkPlan) -> Result<(), AgentError> {
         add_neighbour(id, IpAddr::V6(v6.gateway), plan.gateway_mac)?;
         add_default_route(id, IpAddr::V6(v6.gateway))?;
     }
-    if let Some(dns) = plan.dns {
-        set_resolver(id, dns)?;
+    for (family, server) in resolvers(plan) {
+        set_resolver(id, family, &server)?;
     }
     Ok(())
 }

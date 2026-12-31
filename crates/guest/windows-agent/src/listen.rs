@@ -1,8 +1,9 @@
 //! The service's startup: the listeners bind within `LISTEN_TIMEOUT`, retried every second while
 //! the provider or the device binding is not ready yet, with partial listeners closed between
 //! attempts (an attempt that fails drops what it bound). The service control manager hears a
-//! rising checkpoint before each attempt. Access denial, an occupied port and an invalid
-//! argument fail at once; so does anything the policy does not know.
+//! rising checkpoint before each attempt, with a hint that covers a slow one. A stop ends the wait
+//! between two attempts. Access denial, an occupied port and an invalid argument fail at once; so
+//! does anything the policy does not know.
 
 use std::time::Duration;
 
@@ -20,6 +21,14 @@ pub mod codes {
     pub const ADDRESS_NOT_AVAILABLE: i32 = 10049;
     /// `WSAENETDOWN`.
     pub const NETWORK_DOWN: i32 = 10050;
+    /// `WSAEINTR`: the call was cancelled.
+    pub const INTERRUPTED: i32 = 10004;
+    /// `WSAEMFILE`.
+    pub const TOO_MANY_SOCKETS: i32 = 10024;
+    /// `WSAECONNABORTED`.
+    pub const CONNECTION_ABORTED: i32 = 10053;
+    /// `WSAECONNRESET`: the peer was gone before the accept.
+    pub const CONNECTION_RESET: i32 = 10054;
     /// `WSAENOBUFS`.
     pub const NO_BUFFERS: i32 = 10055;
     /// `WSAEPROTONOSUPPORT`.
@@ -37,6 +46,9 @@ pub mod codes {
     /// `WSAENODEV`-like: the provider's device is absent (the agent's own code when no
     /// provider is enumerated).
     pub const NO_PROVIDER: i32 = -1;
+    /// `STATUS_OBJECT_NAME_NOT_FOUND`, which the VirtIO provider passes on as it is while its
+    /// device does not exist yet.
+    pub const DEVICE_NOT_FOUND: i32 = 0xc000_0034_u32.cast_signed();
 }
 
 /// What startup does after a failed attempt.
@@ -61,7 +73,21 @@ pub fn disposition(code: i32) -> Disposition {
         | SYSTEM_NOT_READY
         | INVALID_PROVIDER
         | PROVIDER_FAILED_INIT
-        | NO_PROVIDER => Disposition::Retry,
+        | NO_PROVIDER
+        | DEVICE_NOT_FOUND => Disposition::Retry,
+        _ => Disposition::Fatal,
+    }
+}
+
+/// The disposition of an accept that failed with Winsock error `code`: one connection's end and a
+/// short system pass; anything else says that the listener is gone, and nobody reaches the
+/// service through it any more.
+pub fn accept_disposition(code: i32) -> Disposition {
+    use codes::*;
+    match code {
+        INTERRUPTED | TOO_MANY_SOCKETS | CONNECTION_ABORTED | CONNECTION_RESET | NO_BUFFERS => {
+            Disposition::Retry
+        }
         _ => Disposition::Fatal,
     }
 }
@@ -82,10 +108,18 @@ pub enum StartupError {
     Fatal(AttemptError),
     /// Temporary errors past the deadline; the last one.
     TimedOut(AttemptError),
+    /// The service was asked to stop.
+    Stopped,
 }
 
-/// What startup needs from its environment: the time since it began, a pause, and the service
-/// control manager's checkpoint.
+/// The wait the service control manager is asked to allow before the next checkpoint.
+pub const WAIT_HINT: Duration = Duration::from_secs(45);
+
+/// How long a wait between two attempts goes on after the service is asked to stop.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// What startup needs from its environment: the time since it began, a pause, the service control
+/// manager's checkpoint, and whether it asked for a stop.
 pub trait StartupClock {
     /// The time since startup began.
     fn elapsed(&self) -> Duration;
@@ -93,6 +127,8 @@ pub trait StartupClock {
     fn sleep(&self, pause: Duration);
     /// Reports checkpoint `number` with the wait the manager should allow before the next.
     fn checkpoint(&self, number: u32, wait_hint: Duration);
+    /// Whether the service was asked to stop.
+    fn is_stopping(&self) -> bool;
 }
 
 /// Binds with `attempt` until it succeeds, retrying temporary errors every `listen_retry`
@@ -105,7 +141,7 @@ pub fn bind_with_retry<L>(
     let mut checkpoint = 0u32;
     loop {
         checkpoint += 1;
-        clock.checkpoint(checkpoint, bounds.listen_retry * 3);
+        clock.checkpoint(checkpoint, WAIT_HINT);
         match attempt() {
             Ok(listeners) => return Ok(listeners),
             Err(error) => {
@@ -115,7 +151,18 @@ pub fn bind_with_retry<L>(
                 if clock.elapsed() + bounds.listen_retry > bounds.listen_timeout {
                     return Err(StartupError::TimedOut(error));
                 }
-                clock.sleep(bounds.listen_retry);
+                let mut left = bounds.listen_retry;
+                while !left.is_zero() {
+                    if clock.is_stopping() {
+                        return Err(StartupError::Stopped);
+                    }
+                    let pause = left.min(STOP_POLL);
+                    clock.sleep(pause);
+                    left -= pause;
+                }
+                if clock.is_stopping() {
+                    return Err(StartupError::Stopped);
+                }
             }
         }
     }

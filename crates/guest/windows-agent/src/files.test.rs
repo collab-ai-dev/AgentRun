@@ -19,7 +19,6 @@ fn open(path: &std::path::Path, commit: TransferCommit, create: bool) -> UploadO
         commit,
         create,
         truncate: true,
-        transfer_id: 7,
     }
 }
 
@@ -34,8 +33,7 @@ fn an_atomic_upload_replaces_its_target_only_at_commit() {
     assert_eq!(std::fs::read(&target).unwrap(), b"old contents");
     sink.commit().unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"new bytes");
-    let staging = staging_path(target.to_str().unwrap(), 7);
-    assert!(!std::path::Path::new(&staging).exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -49,6 +47,29 @@ fn an_aborted_atomic_upload_leaves_the_target() {
     sink.abort();
     assert_eq!(std::fs::read(&target).unwrap(), b"kept");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A tenant's link under the staging name would have the service write to what it points to, and
+/// two uploads of one file would write over each other.
+#[test]
+fn a_staging_file_is_always_a_new_one() {
+    let dir = temp_dir();
+    let target = dir.join("file.txt");
+    let path = target.to_str().unwrap();
+    let (_first, first) = create_staging(path).unwrap();
+    let (prefix, number) = first.rsplit_once('-').unwrap();
+    let next: u64 = number.parse::<u64>().unwrap() + 1;
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"kept").unwrap();
+    // The next names are taken, other tests of this process among those that take some.
+    for taken in next..next + 8 {
+        let _ = std::fs::hard_link(&victim, format!("{prefix}-{taken}"));
+    }
+    let (mut file, second) = create_staging(path).unwrap();
+    assert_ne!(first, second);
+    std::io::Write::write_all(&mut file, b"new").unwrap();
+    assert_eq!(std::fs::read(&victim).unwrap(), b"kept");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

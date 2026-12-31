@@ -18,7 +18,7 @@ path = "src/main.rs"
 # - desktop-protocol: the helper's request, its answer, the grant and the certificate pin;
 # - error, snafu: the error stack; allocator: the binary's allocator;
 # - serde, serde_json: the ownership record;
-# - sha2: the password's digest the record keeps, and the certificate's pin;
+# - sha2: the password's digest the record keeps;
 # - windows-sys (Windows only): accounts, certificates, the registry, services and sessions.
 [dependencies]
 agentrun-allocator.workspace = true
@@ -34,8 +34,8 @@ windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
-    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_RemoteDesktop",
     "Win32_System_Registry",
     "Win32_System_Services",

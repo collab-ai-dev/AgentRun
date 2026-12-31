@@ -86,9 +86,19 @@ fn a_gap_in_the_input_is_refused_with_the_offset_taken() {
             _ => continue,
         }
     }
+    // Nothing in a Windows guest asks a process to end by itself: a grace is refused, and the
+    // process runs on.
     client.send(&HostFrame::KillExecution(KillExecutionFrame {
         execution_id: id,
         grace_ms: Some(10),
+    }));
+    let Some(Received::Control(GuestFrame::Error(refused))) = client.next() else {
+        panic!("a grace that nobody gives was taken");
+    };
+    assert_eq!(refused.error.code, AgentErrorCode::Unsupported);
+    client.send(&HostFrame::KillExecution(KillExecutionFrame {
+        execution_id: id,
+        grace_ms: None,
     }));
     let (_, _, code) = client.until_exit(id);
     assert_ne!(code, 0);
@@ -168,4 +178,23 @@ fn a_missing_program_is_refused_before_anything_starts() {
     assert_eq!(missing.unwrap_err().code, AgentErrorCode::Internal);
     let relative = client.call("r", exec(&["program"]));
     assert_eq!(relative.unwrap_err().code, AgentErrorCode::InvalidRequest);
+}
+
+/// A guest short of memory refuses a thread: each such start would else keep its place for good.
+#[test]
+fn a_start_whose_threads_do_not_start_gives_its_place_back() {
+    let (agent, mut client) = ready();
+    let named = request(json!({
+        "operation": "execute",
+        "payload": {"argv": ["/bin/sleep", "30"], "name": "server"}
+    }));
+    for refused_at in 0..4 {
+        *agent.platform().refuse_thread.lock() = Some(refused_at);
+        let answer = client.call(&format!("k{refused_at}"), named.clone());
+        assert_eq!(answer.unwrap_err().code, AgentErrorCode::Indeterminate);
+        assert_eq!(agent.running_executions(), 0, "thread {refused_at}");
+    }
+    let (fresh, _) = started(client.call("last", named));
+    assert!(fresh);
+    agent.end_executions();
 }

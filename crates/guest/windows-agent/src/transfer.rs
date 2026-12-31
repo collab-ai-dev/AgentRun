@@ -5,12 +5,15 @@
 //! and an open with the key of one that ended answers its result. The service grants credit a
 //! window ahead of what it wrote, in steps of a quarter window; a frame past the credit, a gap
 //! or a frame after the end fails the upload. A writer thread writes the queued bytes by offset
-//! and, at the end, commits the file (an atomic upload moves its file over the target). The
-//! ledger keeps open uploads and the results of ended ones; a new upload forgets the oldest ended
+//! and, at the end, commits the file (an atomic upload moves its file over the target). Whoever
+//! ends an upload first decides: one ended by a failure or a clone never commits, and one that
+//! commits is waited for. The ledger keeps open uploads and the results of ended ones; a new upload forgets the oldest ended
 //! one past `MAX_RECORDS`.
 //!
 //! **Downloads** belong to their connection and end with it: the bytes go within the credit the
-//! host grants, a window from the start before its first grant.
+//! host grants, a window from the start before its first grant. A file that ends before the bytes
+//! its size promised fails the download; one whose size reads zero, as a device's does, is read
+//! to its end.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -27,7 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::frames;
 use crate::outbox::Outbox;
 use crate::platform::{DownloadSource, UploadSink};
-use crate::refusal::{conflict, internal, invalid};
+use crate::refusal::{conflict, invalid};
 
 /// The lowercase hex of a digest.
 pub fn hex(digest: &[u8]) -> String {
@@ -62,6 +65,8 @@ struct UploadState {
     queue: VecDeque<(u64, Bytes)>,
     eof: bool,
     writing: bool,
+    /// The writer moves the file over its target: too late for another end.
+    committing: bool,
     ended: bool,
     sink: Option<Box<dyn UploadSink>>,
     digest: Option<Sha256>,
@@ -87,6 +92,8 @@ pub enum UploadEnd {
     Done(TransferResult),
     /// The upload failed.
     Failed(AgentError),
+    /// [`Upload::end`] ended it meanwhile, and nothing was committed.
+    Ended,
 }
 
 /// One upload.
@@ -214,16 +221,25 @@ impl Upload {
                 Some(sink) => sink,
                 None => {
                     state.writing = false;
-                    return UploadEnd::Failed(internal("the upload's file is gone"));
+                    return UploadEnd::Ended;
                 }
             }
         };
         loop {
             let next = {
                 let mut state = self.state.lock();
+                if state.ended {
+                    state.writing = false;
+                    drop(state);
+                    sink.abort();
+                    return UploadEnd::Ended;
+                }
                 match state.queue.pop_front() {
                     Some(chunk) => Some(chunk),
-                    None if state.eof => None,
+                    None if state.eof => {
+                        state.committing = true;
+                        None
+                    }
                     None => {
                         state.sink = Some(sink);
                         state.writing = false;
@@ -289,10 +305,14 @@ impl Upload {
     fn fail(&self, error: AgentError) -> UploadEnd {
         let owner = {
             let mut state = self.state.lock();
-            state.ended = true;
             state.writing = false;
+            if state.ended {
+                return UploadEnd::Ended;
+            }
+            state.ended = true;
             state.owner.clone()
         };
+        self.changed.notify_all();
         if let Some(owner) = owner
             && let Some(frame) = frames::control(&failed(self.transfer_id, error.clone()))
         {
@@ -301,11 +321,15 @@ impl Upload {
         UploadEnd::Failed(error)
     }
 
-    /// Ends the upload where it has not ended: its file is removed (an atomic upload's) and no
-    /// writer takes it again. Answers whether this call ended it.
+    /// Ends the upload where it has not ended: its file is removed (an atomic upload's) and its
+    /// writer commits nothing. One whose commit began ends with it, which is waited for. Answers
+    /// whether this call ended it.
     pub fn end(&self) -> bool {
         let sink = {
             let mut state = self.state.lock();
+            while state.committing && !state.ended {
+                self.changed.wait(&mut state);
+            }
             if state.ended {
                 return false;
             }
@@ -375,19 +399,23 @@ impl UploadLedger {
         self.open.insert(upload.key.clone(), upload);
     }
 
-    /// An upload ended with `result`. Answers whether it was open.
-    pub fn complete(&mut self, key: &str, result: TransferResult) -> bool {
-        let was_open = self.open.remove(key).is_some();
+    /// `upload` ended with `result`. Answers whether it was open.
+    pub fn complete(&mut self, upload: &Arc<Upload>, result: TransferResult) -> bool {
+        let was_open = self.remove(upload);
         if was_open {
-            self.ended.insert(key.to_string(), result);
-            self.ended_order.push_back(key.to_string());
+            self.ended.insert(upload.key.clone(), result);
+            self.ended_order.push_back(upload.key.clone());
         }
         was_open
     }
 
-    /// Forgets an upload that failed. Answers it, if it was open.
-    pub fn remove(&mut self, key: &str) -> Option<Arc<Upload>> {
-        self.open.remove(key)
+    /// Forgets `upload`, and not another that its key names since. Answers whether it was open.
+    pub fn remove(&mut self, upload: &Arc<Upload>) -> bool {
+        let is_open = (self.open.get(&upload.key)).is_some_and(|open| Arc::ptr_eq(open, upload));
+        if is_open {
+            self.open.remove(&upload.key);
+        }
+        is_open
     }
 
     /// The open upload that has had no connection longest.
@@ -404,6 +432,42 @@ impl UploadLedger {
         self.ended.clear();
         self.ended_order.clear();
         self.open.drain().map(|(_, upload)| upload).collect()
+    }
+}
+
+/// The bytes of a file that a download carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadSpan {
+    /// The first byte.
+    pub offset: u64,
+    /// The byte after the last.
+    pub end: u64,
+    /// Whether the file holds all of them by its size: a read that finds no more fails.
+    pub is_sized: bool,
+}
+
+impl DownloadSpan {
+    /// At most `length` bytes from `offset`, of a file of `size` bytes: to its end where no length
+    /// is given. A size of zero may be a device's or a virtual file's, and says nothing.
+    pub fn of(offset: u64, length: Option<u64>, size: u64) -> Result<DownloadSpan, AgentError> {
+        let asked = length.map_or(u64::MAX, |length| offset.saturating_add(length));
+        if size == 0 {
+            return Ok(DownloadSpan {
+                offset,
+                end: asked,
+                is_sized: false,
+            });
+        }
+        if offset > size {
+            return Err(invalid(format!(
+                "the offset {offset} lies past the file's {size} bytes"
+            )));
+        }
+        Ok(DownloadSpan {
+            offset,
+            end: asked.min(size),
+            is_sized: true,
+        })
     }
 }
 
@@ -454,16 +518,26 @@ impl Download {
         }
     }
 
-    /// Sends the file's bytes from `offset` to `end` within credit, then the transfer's end.
+    fn fail(&self, outbox: &Outbox, error: AgentError) {
+        if let Some(frame) = frames::control(&failed(self.transfer_id, error)) {
+            let _ = outbox.data(frame);
+        }
+    }
+
+    /// Sends the bytes of `span` within credit, then the transfer's end.
     pub fn send(
         &self,
         source: &mut dyn DownloadSource,
-        offset: u64,
-        end: u64,
+        span: DownloadSpan,
         digest: bool,
         outbox: &Outbox,
         chunk: usize,
     ) {
+        let DownloadSpan {
+            offset,
+            end,
+            is_sized,
+        } = span;
         let mut digest = digest.then(Sha256::new);
         let mut sent = offset;
         let mut buffer = vec![0u8; chunk.max(1)];
@@ -473,15 +547,19 @@ impl Download {
             };
             let want = (credit - sent).min(end - sent).min(buffer.len() as u64) as usize;
             let read = match source.read_at(sent, &mut buffer[..want]) {
+                Ok(0) if is_sized => {
+                    return self.fail(
+                        outbox,
+                        conflict(format!(
+                            "the file shrank under the download: it ends at {sent} of {end}"
+                        )),
+                    );
+                }
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    let failure = crate::refusal::io("read the file", &error);
-                    if let Some(frame) = frames::control(&failed(self.transfer_id, failure)) {
-                        let _ = outbox.data(frame);
-                    }
-                    return;
+                    return self.fail(outbox, crate::refusal::io("read the file", &error));
                 }
             };
             if let Some(digest) = &mut digest {

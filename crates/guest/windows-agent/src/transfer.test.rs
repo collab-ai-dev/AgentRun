@@ -151,10 +151,15 @@ fn the_ledger_forgets_the_oldest_ended_upload_past_its_records() {
         bytes,
         sha256: None,
     };
-    ledger.insert(upload("a"));
-    ledger.insert(upload("b"));
-    assert!(ledger.complete("a", result(1)));
-    assert!(ledger.complete("b", result(2)));
+    let (a, b) = (upload("a"), upload("b"));
+    ledger.insert(Arc::clone(&a));
+    ledger.insert(Arc::clone(&b));
+    // Another upload under the same key, as after a clone, is not the one that ended.
+    assert!(!ledger.complete(&upload("a"), result(9)));
+    assert!(!ledger.remove(&upload("a")));
+    assert!(ledger.complete(&a, result(1)));
+    assert!(ledger.complete(&b, result(2)));
+    assert!(!ledger.remove(&a));
     assert!(matches!(ledger.lookup("a"), UploadLookup::Ended(r) if r.bytes == 1));
     ledger.insert(upload("c"));
     assert!(matches!(ledger.lookup("a"), UploadLookup::Absent));
@@ -184,7 +189,8 @@ fn a_download_sends_within_credit_then_ends() {
         let outbox = Arc::clone(&outbox);
         std::thread::spawn(move || {
             let mut source = Source(b"0123456789".to_vec());
-            download.send(&mut source, 1, 10, false, &outbox, 4);
+            let span = DownloadSpan::of(1, None, 10).unwrap();
+            download.send(&mut source, span, false, &outbox, 4);
         })
     };
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -212,6 +218,121 @@ fn a_closed_download_stops() {
     let download = Download::new(1, 0);
     download.close();
     let outbox = Outbox::new(4, 4);
-    download.send(&mut Source(vec![1, 2, 3]), 0, 3, false, &outbox, 4);
+    let span = DownloadSpan::of(0, None, 3).unwrap();
+    download.send(&mut Source(vec![1, 2, 3]), span, false, &outbox, 4);
     assert_eq!(outbox.queued(), 0);
+}
+
+#[test]
+fn a_download_of_a_file_that_shrank_fails() {
+    let download = Download::new(1, 100);
+    let outbox = Outbox::new(4, 4);
+    let span = DownloadSpan::of(0, None, 10).unwrap();
+    download.send(&mut Source(vec![1, 2, 3]), span, true, &outbox, 64);
+    let frames: Vec<_> = outbox.drain().into_iter().map(decode).collect();
+    assert_eq!(frames.len(), 2);
+    let GuestFrame::TransferFailed(failed) = control(frames[1].clone()) else {
+        panic!("a cut file was taken for a whole one");
+    };
+    assert!(failed.error.message.contains("ends at 3 of 10"));
+}
+
+#[test]
+fn a_span_lies_within_its_file_and_a_size_of_zero_says_nothing() {
+    let span = |offset, end, is_sized| {
+        Ok(DownloadSpan {
+            offset,
+            end,
+            is_sized,
+        })
+    };
+    assert_eq!(DownloadSpan::of(2, None, 10), span(2, 10, true));
+    assert_eq!(DownloadSpan::of(2, Some(3), 10), span(2, 5, true));
+    assert_eq!(DownloadSpan::of(2, Some(30), 10), span(2, 10, true));
+    assert_eq!(DownloadSpan::of(10, None, 10), span(10, 10, true));
+    assert_eq!(
+        DownloadSpan::of(11, None, 10).unwrap_err().code,
+        AgentErrorCode::InvalidRequest
+    );
+    assert_eq!(DownloadSpan::of(0, None, 0), span(0, u64::MAX, false));
+    assert_eq!(DownloadSpan::of(4, Some(4), 0), span(4, 8, false));
+}
+
+/// A file whose writes and commit wait until they are let go.
+struct Held {
+    entered: std::sync::mpsc::Sender<&'static str>,
+    go: std::sync::mpsc::Receiver<()>,
+    ends: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl UploadSink for Held {
+    fn write_at(&mut self, _offset: u64, _data: &[u8]) -> io::Result<()> {
+        self.entered.send("write").unwrap();
+        self.go.recv().unwrap();
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>) -> io::Result<()> {
+        self.entered.send("commit").unwrap();
+        self.go.recv().unwrap();
+        self.ends.lock().push("commit");
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>) {
+        self.ends.lock().push("abort");
+    }
+}
+
+/// A clone, or a broken frame, ends an upload while its last bytes are being written: what comes
+/// after must not replace the target.
+#[test]
+fn an_upload_ended_in_a_write_commits_nothing() {
+    let (entered, calls) = std::sync::mpsc::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let sink = Held {
+        entered,
+        go: held,
+        ends: Arc::clone(&ends),
+    };
+    let upload = Arc::new(Upload::new(1, "key", Box::new(sink), 16, 4, false));
+    upload.receive(0, Bytes::from_static(b"all"), true);
+    let writer = {
+        let upload = Arc::clone(&upload);
+        std::thread::spawn(move || upload.write())
+    };
+    assert_eq!(calls.recv().unwrap(), "write");
+    assert!(upload.end());
+    go.send(()).unwrap();
+    assert_eq!(writer.join().unwrap(), UploadEnd::Ended);
+    assert_eq!(*ends.lock(), ["abort"]);
+}
+
+#[test]
+fn an_upload_whose_commit_began_is_waited_for() {
+    let (entered, calls) = std::sync::mpsc::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let sink = Held {
+        entered,
+        go: held,
+        ends: Arc::clone(&ends),
+    };
+    let upload = Arc::new(Upload::new(1, "key", Box::new(sink), 16, 4, false));
+    upload.receive(0, Bytes::new(), true);
+    let writer = {
+        let upload = Arc::clone(&upload);
+        std::thread::spawn(move || upload.write())
+    };
+    assert_eq!(calls.recv().unwrap(), "commit");
+    let ender = {
+        let (upload, ends) = (Arc::clone(&upload), Arc::clone(&ends));
+        std::thread::spawn(move || (upload.end(), ends.lock().clone()))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!ender.is_finished());
+    go.send(()).unwrap();
+    assert_eq!(ender.join().unwrap(), (false, vec!["commit"]));
+    assert!(matches!(writer.join().unwrap(), UploadEnd::Done(_)));
 }

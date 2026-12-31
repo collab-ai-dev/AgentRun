@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         REQUEST_DEADLINE,
     );
     if let Some(error) = error {
-        eprintln!("agentrun-desktop-windows: {error}");
+        eprintln!("agentrun-desktop-windows: {}", error.message());
     }
     ExitCode::from(u8::try_from(exit.code()).unwrap_or(1))
 }

@@ -70,12 +70,11 @@ fn running_and_indeterminate_keys_are_never_evicted() {
 }
 
 #[test]
-fn forget_and_clear_free_keys() {
+fn a_clear_frees_every_key_that_does_not_run() {
     let mut table = RememberedTable::default();
+    assert!(table.is_empty());
     assert!(matches!(table.claim("a", [1; 32]), Claim::Run));
     table.finish("a", Outcome::Answer(accepted(1)), 10);
-    table.forget("a");
-    assert!(table.is_empty());
     assert!(matches!(table.claim("b", [1; 32]), Claim::Run));
     assert!(matches!(table.claim("c", [1; 32]), Claim::Run));
     table.finish("c", Outcome::Indeterminate, 0);

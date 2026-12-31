@@ -46,6 +46,7 @@ fn process(replay: u64) -> Arc<Process> {
         Arc::new(Control::default()),
         replay,
         8,
+        false,
     ))
 }
 
@@ -192,6 +193,7 @@ fn the_table_bounds_running_and_forgets_the_oldest_exited() {
             Arc::clone(&control),
             8,
             8,
+            false,
         ));
         table.insert(process);
         reservation.id
@@ -220,4 +222,40 @@ fn the_table_bounds_running_and_forgets_the_oldest_exited() {
     assert!(table.get(a).is_none());
     assert!(table.get(b).is_some());
     assert!(table.reserve(Some("server")).is_ok());
+}
+
+#[test]
+fn an_execution_that_no_thread_serves_is_killed_and_exited() {
+    let control = Arc::new(Control::default());
+    let process = Process::new(1, None, 100, Arc::<Control>::clone(&control), 8, 8, false);
+    process.abandon();
+    assert!(process.finished());
+    assert!(control.killed.load(Ordering::Acquire));
+    let attached = process.attach(1, Outbox::new(1, 1), &[]);
+    assert_eq!(attached.exit_code, Some(-1));
+    assert!(
+        process
+            .offer_input(0, Bytes::from_static(b"x"), false)
+            .is_err()
+    );
+    // A thread that did start ends it no second time.
+    assert!(!process.pump(0, Box::new(std::io::empty()), 8));
+}
+
+#[test]
+fn the_table_knows_a_desktop_helper_while_it_runs() {
+    let mut table = ProcessTable::new(4, 4);
+    let reservation = table.reserve(None).unwrap();
+    table.insert(Arc::new(Process::new(
+        reservation.id,
+        None,
+        0,
+        Arc::new(Control::default()),
+        8,
+        8,
+        true,
+    )));
+    assert!(table.runs_desktop_helper());
+    table.finished(reservation.id);
+    assert!(!table.runs_desktop_helper());
 }

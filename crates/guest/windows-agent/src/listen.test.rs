@@ -6,6 +6,8 @@ use super::*;
 struct FakeClock {
     now: Cell<Duration>,
     checkpoints: RefCell<Vec<u32>>,
+    /// When the service is asked to stop.
+    stop_at: Cell<Option<Duration>>,
 }
 
 impl StartupClock for FakeClock {
@@ -17,8 +19,13 @@ impl StartupClock for FakeClock {
         self.now.set(self.now.get() + pause);
     }
 
-    fn checkpoint(&self, number: u32, _wait_hint: Duration) {
+    fn checkpoint(&self, number: u32, wait_hint: Duration) {
+        assert_eq!(wait_hint, WAIT_HINT);
         self.checkpoints.borrow_mut().push(number);
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stop_at.get().is_some_and(|at| self.now.get() >= at)
     }
 }
 
@@ -75,4 +82,53 @@ fn temporary_errors_stop_at_the_listen_timeout() {
     );
     assert!(clock.now.get() <= Bounds::DEFAULT.listen_timeout);
     assert_eq!(clock.checkpoints.borrow().len(), 121);
+}
+
+/// The provider passes the code of a device that is not there yet on as it is.
+#[test]
+fn a_device_that_is_not_there_yet_is_waited_for() {
+    assert_eq!(codes::DEVICE_NOT_FOUND, -1_073_741_772);
+    let clock = FakeClock::default();
+    let mut left = 2;
+    let bound = bind_with_retry(&Bounds::DEFAULT, &clock, || {
+        if left == 0 {
+            return Ok(());
+        }
+        left -= 1;
+        Err(failure(codes::DEVICE_NOT_FOUND))
+    });
+    assert_eq!(bound, Ok(()));
+}
+
+#[test]
+fn a_stop_ends_the_wait_between_two_attempts() {
+    let clock = FakeClock::default();
+    clock.stop_at.set(Some(Duration::from_millis(2_250)));
+    let result: Result<(), _> = bind_with_retry(&Bounds::DEFAULT, &clock, || {
+        Err(failure(codes::NETWORK_DOWN))
+    });
+    assert_eq!(result, Err(StartupError::Stopped));
+    assert_eq!(clock.now.get(), Duration::from_millis(2_300));
+    assert_eq!(*clock.checkpoints.borrow(), [1, 2, 3]);
+}
+
+#[test]
+fn only_the_end_of_one_connection_is_accepted_past() {
+    for code in [
+        codes::CONNECTION_RESET,
+        codes::CONNECTION_ABORTED,
+        codes::INTERRUPTED,
+        codes::NO_BUFFERS,
+        codes::TOO_MANY_SOCKETS,
+    ] {
+        assert_eq!(accept_disposition(code), Disposition::Retry, "{code}");
+    }
+    for code in [
+        codes::NETWORK_DOWN,
+        codes::INVALID_ARGUMENT,
+        codes::DEVICE_NOT_FOUND,
+        10038,
+    ] {
+        assert_eq!(accept_disposition(code), Disposition::Fatal, "{code}");
+    }
 }

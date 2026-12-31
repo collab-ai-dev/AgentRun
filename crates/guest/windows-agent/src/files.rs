@@ -4,6 +4,7 @@
 
 use std::fs::{File, Metadata, OpenOptions, Permissions};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use agentrun_guest_wire::AgentError;
@@ -56,9 +57,32 @@ pub fn attributes(_metadata: &Metadata) -> Option<u64> {
     None
 }
 
-/// The file an atomic upload writes before it replaces `path`.
-pub fn staging_path(path: &str, transfer_id: u64) -> String {
-    format!("{path}.agentrun-upload-{transfer_id}")
+/// How often an upload takes another name for its staging file: an agent that ended without
+/// removing its own, under the process ID of this one, left one behind.
+const STAGING_ATTEMPTS: usize = 64;
+
+/// Creates the file an atomic upload writes before it replaces `path`: beside it, under a name
+/// that no other upload has, and never a file or a link that is there already.
+fn create_staging(path: &str) -> io::Result<(File, String)> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut attempts = 0;
+    loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let staging = format!("{path}.agentrun-upload-{}-{number}", std::process::id());
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((file, staging)),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && attempts < STAGING_ATTEMPTS =>
+            {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 struct InPlace {
@@ -134,12 +158,7 @@ pub fn open_upload(open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError>
             Ok(Box::new(InPlace { file }))
         }
         TransferCommit::Atomic => {
-            let staging = staging_path(&open.path, open.transfer_id);
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&staging)
+            let (file, staging) = create_staging(&open.path)
                 .map_err(|error| io_refusal("create the upload's staging file", &error))?;
             Ok(Box::new(Atomic {
                 file: Some(file),

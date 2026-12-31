@@ -21,8 +21,8 @@ use agentrun_guest_wire::operations::{
     TransferDigest, TransferDirection, UploadOpened,
 };
 use agentrun_guest_wire::{
-    AgentError, AgentErrorCode, GuestWireVersion, IdempotencyKey, canonical_json, encode_control,
-    payload_length,
+    AgentError, AgentErrorCode, ForwardRefusal, GuestWireVersion, IdempotencyKey, canonical_json,
+    encode_control, payload_length,
 };
 use base64::Engine;
 use bytes::Bytes;
@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::binding::{Binding, BindingState, BootstrapPlan, ResumePlan, resumed};
 use crate::bounds::Bounds;
+use crate::desktop;
 use crate::frames::{self, HostMessage};
 use crate::network::NetworkPlan;
 use crate::outbox::{Outbox, run_writer};
@@ -42,7 +43,7 @@ use crate::refusal::{
 };
 use crate::remember::{Claim, Outcome, Remembered, RememberedTable};
 use crate::transfer::{
-    Download, Upload, UploadEnd, UploadLedger, UploadLookup, UploadStep, failed,
+    Download, DownloadSpan, Upload, UploadEnd, UploadLedger, UploadLookup, UploadStep, failed,
 };
 use crate::transport::{Transport, receive_exact};
 
@@ -217,8 +218,7 @@ enum Then {
     Download {
         download: Arc<Download>,
         source: Box<dyn DownloadSource>,
-        offset: u64,
-        end: u64,
+        span: DownloadSpan,
         digest: bool,
     },
 }
@@ -318,6 +318,22 @@ impl<P: Platform> Agent<P> {
                 next_transfer: AtomicU64::new(1),
                 keepalive_frame,
             }),
+        }
+    }
+
+    /// Why a forward that asks now is refused: the node has not bound the service, or `slot`
+    /// says that forwards are at their bound.
+    pub fn forward_refusal(&self, slot: Option<&ForwardSlot>) -> Option<ForwardRefusal> {
+        if self.shared.binding.lock().binding.is_none() {
+            return Some(ForwardRefusal::GuestPortUnavailable);
+        }
+        slot.is_none().then_some(ForwardRefusal::ForwardExhausted)
+    }
+
+    /// Ends every execution: the service stops.
+    pub fn end_executions(&self) {
+        for process in self.shared.processes.lock().all() {
+            process.kill();
         }
     }
 
@@ -601,6 +617,17 @@ impl<P: Platform> Reader<P> {
                 return Err(());
             }
         };
+        // A seed would name a run beside the binding, whose sandbox and network it does not carry.
+        if hello.restore.is_some() {
+            self.send(&ack)?;
+            self.send(&frames::error(
+                None,
+                unsupported(
+                    "a Windows guest takes no restore seed: the node binds its new run on the management port",
+                ),
+            ))?;
+            return Err(());
+        }
         // A Windows guest has neither mechanism. It keeps no lists that a node would have it
         // empty, and that its caches are never given back it can promise.
         if hello.idle_reclaim.is_some_and(|when| when.after_secs != 0) {
@@ -622,8 +649,8 @@ impl<P: Platform> Reader<P> {
                 hello_us,
                 ready_us: elapsed_us(self.accepted),
             }),
-            // A restore binds the service through `ServiceResume`; the seed's name is answered.
-            restored: hello.restore.map(|seed| seed.machine_id),
+            restored: (shared.binding.lock().binding.as_ref())
+                .and_then(|binding| binding.restore_id.clone()),
             vm_generation_device: Some(readiness.vm_generation_device),
             hooks: None,
         });
@@ -711,8 +738,14 @@ impl<P: Platform> Reader<P> {
     }
 
     fn kill(&mut self, kill: KillExecutionFrame) -> Flow {
-        // Windows has no gentle signal for a windowless process: the job ends at once, and
-        // a grace has nothing to wait for.
+        // Windows has no gentle signal for a windowless process: the job ends at once. A caller
+        // that asked for a grace hears that there is none, and its process runs on.
+        if kill.grace_ms.is_some_and(|grace| grace > 0) {
+            return self.send(&frames::error(
+                None,
+                unsupported("a Windows guest ends an execution at once: a kill has no grace"),
+            ));
+        }
         let process = self.shared.processes.lock().get(kill.execution_id);
         match process {
             Some(process) => {
@@ -777,8 +810,7 @@ fn decode_base64(text: &str) -> Result<Bytes, AgentError> {
 
 /// Forgets an upload that ended without a result.
 fn forget_upload<P>(shared: &Shared<P>, upload: &Arc<Upload>) {
-    let removed = shared.uploads.lock().remove(&upload.key);
-    if removed.is_some_and(|open| Arc::ptr_eq(&open, upload)) {
+    if shared.uploads.lock().remove(upload) {
         shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -790,9 +822,10 @@ fn start_writer<P: Platform>(shared: Arc<Shared<P>>, upload: Arc<Upload>) {
         let upload = Arc::clone(&upload);
         let shared = Arc::clone(&shared);
         move || match upload.write() {
-            UploadEnd::Idle => {}
+            // Whoever ended it has forgotten it.
+            UploadEnd::Idle | UploadEnd::Ended => {}
             UploadEnd::Done(result) => {
-                if shared.uploads.lock().complete(&upload.key, result) {
+                if shared.uploads.lock().complete(&upload, result) {
                     shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
                 }
             }
@@ -839,14 +872,12 @@ fn run_job<P: Platform>(mut job: Job<P>) {
         Some(Then::Download {
             download,
             mut source,
-            offset,
-            end,
+            span,
             digest,
         }) => {
             download.send(
                 &mut *source,
-                offset,
-                end,
+                span,
                 digest,
                 &outbox,
                 job.shared.bounds.download_chunk,
@@ -914,7 +945,7 @@ fn remembered<P: Platform>(job: &Job<P>) -> Result<Handled, AgentError> {
 }
 
 /// Answers a remembered outcome; a remembered start attaches this connection from the first
-/// byte.
+/// byte, and one whose execution was forgotten since is answered alone.
 fn replay<P: Platform>(job: &Job<P>, remembered: Remembered) -> Handled {
     let then = remembered.started.and_then(|id| {
         let process = job.shared.processes.lock().get(id)?;
@@ -960,12 +991,14 @@ fn bootstrap<P: Platform>(job: &Job<P>, request: &ServiceBootstrap) -> Result<Ha
     } = plan
     {
         let network = network.as_ref().map(NetworkPlan::of).transpose()?;
-        // The clock first: a guest's clock at boot can be off, and the network's work is timed.
+        // The counter before anything changes: a service that does not hold it could not tell a
+        // later restore from the run before it.
+        let counter = shared.platform.generation_counter()?;
+        // Then the clock: a guest's clock at boot can be off, and the network's work is timed.
         shared.platform.set_clock(clock_unix_nanos)?;
         if let Some(network) = &network {
             shared.platform.apply_network(network)?;
         }
-        let counter = shared.platform.generation_counter().ok();
         shared.binding.lock().bind(request, counter);
         shared.platform.note(&format!(
             "bound to instance {} of sandbox {}",
@@ -998,6 +1031,14 @@ fn resume<P: Platform>(job: &Job<P>, request: &ServiceResume) -> Result<Handled,
             clone,
         } => {
             let network = network.as_ref().map(NetworkPlan::of).transpose()?;
+            if clone && shared.processes.lock().runs_desktop_helper() {
+                // It would go on and open the captured desktop, and its first record may come
+                // only later. It ends within its own deadline.
+                return Err(retryable(
+                    AgentErrorCode::Conflict,
+                    "a desktop helper of the captured run still works",
+                ));
+            }
             shared.platform.set_clock(clock_unix_nanos)?;
             if let Some(network) = &network {
                 shared.platform.apply_network(network)?;
@@ -1007,9 +1048,8 @@ fn resume<P: Platform>(job: &Job<P>, request: &ServiceResume) -> Result<Handled,
                 shared.remembered.lock().clear();
                 let open = shared.uploads.lock().clear();
                 for upload in &open {
-                    if upload.end() {
-                        shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
-                    }
+                    upload.end();
+                    shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
                 }
                 if shared.platform.has_desktop() {
                     shared.platform.revoke_desktop(&request.sandbox_id)?;
@@ -1071,11 +1111,7 @@ fn execute<P: Platform>(job: &Job<P>, request: &ExecRequest) -> Result<Handled, 
             return Err(exhausted("executions running are at their bound").into());
         }
     };
-    for evicted in &reservation.evicted {
-        if let Some(key) = evicted.key.lock().take() {
-            shared.remembered.lock().forget(&key);
-        }
-    }
+    drop(reservation.evicted);
     let id = reservation.id;
     let spec = LaunchSpec {
         argv: request.argv.clone(),
@@ -1100,11 +1136,13 @@ fn execute<P: Platform>(job: &Job<P>, request: &ExecRequest) -> Result<Handled, 
         Arc::clone(&spawned.control),
         bounds.stream_replay_bytes,
         bounds.process_input_bytes,
+        desktop::is_helper(&request.argv),
     ));
-    *process.key.lock() = Some(job.key.as_str().to_string());
     shared.processes.lock().insert(Arc::clone(&process));
     if start_threads(shared, &process, spawned).is_err() {
-        process.kill();
+        // Nobody waits for its end: it is recorded here, and its place is free.
+        process.abandon();
+        shared.processes.lock().finished(id);
         return Err(Failure {
             error: internal("cannot start the execution's threads; it was ended"),
             indeterminate: true,
@@ -1140,18 +1178,23 @@ fn start_threads<P: Platform>(
     for (index, pipe) in [spawned.stdout, spawned.stderr].into_iter().enumerate() {
         let process = Arc::clone(process);
         let done = finished(Arc::clone(shared), process.id);
-        spawn_thread("agentrun-output", stack, move || {
-            done(process.pump(index, pipe, read_max));
-        })?;
+        let work = Box::new(move || done(process.pump(index, pipe, read_max)));
+        shared
+            .platform
+            .start_thread("agentrun-output", stack, work)?;
     }
     {
         let process = Arc::clone(process);
         let stdin = spawned.stdin;
-        spawn_thread("agentrun-input", stack, move || process.feed(stdin))?;
+        let work = Box::new(move || process.feed(stdin));
+        shared
+            .platform
+            .start_thread("agentrun-input", stack, work)?;
     }
     let process = Arc::clone(process);
     let done = finished(Arc::clone(shared), process.id);
-    spawn_thread("agentrun-wait", stack, move || done(process.wait()))
+    let work = Box::new(move || done(process.wait()));
+    shared.platform.start_thread("agentrun-wait", stack, work)
 }
 
 fn attach<P: Platform>(job: &Job<P>, request: &AttachRequest) -> Result<Handled, AgentError> {
@@ -1189,7 +1232,7 @@ fn room_for_transfer<P>(shared: &Shared<P>) -> Result<(), AgentError> {
     let reclaimed = {
         let mut ledger = shared.uploads.lock();
         let oldest = ledger.longest_detached();
-        oldest.and_then(|upload| ledger.remove(&upload.key))
+        oldest.filter(|upload| ledger.remove(upload))
     };
     match reclaimed {
         Some(upload) => {
@@ -1220,7 +1263,6 @@ fn open_transfer<P: Platform>(
                 commit: upload.commit,
                 create: upload.create.unwrap_or(true),
                 truncate: upload.truncate.unwrap_or(true),
-                transfer_id,
             })?;
             let upload = Arc::new(Upload::new(
                 transfer_id,
@@ -1256,11 +1298,7 @@ fn open_transfer<P: Platform>(
             room_for_transfer(shared)?;
             let (source, size) = shared.platform.open_download(&request.path)?;
             let offset = download.offset.unwrap_or(0);
-            let end = match download.length {
-                Some(length) => offset.saturating_add(length),
-                None if size > 0 => size,
-                None => u64::MAX,
-            };
+            let span = DownloadSpan::of(offset, download.length, size)?;
             let transfer_id = shared.next_transfer.fetch_add(1, Ordering::AcqRel);
             let opened = Arc::new(Download::new(
                 transfer_id,
@@ -1280,8 +1318,7 @@ fn open_transfer<P: Platform>(
                 then: Some(Then::Download {
                     download: opened,
                     source,
-                    offset,
-                    end,
+                    span,
                     digest,
                 }),
                 started: None,

@@ -34,7 +34,7 @@ fn a_forward_copies_both_ways_with_half_close() {
     });
     let (mut host, agent_side) = pair();
     let server = std::thread::spawn(move || {
-        serve_forward(Arc::new(agent_side), false, Duration::from_secs(5), dial);
+        serve_forward(Arc::new(agent_side), None, Duration::from_secs(5), dial);
     });
     host.write_all(format!("FORWARD {port}\nearly bytes ").as_bytes())
         .unwrap();
@@ -61,7 +61,7 @@ fn a_closed_port_and_a_bad_prelude_are_refused() {
     ] {
         let (mut host, agent_side) = pair();
         let server = std::thread::spawn(move || {
-            serve_forward(Arc::new(agent_side), false, Duration::from_secs(5), dial);
+            serve_forward(Arc::new(agent_side), None, Duration::from_secs(5), dial);
         });
         host.write_all(prelude.as_bytes()).unwrap();
         assert_eq!(read_line(&mut host), reply, "{prelude}");
@@ -70,14 +70,28 @@ fn a_closed_port_and_a_bad_prelude_are_refused() {
 }
 
 #[test]
-fn a_forward_at_the_bound_is_exhausted() {
-    let (mut host, agent_side) = pair();
-    let server = std::thread::spawn(move || {
-        serve_forward(Arc::new(agent_side), true, Duration::from_secs(5), dial);
-    });
-    host.write_all(b"FORWARD 80\n").unwrap();
-    assert_eq!(read_line(&mut host), "ERR forward_exhausted\n");
-    server.join().unwrap();
+fn a_forward_that_is_refused_hears_why_after_its_prelude() {
+    for (refusal, reply) in [
+        (ForwardRefusal::ForwardExhausted, "ERR forward_exhausted\n"),
+        (
+            ForwardRefusal::GuestPortUnavailable,
+            "ERR guest_port_unavailable\n",
+        ),
+    ] {
+        let (mut host, agent_side) = pair();
+        let server = std::thread::spawn(move || {
+            let dial = |_: &ForwardPrelude| panic!("a refused forward dials nothing");
+            serve_forward(
+                Arc::new(agent_side),
+                Some(refusal),
+                Duration::from_secs(5),
+                dial,
+            );
+        });
+        host.write_all(b"FORWARD 80\n").unwrap();
+        assert_eq!(read_line(&mut host), reply);
+        server.join().unwrap();
+    }
 }
 
 #[test]

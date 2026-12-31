@@ -155,12 +155,11 @@ pub struct Process {
     pub name: Option<String>,
     /// Its process ID.
     pub pid: u32,
-    /// The idempotency key that started it, forgotten with it.
-    pub key: Mutex<Option<String>>,
     state: Mutex<State>,
     changed: Condvar,
     control: Arc<dyn ProcessControl>,
     max_input: u64,
+    runs_desktop_helper: bool,
 }
 
 impl std::fmt::Debug for Process {
@@ -187,7 +186,7 @@ pub struct Attached {
 
 impl Process {
     /// An execution whose streams keep `replay_bytes` each and whose input queue holds
-    /// `max_input` bytes.
+    /// `max_input` bytes. `runs_desktop_helper` says that its program is the desktop's helper.
     pub fn new(
         id: u64,
         name: Option<String>,
@@ -195,12 +194,12 @@ impl Process {
         control: Arc<dyn ProcessControl>,
         replay_bytes: u64,
         max_input: u64,
+        runs_desktop_helper: bool,
     ) -> Process {
         Process {
             id,
             name,
             pid,
-            key: Mutex::new(None),
             state: Mutex::new(State {
                 rings: [Ring::new(replay_bytes), Ring::new(replay_bytes)],
                 open_outputs: STREAMS.len(),
@@ -213,6 +212,7 @@ impl Process {
             changed: Condvar::new(),
             control,
             max_input,
+            runs_desktop_helper,
         }
     }
 
@@ -225,6 +225,18 @@ impl Process {
     /// Ends the execution and everything it started.
     pub fn kill(&self) {
         let _ = self.control.kill();
+    }
+
+    /// Ends an execution that no thread serves: it is killed and recorded as exited, whatever its
+    /// pipes held.
+    pub fn abandon(&self) {
+        self.kill();
+        let mut state = self.state.lock();
+        state.exit_code.get_or_insert(-1);
+        state.input.closed = true;
+        state.finished = true;
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// Takes the output over for `connection`, from `offsets` (a stream not named replays from its
@@ -516,7 +528,8 @@ pub enum Reserve {
 pub struct Reservation {
     /// The new execution's ID.
     pub id: u64,
-    /// The exited executions forgotten past the bound, with their keys.
+    /// The exited executions forgotten past the bound, for the caller to drop outside the
+    /// table's lock. Their keys stay remembered: a retry must not run the command again.
     pub evicted: Vec<Arc<Process>>,
 }
 
@@ -613,6 +626,11 @@ impl ProcessTable {
             .chain(self.exited.iter())
             .cloned()
             .collect()
+    }
+
+    /// Whether an execution runs that is the desktop's helper.
+    pub fn runs_desktop_helper(&self) -> bool {
+        (self.live.values()).any(|process| process.runs_desktop_helper)
     }
 
     /// Executions running.

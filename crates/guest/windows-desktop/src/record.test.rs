@@ -13,7 +13,7 @@ pub(crate) fn record(n: u8, state: RecordState) -> OwnershipRecord {
         password_sha256: "00".repeat(32),
         state,
         certificate_sha256: None,
-        certificate_thumbprint: None,
+        captured_from: None,
         revoked: Vec::new(),
     }
 }

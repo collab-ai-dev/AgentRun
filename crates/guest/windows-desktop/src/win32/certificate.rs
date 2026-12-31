@@ -1,76 +1,33 @@
-//! The listener's instance certificate: a 2048-bit RSA key in a machine key container that the
-//! terminal service (NETWORK SERVICE) may read, a self-signed SHA-256 certificate in the local
-//! machine's personal store, its SHA-1 thumbprint (which names it to the listener) and its
-//! SHA-256 (which clients pin).
+//! The certificate Windows makes for its RDP listener: a self-signed one in the machine's
+//! "Remote Desktop" store, with its key in a container of the older or the newer key service.
+//! The helper makes none. It deletes the ones that are there with their keys, so that the next
+//! start of the terminal service makes a new one, and reads the digest clients pin.
 
-use std::ffi::c_void;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
 use agentrun_desktop_protocol::CertificatePin;
-use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
+use windows_sys::Win32::Foundation::{CRYPT_E_NOT_FOUND, NTE_BAD_KEYSET, NTE_NOT_FOUND};
 use windows_sys::Win32::Security::Cryptography::{
-    AT_KEYEXCHANGE, CALG_RSA_KEYX, CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_KEY_PROV_INFO_PROP_ID,
-    CERT_SHA1_HASH_PROP_ID, CERT_STORE_ADD_REPLACE_EXISTING, CERT_STORE_PROV_SYSTEM_W,
-    CERT_SYSTEM_STORE_LOCAL_MACHINE, CERT_X500_NAME_STR, CRYPT_ALGORITHM_IDENTIFIER,
-    CRYPT_DELETEKEYSET, CRYPT_INTEGER_BLOB, CRYPT_KEY_PROV_INFO, CRYPT_MACHINE_KEYSET,
-    CRYPT_NEWKEYSET, CertAddCertificateContextToStore, CertCloseStore,
-    CertCreateSelfSignCertificate, CertDeleteCertificateFromStore, CertFindCertificateInStore,
-    CertFreeCertificateContext, CertGetCertificateContextProperty, CertOpenStore, CertStrToNameW,
-    CryptAcquireContextW, CryptDestroyKey, CryptGenKey, CryptReleaseContext, CryptSetProvParam,
-    HCERTSTORE, PKCS_7_ASN_ENCODING, PP_KEYSET_SEC_DESCR, PROV_RSA_FULL, X509_ASN_ENCODING,
-    szOID_RSA_SHA256RSA,
+    CERT_CONTEXT, CERT_KEY_PROV_INFO_PROP_ID, CERT_OPEN_STORE_FLAGS, CERT_STORE_OPEN_EXISTING_FLAG,
+    CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+    CRYPT_DELETEKEYSET, CRYPT_KEY_PROV_INFO, CRYPT_MACHINE_KEYSET, CRYPT_SILENT, CertCloseStore,
+    CertDeleteCertificateFromStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
+    CertGetCertificateContextProperty, CertOpenStore, CryptAcquireContextW, HCERTSTORE,
+    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_SILENT_FLAG, NCryptDeleteKey, NCryptFreeObject, NCryptOpenKey,
+    NCryptOpenStorageProvider,
 };
-use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 
-use super::{last_failed, wide};
+use super::{failed, last_failed, wide};
 use crate::error::{Error, refused};
 
-/// The certificate's subject.
-const SUBJECT: &str = "CN=agentrun-desktop";
+/// The store the terminal service keeps its own certificate in.
+const STORE: &str = "Remote Desktop";
 
-/// The key: RSA, 2048 bits.
-const KEY_FLAGS: u32 = 2048 << 16;
+/// The largest description of a key that is read.
+const MAX_KEY_DESCRIPTION_BYTES: u32 = 64 << 10;
 
-/// Who may use the key: the system and administrators, and the terminal service to read it.
-const KEY_ACCESS: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;NS)";
-
-const ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
-
-/// A created certificate.
-#[derive(Clone, Debug)]
-pub struct Created {
-    /// Its SHA-256, which clients pin.
-    pub pin: CertificatePin,
-    /// Its SHA-1 thumbprint.
-    pub sha1: [u8; 20],
-}
-
-/// The local machine's personal store, closed once.
+/// The store, closed once.
 struct Store(HCERTSTORE);
-
-impl Store {
-    #[allow(unsafe_code)]
-    fn open() -> Result<Store, Error> {
-        let name = wide("MY");
-        // SAFETY: the system store provider takes the store's NUL-ended name.
-        let store = unsafe {
-            CertOpenStore(
-                CERT_STORE_PROV_SYSTEM_W,
-                0,
-                0,
-                CERT_SYSTEM_STORE_LOCAL_MACHINE,
-                name.as_ptr().cast(),
-            )
-        };
-        if store.is_null() {
-            return Err(last_failed("open the machine certificate store"));
-        }
-        Ok(Store(store))
-    }
-}
 
 impl Drop for Store {
     #[allow(unsafe_code)]
@@ -80,20 +37,41 @@ impl Drop for Store {
     }
 }
 
-/// A certificate context, freed once unless the store took it.
+#[allow(unsafe_code)]
+fn open_store(flags: CERT_OPEN_STORE_FLAGS) -> Option<Store> {
+    let name = wide(STORE);
+    // SAFETY: the system store provider takes the store's NUL-ended name.
+    let store = unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            0,
+            0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE | flags,
+            name.as_ptr().cast(),
+        )
+    };
+    (!store.is_null()).then_some(Store(store))
+}
+
+/// A certificate's context, freed once unless a call took it.
 struct Context(*mut CERT_CONTEXT);
 
 impl Drop for Context {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: the context came from a certificate call and is freed once.
+            // SAFETY: the context came from the store's enumeration and is freed once.
             unsafe { CertFreeCertificateContext(self.0) };
         }
     }
 }
 
 impl Context {
+    /// Gives the context up to a call that frees it.
+    fn into_raw(mut self) -> *mut CERT_CONTEXT {
+        std::mem::replace(&mut self.0, null_mut())
+    }
+
     /// The certificate's DER bytes.
     #[allow(unsafe_code)]
     fn der(&self) -> &[u8] {
@@ -104,30 +82,12 @@ impl Context {
         }
     }
 
+    /// Where the certificate's key lies, in memory aligned for the structure it begins with;
+    /// `None` for a certificate that names no key.
     #[allow(unsafe_code)]
-    fn sha1(&self) -> Result<[u8; 20], Error> {
-        let mut hash = [0u8; 20];
-        let mut size = hash.len() as u32;
-        // SAFETY: the context is live; the buffer is passed with its size.
-        let read = unsafe {
-            CertGetCertificateContextProperty(
-                self.0,
-                CERT_SHA1_HASH_PROP_ID,
-                hash.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if read == 0 {
-            return Err(last_failed("read the certificate's thumbprint"));
-        }
-        Ok(hash)
-    }
-
-    /// The key container's name the certificate's key lives in.
-    #[allow(unsafe_code)]
-    fn container(&self) -> Option<(Vec<u16>, u32, u32)> {
+    fn key_description(&self) -> Result<Option<Vec<u64>>, Error> {
         let mut size = 0u32;
-        // SAFETY: a null buffer asks for the property's size.
+        // SAFETY: the context is live; a null buffer asks for the property's size.
         let sized = unsafe {
             CertGetCertificateContextProperty(
                 self.0,
@@ -136,10 +96,19 @@ impl Context {
                 &mut size,
             )
         };
-        if sized == 0 || size == 0 {
-            return None;
+        if sized == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(CRYPT_E_NOT_FOUND) {
+                return Ok(None);
+            }
+            return Err(crate::error::system("find the certificate's key")(error));
         }
-        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        if (size as usize) < size_of::<CRYPT_KEY_PROV_INFO>() || size > MAX_KEY_DESCRIPTION_BYTES {
+            return Err(refused(
+                "the certificate describes its key in no known form",
+            ));
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
         // SAFETY: the buffer holds `size` bytes, aligned for the structure.
         let read = unsafe {
             CertGetCertificateContextProperty(
@@ -150,258 +119,117 @@ impl Context {
             )
         };
         if read == 0 {
-            return None;
+            return Err(last_failed("find the certificate's key"));
         }
-        // SAFETY: the property is a CRYPT_KEY_PROV_INFO whose strings follow it in the buffer.
-        let info = unsafe { &*buffer.as_ptr().cast::<CRYPT_KEY_PROV_INFO>() };
-        if info.pwszContainerName.is_null() {
-            return None;
-        }
-        // SAFETY: the container name is a NUL-ended string in the buffer.
-        let name = unsafe {
-            let mut length = 0usize;
-            while *info.pwszContainerName.add(length) != 0 {
-                length += 1;
-            }
-            std::slice::from_raw_parts(info.pwszContainerName, length + 1).to_vec()
-        };
-        Some((name, info.dwProvType, info.dwFlags))
+        Ok(Some(buffer))
     }
 }
 
-fn parse_thumbprint(thumbprint: &str) -> Result<[u8; 20], Error> {
-    let mut hash = [0u8; 20];
-    if thumbprint.len() != 40 {
-        return Err(refused("a certificate thumbprint is 40 hexadecimal digits"));
-    }
-    for (index, byte) in hash.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&thumbprint[index * 2..index * 2 + 2], 16)
-            .map_err(|_| refused("a certificate thumbprint is hexadecimal"))?;
-    }
-    Ok(hash)
-}
-
+/// The certificate after `previous` in the store; the enumeration frees `previous`.
 #[allow(unsafe_code)]
-fn find(store: &Store, sha1: &[u8; 20]) -> Context {
-    let mut hash = *sha1;
-    let blob = CRYPT_INTEGER_BLOB {
-        cbData: hash.len() as u32,
-        pbData: hash.as_mut_ptr(),
-    };
-    // SAFETY: the store is open; the blob points at the 20-byte hash it says.
-    Context(unsafe {
-        CertFindCertificateInStore(
-            store.0,
-            ENCODING,
-            0,
-            CERT_FIND_SHA1_HASH,
-            (&raw const blob).cast(),
-            null(),
-        )
-    })
+fn next(store: &Store, previous: Option<Context>) -> Option<Context> {
+    let previous = previous.map_or(null_mut(), Context::into_raw);
+    // SAFETY: the store is open; `previous` is null or a context of it, which the call frees.
+    let found = unsafe { CertEnumCertificatesInStore(store.0, previous) };
+    (!found.is_null()).then_some(Context(found))
 }
 
-/// The pin of the certificate whose thumbprint is `thumbprint`, if the store holds it.
-pub fn pin(thumbprint: &str) -> Result<Option<CertificatePin>, Error> {
-    let sha1 = parse_thumbprint(thumbprint)?;
-    let store = Store::open()?;
-    let found = find(&store, &sha1);
-    if found.0.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(CertificatePin::of_certificate(found.der())))
+/// Whether a key service's answer says that the key is gone.
+fn is_missing_key(status: i32) -> bool {
+    status == NTE_BAD_KEYSET || status == NTE_NOT_FOUND
 }
 
-/// Deletes the certificate and its key; a missing one is deleted.
+/// Deletes the certificate's key, which its deletion leaves behind.
 #[allow(unsafe_code)]
-pub fn delete(thumbprint: &str) -> Result<(), Error> {
-    let sha1 = parse_thumbprint(thumbprint)?;
-    let store = Store::open()?;
-    let mut found = find(&store, &sha1);
-    if found.0.is_null() {
+fn delete_key(certificate: &Context) -> Result<(), Error> {
+    let Some(description) = certificate.key_description()? else {
         return Ok(());
+    };
+    // SAFETY: the property is a CRYPT_KEY_PROV_INFO whose strings follow it in the buffer, and
+    // the buffer outlives every use of them below.
+    let key = unsafe { &*description.as_ptr().cast::<CRYPT_KEY_PROV_INFO>() };
+    if key.pwszContainerName.is_null() {
+        return Err(refused("the certificate names no container of its key"));
     }
-    let container = found.container();
-    let context = std::mem::replace(&mut found.0, null_mut());
-    // SAFETY: the context is live; the call frees it whatever it answers.
-    if unsafe { CertDeleteCertificateFromStore(context) } == 0 {
-        return Err(last_failed("delete the certificate"));
-    }
-    if let Some((name, kind, flags)) = container {
+    if key.dwProvType != 0 {
         let mut provider = 0usize;
-        // SAFETY: the container name is NUL-ended; deleting a key set opens no handle.
-        unsafe {
+        // SAFETY: both names are NUL-ended or null; deleting a key set opens no handle.
+        let deleted = unsafe {
             CryptAcquireContextW(
                 &mut provider,
-                name.as_ptr(),
-                null(),
-                kind,
-                (flags & CRYPT_MACHINE_KEYSET) | CRYPT_DELETEKEYSET,
+                key.pwszContainerName,
+                key.pwszProvName,
+                key.dwProvType,
+                CRYPT_DELETEKEYSET | CRYPT_SILENT | (key.dwFlags & CRYPT_MACHINE_KEYSET),
             )
         };
+        if deleted != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error().is_some_and(is_missing_key) {
+            return Ok(());
+        }
+        return Err(crate::error::system("delete the certificate's key")(error));
+    }
+    let answered = |status: i32| {
+        if status == 0 || is_missing_key(status) {
+            Ok(())
+        } else {
+            Err(failed("delete the certificate's key", status as u32))
+        }
+    };
+    let mut provider = 0usize;
+    // SAFETY: the provider's name is NUL-ended; the handle is freed below.
+    answered(unsafe { NCryptOpenStorageProvider(&mut provider, key.pwszProvName, 0) })?;
+    let mut handle = 0usize;
+    // SAFETY: the provider is open and the key's name NUL-ended.
+    let opened = unsafe {
+        NCryptOpenKey(
+            provider,
+            &mut handle,
+            key.pwszContainerName,
+            key.dwKeySpec,
+            NCRYPT_SILENT_FLAG | (key.dwFlags & NCRYPT_MACHINE_KEY_FLAG),
+        )
+    };
+    let deleted = if opened == 0 {
+        // SAFETY: the key is open; a deletion that succeeds frees its handle.
+        let deleted = unsafe { NCryptDeleteKey(handle, NCRYPT_SILENT_FLAG) };
+        if deleted != 0 {
+            // SAFETY: a deletion that failed left the handle open.
+            unsafe { NCryptFreeObject(handle) };
+        }
+        deleted
+    } else {
+        opened
+    };
+    // SAFETY: the provider was opened above, and no key handle of it is left.
+    unsafe { NCryptFreeObject(provider) };
+    answered(deleted)
+}
+
+/// Deletes every certificate of the store, each with its key.
+#[allow(unsafe_code)]
+pub fn clear() -> Result<(), Error> {
+    let store = open_store(0).ok_or_else(|| last_failed("open the listener's store"))?;
+    // Each deletion changes the store, so the enumeration begins again.
+    while let Some(certificate) = next(&store, None) {
+        // The key first: without its certificate nothing would name it any more.
+        delete_key(&certificate)?;
+        // SAFETY: the context is live; the call frees it whatever it answers.
+        if unsafe { CertDeleteCertificateFromStore(certificate.into_raw()) } == 0 {
+            return Err(last_failed("delete the listener's certificate"));
+        }
     }
     Ok(())
 }
 
-/// A key container's provider handle, released once.
-struct Provider(usize);
-
-impl Drop for Provider {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: the handle was acquired and is released once.
-        unsafe { CryptReleaseContext(self.0, 0) };
-    }
-}
-
-/// Lets the terminal service read the key.
-#[allow(unsafe_code)]
-fn share_key(provider: &Provider) -> Result<(), Error> {
-    let sddl = wide(KEY_ACCESS);
-    let mut descriptor: *mut c_void = null_mut();
-    // SAFETY: the SDDL is NUL-ended; the descriptor is freed below.
-    let converted = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    };
-    if converted == 0 {
-        return Err(last_failed("build the key's access rules"));
-    }
-    // SAFETY: the provider is open; the descriptor is the one just built.
-    let set = unsafe {
-        CryptSetProvParam(
-            provider.0,
-            PP_KEYSET_SEC_DESCR,
-            descriptor.cast_const().cast(),
-            DACL_SECURITY_INFORMATION,
-        )
-    };
-    let shared = if set == 0 {
-        Err(last_failed("set the key's access rules"))
-    } else {
-        Ok(())
-    };
-    // SAFETY: the descriptor was allocated by the conversion with LocalAlloc.
-    unsafe { LocalFree(descriptor as HLOCAL) };
-    shared
-}
-
-/// Creates a key and a self-signed certificate in the machine store.
-#[allow(unsafe_code)]
-pub fn create() -> Result<Created, Error> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let mut container = wide(&format!("agentrun-desktop-{stamp:x}"));
-    let mut handle = 0usize;
-    // SAFETY: the container name is NUL-ended; a new machine key set is created.
-    let acquired = unsafe {
-        CryptAcquireContextW(
-            &mut handle,
-            container.as_ptr(),
-            null(),
-            PROV_RSA_FULL,
-            CRYPT_NEWKEYSET | CRYPT_MACHINE_KEYSET,
-        )
-    };
-    if acquired == 0 {
-        return Err(last_failed("create the certificate's key container"));
-    }
-    let provider = Provider(handle);
-    let mut key = 0usize;
-    // SAFETY: the provider is open; the key handle is a valid out pointer.
-    if unsafe { CryptGenKey(provider.0, CALG_RSA_KEYX, KEY_FLAGS, &mut key) } == 0 {
-        return Err(last_failed("generate the certificate's key"));
-    }
-    // SAFETY: the key handle was just generated; the key stays in its container.
-    unsafe { CryptDestroyKey(key) };
-    share_key(&provider)?;
-    let subject = wide(SUBJECT);
-    let mut size = 0u32;
-    // SAFETY: the subject is NUL-ended; a null buffer asks for the encoding's size.
-    let sized = unsafe {
-        CertStrToNameW(
-            X509_ASN_ENCODING,
-            subject.as_ptr(),
-            CERT_X500_NAME_STR,
-            null(),
-            null_mut(),
-            &mut size,
-            null_mut(),
-        )
-    };
-    if sized == 0 {
-        return Err(last_failed("encode the certificate's subject"));
-    }
-    let mut encoded = vec![0u8; size as usize];
-    // SAFETY: the buffer holds `size` bytes.
-    let written = unsafe {
-        CertStrToNameW(
-            X509_ASN_ENCODING,
-            subject.as_ptr(),
-            CERT_X500_NAME_STR,
-            null(),
-            encoded.as_mut_ptr(),
-            &mut size,
-            null_mut(),
-        )
-    };
-    if written == 0 {
-        return Err(last_failed("encode the certificate's subject"));
-    }
-    let name = CRYPT_INTEGER_BLOB {
-        cbData: size,
-        pbData: encoded.as_mut_ptr(),
-    };
-    let key_info = CRYPT_KEY_PROV_INFO {
-        pwszContainerName: container.as_mut_ptr(),
-        pwszProvName: null_mut(),
-        dwProvType: PROV_RSA_FULL,
-        dwFlags: CRYPT_MACHINE_KEYSET,
-        cProvParam: 0,
-        rgProvParam: null_mut(),
-        dwKeySpec: AT_KEYEXCHANGE,
-    };
-    let algorithm = CRYPT_ALGORITHM_IDENTIFIER {
-        pszObjId: szOID_RSA_SHA256RSA.cast_mut(),
-        Parameters: CRYPT_INTEGER_BLOB::default(),
-    };
-    // SAFETY: the provider holds the key; the subject, key information and algorithm outlive
-    // the call; null times give a year from now and no extensions are added.
-    let certificate = Context(unsafe {
-        CertCreateSelfSignCertificate(
-            provider.0,
-            &name,
-            0,
-            &key_info,
-            &algorithm,
-            null(),
-            null(),
-            null(),
-        )
-    });
-    if certificate.0.is_null() {
-        return Err(last_failed("create the certificate"));
-    }
-    let store = Store::open()?;
-    // SAFETY: the store is open and the context live; no copy is asked back.
-    let added = unsafe {
-        CertAddCertificateContextToStore(
-            store.0,
-            certificate.0,
-            CERT_STORE_ADD_REPLACE_EXISTING,
-            null_mut(),
-        )
-    };
-    if added == 0 {
-        return Err(last_failed("add the certificate to the machine store"));
-    }
-    Ok(Created {
-        pin: CertificatePin::of_certificate(certificate.der()),
-        sha1: certificate.sha1()?,
-    })
+/// The pin of the store's one certificate; `None` while the store is not there, is empty, or
+/// holds more than one, so that none can be told for the listener's.
+pub fn pin() -> Option<CertificatePin> {
+    let store = open_store(CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG)?;
+    let only = next(&store, None)?;
+    let pin = CertificatePin::of_certificate(only.der());
+    next(&store, Some(only)).is_none().then_some(pin)
 }

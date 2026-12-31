@@ -21,6 +21,12 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Ends both directions, waking a blocked read.
     fn close(&self);
+
+    /// Ends both directions so that the peer reads an error where it can, and not the end of
+    /// complete data. A transport that has no such end closes.
+    fn abort(&self) {
+        self.close();
+    }
 }
 
 impl Transport for TcpStream {
@@ -45,6 +51,12 @@ impl Transport for TcpStream {
     fn close(&self) {
         let _ = TcpStream::shutdown(self, Shutdown::Both);
     }
+
+    // The service runs on Windows only; elsewhere, where its tests run, an abort is a close.
+    #[cfg(windows)]
+    fn abort(&self) {
+        crate::win32::reset(self);
+    }
 }
 
 /// Reads exactly `buf.len()` bytes: `Ok(false)` when the peer ended its side before the first.
@@ -62,24 +74,34 @@ pub fn receive_exact(transport: &dyn Transport, buf: &mut [u8]) -> io::Result<bo
     Ok(true)
 }
 
-/// Copies one direction until its reader ends, then half-closes the writer: the bytes of a
-/// forward. Answers the bytes copied.
-pub fn copy(from: &dyn Transport, to: &dyn Transport, buf: &mut [u8]) -> u64 {
+/// Copies one direction of a forward until its reader ends, then half-closes the writer. A read
+/// or a write that fails aborts both sides: the bytes copied are not all there were, and neither
+/// side must take them for that. Answers the bytes copied, or the failure.
+pub fn copy(from: &dyn Transport, to: &dyn Transport, buf: &mut [u8]) -> io::Result<u64> {
     let mut copied = 0u64;
     loop {
         match from.receive(buf) {
             Ok(0) => break,
             Ok(read) => {
-                if to.send_all(&buf[..read]).is_err() {
-                    from.close();
-                    break;
+                if let Err(error) = to.send_all(&buf[..read]) {
+                    from.abort();
+                    to.abort();
+                    return Err(error);
                 }
                 copied += read as u64;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(error) => {
+                from.abort();
+                to.abort();
+                return Err(error);
+            }
         }
     }
     to.shutdown_write();
-    copied
+    Ok(copied)
 }
+
+#[cfg(test)]
+#[path = "transport.test.rs"]
+mod tests;

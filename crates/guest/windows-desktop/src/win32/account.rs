@@ -7,9 +7,10 @@ use std::ptr::{null, null_mut};
 use agentrun_desktop_protocol::DesktopPassword;
 use windows_sys::Win32::Foundation::ERROR_MEMBER_IN_ALIAS;
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    LOCALGROUP_MEMBERS_INFO_3, NERR_Success, NERR_UserExists, NERR_UserNotFound,
-    NetLocalGroupAddMembers, NetUserAdd, NetUserDel, NetUserSetInfo, UF_ACCOUNTDISABLE,
-    UF_DONT_EXPIRE_PASSWD, UF_SCRIPT, USER_INFO_1, USER_INFO_1003, USER_INFO_1008, USER_PRIV_USER,
+    LOCALGROUP_MEMBERS_INFO_3, NERR_Success, NERR_UserNotFound, NetApiBufferFree,
+    NetLocalGroupAddMembers, NetUserAdd, NetUserDel, NetUserGetInfo, NetUserSetInfo,
+    UF_ACCOUNTDISABLE, UF_DONT_EXPIRE_PASSWD, UF_NORMAL_ACCOUNT, UF_SCRIPT, USER_INFO_1,
+    USER_INFO_1003, USER_INFO_1007, USER_INFO_1008, USER_PRIV_USER,
 };
 use windows_sys::Win32::Security::{
     CreateWellKnownSid, LookupAccountSidW, SECURITY_MAX_SID_SIZE, SID_NAME_USE,
@@ -20,7 +21,7 @@ use super::{failed, from_wide, last_failed, wide};
 use crate::error::Error;
 
 /// The flags of an enabled desktop account.
-const ENABLED: u32 = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD;
+const ENABLED: u32 = UF_NORMAL_ACCOUNT | UF_SCRIPT | UF_DONT_EXPIRE_PASSWD;
 
 /// The local name of a built-in group.
 #[allow(unsafe_code)]
@@ -77,10 +78,52 @@ fn set_flags(username: &str, flags: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// Creates the account, or sets its password and enables it; then its groups.
+/// Memory the network management API allocated, freed once.
+struct NetMemory(*mut u8);
+
+impl Drop for NetMemory {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the memory came from a network management call and is freed once.
+        unsafe { NetApiBufferFree(self.0.cast()) };
+    }
+}
+
+/// The comment of the account; empty for one without, `None` for a missing account.
 #[allow(unsafe_code)]
-pub fn ensure(username: &str, password: &DesktopPassword) -> Result<(), Error> {
+pub fn mark(username: &str) -> Result<Option<String>, Error> {
+    let name = wide(username);
+    let mut buffer = null_mut();
+    // SAFETY: the name is NUL-ended; the buffer the call allocates is freed by its guard.
+    let status = unsafe { NetUserGetInfo(null(), name.as_ptr(), 1, &mut buffer) };
+    if status == NERR_UserNotFound {
+        return Ok(None);
+    }
+    if status != NERR_Success {
+        return Err(failed("read the account", status));
+    }
+    let _guard = NetMemory(buffer);
+    // SAFETY: level 1 answers one USER_INFO_1, whose comment is null or a NUL-ended string in
+    // the same allocation.
+    let comment = unsafe {
+        let comment = (*buffer.cast::<USER_INFO_1>()).usri1_comment;
+        if comment.is_null() {
+            return Ok(Some(String::new()));
+        }
+        let mut length = 0usize;
+        while *comment.add(length) != 0 {
+            length += 1;
+        }
+        std::slice::from_raw_parts(comment, length)
+    };
+    Ok(Some(String::from_utf16_lossy(comment)))
+}
+
+/// Creates the account with its mark, disabled.
+#[allow(unsafe_code)]
+pub fn create(username: &str, mark: &str, password: &DesktopPassword) -> Result<(), Error> {
     let mut name = wide(username);
+    let mut comment = wide(mark);
     let mut secret = wide(password.expose());
     let info = USER_INFO_1 {
         usri1_name: name.as_mut_ptr(),
@@ -88,40 +131,78 @@ pub fn ensure(username: &str, password: &DesktopPassword) -> Result<(), Error> {
         usri1_password_age: 0,
         usri1_priv: USER_PRIV_USER,
         usri1_home_dir: null_mut(),
-        usri1_comment: null_mut(),
-        usri1_flags: ENABLED,
+        usri1_comment: comment.as_mut_ptr(),
+        usri1_flags: ENABLED | UF_ACCOUNTDISABLE,
         usri1_script_path: null_mut(),
     };
     let mut bad = 0u32;
     // SAFETY: `info` is the structure level 1 names; its strings outlive the call.
     let status = unsafe { NetUserAdd(null(), 1, (&raw const info).cast(), &mut bad) };
-    let outcome = if status == NERR_Success {
-        Ok(())
-    } else if status == NERR_UserExists {
-        let change = USER_INFO_1003 {
-            usri1003_password: secret.as_mut_ptr(),
-        };
-        // SAFETY: the name is NUL-ended; `change` is the structure level 1003 names.
-        let status = unsafe {
-            NetUserSetInfo(
-                null(),
-                name.as_ptr(),
-                1003,
-                (&raw const change).cast(),
-                &mut bad,
-            )
-        };
-        if status == NERR_Success {
-            set_flags(username, ENABLED)
-        } else {
-            Err(failed("set the account's password", status))
-        }
-    } else {
-        Err(failed("create the account", status))
-    };
     // The password's copy is overwritten once Windows holds it.
     secret.fill(0);
-    outcome?;
+    if status != NERR_Success {
+        return Err(failed("create the account", status));
+    }
+    Ok(())
+}
+
+/// Replaces the account's comment.
+#[allow(unsafe_code)]
+pub fn set_mark(username: &str, mark: &str) -> Result<(), Error> {
+    let name = wide(username);
+    let mut comment = wide(mark);
+    let info = USER_INFO_1007 {
+        usri1007_comment: comment.as_mut_ptr(),
+    };
+    let mut bad = 0u32;
+    // SAFETY: the name is NUL-ended; `info` is the structure level 1007 names, and its comment
+    // outlives the call.
+    let status = unsafe {
+        NetUserSetInfo(
+            null(),
+            name.as_ptr(),
+            1007,
+            (&raw const info).cast(),
+            &mut bad,
+        )
+    };
+    if status != NERR_Success {
+        return Err(failed("mark the account", status));
+    }
+    Ok(())
+}
+
+/// Sets the account's password.
+#[allow(unsafe_code)]
+pub fn set_password(username: &str, password: &DesktopPassword) -> Result<(), Error> {
+    let name = wide(username);
+    let mut secret = wide(password.expose());
+    let info = USER_INFO_1003 {
+        usri1003_password: secret.as_mut_ptr(),
+    };
+    let mut bad = 0u32;
+    // SAFETY: the name is NUL-ended; `info` is the structure level 1003 names, and its password
+    // outlives the call.
+    let status = unsafe {
+        NetUserSetInfo(
+            null(),
+            name.as_ptr(),
+            1003,
+            (&raw const info).cast(),
+            &mut bad,
+        )
+    };
+    secret.fill(0);
+    if status != NERR_Success {
+        return Err(failed("set the account's password", status));
+    }
+    Ok(())
+}
+
+/// Makes the account a member of Users and Remote Desktop Users.
+#[allow(unsafe_code)]
+pub fn join_groups(username: &str) -> Result<(), Error> {
+    let mut name = wide(username);
     for group in [WinBuiltinUsersSid, WinBuiltinRemoteDesktopUsersSid] {
         let group = wide(&group_name(group)?);
         let member = LOCALGROUP_MEMBERS_INFO_3 {
@@ -136,6 +217,11 @@ pub fn ensure(username: &str, password: &DesktopPassword) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Enables the account.
+pub fn enable(username: &str) -> Result<(), Error> {
+    set_flags(username, ENABLED)
 }
 
 /// Disables the account.

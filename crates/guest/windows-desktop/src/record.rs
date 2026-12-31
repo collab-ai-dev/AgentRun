@@ -1,6 +1,6 @@
 //! The ownership record a desktop's helper publishes before it changes the account or the
 //! listener: the grant that owns the desktop (its password's digest, never the password), the
-//! desktop's state, the listener certificate's pins, and the bounded history of revoked grants.
+//! desktop's state, the listener certificate's pin, and the bounded history of revoked grants.
 
 use agentrun_desktop_protocol::bounds::MAX_REVOKED_GRANTS;
 use agentrun_desktop_protocol::{CertificatePin, DesktopPassword, GrantId};
@@ -19,7 +19,7 @@ pub const DESKTOP_ACCOUNT: &str = "agentrun-desktop";
 pub enum RecordState {
     /// Only the exact grant can retry; another grant cannot take its account.
     Preparing,
-    /// A retry keeps the credentials and checks the retained certificate.
+    /// A retry keeps the credentials and checks that the listener still answers.
     Ready,
     /// New opens fail; a close retries the native cleanup.
     Closing,
@@ -47,9 +47,10 @@ pub struct OwnershipRecord {
     pub state: RecordState,
     /// The listener certificate's SHA-256, which clients pin.
     pub certificate_sha256: Option<CertificatePin>,
-    /// The listener certificate's SHA-1 thumbprint, which names it to Windows, in hex.
-    pub certificate_thumbprint: Option<String>,
-    /// The grants revoked, never evicted.
+    /// The captured grant whose account this one claims, until the desktop is ready. A setup that
+    /// fails keeps that account, with the programs that run in it.
+    pub captured_from: Option<GrantId>,
+    /// The grants revoked, never evicted; a clone begins with the one it captured.
     pub revoked: Vec<GrantId>,
 }
 
@@ -62,6 +63,11 @@ pub fn hex(bytes: &[u8]) -> String {
         out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
     }
     out
+}
+
+/// What the account of `grant` carries as its comment: whose it is.
+pub fn owner_mark(grant: &GrantId) -> String {
+    format!("AgentRun desktop {grant}")
 }
 
 /// The digest a record keeps of a password.
