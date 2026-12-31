@@ -80,38 +80,81 @@ async fn connections_that_say_nothing_keep_nobody_out_and_end_by_themselves() {
     }
 }
 
-#[test]
-fn the_redirect_program_rewrites_only_the_metadata_address() {
-    let program: Vec<[u8; 8]> = redirect_program(0x1234)
-        .into_iter()
-        .map(Instruction::bytes)
-        .collect();
-    assert_eq!(program.len(), 8);
-    // r2 = *(u32 *)(r1 + 4): the connect's IPv4 address.
-    assert_eq!(program[0][..4], [0x61, 0x12, 4, 0]);
-    // if (u32) r2 != 169.254.169.254 goto allow.
-    assert_eq!(program[1][..2], [0x56, 0x02]);
-    assert_eq!(i16::from_ne_bytes([program[1][2], program[1][3]]), 4);
-    assert_eq!(program[1][4..], [169, 254, 169, 254]);
-    // if (u32) r2 != port 80 goto allow: the port in network order in the low bytes.
-    assert_eq!(program[3][4..], [0, 80, 0, 0]);
-    assert_eq!(i16::from_ne_bytes([program[3][2], program[3][3]]), 2);
-    // The rewrite to 127.0.0.1 and the loopback port.
-    assert_eq!(program[4][..2], [0x62, 0x01]);
-    assert_eq!(program[4][4..], [127, 0, 0, 1]);
-    assert_eq!(program[5][4..], [0x12, 0x34, 0, 0]);
-    // r0 = 1 (allow); exit. Both jumps land on the allow.
-    assert_eq!(
-        program[6],
-        Instruction {
-            code: 0xb7,
-            registers: 0,
-            offset: 0,
-            immediate: 1
+/// What a program makes of a connect: the fields of its `struct bpf_sock_addr` by their offsets.
+fn run(program: &[Instruction], connect: &mut [u8; 72]) {
+    let (mut at, mut r0, mut r2) = (0usize, None, 0u32);
+    loop {
+        let Instruction {
+            code,
+            registers,
+            offset,
+            immediate,
+        } = program[at];
+        at += 1;
+        let field = offset as usize..offset as usize + 4;
+        match (code, registers) {
+            (0x61, 0x12) => r2 = u32::from_ne_bytes(connect[field].try_into().unwrap()),
+            (0x56, 0x02) if r2 != immediate as u32 => at += offset as usize,
+            (0x56, 0x02) => {}
+            (0x62, 0x01) => connect[field].copy_from_slice(&immediate.to_ne_bytes()),
+            (0xb7, 0x00) => r0 = Some(immediate),
+            (0x95, 0x00) => return assert_eq!(r0, Some(1), "every connect is allowed"),
+            other => panic!("an instruction that no redirect has: {other:x?}"),
         }
-        .bytes()
-    );
-    assert_eq!(program[7][0], 0x95);
-    assert_eq!(1 + 1 + 4, 6);
-    assert_eq!(3 + 1 + 2, 6);
+    }
+}
+
+/// A connect to `address`, of four or of sixteen bytes, and `port`, as the kernel shows it.
+fn connect(address: &[u8], port: u16) -> [u8; 72] {
+    let mut shown = [0u8; 72];
+    let at = if address.len() == 4 { 4 } else { 8 };
+    shown[at..at + address.len()].copy_from_slice(address);
+    shown[24..26].copy_from_slice(&port.to_be_bytes());
+    shown
+}
+
+#[test]
+fn the_redirects_rewrite_only_the_metadata_address() {
+    let Redirects { connect4, connect6 } = redirect_programs(0x1234);
+    let mapped = |address: [u8; 4]| [&[0; 10][..], &[0xff; 2], &address].concat();
+    let metadata = METADATA_ADDRESS;
+
+    let mut asked = connect(&metadata, 80);
+    run(&connect4, &mut asked);
+    assert_eq!(asked, connect(&[127, 0, 0, 1], 0x1234));
+    let mut asked = connect(&mapped(metadata), 80);
+    run(&connect6, &mut asked);
+    assert_eq!(asked, connect(&mapped([127, 0, 0, 1]), 0x1234));
+
+    for (address, port) in [
+        (metadata.to_vec(), 81),
+        (vec![169, 254, 169, 253], 80),
+        (vec![127, 0, 0, 1], 80),
+    ] {
+        let mut asked = connect(&address, port);
+        run(&connect4, &mut asked);
+        assert_eq!(asked, connect(&address, port), "{address:?} {port}");
+    }
+    // The address in another IPv6 form is another address: `::a9fe:a9fe` and `64:ff9b::a9fe:a9fe`.
+    let compatible = [&[0; 12][..], &metadata].concat();
+    let translated = [&[0, 0x64, 0xff, 0x9b][..], &[0; 8], &metadata].concat();
+    for (address, port) in [
+        (mapped(metadata), 81),
+        (mapped([169, 254, 169, 253]), 80),
+        (compatible, 80),
+        (translated, 80),
+        ([&[0; 15][..], &[1]].concat(), 80),
+    ] {
+        let mut asked = connect(&address, port);
+        run(&connect6, &mut asked);
+        assert_eq!(asked, connect(&address, port), "{address:?} {port}");
+    }
+}
+
+#[test]
+fn an_instruction_is_laid_out_as_the_kernel_reads_it() {
+    let bytes = redirect_programs(80).connect4[1].bytes();
+    assert_eq!(bytes[..2], [0x56, 0x02]);
+    assert_eq!(i16::from_ne_bytes([bytes[2], bytes[3]]), 4);
+    assert_eq!(bytes[4..], METADATA_ADDRESS);
 }

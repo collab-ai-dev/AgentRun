@@ -495,3 +495,42 @@ async fn a_child_that_nobody_comes_to_drive_is_ended_and_reaped() {
         .await
         .unwrap();
 }
+
+/// The kernel says that a Unix socket has room only once most of what was sent is read, and takes
+/// a small write before that: as with a vsock connection whose peer left, a write that waits for
+/// the word alone would wait although it is answered at once.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_write_of_a_socket_that_waits_is_tried_without_being_told_of_room() {
+    use tokio::io::AsyncWriteExt;
+
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut stream = FdStream::new(OwnedFd::from(ours), true).unwrap();
+    let full = [1u8; 4096];
+    let mut sent = 0;
+    while let Ok(result) =
+        tokio::time::timeout(std::time::Duration::from_millis(1), stream.write(&full)).await
+    {
+        sent += result.unwrap();
+    }
+    let mut some = vec![0u8; 16 * 1024];
+    let read = rustix::io::read(&theirs, &mut some).unwrap();
+    assert!(read > 0 && read < sent / 2, "{read} of {sent}");
+    let waited = tokio::time::Instant::now();
+    assert!(stream.write(&full).await.unwrap() > 0);
+    let waited = waited.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(400),
+        "{waited:?}"
+    );
+    assert!(waited <= std::time::Duration::from_secs(8), "{waited:?}");
+    drop(theirs);
+    let ended = async {
+        loop {
+            if let Err(error) = stream.write(&full).await {
+                return error.kind();
+            }
+        }
+    };
+    assert_eq!(ended.await, std::io::ErrorKind::BrokenPipe);
+}

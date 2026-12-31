@@ -188,8 +188,8 @@ pub struct Metadata {
     pub server: tokio::sync::Mutex<Option<MetadataServer>>,
     /// Where the redirect is attached: the root of the guest's hierarchy, where there is one.
     pub cgroup: Option<String>,
-    /// The redirect, while it is attached.
-    pub redirect: Mutex<Option<std::os::fd::OwnedFd>>,
+    /// The redirects of IPv4 and of IPv6 sockets, while they are attached.
+    pub redirect: Mutex<Option<[std::os::fd::OwnedFd; 2]>>,
 }
 
 impl Metadata {
@@ -207,7 +207,7 @@ impl Metadata {
     async fn serve_with(
         &self,
         document: String,
-        attach: impl Fn(&str, u16) -> std::io::Result<std::os::fd::OwnedFd>,
+        attach: impl Fn(&str, u16) -> std::io::Result<[std::os::fd::OwnedFd; 2]>,
     ) -> Result<AgentResponse, AgentError> {
         let mut server = self.server.lock().await;
         let port = match server.as_ref() {
@@ -227,12 +227,12 @@ impl Metadata {
         if let Some(cgroup) = &self.cgroup
             && self.redirect.lock().is_none()
         {
-            let program = attach(cgroup, port).map_err(|error| {
+            let programs = attach(cgroup, port).map_err(|error| {
                 agentrun_agent_core::internal(format!(
                     "cannot redirect the metadata address: {error}"
                 ))
             })?;
-            *self.redirect.lock() = Some(program);
+            *self.redirect.lock() = Some(programs);
         }
         Ok(AgentResponse::MetadataServed)
     }

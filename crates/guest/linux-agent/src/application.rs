@@ -1238,11 +1238,8 @@ impl AppHost for LinuxAppHost {
                         return false;
                     };
                     matches!(
-                        tokio::time::timeout(
-                            timeout,
-                            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                        )
-                        .await,
+                        tokio::time::timeout(timeout, agentrun_agent_core::connect_loopback(port))
+                            .await,
                         Ok(Ok(_))
                     )
                 }
@@ -1269,11 +1266,11 @@ impl AppHost for LinuxAppHost {
 /// Whether a `GET` of `path` on the loopback's `port` answers a 2xx status.
 pub async fn http_ok(port: u16, path: String) -> bool {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+    let Ok(mut stream) = agentrun_agent_core::connect_loopback(port).await else {
         return false;
     };
-    let request =
-        format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let host = agentrun_agent_core::loopback_host(&stream, port);
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).await.is_err() {
         return false;
     }

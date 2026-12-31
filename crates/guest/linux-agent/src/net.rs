@@ -64,6 +64,11 @@ pub fn plan(network: Option<&NetworkArguments>) -> Vec<NetStep> {
     steps.push(NetStep::Link(LINK, LinkChange::Mtu(network.mtu)));
     if network.ipv6.is_some() {
         steps.push(NetStep::Link(LINK, LinkChange::Eui64));
+        // Both are read as the link comes up: written after it, the link-local address may wait
+        // for a duplicate that no one can hold, and the kernel may ask for a router.
+        let conf = format!("net/ipv6/conf/{LINK}");
+        steps.push(NetStep::Sysctl(format!("{conf}/accept_dad"), "0"));
+        steps.push(NetStep::Sysctl(format!("{conf}/accept_ra"), "0"));
     }
     steps.push(NetStep::Link(LINK, LinkChange::Up));
     if let Some(v4) = network.ipv4 {
@@ -72,15 +77,29 @@ pub fn plan(network: Option<&NetworkArguments>) -> Vec<NetStep> {
         steps.push(NetStep::DefaultRoute(v4.gateway));
     }
     if let Some(v6) = network.ipv6 {
-        let conf = format!("net/ipv6/conf/{LINK}");
-        steps.push(NetStep::Sysctl(format!("{conf}/accept_dad"), "0"));
-        steps.push(NetStep::Sysctl(format!("{conf}/accept_ra"), "0"));
         steps.push(NetStep::Address(v6.address, v6.prefix, true));
         steps.push(NetStep::Neighbour(v6.gateway, network.gateway_mac));
         steps.push(NetStep::DefaultRoute(v6.gateway));
     }
     if let Some(dns) = network.dns {
         steps.push(NetStep::Resolver(resolver(dns)));
+    }
+    steps
+}
+
+/// The steps of a guest that booted with `boot`: [`plan`] of its network, and where a sentry runs
+/// its tenant in a user namespace, the rights that go with the tenant's root on Linux. The guest's
+/// network namespace belongs to the guest's first user namespace, where the sentry's capabilities
+/// do not count: without these it binds no port below 1024 and opens no ping socket.
+pub fn plan_of(boot: &BootArguments) -> Vec<NetStep> {
+    let mut steps = plan(boot.network.as_ref());
+    if boot.sentry.is_some_and(|sentry| sentry.user_namespace) {
+        for (key, value) in [
+            ("net/ipv4/ip_unprivileged_port_start", "0"),
+            ("net/ipv4/ping_group_range", "0 2147483647"),
+        ] {
+            steps.push(NetStep::Sysctl(key.to_owned(), value));
+        }
     }
     steps
 }

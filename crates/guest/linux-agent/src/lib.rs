@@ -68,7 +68,7 @@ pub fn boot_arguments() -> Result<agentrun_guest_wire::BootArguments, error::Err
 pub fn net_init() -> Result<(), error::Error> {
     let boot = boot_arguments()?;
     let resolver = net::ResolverFile::of(&boot);
-    net::run(&net::plan(boot.network.as_ref()), resolver)
+    net::run(&net::plan_of(&boot), resolver)
 }
 
 /// Runs the agent until the guest ends.

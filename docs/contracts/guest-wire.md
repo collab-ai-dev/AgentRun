@@ -62,14 +62,15 @@ adapter profile names.
 
 2. Set `eth0`'s MTU: 576 to 65,535, and at least 1,280 where the profile carries IPv6; anything else fails the boot.
 
-3. With IPv6, set `addr_gen_mode=0` on `eth0` before it comes up, so its link-local address follows the MAC the node gave
-the NIC (the jail takes IPv6 from the guest only from the guest's own addresses).
+3. With IPv6, set what the kernel reads as `eth0` comes up: `addr_gen_mode=0`, so its link-local address follows the MAC
+the node gave the NIC (the jail takes IPv6 from the guest only from the guest's own addresses), and `accept_dad=0` and
+`accept_ra=0` (the node's addresses are unique and the route is the node's; with duplicate detection an address would
+still be tentative after readiness).
 
 4. Bring `eth0` up.
 
-5. For each family the profile carries: for IPv6, `accept_dad=0` and `accept_ra=0` (the node's addresses are unique and
-the route is the node's; with duplicate detection the address would still be tentative after readiness); add the
-address; hold the gateway as a permanent neighbour under the gateway MAC; add the default route via it.
+5. For each family the profile carries: add the address; hold the gateway as a permanent neighbour under the gateway MAC;
+add the default route via it.
 
 6. Write `/etc/resolv.conf` as `nameserver <dns>\noptions attempts:2 timeout:2\n`.
 
@@ -94,7 +95,9 @@ process from reaching the agent through the vsock loopback transport; the worklo
 On port 1025 the host sends `FORWARD <port>\n`; the agent connects to `127.0.0.1` or `::1`, 2.2 s each, and answers
 `OK\n` or `ERR <code>\n` (`invalid_prelude`, `forward_exhausted`, `guest_port_refused`, `guest_port_timeout`, `guest_port_unreachable`,
 `guest_port_unavailable`), then copies bytes both ways with half-close. `FORWARD <port> <wait_ms>\n` waits up to
-`wait_ms` (at most 60,000) for a port that refuses, trying every 2 ms inside the guest.
+`wait_ms` (at most 60,000) for a port that refuses. The agent dials again inside the guest after a sixteenth of the time it waited so far,
+from 2 ms to 50 ms: a port that comes up is found late by a few per cent of the time it took, and one that never does costs twenty rounds a
+second.
 
 The host may send bytes for the port right behind the prelude, and behind `CONNECT 1025\n` before it: each peer reads its own line and no byte after it,
 and the port gets the rest once it took the connection. After `ERR` the port got nothing of them.

@@ -31,6 +31,7 @@ mod operations;
 mod platform;
 mod process;
 mod rest;
+mod room;
 pub mod sentries;
 mod supervise;
 mod tally;
@@ -42,7 +43,10 @@ pub use connection::RESERVED_ENV_PREFIX;
 pub use error::{
     Error, conflict, exhausted, indeterminate, internal, invalid, not_found, refusal, unsupported,
 };
-pub use forward::{ForwardTimings, Forwarder, dial, read_prelude, serve_forward};
+pub use forward::{
+    ForwardTimings, Forwarder, WAITING_FORWARDS, connect_loopback, dial, loopback_host,
+    read_prelude,
+};
 pub use holds::{CheckHolds, HoldCount, unheld};
 pub use operations::APPLICATION_NAME;
 pub use platform::{
@@ -51,5 +55,6 @@ pub use platform::{
     UploadOpen, UploadSink,
 };
 pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
+pub use room::WriteTries;
 pub use supervise::{SUPERVISED_MOST, SupervisionTimings};
 pub use tally::Tally;

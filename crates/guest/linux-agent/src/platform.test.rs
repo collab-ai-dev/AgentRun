@@ -618,7 +618,8 @@ async fn a_metadata_redirect_that_does_not_attach_is_tried_again_beside_one_serv
         if ports.len() < 4 {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        Ok(std::fs::File::open("/dev/null")?.into())
+        let program = || Ok::<_, std::io::Error>(std::fs::File::open("/dev/null")?.into());
+        Ok([program()?, program()?])
     };
     for turn in 1..=5 {
         let served = metadata

@@ -3411,7 +3411,7 @@
   "HttpHookAction": {
    "type": "object",
    "additionalProperties": false,
-   "description": "Passes when a POST of path, with no body, on 127.0.0.1 port answers a 2xx status.",
+   "description": "Passes when a POST of path, with no body, to port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status.",
    "required": [
     "kind",
     "port",
@@ -3439,7 +3439,7 @@
   "HttpLivenessProbe": {
    "type": "object",
    "additionalProperties": false,
-   "description": "Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.",
+   "description": "Passes when a GET of path from port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status within the timeout.",
    "required": [
     "kind",
     "port",
@@ -5251,7 +5251,7 @@
   "TcpLivenessProbe": {
    "type": "object",
    "additionalProperties": false,
-   "description": "Passes when a connection to 127.0.0.1 on port is accepted within the timeout.",
+   "description": "Passes when a connection to port of the guest's loopback (127.0.0.1, then ::1) is accepted within the timeout.",
    "required": [
     "kind",
     "port"

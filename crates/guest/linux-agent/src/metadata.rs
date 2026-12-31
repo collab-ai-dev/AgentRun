@@ -1,9 +1,9 @@
 //! The SDK daemon's metadata address. The node gives the agent the metadata document
 //! (`ServeMetadata`) at each start of the daemon; the agent answers `PUT /latest/api/token` and
-//! `GET /` for `169.254.169.254:80` from a port of the guest's loopback the kernel picks. A
-//! `cgroup/connect4` program on the root of the guest's hierarchy rewrites a connect to that
-//! address into a connect to the port, so the agent holds no socket on port 80 (which would
-//! refuse a tenant's wildcard bind) and the guest needs no NIC to reach it.
+//! `GET /` for `169.254.169.254:80` from a port of the guest's loopback the kernel picks. Two
+//! programs on the root of the guest's hierarchy (`cgroup/connect4` and `cgroup/connect6`) rewrite
+//! a connect to that address into a connect to the port, so the agent holds no socket on port 80
+//! (which would refuse a tenant's wildcard bind) and the guest needs no NIC to reach it.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -194,8 +194,10 @@ const ST_W: u8 = 0x62; // BPF_ST | BPF_MEM | BPF_W
 const JNE32_K: u8 = 0x56; // BPF_JMP32 | BPF_JNE | BPF_K
 const MOV64_K: u8 = 0xb7; // BPF_ALU64 | BPF_MOV | BPF_K
 const EXIT: u8 = 0x95; // BPF_JMP | BPF_EXIT
-/// `struct bpf_sock_addr`: `user_ip4` and `user_port`, both in network order.
+/// `struct bpf_sock_addr`: `user_ip4`, the four words of `user_ip6` and `user_port`, all in network
+/// order.
 const USER_IP4: i16 = 4;
+const USER_IP6: [i16; 4] = [8, 12, 16, 20];
 const USER_PORT: i16 = 24;
 
 /// A network-order value as the kernel reads its bytes into a native `u32`.
@@ -208,60 +210,85 @@ fn network_port(port: u16) -> i32 {
     network_u32([bytes[0], bytes[1], 0, 0])
 }
 
-/// The `cgroup/connect4` program: a connect to the metadata address's port 80 goes to `port` on
-/// the loopback; every other connect is left alone. It allows every connect.
-pub fn redirect_program(port: u16) -> Vec<Instruction> {
-    let r1_r2 = 0x12; // dst r2, src r1
-    vec![
-        Instruction {
+/// What a program compares and writes: a field of `struct bpf_sock_addr`, and its value in network
+/// order.
+type Field = (i16, i32);
+
+/// The redirect of an IPv4 socket (`cgroup/connect4`) and of an IPv6 one (`cgroup/connect6`): a
+/// connect to the metadata address's port 80 goes to `port` on the loopback; every other connect is
+/// left alone. A socket that serves both families names the address as `::ffff:169.254.169.254`,
+/// and the kernel asks the second program alone about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redirects {
+    /// The program of `AF_INET` sockets.
+    pub connect4: Vec<Instruction>,
+    /// The program of `AF_INET6` sockets.
+    pub connect6: Vec<Instruction>,
+}
+
+/// The programs of a redirect to `port`.
+pub fn redirect_programs(port: u16) -> Redirects {
+    let metadata = network_u32(METADATA_ADDRESS);
+    let loopback = network_u32([127, 0, 0, 1]);
+    let from_port = (USER_PORT, network_port(METADATA_PORT));
+    let to_port = (USER_PORT, network_port(port));
+    let [first, second, third, last] = USER_IP6;
+    Redirects {
+        connect4: rewrite(
+            &[(USER_IP4, metadata), from_port],
+            &[(USER_IP4, loopback), to_port],
+        ),
+        connect6: rewrite(
+            &[
+                (first, 0),
+                (second, 0),
+                (third, network_u32([0, 0, 0xff, 0xff])),
+                (last, metadata),
+                from_port,
+            ],
+            &[(last, loopback), to_port],
+        ),
+    }
+}
+
+/// A program that writes `into` where every field of `of` holds, and allows every connect.
+fn rewrite(of: &[Field], into: &[Field]) -> Vec<Instruction> {
+    let mut program = Vec::with_capacity(2 * of.len() + into.len() + 2);
+    for (index, (offset, value)) in of.iter().enumerate() {
+        // Past the comparisons that follow, two instructions each, and the writes.
+        let past = 2 * (of.len() - index - 1) + into.len();
+        program.push(Instruction {
             code: LDX_W,
-            registers: r1_r2,
-            offset: USER_IP4,
+            registers: 0x12, // to r2, from r1
+            offset: *offset,
             immediate: 0,
-        },
-        Instruction {
+        });
+        program.push(Instruction {
             code: JNE32_K,
             registers: 0x02,
-            offset: 4,
-            immediate: network_u32(METADATA_ADDRESS),
-        },
-        Instruction {
-            code: LDX_W,
-            registers: r1_r2,
-            offset: USER_PORT,
-            immediate: 0,
-        },
-        Instruction {
-            code: JNE32_K,
-            registers: 0x02,
-            offset: 2,
-            immediate: network_port(METADATA_PORT),
-        },
-        Instruction {
-            code: ST_W,
-            registers: 0x01,
-            offset: USER_IP4,
-            immediate: network_u32([127, 0, 0, 1]),
-        },
-        Instruction {
-            code: ST_W,
-            registers: 0x01,
-            offset: USER_PORT,
-            immediate: network_port(port),
-        },
-        Instruction {
-            code: MOV64_K,
-            registers: 0x00,
-            offset: 0,
-            immediate: 1,
-        },
-        Instruction {
-            code: EXIT,
-            registers: 0x00,
-            offset: 0,
-            immediate: 0,
-        },
-    ]
+            offset: past as i16,
+            immediate: *value,
+        });
+    }
+    program.extend(into.iter().map(|(offset, value)| Instruction {
+        code: ST_W,
+        registers: 0x01,
+        offset: *offset,
+        immediate: *value,
+    }));
+    program.push(Instruction {
+        code: MOV64_K,
+        registers: 0x00,
+        offset: 0,
+        immediate: 1,
+    });
+    program.push(Instruction {
+        code: EXIT,
+        registers: 0x00,
+        offset: 0,
+        immediate: 0,
+    });
+    program
 }
 
 #[cfg(target_os = "linux")]
@@ -272,12 +299,13 @@ mod linux {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    use super::{Instruction, redirect_program};
+    use super::{Instruction, redirect_programs};
 
     const BPF_PROG_LOAD: libc::c_long = 5;
     const BPF_PROG_ATTACH: libc::c_long = 8;
     const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
     const BPF_CGROUP_INET4_CONNECT: u32 = 10;
+    const BPF_CGROUP_INET6_CONNECT: u32 = 11;
     const BPF_F_ALLOW_MULTI: u32 = 2;
 
     #[allow(unsafe_code)]
@@ -299,13 +327,26 @@ mod linux {
         }
     }
 
-    /// Loads the redirect to `port` and attaches it to the cgroup at `cgroup` (the root of the
-    /// guest's hierarchy). Answers the program, which stays attached while it is held.
+    /// Loads the redirects to `port` and attaches them to the cgroup at `cgroup` (the root of the
+    /// guest's hierarchy). Answers the programs. Both load before either is attached; where the
+    /// second does not attach, the first stays and does no harm beside the next call's.
+    pub fn attach_redirect(cgroup: &str, port: u16) -> io::Result<[OwnedFd; 2]> {
+        let programs = redirect_programs(port);
+        let loaded = [
+            load(&programs.connect4, BPF_CGROUP_INET4_CONNECT)?,
+            load(&programs.connect6, BPF_CGROUP_INET6_CONNECT)?,
+        ];
+        let directory = std::fs::File::open(cgroup)?;
+        let [connect4, connect6] = &loaded;
+        attach(&directory, connect4, BPF_CGROUP_INET4_CONNECT)?;
+        attach(&directory, connect6, BPF_CGROUP_INET6_CONNECT)?;
+        Ok(loaded)
+    }
+
     #[allow(unsafe_code)]
-    pub fn attach_redirect(cgroup: &str, port: u16) -> io::Result<OwnedFd> {
-        let program: Vec<u8> = redirect_program(port)
-            .into_iter()
-            .flat_map(Instruction::bytes)
+    fn load(program: &[Instruction], attach_type: u32) -> io::Result<OwnedFd> {
+        let program: Vec<u8> = (program.iter())
+            .flat_map(|instruction| instruction.bytes())
             .collect();
         let license = c"GPL";
         let mut attr = [0u8; 128];
@@ -313,18 +354,19 @@ mod linux {
         attr[4..8].copy_from_slice(&((program.len() / 8) as u32).to_ne_bytes());
         attr[8..16].copy_from_slice(&(program.as_ptr() as u64).to_ne_bytes());
         attr[16..24].copy_from_slice(&(license.as_ptr() as u64).to_ne_bytes());
-        attr[68..72].copy_from_slice(&BPF_CGROUP_INET4_CONNECT.to_ne_bytes());
+        attr[68..72].copy_from_slice(&attach_type.to_ne_bytes());
         let raw = bpf(BPF_PROG_LOAD, &mut attr)?;
         // SAFETY: the load answered a new descriptor nothing else owns.
-        let loaded = unsafe { OwnedFd::from_raw_fd(raw as i32) };
-        let directory = std::fs::File::open(cgroup)?;
+        Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
+    }
+
+    fn attach(cgroup: &std::fs::File, program: &OwnedFd, attach_type: u32) -> io::Result<()> {
         let mut attr = [0u8; 128];
-        attr[0..4].copy_from_slice(&(directory.as_raw_fd() as u32).to_ne_bytes());
-        attr[4..8].copy_from_slice(&(loaded.as_raw_fd() as u32).to_ne_bytes());
-        attr[8..12].copy_from_slice(&BPF_CGROUP_INET4_CONNECT.to_ne_bytes());
+        attr[0..4].copy_from_slice(&(cgroup.as_raw_fd() as u32).to_ne_bytes());
+        attr[4..8].copy_from_slice(&(program.as_raw_fd() as u32).to_ne_bytes());
+        attr[8..12].copy_from_slice(&attach_type.to_ne_bytes());
         attr[12..16].copy_from_slice(&BPF_F_ALLOW_MULTI.to_ne_bytes());
-        bpf(BPF_PROG_ATTACH, &mut attr)?;
-        Ok(loaded)
+        bpf(BPF_PROG_ATTACH, &mut attr).map(drop)
     }
 }
 

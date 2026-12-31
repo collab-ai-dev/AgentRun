@@ -454,22 +454,20 @@ async fn probe(probe: &LivenessProbe, timeout: Duration) -> bool {
                 let Ok(port) = u16::try_from(tcp.port) else {
                     return false;
                 };
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_ok()
+                crate::connect_loopback(port).await.is_ok()
             }
             LivenessProbe::Http(http) => {
                 use tokio::io::AsyncWriteExt as _;
                 let Ok(port) = u16::try_from(http.port) else {
                     return false;
                 };
-                let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await
-                else {
+                let Ok(mut stream) = crate::connect_loopback(port).await else {
                     return false;
                 };
                 let request = format!(
-                    "GET {} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
-                    http.path
+                    "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    http.path,
+                    crate::loopback_host(&stream, port)
                 );
                 if stream.write_all(request.as_bytes()).await.is_err() {
                     return false;

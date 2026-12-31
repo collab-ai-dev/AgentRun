@@ -1,8 +1,8 @@
 //! The port-forward line protocol on vsock port 1025.
 //!
 //! The host sends one prelude line of at most 64 bytes naming a guest port; the service dials
-//! `127.0.0.1`, then `::1`, 2.2 s each, with `TCP_NODELAY`, retrying a port that refuses every
-//! 2 ms within the prelude's wait; it answers `OK` or `ERR <code>`, then copies bytes both ways
+//! `127.0.0.1`, then `::1`, 2.2 s each, with `TCP_NODELAY`, retrying a port that refuses within
+//! the prelude's wait, with pauses that grow with it; it answers `OK` or `ERR <code>`, then copies bytes both ways
 //! with half-close. An open forward reads with no deadline, so an idle forward wakes no thread.
 //! A connection that breaks breaks the other: neither side takes what it got for all there was. At
 //! its bound the service waits up to 1 s for the prelude, then answers `forward_exhausted`; before
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::forward::{
-    DIAL_TIMEOUT, DialFailure, MAX_PRELUDE_BYTES, PRELUDE_WAIT_AT_BOUND, RETRY_EVERY,
+    DIAL_TIMEOUT, DialFailure, MAX_PRELUDE_BYTES, PRELUDE_WAIT_AT_BOUND, retry_pause,
 };
 use agentrun_guest_wire::{ForwardPrelude, ForwardRefusal, ForwardReply};
 
@@ -55,7 +55,7 @@ pub fn dial(prelude: &ForwardPrelude) -> Result<TcpStream, ForwardRefusal> {
         if refusal != ForwardRefusal::GuestPortRefused || started.elapsed() >= wait {
             return Err(refusal);
         }
-        std::thread::sleep(RETRY_EVERY);
+        std::thread::sleep(retry_pause(started.elapsed()));
     }
 }
 

@@ -84,3 +84,18 @@ fn the_refusal_of_two_failed_dials_follows_the_order_of_the_rule() {
     assert_eq!(of(Refused, Other), ForwardRefusal::GuestPortUnavailable);
     assert_eq!(of(Other, Other), ForwardRefusal::GuestPortUnavailable);
 }
+
+#[test]
+fn a_waiting_forward_pauses_longer_the_longer_it_waited() {
+    let pause = |ms| retry_pause(Duration::from_millis(ms)).as_micros();
+    assert_eq!([pause(0), pause(10), pause(32)], [2_000; 3]);
+    assert_eq!(pause(160), 10_000);
+    assert_eq!([pause(800), pause(60_000)], [50_000; 2]);
+    // The dials of a whole wait: as many as find a quick port at once, and few after.
+    let (mut at, mut dials) = (Duration::ZERO, 0);
+    while at < Duration::from_secs(60) {
+        at += retry_pause(at);
+        dials += 1;
+    }
+    assert!((1_100..1_300).contains(&dials), "{dials}");
+}

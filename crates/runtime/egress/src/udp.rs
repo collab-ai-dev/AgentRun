@@ -221,6 +221,17 @@ impl Sessions {
     }
 }
 
+/// Closes a session's mailbox and answers what was given to it before that. A datagram offered
+/// later opens a new session.
+async fn close(mailbox: &mut mpsc::Receiver<Vec<u8>>) -> Vec<Vec<u8>> {
+    mailbox.close();
+    let mut given = Vec::new();
+    while let Some(datagram) = mailbox.recv().await {
+        given.push(datagram);
+    }
+    given
+}
+
 /// Whether a datagram from `sender` is one of the server at `destination`.
 fn is_from(sender: SocketAddr, destination: SocketAddr) -> bool {
     (sender.ip(), sender.port()) == (destination.ip(), destination.port())
@@ -571,21 +582,15 @@ impl Session<'_> {
         };
         // The length of the guest's last datagram, which an ICMP error quotes.
         let mut last = 0;
+        // Whether a datagram of the tuple still comes here, and does not open another session.
+        let mut takes = true;
         loop {
             tokio::select! {
                 () = self.live.cut().cancelled() => return Ok(Some(CUT)),
-                next = mailbox.recv() => match next {
+                next = mailbox.recv(), if takes => match next {
                     Some(datagram) => {
                         last = datagram.len();
-                        match upstream.send(&datagram).await {
-                            Ok(sent) => {
-                                self.moved.up.fetch_add(sent as u64, Ordering::Relaxed);
-                            }
-                            Err(error) => {
-                                tracing::debug!(%error, "a guest datagram did not go upstream");
-                                errors.forward(upstream, tuple, last).await;
-                            }
-                        }
+                        self.up(&datagram, upstream, &mut errors).await;
                     }
                     None => return Ok(Some(CUT)),
                 },
@@ -622,7 +627,35 @@ impl Session<'_> {
                         }
                     }
                 }
-                () = tokio::time::sleep(idle) => return Ok(None),
+                () = tokio::time::sleep(idle) => {
+                    if !takes {
+                        return Ok(None);
+                    }
+                    // From here on the tuple opens a new session. What was given to this one in
+                    // the meantime still goes out, and its answer has the same time to come.
+                    takes = false;
+                    let late = close(mailbox).await;
+                    if late.is_empty() {
+                        return Ok(None);
+                    }
+                    for datagram in late {
+                        last = datagram.len();
+                        self.up(&datagram, upstream, &mut errors).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends a datagram of the guest upstream.
+    async fn up(&self, datagram: &[u8], upstream: &tokio::net::UdpSocket, errors: &mut Errors) {
+        match upstream.send(datagram).await {
+            Ok(sent) => {
+                self.moved.up.fetch_add(sent as u64, Ordering::Relaxed);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "a guest datagram did not go upstream");
+                errors.forward(upstream, self.tuple, datagram.len()).await;
             }
         }
     }

@@ -517,10 +517,10 @@ pub enum ApplicationProbe {
     /// Passes when this command exits 0.
     #[serde(rename = "exec")]
     Exec(ExecHookAction),
-    /// Passes when a connection to 127.0.0.1 on port is accepted within the timeout.
+    /// Passes when a connection to port of the guest's loopback (127.0.0.1, then ::1) is accepted within the timeout.
     #[serde(rename = "tcp")]
     Tcp(TcpLivenessProbe),
-    /// Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.
+    /// Passes when a GET of path from port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status within the timeout.
     #[serde(rename = "http")]
     Http(HttpLivenessProbe),
 }
@@ -1662,7 +1662,7 @@ pub enum HookAction {
     /// Passes when this command exits 0.
     #[serde(rename = "exec")]
     Exec(ExecHookAction),
-    /// Passes when a POST of path, with no body, on 127.0.0.1 port answers a 2xx status.
+    /// Passes when a POST of path, with no body, to port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status.
     #[serde(rename = "http")]
     Http(HttpHookAction),
 }
@@ -1909,7 +1909,7 @@ impl HostFrame {
     }
 }
 
-/// Passes when a POST of path, with no body, on 127.0.0.1 port answers a 2xx status.
+/// Passes when a POST of path, with no body, to port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpHookAction {
@@ -1917,7 +1917,7 @@ pub struct HttpHookAction {
     pub path: String,
 }
 
-/// Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.
+/// Passes when a GET of path from port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status within the timeout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpLivenessProbe {
@@ -1992,10 +1992,10 @@ pub struct Liveness {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum LivenessProbe {
-    /// Passes when a connection to 127.0.0.1 on port is accepted within the timeout.
+    /// Passes when a connection to port of the guest's loopback (127.0.0.1, then ::1) is accepted within the timeout.
     #[serde(rename = "tcp")]
     Tcp(TcpLivenessProbe),
-    /// Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.
+    /// Passes when a GET of path from port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status within the timeout.
     #[serde(rename = "http")]
     Http(HttpLivenessProbe),
 }
@@ -3341,7 +3341,7 @@ pub struct Supervision {
     pub restart: Option<RestartPolicy>,
 }
 
-/// Passes when a connection to 127.0.0.1 on port is accepted within the timeout.
+/// Passes when a connection to port of the guest's loopback (127.0.0.1, then ::1) is accepted within the timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TcpLivenessProbe {

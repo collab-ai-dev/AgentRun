@@ -634,18 +634,19 @@ pub(crate) async fn run_exec<P: GuestPlatform + ?Sized>(
 /// is none.
 async fn post(port: u16, path: &str, point: HookPoint, reason: HookReason) -> Result<u32, String> {
     use tokio::io::AsyncWriteExt as _;
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+    let mut stream = crate::connect_loopback(port)
         .await
         .map_err(|error| format!("connect 127.0.0.1:{port}: {error}"))?;
+    let host = crate::loopback_host(&stream, port);
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: agentrun-agent\r\n\
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: agentrun-agent\r\n\
          AgentRun-Hook: {point}\r\nAgentRun-Hook-Reason: {reason}\r\nContent-Length: 0\r\n\
          Connection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
         .await
-        .map_err(|error| format!("send to 127.0.0.1:{port}: {error}"))?;
+        .map_err(|error| format!("send to {host}: {error}"))?;
     status_of(&mut stream).await
 }
 

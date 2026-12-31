@@ -47,14 +47,15 @@ fn the_steps_follow_their_fixed_order() {
             NetStep::HostName("sandbox"),
             NetStep::Link("lo", LinkChange::Up),
             NetStep::Link("eth0", LinkChange::Mtu(1500)),
-            // The link-local address follows the MAC: set before the link comes up.
+            // What the kernel reads as the link comes up is set before: the link-local address
+            // follows the MAC and is not looked for, and no router is asked for.
             NetStep::Link("eth0", LinkChange::Eui64),
+            NetStep::Sysctl("net/ipv6/conf/eth0/accept_dad".to_string(), "0"),
+            NetStep::Sysctl("net/ipv6/conf/eth0/accept_ra".to_string(), "0"),
             NetStep::Link("eth0", LinkChange::Up),
             NetStep::Address(v4, 30, false),
             NetStep::Neighbour(v4_gateway, [2, 0, 0, 0, 0, 1]),
             NetStep::DefaultRoute(v4_gateway),
-            NetStep::Sysctl("net/ipv6/conf/eth0/accept_dad".to_string(), "0"),
-            NetStep::Sysctl("net/ipv6/conf/eth0/accept_ra".to_string(), "0"),
             NetStep::Address(v6, 64, true),
             NetStep::Neighbour(v6_gateway, [2, 0, 0, 0, 0, 1]),
             NetStep::DefaultRoute(v6_gateway),
@@ -76,6 +77,23 @@ fn an_ipv4_network_takes_no_ipv6_step() {
         NetStep::Sysctl(..) | NetStep::Link(_, LinkChange::Eui64) | NetStep::Resolver(_)
     )));
     assert!(steps.contains(&NetStep::Link("eth0", LinkChange::Mtu(9000))));
+}
+
+/// The capabilities of a sentry in the tenant's user namespace do not count in the guest's network
+/// namespace, with a network or without one.
+#[test]
+fn a_tenant_in_a_user_namespace_may_bind_low_ports_and_ping() {
+    let steps = |cmdline: &str| plan_of(&booted_with(cmdline));
+    let granted = [
+        NetStep::Sysctl("net/ipv4/ip_unprivileged_port_start".into(), "0"),
+        NetStep::Sysctl("net/ipv4/ping_group_range".into(), "0 2147483647"),
+    ];
+    let with = steps("aspace=on agentrun_sentry_userns=on");
+    assert_eq!(with[..2], plan(None));
+    assert_eq!(with[2..], granted);
+    for without in ["aspace=on", ""] {
+        assert_eq!(steps(without), plan(None), "{without}");
+    }
 }
 
 #[test]
@@ -273,9 +291,14 @@ fn the_first_failed_step_stops_the_rest_and_names_itself() {
         "{error}"
     );
     assert_eq!(kinds(&mut socket).last(), Some(&28));
-    assert!(
-        system.wrote.len() == 1,
-        "no sysctl or resolver after the failure"
+    assert_eq!(
+        system.wrote,
+        [
+            "hostname sandbox",
+            "net/ipv6/conf/eth0/accept_dad=0",
+            "net/ipv6/conf/eth0/accept_ra=0",
+        ],
+        "no resolver after the failure"
     );
 
     // A missing link.
@@ -321,11 +344,15 @@ fn the_resolver_file_replaces_a_link() {
 }
 
 /// The resolver file of the guest that `cmdline` boots.
-fn resolver_of(cmdline: &str) -> ResolverFile {
+fn booted_with(cmdline: &str) -> BootArguments {
     let boot = format!(
         "init=/agentrun/init agentrun_root=block:/dev/vdb agentrun_lower=/dev/vdc {cmdline}"
     );
-    ResolverFile::of(&BootArguments::parse(&boot).unwrap())
+    BootArguments::parse(&boot).unwrap()
+}
+
+fn resolver_of(cmdline: &str) -> ResolverFile {
+    ResolverFile::of(&booted_with(cmdline))
 }
 
 /// A sentry guest's own root is read-only and has no `/etc`: a file written there would fail its

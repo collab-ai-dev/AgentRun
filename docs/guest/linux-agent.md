@@ -298,7 +298,7 @@ An execute with a name may carry a supervision (at most 32 names):
 
 | Part | Behavior |
 |---|---|
-| Liveness | Every `period_ms` from `initial_delay_ms` after each start: a TCP connect to 127.0.0.1 or an HTTP `GET` that answers 2xx, within `timeout_ms` |
+| Liveness | Every `period_ms` from `initial_delay_ms` after each start: a TCP connect to `127.0.0.1`, then `::1`, or an HTTP `GET` there that answers 2xx, within `timeout_ms` |
 | A failed liveness | `failure_threshold` failures in a row end the execution: SIGTERM to its group, SIGKILL after a 10 s grace |
 | Restart | `never`, `on_failure` (an exit other than 0, or a liveness end), `always`; a pause of 10 s, doubled after each start, up to 300 s; a run of at least 600 s resets it |
 | Freeze, workload hold | No check runs and no restart begins from a quiesce until the thaw, nor while a hold stops the workload |
@@ -434,7 +434,7 @@ A template's start may declare a `before_checkpoint` and an `after_restore` hook
 | Hand-over | `SetHooks` replaces the hooks, with the start's user, directory and environment, on a boot before the start; a snapshot carries them |
 | Run | `RunHook` names the point, the reason and `wait_ms`; the hook runs for the smaller of what is left of `wait_ms` and its `timeout_ms`, its own start included, as the start's user, with `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON`. A guest runs one hook at a time, the first asked for first; one whose turn does not come within its wait answers `timed_out` |
 | Exec | Passes on exit 0; past its time its group gets SIGTERM, then SIGKILL once its leader ended or after 2 s, answering `timed_out` with the last 2,048 bytes of its stderr; the agent keeps the last 8 runs of each hook; an `after_restore` waits at most 60 s |
-| HTTP | A `POST` with no body to a path on 127.0.0.1 with `AgentRun-Hook` and `AgentRun-Hook-Reason` headers; passes on 2xx. One that did not pass says what became of it: nobody listens, no answer in time, the status |
+| HTTP | A `POST` with no body to a path on `127.0.0.1`, or on `::1` where nothing listens there, with `AgentRun-Hook` and `AgentRun-Hook-Reason` headers; passes on 2xx. One that did not pass says what became of it: nobody listens, no answer in time, the status |
 | Hold | From the start of `before_checkpoint` the application is closed on purpose, so no liveness check runs and nothing supervised starts again until the `after_restore` that follows has ended. A restore keeps the hold until then; a guest with no `after_restore` is let go by the request, or by the restore. Where neither comes, the hold ends 600 s after the hook's time. An older `after_restore` that ends does not end the hold of a newer capture |
 | Sync and async | A sync run answers its outcome; an async run answers `started` and its outcome goes to the report |
 | Keys | A run is kept by its key with the restore it ran in: a request under the key of a run in the same restore takes its answer; a key from before the restore runs the hook again |
@@ -574,8 +574,9 @@ tools release names it. An old one stays in the list as long as a checkpoint may
 
 1. The node gives the agent the metadata document (`ServeMetadata`) on the connection of each start of the daemon. The agent answers
 `PUT /latest/api/token` and `GET /` for `169.254.169.254:80` (`instanceID`, `envID`, empty `address`, `accessTokenHash`: the SHA-512
-of the credential) from a port of the guest's loopback the kernel picks; a `cgroup/connect4` program on the root of the guest's
-hierarchy rewrites a connect to the address into a connect to that port, so the agent holds no socket on port 80 (which would refuse a
+of the credential) from a port of the guest's loopback the kernel picks; two programs on the root of the guest's
+hierarchy (`cgroup/connect4` and, for a socket that serves both families and names the address as `::ffff:169.254.169.254`, `cgroup/connect6`) rewrite a
+connect to the address into a connect to that port, so the agent holds no socket on port 80 (which would refuse a
 tenant's wildcard bind) and the guest needs no NIC to reach it. Any process of the guest may connect there: the agent holds at most 8
 connections, ends the oldest for a ninth, and gives each 2 s from its accept to the end of its answer.
 

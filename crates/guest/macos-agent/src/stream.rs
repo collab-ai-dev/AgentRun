@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use agentrun_agent_core::WriteTries;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -21,6 +22,7 @@ pub fn register(fd: OwnedFd, interest: tokio::io::Interest) -> std::io::Result<A
 pub struct FdStream {
     fd: AsyncFd<OwnedFd>,
     socket: bool,
+    tries: WriteTries,
 }
 
 impl FdStream {
@@ -35,6 +37,7 @@ impl FdStream {
                 tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE,
             )?,
             socket,
+            tries: WriteTries::default(),
         })
     }
 }
@@ -62,19 +65,46 @@ impl AsyncRead for FdStream {
     }
 }
 
+impl FdStream {
+    /// Writes what `write` writes, once there is room. A socket's write that waits is also tried
+    /// from time to time: one whose peer left may never be told that it can write.
+    fn poll_write_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl Fn(&OwnedFd) -> rustix::io::Result<usize>,
+    ) -> Poll<std::io::Result<usize>> {
+        let write = |fd: &OwnedFd| rustix::io::retry_on_intr(|| write(fd));
+        loop {
+            let result = match self.fd.poll_write_ready(cx) {
+                Poll::Ready(guard) => {
+                    match guard?.try_io(|fd| write(fd.get_ref()).map_err(Into::into)) {
+                        Ok(result) => result,
+                        Err(_would_block) => continue,
+                    }
+                }
+                Poll::Pending if !self.socket => return Poll::Pending,
+                Poll::Pending => {
+                    ready!(self.tries.poll_due(cx));
+                    match write(self.fd.get_ref()) {
+                        Err(rustix::io::Errno::AGAIN) => continue,
+                        result => result.map_err(Into::into),
+                    }
+                }
+            };
+            self.tries.went();
+            return Poll::Ready(result);
+        }
+    }
+}
+
 impl AsyncWrite for FdStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        loop {
-            let mut guard = ready!(self.fd.poll_write_ready(cx))?;
-            match guard.try_io(|fd| rustix::io::write(fd.get_ref(), data).map_err(Into::into)) {
-                Ok(result) => return Poll::Ready(result),
-                Err(_would_block) => {}
-            }
-        }
+        self.get_mut()
+            .poll_write_with(cx, |fd| rustix::io::write(fd, data))
     }
 
     fn poll_write_vectored(
@@ -82,13 +112,8 @@ impl AsyncWrite for FdStream {
         cx: &mut Context<'_>,
         slices: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        loop {
-            let mut guard = ready!(self.fd.poll_write_ready(cx))?;
-            match guard.try_io(|fd| rustix::io::writev(fd.get_ref(), slices).map_err(Into::into)) {
-                Ok(result) => return Poll::Ready(result),
-                Err(_would_block) => {}
-            }
-        }
+        self.get_mut()
+            .poll_write_with(cx, |fd| rustix::io::writev(fd, slices))
     }
 
     fn is_write_vectored(&self) -> bool {
