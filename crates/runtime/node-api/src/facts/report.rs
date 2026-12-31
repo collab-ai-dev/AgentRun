@@ -25,7 +25,7 @@ use agentrun_identity::TenantId;
 use agentrun_launch::{Charge, PressureLevel};
 use agentrun_node::{
     CHECKPOINT_KIND, DrainProgress, Engine, HostStanding, METRICS, ReportKind, RoomStanding,
-    SNAPSHOT_KIND,
+    SNAPSHOT_KIND, StockClaim,
 };
 use agentrun_placement_actor::PlacementActor;
 use agentrun_scheduling::{SharedMap, standard_catalog};
@@ -495,7 +495,8 @@ fn warm_counts<D: Driver + 'static>(engine: &Engine<D>) -> BTreeMap<(TenantId, S
     let now = now_ms();
     let mut oldest: BTreeMap<(TenantId, String), i64> = BTreeMap::new();
     for view in stock.list() {
-        if view.claim.is_none() && view.held_for_offer.is_none() {
+        let is_idle = matches!(view.claim, None | Some(StockClaim::Probe));
+        if is_idle && view.held_for_offer.is_none() {
             let at = oldest
                 .entry((view.tenant, view.key.clone()))
                 .or_insert(view.ready_at_ms);

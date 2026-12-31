@@ -52,6 +52,8 @@ VMM exit or a failed probe destroys the stock. **A take never waits for a probe*
 stock's exit watch. At high host pressure the probe ends idle stock instead of probing it, for the whole of each tick:
 stock costs no tenant anything. What a live offer holds is promised: neither is done to it before the offer ends. Frozen
 stock is not probed. The node's own profiles are refilled by a thread of their own, for a build takes as long as a create.
+**A guest that a probe asks still counts as stock**, for the node's refill and in its reports: it is idle again within
+milliseconds, or ends and is missed then. A refill that missed it meanwhile would build one more, which nothing ends.
 
 ## The take
 

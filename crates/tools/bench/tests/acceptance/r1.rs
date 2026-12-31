@@ -1774,9 +1774,9 @@ fn idle_stock(node: &Node, key: &str) -> Result<usize, String> {
     Ok(answer.body["sandboxes"].as_array().map_or(0, Vec::len))
 }
 
-/// A take of stock while probes hold every stock answers `stock_held`. The stock is read, listed
-/// and taken through the node's internal routes, as a cell does, so the scenario runs on every
-/// backend.
+/// A take of stock while a probe holds every stock answers `stock_held`. The stock is one guest: a
+/// round asks one after the other, so two are never both held. It is read, listed and taken
+/// through the node's internal routes, as a cell does, so the scenario runs on every backend.
 fn warm_stock_held() -> Outcome {
     let mut setup = crate::node::NodeSetup::standalone("node-a");
     setup.extra.push_str("\n[warm]\nprobe_period_secs = 1\n");
@@ -1784,13 +1784,13 @@ fn warm_stock_held() -> Outcome {
     node.start()?;
     let client = node.client()?;
     node.block_on(async {
-        set_profile(&client, 2).await?;
-        until_ready(&client, 2).await
+        set_profile(&client, 1).await?;
+        until_ready(&client, 1).await
     })?;
     let rows = warm_rows(&node)?;
     ensure!(
-        rows.len() == 2,
-        "the node holds {} warm rows, not 2",
+        rows.len() == 1,
+        "the node holds {} warm rows, not 1",
         rows.len()
     );
     let row = &rows[0];
@@ -1800,22 +1800,30 @@ fn warm_stock_held() -> Outcome {
         .to_owned();
     let listed = idle_stock(&node, &key)?;
     ensure!(
-        listed == 2,
-        "the node lists {listed} idle stock of its key, not 2"
+        listed == 1,
+        "the node lists {listed} idle stock of its key, not 1"
     );
-    // Every stock's VMM stops (SIGSTOP): the next probe round claims each and waits for it.
+    // The stock's VMM stops (SIGSTOP): the next probe round claims it and waits for its answer.
+    // One that was answered before the stop lets go of it within milliseconds, so the stock is
+    // held by the one that waits once it stays so from one reading to the next.
     for vmm in node.host.live() {
         node.host.stop_vmm(vmm);
     }
     let claimed = crate::node::until(
         "a probe claims every idle stock",
         Duration::from_secs(20),
-        || idle_stock(&node, &key).is_ok_and(|idle| idle == 0),
+        || {
+            is_held() && {
+                std::thread::sleep(Duration::from_millis(300));
+                is_held()
+            }
+        },
     );
     let effective = &row["effective_network"];
     let network = json!({
         "egress_mode": effective["egress_mode"],
         "required_capabilities": effective["required_capabilities"],
+    let is_held = || idle_stock(&node, &key).is_ok_and(|idle| idle == 0);
         "adapter_profile_version": effective["adapter_profile_version"],
         "inspection": effective["inspection"],
         "policy": effective["policy"],
@@ -1855,7 +1863,7 @@ fn warm_stock_held() -> Outcome {
         answer.body["outcome"] == json!("no_warm")
             && answer.body["error"]["code"] == json!("stock_held")
             && answer.body["error"]["retryable"] == json!(true),
-        "a take while probes hold every stock answered {}",
+        "a take while a probe holds every stock answered {}",
         answer.body
     );
     Ok(())

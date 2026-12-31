@@ -12,7 +12,7 @@ use super::{TakeRequest, WarmKillOutcome, warm_request};
 use crate::kp::{Point, hook};
 use crate::subsystems::{HookPoint, MountPlane as _, TemplateHooks};
 use crate::testing::{FakeFault, FakeNode, mutation, sandbox, tenant};
-use crate::{EngineError, LifecyclePolicy, SnapshotRequest};
+use crate::{EngineError, LifecyclePolicy, SnapshotRequest, StockClaim};
 
 const KEY: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
 
@@ -443,6 +443,21 @@ fn a_profile_refills_its_stock() {
     assert!(engine.refill_warm().is_empty(), "the profile is full");
     engine.take(take(KEY)).unwrap();
     assert_eq!(engine.refill_warm().len(), 1, "a take is replaced");
+}
+
+#[test]
+fn a_refill_builds_nothing_beside_stock_that_a_probe_asks() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 1, 0)]);
+    let built = engine.refill_warm().remove(0).unwrap();
+    let stock = engine.warm_index();
+    stock.claim(&built, StockClaim::Probe).unwrap();
+    assert!(engine.refill_warm().is_empty(), "the probe gives it back");
+    stock.probed(&built, 1);
+    assert!(engine.refill_warm().is_empty(), "the profile is full");
+    stock.claim(&built, StockClaim::Kill).unwrap();
+    assert_eq!(engine.refill_warm().len(), 1, "what a kill ends is missed");
 }
 
 /// A profile deleted while its refill builds: the deletion finds no stock to end, so the build

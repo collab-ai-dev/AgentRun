@@ -44,7 +44,9 @@ pub struct StockView {
 /// The stock of one tenant and key, as a state report counts it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StockCount {
-    /// Idle stock no offer holds.
+    /// Idle stock no offer holds. One whose guest a probe asks is among them: it is idle again
+    /// within milliseconds, or ends and is missed then. Were it missed now, a refill that comes
+    /// meanwhile would build one more, which nothing ends.
     pub ready: usize,
     /// Idle stock an offer holds.
     pub held: usize,
@@ -547,7 +549,7 @@ impl WarmStock {
         for entry in inner.entries.values() {
             let count = counts.entry((entry.tenant, entry.key.clone())).or_default();
             match (entry.claim, entry.held_for) {
-                (None, None) => count.ready += 1,
+                (None | Some(StockClaim::Probe), None) => count.ready += 1,
                 (None, Some(_)) => count.held += 1,
                 _ => {}
             }
