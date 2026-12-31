@@ -253,6 +253,34 @@ struct ServedRun {
     images: Option<(u64, Vec<usize>, Box<dyn BackingHold>)>,
     /// The closure its backings serve.
     closure: Option<Arc<ServedClosure>>,
+    /// Who reads its disks' device beside its VMM ([`ServedRuns::keep`]).
+    readers: u32,
+    /// Its VMM is gone: the run closes with the last of its readers.
+    left: bool,
+}
+
+/// A run's root backing kept for a reader that outlives its VMM, until this is dropped.
+#[derive(Debug)]
+struct KeptRoot {
+    runs: Arc<ServedRuns>,
+    sandbox: SandboxId,
+    execution: u64,
+}
+
+impl Drop for KeptRoot {
+    fn drop(&mut self) {
+        let closes = {
+            let mut runs = self.runs.runs.lock();
+            let Some(run) = runs.get_mut(&(self.sandbox, self.execution)) else {
+                return;
+            };
+            run.readers = run.readers.saturating_sub(1);
+            run.readers == 0 && run.left
+        };
+        if closes {
+            self.runs.close_run(self.sandbox, self.execution);
+        }
+    }
 }
 
 /// The runs that stand on backings, by sandbox and generation, and the VMM each one runs in.
@@ -262,6 +290,8 @@ pub(crate) struct ServedRuns {
     memory: MemoryOpen,
     runs: Mutex<AHashMap<(SandboxId, u64), ServedRun>>,
     by_backend: Mutex<AHashMap<BackendId, (SandboxId, u64)>>,
+    /// The closes that failed, each by the backing's number: asked again until one is answered.
+    owed: Mutex<AHashMap<(BackingKind, SandboxId, u64), u64>>,
 }
 
 impl ServedRuns {
@@ -271,6 +301,7 @@ impl ServedRuns {
             memory,
             runs: Mutex::new(AHashMap::new()),
             by_backend: Mutex::new(AHashMap::new()),
+            owed: Mutex::new(AHashMap::new()),
         }
     }
 
@@ -660,14 +691,47 @@ impl ServedRuns {
             .insert(backend_id, (sandbox, generation.0));
     }
 
-    /// Closes every backing of the run of `sandbox` at `execution`. The run's holds go first:
-    /// the remote process deletes a device only once every open of it is closed, and a root
-    /// backing's hold is the node's own open of its device.
+    /// Keeps the root backing of the run of `sandbox` at `generation` until the answer is dropped,
+    /// also once its VMM is gone: a publication reads the device a cut's chain stands on for as long
+    /// as its encode runs. None where the run holds no backing.
+    pub(crate) fn keep(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<crate::subsystems::KeptDevice> {
+        let mut runs = self.runs.lock();
+        let run = runs.get_mut(&(sandbox, generation.0))?;
+        run.readers += 1;
+        Some(Box::new(KeptRoot {
+            runs: Arc::clone(self),
+            sandbox,
+            execution: generation.0,
+        }))
+    }
+
+    /// Closes every backing of the run of `sandbox` at `execution`; one whose disks are still read
+    /// ([`Self::keep`]) closes its memory now and the rest with its last reader. The run's holds
+    /// go first: the remote process deletes a device only once every open of it is closed, and a
+    /// root backing's hold is the node's own open of its device.
     pub(crate) fn close_run(&self, sandbox: SandboxId, execution: u64) {
-        let Some(run) = self.runs.lock().remove(&(sandbox, execution)) else {
-            return;
+        let (memory, run) = {
+            let mut runs = self.runs.lock();
+            let Some(run) = runs.get_mut(&(sandbox, execution)) else {
+                return;
+            };
+            let memory = run.memory.take();
+            if run.readers > 0 {
+                run.left = true;
+                tracing::info!(%sandbox, execution, "a run's root backing stays for its readers");
+                (memory, ServedRun::default())
+            } else {
+                (
+                    memory,
+                    runs.remove(&(sandbox, execution)).unwrap_or_default(),
+                )
+            }
         };
-        let memory = run.memory.map(|(backing, _, _)| backing);
+        let memory = memory.map(|(backing, _, _)| backing);
         // One root backing serves an execution: its disks share its device, and a recorder's
         // images have one of their own where it stands on no root device.
         let root = run
@@ -687,9 +751,38 @@ impl ServedRuns {
 
     fn close(&self, kind: BackingKind, sandbox: SandboxId, execution: u64, backing: u64) {
         if let Err(error) = self.backings.close(kind, sandbox, execution, Some(backing)) {
-            // The keeper closes what no execution of the node holds on its next pass.
-            tracing::warn!(%sandbox, execution, ?kind, %error, "a backing was not closed");
+            tracing::warn!(%sandbox, execution, ?kind, %error, "a backing was not closed: the next keeper pass asks again");
+            (self.owed.lock()).insert((kind, sandbox, execution), backing);
         }
+    }
+
+    /// Whether a close failed and is to be asked again.
+    pub(crate) fn owes(&self) -> bool {
+        !self.owed.lock().is_empty()
+    }
+
+    /// Asks again for each close that failed; answers those closed now. A close names its backing's
+    /// number, so a later one of the same run is not touched.
+    pub(crate) fn close_owed(&self) -> Vec<(BackingKind, SandboxId, u64)> {
+        let owed: Vec<_> = (self.owed.lock().iter())
+            .map(|(key, backing)| (*key, *backing))
+            .collect();
+        let mut closed = Vec::new();
+        for (key @ (kind, sandbox, execution), backing) in owed {
+            match self.backings.close(kind, sandbox, execution, Some(backing)) {
+                Ok(()) => {
+                    let mut owed = self.owed.lock();
+                    if owed.get(&key) == Some(&backing) {
+                        owed.remove(&key);
+                    }
+                    closed.push(key);
+                }
+                Err(error) => {
+                    tracing::debug!(%sandbox, execution, ?kind, %error, "a backing is still not closed");
+                }
+            }
+        }
+        closed
     }
 
     /// The VMM `backend_id` exited: its run's backings close.

@@ -11,6 +11,8 @@
 //!   and takes it for its own.
 //! - A capture that is stored for long takes a round: every free extent of every range once,
 //!   however small, in turns of the same budget with a pause between them for the guest's own I/O.
+//! - A template publication with its source's memory hands out the source's disk block for block,
+//!   so its round has [`SWEEP_MOST`], and its answer says whether the guest swept everything.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +29,8 @@ use crate::metrics::{METRICS, PHASES, PhaseLabel};
 
 /// How long a round's turns go on; what they left then stays in the capture.
 const ROUND_MOST: Duration = Duration::from_secs(60);
+/// How long the turns of a round go on whose capture hands the disk itself to others.
+pub(crate) const SWEEP_MOST: Duration = Duration::from_secs(600);
 /// The pause between two turns of a round.
 const ROUND_PAUSE: Duration = Duration::from_millis(50);
 
@@ -102,24 +106,51 @@ pub(crate) fn trim_whole_before_capture<D: Driver + 'static>(
     sandbox: SandboxId,
     operation: OperationId,
 ) {
-    if is_known(core, sandbox, operation) {
-        return;
+    if !is_known(core, sandbox, operation) {
+        sweep(core, sandbox, operation, Instant::now() + ROUND_MOST);
     }
+}
+
+/// The same before a capture whose disk others read block for block, [`SWEEP_MOST`] long and not
+/// past `deadline`. Whether the guest swept every free extent of every range: not where it did not
+/// end in time, where a filesystem of it discards nothing, or where the capture is made already.
+pub(crate) fn sweep_before_capture<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: OperationId,
+    deadline: Instant,
+) -> bool {
+    let until = deadline.min(Instant::now() + SWEEP_MOST);
+    let swept = !is_known(core, sandbox, operation) && sweep(core, sandbox, operation, until);
+    if !swept {
+        METRICS.capture_sweeps_unfinished_total.inc();
+        tracing::warn!(%sandbox, %operation, "a capture whose disk others read may hold blocks of deleted files");
+    }
+    swept
+}
+
+/// The turns of one round until `until`; whether the guest swept every range.
+fn sweep<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: OperationId,
+    until: Instant,
+) -> bool {
     let round = operation.to_string();
-    let until = Instant::now() + ROUND_MOST;
     for turn in 0u32.. {
         let key = format!("{operation}:capture-trim-{turn}");
         // A trim that another capture started leaves the round where it is.
-        let goes_on = match ask(core, sandbox, key, Some(&round)) {
-            Asked::Answered(outcome) => outcome == ReclaimResult::TimedOut,
-            Asked::Joined => true,
-            Asked::Unanswered => false,
-        };
-        if !goes_on || Instant::now() >= until {
-            return;
+        match ask(core, sandbox, key, Some(&round)) {
+            Asked::Answered(ReclaimResult::Ran) => return true,
+            Asked::Answered(ReclaimResult::TimedOut) | Asked::Joined => {}
+            Asked::Answered(_) | Asked::Unanswered => return false,
+        }
+        if Instant::now() >= until {
+            return false;
         }
         std::thread::sleep(ROUND_PAUSE);
     }
+    false
 }
 
 /// Whether the node has `operation` already: its capture is made, or was refused.

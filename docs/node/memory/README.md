@@ -140,6 +140,9 @@ device, and over a device. The planner offers both, mapped first:
 | Any other with a chain of its own | The chain's flat memory image, where the node holds one | The device of the whole chain |
 | Any other | Its own image, or its base and its hold's chain | Not offered |
 
+A part whose generations hold no page of data (the guest wrote zeros only, or gave memory back) has no device to present: such a
+chain is restored over the device of the whole chain.
+
 A restore of remote memory takes the **memory device**, the one remote memory backend. A restore the
 device cannot take (not qualified, a guest past the mapping bound) is refused `infeasible`, to be
 placed on another node. While the remote process is not serving, or the host's ublk devices are nearly

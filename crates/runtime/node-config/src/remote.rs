@@ -665,8 +665,9 @@ impl RemoteReadSettings {
             1,
             100,
         );
-        if !(self.hedge.quantile > 0.0 && self.hedge.quantile < 1.0) {
-            check.fail("remote_read.hedge.quantile", "in (0, 1)");
+        // Below the median more than every second request would be sent twice.
+        if !(self.hedge.quantile >= 0.5 && self.hedge.quantile < 1.0) {
+            check.fail("remote_read.hedge.quantile", "in [0.5, 1)");
         }
     }
 }

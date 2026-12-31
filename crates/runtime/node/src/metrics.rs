@@ -511,6 +511,8 @@ pub enum HandoffUnstopped {
     TargetFailed,
     /// The source could not take or keep what the stop needs.
     SourceFailed,
+    /// The guest's `before_checkpoint` hook aborted, after the rounds.
+    HookAborted,
 }
 
 /// How a publication sends the registered image that a disk stands on.
@@ -1020,6 +1022,9 @@ pub struct EngineMetrics {
     pub toolkit_fetched_bytes_total: Counter,
     /// The bytes captures' trims had their guests discard.
     pub capture_trim_bytes_total: Counter,
+    /// Captures whose disk others read block for block, before which the guest did not sweep every
+    /// free extent.
+    pub capture_sweeps_unfinished_total: Counter,
     /// Captures' trims the guest did not run to their end (out of budget, unsupported, failed).
     pub capture_trims_unfinished_total: Counter,
     /// Captures' trims the guest did not answer.

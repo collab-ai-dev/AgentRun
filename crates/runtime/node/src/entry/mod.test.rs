@@ -54,3 +54,21 @@ fn every_state_accepts_exactly_its_commands() {
         }
     }
 }
+
+/// The backings of a row's own execution stay in each state in which its VM may run: closing them
+/// would stop the device of a living guest.
+#[test]
+fn only_a_row_without_a_vm_leaves_its_backings_over() {
+    let without: Vec<_> = (NodeState::ALL.iter().copied())
+        .filter(|state| !may_have_vm(*state))
+        .collect();
+    assert_eq!(
+        without,
+        [
+            NodeState::Archiving,
+            NodeState::Killing,
+            NodeState::Quarantined,
+            NodeState::Ended,
+        ]
+    );
+}

@@ -11,8 +11,9 @@ use agentrun_identity::{CopyId, ObjectDigest};
 
 use super::{
     HeldAt, LayerCopies, assembly_text, decoded_assembly, decoded_image, entry_path, layer_copies,
-    record, tell, template_base, told,
+    record, shared_base, tell, tell_base, template_base, told,
 };
+use agentrun_publication::ChainBase;
 
 /// A document of one layer named `layer`, produced by `producer`.
 fn document(layer: &[u8], producer: &str) -> Vec<u8> {
@@ -232,4 +233,49 @@ fn the_image_of_the_most_layers_a_chain_begins_with_is_its_base() {
     let mut grown = chain.clone();
     grown.virtual_size *= 2;
     assert_eq!(template_base(dir.path(), &grown), None);
+}
+
+/// A longer chain says what its template's layers are, not what else the template's document says:
+/// that one takes its place once the node is told it.
+#[test]
+fn a_template_known_from_a_longer_chain_makes_way_for_its_own_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = document(b"template", "agentrun 1");
+    let own = DiskChainDocument::decode(&template).unwrap();
+    let mut chain = own.document().clone();
+    let mut above = chain.lowers[0].clone();
+    above.name = ObjectName::Content(ObjectDigest::of_bytes(b"what a guest wrote"));
+    chain.bootstrap.push(BootstrapExtent {
+        object: above.name,
+        ..chain.bootstrap[0].clone()
+    });
+    chain.lowers.push(above);
+    chain.producer = "agentrun 2".to_owned();
+    let base = ChainBase::of(&chain, 1).unwrap();
+    assert_eq!(base.image.as_bytes(), own.assembly_digest().as_bytes());
+    assert_eq!(shared_base(dir.path(), &chain), None);
+
+    let copies: BTreeMap<String, String> = (chain.lowers.iter())
+        .map(|layer| (layer.name.to_string(), CopyId::new_v7().to_string()))
+        .collect();
+    let held = HeldAt {
+        origin: "o1",
+        copies: &copies,
+    };
+    tell_base(dir.path(), &chain, &base, held);
+    let known = told(dir.path(), base.image.as_bytes()).unwrap();
+    assert_eq!(known.document().lowers, chain.lowers[..1]);
+    assert_eq!(known.document().bootstrap.len(), 1);
+    assert_eq!(shared_base(dir.path(), &chain), Some(base));
+    let whole = ChainBase::of(&chain, 2).unwrap();
+    record(dir.path(), chain.clone().freeze().unwrap().bytes()).unwrap();
+    assert_ne!(shared_base(dir.path(), &chain), Some(whole));
+
+    // Its own document replaces that one, and no longer chain replaces it.
+    tell(dir.path(), &template, held).unwrap();
+    let text = || fs::read(entry_path(dir.path(), base.image.as_bytes())).unwrap();
+    assert_eq!(text(), template);
+    tell_base(dir.path(), &chain, &base, held);
+    record(dir.path(), &document(b"template", "agentrun 3")).unwrap();
+    assert_eq!(text(), template);
 }

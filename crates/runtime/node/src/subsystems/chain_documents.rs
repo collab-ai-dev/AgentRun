@@ -22,10 +22,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agentrun_artifact_format::{DiskChainDocument, Frozen};
+use agentrun_artifact_format::{BootstrapExtent, DiskChainDocument, Frozen};
 use agentrun_chains::names::temporary_name;
 use agentrun_identity::{CopyId, ObjectDigest};
-use agentrun_publication::GrantedCopy;
+use agentrun_publication::{ChainBase, GrantedCopy};
 
 use crate::error::{EngineError, Result};
 
@@ -123,13 +123,75 @@ pub(crate) fn record(data_dir: &Path, bytes: &[u8]) -> Result<[u8; 32]> {
     record_document(data_dir, bytes).map(|(assembly, _)| assembly)
 }
 
+/// The producer that a document names which the node derived from a longer chain's.
+const DERIVED: &str = "agentrun: the lowest layers of a chain";
+
+/// Tells the node the chain that the lowest layers of `document` are, which the checkpoint's root
+/// names as `base`, and the copies that `held` names of them: a capture of its guest references
+/// them, and its root names them again. The template's own document is not known from it. Where the
+/// node was told a chain of that assembly its document stays, and one that it is told later takes
+/// the place of this one. A failure is a warning only, as in [`tell_or_warn`].
+pub fn tell_base(
+    data_dir: &Path,
+    document: &DiskChainDocument,
+    base: &ChainBase,
+    held: HeldAt<'_>,
+) {
+    let recorded = (|| -> Result<()> {
+        let assembly = *base.image.as_bytes();
+        let path = entry_path(data_dir, &assembly);
+        let mut lowest = document.clone();
+        lowest
+            .lowers
+            .truncate(usize::try_from(base.layers).unwrap_or(usize::MAX));
+        if fs::symlink_metadata(&path).is_err() {
+            let of_these = |extent: &BootstrapExtent| {
+                (lowest.lowers.iter()).any(|layer| layer.name == extent.object)
+            };
+            lowest.bootstrap = (document.bootstrap.iter())
+                .filter(|extent| of_these(extent))
+                .cloned()
+                .collect();
+            lowest.prefetch = Vec::new();
+            lowest.producer = DERIVED.to_owned();
+            let derived = lowest.clone().freeze().map_err(|error| {
+                EngineError::invalid(format!("the lowest layers are no chain: {error}"))
+            })?;
+            place(data_dir, &path, derived.bytes())?;
+        }
+        record_copies(data_dir, &assembly, &lowest, held)
+    })();
+    if let Err(error) = recorded {
+        tracing::warn!(base = %base.image, %error, "the chain of a checkpoint's template is not recorded");
+    }
+}
+
+/// The lowest layers of `document` that other chains stand on too: the fewest of them that are a
+/// chain the node was told an origin's copies of, which it is told of templates alone.
+pub fn shared_base(data_dir: &Path, document: &DiskChainDocument) -> Option<ChainBase> {
+    (1..=document.lowers.len()).find_map(|layers| {
+        let base = ChainBase::of(document, layers)?;
+        copies_path(data_dir, base.image.as_bytes())
+            .is_file()
+            .then_some(base)
+    })
+}
+
+/// Whether the map holds at `path` a document that the node derived from a longer chain's.
+fn is_derived(path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| DiskChainDocument::decode(&bytes).ok())
+        .is_some_and(|document| document.producer == DERIVED)
+}
+
 fn record_document(data_dir: &Path, bytes: &[u8]) -> Result<([u8; 32], Frozen<DiskChainDocument>)> {
     let document = DiskChainDocument::decode(bytes).map_err(|error| {
         EngineError::invalid(format!("a chain document does not decode: {error}"))
     })?;
     let assembly = *document.assembly_digest().as_bytes();
     let path = entry_path(data_dir, &assembly);
-    if fs::symlink_metadata(&path).is_err() {
+    if fs::symlink_metadata(&path).is_err() || is_derived(&path) {
         place(data_dir, &path, document.bytes())?;
     }
     Ok((assembly, document))

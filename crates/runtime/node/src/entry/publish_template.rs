@@ -36,7 +36,7 @@ use agentrun_artifact_format::{DiskChainDocument, Manifest, RootRole};
 use agentrun_chains::{DataDirectory, DiskChain, Pin};
 use agentrun_cow::delta::ParentKind;
 use agentrun_error::{BoxError, Disposition};
-use agentrun_identity::{ArtifactId, CopyId, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, CopyId, ExecutionGeneration, OperationId, SandboxId};
 use agentrun_image_builder::{
     ContentStore, EncodeOptions, EncodedImage, ImageRole, NextLayer, NextVersion,
     ObjectCompression, Recipe, RemoteImage,
@@ -214,6 +214,8 @@ struct PinnedCut {
     /// The chain of the served device the encode reads, which may outlive the sandbox it was cut
     /// from.
     reading: Option<OriginRead>,
+    /// That device, kept so long too.
+    device: Option<crate::subsystems::KeptDevice>,
 }
 
 impl Drop for PinnedCut {
@@ -608,6 +610,7 @@ impl<D: Driver + 'static> Engine<D> {
             ),
             virtual_size: source.virtual_size,
             startup: None,
+            source_disk_swept: None,
         })
     }
 
@@ -655,7 +658,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let cut = switched.cut?;
         index_cut(core, sandbox, operation);
-        self.pin_cut(&lock, operation, &cut, source)
+        self.pin_cut(&lock, (sandbox, generation), operation, &cut, source)
     }
 
     /// Links the cut's chain and its base under a pin, and the encode's plan over them. The
@@ -664,6 +667,7 @@ impl<D: Driver + 'static> Engine<D> {
     fn pin_cut(
         &self,
         _held: &SandboxGuard,
+        (sandbox, generation): (SandboxId, ExecutionGeneration),
         operation: OperationId,
         cut: &RootCut,
         source: &SourceRoot,
@@ -696,6 +700,7 @@ impl<D: Driver + 'static> Engine<D> {
             size: 0,
             pin: Some(pin),
             reading: None,
+            device: None,
         };
         let chain = DiskChain::from_head(dir, &head).context(ChainSnafu {
             what: "walk the cut's chain",
@@ -748,6 +753,8 @@ impl<D: Driver + 'static> Engine<D> {
                 let layers = chain.iter().flat_map(|chain| &chain.lowers);
                 let objects = layers.map(|layer| ObjectRead::of_key(&layer.name.to_string()));
                 pinned.reading = Some(core.reads.admit(objects.collect())?);
+                // The sandbox may end while the encode reads.
+                pinned.device = core.assembly.keep_device(sandbox, generation);
                 pin.keep_device(dir, &base).context(ChainSnafu {
                     what: "keep the cut's served device",
                 })?

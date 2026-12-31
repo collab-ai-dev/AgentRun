@@ -22,12 +22,14 @@ use agentrun_domain::{BootShape, Size};
 use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, SandboxId, TenantId};
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_node_channel::records::backing::Grant;
+use agentrun_publication::ChainBase;
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::ObjectRead;
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
 use crate::entry::create::load_checkpoint;
+use crate::entry::decoded;
 use crate::entry::disk_settle::{ClosureWait, whole_in};
 use crate::entry::round_disk;
 use crate::entry::{CreateOutcome, CreateRequest, RootSet, StartOptions, StartSource};
@@ -316,9 +318,9 @@ pub struct RemoteDisk {
     pub drive: u32,
     /// The chain document's bytes, as the publication root carries them.
     pub document: Vec<u8>,
-    /// The flat image the chain's lowest layers assemble to: how many layers it stands for, and
-    /// the image's object; none where the chain has no base of the disk's size.
-    pub base: Option<(usize, RemoteFile)>,
+    /// The chain's lowest layers that its template shares with other chains, as the root names
+    /// them; none where it names none.
+    pub base: Option<ChainBase>,
 }
 
 /// The origin's key of the object `name`: the copy the root grants it, else its name.
@@ -571,10 +573,9 @@ impl<D: Driver + 'static> Engine<D> {
         // Everything the start may read, on record until its closure's row is: a copy an enforced
         // condemnation took is never read (the start asks again and is handed the artifact's
         // current copies), and one the start reads is claimed by the node's answer.
-        let bases = disks.iter().filter_map(|disk| disk.base.as_ref());
-        let files = remote.files.iter().chain(bases.map(|(_, image)| image));
-        let mut objects: Vec<ObjectRead> =
-            files.map(|file| ObjectRead::of_key(&file.digest)).collect();
+        let mut objects: Vec<ObjectRead> = (remote.files.iter())
+            .map(|file| ObjectRead::of_key(&file.digest))
+            .collect();
         if let Some(served) = &remote.served {
             objects.extend(ObjectRead::of_closure(served));
         }
@@ -760,17 +761,13 @@ impl<D: Driver + 'static> Engine<D> {
                 ));
             }
         }
-        let grants = remote
-            .served
-            .as_ref()
-            .map_or(&[][..], |served| served.grants.as_slice());
         for (disk, document) in laid_disks {
             let laid = still_wanted().and_then(|()| {
                 self.lay_out_remote_disk(
                     &directory,
                     disk,
                     document,
-                    grants,
+                    remote.served.as_ref(),
                     u64::try_from(deadline_ms).unwrap_or(0),
                     reader,
                 )
@@ -825,6 +822,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
         kp::kp_rr1(&operation);
+        let grants = remote.served.as_ref().map(|served| &served.grants[..]);
+        self.tell_bases(disks, grants.unwrap_or_default());
         if let Some((manifest, objects)) = &remote.holds {
             core.held.learn(*manifest, objects.iter().copied(), None);
             crate::entry::held::keep_entry(
@@ -949,6 +948,7 @@ impl<D: Driver + 'static> Engine<D> {
                 digest: granted_key(&served.grants, object.name),
                 size: object.size,
                 name,
+                source: served.holder_source(),
             });
         }
         prepare_staging(&fetched)?;
@@ -972,7 +972,8 @@ impl<D: Driver + 'static> Engine<D> {
             }
             let job = FlattenJob {
                 version: agentrun_node_channel::records::RecordVersion::CURRENT,
-                key: format!("closure-{}", chain.document),
+                // Two starts of one closure write two files.
+                key: format!("closure-{}", agentrun_identity::OperationId::new_create()),
                 manifest: chain.manifest.clone(),
                 source: served.source.clone(),
                 tenant_id: reader,
@@ -983,7 +984,14 @@ impl<D: Driver + 'static> Engine<D> {
                 keep_writable: false,
                 into: None,
             };
+            // A flatten takes a free name: whatever the closure's files left under this one is not
+            // the chain's memory.
+            let _ = std::fs::remove_file(&job.output);
             let outcome = core.remote.flatten(&job).map_err(|error| {
+                // It may go on writing where its caller removes the files.
+                if let Err(refused) = core.remote.cancel_flatten(&job.key) {
+                    tracing::warn!(key = %job.key, %refused, "a decode that gave no answer may still run");
+                }
                 Core::<D>::subsystem("remote process", "decode a memory chain", error)
             })?;
             match outcome.end {
@@ -1008,17 +1016,46 @@ impl<D: Driver + 'static> Engine<D> {
         laid
     }
 
+    /// Tells the node the template under each of `disks`, whose layers have the copies `grants`.
+    fn tell_bases(&self, disks: &[RemoteDisk], grants: &[Grant]) {
+        let settings = &self.core.settings;
+        let Some(origin) = settings.durable_origin.as_deref() else {
+            return;
+        };
+        let copies = (grants.iter())
+            .map(|grant| (grant.blob.clone(), grant.copy.to_string()))
+            .collect();
+        for disk in disks {
+            let (Some(base), Ok(document)) =
+                (&disk.base, DiskChainDocument::decode(&disk.document))
+            else {
+                continue;
+            };
+            if !base.is_under(&document) {
+                tracing::warn!(drive = disk.drive, base = %base.image, "a root names layers that its disk's chain does not begin with: they are not used");
+                continue;
+            }
+            let held = chain_documents::HeldAt {
+                origin,
+                copies: &copies,
+            };
+            chain_documents::tell_base(&settings.data_dir, &document, base, held);
+        }
+    }
+
     /// Lays out one chained disk of a placed closure: its layers from the publication store or
-    /// the origin, its base image from the decoded store or the origin.
+    /// the origin, over the image of its template. One that the decoded store does not hold and the
+    /// root names is decoded there first, once for every checkpoint over it.
     fn lay_out_remote_disk(
         &self,
         directory: &Path,
         disk: &RemoteDisk,
         document: DiskChainDocument,
-        grants: &[Grant],
+        served: Option<&ServedClosure>,
         deadline_unix_ms: u64,
         reader: TenantId,
     ) -> Result<()> {
+        let grants = served.map_or(&[][..], |served| served.grants.as_slice());
         let core = &self.core;
         let data = &core.settings.data_dir;
         let fetched = directory.with_file_name(format!(
@@ -1031,95 +1068,72 @@ impl<D: Driver + 'static> Engine<D> {
         ));
         prepare_staging(&fetched)?;
         let laid = (|| -> Result<()> {
-            // A chain over a template that this node holds decoded stands on that image: the
-            // template's layers are not read again, and its pages are shared.
-            let template = match &disk.base {
-                Some(_) => None,
-                None => chain_documents::template_base(data, &document),
-            };
-            // No layer beneath the image is read, whether the node holds the image or fetches it. An
-            // image of another size than the disk is no base: every layer is laid out.
-            let below = match (&disk.base, &template) {
-                (Some((count, image)), _) if image.size == document.virtual_size => *count,
-                (Some(_), _) => 0,
-                (None, template) => template.as_ref().map_or(0, |(_, count)| *count),
-            };
             let stores = core.chain_object_dirs();
-            let mut layers = Vec::with_capacity(document.lowers.len());
-            let mut wanted = Vec::new();
-            for (index, layer) in document.lowers.iter().enumerate() {
-                let name = layer.name.to_string();
-                let path = fetched.join(format!("layer-{index}"));
-                // Linked, so that the disk guard may take the store's own name meanwhile.
-                let held = index < below
-                    || whole_in(&stores, &name, layer.encoded_size).is_some_and(|object| {
+            // The files of the layers in `range`, each a link to what a store holds or fetched.
+            let bring = |range: std::ops::Range<usize>| -> Result<Vec<PathBuf>> {
+                let mut layers = Vec::with_capacity(range.len());
+                let mut wanted = Vec::new();
+                let first = range.start;
+                for (at, layer) in (document.lowers.iter().enumerate())
+                    .take(range.end)
+                    .skip(first)
+                {
+                    let name = layer.name.to_string();
+                    let path = fetched.join(format!("layer-{at}"));
+                    // Linked, so that the disk guard may take the store's own name meanwhile.
+                    let held = whole_in(&stores, &name, layer.encoded_size).is_some_and(|object| {
                         agentrun_chains::link_or_copy(&object, &path).is_ok()
                     });
-                if !held {
-                    wanted.push(RemoteFile {
-                        digest: granted_key(grants, layer.name),
-                        size: layer.encoded_size,
-                        name: format!("layer-{index}"),
-                    });
-                }
-                layers.push(path);
-            }
-            let base = match &disk.base {
-                Some((count, image)) => {
-                    let path = decoded_image(data, &image.digest);
-                    crate::entry::image_uses::uses(&path);
-                    let held = std::fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size);
                     if !held {
                         wanted.push(RemoteFile {
-                            digest: image.digest.clone(),
-                            size: image.size,
-                            name: "image".to_owned(),
+                            digest: granted_key(grants, layer.name),
+                            size: layer.encoded_size,
+                            name: format!("layer-{at}"),
+                            source: served.and_then(ServedClosure::holder_source),
                         });
                     }
-                    Some((*count, path, held))
+                    layers.push(path);
                 }
-                None => template.map(|(path, count)| (count, path, true)),
-            };
-            if !wanted.is_empty() {
-                core.remote
-                    .fetch(
-                        &wanted,
-                        &fetched,
-                        deadline_unix_ms,
-                        Some(reader),
-                        &FetchPurpose::start_waits(),
-                    )
-                    .map_err(|error| {
-                        Core::<D>::subsystem(
-                            "remote process",
-                            "fetch a disk chain's objects",
-                            error,
+                if !wanted.is_empty() {
+                    core.remote
+                        .fetch(
+                            &wanted,
+                            &fetched,
+                            deadline_unix_ms,
+                            Some(reader),
+                            &FetchPurpose::start_waits(),
                         )
-                    })?;
-            }
-            let base = match base {
-                Some((count, path, held)) => {
-                    if !held {
-                        let decoded = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                        std::fs::create_dir_all(&decoded).map_err(|error| EngineError::Io {
-                            what: "create the decoded store",
-                            path: decoded.clone(),
-                            error,
-                            location: snafu::location!(),
-                        })?;
-                        std::fs::rename(fetched.join("image"), &path).map_err(|error| {
-                            EngineError::Io {
-                                what: "place a fetched image",
-                                path: path.clone(),
+                        .map_err(|error| {
+                            Core::<D>::subsystem(
+                                "remote process",
+                                "fetch a disk chain's objects",
                                 error,
-                                location: snafu::location!(),
-                            }
+                            )
                         })?;
-                    }
-                    Some((path, count))
                 }
-                None => None,
+                Ok(layers)
             };
+            // A chain over a template that this node holds decoded stands on that image: the
+            // template's layers are not read again, and its pages are shared.
+            let named = disk.base.filter(|base| base.is_under(&document));
+            let base = match (chain_documents::template_base(data, &document), named) {
+                (Some(held), _) => Some(held),
+                (None, Some(named)) => {
+                    let left = deadline_unix_ms
+                        .saturating_sub(u64::try_from(core.now_ms()).unwrap_or(u64::MAX));
+                    let until = Instant::now() + Duration::from_millis(left);
+                    let count = usize::try_from(named.layers).unwrap_or(usize::MAX);
+                    let below = || bring(0..count);
+                    Some(decoded::hold_base(data, &document, &named, until, below)?)
+                }
+                (None, None) => None,
+            };
+            let below = base.as_ref().map_or(0, |(_, count)| *count);
+            // No layer beneath the image is read.
+            let mut layers: Vec<PathBuf> = (0..below)
+                .map(|at| fetched.join(format!("layer-{at}")))
+                .collect();
+            layers.extend(bring(below..document.lowers.len())?);
             core.assembly
                 .lay_out_published(
                     directory,

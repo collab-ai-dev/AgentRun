@@ -85,14 +85,17 @@ A crash then leaves a record that recovery finishes or fails ([node/restart-and-
 reservation before it is planned and admitted. A refusal before admission leaves nothing to
 unwind.
 
-3. **One lock per sandbox.** Every mutation takes the sandbox's one exclusive lock. Its access (`mutate`, `kill` or `recovery`) only decides
-what the recovery gate refuses: `recovery` always passes, `kill` passes once the node holds the VM, and `mutate` is also refused while a kill is
+3. **One lock per sandbox.** Every mutation takes the sandbox's one exclusive lock. Its access (`mutate`, `beside`, `kill` or `recovery`) decides
+what the recovery gate refuses: `recovery` always passes, `kill` passes once the node holds the VM, and `mutate` and `beside` are also refused while a kill is
 unrecorded. A kill cancels a running create or restore before it takes the lock; it **waits** for a pause or a capture, which hold the lock
 across the VMM's checkpoint and release it after the seal (so a kill may land between the seal and the commit, which then finds the row gone).
 It waits for none of what such an operation itself waits for before its guest stops, which can take from seconds to 600 s: the guest's
 hook, and of a move the fetch of the chains it lies over, the encode of each round and the target's fetch of it. A kill cuts these waits
 short, the operation ends with its guest running, and the kill goes on. The exit of the VMM cuts a move's waits short in the same way,
-so the run ends at once and not after the rounds. A patch of the sandbox and the owner's other verbs do wait.
+so the run ends at once and not after the rounds. The owner's other verbs wait, with one exception: a move **lends** its lock
+while its rounds run, and a touch, a patch and an update of the network policy (`beside`), which change the row alone and never the
+VM, run then, one at a time. The move takes the lock back whole after the rounds and reads the row again, so what they changed is in
+the row of the stop.
 
 4. **RAII guards.** A reservation, an admitted row, a launch plan, a network slot, a pager and a
 worker are each a guard. A guard that drops gives back what it holds. A start keeps them only

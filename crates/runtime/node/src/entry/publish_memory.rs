@@ -90,6 +90,7 @@ pub(super) fn version_of_source<D: Driver + 'static>(
         ),
         virtual_size: version.virtual_size(),
         startup: None,
+        source_disk_swept: None,
     })
 }
 

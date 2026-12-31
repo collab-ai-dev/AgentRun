@@ -400,8 +400,8 @@ pub(crate) fn source_resumed<D: Driver + 'static>(
     }
 }
 
-/// A pause that ends before anything of its guest is closed: the guest runs on and its application
-/// is told, and the operation ends with `record`, not applied.
+/// A pause that ends before anything of its guest is closed: the guest runs on, its application is
+/// told where its hook was asked (`hooked`), and the operation ends with `record`, not applied.
 fn never_stopped<D: Driver + 'static>(
     core: &Core<D>,
     entry: &Arc<SandboxEntry>,
@@ -409,6 +409,7 @@ fn never_stopped<D: Driver + 'static>(
     live: LiveVm<D::Vm>,
     target: &GuestTarget,
     record: &ErrorRecord,
+    hooked: bool,
 ) -> Result<()> {
     let sandbox = entry.sandbox_id;
     core.file(sandbox, live);
@@ -428,7 +429,9 @@ fn never_stopped<D: Driver + 'static>(
         &[record],
         None,
     )?;
-    source_resumed(core, entry, target, run.id());
+    if hooked {
+        source_resumed(core, entry, target, run.id());
+    }
     Ok(())
 }
 
@@ -550,6 +553,22 @@ fn reserve_room<'a, D: Driver + 'static>(
     }
 }
 
+/// The rounds of the move `run` over the VM `live`.
+fn rounds_of_a_move<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    entry: &Arc<SandboxEntry>,
+    run: &PauseRun,
+    live: &LiveVm<D::Vm>,
+) -> crate::entry::rounds::RoundsOutcome {
+    let sandbox = entry.sandbox_id;
+    // Before the first round, which sends the disks' files as they are then.
+    let made = core.assembly.make_room_for_a_move(sandbox, live.generation);
+    if let Err(error) = made {
+        tracing::warn!(%sandbox, %error, "a guest's disk chains keep their depth for its move");
+    }
+    crate::entry::rounds::run_rounds(core, entry, run, live)
+}
+
 /// Steps 8 to 14 of a pause of a row that is `running` (or `pausing`, where recovery runs the
 /// pause again), under the caller's lock. Answers the paused row.
 pub(crate) fn run_pause<D: Driver + 'static>(
@@ -559,62 +578,47 @@ pub(crate) fn run_pause<D: Driver + 'static>(
 ) -> Result<Arc<SandboxEntry>> {
     let sandbox = entry.sandbox_id;
     let operation = run.id();
-    let Some(live) = core.live.take(&sandbox) else {
-        return Err(EngineError::recovering(format!(
-            "sandbox {sandbox}: the node does not hold its VM"
-        )));
+    let unheld =
+        || EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"));
+    let moves = run.handoff.as_ref().is_some_and(|handoff| handoff.running);
+    if moves {
+        crate::entry::capture_mounts::flush_ahead(core, sandbox);
+    }
+
+    // A running handoff's rounds, with the row still `running` and the application at work. They
+    // last for seconds to minutes: the VM stays filed, so its guest is measured and probed, and
+    // the lock is lent, so its deadline, its labels and its network policy may change. The row is
+    // read again after them.
+    let rounds = match moves {
+        true => {
+            let _lent = core.locks.lend(sandbox);
+            core.live
+                .with(&sandbox, |live| rounds_of_a_move(core, entry, run, live))
+                .ok_or_else(unheld)?
+        }
+        false => crate::entry::rounds::RoundsOutcome::None,
     };
+    let read_again = match moves {
+        true => Some(crate::entry::live_row(core, sandbox)?),
+        false => None,
+    };
+    let entry = read_again.as_ref().unwrap_or(entry);
+    let live = core.live.take(&sandbox).ok_or_else(unheld)?;
     let Some(target) = core.target(entry, live.backend_id, live.generation) else {
         core.file(sandbox, live);
         return Err(EngineError::invalid("a running row names no execution"));
     };
-    let bound = hook_bound(core, run.hook_timeout_ms, run.own);
-    if let Err(HookAbort {
-        reason,
-        disks_alone_at_expiry,
-    }) = before_checkpoint(core, entry, &target, operation, bound)
-    {
-        let record = ErrorRecord::new(
-            InternalCode::Conflict,
-            format!("the guest's before_checkpoint hook aborted: {reason}"),
-            false,
-        );
-        never_stopped(core, entry, run, live, &target, &record)?;
-        return Err(EngineError::HookAborted {
-            sandbox,
-            reason,
-            disks_alone_at_expiry,
-            location: snafu::location!(),
-        });
-    }
-
-    if run.leaves_node() {
-        crate::entry::capture_mounts::flush_ahead(core, sandbox);
-    }
-
-    // A running handoff's rounds, with the row still `running`.
-    let rounds = if run.handoff.as_ref().is_some_and(|handoff| handoff.running) {
-        // Before the first round, which sends the disks' files as they are then.
-        if let Err(error) = core
-            .assembly
-            .make_room_for_a_move(entry.sandbox_id, live.generation)
-        {
-            tracing::warn!(%sandbox, %error, "a guest's disk chains keep their depth for its move");
-        }
-        crate::entry::rounds::run_rounds(core, entry, run, &live)
-    } else {
-        crate::entry::rounds::RoundsOutcome::None
-    };
     if let Some((reason, failure)) = rounds.unstopped() {
         let record = ErrorRecord::new(InternalCode::Conflict, reason.clone(), false);
-        never_stopped(core, entry, run, live, &target, &record)?;
+        never_stopped(core, entry, run, live, &target, &record, false)?;
         crate::entry::handoff::tell_rounds_failure(core, entry, run, failure);
         return NotCapturableSnafu { sandbox, reason }.fail();
     }
     let after_rounds = matches!(rounds, crate::entry::rounds::RoundsOutcome::Taken { .. });
 
     // The room for all that the pause writes, held while its guest still runs: a disk that fills
-    // under a stopped guest costs it a stop for nothing.
+    // under a stopped guest costs it a stop for nothing. It comes before the hook, for a full
+    // disk would have the application prepare for nothing.
     let mut room = match reserve_room(core, entry, run, live.generation) {
         Ok(room) => room,
         Err(error) => {
@@ -628,7 +632,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
                 error
             } else {
                 let record = ErrorRecord::of(&error);
-                never_stopped(core, entry, run, live, &target, &record)?;
+                never_stopped(core, entry, run, live, &target, &record, false)?;
                 error
             };
             crate::entry::handoff::tell_rounds_failure(
@@ -640,6 +644,34 @@ pub(crate) fn run_pause<D: Driver + 'static>(
             return Err(error);
         }
     };
+
+    // From here on the application is quiet, so nothing that takes long comes after its hook.
+    let bound = hook_bound(core, run.hook_timeout_ms, run.own);
+    if let Err(HookAbort {
+        reason,
+        disks_alone_at_expiry,
+    }) = before_checkpoint(core, entry, &target, operation, bound)
+    {
+        if after_rounds {
+            crate::entry::rounds::stop_does_not_come(core, run, &live);
+        }
+        let record = ErrorRecord::new(
+            InternalCode::Conflict,
+            format!("the guest's before_checkpoint hook aborted: {reason}"),
+            false,
+        );
+        never_stopped(core, entry, run, live, &target, &record, true)?;
+        crate::entry::handoff::tell_rounds_failure(core, entry, run, HandoffUnstopped::HookAborted);
+        return Err(EngineError::HookAborted {
+            sandbox,
+            reason,
+            disks_alone_at_expiry,
+            location: snafu::location!(),
+        });
+    }
+    if run.leaves_node() && !moves {
+        crate::entry::capture_mounts::flush_ahead(core, sandbox);
+    }
 
     // Step 9: `pausing`, the operation checkpointing. A pause of the disks alone records the
     // guest's environment in the boot record its cold boot applies.

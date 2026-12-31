@@ -356,26 +356,14 @@ impl PartStore {
         })
     }
 
-    /// Removes whatever the staging directories hold: a build a previous life left unfinished.
-    /// Answers how many names went.
-    pub fn clear_staging(&self) -> usize {
-        let entries = self
-            .roots
-            .iter()
+    /// Whatever the staging directories hold: at the first pass of a life, what the one before it
+    /// left unfinished.
+    pub fn left_staged(&self) -> Vec<PathBuf> {
+        (self.roots.iter())
             .filter_map(|root| fs::read_dir(root.join(STAGING_DIR)).ok())
-            .flatten();
-        let mut cleared = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let gone = match entry.file_type() {
-                Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
-                _ => fs::remove_file(&path),
-            };
-            if gone.is_ok() {
-                cleared += 1;
-            }
-        }
-        cleared
+            .flat_map(|entries| entries.flatten())
+            .map(|entry| entry.path())
+            .collect()
     }
 
     /// Removes idle parts on the filesystem `device` until `need` bytes went or none is left:

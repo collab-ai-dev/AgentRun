@@ -19031,6 +19031,9 @@ fn check_node_template_published(v: &Value, at: &At<'_>) -> R {
             "startup" => {
                 check_sealed_artifact_descriptor(x1037, at1038)?;
             }
+            "source_disk_swept" => {
+                refuse(!(x1037.is_boolean()), at1038, "not boolean")?;
+            }
             _ => {
                 return at1038.fail("unknown field");
             }

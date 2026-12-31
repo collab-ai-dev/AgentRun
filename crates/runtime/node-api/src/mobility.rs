@@ -408,7 +408,7 @@ fn prefetch_of(
     let rootfs_chain = request.rootfs_chain.as_deref().map(chain).transpose()?;
     let rootfs_base = (request.rootfs_base.as_ref())
         .map(|base| {
-            Ok::<_, NodeApiError>(agentrun_node::RoundBase {
+            Ok::<_, NodeApiError>(agentrun_node::ChainBase {
                 layers: base.layers,
                 image: agentrun_identity::ObjectDigest::from_bytes(*chain(&base.image)?.as_bytes()),
                 size: base.image_size,

@@ -93,15 +93,14 @@ fn eviction_takes_idle_parts_the_least_recently_modified_first_and_never_a_held_
 }
 
 #[test]
-fn a_part_gone_is_not_leased_and_staging_is_cleared() {
+fn a_part_gone_is_not_leased_and_what_is_staged_is_listed() {
     let (_dir, store) = store();
     let part = install(&store, "a", 4096);
     fs::remove_file(&part.path).unwrap();
     assert!(store.lease(&part).is_none());
     fs::write(PartStore::stage_in(&store.roots()[0]), b"left").unwrap();
     fs::write(PartStore::stage_in(&store.roots()[0]), b"left").unwrap();
-    assert_eq!(store.clear_staging(), 2);
-    assert_eq!(store.clear_staging(), 0);
+    assert_eq!(store.left_staged().len(), 2);
 }
 
 #[test]
@@ -126,7 +125,7 @@ fn a_store_of_several_shards_keeps_each_part_where_it_was_filled() {
     // A build left unfinished in any of them goes.
     fs::write(PartStore::stage_in(&store.roots()[0]), b"left").unwrap();
     fs::write(PartStore::stage_in(&store.roots()[1]), b"left").unwrap();
-    assert_eq!(store.clear_staging(), 2);
+    assert_eq!(store.left_staged().len(), 2);
     // A file that no root staged is no part.
     let stray = dir.path().join("stray.m.cow");
     fs::write(&stray, b"x").unwrap();
@@ -163,7 +162,7 @@ fn two_runs_in_a_second_data_directory_share_one_copy_of_a_part() {
     assert_eq!(bring(), one);
     assert_eq!(copies.lock().len(), 1);
     // The staging is empty: the copy took its name whole.
-    assert_eq!(store.clear_staging(), 0);
+    assert_eq!(store.left_staged().len(), 0);
 }
 
 #[test]
@@ -175,7 +174,7 @@ fn a_copy_that_finds_no_room_or_whose_part_is_gone_leaves_nothing() {
     assert!(part.path.exists());
     fs::remove_file(&part.path).unwrap();
     assert!(store.bring(&part, &root, |_| Some(())).is_err());
-    assert_eq!(store.clear_staging(), 0);
+    assert_eq!(store.left_staged().len(), 0);
     assert_eq!(store.find(chain_id("a"), 1, 2, None), None);
 }
 

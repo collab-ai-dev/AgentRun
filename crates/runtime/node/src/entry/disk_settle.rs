@@ -10,8 +10,9 @@
 //!   restore that allows only served roots would, with no grant.
 //! - **When.** Once every layer of the disk is whole in the node's stores (the publication
 //!   store or the hydration store), and the closure's lock is free. Nothing is fetched for a
-//!   disk: its base image is used where the decoded store holds it, and holes stand under every
-//!   layer otherwise.
+//!   disk. It is laid out over the image of its template: where the decoded store holds none and
+//!   the root names the template's layers, they are decoded there first, once for every
+//!   checkpoint over them. Where the root names none, holes stand under every layer.
 //! - **How.** Under the closure's own lock (the one a restore's fetch of the closure takes) and
 //!   a background charge of the maintenance ledger (the decoded bytes of the layers above the
 //!   base its output, the layers pinned): the disk is laid out as a fetch lays one out (its
@@ -35,14 +36,16 @@ use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::DiskChainDocument;
 use agentrun_identity::{ArtifactId, OperationId};
+use agentrun_publication::ChainBase;
 use agentrun_vmm_driver::Driver;
 use ahash::{AHashMap, AHashSet};
 use parking_lot::{Condvar, Mutex};
 
 use crate::engine::{Core, Engine};
 use crate::entry::create::load_checkpoint;
+use crate::entry::decoded;
 use crate::entry::hydration::DistributionLevel;
-use crate::entry::remote::{RemoteCheckpoint, RemoteDisk, decoded_image};
+use crate::entry::remote::{RemoteCheckpoint, RemoteDisk};
 use crate::error::{EngineError, Result};
 use crate::ledger::Need;
 use crate::subsystems::{PublishedDisk, ServedClosure, chain_documents};
@@ -234,7 +237,10 @@ struct HeldDisk {
     drive: u32,
     document: DiskChainDocument,
     layers: Vec<PathBuf>,
+    /// The image of the template that the node holds, and how many layers it is.
     base: Option<(PathBuf, usize)>,
+    /// The template's layers, where the node does not hold their image and the root names them.
+    named: Option<ChainBase>,
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -454,6 +460,23 @@ impl<D: Driver + 'static> Engine<D> {
         let began = Instant::now();
         let drives: Vec<u32> = wanted.iter().map(|disk| disk.drive).collect();
         for disk in wanted {
+            let base = match (disk.base, &disk.named) {
+                (Some(held), _) => Some(held),
+                (None, Some(named)) => {
+                    let until = began + SETTLE_FETCH_BUDGET;
+                    let count = usize::try_from(named.layers).unwrap_or(usize::MAX);
+                    let below = || Ok(disk.layers.iter().take(count).cloned().collect());
+                    let data_dir = &core.settings.data_dir;
+                    Some(decoded::hold_base(
+                        data_dir,
+                        &disk.document,
+                        named,
+                        until,
+                        below,
+                    )?)
+                }
+                (None, None) => None,
+            };
             core.assembly
                 .lay_out_published(
                     &directory,
@@ -461,7 +484,7 @@ impl<D: Driver + 'static> Engine<D> {
                         drive: disk.drive,
                         document: disk.document,
                         layers: disk.layers,
-                        base: disk.base,
+                        base,
                     },
                     None,
                 )
@@ -509,8 +532,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// The disk `told` names, its chain `document`, where every layer above its base image is whole
-    /// in `dirs`: each layer's file, and the base image where the decoded store holds one, the one
-    /// the disk's root names or the template's whose layers the chain begins with.
+    /// in `dirs`: each layer's file, and the image of its template where the decoded store holds
+    /// it, or else the layers that the disk's root names as the template's.
     fn held_disk(
         &self,
         dirs: &[PathBuf],
@@ -518,18 +541,10 @@ impl<D: Driver + 'static> Engine<D> {
         document: &DiskChainDocument,
     ) -> Option<HeldDisk> {
         let data_dir = &self.core.settings.data_dir;
-        let named = told.base.as_ref().and_then(|(count, image)| {
-            // One of another size than the disk stands for no layer.
-            if image.size != document.virtual_size {
-                return None;
-            }
-            let path = decoded_image(data_dir, &image.digest);
-            crate::entry::image_uses::uses(&path);
-            std::fs::metadata(&path)
-                .is_ok_and(|meta| meta.len() == image.size)
-                .then_some((path, *count))
-        });
-        let base = named.or_else(|| chain_documents::template_base(data_dir, document));
+        let base = chain_documents::template_base(data_dir, document);
+        let named = told
+            .base
+            .filter(|named| base.is_none() && named.is_under(document));
         let below = base.as_ref().map_or(0, |(_, count)| *count);
         let layers = (document.lowers.iter().enumerate())
             .map(|(index, layer)| {
@@ -545,6 +560,7 @@ impl<D: Driver + 'static> Engine<D> {
             document: document.clone(),
             layers,
             base,
+            named,
         })
     }
 }

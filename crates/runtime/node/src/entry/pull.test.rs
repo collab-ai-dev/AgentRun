@@ -97,6 +97,7 @@ fn an_image_disk_is_fetched_once_into_the_decoded_store() {
         digest: "sha256:image".to_owned(),
         size: 1 << 30,
         name: String::new(),
+        source: None,
     };
     let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
     node.engine()
@@ -169,6 +170,7 @@ fn an_object_the_origin_lacks_is_a_node_fault_and_writes_nothing() {
         digest: "sha256:missing".to_owned(),
         size: 1 << 30,
         name: String::new(),
+        source: None,
     };
     let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
     let id = sandbox();
@@ -195,6 +197,7 @@ fn starts_of_one_template_share_its_pull() {
         digest: "sha256:image".to_owned(),
         size: 5,
         name: String::new(),
+        source: None,
     };
     let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
     let starts: Vec<_> = (0..3)
@@ -236,6 +239,7 @@ fn a_pull_that_finds_every_place_of_its_origin_taken_is_busy() {
                 digest: "sha256:first".to_owned(),
                 size: 1,
                 name: String::new(),
+                source: None,
             });
             node.engine()
                 .create_pulling(node.template_request(sandbox(), "t0a1b2c3/first:1"), pull)
@@ -247,6 +251,7 @@ fn a_pull_that_finds_every_place_of_its_origin_taken_is_busy() {
         digest: "sha256:second".to_owned(),
         size: 1,
         name: String::new(),
+        source: None,
     });
     let error = node
         .engine()

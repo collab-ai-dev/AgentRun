@@ -136,7 +136,7 @@ fn a_sweep_lets_go_the_underived_the_idle_then_the_longest_unused_beyond_the_bud
         "template-d" => Some(epoch + Duration::from_secs(60)),
         _ => None,
     };
-    let gone = ledger.sweep(now, 2 * MIB, idle, epoch, last_start);
+    let gone = ledger.sweep(now, 2 * MIB, idle, last_start);
     let why: Vec<_> = gone.iter().map(|g| (g.key.as_str(), g.why)).collect();
     assert_eq!(why, vec![("a", Gone::Underived), ("b", Gone::Budget)]);
     assert!(gone.iter().all(|g| g.bytes == MIB && g.withdraw.len() == 1));
@@ -149,7 +149,6 @@ fn a_sweep_lets_go_the_underived_the_idle_then_the_longest_unused_beyond_the_bud
         much_later,
         8 * MIB,
         idle,
-        epoch,
         |starts: &[String]| match starts[0].as_str() {
             "template-c" => Some(much_later),
             "template-d" => Some(epoch + Duration::from_secs(60)),
@@ -189,7 +188,6 @@ fn what_goes_is_withdrawn_less_what_a_kept_entry_names() {
         now + UNDERIVED_FOR,
         u64::MAX,
         Duration::MAX,
-        now,
         |_: &[String]| None,
     );
     assert_eq!(gone.len(), 1);
@@ -199,4 +197,44 @@ fn what_goes_is_withdrawn_less_what_a_kept_entry_names() {
         .map(|e| (e.offset, e.length))
         .collect();
     assert_eq!(extents, vec![(0, CHUNK), (2 * CHUNK, 2 * CHUNK)]);
+}
+
+/// A process runs for weeks: what counts for a template pushed today is today's fill.
+#[test]
+fn an_idle_span_counts_from_the_first_fill_and_not_from_what_came_before_it() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let minute = Duration::from_secs(60);
+    let epoch = Instant::now();
+    let idle = 10 * day;
+    let bytes = outcome(vec![range(1, 10 * MIB, &[(0, MIB)])], MIB);
+    // It never started, or it did once and long before this fill.
+    for started in [None, Some(epoch + day)] {
+        let mut ledger = HotLedger::default();
+        let sweep = |ledger: &mut HotLedger, now: Instant| -> Vec<Gone> {
+            ledger.derived(["new"], now);
+            let gone = ledger.sweep(now, u64::MAX, idle, |_: &[String]| started);
+            gone.iter().map(|gone| gone.why).collect()
+        };
+        let filled = epoch + 12 * day;
+        let fill = |ledger: &mut HotLedger, at: Instant| {
+            let starts = vec!["template-new".to_owned()];
+            assert_eq!(ledger.filled("new", starts, &bytes, at), Filled::Held);
+        };
+        fill(&mut ledger, filled);
+        assert_eq!(sweep(&mut ledger, filled + minute), []);
+        // A later fill of the same renews nothing.
+        fill(&mut ledger, filled + 9 * day);
+        assert_eq!(sweep(&mut ledger, filled + idle - minute), []);
+        let end = filled + idle;
+        assert_eq!(sweep(&mut ledger, end), [Gone::Idle]);
+        let admitted = |ledger: &mut HotLedger, now| ledger.admit("new", MIB, u64::MAX, now, never);
+        assert_eq!(admitted(&mut ledger, end), Err(Refused::Idle));
+
+        // Its template is pushed no more: the next push of it is new.
+        assert_eq!(sweep(&mut ledger, end + UNDERIVED_FOR - minute), []);
+        assert_eq!(admitted(&mut ledger, end + minute), Err(Refused::Idle));
+        let gone = ledger.sweep(end + 2 * UNDERIVED_FOR, u64::MAX, idle, |_: &[String]| None);
+        assert!(gone.is_empty());
+        assert_eq!(admitted(&mut ledger, end + 2 * UNDERIVED_FOR), Ok(()));
+    }
 }

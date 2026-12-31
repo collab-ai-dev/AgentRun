@@ -2069,6 +2069,8 @@ pub struct Script {
         String,
         Vec<agentrun_guest_wire::operations::ReclaimStep>,
     )>,
+    /// The round that every reclaim request named.
+    pub trim_rounds: Vec<Option<String>>,
     /// What every reclaim step answers where it is named here; any other answers `ran`.
     pub reclaim_answers: BTreeMap<
         agentrun_guest_wire::operations::ReclaimStep,
@@ -2606,6 +2608,7 @@ impl GuestAgent for FakeGuest {
         script
             .reclaims
             .push((target.sandbox_id, key.to_owned(), request.steps.clone()));
+        script.trim_rounds.push(request.trim_round.clone());
         Ok(request
             .steps
             .iter()
@@ -4148,6 +4151,8 @@ pub struct FakeBackings {
     pub roots: Mutex<Vec<agentrun_node_channel::records::backing::RootfsBackingSpec>>,
     /// Every close: the kind, the execution and the backing.
     pub closed: Mutex<Vec<(crate::subsystems::BackingKind, u64, Option<u64>)>>,
+    /// Closes are refused while this is set; each is noted all the same.
+    pub refuse_closes: std::sync::atomic::AtomicBool,
     /// Every backing ends once this is set.
     pub ended: Arc<std::sync::atomic::AtomicBool>,
     /// The next opens are refused.
@@ -4298,6 +4303,9 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         backing: Option<u64>,
     ) -> Result<(), BoxError> {
         self.closed.lock().push((kind, execution, backing));
+        if self.refuse_closes.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::invalid("refused")));
+        }
         Ok(())
     }
 
@@ -4731,6 +4739,8 @@ pub struct FakeRemote {
     pub peer_documents: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Every peer fetch of objects asked.
     pub peer_fetches: Mutex<Vec<agentrun_node_channel::records::peer::PeerObjectsFetch>>,
+    /// The incarnations that send the first object they are asked for and no other.
+    pub peers_that_stop: Mutex<std::collections::HashSet<String>>,
     /// The objects the hydration store holds already, by digest.
     pub hydrated: Mutex<std::collections::BTreeSet<String>>,
     /// Every flatten asked.
@@ -4739,6 +4749,10 @@ pub struct FakeRemote {
     pub serves_flattens: std::sync::atomic::AtomicBool,
     /// Every flatten's cancel asked, by key.
     pub flatten_cancels: Mutex<Vec<String>>,
+    /// So many cancels of a flatten are refused, as while one still stops.
+    pub refuses_flatten_cancels: std::sync::atomic::AtomicUsize,
+    /// While set, a flatten gives no answer: whether it runs on is not known.
+    pub loses_flattens: std::sync::atomic::AtomicBool,
     /// Whether it serves the hydration's fills.
     pub serves_fills: std::sync::atomic::AtomicBool,
     /// Every fill asked.
@@ -4756,6 +4770,8 @@ pub struct FakeRemote {
     pub hot_held: Mutex<BTreeMap<String, u64>>,
     /// Every set of ranges withdrawn.
     pub forgets: Mutex<Vec<agentrun_node_channel::records::jobs::ForgetRanges>>,
+    /// Whether it lets go of nothing.
+    pub refuses_forgets: std::sync::atomic::AtomicBool,
     /// The objects an import brings into its attempt, by name; none fails every import.
     pub import_objects: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
     /// The imports root, where an import writes its attempt.
@@ -4784,7 +4800,12 @@ impl FakeRemote {
             let digest = format!("{prefix}/{name}");
             let size = entry.metadata().unwrap().len();
             self.objects.lock().insert(digest.clone(), entry.path());
-            files.push(crate::subsystems::RemoteFile { digest, size, name });
+            files.push(crate::subsystems::RemoteFile {
+                digest,
+                size,
+                name,
+                source: None,
+            });
         }
         files.sort_by(|a, b| a.name.cmp(&b.name));
         files
@@ -4871,16 +4892,22 @@ impl crate::subsystems::RemoteStore for FakeRemote {
     ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
         self.peer_fetches.lock().push(fetch.clone());
         let mut hydrated = self.hydrated.lock();
+        let stops = self.peers_that_stop.lock().contains(&fetch.source.instance);
         let mut fetched_bytes = 0;
-        for object in &fetch.objects {
-            if hydrated.insert(object.digest.to_string()) {
+        let mut held = Vec::new();
+        for (n, object) in fetch.objects.iter().enumerate() {
+            if !(stops && n > 0) && hydrated.insert(object.digest.to_string()) {
                 fetched_bytes += object.size;
+            }
+            if hydrated.contains(&object.digest.to_string()) {
+                held.push(*object);
             }
         }
         Ok(agentrun_node_channel::records::peer::PeerFetched {
-            objects: fetch.objects.iter().map(|object| object.digest).collect(),
-            bytes: fetch.objects.iter().map(|object| object.size).sum(),
+            objects: held.iter().map(|object| object.digest).collect(),
+            bytes: held.iter().map(|object| object.size).sum(),
             fetched_bytes,
+            failure: stops.then(|| "the peer went away".to_owned()),
         })
     }
 
@@ -4893,6 +4920,11 @@ impl crate::subsystems::RemoteStore for FakeRemote {
     ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
         use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenOutcome};
         self.flattens.lock().push(job.clone());
+        if self.loses_flattens.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::invalid(
+                "the connection was lost",
+            )));
+        }
         let document =
             agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
                 .map_err(BoxError::new)?;
@@ -5047,7 +5079,17 @@ impl crate::subsystems::RemoteStore for FakeRemote {
 
     fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {
         self.flatten_cancels.lock().push(key.to_owned());
-        Ok(())
+        let refused = (self.refuses_flatten_cancels).fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |left| left.checked_sub(1),
+        );
+        match refused {
+            Ok(_) => Err(BoxError::new(crate::EngineError::invalid(
+                "a flatten is still stopping",
+            ))),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Writes each object the fill's sources hold into the hydration store's directory, as
@@ -5130,6 +5172,11 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         ranges: &agentrun_node_channel::records::jobs::ForgetRanges,
     ) -> Result<u64, BoxError> {
         self.forgets.lock().push(ranges.clone());
+        if self.refuses_forgets.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::invalid(
+                "the remote process is restarting",
+            )));
+        }
         Ok(ranges
             .ranges
             .iter()
@@ -5638,7 +5685,7 @@ impl FakeNode {
     /// A disk chain of `size` bytes of two layers the layer codec wrote, its objects published to
     /// the fake origin: the base layer writes 64 KiB of `0x11` and a run of `0x22` that starts
     /// inside a block; the top writes `0x33` over the base and zeroes another piece of it. With
-    /// `base`, the base layer's flat image is published too and stands for the lowest layer.
+    /// `base`, the disk says that its lowest layer is a template's.
     /// Answers the disk and its first 2 MiB as the chain reads.
     pub fn publish_chain(&self, size: u64, drive: u32, base: bool) -> (crate::RemoteDisk, Vec<u8>) {
         use agentrun_artifact_format::{
@@ -5661,7 +5708,6 @@ impl FakeNode {
         lower.data((1 << 20) + 512, &twos).unwrap();
         write(&mut shown, (1 << 20) + 512, &twos);
         let lower = lower.finish().unwrap().0;
-        let image = shown.clone();
         let mut upper = LayerEncoder::new(Vec::new(), size).unwrap();
         let threes = vec![0x33u8; 4_096];
         upper.data(8_192, &threes).unwrap();
@@ -5721,22 +5767,7 @@ impl FakeNode {
             producer: "agentrun test".to_owned(),
             prefetch: Vec::new(),
         };
-        let base = base.then(|| {
-            let digest = ObjectName::Content(ObjectDigest::of_bytes(&image)).to_string();
-            let path = objects.join(format!("{}-image", Uuid::now_v7()));
-            let file = fs::File::create(&path).unwrap();
-            std::io::Write::write_all(&mut &file, &image).unwrap();
-            file.set_len(size).unwrap();
-            self.remote.objects.lock().insert(digest.clone(), path);
-            (
-                1,
-                crate::subsystems::RemoteFile {
-                    digest,
-                    size,
-                    name: "image".to_owned(),
-                },
-            )
-        });
+        let base = base.then(|| crate::ChainBase::of(&document, 1).unwrap());
         let disk = crate::RemoteDisk {
             drive,
             document: document.freeze().unwrap().bytes().to_vec(),
@@ -5749,17 +5780,20 @@ impl FakeNode {
     /// lowest layer of `disk` is, which `disk` names no more; answers the image's file. `disk` is
     /// one of [`FakeNode::publish_chain`] with its base.
     pub fn hold_template_of(&self, disk: &mut crate::RemoteDisk) -> PathBuf {
-        let (count, image) = disk.base.take().unwrap();
+        let base = disk.base.take().unwrap();
         let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
         let mut lowest = document.document().clone();
-        lowest.lowers.truncate(count);
+        lowest.lowers.truncate(base.layers as usize);
         let path = crate::subsystems::chain_documents::decoded_image(
             &self.settings.data_dir,
-            lowest.assembly_digest().as_bytes(),
+            base.image.as_bytes(),
         );
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let published = self.remote.objects.lock().remove(&image.digest).unwrap();
-        fs::rename(published, &path).unwrap();
+        let objects = self.remote.objects.lock();
+        let layers: Vec<PathBuf> = (lowest.lowers.iter())
+            .map(|layer| objects[&layer.name.to_string()].clone())
+            .collect();
+        crate::entry::decode_chain(&lowest, &layers, &path).unwrap();
         path
     }
 

@@ -56,6 +56,7 @@ fn root_cut(dir: &Path) -> LocalDisk {
         content_names: true,
         recorded: None,
         derived_from: None,
+        shared: None,
     }
 }
 

@@ -315,7 +315,7 @@ impl<D: Driver + 'static> Engine<D> {
         if over_rounds && flat.is_none() {
             if let Some(chain) = chain {
                 core.flat_builds
-                    .note_beside(chain, sandbox.tenant(), &directory);
+                    .note_whole(chain, sandbox.tenant(), &directory);
             }
             return Err(EngineError::ArtifactUnavailable {
                 what: match chain {

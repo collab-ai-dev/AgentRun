@@ -672,6 +672,7 @@ fn pulled(node: &FakeNode) -> crate::TemplatePull {
             digest: "sha256:image".to_owned(),
             size: 5,
             name: String::new(),
+            source: None,
         }),
     )
 }

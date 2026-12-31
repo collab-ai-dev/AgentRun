@@ -10,9 +10,8 @@
 //!   brought in last time still held is *lost*: it leaves the ledger, and its key is not allowed
 //!   for an hour. Its chunks are left to the cache, whose own eviction took the rest.
 //! - **A sweep** lets go an entry no pass derived for ten minutes, one whose template and
-//!   checkpoint have not started for the idle span (counted from the process's start where
-//!   neither has started since), then the longest unused while the ledger holds more than the
-//!   budget. What it lets go is withdrawn from the cache, less the chunks a kept entry names.
+//!   checkpoint have not started for the idle span (counted from its first fill where neither
+//!   has started since), then the longest unused while the ledger holds more than the budget. What it lets go is withdrawn from the cache, less the chunks a kept entry names.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -48,6 +47,9 @@ pub struct HotEntry {
     pub starts: Vec<String>,
     /// The last pass that derived it.
     pub derived: Instant,
+    /// Its first fill, kept by those that renew it: with no start since, its idle span counts
+    /// from then.
+    pub first_filled: Instant,
     /// Its last fill.
     pub filled: Instant,
 }
@@ -99,8 +101,8 @@ pub enum Filled {
 pub struct HotLedger {
     entries: Vec<HotEntry>,
     lost: ahash::AHashMap<String, Instant>,
-    /// Each key let go as idle, with when.
-    idle: ahash::AHashMap<String, Instant>,
+    /// Each key let go as idle, with when, and when a pass derived it last.
+    idle: ahash::AHashMap<String, (Instant, Instant)>,
 }
 
 impl HotLedger {
@@ -133,7 +135,7 @@ impl HotLedger {
         if self.lost.contains_key(key) {
             return Err(Refused::Lost);
         }
-        if let Some(at) = self.idle.get(key).copied() {
+        if let Some((at, _)) = self.idle.get(key).copied() {
             if !started_since(at) {
                 return Err(Refused::Idle);
             }
@@ -153,6 +155,8 @@ impl HotLedger {
         for key in keys {
             if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
                 entry.derived = now;
+            } else if let Some((_, derived)) = self.idle.get_mut(key) {
+                *derived = now;
             }
         }
     }
@@ -175,6 +179,7 @@ impl HotLedger {
             }
         }
         let bytes = bytes_of(&chunks(&outcome.ranges));
+        let first_filled = before.map_or(now, |at| self.entries[at].first_filled);
         let entry = HotEntry {
             key: key.to_owned(),
             ranges: outcome.ranges.clone(),
@@ -182,6 +187,7 @@ impl HotLedger {
             cut_bytes: outcome.cut_bytes,
             starts,
             derived: now,
+            first_filled,
             filled: now,
         };
         match before {
@@ -191,28 +197,31 @@ impl HotLedger {
         Filled::Held
     }
 
-    /// Lets go, at `now`: each entry no pass derived for [`UNDERIVED_FOR`]; each whose starts'
-    /// last, from `last_start`, or else `epoch`, is `idle` ago; then the longest unused while the
-    /// ledger holds more than `budget`.
+    /// Lets go, at `now`: each entry no pass derived for [`UNDERIVED_FOR`]; each whose
+    /// first fill and its starts' last, from `last_start`, are both `idle` ago; then the longest
+    /// unused while the ledger holds more than `budget`. A key let go as idle is
+    /// forgotten once no pass derived it for [`UNDERIVED_FOR`].
     pub fn sweep(
         &mut self,
         now: Instant,
         budget: u64,
         idle: Duration,
-        epoch: Instant,
         last_start: impl Fn(&[String]) -> Option<Instant>,
     ) -> Vec<LetGo> {
+        self.idle
+            .retain(|_, (_, derived)| now.saturating_duration_since(*derived) < UNDERIVED_FOR);
         let mut gone: Vec<(HotEntry, Gone)> = Vec::new();
         let used = |entry: &HotEntry| -> Instant {
             last_start(&entry.starts).map_or(entry.filled, |start| start.max(entry.filled))
         };
         let mut kept = Vec::with_capacity(self.entries.len());
         for entry in std::mem::take(&mut self.entries) {
-            let started = last_start(&entry.starts).unwrap_or(epoch).max(epoch);
+            let since = last_start(&entry.starts)
+                .map_or(entry.first_filled, |start| start.max(entry.first_filled));
             if now.saturating_duration_since(entry.derived) >= UNDERIVED_FOR {
                 gone.push((entry, Gone::Underived));
-            } else if now.saturating_duration_since(started) >= idle {
-                self.idle.insert(entry.key.clone(), now);
+            } else if now.saturating_duration_since(since) >= idle {
+                self.idle.insert(entry.key.clone(), (now, now));
                 gone.push((entry, Gone::Idle));
             } else {
                 kept.push(entry);
@@ -241,6 +250,14 @@ impl HotLedger {
                 why,
             })
             .collect()
+    }
+}
+
+impl HotLedger {
+    /// `ranges` less the chunks a kept entry names.
+    pub fn unnamed(&self, ranges: &[HotRange]) -> Vec<HotRange> {
+        let kept = chunks(self.entries.iter().flat_map(|entry| &entry.ranges));
+        ranges_less(ranges, &kept)
     }
 }
 

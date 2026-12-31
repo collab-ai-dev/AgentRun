@@ -943,7 +943,7 @@ pub struct EncodedRound {
     /// The root's chain document at the round's cut, where it was cut and published.
     pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
     /// The layers of that chain that this node does not hold.
-    pub rootfs_base: Option<agentrun_publication::RoundBase>,
+    pub rootfs_base: Option<agentrun_publication::ChainBase>,
 }
 
 /// `archives:handoff-round`: the target of a running handoff is asked to fetch a round.
@@ -962,7 +962,7 @@ pub struct HandoffRound {
     /// The root's chain at the round's cut.
     pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
     /// The layers of that chain that the source does not hold.
-    pub rootfs_base: Option<agentrun_publication::RoundBase>,
+    pub rootfs_base: Option<agentrun_publication::ChainBase>,
     /// The root's index in the device layout, where it was cut.
     pub rootfs_drive: Option<u32>,
     /// When the target gives the fetch up, Unix milliseconds.

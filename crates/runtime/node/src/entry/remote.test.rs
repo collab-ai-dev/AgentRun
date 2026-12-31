@@ -7,6 +7,7 @@ use agentrun_identity::ArtifactId;
 use agentrun_node_store::{NodeState, ServedFrom};
 
 use super::RemoteCheckpoint;
+use crate::subsystems::chain_documents;
 use crate::testing::{FakeNode, sandbox, tenant};
 use crate::{EngineError, StartSource};
 
@@ -169,27 +170,104 @@ fn a_published_disk_chain_is_laid_out_over_holes_and_restored() {
     assert!(read_disk(&node, again, drive, shown.len()) == shown);
 }
 
+/// The images that `node` holds decoded, without the files of holes that disks with no image stand on.
+fn decoded_images(node: &FakeNode) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(node.dir.path().join("decoded")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("sha256-"))
+        .map(|entry| entry.path())
+        .collect()
+}
+
 #[test]
-fn a_base_image_stands_for_the_lowest_layers_and_stays_decoded() {
-    let node = FakeNode::local();
-    let (remote, disk, shown, drive) = published_chain(&node, true);
-    let image = disk.base.clone().unwrap().1;
-    // The layer beneath the image is asked for by nobody: the origin holds it no more.
-    let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
-    let beneath = document.document().lowers[0].name.to_string();
+fn the_template_a_root_names_is_decoded_once_for_every_checkpoint_over_it() {
+    let node = FakeNode::local_with(|settings| {
+        settings.durable_origin = Some("o1".to_owned());
+    });
+    let (mut remote, disk, shown, drive) = published_chain(&node, true);
+    let base = disk.base.unwrap();
+    let frozen = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+    let document = frozen.document();
+    let grants: Vec<_> = (document.lowers.iter())
+        .map(|layer| agentrun_node_channel::records::backing::Grant {
+            blob: layer.name.to_string(),
+            copy: agentrun_identity::CopyId::new_v7(),
+        })
+        .collect();
+    // The origin has each layer under its copy's key.
+    for (layer, grant) in document.lowers.iter().zip(&grants) {
+        let mut objects = node.remote.objects.lock();
+        let path = objects.remove(&layer.name.to_string()).unwrap();
+        objects.insert(super::granted_key(&grants, layer.name), path);
+        drop(objects);
+        assert_eq!(grant.blob, layer.name.to_string());
+    }
+    remote.served = Some(ServedClosure {
+        source: "sha256:0123".to_owned(),
+        artifact: None,
+        grants: grants.clone(),
+        memory: None,
+        disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
+    });
+    let start = |remote: &RemoteCheckpoint| {
+        let id = sandbox();
+        node.engine()
+            .create_from_published(
+                remote_request(&node, id, remote),
+                remote.clone(),
+                vec![disk.clone()],
+            )
+            .unwrap();
+        assert!(read_disk(&node, id, drive, shown.len()) == shown);
+    };
+    start(&remote);
+    let image = chain_documents::decoded_image(&node.settings.data_dir, base.image.as_bytes());
+    assert_eq!(decoded_images(&node), [image]);
+
+    // Another checkpoint over it reads no layer of the template: the origin holds it no more.
+    let beneath = super::granted_key(&grants, document.lowers[0].name);
     node.remote.objects.lock().remove(&beneath).unwrap();
+    let other = RemoteCheckpoint {
+        artifact_id: ArtifactId::new_v7(false, remote.artifact_id.tenant()),
+        ..remote.clone()
+    };
+    start(&other);
+    assert_eq!(decoded_images(&node).len(), 1);
+
+    // What a guest over it publishes names the template's layers where the origin holds them, and
+    // names them as its template again.
+    let data_dir = &node.settings.data_dir;
+    let told = chain_documents::told(data_dir, base.image.as_bytes()).unwrap();
+    assert_eq!(told.document().lowers, document.lowers[..1]);
+    assert_eq!(
+        chain_documents::layer_copies(data_dir, base.image.as_bytes(), told.document(), "o1"),
+        chain_documents::LayerCopies::Known(vec![agentrun_publication::GrantedCopy {
+            name: document.lowers[0].name,
+            copy: grants[0].copy,
+        }])
+    );
+    assert_eq!(chain_documents::shared_base(data_dir, document), Some(base));
+}
+
+/// The root's word is checked against the chain: a wrong one costs the image, not the restore.
+#[test]
+fn layers_that_a_root_names_wrongly_are_laid_out_like_the_others() {
+    let node = FakeNode::local();
+    let (remote, mut disk, shown, drive) = published_chain(&node, true);
+    let mut base = disk.base.unwrap();
+    base.image = agentrun_identity::ObjectDigest::of_bytes(b"other layers");
+    disk.base = Some(base);
     let id = sandbox();
     node.engine()
         .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
         .unwrap();
     assert!(read_disk(&node, id, drive, shown.len()) == shown);
-    let decoded: Vec<_> = std::fs::read_dir(node.dir.path().join("decoded"))
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("sha256"))
-        .filter(|entry| entry.metadata().unwrap().len() == image.size)
-        .collect();
-    assert_eq!(decoded.len(), 1, "the image is kept in the decoded store");
+    assert_eq!(decoded_images(&node), Vec::<PathBuf>::new());
 }
 
 #[test]

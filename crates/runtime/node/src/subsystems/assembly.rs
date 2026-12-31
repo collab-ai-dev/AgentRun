@@ -221,6 +221,13 @@ pub struct ServedClosure {
     pub image_reads: Option<agentrun_node_channel::records::backing::ImageReadsRef>,
 }
 
+impl ServedClosure {
+    /// The digest that a peer which holds the closure's objects is found by.
+    pub(crate) fn holder_source(&self) -> Option<ObjectDigest> {
+        ObjectDigest::parse(&self.source).ok()
+    }
+}
+
 /// An overlay image a restore maps from the remote process's shared device of it: the canonical
 /// text of the image's chain document and the copy of each layer it reads.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -335,6 +342,9 @@ pub struct HeldTemplate {
     /// The files that its VM names: its root, its overlay images and the bases of its data disks.
     pub images: Vec<std::path::PathBuf>,
 }
+
+/// A served device kept for a reader until this is dropped.
+pub type KeptDevice = Box<dyn std::fmt::Debug + Send + Sync>;
 
 /// The realization of starts.
 pub trait StartAssembly: Send + Sync {
@@ -587,6 +597,27 @@ pub trait StartAssembly: Send + Sync {
     /// before its row runs.
     fn holds_backings(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> bool {
         false
+    }
+
+    /// Whether a close of a run's backing failed and is to be asked again.
+    fn owes_closes(&self) -> bool {
+        false
+    }
+
+    /// Asks the remote process again for each close of a run's backing that failed; answers those
+    /// closed now.
+    fn close_owed_backings(&self) -> Vec<(super::BackingKind, SandboxId, u64)> {
+        Vec::new()
+    }
+
+    /// Keeps the device that the disks of the run of `sandbox` at `generation` stand on until the
+    /// answer is dropped, also once the run's VMM is gone. None where the run stands on none.
+    fn keep_device(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<KeptDevice> {
+        None
     }
 
     /// Each run that stands on backings of the remote process, with the closure they serve.

@@ -189,6 +189,15 @@ fn a_closure_over_a_template_pushed_here_asks_a_part_device_of_its_newer_generat
             last: 1
         })
     );
+    assert_eq!(
+        engine.core.template_part_device(chain),
+        engine.core.template_part(chain)
+    );
+    // Generations that own nothing but zeros give a device no page: the whole chain's serves.
+    let (_, mut document) = engine.core.chain_document(chain).unwrap();
+    document.generations[1].zero_pages = document.generations[1].owned_pages;
+    assert!(!crate::engine::holds_data(&document, (1, 1)));
+    assert!(crate::engine::holds_data(&document, (0, 1)));
     // A chain the template's is not the older generations of, or the template's own, has none.
     assert_eq!(engine.core.template_part(other), None);
     assert_eq!(engine.core.template_part(pushed.chain), None);
@@ -1382,11 +1391,14 @@ fn a_hot_checkpoint_s_recorded_images_are_warmed_unless_decoded_here() {
             unfit: 0,
         }
     );
-    let key = format!(
-        "hot-image-{}",
-        ObjectDigest::from_bytes(*identity.as_bytes())
-    );
+    let key = image_key(identity, &reads);
     assert!(key.starts_with("hot-image-sha256:"));
+    // Another template over the image reads something else of it first: it has a job of its own.
+    let others = [agentrun_artifact_format::Extent {
+        offset: 8192,
+        length: 4096,
+    }];
+    assert_ne!(image_key(identity, &others), key);
     let jobs = derive(
         &engine.core,
         &Vec::new(),
@@ -1779,10 +1791,7 @@ fn image_records_laid_out_before_the_template_s_chains_are_told_are_laid_out_aga
     );
     assert_eq!(laid.unknown, 1);
     assert!(held.images_pending());
-    let key = format!(
-        "hot-image-{}",
-        ObjectDigest::from_bytes(*frozen.identity().as_bytes())
-    );
+    let key = image_key(frozen.identity(), &document_reads(document.bytes()));
     assert!(!held.hot.iter().any(|chain| chain.key == key));
     // Nothing told yet: nothing changes.
     assert!(!engine.relay_startup_images(&mut held));
@@ -1793,6 +1802,21 @@ fn image_records_laid_out_before_the_template_s_chains_are_told_are_laid_out_aga
     assert!(held.hot.iter().any(|chain| chain.key == key));
     assert!(!held.images_pending());
     assert!(!engine.relay_startup_images(&mut held));
+}
+
+/// The key of the job that warms the first `reads` of `image`.
+fn image_key(image: ChainIdentity, reads: &[agentrun_artifact_format::Extent]) -> String {
+    format!(
+        "hot-image-{}-{:016x}",
+        ObjectDigest::from_bytes(*image.as_bytes()),
+        reads_digest(reads)
+    )
+}
+
+/// The reads of the one image of an image-reads document.
+fn document_reads(bytes: &[u8]) -> Vec<agentrun_artifact_format::Extent> {
+    let document = agentrun_artifact_format::ImageReads::decode(bytes).unwrap();
+    document.document().images[0].reads.clone()
 }
 
 /// A node whose remote process fills, with one pull place for each origin.
@@ -1907,4 +1931,33 @@ fn a_template_that_cannot_be_pulled_is_left_to_its_next_start() {
     );
     engine.pull_in_background(pull, Duration::from_secs(10));
     assert_eq!(engine.hydrate().waiting, 1, "its next start asks again");
+}
+
+/// What the remote process could not let go of is asked for again at the next pass.
+#[test]
+fn chunks_that_were_not_let_go_are_asked_for_again() {
+    let pushed = pushed();
+    let (node, _) = hydrating_with(&pushed.objects, |_| {});
+    let engine = node.engine();
+    let digest = ObjectDigest::from_bytes([9; 32]);
+    let range = agentrun_node_channel::records::jobs::HotRange {
+        kind: agentrun_node_channel::records::jobs::JobKind::Memory,
+        source: "manifest".to_owned(),
+        blob: agentrun_artifact_format::ObjectName::Content(digest).to_string(),
+        digest,
+        size: 1 << 20,
+        extents: vec![agentrun_node_channel::records::backing::LogicalExtent {
+            offset: 0,
+            length: 64 << 10,
+        }],
+    };
+    let waiting = || engine.core.hydration.state.lock().unforgotten.clone();
+    engine.core.hydration.state.lock().unforgotten = vec![range.clone()];
+    node.remote.refuses_forgets.store(true, Ordering::SeqCst);
+    engine.hydrate();
+    assert_eq!(waiting(), [range]);
+    node.remote.refuses_forgets.store(false, Ordering::SeqCst);
+    engine.hydrate();
+    assert!(waiting().is_empty());
+    assert_eq!(node.remote.forgets.lock().len(), 2);
 }

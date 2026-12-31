@@ -15,6 +15,8 @@ pub(crate) mod create;
 pub(crate) mod custody;
 mod death;
 mod decoded;
+#[cfg(test)]
+pub(crate) use decoded::decode_chain;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
@@ -818,6 +820,46 @@ impl<D: Driver + 'static> Engine<D> {
             })
     }
 
+    /// Whether the run of `sandbox` at `execution` stands on backings of the remote process that
+    /// nobody gave back: what its row says alone is no proof, since it runs a moment longer than
+    /// its VMM.
+    pub fn stands_on_backings(&self, sandbox: SandboxId, execution: u64) -> bool {
+        let generation = ExecutionGeneration(execution);
+        self.core.assembly.holds_backings(sandbox, generation)
+    }
+
+    /// Whether the backings of the run of `sandbox` at `execution` are left over, so that closing
+    /// them stops the device of no guest. That takes proof, and "no run holds them" is none: the
+    /// runs of a control process that starts again are filled in while it takes inventory. So
+    /// nothing is left over before the inventory ended, nor where the row cannot be read, nor
+    /// while the row is of that execution and in a state in which a VM may run.
+    pub fn is_left_over(&self, sandbox: SandboxId, execution: u64) -> bool {
+        if self.core.gate.in_inventory() || self.holds_backings(sandbox, execution) {
+            return false;
+        }
+        match self.core.row_any(&sandbox) {
+            Ok(None) => true,
+            Ok(Some(entry)) => {
+                entry.record.execution_generation.0 != execution || !may_have_vm(entry.state)
+            }
+            Err(error) => {
+                tracing::warn!(%sandbox, execution, %error, "a backing stays: its row cannot be read");
+                false
+            }
+        }
+    }
+
+    /// Whether a close of a run's backing failed and is to be asked again.
+    pub fn owes_closes(&self) -> bool {
+        self.core.assembly.owes_closes()
+    }
+
+    /// Asks the remote process again for each close of a run's backing that failed; answers those
+    /// closed now.
+    pub fn close_owed_backings(&self) -> Vec<(crate::subsystems::BackingKind, SandboxId, u64)> {
+        self.core.assembly.close_owed_backings()
+    }
+
     pub(crate) fn view(&self, entry: Arc<SandboxEntry>) -> SandboxView {
         let since = self
             .core
@@ -826,6 +868,26 @@ impl<D: Driver + 'static> Engine<D> {
             .get(&entry.sandbox_id)
             .and_then(|probe| probe.unresponsive_since_ms);
         SandboxView::new(entry, since)
+    }
+}
+
+/// Whether a VM of the row's own execution may run while the row is in `state`. A paused row's VM
+/// is kept where the row waits for the end of a handoff.
+fn may_have_vm(state: NodeState) -> bool {
+    match state {
+        NodeState::Creating
+        | NodeState::Restoring
+        | NodeState::Warm
+        | NodeState::Running
+        | NodeState::Snapshotting
+        | NodeState::Forking
+        | NodeState::Pausing
+        | NodeState::Paused
+        | NodeState::Resuming
+        | NodeState::RollingBack => true,
+        NodeState::Archiving | NodeState::Killing | NodeState::Quarantined | NodeState::Ended => {
+            false
+        }
     }
 }
 

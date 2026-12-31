@@ -2,14 +2,21 @@
 //! `full` distribution level, those it asks a flat memory image of first, then each checkpoint a
 //! create restored without an image, the most recently restored first; and when a build that
 //! failed may run again.
+//!
+//! A checkpoint that alone stands on its template's memory is wanted and not built: an image of
+//! it would hold the template's pages once more. It waits until another chain over the same
+//! generations is restored, or until an image of them is here.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_identity::{ChainIdentity, TenantId};
 use ahash::AHashMap;
 use parking_lot::Mutex;
+
+use crate::flat::GenerationNames;
 
 /// A failed build runs again after this long.
 pub const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -33,6 +40,8 @@ pub struct Wanted {
     pub beside: Option<PathBuf>,
     /// The last push names the chain.
     pub pushed: bool,
+    /// A restore that failed for it needs the whole chain as a file.
+    pub whole: bool,
 }
 
 /// How one build ended.
@@ -42,6 +51,9 @@ pub enum BuildEnd {
     Built,
     /// The build may not run now (objects missing, no room); it is tried at the next pass.
     Waiting,
+    /// No other chain that is restored here stands on what the chain stands on: it is tried once
+    /// one does ([`Builds::image_of`]), or after the next push.
+    Alone,
     /// The build failed: tried again after [`RETRY_AFTER`].
     Failed,
     /// The build found a corrupt object: tried again after [`CORRUPT_RETRY_AFTER`].
@@ -58,6 +70,10 @@ struct Want {
     not_before: Option<Instant>,
     /// The checkpoint directory the last restore that named one restored.
     beside: Option<PathBuf>,
+    whole: bool,
+    /// The chain's generations, once a build read its document.
+    generations: Option<Arc<[GenerationNames]>>,
+    alone: bool,
 }
 
 impl Want {
@@ -83,6 +99,8 @@ struct State {
 pub struct Builds {
     state: Mutex<State>,
     began: AtomicBool,
+    /// What a previous life of the node left staged, until it is known that nothing writes to it.
+    left: Mutex<Vec<PathBuf>>,
 }
 
 impl Builds {
@@ -91,19 +109,40 @@ impl Builds {
         !self.began.swap(true, Ordering::AcqRel)
     }
 
+    /// `paths` were staged by a previous life of the node, or are still written to.
+    pub fn leave(&self, paths: Vec<PathBuf>) {
+        self.left.lock().extend(paths);
+    }
+
+    /// Takes what [`Builds::leave`] was told.
+    pub fn take_left(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.left.lock())
+    }
+
     /// A create restored `chain` for `tenant` with no image: the chain is wanted, as its most
     /// recently restored. Its image is made where the last checkpoint a restore named is.
     pub fn note(&self, chain: ChainIdentity, tenant: TenantId) {
-        self.note_of(chain, tenant, None);
+        self.note_of(chain, tenant, None, false);
     }
 
     /// [`Builds::note`] of a restore of the checkpoint in `checkpoint`: the image is made in
     /// its data directory.
     pub fn note_beside(&self, chain: ChainIdentity, tenant: TenantId, checkpoint: &Path) {
-        self.note_of(chain, tenant, Some(checkpoint));
+        self.note_of(chain, tenant, Some(checkpoint), false);
     }
 
-    fn note_of(&self, chain: ChainIdentity, tenant: TenantId, checkpoint: Option<&Path>) {
+    /// [`Builds::note_beside`] of a checkpoint that restores from a file of its whole chain alone.
+    pub fn note_whole(&self, chain: ChainIdentity, tenant: TenantId, checkpoint: &Path) {
+        self.note_of(chain, tenant, Some(checkpoint), true);
+    }
+
+    fn note_of(
+        &self,
+        chain: ChainIdentity,
+        tenant: TenantId,
+        checkpoint: Option<&Path>,
+        whole: bool,
+    ) {
         let mut state = self.state.lock();
         state.notes += 1;
         let restored = state.notes;
@@ -111,6 +150,8 @@ impl Builds {
             Some(want) => {
                 want.tenant = tenant;
                 want.restored = restored;
+                want.whole |= whole;
+                want.alone &= !whole;
                 if let Some(checkpoint) = checkpoint {
                     want.beside = Some(checkpoint.to_path_buf());
                 }
@@ -139,6 +180,9 @@ impl Builds {
                         pushed: None,
                         not_before: None,
                         beside: checkpoint.map(Path::to_path_buf),
+                        whole,
+                        generations: None,
+                        alone: false,
                     },
                 );
             }
@@ -154,6 +198,8 @@ impl Builds {
         let mut state = self.state.lock();
         for (chain, want) in state.wants.iter_mut() {
             want.pushed = pushed.get(chain).copied();
+            // What it stands on may be a template that is pushed now.
+            want.alone = false;
         }
         state
             .wants
@@ -165,6 +211,9 @@ impl Builds {
                 pushed: Some(asked),
                 not_before: None,
                 beside: None,
+                whole: false,
+                generations: None,
+                alone: false,
             });
         }
     }
@@ -177,7 +226,7 @@ impl Builds {
         let mut due: Vec<((u8, std::cmp::Reverse<u64>), Wanted)> = state
             .wants
             .iter()
-            .filter(|(_, want)| want.not_before.is_none_or(|at| at <= now))
+            .filter(|(_, want)| !want.alone && want.not_before.is_none_or(|at| at <= now))
             .map(|(chain, want)| {
                 (
                     (want.rank(), std::cmp::Reverse(want.restored)),
@@ -186,6 +235,7 @@ impl Builds {
                         tenant: want.tenant,
                         beside: want.beside.clone(),
                         pushed: want.pushed.is_some(),
+                        whole: want.whole,
                     },
                 )
             })
@@ -203,11 +253,52 @@ impl Builds {
                 return;
             }
             BuildEnd::Waiting => return,
+            BuildEnd::Alone => {
+                if let Some(want) = state.wants.get_mut(&chain) {
+                    want.alone = true;
+                }
+                return;
+            }
             BuildEnd::Failed => RETRY_AFTER,
             BuildEnd::Corrupt => CORRUPT_RETRY_AFTER,
         };
         if let Some(want) = state.wants.get_mut(&chain) {
             want.not_before = Some(now + after);
+        }
+    }
+
+    /// How many of the lowest of `generations`, the wanted `chain`'s, another chain that is
+    /// restored here has too: the fewest that such a chain shares, at least `least` and one. None
+    /// where no such chain shares so many.
+    pub fn shared(
+        &self,
+        chain: ChainIdentity,
+        generations: &[GenerationNames],
+        least: usize,
+    ) -> Option<usize> {
+        let mut state = self.state.lock();
+        if let Some(want) = state.wants.get_mut(&chain) {
+            want.generations = Some(Arc::from(generations));
+        }
+        (state.wants.iter())
+            .filter(|(other, want)| **other != chain && want.restored > 0)
+            .filter_map(|(_, want)| {
+                let others = want.generations.as_deref()?;
+                let same = (others.iter().zip(generations)).take_while(|(one, other)| one == other);
+                Some(same.count())
+            })
+            .filter(|shared| *shared >= least.max(1))
+            .min()
+    }
+
+    /// An image of `generations` is here: the chains over them that waited for company are built.
+    pub fn image_of(&self, generations: &[GenerationNames]) {
+        let mut state = self.state.lock();
+        for want in state.wants.values_mut() {
+            let over = want.generations.as_deref();
+            if over.is_some_and(|over| over.starts_with(generations)) {
+                want.alone = false;
+            }
         }
     }
 

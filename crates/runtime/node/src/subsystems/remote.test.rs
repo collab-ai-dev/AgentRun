@@ -75,6 +75,7 @@ fn a_fetch_is_accepted_then_answered_on_its_connection() {
                 digest: "sha256:aa".to_owned(),
                 size: 42,
                 name: "memory".to_owned(),
+                source: None,
             }],
             &into,
             u64::MAX / 2,

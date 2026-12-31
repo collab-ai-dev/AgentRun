@@ -1491,7 +1491,7 @@ impl<D: Driver + 'static> Engine<D> {
             && core.assembly.offers_remote();
         let flat = core.plan_flat_over(chain, part_device, Some(&directory));
         let template_part = match (&flat, chain) {
-            (None, Some(chain)) if part_device => core.template_part(chain),
+            (None, Some(chain)) if part_device => core.template_part_device(chain),
             _ => None,
         };
         // A chain the restore maps from a device is wanted by the build: its image, or the
@@ -1499,8 +1499,12 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(chain) = chain
             && flat.as_ref().is_none_or(|offer| offer.remote.is_some())
         {
-            core.flat_builds
-                .note_beside(chain, request.sandbox_id.tenant(), &directory);
+            let tenant = request.sandbox_id.tenant();
+            if over_rounds {
+                core.flat_builds.note_whole(chain, tenant, &directory);
+            } else {
+                core.flat_builds.note_beside(chain, tenant, &directory);
+            }
         }
         // A held chain over a part whose base was a device maps an image of the generations
         // below the part in the device's place, where one is offered.

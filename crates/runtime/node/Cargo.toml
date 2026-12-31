@@ -47,7 +47,7 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The nice value of the threads that encode disk versions.
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["net", "process"] }
 
 [dev-dependencies]
 agentrun-block-sys = { workspace = true, features = ["test-support"] }

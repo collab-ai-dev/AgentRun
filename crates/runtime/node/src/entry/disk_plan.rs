@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use agentrun_chains::{ChainError, DiskChain};
 use agentrun_cow::delta::ParentKind;
 use agentrun_publication::{
-    ArtifactRow, DiskBase, DiskPlan, GrantedCopy, LocalDisk, PublicationError, RegisteredBase,
+    ArtifactRow, ChainBase, DiskBase, DiskPlan, GrantedCopy, LocalDisk, PublicationError,
+    RegisteredBase,
 };
 use agentrun_vmm_driver::{Driver, RootCut};
 
@@ -210,6 +211,7 @@ fn plan_drive<D: Driver + 'static>(
             local
         }
     };
+    let shared = shared_layers(&core.settings.data_dir, &base);
     // The first reads the run recorded of a served disk, which the seal kept in the hold: the
     // chain's prefetch list in place of its parent's hint. No other disk has a record.
     let recorded = (held.served.is_some())
@@ -225,6 +227,7 @@ fn plan_drive<D: Driver + 'static>(
         content_names: true,
         recorded,
         derived_from,
+        shared,
     }))
 }
 
@@ -277,7 +280,25 @@ pub(crate) fn round_disk<D: Driver + 'static>(
         content_names: true,
         recorded: None,
         derived_from,
+        // A round has no root to name them in.
+        shared: None,
     })
+}
+
+/// The layers of the chain under `base` that other chains stand on too, where it is a chain.
+fn shared_layers(data_dir: &Path, base: &DiskBase) -> Option<ChainBase> {
+    let document = match base {
+        DiskBase::Chain(document) => document,
+        DiskBase::Registered(registered) => &registered.document,
+        DiskBase::Image(_) => return None,
+    };
+    let read = agentrun_publication::disk::read_document(document);
+    let document = read
+        .inspect_err(|error| {
+            tracing::debug!(document = %document.display(), %error, "the chain under a published disk does not read yet");
+        })
+        .ok()?;
+    chain_documents::shared_base(data_dir, &document)
 }
 
 /// The base of a disk over the chain `served`.

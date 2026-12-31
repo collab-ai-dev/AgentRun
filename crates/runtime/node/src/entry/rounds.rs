@@ -459,8 +459,9 @@ fn hold_beneath<D: Driver + 'static>(
     hold_served(core, &closure, Beneath::Carried, tenant, deadline).map(Some)
 }
 
-/// Runs a running handoff's rounds; answers how they ended. They hold the sandbox's lock, so a
-/// kill and the end of a VMM that died cut short whatever they wait for ([`crate::engine::haste`]).
+/// Runs a running handoff's rounds; answers how they ended. They hold the sandbox's lock, which
+/// they lend to what changes the row alone, so a kill and the end of a VMM that died cut short
+/// whatever they wait for ([`crate::engine::haste`]).
 pub(crate) fn run_rounds<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     entry: &Arc<SandboxEntry>,

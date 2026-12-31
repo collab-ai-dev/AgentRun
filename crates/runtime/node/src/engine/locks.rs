@@ -7,6 +7,11 @@
 //! and while a kill is unrecorded. The gate is read before the wait and again once the lock is
 //! held, because a restart's recovery may gate a sandbox while a call waits.
 //!
+//! An operation that waits for long and changes nothing meanwhile, as a move between the copies of
+//! its rounds, lends its lock ([`SandboxLocks::lend`]): one [`Access::Beside`] at a time runs then,
+//! which writes the row and never touches the VM. The lender reads the row again afterwards. All
+//! others wait for the lock itself.
+//!
 //! A try that told nothing leaves its sandbox gated, on its own clock: 1 s to the next try,
 //! doubling to 300 s, for as long as it takes. A refusal names the wait to the next try.
 
@@ -25,6 +30,9 @@ use crate::error::{EngineError, Result};
 pub enum Access {
     /// A lifecycle mutation.
     Mutate,
+    /// A mutation of the row alone (a touch, a patch, a network policy): as [`Access::Mutate`],
+    /// and it also runs beside an operation that lent its lock.
+    Beside,
     /// A kill.
     Kill,
     /// Recovery, the sweep and the VMM exit watch: always passes the gate.
@@ -314,9 +322,42 @@ impl RecoveryGate {
     }
 }
 
+/// How a sandbox's lock is held.
+#[derive(Clone, Copy, Debug, Default)]
+struct Held {
+    /// A call has it.
+    owned: bool,
+    /// That call lent it.
+    lent: bool,
+    /// Another runs on what was lent.
+    beside: bool,
+}
+
+impl Held {
+    /// Whether a call of `access` may have it now, and whether as a loan.
+    fn free_for(self, access: Access) -> Option<bool> {
+        match self {
+            Held { owned: false, .. } => Some(false),
+            Held {
+                lent: true,
+                beside: false,
+                ..
+            } if access == Access::Beside => Some(true),
+            _ => None,
+        }
+    }
+
+    fn enter(&mut self, beside: bool) {
+        match beside {
+            true => self.beside = true,
+            false => self.owned = true,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Slot {
-    held: Mutex<bool>,
+    held: Mutex<Held>,
     released: Condvar,
 }
 
@@ -342,14 +383,21 @@ impl SandboxLocks {
     ) -> Result<SandboxGuard> {
         gate.check(&sandbox, access)?;
         let slot = Arc::clone(self.slots.lock().entry(sandbox).or_default());
-        {
+        let beside = {
             let mut held = slot.held.lock();
-            while *held {
+            loop {
+                if let Some(beside) = held.free_for(access) {
+                    held.enter(beside);
+                    break beside;
+                }
                 slot.released.wait(&mut held);
             }
-            *held = true;
-        }
-        let guard = SandboxGuard { slot, sandbox };
+        };
+        let guard = SandboxGuard {
+            slot,
+            sandbox,
+            beside,
+        };
         gate.check(&sandbox, access)?;
         Ok(guard)
     }
@@ -361,14 +409,18 @@ impl SandboxLocks {
         let slot = Arc::clone(self.slots.lock().entry(sandbox).or_default());
         {
             let mut held = slot.held.lock();
-            while *held {
-                if slot.released.wait_until(&mut held, until).timed_out() && *held {
+            while held.owned {
+                if slot.released.wait_until(&mut held, until).timed_out() && held.owned {
                     return None;
                 }
             }
-            *held = true;
+            held.owned = true;
         }
-        Some(SandboxGuard { slot, sandbox })
+        Some(SandboxGuard {
+            slot,
+            sandbox,
+            beside: false,
+        })
     }
 
     /// Takes the lock only where no call holds it.
@@ -376,12 +428,25 @@ impl SandboxLocks {
         let slot = Arc::clone(self.slots.lock().entry(sandbox).or_default());
         {
             let mut held = slot.held.lock();
-            if *held {
+            if held.owned {
                 return None;
             }
-            *held = true;
+            held.owned = true;
         }
-        Some(SandboxGuard { slot, sandbox })
+        Some(SandboxGuard {
+            slot,
+            sandbox,
+            beside: false,
+        })
+    }
+
+    /// Lends the lock of `sandbox`, which the caller holds, until the answer is dropped; that
+    /// waits for the call that runs on it then.
+    pub fn lend(&self, sandbox: SandboxId) -> Lent {
+        let slot = Arc::clone(self.slots.lock().entry(sandbox).or_default());
+        slot.held.lock().lent = true;
+        slot.released.notify_all();
+        Lent { slot }
     }
 
     /// Whether a call holds the sandbox's lock.
@@ -389,14 +454,14 @@ impl SandboxLocks {
         self.slots
             .lock()
             .get(sandbox)
-            .is_some_and(|slot| *slot.held.lock())
+            .is_some_and(|slot| slot.held.lock().owned)
     }
 
     /// Forgets the locks no call holds or waits for; answers how many it forgot.
     pub fn prune(&self) -> usize {
         let mut slots = self.slots.lock();
         let before = slots.len();
-        slots.retain(|_, slot| Arc::strong_count(slot) > 1 || *slot.held.lock());
+        slots.retain(|_, slot| Arc::strong_count(slot) > 1 || slot.held.lock().owned);
         before - slots.len()
     }
 
@@ -416,6 +481,24 @@ impl SandboxLocks {
 pub struct SandboxGuard {
     slot: Arc<Slot>,
     sandbox: SandboxId,
+    /// Another call lent it.
+    beside: bool,
+}
+
+/// A lock that its holder lent. Dropping it takes the lock back whole.
+#[derive(Debug)]
+pub struct Lent {
+    slot: Arc<Slot>,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut held = self.slot.held.lock();
+        held.lent = false;
+        while held.beside {
+            self.slot.released.wait(&mut held);
+        }
+    }
 }
 
 impl SandboxGuard {
@@ -427,8 +510,15 @@ impl SandboxGuard {
 
 impl Drop for SandboxGuard {
     fn drop(&mut self) {
-        *self.slot.held.lock() = false;
-        self.slot.released.notify_one();
+        {
+            let mut held = self.slot.held.lock();
+            match self.beside {
+                true => held.beside = false,
+                false => held.owned = false,
+            }
+        }
+        // Who waits may each wait for something else: the lock, a loan, or its end.
+        self.slot.released.notify_all();
     }
 }
 

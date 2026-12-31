@@ -2090,6 +2090,7 @@ fn a_publication_that_owes_work_keeps_all_that_it_names_and_stops_no_reclaim() {
         content_names: false,
         recorded: None,
         derived_from: None,
+        shared: None,
     }));
     assert!(super::swap(core, JobPhase::Blocked, &job).unwrap());
     assert_eq!(

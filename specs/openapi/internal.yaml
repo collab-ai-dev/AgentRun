@@ -7811,6 +7811,9 @@ components:
         durable_location: {type: string, minLength: 1, description: "The root's durable location, `origin://<origin>/objects/<name>.<copy>`: the copy of its disk chain document."}
         virtual_size: {type: integer, format: int64, minimum: 0, description: The root disk's bytes.}
         startup: {$ref: "#/components/schemas/SealedArtifactDescriptor"}
+        source_disk_swept:
+          description: Stated where the startup checkpoint is a capture of the source. Whether its guest discarded every block it had freed before the capture; where false, the checkpoint's disk may hold blocks of files that were deleted.
+          type: boolean
     NodeToolkitBuild:
       type: object
       additionalProperties: false

@@ -72,7 +72,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         core.check_alive()?;
         let mutation = request.mutation;
-        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let _lock = core.lock(sandbox, Access::Beside)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {
                 return Err(EngineError::IdempotencyConflict {

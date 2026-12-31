@@ -222,8 +222,9 @@ directory, except the newest layer, so the chain stays about as deep as the hold
 
 A **flat memory image** is a complete memory file that the node decodes from a chain it holds whole;
 a restore maps it with no serving process. It is a serving form, never a checkpoint. A node keeps
-whole only bases: a checkpoint's own chain is never decoded whole; its restores map its parts over
-the base.
+whole what several checkpoints stand on: the memory of a template. The chain of a checkpoint over a
+template is not decoded whole, as that would copy the template's pages once for each checkpoint, on disk and
+in the page cache; its restores map its own part over the template's image ([Build](#build)).
 
 ### Catalog
 
@@ -275,12 +276,30 @@ out; where the push asks `flat_memory`, before every unasked one.
 
 3. Others, by the most recent restore of their checkpoint.
 
+What is built for one of the third kind follows from what its chain stands on:
+
+| The chain's oldest generations | Built |
+|---|---|
+| An image here holds them | The filled copy of the newer generations ([Filled parts](#filled-parts)) |
+| Another chain restored here has them too, or a push names the chain and a template pushed here is under it | An image of those generations, once, and then the filled copy of the newer ones |
+| They are a template's, and nothing else restored here stands on them | Nothing: the restores stay on the devices, until another such chain is restored, an image of the template is here, or the next push |
+| Nothing the node knows | An image of the whole chain |
+
+Where several counts of generations are shared, the fewest are taken: those of the template, and not of one guest's
+earlier checkpoint. A template pushed here sets the least. A checkpoint that can start from a file of its whole chain
+alone (a diff over the rounds of a move) gets that file, and so does every chain on a node that lays no parts. A restore over a
+template that is not decoded is slower than one from a file; that is the price of one copy. For a template of
+1 GiB and 20 checkpoints that wrote 64 MiB each, whole files hold 21 GiB and an image with parts 2.25 GiB (computed).
+
 A link needs no remote process: the settling loop links the image of a startup checkpoint this node built on every node
 ([D-62](../../decisions/register.md#deviations-from-sandbox-lab)). A decode runs only where the remote process serves, every object of the chain is complete locally,
 the maintenance ledger admits the job by its bytes, the filesystem stays under
 `capacity.disk.evict_above`, and no restore of that checkpoint records its first reads. Steps:
 
-1. Ask the remote process to flatten the chain into a staging directory.
+1. Ask the remote process to flatten the chain into a staging directory. The output's name must be free: the remote
+process removes, follows and overwrites nothing that it finds under it, and leaves no file unless the flatten ends well.
+Where the node gives it a file instead (an image that later generations are placed onto, an empty layer), that must be
+a regular file of one name and of the image's length.
 
 2. The remote process first verifies each content-named object end to end, in 4 MiB reads at background priority,
 against the SHA-256 and size the manifest pins: a complete object on the node is complete by the contract of whoever
@@ -297,6 +316,11 @@ and indexes it.
 
 While a flatten runs, the control process looks every second at disk pressure and at the room left in the output
 directory; pressure that is not normal, or no room, cancels the flatten, which settles as a failed decode.
+
+A flatten whose answer is lost (the connection broke, the node's process ended) may still run, and still fills the disk.
+The control process asks the remote process to stop it, and gives the decode's room back and removes its files only once
+the remote process says that nothing runs. A new life of the node does the same for whatever the staging directories
+hold, and decodes nothing before.
 
 A restore of an image takes a **lease** before admission; an execution that maps an image as its base
 holds the lease for the VM's life. A lease and an eviction take the same lock. Disk pressure evicts

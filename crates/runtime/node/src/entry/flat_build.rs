@@ -5,12 +5,19 @@
 //! `read_first` and installed. One decode runs at a time, and only
 //! where a remote process serves. The image of a checkpoint whose chain a publication encoded
 //! from it is linked instead, on every node.
+//!
+//! A checkpoint's chain stands on its template's generations. An image of the whole chain would hold
+//! the template's pages once for each checkpoint, on disk and in the page cache, so what is decoded is the
+//! template's part, once two chains over it are restored here or a push asks for one, and over it a
+//! part of what each guest wrote. Until then the restores read the remote process's devices. A chain
+//! that stands on nothing the node knows, or that a restore needs as one file, is decoded whole.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{GenerationData, MemoryChainDocument, PAGE_SIZE};
+use agentrun_identity::ChainIdentity;
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenJob, IntoLayer, Onto};
 use agentrun_vmm_driver::Driver;
@@ -66,8 +73,21 @@ enum Step {
     /// Decoded and installed.
     Installed,
     Waiting,
+    /// Nothing else that is restored here stands on what the chain stands on.
+    Alone,
     Failed,
     Corrupt,
+}
+
+/// What is made of a chain that no image here is a beginning of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Below {
+    /// An image of the whole chain.
+    Whole,
+    /// An image of so many of its lowest generations, and a part over it.
+    Base(usize),
+    /// Nothing: its restores share the device of what it stands on.
+    Device,
 }
 
 impl Step {
@@ -75,6 +95,7 @@ impl Step {
         match self {
             Step::Offered | Step::Installed => BuildEnd::Built,
             Step::Waiting => BuildEnd::Waiting,
+            Step::Alone => BuildEnd::Alone,
             Step::Failed => BuildEnd::Failed,
             Step::Corrupt => BuildEnd::Corrupt,
         }
@@ -114,10 +135,8 @@ impl<D: Driver + 'static> Engine<D> {
         // image a publication encoded its chain from is linked, as a crash may have left one
         // unlinked. A link needs no remote process.
         if core.flat_builds.first_pass() {
-            let cleared = core.flat.clear_staging() + core.parts.clear_staging();
-            if cleared > 0 {
-                tracing::info!(cleared, "unfinished flat memory builds were removed");
-            }
+            core.flat_builds.leave(core.flat.left_staged());
+            core.flat_builds.leave(core.parts.left_staged());
             // So is every startup image whose recording ended: a stop between its record and its
             // link, or a recording that ended before the reconcile, left it unlinked.
             let recorded = crate::entry::recorder::recorded_images(core);
@@ -130,7 +149,9 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
-        if !core.remote.flattens() {
+        // The room that a decode of a previous life still fills is counted nowhere: no other starts
+        // until the remote process says that none of them runs.
+        if !clear_left(core) || !core.remote.flattens() {
             return report;
         }
         let due = core.flat_builds.due(Instant::now());
@@ -144,7 +165,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .ended(wanted.chain, step.end(), Instant::now());
             match step {
                 Step::Offered => {}
-                Step::Waiting => report.waiting += 1,
+                Step::Waiting | Step::Alone => report.waiting += 1,
                 Step::Installed => {
                     report.built += 1;
                     break;
@@ -179,7 +200,7 @@ fn build_one<D: Driver + 'static>(
     let Some(root) = root.map(Path::to_path_buf) else {
         return Step::Waiting;
     };
-    let offer = core.flat.offer_in(&generations, &root);
+    let mut offer = core.flat.offer_in(&generations, &root);
     if offer
         .as_ref()
         .is_some_and(|offer| offer.generations == generations.len())
@@ -189,6 +210,24 @@ fn build_one<D: Driver + 'static>(
     let dirs = core.chain_object_dirs();
     if !held_whole(&dirs, &document) {
         return Step::Waiting;
+    }
+    if offer.is_none() {
+        match below(core, wanted, &generations) {
+            Below::Whole => {}
+            Below::Device => return Step::Alone,
+            Below::Base(base) => {
+                match build_base(core, wanted, &document, base, &root, stop) {
+                    Step::Installed | Step::Offered => {}
+                    ended => return ended,
+                }
+                core.flat_builds
+                    .image_of(generations.get(..base).unwrap_or_default());
+                offer = core.flat.offer_in(&generations, &root);
+                if offer.is_none() {
+                    return Step::Waiting;
+                }
+            }
+        }
     }
     // An image of a prefix is there: the newer generations are filled into a part laid over it,
     // which writes only their pages and shares the image's page cache with every chain over it.
@@ -215,26 +254,110 @@ fn build_one<D: Driver + 'static>(
             }
         };
     }
+    build_image(
+        core,
+        wanted,
+        wanted.chain,
+        (manifest, &document),
+        &root,
+        stop,
+    )
+}
+
+/// What to make of the chain `wanted` of `generations`, of which no image is a beginning.
+fn below<D: Driver + 'static>(
+    core: &Core<D>,
+    wanted: &Wanted,
+    generations: &[GenerationNames],
+) -> Below {
+    if wanted.whole || !core.assembly.lays_parts() {
+        return Below::Whole;
+    }
+    let template = core
+        .template_part(wanted.chain)
+        .and_then(|part| usize::try_from(part.first).ok());
+    let shared = core
+        .flat_builds
+        .shared(wanted.chain, generations, template.unwrap_or(1));
+    match (template, shared) {
+        (Some(template), shared) if shared.is_some() || wanted.pushed => Below::Base(template),
+        (Some(_), _) => Below::Device,
+        (None, Some(shared)) if shared < generations.len() => Below::Base(shared),
+        (None, None) if !wanted.pushed && stands_on_a_template(core, wanted.chain) => Below::Device,
+        (None, _) => Below::Whole,
+    }
+}
+
+/// Whether the checkpoint of `chain` says that its memory lies over a startup checkpoint's.
+fn stands_on_a_template<D: Driver + 'static>(core: &Core<D>, chain: ChainIdentity) -> bool {
+    core.checkpoint_of(&chain)
+        .and_then(|artifact| crate::entry::create::load_checkpoint(core, &artifact).ok())
+        .is_some_and(|checkpoint| checkpoint.memory_base.is_some())
+}
+
+/// Builds the image of the `base` lowest generations of `document`, the chain `wanted`: a chain of
+/// their own, whose image every chain over them finds by their names.
+fn build_base<D: Driver + 'static>(
+    core: &Core<D>,
+    wanted: &Wanted,
+    document: &MemoryChainDocument,
+    base: usize,
+    root: &Path,
+    stop: &dyn Fn() -> bool,
+) -> Step {
+    let mut lowest = document.clone();
+    lowest.generations.truncate(base);
+    let frozen = match lowest.freeze() {
+        Ok(frozen) => frozen,
+        Err(error) => {
+            tracing::warn!(chain = %wanted.chain, base, %error, "the generations under a checkpoint are no chain");
+            return Step::Corrupt;
+        }
+    };
+    let chain = frozen.identity();
+    let manifest = String::from_utf8_lossy(frozen.bytes()).into_owned();
+    tracing::info!(over = %wanted.chain, %chain, base, "the memory that several checkpoints stand on is decoded once");
+    build_image(
+        core,
+        wanted,
+        chain,
+        (manifest, frozen.document()),
+        root,
+        stop,
+    )
+}
+
+/// Builds the image of `chain`, whose document and its text are `chained`, in the catalog's `root`,
+/// for the tenant of `wanted`.
+fn build_image<D: Driver + 'static>(
+    core: &Core<D>,
+    wanted: &Wanted,
+    chain: ChainIdentity,
+    (manifest, document): (String, &MemoryChainDocument),
+    root: &Path,
+    stop: &dyn Fn() -> bool,
+) -> Step {
+    let generations = GenerationNames::of_chain(document);
     let memory = document.total_pages().saturating_mul(PAGE_SIZE);
-    let bytes = image_bytes(&document).min(memory);
+    let bytes = image_bytes(document).min(memory);
     let marks = core.settings.disk_watermarks;
     let need = Need {
         staging: 0,
         output: bytes,
-        pins: chain_objects(&document)
+        pins: chain_objects(document)
             .into_iter()
             .map(|object| (object.name.to_string(), object.size))
             .collect(),
     };
     // Held until the image is installed or its staging removed.
-    let _charge = match core.ledger.background(&root, &need) {
+    let _charge = match core.ledger.background(root, &need) {
         Ok(charge) => charge,
         Err(refused) => {
-            tracing::debug!(chain = %wanted.chain, %refused, "a flat memory build waits for room");
+            tracing::debug!(%chain, %refused, "a flat memory build waits for room");
             return Step::Waiting;
         }
     };
-    let (id, staged) = match core.flat.stage_in(&root) {
+    let (id, staged) = match core.flat.stage_in(root) {
         Ok(staged) => staged,
         Err(error) => {
             tracing::warn!(%error, "a flat memory image was not staged");
@@ -243,24 +366,24 @@ fn build_one<D: Driver + 'static>(
     };
     let job = FlattenJob {
         version: RecordVersion::CURRENT,
-        key: format!("flat-memory-{id}"),
+        key: job_key(&staged),
         manifest,
         source: "node".to_owned(),
         tenant_id: wanted.tenant,
         grants: Vec::new(),
-        roots: dirs,
+        roots: core.chain_object_dirs(),
         output: staged.join(IMAGE_FILE),
         onto: None,
         keep_writable: false,
         into: None,
     };
     let failed = |step: Step, why: &str| {
-        tracing::warn!(chain = %wanted.chain, image = %id, why, "a flat memory image's build failed");
+        tracing::warn!(%chain, image = %id, why, "a flat memory image's build failed");
         let _ = std::fs::remove_dir_all(&staged);
         step
     };
     METRICS.flat_memory_decoding.inc();
-    let flattened = flatten_watched(core, &job, &root, marks, stop);
+    let flattened = flatten_watched(core, &job, root, marks, stop);
     METRICS.flat_memory_decoding.dec();
     match flattened {
         Ok(FlattenEnd::Flattened { .. }) => {}
@@ -271,21 +394,18 @@ fn build_one<D: Driver + 'static>(
         }) => return failed(Step::Corrupt, &reason),
         Ok(FlattenEnd::Failed { reason, .. }) => return failed(Step::Failed, &reason),
         Ok(FlattenEnd::Cancelled) => return failed(Step::Failed, "cancelled"),
-        Err(error) => return failed(Step::Failed, &error),
+        Err(no_end) if no_end.is_over() => return failed(Step::Failed, &no_end.to_string()),
+        Err(no_end) => {
+            tracing::warn!(chain = %chain, %no_end, "a flat memory build is left to the node's next life");
+            return Step::Failed;
+        }
     }
     // The image is sealed: no write bit, whoever decoded it.
     if let Err(error) = seal(&job.output) {
         return failed(Step::Failed, &error.to_string());
     }
     let read_first = read_first_of(&document.prefetch, memory);
-    let entry = match FlatEntry::describe(
-        &staged,
-        id,
-        wanted.chain,
-        generations,
-        IMAGE_FILE,
-        read_first,
-    ) {
+    let entry = match FlatEntry::describe(&staged, id, chain, generations, IMAGE_FILE, read_first) {
         Ok(entry) => entry,
         Err(error) => return failed(Step::Failed, &error.to_string()),
     };
@@ -294,10 +414,10 @@ fn build_one<D: Driver + 'static>(
     }
     match core.flat.install(&staged) {
         Ok(Installed::Offered(_)) => {
-            let artifact = core.checkpoint_of(&wanted.chain);
+            let artifact = core.checkpoint_of(&chain);
             tracing::info!(
                 artifact = artifact.map(tracing::field::display),
-                chain = %wanted.chain,
+                %chain,
                 image = %id,
                 pushed = wanted.pushed,
                 "a flat memory image is built"
@@ -354,16 +474,9 @@ fn build_part<D: Driver + 'static>(
         let _ = std::fs::remove_file(&staged);
         step
     };
-    let key = staged
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .map_or_else(
-            || "memory-part".to_owned(),
-            |stem| format!("memory-part-{stem}"),
-        );
     let job = FlattenJob {
         version: RecordVersion::CURRENT,
-        key,
+        key: job_key(&staged),
         manifest,
         source: "node".to_owned(),
         tenant_id: wanted.tenant,
@@ -392,7 +505,11 @@ fn build_part<D: Driver + 'static>(
         }) => return failed(Step::Corrupt, &reason),
         Ok(FlattenEnd::Failed { reason, .. }) => return failed(Step::Failed, &reason),
         Ok(FlattenEnd::Cancelled) => return failed(Step::Failed, "cancelled"),
-        Err(error) => return failed(Step::Failed, &error),
+        Err(no_end) if no_end.is_over() => return failed(Step::Failed, &no_end.to_string()),
+        Err(no_end) => {
+            tracing::warn!(chain = %wanted.chain, %no_end, "a flat memory build is left to the node's next life");
+            return Step::Failed;
+        }
     }
     if let Err(error) = seal(&staged) {
         return failed(Step::Failed, &error.to_string());
@@ -562,18 +679,86 @@ pub(crate) fn pressed(reading: Option<DiskReading>, marks: DiskWatermarks) -> bo
     })
 }
 
+/// The key of the flatten that writes to `staged`, a name in the staging of an image or of a part:
+/// the next life of this node finds it by the name.
+pub(crate) fn job_key(staged: &Path) -> String {
+    let name = staged.file_stem().and_then(|stem| stem.to_str());
+    format!("flat-memory-{}", name.unwrap_or("unnamed"))
+}
+
+/// Removes what a previous life of this node left staged, each name once the remote process says
+/// that no flatten writes to it any more. Answers whether nothing is left.
+fn clear_left<D: Driver + 'static>(core: &Core<D>) -> bool {
+    let left = core.flat_builds.take_left();
+    if left.is_empty() {
+        return true;
+    }
+    let (mut cleared, mut stay) = (0, Vec::new());
+    for path in left {
+        if let Err(error) = core.remote.cancel_flatten(&job_key(&path)) {
+            tracing::info!(path = %path.display(), %error, "an unfinished flat memory build is still written to");
+            stay.push(path);
+            continue;
+        }
+        let gone = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(_) => continue,
+        };
+        match gone {
+            Ok(()) => cleared += 1,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "an unfinished flat memory build was not removed");
+            }
+        }
+    }
+    if cleared > 0 {
+        tracing::info!(cleared, "unfinished flat memory builds were removed");
+    }
+    let is_clear = stay.is_empty();
+    core.flat_builds.leave(stay);
+    is_clear
+}
+
+/// Why a flatten came to no end of its own.
+#[derive(Debug)]
+pub(crate) enum NoEnd {
+    /// Nothing of it runs any more.
+    Over(String),
+    /// This node stops before the remote process said so: what the flatten writes to stays, and
+    /// the node's next life asks.
+    Unsettled(String),
+}
+
+impl NoEnd {
+    /// Whether its output may be removed, and its room given back.
+    pub(crate) fn is_over(&self) -> bool {
+        matches!(self, NoEnd::Over(_))
+    }
+}
+
+impl std::fmt::Display for NoEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoEnd::Over(why) => f.write_str(why),
+            NoEnd::Unsettled(why) => write!(f, "{why}; it may still run"),
+        }
+    }
+}
+
 /// Runs `job` on the remote process while the disk of `root` is looked at every second;
-/// pressure, no room, or `stop` cancels it, which ends it `Cancelled`.
+/// pressure, no room, or `stop` cancels it, which ends it `Cancelled`. A lost answer is no end: the
+/// remote process may go on writing, so it is asked to stop until it says that nothing runs.
 pub(crate) fn flatten_watched<D: Driver + 'static>(
     core: &Core<D>,
     job: &FlattenJob,
     root: &Path,
     marks: DiskWatermarks,
     stop: &dyn Fn() -> bool,
-) -> Result<FlattenEnd, String> {
+) -> Result<FlattenEnd, NoEnd> {
     let remote = &core.remote;
     let (send, receive) = mpsc::channel();
-    std::thread::scope(|scope| {
+    let answer = std::thread::scope(|scope| {
         scope.spawn(move || {
             let _ = send.send(remote.flatten(job));
         });
@@ -598,7 +783,23 @@ pub(crate) fn flatten_watched<D: Driver + 'static>(
                 }
             }
         }
-    })
+    });
+    let why = match answer {
+        Ok(end) => return Ok(end),
+        Err(why) => why,
+    };
+    let mut told = false;
+    while let Err(error) = remote.cancel_flatten(&job.key) {
+        if !told {
+            told = true;
+            tracing::warn!(%why, %error, key = %job.key, "a flatten gave no answer and may still run: its room stays taken until it is known to be over");
+        }
+        if stop() {
+            return Err(NoEnd::Unsettled(why));
+        }
+        std::thread::sleep(FLATTEN_WATCH);
+    }
+    Err(NoEnd::Over(why))
 }
 
 #[cfg(test)]

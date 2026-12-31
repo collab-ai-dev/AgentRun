@@ -324,7 +324,7 @@ pub(crate) fn tell_rounds_failure<D: Driver + 'static>(
     let reason = match unstopped {
         HandoffUnstopped::NotConverging => "not_converging",
         HandoffUnstopped::TargetFailed => "target_failed",
-        HandoffUnstopped::SourceFailed => "source_failed",
+        HandoffUnstopped::SourceFailed | HandoffUnstopped::HookAborted => "source_failed",
     };
     let failure = HandoffFailure {
         reason,

@@ -11686,6 +11686,10 @@
     },
     "startup": {
      "$ref": "#/$defs/SealedArtifactDescriptor"
+    },
+    "source_disk_swept": {
+     "description": "Stated where the startup checkpoint is a capture of the source. Whether its guest discarded every block it had freed before the capture; where false, the checkpoint's disk may hold blocks of files that were deleted.",
+     "type": "boolean"
     }
    }
   },

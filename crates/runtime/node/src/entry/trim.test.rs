@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use agentrun_identity::ArtifactId;
 use agentrun_node_store::{ExpiryAction, NodeState};
 
 use super::*;
@@ -198,4 +199,66 @@ fn a_round_goes_on_until_the_guest_swept_every_range() {
     let mut apart = keys.clone();
     apart.dedup();
     assert!(keys.len() >= 2 && apart == keys, "{keys:?}");
+}
+
+/// The disk of a version with its source's memory is read by whoever creates from the version: the
+/// sweep before its capture goes on over every turn, and its end is told.
+#[test]
+fn a_captured_source_is_swept_whole_first_and_its_answer_says_whether_it_was() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let answers = |answer| {
+        let mut script = node.guest.script.lock();
+        script.reclaim_answers.insert(ReclaimStep::Fstrim, answer);
+    };
+    let request = || SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact = || ArtifactId::new_v7(false, crate::testing::tenant());
+    let hour = Duration::from_secs(3600);
+    let of = |published: bool, request: SnapshotRequest, deadline: Duration| {
+        let version = ArtifactId::new_v7(published, crate::testing::tenant());
+        let deadline = Instant::now() + deadline;
+        let engine = node.engine();
+        engine.snapshot_source(id, request, artifact(), version, deadline)
+    };
+    let source = |request, deadline| of(false, request, deadline).unwrap().1;
+    let rounds = || {
+        let script = node.guest.script.lock();
+        script.trim_rounds.clone()
+    };
+
+    // The guest answers three times that its time was over: it is asked on, with one round's name.
+    answers(ReclaimResult::TimedOut);
+    let first = request();
+    let round = Some(first.mutation.operation_id.to_string());
+    std::thread::scope(|scope| {
+        let captured = scope.spawn(|| source(first, hour));
+        while rounds().len() < 3 {
+            std::thread::yield_now();
+        }
+        answers(ReclaimResult::Ran);
+        assert!(captured.join().unwrap());
+    });
+    assert!(rounds().len() >= 4 && rounds().iter().all(|named| *named == round));
+
+    // The capture is made: a repetition sweeps nothing, and cannot say what the first did.
+    let asked = rounds().len();
+    assert!(!source(first, hour));
+    assert_eq!(rounds().len(), asked);
+
+    // One that never ends, and one whose filesystem discards nothing, are captured and told.
+    answers(ReclaimResult::TimedOut);
+    assert!(!source(request(), Duration::from_millis(200)));
+    answers(ReclaimResult::Unsupported);
+    assert!(!source(request(), hour));
+
+    // Every tenant reads a published version's disk: it is refused with nothing captured.
+    let refused = request();
+    assert!(of(true, refused, hour).is_err());
+    let core = &node.engine().core;
+    assert!(!is_known(core, id, refused.mutation.operation_id));
+    answers(ReclaimResult::Ran);
+    assert!(of(true, request(), hour).unwrap().1);
 }

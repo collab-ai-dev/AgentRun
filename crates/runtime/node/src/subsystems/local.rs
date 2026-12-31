@@ -334,7 +334,7 @@ pub struct LocalAssembly {
     templates: RwLock<AHashMap<String, Arc<TemplateRecord>>>,
     layered: Mutex<AHashMap<(SandboxId, u64), LayeredMemory>>,
     folds: MemoryFolds,
-    served: Option<ServedRuns>,
+    served: Option<Arc<ServedRuns>>,
     base_data: BaseDataCache,
     /// The closures recorders restore over, by recorder.
     recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
@@ -350,19 +350,27 @@ pub struct LocalAssembly {
     run_names: RunNames,
 }
 
-/// A base file's identity and the memory's size: device, inode, length, change time (seconds
-/// and nanoseconds), size.
-type BaseIdentity = (u64, u64, u64, i64, i64, u64);
+/// What a base's data were sought for: its length, its modification time (seconds and nanoseconds)
+/// and the memory's size. The change time is none of it: each start links the base into its VM's
+/// directory and each end unlinks it, and both set that time on a file nobody wrote.
+type BaseStamp = (u64, i64, i64, u64);
 
 /// The memory bases' data cached at most: one per base a node's restores stand on.
 const BASE_DATA_CACHED: usize = 256;
 
-/// The data blocks of memory bases, by the base file's identity (device, inode, length and
-/// change time) and the memory's size: a base is never written once placed, so a seal seeks its
-/// data once, not at every seal of every guest over it.
+/// The data blocks of one base, as they were sought last. Its lock is held over the seeks, so the
+/// pauses of one moment seek a base once and those of other bases wait for none of it.
+#[derive(Debug, Default)]
+struct BaseData(Mutex<Option<SoughtData>>);
+
+/// The data blocks of a file and what they were sought for.
+type SoughtData = (BaseStamp, Arc<Vec<std::ops::Range<u64>>>);
+
+/// The data blocks of memory bases, by the base file's device and inode: a base is never written
+/// once placed, so a seal seeks its data once, not at every seal of every guest over it.
 #[derive(Debug, Default)]
 struct BaseDataCache {
-    known: Mutex<AHashMap<BaseIdentity, Arc<Vec<std::ops::Range<u64>>>>>,
+    known: Mutex<AHashMap<(u64, u64), Arc<BaseData>>>,
     /// The seeks made: a cache that missed.
     sought: std::sync::atomic::AtomicU64,
 }
@@ -377,25 +385,25 @@ impl BaseDataCache {
         size: u64,
     ) -> agentrun_chains::Result<Arc<Vec<std::ops::Range<u64>>>> {
         use std::os::unix::fs::MetadataExt;
-        let key = (
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-            size,
-        );
-        if let Some(known) = self.known.lock().get(&key) {
-            return Ok(Arc::clone(known));
+        let key = (meta.dev(), meta.ino());
+        let stamp = (meta.len(), meta.mtime(), meta.mtime_nsec(), size);
+        let of_file = {
+            let mut known = self.known.lock();
+            if !known.contains_key(&key) && known.len() >= BASE_DATA_CACHED {
+                known.clear();
+            }
+            Arc::clone(known.entry(key).or_default())
+        };
+        let mut found = of_file.0.lock();
+        if let Some((of, data)) = found.as_ref()
+            && *of == stamp
+        {
+            return Ok(Arc::clone(data));
         }
         self.sought
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let data = Arc::new(agentrun_chains::data_blocks(base, size)?);
-        let mut known = self.known.lock();
-        if known.len() >= BASE_DATA_CACHED {
-            known.clear();
-        }
-        known.insert(key, Arc::clone(&data));
+        *found = Some((stamp, Arc::clone(&data)));
         Ok(data)
     }
 }
@@ -1131,7 +1139,10 @@ impl LocalAssembly {
 
     /// The same assembly serving published closures it does not hold whole from `backings`.
     pub fn with_backings(mut self, backings: Arc<dyn ServedBackings>) -> Self {
-        self.served = Some(ServedRuns::new(backings, self.settings.served_memory));
+        self.served = Some(Arc::new(ServedRuns::new(
+            backings,
+            self.settings.served_memory,
+        )));
         self
     }
 
@@ -1218,7 +1229,7 @@ impl LocalAssembly {
     }
 
     /// The served runs; a node with no backings serves no closure.
-    fn served_runs(&self) -> Result<&ServedRuns, BoxError> {
+    fn served_runs(&self) -> Result<&Arc<ServedRuns>, BoxError> {
         self.served.as_ref().ok_or_else(|| {
             boxed(EngineError::Unsupported {
                 what: "a closure the remote process serves, on a node that opens no backing"
@@ -4041,7 +4052,7 @@ impl StartAssembly for LocalAssembly {
     }
 
     fn serves_remote(&self) -> bool {
-        self.served.as_ref().is_some_and(ServedRuns::serves)
+        self.served.as_ref().is_some_and(|served| served.serves())
     }
 
     fn remote_withdrawn(&self) -> Option<String> {
@@ -4231,6 +4242,22 @@ impl StartAssembly for LocalAssembly {
         self.served
             .as_ref()
             .is_some_and(|served| served.holds(sandbox, generation))
+    }
+
+    fn owes_closes(&self) -> bool {
+        self.served.as_ref().is_some_and(|served| served.owes())
+    }
+
+    fn close_owed_backings(&self) -> Vec<(crate::subsystems::BackingKind, SandboxId, u64)> {
+        (self.served.as_ref()).map_or_else(Vec::new, |served| served.close_owed())
+    }
+
+    fn keep_device(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<crate::subsystems::KeptDevice> {
+        (self.served.as_ref()).and_then(|served| served.keep(sandbox, generation))
     }
 
     fn release_checkpoint(&self, directory: &Path) -> Result<(), BoxError> {

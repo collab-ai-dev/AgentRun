@@ -27,6 +27,9 @@ pub struct NodeTemplatePublished {
     pub virtual_size: u64,
     #[serde(rename = "startup", skip_serializing_if = "Option::is_none")]
     pub startup: Option<models::SealedArtifactDescriptor>,
+    /// Stated where the startup checkpoint is a capture of the source. Whether its guest discarded every block it had freed before the capture; where false, the checkpoint's disk may hold blocks of files that were deleted.
+    #[serde(rename = "source_disk_swept", skip_serializing_if = "Option::is_none")]
+    pub source_disk_swept: Option<bool>,
 }
 
 impl NodeTemplatePublished {
@@ -49,6 +52,7 @@ impl NodeTemplatePublished {
             durable_location,
             virtual_size,
             startup: None,
+            source_disk_swept: None,
         }
     }
 }

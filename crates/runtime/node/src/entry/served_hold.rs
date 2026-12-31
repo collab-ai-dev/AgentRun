@@ -357,6 +357,7 @@ fn fetch_into<D: Driver + 'static>(
             digest: crate::entry::remote::granted_key(&closure.grants, object.name),
             size: object.size,
             name: object.name.to_string(),
+            source: closure.holder_source(),
         })
         .collect();
     let fetched = core

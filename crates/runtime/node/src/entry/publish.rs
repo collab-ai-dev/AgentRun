@@ -1102,7 +1102,7 @@ impl<D: Driver + 'static> Engine<D> {
         // an image of this chain and never the diff: the build makes it from now, so that the
         // fallback finds it at once rather than a refusal that ends the move.
         core.flat_builds
-            .note_beside(chain, checkpoint.sandbox_id.tenant(), directory);
+            .note_whole(chain, checkpoint.sandbox_id.tenant(), directory);
         Ok(Some((
             agentrun_publication::MemoryPlan::Sealed {
                 file: layout.image,

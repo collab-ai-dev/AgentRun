@@ -110,6 +110,34 @@ impl<D: Driver + 'static> Engine<D> {
         self.snapshot_as(sandbox, request, Some(artifact), false, capture)
     }
 
+    /// The startup checkpoint of a version that carries its source's memory: the running source
+    /// captured as `artifact` with its disks, once its guest discarded every block it had freed.
+    /// Whoever may create from `version` reads those disks block for block. Answers too whether
+    /// the guest swept all of them before `deadline`; what it did not is in the checkpoint, and a
+    /// version that every tenant may create from is refused for it, with nothing captured.
+    pub fn snapshot_source(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+        artifact: ArtifactId,
+        version: ArtifactId,
+        deadline: std::time::Instant,
+    ) -> Result<(SnapshotOutcome, bool)> {
+        self.core.check_alive()?;
+        let operation = request.mutation.operation_id;
+        let swept =
+            crate::entry::trim::sweep_before_capture(&self.core, sandbox, operation, deadline);
+        if !swept && version.is_published() {
+            return Err(EngineError::Unsupported {
+                what: "a published template with its source's memory from a sandbox whose guest did                        not discard every block it freed: its disk may hold deleted files, and every                        tenant could read them"
+                    .to_owned(),
+                location: snafu::location!(),
+            });
+        }
+        let captured = self.snapshot_named(sandbox, request, artifact)?;
+        Ok((captured, swept))
+    }
+
     /// An online capture named `artifact` where one is given (a replica round's recovery
     /// checkpoint), running the guest's hooks only where `hooks` says. The live mounts' policy
     /// allows or refuses it as a `capture`.

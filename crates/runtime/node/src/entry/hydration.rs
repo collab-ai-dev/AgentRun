@@ -13,7 +13,7 @@
 //! sparse cache), at `disk` and `full` also the whole chain, keyed as a running disk's job is. At
 //! `hot` its hot jobs follow every disk job: its memory chain's playback plan (`hot-memory-<chain>`),
 //! each disk chain's read record (`hot-rootfs-<document>`) and each overlay image's recorded first
-//! reads (`hot-image-<chain>`, the image's chain identity), cut at `hydration.hot_memory_cap_bytes`,
+//! reads (`hot-image-<chain>-<reads>`, the image's chain identity and a digest of the reads), cut at `hydration.hot_memory_cap_bytes`,
 //! `hydration.hot_disk_cap_bytes` and `hydration.hot_image_cap_bytes`,
 //! warmed into the sparse cache, held in the ledger of hot entries (`hot`). Between the disk and
 //! the hot jobs, each image of a template held at its head whose chain the node was told makes
@@ -63,7 +63,7 @@ use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, SandboxId, Tena
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{Grant, LogicalExtent};
 use agentrun_node_channel::records::jobs::{
-    Fate, ForgetRanges, HotJob, HotOutcome, HydrationJob, JobKind, JobObject,
+    Fate, ForgetRanges, HotJob, HotOutcome, HotRange, HydrationJob, JobKind, JobObject,
 };
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
@@ -365,6 +365,17 @@ impl WantedTemplate {
     }
 }
 
+/// A digest of the extents `reads`, to tell one image's records apart.
+fn reads_digest(reads: &[agentrun_artifact_format::Extent]) -> u64 {
+    let mut bytes = Vec::with_capacity(reads.len() * 16);
+    for extent in reads {
+        bytes.extend_from_slice(&extent.offset.to_le_bytes());
+        bytes.extend_from_slice(&extent.length.to_le_bytes());
+    }
+    let digest = ObjectDigest::of_bytes(&bytes);
+    (digest.as_bytes().iter().take(8)).fold(0, |high, byte| high << 8 | u64::from(*byte))
+}
+
 /// The pulls of one template that may fail before the loop leaves it to the template's next
 /// start.
 pub const PULL_TRIES: u32 = 3;
@@ -393,10 +404,10 @@ struct HydrationState {
     standings: Arc<Standings>,
     /// The hot entries.
     hot: HotLedger,
+    /// What entries that are gone brought in and the remote process has not let go of yet.
+    unforgotten: Vec<HotRange>,
     /// What this engine last added to the process's hot entries, held bytes, budget and cut bytes.
     hot_reported: (i64, i64, i64, i64),
-    /// When the first pass ran: an idle entry's span counts from it where nothing started since.
-    epoch: Option<Instant>,
     /// The held checkpoints whose asked flat forms are settled.
     ready: Vec<ArtifactId>,
     /// The keys of the jobs that waited at the last pass, in their places.
@@ -412,6 +423,12 @@ impl Hydration {
     /// Records a start of `reference`: a template's or a checkpoint's.
     pub(crate) fn started(&self, reference: String) {
         self.started.lock().insert(reference, Instant::now());
+    }
+
+    /// Forgets the starts that are `idle` ago: to the hot entries they are none.
+    fn forget_starts(&self, now: Instant, idle: Duration) {
+        let mut started = self.started.lock();
+        started.retain(|_, at| now.saturating_duration_since(*at) < idle);
     }
 
     /// The last start of any of `references`.
@@ -688,7 +705,10 @@ impl<D: Driver + 'static> Engine<D> {
                 continue;
             };
             let identity = ObjectDigest::from_bytes(*record.image.as_bytes());
-            let key = format!("hot-image-{identity}");
+            // Many templates stand on one image, and each starts another program from it: the
+            // jobs of two checkpoints are one only where they read the same.
+            let read = reads_digest(reads);
+            let key = format!("hot-image-{identity}-{read:016x}");
             if held.hot.iter().any(|chain| chain.key == key) {
                 continue;
             }
@@ -761,6 +781,7 @@ impl<D: Driver + 'static> Engine<D> {
                                     digest: key.to_owned(),
                                     size: object.size,
                                     name: "image-reads".to_owned(),
+                                    source: None,
                                 }],
                                 &staging,
                                 deadline,
@@ -986,7 +1007,6 @@ impl<D: Driver + 'static> Engine<D> {
         {
             let now = Instant::now();
             let mut state = core.hydration.state.lock();
-            state.epoch.get_or_insert(now);
             state.hot.derived(
                 jobs.iter()
                     .filter(|(_, job)| job.hot.is_some())
@@ -1170,34 +1190,23 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let hydration = &core.hydration;
         let now = Instant::now();
-        let gone = {
+        hydration.forget_starts(now, core.settings.hydration_hot_idle);
+        let (gone, again) = {
             let mut state = hydration.state.lock();
-            let epoch = *state.epoch.get_or_insert(now);
-            state.hot.sweep(
+            let gone = state.hot.sweep(
                 now,
                 core.settings.hydration_hot_budget_bytes,
                 core.settings.hydration_hot_idle,
-                epoch,
                 |starts| hydration.last_start(starts),
-            )
+            );
+            // An entry kept by now may name some of it.
+            let again = std::mem::take(&mut state.unforgotten);
+            (gone, state.hot.unnamed(&again))
         };
+        METRICS.hot_reclaimed_bytes_total.add(self.forget(again));
         for let_go in gone {
             METRICS.hot_let_go_bytes_total.add(let_go.bytes);
-            let reclaimed = if let_go.withdraw.is_empty() {
-                0
-            } else {
-                let ranges = ForgetRanges {
-                    version: RecordVersion::CURRENT,
-                    ranges: let_go.withdraw,
-                };
-                match core.remote.forget(&ranges) {
-                    Ok(reclaimed) => reclaimed,
-                    Err(error) => {
-                        tracing::warn!(key = %let_go.key, %error, "a hot entry's chunks were not withdrawn");
-                        0
-                    }
-                }
-            };
+            let reclaimed = self.forget(let_go.withdraw);
             METRICS.hot_reclaimed_bytes_total.add(reclaimed);
             tracing::info!(
                 key = %let_go.key,
@@ -1206,6 +1215,27 @@ impl<D: Driver + 'static> Engine<D> {
                 reclaimed,
                 "a hot entry is let go"
             );
+        }
+    }
+
+    /// Has the remote process let go of `ranges`, at the next pass again where it does not now;
+    /// answers the bytes that the disk has back.
+    fn forget(&self, ranges: Vec<HotRange>) -> u64 {
+        if ranges.is_empty() {
+            return 0;
+        }
+        let asked = ForgetRanges {
+            version: RecordVersion::CURRENT,
+            ranges,
+        };
+        match self.core.remote.forget(&asked) {
+            Ok(reclaimed) => reclaimed,
+            Err(error) => {
+                tracing::warn!(%error, "the chunks of hot entries that are gone stay for now");
+                let mut state = self.core.hydration.state.lock();
+                state.unforgotten.extend(asked.ranges);
+                0
+            }
         }
     }
 
@@ -1416,11 +1446,12 @@ impl<D: Driver + 'static> Engine<D> {
         };
         match agentrun_remote_reads::evict_oldest(dir, need) {
             Ok(report) => {
-                if report.evicted > 0 || report.in_use > 0 {
+                if report.evicted > 0 || report.in_use > 0 || report.failed > 0 {
                     tracing::info!(
                         evicted = report.evicted,
                         evicted_bytes = report.evicted_bytes,
                         in_use = report.in_use,
+                        failed = report.failed,
                         need,
                         "the disk guard evicted sparse chunks"
                     );

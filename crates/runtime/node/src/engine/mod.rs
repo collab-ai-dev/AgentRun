@@ -250,6 +250,17 @@ pub(crate) fn part_after(held: usize, total: usize) -> Option<(u32, u32)> {
     Some((u32::try_from(held).ok()?, u32::try_from(total - 1).ok()?))
 }
 
+/// Whether generations `first` to `last` of `document` hold a page of data: a part device presents
+/// those pages, and one of generations that own nothing, or zeros only, would present none. A chain
+/// over such a part is restored over the device of the whole chain.
+pub(crate) fn holds_data(
+    document: &agentrun_artifact_format::MemoryChainDocument,
+    (first, last): (u32, u32),
+) -> bool {
+    (document.generations.iter().zip(0u32..))
+        .any(|(generation, at)| (first..=last).contains(&at) && generation.data_pages() > 0)
+}
+
 /// The engine's state, shared by every call and thread.
 pub(crate) struct Core<D: Driver> {
     pub(crate) settings: EngineSettings,
@@ -2026,10 +2037,12 @@ impl<D: Driver + 'static> Core<D> {
             }),
             // The part from its device over the image: the mapped source of the older
             // generations, and the device of the newer ones only.
-            None if part_device => Some(crate::flat::Offer {
-                remote: Some(crate::flat::RemotePart { chain, first, last }),
-                ..offer
-            }),
+            None if part_device && holds_data(document, (first, last)) => {
+                Some(crate::flat::Offer {
+                    remote: Some(crate::flat::RemotePart { chain, first, last }),
+                    ..offer
+                })
+            }
             None => None,
         }
     }
@@ -2087,6 +2100,16 @@ impl<D: Driver + 'static> Core<D> {
             .max()?;
         let (first, last) = part_after(held, generations.len())?;
         Some(crate::flat::RemotePart { chain, first, last })
+    }
+
+    /// [`Core::template_part`] where a device can present it.
+    pub(crate) fn template_part_device(
+        &self,
+        chain: agentrun_identity::ChainIdentity,
+    ) -> Option<crate::flat::RemotePart> {
+        let part = self.template_part(chain)?;
+        let (_, document) = self.chain_document(chain)?;
+        holds_data(&document, (part.first, part.last)).then_some(part)
     }
 
     /// The filled part `part` where a run in the data directory of `beside` can link it: itself, or

@@ -37,7 +37,7 @@ pub enum Health {
     NotServing,
     /// It stopped beating, or its shared state stalls.
     Hung,
-    /// Its watch ended and no dial reaches it.
+    /// Its watch ended, and no beat was read since.
     Down,
 }
 
@@ -78,7 +78,8 @@ struct Seen {
     beat: Option<Beat>,
     /// Since when beats flow with no gap over two beats.
     flowing: Option<Instant>,
-    ended: bool,
+    /// Why the last watch ended, until the next beat.
+    ended: Option<String>,
 }
 
 /// What the node's watch of the remote process saw, and its judgement.
@@ -95,11 +96,13 @@ impl RemoteHealth {
         RemoteHealth::default()
     }
 
-    /// A watch was dialed at `at`: what an earlier one saw goes.
+    /// A watch was dialed at `at`: what an earlier one saw goes, but that it ended. The service
+    /// manager keeps the socket of a process that is gone, so a dial alone proves nobody there.
     pub fn dialed(&self, at: Instant) {
         let mut seen = self.seen.lock();
         *seen = Seen {
             dialed: Some(at),
+            ended: seen.ended.take(),
             ..Seen::default()
         };
     }
@@ -122,13 +125,13 @@ impl RemoteHealth {
             unanswered: Duration::from_millis(status.unanswered_ms),
             room_low: status.device_room_low,
         });
-        seen.ended = false;
+        seen.ended = None;
     }
 
-    /// The watch ended, and no dial reaches the process.
-    pub fn ended(&self) {
+    /// The watch ended, or no dial reaches the process, for `reason`.
+    pub fn ended(&self, reason: impl Into<String>) {
         *self.seen.lock() = Seen {
-            ended: true,
+            ended: Some(reason.into()),
             ..Seen::default()
         };
     }
@@ -136,10 +139,10 @@ impl RemoteHealth {
     /// The judgement at `now`, with its reason.
     pub fn judge(&self, now: Instant) -> (Health, String) {
         let seen = self.seen.lock();
-        if seen.ended {
+        if let Some(reason) = &seen.ended {
             return (
                 Health::Down,
-                "its watch ended and no dial reaches it".to_owned(),
+                format!("no beat since its watch ended: {reason}"),
             );
         }
         let Some(dialed) = seen.dialed else {
@@ -241,7 +244,7 @@ fn watch_loop(weak: &Weak<RemoteHealth>, channel: &RemoteChannel) {
             };
             match &dialed {
                 Ok(_) => health.dialed(Instant::now()),
-                Err(_) => health.ended(),
+                Err(error) => health.ended(error.to_string()),
             }
             health.report();
         }
@@ -258,8 +261,8 @@ fn watch_loop(weak: &Weak<RemoteHealth>, channel: &RemoteChannel) {
                         redial = REDIAL_FIRST;
                     }
                     Ok(None) => {}
-                    Err(_) => {
-                        health.ended();
+                    Err(error) => {
+                        health.ended(error.to_string());
                         health.report();
                         break;
                     }

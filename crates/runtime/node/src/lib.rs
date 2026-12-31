@@ -55,7 +55,7 @@ mod usage_series;
 pub mod versions;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
-pub use agentrun_publication::RoundBase;
+pub use agentrun_publication::ChainBase;
 pub use background::{
     Background, MEMORY_SAMPLE_PERIOD, parse_meminfo, parse_memory_stall, read_host_memory,
 };

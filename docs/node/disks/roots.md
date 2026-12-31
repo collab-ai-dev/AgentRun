@@ -133,12 +133,22 @@ the disk's size is cloned or written, and every disk over one image shares the i
 boot (`materialized/bases/`); an image it assembles now from the base layers and keeps; or an image of holes where the
 chain has no base of the disk's size.
 
-    A root names no base: the document is enough. A chain over a registered template begins with exactly the template's
+    To find an image it holds, the document is enough. A chain over a registered template begins with exactly the template's
     layers, so the assembly digest of its lowest *n* layers is the name of the template's decoded image. The node tries each *n*
     from the whole chain down and takes the first whose image it holds at the disk's size. It then reads none of those layers,
     from the origin or from its stores, and a settle does not wait for them. Every checkpoint of the template laid out here
     shares the one image and its page cache, and a capture of a guest over it knows the template again (test
     `a_disk_over_a_template_that_the_node_holds_stands_on_the_template_s_image`).
+
+    Where it holds none, the document does not say which of its layers other chains share; the root does
+    (`rootfs_base`, [artifacts/formats.md](../../artifacts/formats.md#publication-root)). The node decodes those once into its
+    decoded store, one caller at a time, and lays out only the layers above them, so twenty checkpoints of a template of 6 GiB
+    cost 6 GiB and what their guests wrote, not 120 GiB. It is a word about the chain and is checked against it: layers that the chain does not
+    begin with are laid out like the others. The node also keeps them as a told chain with the copies that the root binds, so
+    a guest's next publication from here references them and names them again (tests
+    `the_template_a_root_names_is_decoded_once_for_every_checkpoint_over_it`,
+    `a_served_disk_whose_root_names_its_template_is_settled_over_the_templates_image`). The publishing node names the fewest
+    of the layers that are a chain it was told an origin's copies of.
 
 2. **The delta.** The node writes the layers above the image into one new delta, staged as
 `merging/.import.<pid>.<n>.cow` of the delta root, with the image (`drive-<i>.base`, raw) as its parent and default
@@ -236,13 +246,14 @@ canonical text, the read admission and the device shape: a start of another sour
 chain founds a device of its own, reads under its own grants and records its own first reads for
 its next playback. Two sources of one chain therefore hold two devices and two page caches; one
 source's restores of every checkpoint over the chain still share one. A started device of the same
-shape is reused only after its previous members and descriptor leases are gone.
+shape is reused only after its previous members are gone.
 
 3. The owner record names the device and its descriptor ([format.md](format.md#device-descriptor)).
 
-4. The VMM checks the binding and places a local writer above it. A hard link in the VM's chain
-directory retains that device incarnation while the VM lives; a pin retains it while a
-publication reads the cut. A capture into a hold keeps the device record, which retains no device.
+4. The VMM checks the binding and places a local writer above it. The run's root backing holds that
+device incarnation while the VM lives, and longer while a publication of a cut above it encodes: a
+sandbox killed meanwhile closes its memory backing at once and its root backing with the
+publication's pin. A capture into a hold keeps the device record, which retains no device.
 
 A guest read consults the local deltas first. An inherited read goes to the device's queue. The
 device reads, in order, the hydration store, the sparse cache, the publication store, configured

@@ -98,18 +98,23 @@ fn the_first_beats_after_a_stop_carry_its_age_and_are_not_a_stall() {
 }
 
 #[test]
-fn an_ended_watch_is_down_until_a_dial_reaches_the_process_again() {
+fn an_ended_watch_is_down_until_the_process_beats_again() {
     let health = RemoteHealth::new();
     let start = Instant::now();
     health.dialed(start);
     health.beat(start, &serving());
-    health.ended();
+    health.ended("it speaks another major");
     let (judged, reason) = health.judge(start);
     assert_eq!(judged, Health::Down);
     assert!(judged.withdrawn());
-    assert!(reason.contains("watch ended"), "{reason}");
+    assert!(
+        reason.ends_with("watch ended: it speaks another major"),
+        "{reason}"
+    );
+    // A dial may have reached only the queue of the socket the service manager keeps.
     health.dialed(start + BEAT);
-    assert_eq!(health.judge(start + BEAT).0, Health::Unknown);
+    assert_eq!(health.judge(start + BEAT).0, Health::Down);
+    assert_eq!(health.judge(start + BEAT + HUNG_AFTER).0, Health::Down);
     health.beat(start + BEAT, &serving());
     assert_eq!(health.judge(start + BEAT).0, Health::Serving);
 }
@@ -119,7 +124,7 @@ fn a_channel_that_reads_a_withdrawn_judgement_refuses_at_once() {
     use agentrun_error::ErrorExt as _;
 
     let health = Arc::new(RemoteHealth::new());
-    health.ended();
+    health.ended("no process listens");
     let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
     // No process listens: the refusal comes from the judgement, before any connect.
     let channel = RemoteChannel::new(dir.path().join("r.sock")).with_health(Arc::clone(&health));
@@ -237,6 +242,53 @@ fn a_host_nearly_out_of_devices_is_told_by_the_last_beat() {
     health.beat(start + BEAT, &serving());
     assert!(!health.room_low());
     health.beat(start + BEAT * 2, &low);
-    health.ended();
+    health.ended("its process exited");
     assert!(!health.room_low());
+}
+
+/// The socket of a process that is gone still takes connections, and answers none of them.
+#[test]
+fn an_exchange_that_waits_ends_once_the_process_is_judged_down() {
+    use agentrun_error::ErrorExt as _;
+
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let health = Arc::new(RemoteHealth::new());
+    let channel = RemoteChannel::new(&socket).with_health(Arc::clone(&health));
+    let asking = std::thread::spawn(move || channel.release_stock());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!asking.is_finished());
+    health.ended("it is gone");
+    let started = Instant::now();
+    let error = asking.join().unwrap().unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+    assert!(error.to_string().contains("it is gone"), "{error}");
+    assert!(error.is_retryable());
+}
+
+/// The queue of a kept socket fills up, and a connect that finds it full waits for the next process.
+/// Linux: elsewhere such a connect is refused at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connect_to_a_full_queue_is_given_up() {
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    rustix::net::listen(&listener, 0).unwrap();
+    let channel = RemoteChannel::new(&socket);
+    let mut queued = Vec::new();
+    let started = Instant::now();
+    let error = loop {
+        match channel.watch() {
+            Ok(watch) => queued.push(watch),
+            Err(error) => break error,
+        }
+        assert!(queued.len() < 10, "its queue holds none");
+    };
+    assert!(
+        error.to_string().contains("queued at its socket"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

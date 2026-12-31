@@ -147,6 +147,7 @@ impl<D: Driver + 'static> Core<D> {
             digest: key,
             size: bytes,
             name: document_name(document),
+            source: None,
         };
         let deadline_ms = self.wall_ms().saturating_add(DOCUMENT_BOUND_MS);
         let tenant = store.lock().sandbox().tenant();

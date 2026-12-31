@@ -9,7 +9,7 @@ use agentrun_identity::{ArtifactId, SandboxId};
 
 use super::{ClosureWait, DiskSettleReport};
 use crate::entry::hydration::{DistributionLevel, FlatAsk};
-use crate::subsystems::ServedClosure;
+use crate::subsystems::{ServedClosure, chain_documents};
 use crate::testing::FakeNode;
 use crate::{RemoteCheckpoint, RemoteDisk};
 
@@ -585,4 +585,39 @@ fn a_served_disk_over_a_held_template_waits_for_no_layer_of_the_template() {
     assert_eq!(engine.settle_disks(&|| false).laid, 1);
     let id = restore(&node, &remote, &disk);
     assert!(read_disk(&node, id, drive, shown.len()) == shown);
+}
+
+/// No image of the template stands here: the first settle decodes it, for the ones after too.
+#[test]
+fn a_served_disk_whose_root_names_its_template_is_settled_over_the_templates_image() {
+    let (node, remote, _, _, _) = served_checkpoint(false);
+    let (drive, size) = node.template_drive();
+    let (disk, shown) = node.publish_chain(size, drive, true);
+    let engine = node.engine();
+    let other = RemoteCheckpoint {
+        artifact_id: ArtifactId::new_v7(false, remote.artifact_id.tenant()),
+        ..remote.clone()
+    };
+    restore(&node, &remote, &disk);
+    restore(&node, &other, &disk);
+    hold_layers(&node, &disk);
+    assert_eq!(engine.settle_disks(&|| false).laid, 2);
+    let image = chain_documents::decoded_image(
+        &node.settings.data_dir,
+        disk.base.unwrap().image.as_bytes(),
+    );
+    assert_eq!(std::fs::metadata(&image).unwrap().len(), size);
+    for remote in [&remote, &other] {
+        // The closure's own file is the template's image, by another name.
+        let (_, named) = laid_files(&node, remote, drive);
+        assert!(same_file(&named, &image), "{named:?}");
+        let id = restore(&node, remote, &disk);
+        assert!(read_disk(&node, id, drive, shown.len()) == shown);
+    }
+}
+
+fn same_file(one: &std::path::Path, other: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let of = |path| std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+    of(one).unwrap() == of(other).unwrap()
 }

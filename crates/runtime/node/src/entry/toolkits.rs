@@ -666,6 +666,7 @@ fn fetch(
                     digest: name.clone(),
                     size: image.size_bytes,
                     name: "image".to_owned(),
+                    source: None,
                 }],
                 &staging,
                 deadline_unix_ms,

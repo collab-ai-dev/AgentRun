@@ -881,6 +881,7 @@ fn decode_fetched(
                 digest: key_of(&layer.name.to_string(), held.copies),
                 size: layer.encoded_size,
                 name: format!("{label}-layer-{index}"),
+                source: None,
             })
             .collect();
         fetch(&files)?;
@@ -908,6 +909,7 @@ fn pool_file(
         digest: pin.key(),
         size: pin.size,
         name: name.clone(),
+        source: None,
     }])?;
     let fetched = staging.join(&name);
     let io = |what: &'static str, at: &Path| {

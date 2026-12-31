@@ -315,6 +315,7 @@ impl<D: Driver + 'static> Core<D> {
                 digest: key,
                 size: object.bytes,
                 name: format!("object-{at}"),
+                source: None,
             });
         }
         // Claimed from before the first byte is asked until the last was read, between the

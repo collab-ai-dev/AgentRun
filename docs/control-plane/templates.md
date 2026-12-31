@@ -280,6 +280,14 @@ publishing node with its start and cuts it once the application is ready and the
 readiness timeout and the time limits the start declares; no recorder runs); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.
 
+**With `memory: source` whoever may create from the version reads the source's disk block for block**, and a filesystem that deletes a
+file leaves its bytes in the freed blocks. So while the source still runs, its guest discards every free extent once, however small (at
+most 10 minutes, in turns of the trim's budget), and the capture follows. What the publisher deletes after that sweep passed it stays in
+the version: delete first, publish then. Where the guest did not end the sweep, or its filesystem discards nothing, a version that every
+tenant may create from is refused (`unsupported_combination`) with nothing captured; any other is published, and the node's answer, its
+log and `agentrun_capture_sweeps_unfinished_total` say so. The guest's memory goes with such a version by definition: what a process holds
+and what freed pages still hold is in it, and no sweep takes it out.
+
 ### Which version and checkpoint a start uses
 
 | Start | Version | Error |

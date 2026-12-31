@@ -566,10 +566,10 @@ impl FlatCatalog {
         Ok((id, dir))
     }
 
-    /// Removes what the staging directories hold that this catalog's life did not stage: builds
-    /// a previous life of the node left unfinished. Answers the names removed.
-    pub fn clear_staging(&self) -> usize {
-        let mut removed = 0;
+    /// What the staging directories hold that this catalog's life did not stage: builds a previous
+    /// life of the node left unfinished.
+    pub fn left_staged(&self) -> Vec<PathBuf> {
+        let mut left = Vec::new();
         for root in &self.roots {
             let Ok(names) = fs::read_dir(root.join(STAGING_DIR)) else {
                 continue;
@@ -580,24 +580,12 @@ impl FlatCatalog {
                     .to_str()
                     .and_then(ImageId::parse)
                     .is_some_and(|id| self.state.lock().staged.contains(&id));
-                if ours {
-                    continue;
-                }
-                let path = entry.path();
-                let gone = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                match gone {
-                    Ok(()) => removed += 1,
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "a staged flat memory image was not removed")
-                    }
+                if !ours {
+                    left.push(entry.path());
                 }
             }
         }
-        removed
+        left
     }
 
     /// Installs the empty base of `length` bytes in the first data directory: see

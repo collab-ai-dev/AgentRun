@@ -271,6 +271,13 @@ pub async fn pass<P: Ports>(
                 let Some(sealed) = published.startup.as_ref() else {
                     return Ok(Outcome::Waiting);
                 };
+                if published.source_disk_swept == Some(false) {
+                    tracing::warn!(
+                        %operation,
+                        template = publish.name,
+                        "the guest did not discard every block it freed before its capture: whoever creates from the version may read deleted files on its disk"
+                    );
+                }
                 lease.check()?;
                 if let Some(error) = publication::seal(ctx, &checkpoint, sealed).await? {
                     return end(ctx, lease, &view, error).await;

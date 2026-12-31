@@ -10,6 +10,8 @@
 //! layers are then imported into the delta that the restore will take. Objects the store holds already (an earlier round's generations, the
 //! template's) are not fetched again.
 
+use std::time::Duration;
+
 use agentrun_artifact_format::{
     ChainObject, DiskChainDocument, DiskLayer, Frozen, GenerationData, MemoryChainDocument,
     ObjectName,
@@ -18,12 +20,15 @@ use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
 use agentrun_node_channel::records::peer::{
     MAX_IMPORT_DOCUMENT_BYTES, PeerDocumentFetch, PeerObjectsFetch, SizedDigest,
 };
-use agentrun_publication::RoundBase;
+use agentrun_publication::ChainBase;
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Core, Engine};
-use crate::error::{EngineError, Result};
+use crate::error::{EngineError, RemoteRefusedSnafu, Result};
 use crate::subsystems::NamedPeer;
+
+/// What is left of a round's time for its answer to travel, once its memory is placed.
+const ANSWER_MARGIN: Duration = Duration::from_secs(1);
 
 /// One round of a running handoff, as its target fetches it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +40,7 @@ pub struct RoundPrefetch {
     /// The disk's chain document at the round's cut, where the round cut the disk.
     pub rootfs_chain: Option<ContentDigest>,
     /// The layers of that chain that the holders do not hold.
-    pub rootfs_base: Option<RoundBase>,
+    pub rootfs_base: Option<ChainBase>,
     /// The disk's index in the device layout.
     pub rootfs_drive: Option<u32>,
     /// The peers that hold the round, tried in turn: the source.
@@ -81,16 +86,22 @@ impl<D: Driver + 'static> Engine<D> {
         for source in &prefetch.holders {
             match round_from(core, &holder, source, prefetch) {
                 Ok((fetched, round)) => {
-                    // The round is placed into the handoff's part after the call answers.
+                    // Within the call: the source stops the guest by how long its rounds take, and
+                    // the restore waits for no placement that it finds running.
                     let chain = round.identity();
                     let (document, bytes) = round.into_parts();
                     if let Ok(manifest) = String::from_utf8(bytes.into_vec()) {
-                        crate::entry::round_part::place_later(
+                        let left = i64::try_from(prefetch.deadline_unix_millis)
+                            .unwrap_or(i64::MAX)
+                            .saturating_sub(core.now_ms());
+                        let left = Duration::from_millis(u64::try_from(left).unwrap_or(0));
+                        crate::entry::round_part::place_within(
                             &self.core,
                             prefetch.artifact,
                             chain,
                             manifest,
                             document,
+                            left.saturating_sub(ANSWER_MARGIN),
                         );
                     }
                     return Ok(fetched);
@@ -200,6 +211,7 @@ fn objects<D: Driver + 'static>(
     if objects.is_empty() {
         return Ok(());
     }
+    let asked = objects.len();
     let answer = core
         .remote
         .fetch_peer_objects(&PeerObjectsFetch {
@@ -214,6 +226,19 @@ fn objects<D: Driver + 'static>(
             Core::<D>::subsystem("remote process", "fetch a round's objects", error)
         })?;
     fetched.add(&answer);
+    // What came stays in the store: the next holder, or the next round, brings the rest alone.
+    if answer.objects.len() < asked {
+        return RemoteRefusedSnafu {
+            what: format!("a round's fetch of {asked} objects"),
+            reason: format!(
+                "{} are here: {}",
+                answer.objects.len(),
+                answer.failure.as_deref().unwrap_or("the peer sent no more")
+            ),
+            retryable: true,
+        }
+        .fail();
+    }
     Ok(())
 }
 
@@ -243,29 +268,21 @@ pub(crate) fn memory_objects(chain: &MemoryChainDocument) -> Vec<SizedDigest> {
 /// The layers of `chain` above those of `base`, which must be the chain's lowest.
 fn above_base<'a>(
     chain: &'a DiskChainDocument,
-    base: Option<&RoundBase>,
+    base: Option<&ChainBase>,
 ) -> Result<&'a [DiskLayer]> {
     let Some(base) = base else {
         return Ok(&chain.lowers);
     };
     let count = usize::try_from(base.layers).unwrap_or(usize::MAX);
-    if count == 0 || count > chain.lowers.len() {
-        return Err(EngineError::invalid(format!(
-            "a base of {count} layers under a disk chain of {}",
-            chain.lowers.len()
-        )));
+    match chain.lowers.get(count..) {
+        Some(above) if base.is_under(chain) => Ok(above),
+        _ => Err(EngineError::invalid(format!(
+            "the {count} lowest layers of a round's disk chain of {} are not the image {} of {} bytes",
+            chain.lowers.len(),
+            base.image,
+            base.size
+        ))),
     }
-    let mut lowest = chain.clone();
-    lowest.lowers.truncate(count);
-    if lowest.assembly_digest().as_bytes() != base.image.as_bytes()
-        || chain.virtual_size != base.size
-    {
-        return Err(EngineError::invalid(format!(
-            "the {count} lowest layers of a round's disk chain are not the image {} of {} bytes",
-            base.image, base.size
-        )));
-    }
-    Ok(&chain.lowers[count..])
 }
 
 /// The content-named ones of a disk chain's `layers`, each once.

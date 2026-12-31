@@ -781,7 +781,10 @@ pub(crate) fn rounds_record(max_rounds: u32, on_timeout: &str) -> HandoffRecord 
 /// A node whose publisher carries rounds and whose closure goes to its peers; its VMs take
 /// rounds that copy `pages`.
 fn rounds_node(pages: &[u64]) -> FakeNode {
-    let node = FakeNode::new();
+    taking_rounds(FakeNode::new(), pages)
+}
+
+fn taking_rounds(node: FakeNode, pages: &[u64]) -> FakeNode {
     node.publisher.state.lock().encodes_rounds = true;
     node.archives
         .peers
@@ -1259,6 +1262,90 @@ fn a_kill_waits_for_no_round_of_a_move() {
     assert_eq!(calls(&node, "give_back_rounds"), 1);
     assert_eq!(calls(&node, "take_round"), 1);
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+/// A move's rounds last for minutes: the deadline and the labels of its sandbox change meanwhile,
+/// and its guest is measured and probed, for the node files its VM.
+#[test]
+fn what_changes_the_row_alone_waits_for_no_round_and_is_in_the_row_of_the_stop() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let engine = node.engine();
+    *node.archives.round_lasts.lock() = Some(Duration::from_secs(3));
+    let labels = std::collections::BTreeMap::from([("stage".to_owned(), "moves".to_owned())]);
+    let paused = std::thread::scope(|scope| {
+        let paused =
+            scope.spawn(|| engine.handoff_pause(id, mutation(), rounds_record(8, "abort")));
+        while node.archives.handoff_rounds.lock().is_empty() {
+            assert!(!paused.is_finished(), "the target was not asked");
+            std::thread::yield_now();
+        }
+        engine.touch(id, mutation()).unwrap();
+        let patch = crate::PatchRequest {
+            mutation: mutation(),
+            labels: Some(labels.clone()),
+            lifecycle: None,
+        };
+        engine.patch(id, patch).unwrap();
+        assert!(engine.core.live.filed(&id).is_some());
+        assert_eq!(calls(&node, "take_round"), 1, "the first round still runs");
+        // The next round is taken at once.
+        *node.archives.round_lasts.lock() = None;
+        paused.join().unwrap().unwrap()
+    });
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert_eq!(paused.entry().record.labels, labels);
+    assert_eq!(calls(&node, "take_round"), 2);
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Ended, "the sandbox moved");
+}
+
+/// An application that flushes and holds its writes for its hook stands still from then on: the
+/// rounds come before it, and one that cannot be moved after them is not asked at all.
+#[test]
+fn the_guest_prepares_for_the_stop_of_a_move_after_its_rounds() {
+    use crate::subsystems::HookPoint;
+    let hooks = TemplateHooks {
+        before_checkpoint: true,
+        after_restore: false,
+    };
+    let asked = |node: &FakeNode| -> Vec<HookPoint> {
+        let script = node.guest.script.lock();
+        script.hooks.iter().map(|(_, point, _)| *point).collect()
+    };
+    // Rounds that do not converge end the move before anyone is asked.
+    let node = taking_rounds(FakeNode::with(hooks, |_| {}), &[50_000, 50_000]);
+    let id = node.create();
+    let engine = node.engine();
+    let refused = engine.handoff_pause(id, mutation(), rounds_record(2, "abort"));
+    assert!(refused.is_err());
+    assert_eq!(asked(&node), []);
+
+    // A guest that aborts runs on with its rounds given back, is told so, and so is the cell.
+    let node = taking_rounds(FakeNode::with(hooks, |_| {}), &[50_000, 20, 50_000, 20]);
+    let id = node.create();
+    let engine = node.engine();
+    node.guest.script.lock().abort_before_checkpoint.push(id);
+    let aborted = engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    assert!(matches!(aborted, Err(EngineError::HookAborted { .. })));
+    assert_eq!(calls(&node, "take_round"), 2, "both rounds came before it");
+    assert_eq!(calls(&node, "give_back_rounds"), 1);
+    assert_eq!(calls(&node, "checkpoint_held"), 0);
+    assert_eq!(
+        asked(&node),
+        [HookPoint::BeforeCheckpoint, HookPoint::SourceResumed]
+    );
+    assert_eq!(state(&node, id), NodeState::Running);
+    let told = told(&node);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
+
+    // The next move is taken, and stops the guest once it prepared.
+    node.guest.script.lock().abort_before_checkpoint.clear();
+    let paused = engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
+    assert_eq!(paused.unwrap().state(), NodeState::Paused);
+    assert_eq!(calls(&node, "take_round"), 4);
+    assert_eq!(asked(&node).last(), Some(&HookPoint::BeforeCheckpoint));
 }
 
 #[test]

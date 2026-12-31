@@ -146,3 +146,53 @@ fn a_refusal_says_why_and_when_the_next_try_is() {
     assert!(gate.settled(&id, GateState::Unsettled));
     assert!(gate.check(&id, Access::Mutate).is_ok());
 }
+
+/// A lock that is lent lets one call beside it at a time, and its holder has it back whole.
+#[test]
+fn a_lent_lock_runs_what_changes_the_row_alone_one_at_a_time() {
+    let locks = Arc::new(SandboxLocks::new());
+    let gate = Arc::new(RecoveryGate::new());
+    let id = sandbox();
+    let held = locks.acquire(id, Access::Mutate, &gate).unwrap();
+    let inside = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicUsize::new(0));
+    let call = |access: Access| {
+        let (locks, gate) = (Arc::clone(&locks), Arc::clone(&gate));
+        let (inside, done) = (Arc::clone(&inside), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let _guard = locks.acquire(id, access, &gate).unwrap();
+            assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0, "one at a time");
+            std::thread::sleep(Duration::from_millis(20));
+            inside.fetch_sub(1, Ordering::SeqCst);
+            done.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let kill = call(Access::Kill);
+    let beside: Vec<_> = (0..3).map(|_| call(Access::Beside)).collect();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(done.load(Ordering::SeqCst), 0, "nothing is lent yet");
+    assert!(locks.try_acquire(id).is_none());
+
+    let lent = locks.lend(id);
+    for thread in beside {
+        thread.join().unwrap();
+    }
+    assert_eq!(done.load(Ordering::SeqCst), 3);
+    assert!(locks.is_held(&id) && !kill.is_finished());
+    let last = call(Access::Beside);
+    while inside.load(Ordering::SeqCst) == 0 && !last.is_finished() {
+        std::thread::yield_now();
+    }
+    drop(lent);
+    assert_eq!(inside.load(Ordering::SeqCst), 0, "taken back whole");
+    last.join().unwrap();
+
+    // What comes after waits for the holder again, as the kill did all along.
+    let late = call(Access::Beside);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(done.load(Ordering::SeqCst), 4);
+    drop(held);
+    kill.join().unwrap();
+    late.join().unwrap();
+    assert_eq!(done.load(Ordering::SeqCst), 6);
+}

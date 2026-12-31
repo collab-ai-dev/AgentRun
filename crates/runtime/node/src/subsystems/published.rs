@@ -1,6 +1,6 @@
 //! The reads of a publication the node restores from and does not hold: the root a durable
-//! location names, read through the remote process and kept frozen under its location, so later
-//! restores of the checkpoint read none again; and the start the root makes: the closure's files
+//! location names, read through the remote process and kept frozen under its location, in memory
+//! and as a file, so later restores of the checkpoint read none again; and the start the root makes: the closure's files
 //! (each by the physical copy the root binds, or written from the bytes the root carries), the
 //! disks the publication stores as chains, and what the checkpoint's record keeps.
 //!
@@ -24,6 +24,7 @@ use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::records::backing::Grant;
 use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
+use agentrun_publication::ChainBase;
 use agentrun_publication::store::{OBJECTS_DIR, ROOTS_DIR};
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -31,6 +32,7 @@ use parking_lot::Mutex;
 use crate::entry::{CarriedFile, RemoteCheckpoint, RemoteDisk};
 use crate::error::EngineError;
 use crate::subsystems::assembly::{ServedChain, ServedClosure};
+use crate::subsystems::read_roots::{READ_ROOTS_BYTES, ReadRoots};
 use crate::subsystems::remote::{RemoteChannel, RemoteFile, RootRead, StatedObject};
 
 /// The most bytes of roots the reader keeps.
@@ -129,13 +131,15 @@ pub const SEED_MOST: usize = 8;
 pub const SEED_LIFE_SECS: u64 = 120;
 
 /// The seed a restore of `asked` tells the remote process before it reads anything: the
-/// holders, the manifest's digest and each chain document's, for 120 s. None where the
-/// descriptor names no holder.
+/// holders, and the digests of the root, which is read first, of the manifest and of each chain
+/// document, for 120 s. None where the descriptor names no holder.
 pub fn seed_of(asked: &PublishedCheckpoint<'_>, now_unix_secs: u64) -> Option<PeerSeed> {
     if asked.holders.is_empty() {
         return None;
     }
-    let mut digests = vec![ObjectDigest::from_bytes(*asked.manifest.as_bytes())];
+    let mut digests = Vec::with_capacity(4);
+    digests.extend(asked.held_root.or_else(|| root_at(asked.location)));
+    digests.push(ObjectDigest::from_bytes(*asked.manifest.as_bytes()));
     digests.extend(asked.rootfs_chain);
     digests.extend(asked.memory_chain);
     digests.truncate(SEED_MOST);
@@ -144,6 +148,12 @@ pub fn seed_of(asked: &PublishedCheckpoint<'_>, now_unix_secs: u64) -> Option<Pe
         peers: asked.holders.iter().take(SEED_MOST).cloned().collect(),
         expires_at: now_unix_secs + SEED_LIFE_SECS,
     })
+}
+
+/// The digest in a root's durable location, whose last part is `<digest>.<copy>`.
+fn root_at(location: &str) -> Option<ObjectDigest> {
+    let (digest, _) = location.rsplit(['/', '@']).next()?.split_once('.')?;
+    ObjectDigest::parse(digest).ok()
 }
 
 /// The roots read, kept by location, oldest first out.
@@ -185,6 +195,8 @@ pub struct PublishedReader {
     /// The node's publication store, where a hold's import keeps the roots and documents it
     /// installed.
     store: Option<PathBuf>,
+    /// The roots read, as files.
+    files: Option<ReadRoots>,
 }
 
 impl std::fmt::Debug for PublishedReader {
@@ -241,11 +253,17 @@ impl PublishedReader {
             kept: Mutex::new(Kept::default()),
             limit,
             store: None,
+            files: None,
         }
     }
 
-    /// The same reader finding what a hold imported in the publication store at `published`.
+    /// The same reader finding what a hold imported in the publication store at `published`, and
+    /// keeping there the roots it read.
     pub fn with_store(mut self, published: PathBuf) -> Self {
+        self.files = Some(ReadRoots::new(
+            published.join("read-roots"),
+            READ_ROOTS_BYTES,
+        ));
         self.store = Some(published);
         self
     }
@@ -302,6 +320,13 @@ impl PublishedReader {
         if let Some(bytes) = self.kept.lock().get(asked.location) {
             return Ok(bytes);
         }
+        let files = self.files.as_ref();
+        if let Some(bytes) = files.and_then(|files| files.get(asked.location)) {
+            let bytes: Arc<[u8]> = bytes.into();
+            let mut kept = self.kept.lock();
+            kept.keep(asked.location, Arc::clone(&bytes), self.limit);
+            return Ok(bytes);
+        }
         let manifest = asked.manifest.to_string();
         let rootfs_chain = asked.rootfs_chain.map(|digest| digest.to_string());
         let bytes: Arc<[u8]> = self
@@ -324,6 +349,9 @@ impl PublishedReader {
         self.kept
             .lock()
             .keep(asked.location, Arc::clone(&bytes), self.limit);
+        if let Some(files) = files {
+            files.keep(asked.location, &bytes);
+        }
         Ok(bytes)
     }
 
@@ -469,6 +497,7 @@ impl PublishedReader {
                     digest: object_key(root, name),
                     size: blob.size,
                     name: blob.name.clone(),
+                    source: Some(ObjectDigest::from_bytes(*asked.manifest.as_bytes())),
                 }),
             }
         }
@@ -503,15 +532,12 @@ impl PublishedReader {
                     file.size
                 )));
             }
-            let base = root.rootfs_base.as_ref().map(|base| {
-                (
-                    usize::try_from(base.layers).unwrap_or(usize::MAX),
-                    RemoteFile {
-                        digest: object_key(root, base.image.name),
-                        size: base.image.size,
-                        name: "image".to_owned(),
-                    },
-                )
+            let base = root.rootfs_base.as_ref().and_then(|base| {
+                Some(ChainBase {
+                    layers: base.layers,
+                    image: base.image.name.content()?,
+                    size: base.image.size,
+                })
             });
             disks.push(RemoteDisk {
                 drive,

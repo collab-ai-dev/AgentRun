@@ -181,6 +181,12 @@ fn a_disk_over_a_registered_image_names_its_layers_where_their_copies_are_known(
     assert_eq!(registered.copies.len(), 1);
     assert_eq!(registered.copies[0].name, layer);
     assert_eq!(registered.copies[0].copy, copy);
+    // The root names them as what the checkpoints of the template's guests share.
+    let Some(DiskPlan::Local(local)) = planned(&node, &checkpoint).unwrap().plan else {
+        panic!("no local plan");
+    };
+    let shared = agentrun_publication::ChainBase::of(document.document(), 1);
+    assert_eq!(local.shared, shared);
     // What it falls back to is the image that the checkpoint keeps.
     let image = registered.image.as_ref().unwrap();
     assert!(image.starts_with(&checkpoint.directory), "{image:?}");

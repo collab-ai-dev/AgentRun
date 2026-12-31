@@ -305,14 +305,17 @@ fn publish<D: Driver + 'static>(
     if source_memory {
         // The version's one startup checkpoint: the source, captured once with its disks. The
         // version is of the images that the source runs over, as the checkpoint is.
-        engine.snapshot_named(
+        let (_, swept) = engine.snapshot_source(
             sandbox,
             SnapshotRequest {
                 mutation: derived(mutation.operation_id, "publish-capture"),
                 hook_timeout_ms: None,
             },
             checkpoint,
+            version,
+            deadline,
         )?;
+        published.source_disk_swept = Some(swept);
         published.startup = Some(staged_under(
             crate::cell::sealed_descriptor(engine, owner, &checkpoint)?,
             &mutation,

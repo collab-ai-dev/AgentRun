@@ -17,12 +17,14 @@ use agentrun_chains::names::temporary_name;
 use agentrun_error::BoxError;
 use agentrun_launch::{Refusal, RefusalCode};
 use agentrun_layer_codec::{ChainReader, ReadScratch, SECTOR};
+use agentrun_publication::ChainBase;
 use agentrun_publication::store::FileSource;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::error::{EngineError, Result};
 use crate::metrics::METRICS;
+use crate::subsystems::chain_documents;
 
 /// The bytes a decode reads at once.
 const CHUNK: u64 = 1 << 20;
@@ -101,6 +103,31 @@ pub(super) fn hold(
     held
 }
 
+/// Holds the image that the layers `base` of `document` make, which a checkpoint's root names as its
+/// template's: decoded once in `data_dir`, for every chain over them. `layers` brings their files,
+/// where nobody made the image before. Answers the image and how many layers it is.
+pub(super) fn hold_base(
+    data_dir: &Path,
+    document: &DiskChainDocument,
+    base: &ChainBase,
+    until: Instant,
+    layers: impl FnOnce() -> Result<Vec<PathBuf>>,
+) -> Result<(PathBuf, usize)> {
+    let path = chain_documents::decoded_image(data_dir, base.image.as_bytes());
+    let count = usize::try_from(base.layers).unwrap_or(usize::MAX);
+    hold(&path, base.size, Some(until), || {
+        let layers = layers()?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(io("create the decoded store", dir))?;
+        }
+        let mut lowest = document.clone();
+        lowest.lowers.truncate(count);
+        tracing::info!(image = %path.display(), layers = count, "a checkpoint's template is decoded for its disks");
+        decode_chain(&lowest, &layers, &path)
+    })?;
+    Ok((path, count))
+}
+
 /// Gives the finished image `staged` its name `path`, and removes the name it was made under. An
 /// image that stands there is kept, since a VM may read it already; a file of another size than
 /// `size` was never held, and makes way.
@@ -125,7 +152,7 @@ pub(super) fn place(staged: &Path, path: &Path, size: u64) -> Result<()> {
 
 /// Decodes the chain `document`, each layer a local file in `layers`, into the sparse flat image
 /// `into`. Blocks of zeros that a layer stores are left out, as those are that no layer holds.
-pub(super) fn decode_chain(
+pub(crate) fn decode_chain(
     document: &DiskChainDocument,
     layers: &[PathBuf],
     into: &Path,

@@ -1238,6 +1238,17 @@ fn a_bases_data_is_sought_once_and_again_for_another_base() {
     let again = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
     assert_eq!(first, again);
     assert_eq!(sought(), 1, "the same base is sought once");
+    // Each start links the base, and each end unlinks it.
+    let of_another = vm.join("of-another-guest");
+    fs::hard_link(
+        fs::canonicalize(vm.join(super::MEMORY_BASE)).unwrap(),
+        &of_another,
+    )
+    .unwrap();
+    fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    fs::remove_file(&of_another).unwrap();
+    fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    assert_eq!(sought(), 1, "a link changes nothing of a base's bytes");
     // Another base in its place (a new file) is sought anew.
     let base = vm.join(super::MEMORY_BASE);
     let real = fs::canonicalize(&base).unwrap();
@@ -2999,4 +3010,24 @@ fn layout_laps_print_each_step_in_order() {
         "{printed}"
     );
     assert!(steps[1].1 >= 2_000, "{printed}");
+}
+
+/// Pauses of one moment over one base wait for one pass of seeks.
+#[test]
+fn seals_of_one_moment_seek_a_base_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    fs::write(&base, vec![7u8; 1 << 20]).unwrap();
+    let cache = super::BaseDataCache::default();
+    let meta = fs::metadata(&base).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let data = cache.data(&base, &meta, 1 << 20).unwrap();
+                assert!(!data.is_empty());
+            });
+        }
+    });
+    let sought = cache.sought.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(sought, 1);
 }

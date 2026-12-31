@@ -99,7 +99,12 @@ each time; the source's own report and the admin worker's look at its deadline e
 ### 4. Rounds while the guest runs
 
 Before the stop, the source copies the guest's memory in rounds while the vCPUs run
-([node/memory/capture.md](../node/memory/capture.md#rounds)):
+([node/memory/capture.md](../node/memory/capture.md#rounds)). The rounds may last for minutes, and the sandbox is an ordinary
+running one all that time: the node keeps its VM filed, so it is measured and probed; its deadline, labels and network policy
+may change ([README.md](README.md), rule 3); and its application works, for the guest's `before_checkpoint` hook runs only after the
+last round, when nothing that takes long is left before the stop. A move that ends in its rounds never asked the guest for
+anything, so it does not run `after_restore` either. A hook that aborts gives the rounds back and ends the move
+`source_failed`, `running_on_source`.
 
 1. Each round harvests the pages the guest wrote since the round before, with the vCPUs running,
 and encodes them as one more generation of a chain named for the handoff's checkpoint.
@@ -122,7 +127,8 @@ completes with the stop's layer and takes as the guest's disk
 At most 2 rounds are fetched at once on the target, on blocking threads of their own; a round's
 call waits at most 20 s within the budget (it is not bounded by `node.control_request_timeout_secs`), and the source first waits up to 500 ms for its remote process. The target
 refuses a chain not named for the checkpoint, takes only memory generations above a pushed template, and asks for disk
-layers in a request of their own.
+layers in a request of their own. A holder that sends a part of what it was asked for has failed: what came stays in the
+store, the next holder brings the rest, and with no other holder the round was not taken.
 **A round that the target did not take is not lost.** The target fetches each round once, and it may refuse one: it restarted
 seconds before ([decisions/open-questions.md](../decisions/open-questions.md#round-fetch-after-a-target-restart)), or it is
 busy. The round stays on the source, and the chain that the next round names has it, so the next fetch brings both. After a
@@ -134,7 +140,8 @@ image, or the empty base) maps it under the rounds' part, and any other target r
 commit, 36 ms against 65 ms at the median, M-31). The first round makes an empty layer in the part store's staging and
 has the remote process flatten into it; each later round places what it adds, then copies the base pages that the run
 cap's merges need and merges runs of up to 4 pages below it; the hold places the stop's generation with no join and
-seals the filled part. The hold waits at most 1 s for a round still being placed. A placement that fails, finds no room
+seals the filled part. The round's call waits for its placement until 1 s before its deadline, so the source stops the
+guest by how long a round takes whole, and answers then with the placement still running. The hold waits at most 1 s for a round still being placed. A placement that fails, finds no room
 under `evict_above`, or goes unheard removes the part, and the restore takes the device; a part past its deadline is
 swept. A target that holds the template at `full` but has not decoded it asks for the decode first.
 **Guests that take no rounds** and are captured whole at the stop: a guest with shared RAM (a virtiofs mount), a

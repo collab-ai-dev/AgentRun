@@ -178,6 +178,15 @@ fn a_guests_read_deadline_of_zero_is_refused() {
     hedge.body_stall_percent = 0;
     hedge.stream.readahead_percent = 101;
     assert_eq!(keys(|c| hedge.check(c)).len(), 3);
+    for (quantile, is_refused) in [(0.3, true), (0.5, false), (0.996, false), (f64::NAN, true)] {
+        let mut hedge = RemoteReadSettings::default();
+        hedge.hedge.quantile = quantile;
+        assert_eq!(
+            !keys(|c| hedge.check(c)).is_empty(),
+            is_refused,
+            "{quantile}"
+        );
+    }
 }
 
 #[test]
