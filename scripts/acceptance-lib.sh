@@ -2348,6 +2348,53 @@ acc_android_root() {
   _acc_overlay_found "${work}"
 }
 
+# acc_android_whole <runner> <sandbox> <when> [prefix]: an Android guest is whole. Asked after each step
+# of its life, a boot as well as a restore: what breaks such a guest comes from outside, a service that
+# went away or was frozen in an application's place, and no step that tries one thing alone sees it.
+# <runner> <sandbox> <command line> runs a line of Android's shell. Android's log of a guest that is not
+# whole is kept in the report directory.
+acc_android_whole() {
+  local run="$1" id="$2" when="$3" prefix="${4:-}" bad=0 found bytes said log
+  acc_expect "${prefix}Android reports its boot completed ${when}" 1 \
+    "$("${run}" "${id}" 'getprop sys.boot_completed' | tr -d '\r' | tail -n 1)" || bad=1
+  # The tool exits with 0 for a service that is not there: what it prints counts.
+  found="$("${run}" "${id}" 'for s in SurfaceFlinger input activity; do service check $s; done' \
+    | tr -d '\r' | grep -c '^Service .*: found$')"
+  acc_expect "${prefix}its composer, its input and its activity service answer ${when}" 3 "${found}" || bad=1
+  bytes="$("${run}" "${id}" 'screencap -p | wc -c' | tr -d ' \r' | tail -n 1)"
+  if [[ "${bytes}" =~ ^[0-9]+$ ]] && (( bytes > 1000 )); then
+    acc_pass "${prefix}a picture is taken ${when} (${bytes} bytes)"
+  else
+    acc_fail "${prefix}no picture ${when}: ${bytes:-nothing} bytes"
+    bad=1
+  fi
+  # It too exits with 0 when it fails, and then says why.
+  said="$("${run}" "${id}" 'input tap 360 640 2>&1; echo "ended $?"' | tr -d '\r' | tr '\n' ' ')"
+  acc_expect "${prefix}a tap is taken without a word ${when}" "ended 0 " "${said}" || bad=1
+  (( bad )) || return 0
+  log="${report_dir:-.}/android-${id}.log"
+  "${run}" "${id}" 'logcat -d' >> "${log}"
+  acc_note "${prefix}Android's log ${when}: ${log}"
+  return 1
+}
+
+# acc_android_booted_clean <runner> <sandbox> [prefix]: what a boot shows of the guest's properties and of
+# its kernel. The composer compiled no shader ahead, no process ended for want of an OpenGL driver, and
+# the kernel found each process whose binder Android asked for.
+acc_android_booted_clean() {
+  local run="$1" id="$2" prefix="${3:-}" used
+  used="$("${run}" "${id}" 'cut -d" " -f14,15 /proc/$(pidof surfaceflinger)/stat' | tr -d '\r' | tail -n 1)"
+  if [[ "${used}" =~ ^([0-9]+)\ ([0-9]+)$ ]] && (( BASH_REMATCH[1] + BASH_REMATCH[2] < 300 )); then
+    acc_pass "${prefix}the composer took less than 3 s of CPU for the boot ($(( (BASH_REMATCH[1] + BASH_REMATCH[2]) * 10 )) ms)"
+  else
+    acc_fail "${prefix}the composer took ${used:-an unread number of} ticks of 10 ms for the boot, not less than 300"
+  fi
+  acc_expect "${prefix}no process of the boot looked in vain for an OpenGL driver" 0 \
+    "$("${run}" "${id}" 'logcat -d | grep -c "find an OpenGL ES implementation"' | tr -d '\r' | tail -n 1)"
+  acc_expect "${prefix}the kernel refused no freeze for a process that is there" 0 \
+    "$("${run}" "${id}" 'dmesg | grep -cE "ioctl c00c620f .* returned -22"' | tr -d '\r' | tail -n 1)"
+}
+
 # _acc_overlay_make <work dir> <OCI layout> <upper size> <bin> <tenant> [producer option...]: the
 # layout's image as a template (<work>/template, its report template.json) and that as objects
 # (<work>/objects, their report report.json), of the runtime ACC_OVERLAY_RUNTIME where it is set.

@@ -10,6 +10,7 @@
 #          [--kernel-source-dir DIR] [--report-dir DIR] [--scratch-dir DIR] [--images DIR[,DIR...]]
 #          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
 #          [--transfer-bytes N] [--handoff-stops SPEC] [--android-kernel VMLINUX --android-oci LAYOUT]
+#          [--macos-inputs DIR]
 #          [--store-postgres FILE [--postgres-stop CMD --postgres-start CMD]] [--changed COMMIT]
 #          [--pool-stock SLOTS,DEVICES|shipped] [--strict] [--aio-latest] [--base REPORT_DIR]
 #          [--no-build] [--prepare-host]
@@ -30,6 +31,8 @@
 #   --android-kernel VMLINUX, --android-oci LAYOUT
 #                         the kernel of build-kernel.sh --recipe android-x86_64, and an OCI layout that
 #                         holds one 64-bit Redroid image; without both, the android drills are skipped
+#   --macos-inputs DIR    disk.raw (a prepared macOS disk), runtime.json, firmware.fd and agent-disk.img;
+#                         without it, the macos drill is skipped
 #   --kvm-slot 0|auto     the native plane linux-kvm's node takes: auto (the default), the first
 #                         free one, or a number to insist on that plane and stop where it is held
 #   --envd BIN            the e2b daemon (with BIN.manifest beside it) the e2b drills' tools drive
@@ -149,7 +152,7 @@ REG_DRILLS=(
   linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
   aio cell-host-loss cell-lifecycle cell-fault cell-replicas cell-postgres cell-store cell-burst
   cell-renewals cell-versions cell-versions-cloudhv
-  android cell-android
+  android cell-android macos
 )
 # The options of the cell drill that no entry above uses, each with the reason.
 # --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
@@ -196,7 +199,7 @@ reg_tag() {
     cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
     cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;; cell-renewals) echo crn ;;
     cell-versions) echo cdv ;; cell-versions-cloudhv) echo cvc ;;
-    android) echo adr ;; cell-android) echo cad ;;
+    android) echo adr ;; cell-android) echo cad ;; macos) echo mac ;;
     *) echo "$1" ;;
   esac
 }
@@ -352,6 +355,7 @@ transfer_bytes=""
 handoff_stops="${AGENTRUN_HANDOFF_STOPS:-}"
 android_kernel=""
 android_oci=""
+macos_inputs=""
 pool_stock="${ACC_POOL_STOCK:-8,64}"
 kernel_source_dir=""
 source_file=""
@@ -399,6 +403,7 @@ while (( $# > 0 )); do
     --handoff-stops) handoff_stops="${2:-}"; shift 2 || usage ;;
     --android-kernel) android_kernel="${2:-}"; shift 2 || usage ;;
     --android-oci) android_oci="${2:-}"; shift 2 || usage ;;
+    --macos-inputs) macos_inputs="${2:-}"; shift 2 || usage ;;
     --kernel-source-dir) kernel_source_dir="${2:-}"; shift 2 || usage ;;
     # Read before the library was sourced; checked here.
     --source) source_file="${AGENTRUN_ENV_FILE:-}"; shift 2 || usage ;;
@@ -906,6 +911,10 @@ reg_argv() {
         --oci "android=${android_oci}" "${probes[@]}" "${place[@]}") ;;
     cell-android)
       REG_ARGV+=("${base[@]}" --nodes 2 --android-kernel "${android_kernel}" --android-oci "${android_oci}") ;;
+    macos)
+      REG_ARGV+=(--disk "${macos_inputs}/disk.raw" --runtime "${macos_inputs}/runtime.json"
+        --firmware "${macos_inputs}/firmware.fd" --agent-disk "${macos_inputs}/agent-disk.img"
+        --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" "${probes[@]}" "${place[@]}") ;;
     cell-versions-cloudhv) REG_ARGV+=("${base[@]}" --nodes 2 --disk-versions "${ch[@]}") ;;
     cell-postgres) REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas) ;;
     cell-store)
@@ -939,6 +948,9 @@ reg_missing() {
     android | cell-android)
       [[ -n "${android_kernel}" && -n "${android_oci}" ]] \
         || { echo "SKIP not run: images missing (--android-kernel and --android-oci were not given)"; return 0; } ;;
+    macos)
+      [[ -n "${macos_inputs}" ]] || { echo "SKIP not run: images missing (--macos-inputs was not given)"; return 0; }
+      [[ -z "${ch_missing}" ]] || { echo "FAIL missing: ${ch_missing}"; return 0; } ;;
     cell-postgres | cell-store)
       [[ -n "${store_postgres}" ]] || { echo "SKIP --store-postgres was not given (a file with the URL of a PostgreSQL)"; return 0; } ;;
   esac

@@ -58,7 +58,7 @@ a PVM host. A simulated PVM host ([vmm/pvm.md](../vmm/pvm.md#a-simulated-host)) 
 
 | Scenario | Pass condition |
 |---|---|
-| Windows, macOS, Android | Each profile's admitted operations, and a refusal for each refused one. Android is judged by the drills `android` and `cell-android` with an image and a kernel that the operator gives ([guest/android.md](../guest/android.md)); a run without them says that it did not run |
+| Windows, macOS, Android | Each profile's admitted operations, and a refusal for each refused one. Android is judged by the drills `android` and `cell-android` with an image and a kernel that the operator gives ([guest/android.md](../guest/android.md)), macOS by `macos` with a prepared disk ([guest/macos.md](../guest/macos.md#drill)); a run without them says that it did not run |
 | Desktops | Native and browser RDP, accessibility requests, screen and pointer, revocation on close and fork |
 | Sentry | The gate passes in full ([sentry/gates.md](../sentry/gates.md)) |
 | OCI | A containerd pod with the sentry's OCI runtime: create, start, exec, kill, delete, a console |

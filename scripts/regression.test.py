@@ -52,7 +52,7 @@ NAMES = bash('printf "%s\\n" "${REG_DRILLS[@]}"')
 INPUTS = r"""
 tree=. tools=T rootfs=R firecracker=F kernel=K cloud_hv=CH cloud_hv_kernel=CK probe_v4=4 probe_v6=6 dns_resolver=D
 tools_envd=E oci_cache=O aio_release=X handoff_stops="" store_postgres=PG postgres_stop=STOP postgres_start=START
-android_kernel=AK android_oci=AO
+android_kernel=AK android_oci=AO macos_inputs=MI
 """
 
 
@@ -108,7 +108,7 @@ class Missing(unittest.TestCase):
     def reason(self, name, **given):
         inputs = {
             "ch_missing": "", "e2b_missing": "", "e2b_skip": "", "store_postgres": "PG", "postgres_stop": "S",
-            "aio_release": "X", "android_kernel": "", "android_oci": "", **given,
+            "aio_release": "X", "android_kernel": "", "android_oci": "", "macos_inputs": "", **given,
         }
         lines = "\n".join(f"{key}={value}" for key, value in inputs.items())
         # An associative array of layouts that could not be saved: none.
@@ -119,6 +119,11 @@ class Missing(unittest.TestCase):
             for given in ({}, {"android_kernel": "K"}, {"android_oci": "O"}):
                 self.assertTrue(self.reason(name, **given).startswith("SKIP not run: images missing"), (name, given))
             self.assertEqual(self.reason(name, android_kernel="K", android_oci="O"), "RUNS")
+
+    def test_the_macos_drill_says_what_it_lacks(self):
+        self.assertTrue(self.reason("macos").startswith("SKIP not run: images missing"))
+        self.assertEqual(self.reason("macos", macos_inputs="M"), "RUNS")
+        self.assertEqual(self.reason("macos", macos_inputs="M", ch_missing="B"), "FAIL missing: B")
 
 
 # A file of the design pages that is no page.

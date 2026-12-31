@@ -13,13 +13,19 @@
 |---|---|
 | Image | One whole GPT disk: OpenCore in its EFI partition, macOS in its APFS container. The import validates the GPT and the EFI partition; **the host never mounts APFS** |
 | Shape | OpenCore's firmware tables fit one vCPU count and one memory size, which the runtime names in `vm_shape`; a create of another shape is refused before placement and on the node |
-| Node | A Cloud Hypervisor node whose runtime names macOS, with its firmware; the launch has the agent disk after the root, no balloon or resize, Hyper-V enlightenments off (so the VMM writes the TSC frequency leaf), 39 guest-physical address bits, and a desktop: a display and two pointer devices |
-| Agent | `agentrun-agent-macos`, a launchd daemon on the shared agent core, run from the agent disk once its volume is mounted |
+| Node | A Cloud Hypervisor node whose runtime names macOS, with its firmware; the launch has the agent disk after the root, no balloon or resize, Hyper-V enlightenments off (so the VMM writes the TSC frequency leaf), no performance counters (CPUID leaf 0xA reads zero), 39 guest-physical address bits, and a desktop: a display and two pointer devices |
+| Agent | `agentrun-agent-macos`, a launchd daemon on the shared agent core, run from the agent disk once its volume is mounted. Its threads run in the class of what a person waits for (`QOS_CLASS_USER_INTERACTIVE`), so that it answers in a guest whose login or build holds every processor; a program it starts has the default class |
 | Bootstrap | `ServiceBootstrap` on the management port: the agent sets the clock with `clock_settime` to the nanosecond, and sets the one Ethernet service manual with `networksetup`, with permanent neighbours for the gateway |
 | Readiness | The agent answers and its root is a writable APFS volume at `/System/Volumes/Data` of the whole disk (the system volume is a sealed read-only snapshot); a macOS guest reads no VM generation counter |
 | Resume | `ServiceResume` on the management port for each new run: the instance, the sandbox, the tenancy and generation, the restore; the agent ends the captured run's connections, mixes the node's randomness into the kernel's generator, sets the clock and applies the network where it changed |
 
 **XNU keeps time by the TSC alone**, so a node of macOS guests starts only where KVM scales the TSC, and every restore keeps the rate it was captured at.
+Its clock goes on from the captured value ([vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md#clock-at-restore)): the uptime leaves out the time a checkpoint lay stored, and a timer
+that a program armed before the capture fires as much later. The wall clock is the node's once the service is bound.
+
+**The performance counters are hidden**, since XNU reads them at each entry into its kernel and each read leaves the guest. Evidence (sandbox-lab): with them hidden, 1,000,000 small
+reads and writes took 1.2 s against 20 s, 1,000 starts of a process 4 s against 17 s, and a cold create 14 s against 21 s. `sysctl -n kern.monotonic.supported` reads 0 in such a guest. A
+checkpoint keeps what its guest booted with.
 
 ## What the profile admits
 
@@ -52,7 +58,7 @@ of the shape's memory (type 26, 2666); a generated MADT with a Local APIC per vC
 (`\_SB.CPnn` processors) and `SSDT-RTC0` (a `PNP0B00` RTC at port 0x70); `ProvideCustomSlide`, no picker, a timeout of 0, `DisableWatchDog`;
 `QemuVideoDxe` with `ConnectDrivers` and `ProvideConsoleGop` at 1920x1080 and 32 bits; boot arguments `keepsyms=1` (the image) or
 `-v serial=3 debug=0x100` (preparation); `csr-active-config` `00000000` (the image) or `67000000` (preparation). The VM has an 8 MiB framebuffer, 39
-physical address bits, and a tablet and a mouse. The shape is written to `runtime.json` as `vm_shape`.
+physical address bits, no performance counters, and a tablet and a mouse. The shape is written to `runtime.json` as `vm_shape`.
 
 **The network interface is one macOS knows.** The preparation's VM has the MAC address of every guest (`02:53:42:00:00:02`,
 [node/network/topology.md](../node/network/topology.md)), so configd's database in the image holds the interface; the second boot leaves its service with no lease. Evidence (sandbox-lab): macOS
@@ -67,11 +73,42 @@ Interactive, its standard error to a log file); and `AutomountDisksWithoutUserLo
 | Boot | Disks | Steps |
 |---|---|---|
 | 1 | A loader disk with the preparation EFI, an overlay of the base, the agent disk | Over SSH: check the agent's and helper's digests against the disk's attestation and the image's EFI; install the launchd daemon that runs the agent from the volume; write the agent's privacy grants |
-| 2 | The overlay and the agent disk | OpenCore starts from the disk's EFI with SIP on; through the agent, check that the user logs in by itself, that SIP is on, and that the helper reads Finder's tree and posts a key; seal |
+| 2 | The overlay and the agent disk | OpenCore starts from the disk's EFI with SIP on; through the agent, check that the user logs in by itself, that SIP is on, and that the helper reads Finder's tree and posts a key; then the settings below, the wait until the guest rests, a shutdown from inside, and the seal |
+
+**The second boot ends with a guest that has nothing left to do**, in this order:
+
+| Step | As | Then |
+|---|---|---|
+| The screen saver never starts: `defaults -currentHost write com.apple.screensaver idleTime -int 0` | The user on the screen; what root writes goes to root's own file | Read it back. A screen saver locks the session after 20 minutes that nobody touched, a command being no touch, and then only the user's password opens it |
+| Network time off: `systemsetup -setusingnetworktime off` | root | Read it back (`-getusingnetworktime`): it can print an error and have done its work. The node sets the clock at the bind and at each resume; the guest's own time service, on a network that loses an answer, put it back by two seconds |
+| Leave the guest alone until it rests: `scripts/guest-rest.py --pid VMM --report FILE` | Nobody speaks to it | Every reading of one whole minute is below a fifth of a CPU, within 40 minutes, else the recipe fails. The readings go into the image's report |
+| Shut down from inside | root | The VMM ends with exit code 0; then the disk is sealed |
+
+A disk that is sealed before it rests does the work of its first start again in every sandbox. Evidence (sandbox-lab): the first boot of a disk rested after 766 s and the second and third
+after about a minute, which each boot brings; a sandbox of such an image rested after 120 to 160 s and then used 0.01 to 0.05 of a CPU, where one of an image sealed at once used all of
+its CPUs for more than 15 minutes. The node waits for none of this in a startup build: what a build waits for is the readiness of its template. No script of this repository runs the
+recipe; its operator does.
 
 The Setup Assistant shows Apple's software license: the recipe presses `Agree` only on a page that shows the license, and **only when the operator passes `--accept-macos-license`**;
 otherwise it stops and records the page's texts. Each boot must end in a guest power-off and a clean VMM exit before conversion; `runtime.json` names the runtime with its
 VM shape, the agent disk's attestation the agent's wire, and `encode-disk` encodes the raw disk under it. The run publishes nothing.
+
+## Drill
+
+`scripts/macos-acceptance.sh` runs a node of its own over a prepared disk, its `runtime.json`, its firmware and the agent disk; it makes no image. `scripts/regression.sh --macos-inputs DIR`
+runs it as `macos`, and reports it as not run without them. **No disk was there for it yet: the drill has not run.**
+
+| Part | What it asks |
+|---|---|
+| Refusals | A create of another shape; a pause without the memory; a point outside the screen |
+| A cold guest | It writes to its own volume, a user is logged in, and what the preparation set is still there: no screen saver, no network time, no performance counters |
+| Desktop | The screen is a picture, a tap changes it, and typed text is found in the elements of the application in front |
+| Life | A pause of 40 s with a clock that is right after it and an uptime (`kern.monotonicclock_usecs`) that leaves it out; a fork; a new control process that has both |
+| Startup snapshot | 12 creates from it, each with its own time in the report, and no average of them |
+| Rest | A sandbox that nobody touches rests within 5 minutes, by the rule of the image's preparation |
+| A locked session | A read of the elements says that it is locked |
+
+After each step of a guest's life it asks that the guest writes, that its clock is the host's, that a picture is taken and, with `--egress-host`, that it gets an answer from that host.
 
 ## The guest network
 

@@ -7,15 +7,17 @@
 #   template   the producer (agentrun-oci-template) makes an overlay root of it whose disk passes
 #              `e2fsck -fn`, and the encoder names the Android runtime in the root's document
 #   boot       a cold boot answers only once Android reports its boot completed. The guest's root is
-#              an overlay, Android's init runs in the agent's workload cgroup, and a command in
-#              Android's namespaces reads a property, takes a screenshot and injects a tap
+#              an overlay, Android's init runs in the agent's workload cgroup, the boot was clean
+#              (acc_android_booted_clean) and Android is whole (acc_android_whole)
 #   egress     with --egress-host, Android resolves the host by name and gets an HTTP answer from
 #              it over each family its guests have, and its browser opens https://HOST/. The
 #              screenshot of the browser is kept for a person to read: no step judges it
 #   refusals   a pause without the memory and an environment are refused, and the sandbox runs on
-#   lifecycle  Android answers after a pause and a resume, and in a fork
-#   startup    a startup snapshot is taken after Android's boot, and a sandbox restored from it
-#              answers at once. --restores N restores it N times in turn, each timed
+#   lifecycle  Android is whole after a pause and a resume, and in a fork
+#   startup    a startup snapshot is taken after Android's boot, and a sandbox restored from it is
+#              whole at once. --restores N restores it N times in turn, each timed
+#
+# Whatever Android is whole after, it also reaches --egress-host after.
 #
 # Run it once with AGENTRUN_NATIVE_PROFILE=dual-stack and once with ipv6-only: over IPv6 alone
 # Android learns its resolver in another way, needs global addresses (--guest-ipv6) and a resolver
@@ -238,18 +240,13 @@ guest() { # <sandbox> <busybox applet and arguments...>
 }
 # A command line of Android's shell, in Android's namespaces.
 android() { # <sandbox> <command line>
-  tenant exec "$1" -- "${tools_bin}/agentrun-agent" --android-exec -- /system/bin/sh -c "$2" \
-    2>> "${report_dir}/cli.log"
+  tenant exec "$1" --android -- /system/bin/sh -c "$2" 2>> "${report_dir}/cli.log"
 }
 last_line() { tail -n 1 | tr -d '\r'; }
 
-# Android answers: its boot is complete, a screenshot is taken and a tap lands.
-android_answers() { # <name> <sandbox> <when>
-  acc_expect "$1: Android reports its boot completed $3" 1 \
-    "$(android "$2" 'getprop sys.boot_completed' | last_line)"
-  succeeds "$1: a screenshot is taken $3" android "$2" \
-    'screencap -p /data/local/tmp/acceptance.png && [ -s /data/local/tmp/acceptance.png ]'
-  succeeds "$1: a tap is injected $3" android "$2" 'input tap 360 640'
+android_is_whole() { # <name> <sandbox> <when>
+  acc_android_whole android "$2" "$3" "$1: "
+  android_egress "$1" "$2" "$3"
 }
 
 # Android reaches the host by its name over each family. The input of nc stays open while the
@@ -420,8 +417,8 @@ for i in "${!oci_names[@]}"; do
   else
     acc_fail "${name}: Android's init is outside the workload cgroup: ${placed:-unread}"
   fi
-  android_answers "${name}" "${id}" "after its boot"
-  android_egress "${name}" "${id}" "after its boot"
+  android_is_whole "${name}" "${id}" "after its boot"
+  acc_android_booted_clean android "${id}" "${name}: "
   android_browser "${name}" "${id}"
 
   refused "${name}: a pause without the memory is refused" "does not support disk snapshots" \
@@ -431,11 +428,11 @@ for i in "${!oci_names[@]}"; do
 
   succeeds "${name}: paused" tenant pause "${id}"
   succeeds "${name}: resumed" tenant resume "${id}"
-  android_answers "${name}" "${id}" "after a resume"
+  android_is_whole "${name}" "${id}" "after a resume"
   child=$(fork "${id}" 2>> "${report_dir}/cli.log" | tee -a "${report_dir}/cli.log" | sandbox_ids | grep -vxF "${id}" | head -n 1)
   if [[ -n "${child}" ]]; then
     acc_pass "${name}: forked ${child}"
-    android_answers "${name}" "${child}" "in a fork"
+    android_is_whole "${name}" "${child}" "in a fork"
     succeeds "${name}: the fork is deleted" tenant delete "${child}"
   else
     acc_fail "${name}: a running Android was not forked"
@@ -458,10 +455,7 @@ for i in "${!oci_names[@]}"; do
       break
     fi
     acc_pass "${name}: ${id} restored from the startup snapshot in $(($(acc_now_ms) - started)) ms (one reading)"
-    if ((round == restores)); then
-      android_answers "${name}" "${id}" "after a restore"
-      android_egress "${name}" "${id}" "after a restore"
-    fi
+    android_is_whole "${name}" "${id}" "after restore ${round}"
     succeeds "${name}: restore ${round} is deleted" tenant delete "${id}"
   done
 done

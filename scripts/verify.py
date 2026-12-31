@@ -1775,6 +1775,7 @@ def gate_drill_steps():
         raise GateFailure("; ".join(bad))
     run([sys.executable, os.path.join("scripts", "drill-verdict.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "drill-checks.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "guest-rest.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "pvm-lib.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "pvm-acceptance.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "replica-writer.test.py")], capture=True)

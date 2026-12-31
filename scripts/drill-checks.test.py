@@ -896,6 +896,51 @@ acc_unported() {{ :; }}
         listed = {fields[1] for fields in listed if fields[0] == "linux-suites"}
         self.assertEqual({row[0] for row in rows if row[1] == "-"}, listed)
 
+    # -- whether an Android guest is whole
+
+    ANDROID = r"""
+completed=1 services="SurfaceFlinger input activity" picture=48211 tapped=""
+ticks="120 60" lost=0 refused=0
+android() { # <sandbox> <command line>
+  local s
+  case "$2" in
+    "getprop sys.boot_completed") echo "${completed}" ;;
+    *"service check"*) for s in SurfaceFlinger input activity; do
+        [[ " ${services} " == *" ${s} "* ]] && echo "Service ${s}: found" || echo "Service ${s}: not found"
+      done ;;
+    screencap*) echo "${picture}" ;;
+    "input tap"*) [[ -z "${tapped}" ]] || echo "${tapped}"; echo "ended 0" ;;
+    "logcat -d") echo "a line of Android's log" ;;
+    cut*) echo "${ticks}" ;;
+    logcat*) echo "${lost}" ;;
+    dmesg*) echo "${refused}" ;;
+  esac
+}
+"""
+
+    def android(self, broken, ask='acc_android_whole android sbx "after a fork" "a: "'):
+        names = ["acc_android_whole", "acc_android_booted_clean"]
+        return self.verdicts("acceptance-lib.sh", names, self.ANDROID, f"{broken}\n{ask}")
+
+    def test_an_android_guest_is_whole_only_with_its_services_its_picture_and_its_touch(self):
+        self.sound(self.android(":"))
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "android-sbx.log")))
+        self.broken(self.android("completed="), "reports its boot completed after a fork")
+        # The tools end with 0 in each of these.
+        self.broken(self.android('services="input activity"'), "answer after a fork: expected 3, got 2")
+        self.broken(self.android('tapped="Error: Could not access the Input Manager"'), "a tap is taken")
+        self.broken(self.android("picture=0"), "no picture after a fork: 0 bytes")
+        with open(os.path.join(self.dir.name, "android-sbx.log")) as log:
+            self.assertIn("a line of Android's log", log.read(), "its log is kept")
+
+    def test_a_boot_that_compiled_shaders_or_lost_a_process_is_not_clean(self):
+        ask = 'acc_android_booted_clean android sbx "a: "'
+        self.sound(self.android(":", ask))
+        self.broken(self.android('ticks="700 160"', ask), "the composer took 700 160 ticks")
+        self.broken(self.android("ticks=", ask), "an unread number")
+        self.broken(self.android("lost=1", ask), "OpenGL driver")
+        self.broken(self.android("refused=2", ask), "refused no freeze")
+
     # -- what a drill's node keeps ready
 
     def stock(self, asked, tables=""):

@@ -3,7 +3,7 @@
 #
 #   placement  each template's guests run on the node of their system, and a Linux guest never lands
 #              on the Android node, not even while no other node takes it
-#   Android    its boot is complete, a tap is injected and a screenshot is taken through the data plane
+#   Android    it is whole (acc_android_whole), asked through the data plane
 #   refusals   what an Android guest does not support is refused by name and changes nothing
 #   snapshot   its startup snapshot is built, and a create is served from it
 #   pauses     by an expiry and by a request that names no retention: both rest on the node, though the
@@ -24,18 +24,6 @@ android_sh() { # <id> <command line>
     --ticket "${ticket}" --timeout "${MC_GUEST_TIMEOUT:-120}" -- \
     /run/agentrun-tools/bin/agentrun-agent --android-exec -- /system/bin/sh -c "${line}" \
     2>> "${report_dir}/guest.log" | tr -d '\r'
-}
-
-android_works() { # <id> <when>: Android is up, takes a tap and draws a screen
-  local bytes
-  acc_expect "Android reports its boot completed $2" 1 "$(android_sh "$1" 'getprop sys.boot_completed' | tail -n 1)"
-  acc_expect "a tap is injected $2" ok "$(android_sh "$1" 'input tap 10 10 && echo ok' | tail -n 1)"
-  bytes="$(android_sh "$1" 'screencap -p | wc -c' | tail -n 1 | tr -d ' ')"
-  if [[ "${bytes}" =~ ^[0-9]+$ ]] && (( bytes > 1000 )); then
-    acc_pass "a screenshot is taken $2 (${bytes} bytes)"
-  else
-    acc_fail "no screenshot $2: ${bytes:-nothing} bytes"
-  fi
 }
 
 android_refused() { # <what> <status code> <words> <actual status>: a refusal by its code and its words
@@ -128,7 +116,7 @@ section_android() {
   android_boots "${android_boot}" 1 "an Android boot" || return
   id="${ANDROID_ID}"
   android_takes_no_linux "${linux_boot}"
-  android_works "${id}" "after its boot"
+  acc_android_whole android_sh "${id}" "after its boot"
   android_refusals "${id}" "${registration}"
 
   status="$(api POST "/v1/templates/${ref}/startup" "{${ac_size}}")"
@@ -144,7 +132,7 @@ section_android() {
   acc_expect "with its capture on the node" paused_local_ready "$(node_record_state 1 "${id}")"
   status_is "it is resumed" 200 "$(resume "${id}")"
   acc_expect "the sandbox runs" running "$(state_of "${id}")"
-  android_works "${id}" "after its resume"
+  acc_android_whole android_sh "${id}" "after its resume"
   status_is "it is ended" 200 "$(kill_sandbox "${id}")"
 }
 
@@ -155,7 +143,7 @@ android_restores() { # <the source member of a restore of the startup snapshot>
     id="$(field sandbox_id)"
     acc_expect "it is served from the snapshot" snapshot "$(field served_from)"
     acc_expect "on the Android node" running "$(node_record_state 1 "${id}")"
-    android_works "${id}" "after its restore"
+    acc_android_whole android_sh "${id}" "after its restore"
     status_is "it is ended" 200 "$(kill_sandbox "${id}")"
   fi
   status="$(create "{$1,\"lifecycle\":{\"ttl_secs\":5,\"on_expiry\":\"pause\"}}")"
