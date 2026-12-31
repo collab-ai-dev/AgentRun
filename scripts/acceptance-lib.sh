@@ -666,7 +666,7 @@ _acc_require_kernel() {
   [[ -x "${builder}" ]] || acc_die "${builder} is missing: this tree cannot say its kernel recipe digest"
   pinned="$(sed -n 's/^AL_TAG=//p' "${builder}" | head -n 1)"
   local -a pins=()
-  if [[ "${tag}" != "${pinned}" ]]; then
+  if [[ "${tag}" != "${pinned}" && "${recipe}" != pvm-* ]]; then
     pins=(--source-tag "${tag}" --source-commit "${commit}" --version "$(sed -E 's/^([0-9]+\.[0-9]+).*/\1/' <<< "${release}")")
   fi
   current="$("${builder}" --recipe "${recipe}" ${pins[@]+"${pins[@]}"} --recipe-digest 2>/dev/null | tail -n 1)"
@@ -679,8 +679,8 @@ _acc_require_kernel() {
 # acc_require_agentrun_runtime <firecracker> <kernel> [android]: verifies and canonicalises the
 # Firecracker and kernel pair, more strictly than the node's own start: a published, read-only
 # binary of this tree's source (by digest), a release of 1.17 or newer with the direct I/O patch,
-# and a kernel of this tree's recipe. Sets ACC_FIRECRACKER and ACC_KERNEL (and
-# ACC_ANDROID_KERNEL), the canonical paths the drill then uses.
+# and a kernel of this tree's recipe. A drill that boots Android alone gives an empty <kernel>. Sets
+# ACC_FIRECRACKER and ACC_KERNEL (and ACC_ANDROID_KERNEL), the canonical paths the drill then uses.
 acc_require_agentrun_runtime() {
   local given="${1:-}" kernel="${2:-}" android="${3:-}" binary
   [[ "$(uname -s)" == Linux ]] || acc_die "the VMM runtime is Linux only"
@@ -708,12 +708,19 @@ acc_require_agentrun_runtime() {
   [[ "${help}" == *--direct-io-block-devices* ]] \
     || acc_die "--firecracker ${binary} lacks --direct-io-block-devices: it is not AgentRun's build"
   ACC_FIRECRACKER="${binary}"
-  _acc_require_kernel --kernel "${kernel}" "firecracker-$(_acc_host_arch)" 6.18 ACC_KERNEL
+  # A PVM host starts the PVM recipe's kernel only, and a hardware host does not start it.
+  if [[ -z "${kernel}" && -n "${android}" ]]; then
+    :
+  elif [[ -d /sys/module/kvm_pvm ]]; then
+    _acc_require_kernel --kernel "${kernel}" pvm-x86_64 6.12 ACC_KERNEL
+  else
+    _acc_require_kernel --kernel "${kernel}" "firecracker-$(_acc_host_arch)" 6.18 ACC_KERNEL
+  fi
   if [[ -n "${android}" ]]; then
     _acc_require_kernel --android-kernel "${android}" android-x86_64 6.18 ACC_ANDROID_KERNEL
     export ACC_ANDROID_KERNEL
   fi
-  export ACC_FIRECRACKER ACC_KERNEL
+  export ACC_FIRECRACKER ACC_KERNEL="${ACC_KERNEL:-}"
 }
 
 # acc_require_cloud_hypervisor <cloud-hypervisor> <kernel>: the same for Cloud Hypervisor, as
@@ -1943,9 +1950,27 @@ _acc_cgroup_group() {
   printf 'agentrun-%s-%s\n' "${node_id}" "$(printf '%s' "${system_dir}" | sha256sum | cut -c1-8)"
 }
 
+# _acc_memory_kills <cgroup> <node id>: whether the kernel ended a process of the tree for its
+# memory limit. Such a kill reads as a lost owner or as a guest that fails now and then, and its
+# counters go with the tree, so they are kept with the report. A drill that provokes one on
+# purpose says so in ACC_MEMORY_KILLS_EXPECTED.
+_acc_memory_kills() {
+  local events="$1/memory.events" node_id="$2" counts
+  [[ -r "${events}" ]] || return 0
+  [[ -z "${ACC_REPORT_DIR:-}" ]] || cp -- "${events}" "${ACC_REPORT_DIR}/memory-events-${node_id}.txt"
+  # The tree's own file counts its descendants too.
+  counts="$(awk '($1 == "oom" || $1 == "oom_kill" || $1 == "oom_group_kill") && $2 > 0 { printf "%s%s %s", sep, $1, $2; sep = ", " }' "${events}")"
+  [[ -n "${counts}" ]] || return 0
+  if [[ -n "${ACC_MEMORY_KILLS_EXPECTED:-}" ]]; then
+    acc_note "node ${node_id} reached a memory limit, as this drill provokes: ${counts}"
+  else
+    acc_fail "node ${node_id} reached a memory limit of its cgroup tree: ${counts}"
+  fi
+}
+
 # acc_cgroup_tree_destroy <log>: removes the cgroup tree named for the node's id and a digest of
 # its system directory, as the log's record names them; whatever still runs in it is this node's
-# and is killed first.
+# and is killed first. A process of it that the kernel ended for its memory limit fails the drill.
 acc_cgroup_tree_destroy() {
   local log="$1" names node_id system_dir root candidate dir waited
   names="$(acc_node_names "${log}")" || { acc_note "no node is recorded for ${log}: no cgroup tree to remove"; return 0; }
@@ -1960,6 +1985,7 @@ acc_cgroup_tree_destroy() {
     fi
   done
   [[ -n "${root}" ]] || return 0
+  _acc_memory_kills "${root}" "${node_id}"
   if [[ -n "$(find "${root}" -name cgroup.procs -exec cat {} + 2>/dev/null)" ]]; then
     if [[ -f "${root}/cgroup.kill" ]]; then
       printf '1\n' > "${root}/cgroup.kill" 2>/dev/null
@@ -2273,7 +2299,7 @@ with open(os.path.join(layout, "oci-layout"), "w") as handle:
 # copied from the cache rather than built again.
 acc_overlay_root() {
   local image="$1" work="${2%/}" bin="${3%/}" size="${4:-}" key="" cache="${AGENTRUN_OVERLAY_CACHE:-}"
-  local tenant="${ACC_OVERLAY_TENANT:-accept01}" built objects report
+  local tenant="${ACC_OVERLAY_TENANT:-accept01}"
   [[ -f "${image}" ]] || { echo "the template image ${image} does not exist" >&2; return 1; }
   [[ ! -e "${work}" ]] || { echo "${work} exists: an overlay root is built into a new directory" >&2; return 1; }
   if [[ -z "${size}" ]]; then
@@ -2290,8 +2316,46 @@ acc_overlay_root() {
   fi
   mkdir -p "${work}" || return 1
   _acc_oci_layout "${image}" "${work}/layout" || return 1
+  _acc_overlay_make "${work}" "${work}/layout" "${size}" "${bin}" "${tenant}" --reference base || return 1
+  rm -rf -- "${work:?}/layout"
+  if [[ -n "${cache}" ]]; then
+    mkdir -p "${cache}"
+    (
+      exec {lock}>>"${cache}/.lock"
+      flock "${lock}"
+      if [[ ! -e "${cache}/${key}" ]]; then
+        cp -a --reflink=auto "${work}" "${cache}/.${key}.$$" && mv -T "${cache}/.${key}.$$" "${cache}/${key}"
+      fi
+    )
+  fi
+  _acc_overlay_found "${work}"
+}
+
+# acc_android_root <OCI layout> <work dir> <bin> [upper size]: as acc_overlay_root, for the one image
+# of a layout that holds Android: its root's document names the Android runtime. The template's disk
+# is checked with e2fsck as well, since Android writes all of its /data to it.
+acc_android_root() {
+  local layout="$1" work="${2%/}" bin="${3%/}" size="${4:-8G}" upper
+  local tenant="${ACC_OVERLAY_TENANT:-accept01}"
+  [[ -f "${layout}/index.json" ]] || { echo "${layout} is no OCI layout" >&2; return 1; }
+  [[ ! -e "${work}" ]] || { echo "${work} exists: an overlay root is built into a new directory" >&2; return 1; }
+  mkdir -p "${work}" || return 1
+  ACC_OVERLAY_RUNTIME='{"platform":{"os":"android","architecture":"x86_64"},"boot":{"kind":"linux_kernel"}}' \
+    _acc_overlay_make "${work}" "${layout}" "${size}" "${bin}" "${tenant}" || return 1
+  upper="${work}/template/$(acc_json "${work}/template.json" upper file)"
+  e2fsck -fn "${upper}" > "${work}/e2fsck.log" 2>&1 \
+    || { echo "e2fsck finds the template's disk damaged: $(tail -n 2 "${work}/e2fsck.log" | tr '\n' ' ')" >&2; return 1; }
+  _acc_overlay_found "${work}"
+}
+
+# _acc_overlay_make <work dir> <OCI layout> <upper size> <bin> <tenant> [producer option...]: the
+# layout's image as a template (<work>/template, its report template.json) and that as objects
+# (<work>/objects, their report report.json), of the runtime ACC_OVERLAY_RUNTIME where it is set.
+_acc_overlay_make() {
+  local work="$1" layout="$2" size="$3" bin="$4" tenant="$5" built
+  shift 5
   built="${work}/template"
-  "${bin}/agentrun-oci-template" --layout "${work}/layout" --reference base --size "${size}" \
+  "${bin}/agentrun-oci-template" --layout "${layout}" "$@" --size "${size}" \
     --output "${built}" > "${work}/template.json" 2> "${work}/template.log" \
     || { echo "agentrun-oci-template failed: $(tail -n 2 "${work}/template.log" | tr '\n' ' ')" >&2; return 1; }
   local -a encode=()
@@ -2308,23 +2372,27 @@ for direct in report.get("direct") or []:
     path = direct.get("path") if isinstance(direct, dict) else None
     if path:
         print("--direct"); print(path)
-' "${work}/template.json" "${built}") || { echo "the template report of ${image} does not read" >&2; return 1; }
-  objects="${work}/objects"
-  "${bin}/agentrun-remote-image" encode-overlay "${encode[@]}" --out "${objects}" --tenant "${tenant}" \
+' "${work}/template.json" "${built}") || { echo "the producer's report ${work}/template.json does not read" >&2; return 1; }
+  [[ -z "${ACC_OVERLAY_RUNTIME:-}" ]] || encode+=(--runtime "${ACC_OVERLAY_RUNTIME}")
+  "${bin}/agentrun-remote-image" encode-overlay "${encode[@]}" --out "${work}/objects" --tenant "${tenant}" \
     > "${work}/report.json" 2> "${work}/encode.log" \
     || { echo "agentrun-remote-image encode-overlay failed: $(tail -n 2 "${work}/encode.log" | tr '\n' ' ')" >&2; return 1; }
-  rm -rf -- "${work:?}/layout"
-  if [[ -n "${cache}" ]]; then
-    mkdir -p "${cache}"
-    (
-      exec {lock}>>"${cache}/.lock"
-      flock "${lock}"
-      if [[ ! -e "${cache}/${key}" ]]; then
-        cp -a --reflink=auto "${work}" "${cache}/.${key}.$$" && mv -T "${cache}/.${key}.$$" "${cache}/${key}"
-      fi
-    )
-  fi
-  _acc_overlay_found "${work}"
+}
+
+# acc_root_system: the system the root's document of the overlay root last made names; nothing where
+# it names no runtime, which is Linux's.
+acc_root_system() {
+  python3 -I - "${ACC_OVERLAY_MANIFEST}" <<'PY'
+import json
+import os
+import sys
+
+manifest = sys.argv[1]
+with open(manifest, encoding="utf-8") as handle:
+    chain = next(blob["digest"] for blob in json.load(handle)["blobs"] if blob["name"] == "chain")
+with open(os.path.join(os.path.dirname(manifest), chain), encoding="utf-8") as handle:
+    print(((json.load(handle)["root"].get("runtime") or {}).get("platform") or {}).get("os", ""))
+PY
 }
 
 # acc_overlay_digest <objects dir>: the manifest digest of an overlay root, from the encoder's
@@ -2445,13 +2513,6 @@ acc_tools_release() {
   code="$(acc_http POST "${store}/internal/v1/tools-releases/${name}:activate" "${token}")"
   [[ "${code}" == 200 ]] || acc_die "activating the tools release ${name} answered ${code}"
   acc_note "the tools release ${name} holds $(basename "${ACC_TOOLS}") and is active"
-}
-
-# acc_agent_upgrade <sandbox> [tools]: an upgrade of a running guest's agent in place. AgentRun
-# has no route for it: a new agent reaches a guest only through a tools release a later boot pins.
-acc_agent_upgrade() {
-  acc_unported "the agent of ${1:-a running guest} is upgraded in place" \
-    "AgentRun has no route that replaces a running guest's agent; a new agent reaches a guest only through a tools release a later boot pins"
 }
 
 # ----------------------------------------------------------------------------------------------

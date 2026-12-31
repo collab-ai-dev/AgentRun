@@ -2,7 +2,6 @@
 # step of a file that several drills source), the step as the drill names it, and the open issue that
 # says what is missing. `*` in a step stands for what the drill fills in. A listed step counts as
 # unported, neither passed nor failed; its line goes in the change that makes it run.
-any	the agent of * is upgraded in place	0253
 any	the API server asks adapter profile *	0254
 any	ACC_VMM_LANDLOCK=*	0255
 any	the AIO templates' prime in their start	0256

@@ -549,6 +549,17 @@ check "no other process was started" test ! -e "${T}/started"
         body += 'acc_expect "named" 2 "$(grep -c "not this run" "${T}/others")"\n'
         self.sound(self.verdicts("acceptance-lib.sh", ["acc_ublk_left"], "", body))
 
+    def test_a_node_that_reached_a_memory_limit_fails_its_drill(self):
+        calm = "low 0\nhigh 3\nmax 41\noom 0\noom_kill 0\noom_group_kill 0\n"
+        body = 'ACC_REPORT_DIR="${T}"\n_acc_memory_kills "${T}" node-1\n'
+        body += 'check "the counters are kept" cmp -s "${T}/memory.events" "${T}/memory-events-node-1.txt"'
+        judged = lambda stubs="": self.verdicts("acceptance-lib.sh", ["_acc_memory_kills"], stubs, body)
+        self.write("memory.events", calm)
+        self.sound(judged())
+        self.write("memory.events", calm.replace("oom 0", "oom 2").replace("oom_kill 0", "oom_kill 1"))
+        self.broken(judged(), "node node-1 reached a memory limit of its cgroup tree: oom 2, oom_kill 1")
+        self.sound(judged("ACC_MEMORY_KILLS_EXPECTED=1"))
+
     def test_a_drill_that_leaves_a_device_fails(self):
         heading = "device\\tmade_s\\tholders\\n"
         for left, judge in (("1\\t250\\t-\\n", self.broken), ("1\\t250\\t42\\n", None)):

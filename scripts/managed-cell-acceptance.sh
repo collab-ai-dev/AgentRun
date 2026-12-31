@@ -41,6 +41,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
          [--store-drill --postgres-stop CMD --postgres-start CMD [--postgres-failover CMD]]
          [--lifecycle-drills] [--tls [--renewals SECS]] [--cloud-hv BIN --cloud-hv-kernel VMLINUX]
          [--tools-envd DRIVE] [--disk-versions [--version-creates N]]
+         [--android-kernel VMLINUX --android-oci LAYOUT]
 
   --image FILE        the scratch filesystem's backing file (made here, removed at the end)
   --mount DIR         where the scratch is mounted: absent or empty, at most 46 bytes
@@ -51,7 +52,7 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
                       --fault, --burst and --e2b, which register it as a template
   --probe-v4, --probe-v6, --dns-resolver
                       the node's network probes and resolver ($AGENTRUN_PROBE_V4, ...)
-  --size SIZE         the scratch's size (16G)
+  --size SIZE         the scratch's size (16G; 64G with --android-oci)
   --scratch-fs FS     ext4 (default) or xfs, whose reflinks the node uses where it can
   --port-base PORT    the cell's first loopback port (2670 + 1000 x the claimed slot)
   --nodes N           1 to 3 managed nodes (3 with --warm, --migration, --host-loss; else 1)
@@ -86,6 +87,11 @@ usage: scripts/managed-cell-acceptance.sh --image FILE --mount DIR --tools IMAGE
                       pages, creates from versions, rules, the calls that are refused, and durable
                       versions on another node and after their sandbox (ends)
   --version-creates N how many sandboxes start from one version, one after the other (6)
+  --android-kernel VMLINUX, --android-oci LAYOUT
+                      the second of two nodes boots Android: this kernel, and the 64-bit Redroid image
+                      that is alone in the layout. Placement by the guest's system, Android through the
+                      data plane, what its guests are refused, its startup snapshot, and pauses that
+                      stay on the node (ends)
   --tls               every internal hop mutual TLS
   --renewals SECS     under a load of SECS, every certificate of the cell ends after 10 minutes and
                       is renewed each 4 minutes (with --tls; ends)
@@ -111,7 +117,7 @@ rootfs="${AGENTRUN_ROOTFS:-}"
 probe_v4="${AGENTRUN_PROBE_V4:-}"
 probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
-size="16G"
+size=""
 scratch_fs="${ACC_SCRATCH_FS:-ext4}"
 report_dir=""
 build=1
@@ -147,6 +153,8 @@ pg_failover=""
 lifecycle=0
 disk_versions=0
 version_creates=6
+android_kernel=""
+android_oci=""
 tls=0
 renewals=0
 cloud_hv=""
@@ -204,6 +212,8 @@ while (( $# > 0 )); do
     --lifecycle-drills) lifecycle=1; shift ;;
     --disk-versions) disk_versions=1; shift ;;
     --version-creates) need "$1" $#; version_creates="$2"; shift 2 ;;
+    --android-kernel) need "$1" $#; android_kernel="$2"; shift 2 ;;
+    --android-oci) need "$1" $#; android_oci="$2"; shift 2 ;;
     --tls) tls=1; shift ;;
     --renewals) need "$1" $#; renewals="$2"; shift 2 ;;
     --cloud-hv) need "$1" $#; cloud_hv="$2"; shift 2 ;;
@@ -222,8 +232,16 @@ export ACC_NET_UNIT="${ACC_NET_UNIT:-1}"
 # ---------------------------------------------------------------------------------------------
 # Which sections share a cell: the refusals are the specification of it.
 
+android=0
+if [[ -n "${android_kernel}" || -n "${android_oci}" ]]; then
+  [[ -n "${android_kernel}" && -n "${android_oci}" ]] || refuse "--android-kernel and --android-oci go together"
+  android=1
+fi
 if [[ -z "${nodes}" ]]; then
-  if (( warm || migration || host_loss )); then nodes=3; else nodes=1; fi
+  if (( warm || migration || host_loss )); then nodes=3; elif (( android )); then nodes=2; else nodes=1; fi
+fi
+if [[ -z "${size}" ]]; then
+  if (( android )); then size=64G; else size=16G; fi
 fi
 [[ "${nodes}" =~ ^[1-3]$ ]] || refuse "--nodes takes 1 to 3"
 [[ "${scratch_fs}" == ext4 || "${scratch_fs}" == xfs ]] || refuse "--scratch-fs takes ext4 or xfs"
@@ -344,6 +362,13 @@ if (( disk_versions )); then
      || store_drill || lifecycle || renewals )) && refuse "--disk-versions ends the run and shares the cell with no other drill"
   [[ "${version_creates}" =~ ^[1-9][0-9]?$ ]] || refuse "--version-creates takes 1 to 99"
 fi
+if (( android )); then
+  (( nodes == 2 )) || refuse "--android-oci runs on two nodes, one of Linux guests and one of Android"
+  [[ -z "${cloud_hv}" ]] || refuse "--android-oci runs on Firecracker, which alone boots Android"
+  (( collection || warm || e2b || migration || paused_relief || fault || burst || replicas_drill || host_loss \
+     || store_drill || lifecycle || renewals || disk_versions || tls )) \
+    && refuse "--android-oci ends the run and shares the cell with no other drill"
+fi
 # A second API replica: the replicas section, the lifecycle races and the store drill's replicas.
 api_replicas=0
 (( replicas_drill || lifecycle )) && api_replicas=1
@@ -353,7 +378,7 @@ redis=0
 # An origin: every mode that archives, moves or shares templates across nodes.
 origin=0
 (( collection || warm || e2b || migration || lifecycle || store_drill || fault || burst || host_loss \
-   || replicas_drill || paused_relief || disk_versions )) && origin=1
+   || replicas_drill || paused_relief || disk_versions || android )) && origin=1
 acc_args_checked
 
 # ---------------------------------------------------------------------------------------------
@@ -457,13 +482,14 @@ read -r guest_profile adapter_version <<< "$(acc_native_profile)"
 adapter_version="${adapter_version:-1}"
 
 acc_note "managed cell: ${nodes} node(s), port base ${port_base}, slot ${ACC_SLOT:-0}, report ${report_dir}"
-acc_note "modes: collection=${collection} warm=${warm} e2b=${e2b} migration=${migration} live-mounts=${live_mounts} toolkits=${toolkits} fault=${fault} burst=${burst} replicas=${replicas_drill} host-loss=${host_loss} lifecycle=${lifecycle} disk-versions=${disk_versions} store-drill=${store_drill} tls=${tls} cloud-hv=${cloud_hv:+1}"
+acc_note "modes: collection=${collection} warm=${warm} e2b=${e2b} migration=${migration} live-mounts=${live_mounts} toolkits=${toolkits} fault=${fault} burst=${burst} replicas=${replicas_drill} host-loss=${host_loss} lifecycle=${lifecycle} disk-versions=${disk_versions} android=${android} store-drill=${store_drill} tls=${tls} cloud-hv=${cloud_hv:+1}"
 (( collection_skipped )) && acc_skip "--collection: the collection runs on one node only"
 
 # ---------------------------------------------------------------------------------------------
 # What the host must have, and the inputs proved.
 
 host_tools=(curl openssl python3 fuser ss mount ip nft nsenter getent systemctl)
+(( android )) && host_tools+=(e2fsck)
 (( redis )) && host_tools+=(redis-server redis-cli)
 (( live_mounts || s3_origin )) && host_tools+=(docker)
 acc_require_host "${host_tools[@]}"
@@ -473,7 +499,8 @@ if [[ -n "${cloud_hv}" ]]; then
   cloud_hv_kernel="$(readlink -f "${ACC_CLOUD_HYPERVISOR_KERNEL:-${cloud_hv_kernel}}")"
   vmm_binary="${cloud_hv}"
 else
-  acc_require_agentrun_runtime "${firecracker}" "${kernel}"
+  acc_require_agentrun_runtime "${firecracker}" "${kernel}" "${android_kernel}"
+  (( android )) && android_kernel="$(readlink -f "${ACC_ANDROID_KERNEL}")"
   firecracker="$(readlink -f "${ACC_FIRECRACKER:-${firecracker}}")"
   kernel="$(readlink -f "${ACC_KERNEL:-${kernel}}")"
   vmm_binary="${firecracker}"
@@ -481,6 +508,7 @@ fi
 acc_require_file "--tools" "${tools}"
 acc_require_file "--tools manifest" "${tools}.manifest"
 acc_require_file "--rootfs" "${rootfs}"
+(( android )) && acc_require_file "--android-oci" "${android_oci}/index.json"
 acc_require_socket_fit "${mount_dir}"
 [[ -n "${store_postgres}" ]] && acc_require_file "--store-postgres" "${store_postgres}"
 if [[ -n "${tools_envd}" ]]; then
@@ -488,7 +516,7 @@ if [[ -n "${tools_envd}" ]]; then
   grep -q '^envd_version=' "${tools_envd}.manifest" 2>/dev/null \
     || acc_die "--tools-envd: ${tools_envd}.manifest names no envd_version="
 fi
-if (( warm || fault || burst || e2b )); then
+if (( warm || fault || burst || e2b || android )); then
   rootfs_block="$(dumpe2fs -h "${rootfs}" 2>/dev/null | awk -F: '/^Block size/ { gsub(/ /, "", $2); print $2 }')"
   [[ "${rootfs_block:-4096}" == 4096 ]] \
     || acc_die "--rootfs is in ${rootfs_block}-byte blocks; a registered template needs 4096"
@@ -1551,6 +1579,10 @@ EOF
   # Every node of the cell declares the template over the one overlay root: a sandbox restores
   # only at a node that holds its template. Last, so the overlay root joins the [remote_block]
   # table already there.
+  if android_node "$k"; then
+    node_boots_android "${toml}"
+    return
+  fi
   if [[ -z "${acceptance_manifest}" ]]; then
     acc_overlay_root "${mount_dir}/rootfs.ext4" "${mount_dir}/overlay-acceptance" "${bin}" \
       || acc_die "the template image was not encoded as an overlay root"
@@ -1558,6 +1590,26 @@ EOF
   fi
   ACC_OVERLAY_MANIFEST="${acceptance_manifest}" acc_overlay_tables "${toml}" acceptance \
     || acc_die "${toml} does not declare the template acceptance"
+  acc_toml_valid "${toml}" || acc_die "${toml} does not parse"
+}
+
+android_node() { (( android && $1 == 1 )); } # <index>: whether the node's guests run Android
+node_boots_android() { # <node file>: the runtime, the kernel and the template of a node of Android guests
+  local toml="$1"
+  acc_toml_set "${toml}" vmm.firecracker kernel "$(toml_str "${android_kernel}")"
+  # The drill registers these same objects for its tenant.
+  acc_android_root "${android_oci}" "${mount_dir}/android-node" "${bin}" \
+    || acc_die "the Android image did not become an overlay root"
+  cat >> "${toml}" <<EOF
+
+[vmm.firecracker.runtime.platform]
+os = "android"
+architecture = "x86_64"
+
+[vmm.firecracker.runtime.boot]
+kind = "linux_kernel"
+EOF
+  acc_overlay_tables "${toml}" android-node || acc_die "${toml} does not declare its Android template"
   acc_toml_valid "${toml}" || acc_die "${toml} does not parse"
 }
 
@@ -5990,10 +6042,16 @@ tools_pool() { echo "$(node_data_dir "$1")/tools"; } # <index>: the node's tools
 node_up() { [[ -f "$(pid_file_of "$(node_stem "$1")")" ]] && acc_alive "$(node_stem "$1")"; }
 metric_or_zero() { local v; v="$(metric_value "$@")"; echo "${v:-0}"; } # as metric_value, 0 when absent
 
-holding() { # <image>: processes (not agentrund or python) holding an open file equal to the image
-  python3 - "$1" "${mount_dir}" <<'PY'
+on_drive() { # <id> <image>: 1 when the sandbox's VMM holds an open file equal to the image, else 0
+  local pid
+  pid="$(vmm_pid "$1")"
+  if [[ -n "${pid}" ]]; then holding "$2" "${pid}"; else echo "no VMM"; fi
+}
+
+holding() { # <image> [pid]: processes (not agentrund or python) holding an open file equal to the image
+  python3 - "$1" "${mount_dir}" "${2:-}" <<'PY'
 import hashlib, os, sys
-image, mount = sys.argv[1], os.path.realpath(sys.argv[2])
+image, mount, only = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
 size = os.path.getsize(image)
 
 
@@ -6006,7 +6064,7 @@ def digest(path):
 
 
 want, known, count = digest(image), {}, 0
-for pid in filter(str.isdigit, os.listdir("/proc")):
+for pid in [only] if only else filter(str.isdigit, os.listdir("/proc")):
     try:
         comm = open(f"/proc/{pid}/comm").read().strip()
         fds = os.listdir(f"/proc/{pid}/fd")
@@ -6056,7 +6114,7 @@ boot_version() { # <template ref>: a boot of it; prints the sandbox ID once it r
 
 section_tools_release() {
   acc_note "a second tools release"
-  local base copy second sum ref="${tenant_id}/tools-rel" status k id v1="" v2="" before after
+  local base copy second sum ref="${tenant_id}/tools-rel" status k id kept="" v1="" v2="" before after
   # The first drive plus 2 MiB of zeros: the same files under another digest.
   base="$(basename "${tools}")"
   copy="${work}/second-${base}"
@@ -6066,6 +6124,12 @@ section_tools_release() {
   register_pushed tools-rel || return
   acc_expect "a version registered before the second release pins the first" cell-tools "$(field tools_release)"
   v1="$(field version)"
+  # A sandbox of before the second release: it keeps the agent it was made with, whatever comes.
+  if kept="$(boot_version "${ref}@${v1}")"; then
+    acc_expect "a sandbox of before the second release runs on the first drive" 1 "$(on_drive "${kept}" "${tools}")"
+  else
+    acc_fail "a boot of ${ref}@${v1} did not run: $(tail -1 "${report_dir}/creates.log")"
+  fi
   acc_stage_tools "${copy}" "${mount_dir}" || { acc_fail "the second tools drive was not staged"; return; }
   second="${ACC_TOOLS}"
   acc_tools_release "${bin}" "${origin_toml}" "${store_url}" "${secrets}/store-admin-token" cell-tools-2
@@ -6116,6 +6180,18 @@ section_tools_release() {
     kill_sandbox "${id}" > /dev/null
   else
     acc_fail "a boot of version ${v2} did not run after the restart: $(tail -1 "${report_dir}/creates.log")"
+  fi
+  if [[ -n "${kept}" ]]; then
+    acc_expect "the nodes' restart leaves the earlier sandbox its first drive" 1 "$(on_drive "${kept}" "${tools}")"
+    status="$(pause "${kept}" '{"retention":"node_local"}')"
+    status_is "the earlier sandbox pauses on its node" 200 "${status}"
+    if wait_state "${kept}" paused 120 && resume "${kept}" > /dev/null && wait_state "${kept}" running 120; then
+      acc_expect "resumed after the second release, it runs on the first drive" 1 "$(on_drive "${kept}" "${tools}")"
+      acc_expect "and not on the second" 0 "$(on_drive "${kept}" "${second}")"
+    else
+      acc_fail "the earlier sandbox did not pause and resume after the second release: $(state_of "${kept}")"
+    fi
+    kill_sandbox "${kept}" > /dev/null
   fi
   after="$(pool_inodes)"
   # Nothing fetched again: every image the pool held before keeps its inode.
@@ -6926,6 +7002,12 @@ section_disk_versions() {
 }
 
 # ---------------------------------------------------------------------------------------------
+# --android-oci: a node of Android guests beside one of Linux guests.
+
+# shellcheck source=scripts/managed-cell-android.sh
+source scripts/managed-cell-android.sh
+
+# ---------------------------------------------------------------------------------------------
 # The run: the first create and the node's own snapshot with one node, the other nodes join, then
 # either one mode that ends the run or the default path.
 
@@ -6948,7 +7030,7 @@ done
 
 # A mode runs from the cell as it stands now and ends the run; the teardown (on EXIT) records
 # the result.
-if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle || renewals || disk_versions )); then
+if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill || store_drill || lifecycle || renewals || disk_versions || android )); then
   export_cell
   if (( migration )); then
     section_migration
@@ -6980,6 +7062,8 @@ if (( migration || warm || e2b || fault || burst || host_loss || replicas_drill 
     section_renewals
   elif (( disk_versions )); then
     section_disk_versions
+  elif (( android )); then
+    section_android
   fi
   exit 0
 fi

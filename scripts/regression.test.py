@@ -29,6 +29,7 @@ FUNCTIONS = "\n".join(
         "reg_alone",
         "reg_by_weight",
         "reg_argv",
+        "reg_missing",
         "reg_verdict",
     )
 )
@@ -51,6 +52,7 @@ NAMES = bash('printf "%s\\n" "${REG_DRILLS[@]}"')
 INPUTS = r"""
 tree=. tools=T rootfs=R firecracker=F kernel=K cloud_hv=CH cloud_hv_kernel=CK probe_v4=4 probe_v6=6 dns_resolver=D
 tools_envd=E oci_cache=O aio_release=X handoff_stops="" store_postgres=PG postgres_stop=STOP postgres_start=START
+android_kernel=AK android_oci=AO
 """
 
 
@@ -98,6 +100,25 @@ class List(unittest.TestCase):
         named = set(re.findall(r"--[a-z0-9-]+", block))
         self.assertEqual(sorted(offered - used - named), [], "neither used by a drill nor named with a reason")
         self.assertEqual(sorted(named & used), [], "named as unused, and used")
+
+
+class Missing(unittest.TestCase):
+    """What a run lacks is said, by the drill's name: a drill that did not run is a row of the report."""
+
+    def reason(self, name, **given):
+        inputs = {
+            "ch_missing": "", "e2b_missing": "", "e2b_skip": "", "store_postgres": "PG", "postgres_stop": "S",
+            "aio_release": "X", "android_kernel": "", "android_oci": "", **given,
+        }
+        lines = "\n".join(f"{key}={value}" for key, value in inputs.items())
+        # An associative array of layouts that could not be saved: none.
+        return bash(f'{lines}\noci_missing=()\nreg_missing "$1" || echo RUNS', name)[0]
+
+    def test_the_android_drills_say_that_their_images_are_missing(self):
+        for name in ("android", "cell-android"):
+            for given in ({}, {"android_kernel": "K"}, {"android_oci": "O"}):
+                self.assertTrue(self.reason(name, **given).startswith("SKIP not run: images missing"), (name, given))
+            self.assertEqual(self.reason(name, android_kernel="K", android_oci="O"), "RUNS")
 
 
 # A file of the design pages that is no page.
