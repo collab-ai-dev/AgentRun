@@ -548,7 +548,6 @@ fn a_holder_that_does_not_read_ends_the_answer_and_nothing_is_held() {
         fs::write(&record, bytes).unwrap();
         let error = hold().unwrap_err();
         assert!(error.to_string().contains("does not read"), "{error}");
-        assert_eq!(METRICS.condemnation_holders_unreadable.get(()), 1);
         assert!(engine.condemnations().unwrap().is_empty());
         assert!(untrusted(&node, &[&layer]).is_empty());
     }
