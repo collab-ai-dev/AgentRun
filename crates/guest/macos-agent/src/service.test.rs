@@ -173,7 +173,8 @@ async fn a_resume_mixes_entropy_sets_the_clock_and_moves_the_network() {
     assert_eq!(commands[1], "arp -d 10.0.0.1");
     assert_eq!(commands.last().unwrap(), "killall -HUP mDNSResponder");
 
-    // The same network again applies nothing; the same run again mixes nothing.
+    // The same network again applies nothing; the same run again only mixes in once more, which
+    // costs nothing, where leaving it out could.
     recorder.commands.lock().clear();
     service
         .resume(resume(3, Some(network("10.1.0.2", "10.1.0.1"))))
@@ -184,9 +185,25 @@ async fn a_resume_mixes_entropy_sets_the_clock_and_moves_the_network() {
         .resume(resume(3, Some(network("10.1.0.2", "10.1.0.1"))))
         .await
         .unwrap();
-    assert_eq!(recorder.entropy.lock().len(), 2);
+    assert_eq!(recorder.entropy.lock().len(), 3);
+    assert!(recorder.commands.lock().is_empty());
+    let clocks = recorder.clocks.lock().len();
     let stale = service.resume(resume(1, None)).await.unwrap_err();
     assert_eq!(stale.code, AgentErrorCode::Conflict);
+    assert_eq!(
+        (recorder.entropy.lock().len(), recorder.clocks.lock().len()),
+        (3, clocks),
+        "a refused resume changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_started_again_binds_no_restored_run() {
+    let (service, recorder) = service();
+    let error = service.resume(resume(2, None)).await.unwrap_err();
+    assert_eq!(error.code, AgentErrorCode::Conflict);
+    assert!(!service.bound());
+    assert!(recorder.entropy.lock().is_empty() && recorder.clocks.lock().is_empty());
 }
 
 #[tokio::test]
@@ -198,4 +215,29 @@ async fn a_resume_refuses_entropy_that_is_not_32_bytes() {
     assert_eq!(error.code, AgentErrorCode::InvalidRequest);
     assert!(recorder.entropy.lock().is_empty());
     assert!(!service.bound());
+}
+
+#[tokio::test]
+async fn each_new_run_ends_the_captured_one_once_and_says_whether_it_is_a_copy() {
+    let (service, _) = service();
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&ended);
+    service.at_new_run(move |copy| seen.lock().push(copy));
+    service.bootstrap(bootstrap(None)).await.unwrap();
+    assert_eq!(service.restore_id(), None);
+    for _ in 0..2 {
+        service.resume(resume(2, None)).await.unwrap();
+    }
+    assert_eq!(
+        *ended.lock(),
+        [false],
+        "a repeat of the resume ends nothing"
+    );
+    assert_eq!(service.restore_id().as_deref(), Some("restore-2"));
+    let copy = ServiceResume {
+        sandbox_id: "another".to_string(),
+        ..resume(1, None)
+    };
+    service.resume(copy).await.unwrap();
+    assert_eq!(*ended.lock(), [false, true]);
 }

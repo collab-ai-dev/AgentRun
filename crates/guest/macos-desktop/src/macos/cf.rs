@@ -7,10 +7,11 @@ use std::ptr::NonNull;
 
 use agentrun_macos_sys::core_foundation::{
     CFArrayCreate, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFBooleanGetTypeID,
-    CFBooleanGetValue, CFEqual, CFGetTypeID, CFIndex, CFNumberGetTypeID, CFNumberGetValue,
-    CFNumberIsFloatType, CFRange, CFRelease, CFRetain, CFStringCreateWithBytes, CFStringGetBytes,
-    CFStringGetLength, CFStringGetTypeID, CFTypeID, CFTypeRef, kCFBooleanTrue,
-    kCFNumberFloat64Type, kCFNumberSInt64Type, kCFStringEncodingUTF8, kCFTypeArrayCallBacks,
+    CFBooleanGetValue, CFDictionaryGetTypeID, CFDictionaryGetValue, CFEqual, CFGetTypeID, CFIndex,
+    CFNumberGetTypeID, CFNumberGetValue, CFNumberIsFloatType, CFRange, CFRelease, CFRetain,
+    CFStringCreateWithBytes, CFStringGetBytes, CFStringGetLength, CFStringGetTypeID, CFTypeID,
+    CFTypeRef, kCFBooleanTrue, kCFNumberFloat64Type, kCFNumberSInt64Type, kCFStringEncodingUTF8,
+    kCFTypeArrayCallBacks,
 };
 
 use crate::error::{ElementSnafu, Error};
@@ -175,6 +176,36 @@ pub(crate) fn number_text(object: &CfObject) -> Option<String> {
             Some(value.to_string())
         }
     }
+}
+
+/// The value of an integer number; `None` for any other object.
+#[allow(unsafe_code)]
+pub(crate) fn integer(object: &CfObject) -> Option<i64> {
+    if object.type_id() != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut value = 0i64;
+    // SAFETY: the object is a live number and `value` is writable for the type asked for.
+    let is_exact = unsafe {
+        CFNumberGetValue(
+            object.as_ptr().cast(),
+            kCFNumberSInt64Type,
+            (&raw mut value).cast(),
+        )
+    };
+    (is_exact != 0).then_some(value)
+}
+
+/// What a dictionary holds under `key`, retained; `None` where it holds nothing, and for any
+/// other object. The dictionary's keys are Core Foundation objects.
+#[allow(unsafe_code)]
+pub(crate) fn entry(object: &CfObject, key: &CfObject) -> Option<CfObject> {
+    if object.type_id() != CFDictionaryGetTypeID() {
+        return None;
+    }
+    // SAFETY: the dictionary and the key are live, and the value, a Core Foundation object under
+    // the Get rule, lives as long as the dictionary.
+    unsafe { CfObject::retain(CFDictionaryGetValue(object.as_ptr().cast(), key.as_ptr())) }
 }
 
 /// The values of an array, each retained; `None` for any other object.

@@ -6,8 +6,9 @@ use super::*;
 fn text_goes_as_one_unicode_stroke_per_character() {
     let strokes = plan("a😀", &[]);
     assert_eq!(strokes.len(), 2);
-    assert_eq!(strokes[0].key, StrokeKey::Text(vec![0x61]));
-    assert_eq!(strokes[1].key, StrokeKey::Text(vec![0xD83D, 0xDE00]));
+    let typed = |code, units| StrokeKey::Text { code, units };
+    assert_eq!(strokes[0].key, typed(0x00, vec![0x61]));
+    assert_eq!(strokes[1].key, typed(0, vec![0xD83D, 0xDE00]));
     assert!(
         strokes
             .iter()
@@ -46,7 +47,10 @@ fn a_chord_presses_its_key_with_its_modifiers() {
     assert_eq!(
         strokes[1],
         Stroke {
-            key: StrokeKey::Text(vec![0xE9]),
+            key: StrokeKey::Text {
+                code: 0,
+                units: vec![0xE9],
+            },
             modifiers: Modifiers {
                 option: true,
                 control: true,
@@ -85,4 +89,22 @@ fn every_named_key_and_ansi_character_has_its_own_code() {
     assert_eq!(character_code('a'), Some((0x00, false)));
     assert_eq!(character_code('Z'), Some((0x06, true)));
     assert_eq!(character_code('!'), None);
+}
+
+/// A terminal, a game or a dialog's Return reads the key's code, and sees "a" in a code of 0.
+#[test]
+fn a_typed_character_goes_out_on_its_own_key_where_it_has_one() {
+    let text = "aQC7\n\r\t é";
+    let codes: Vec<u16> = plan(text, &[])
+        .iter()
+        .map(|stroke| {
+            // The units carry the case: a held Shift would be a second say in it.
+            assert_eq!(stroke.modifiers, Modifiers::default());
+            match &stroke.key {
+                StrokeKey::Text { code, .. } => *code,
+                StrokeKey::Code(code) => panic!("{code} types no text"),
+            }
+        })
+        .collect();
+    assert_eq!(codes, [0x00, 0x0C, 0x08, 0x1A, 0x24, 0x24, 0x30, 0x31, 0]);
 }

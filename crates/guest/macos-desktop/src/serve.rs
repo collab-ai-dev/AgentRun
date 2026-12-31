@@ -3,18 +3,20 @@
 //!
 //! - `tree` reads an application's elements depth first, one batched attribute read per
 //!   element, down to the requested depth and up to the requested count, and says when there was
-//!   more. A child that is one of its own ancestors is left out.
+//!   more. A child that is one of its own ancestors is left out, and so is one that went away or
+//!   does not answer, with what is below it: only the application itself must answer. A read that
+//!   names no application reads the one whose window is in front.
 //! - `element_at` finds the element at a screen point and its path: its parents up to the
 //!   application, and each one's index among its parent's children.
 //! - `press`, `set_value` and `focus` resolve the element again from its path, refuse it where the
 //!   element there has another role than the path says, and act.
-//! - `keys` posts the text, then each chord, one stroke per interval.
+//! - `keys` posts the text, then each chord, and waits one interval after each stroke.
 //!
 //! Without the grant an operation needs, the helper refuses before it reads or posts anything.
 
 use std::time::Duration;
 
-use agentrun_desktop_protocol::bounds::KEY_INTERVAL;
+use agentrun_desktop_protocol::bounds::{KEY_INTERVAL, MAX_TREE_DEPTH};
 use agentrun_desktop_protocol::{
     AccessibilityAnswer, AccessibilityRequest, Application, Element, ElementPath, Frame,
 };
@@ -26,8 +28,30 @@ use crate::keys::{Stroke, plan};
 /// The role of an application's own element.
 pub const APPLICATION_ROLE: &str = "AXApplication";
 
+/// The role of an element that reports none, as the system names it.
+pub const UNKNOWN_ROLE: &str = "AXUnknown";
+
 /// The deepest an element's path is followed up to its application.
-const MAX_PATH_DEPTH: usize = 1_024;
+const MAX_PATH_DEPTH: usize = MAX_TREE_DEPTH as usize;
+
+/// How long a tree is read. Each element of an application that hangs costs one messaging
+/// timeout, and the caller waits no longer than its own deadline for the answer.
+const TREE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The layer of an application's ordinary windows: the menu bar and the Dock lie above it, the
+/// desktop below.
+const WINDOW_LAYER: i64 = 0;
+
+/// A window on the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// The process that owns it.
+    pub pid: i32,
+    /// The layer it is on.
+    pub layer: i64,
+    /// Its owner's name.
+    pub owner: Option<String>,
+}
 
 /// What one batched attribute read of an element answers. A text is at most the text bound's
 /// characters; an attribute the element lacks is `None`.
@@ -41,7 +65,8 @@ pub struct Attributes<N> {
     pub frame: Option<Frame>,
     pub enabled: Option<bool>,
     pub focused: Option<bool>,
-    pub children: Vec<N>,
+    /// One entry for each child, in its place; `None` for one that is no element.
+    pub children: Vec<Option<N>>,
 }
 
 /// An accessibility API: the system's, or a scripted tree.
@@ -55,8 +80,11 @@ pub trait Accessibility {
     /// The application element of process `pid`.
     fn application(&self, pid: i32) -> Result<Self::Node, Error>;
 
-    /// The frontmost application: its process and its element.
-    fn frontmost(&self) -> Result<(i32, Self::Node), Error>;
+    /// The windows on the screen, front to back.
+    fn windows(&self) -> Result<Vec<Window>, Error>;
+
+    /// How long the request has been served.
+    fn elapsed(&self) -> Duration;
 
     /// One batched read of an element's attributes.
     fn read(&self, node: &Self::Node) -> Result<Attributes<Self::Node>, Error>;
@@ -64,8 +92,9 @@ pub trait Accessibility {
     /// The actions an element supports.
     fn actions(&self, node: &Self::Node) -> Result<Vec<String>, Error>;
 
-    /// An element's children.
-    fn children(&self, node: &Self::Node) -> Result<Vec<Self::Node>, Error>;
+    /// An element's children, one entry for each in its place; `None` for one that is no
+    /// element.
+    fn children(&self, node: &Self::Node) -> Result<Vec<Option<Self::Node>>, Error>;
 
     /// An element's role.
     fn role(&self, node: &Self::Node) -> Result<Option<String>, Error>;
@@ -103,7 +132,7 @@ pub trait Keyboard {
     /// Posts one stroke: its key down and key up.
     fn post(&self, stroke: &Stroke) -> Result<(), Error>;
 
-    /// Waits between two strokes.
+    /// Waits after a stroke.
     fn pause(&self, interval: Duration);
 }
 
@@ -119,12 +148,10 @@ where
 {
     if let AccessibilityRequest::Keys { text, chords } = request {
         ensure!(keyboard.allowed(), NoGrantSnafu { grant: "PostEvent" });
-        let strokes = plan(text, chords);
-        for (index, stroke) in strokes.iter().enumerate() {
-            if index > 0 {
-                keyboard.pause(KEY_INTERVAL);
-            }
-            keyboard.post(stroke)?;
+        for stroke in plan(text, chords) {
+            keyboard.post(&stroke)?;
+            // After the last one too: the caller's next click must not overtake it.
+            keyboard.pause(KEY_INTERVAL);
         }
         return Ok(AccessibilityAnswer::Done {});
     }
@@ -166,7 +193,7 @@ fn element<N>(
     actions: Vec<String>,
     application: i32,
     indexes: Vec<u32>,
-) -> (Element, Vec<N>) {
+) -> (Element, Vec<Option<N>>) {
     let Attributes {
         role,
         subrole,
@@ -182,7 +209,7 @@ fn element<N>(
         path: ElementPath {
             application,
             indexes,
-            role: role.unwrap_or_default(),
+            role: role.unwrap_or_else(|| UNKNOWN_ROLE.to_string()),
         },
         subrole,
         title,
@@ -213,46 +240,69 @@ struct Walk<'a, A: Accessibility> {
 }
 
 impl<A: Accessibility> Walk<'_, A> {
-    /// Reads `node` and, above the depth, its children, while the count allows.
+    /// Takes `node` and, above the depth, reads its children, while the count and the deadline
+    /// allow.
     fn visit(
         &mut self,
         node: &A::Node,
         attributes: Attributes<A::Node>,
         indexes: Vec<u32>,
         ancestors: &mut Vec<A::Node>,
-    ) -> Result<(), Error> {
+    ) {
         let level = indexes.len();
-        let actions = self.ax.actions(node)?;
+        let actions = self.ax.actions(node).unwrap_or_default();
         let (element, children) = element(attributes, actions, self.application, indexes);
         let indexes = element.path.indexes.clone();
         self.elements.push(element);
         if children.is_empty() {
-            return Ok(());
+            return;
         }
         if level >= usize::from(self.depth) {
             self.truncated = true;
-            return Ok(());
+            return;
         }
         ancestors.push(node.clone());
         for (index, child) in children.iter().enumerate() {
+            let Some(child) = child else {
+                continue;
+            };
             if ancestors
                 .iter()
                 .any(|ancestor| self.ax.same(ancestor, child))
             {
                 continue;
             }
-            if self.elements.len() >= self.most {
+            if self.elements.len() >= self.most || self.ax.elapsed() >= TREE_DEADLINE {
                 self.truncated = true;
                 break;
             }
-            let attributes = self.ax.read(child)?;
+            // Menus and pages change while they are read: what went away is left out, and its
+            // siblings keep their places.
+            let Ok(attributes) = self.ax.read(child) else {
+                continue;
+            };
             let mut path = indexes.clone();
             path.push(u32::try_from(index).unwrap_or(u32::MAX));
-            self.visit(child, attributes, path, ancestors)?;
+            self.visit(child, attributes, path, ancestors);
         }
         ancestors.pop();
-        Ok(())
     }
+}
+
+/// The application whose window is in front: the owner of the first ordinary window.
+///
+/// The system-wide element's focused application is not asked: that call answers a process
+/// outside a user's session, as this one is, with an error every time.
+fn frontmost<A: Accessibility>(ax: &A) -> Result<Window, Error> {
+    ax.windows()?
+        .into_iter()
+        .find(|window| window.layer == WINDOW_LAYER)
+        .ok_or_else(|| {
+            ElementSnafu {
+                reason: "no application has a window on the screen: open one, or name a process",
+            }
+            .build()
+        })
 }
 
 fn tree<A: Accessibility>(
@@ -261,12 +311,13 @@ fn tree<A: Accessibility>(
     depth: u8,
     most: u16,
 ) -> Result<AccessibilityAnswer, Error> {
-    let (pid, root) = match application {
-        Some(pid) => (pid, ax.application(pid)?),
-        None => ax.frontmost()?,
+    let (pid, owner) = match application {
+        Some(pid) => (pid, None),
+        None => frontmost(ax).map(|window| (window.pid, window.owner))?,
     };
+    let root = ax.application(pid)?;
     let attributes = ax.read(&root)?;
-    let name = attributes.title.clone();
+    let name = owner.or_else(|| attributes.title.clone());
     let mut walk = Walk {
         ax,
         application: pid,
@@ -275,11 +326,7 @@ fn tree<A: Accessibility>(
         elements: Vec::new(),
         truncated: false,
     };
-    if most == 0 {
-        walk.truncated = true;
-    } else {
-        walk.visit(&root, attributes, Vec::new(), &mut Vec::new())?;
-    }
+    walk.visit(&root, attributes, Vec::new(), &mut Vec::new());
     Ok(AccessibilityAnswer::Tree {
         application: Application { pid, name },
         elements: walk.elements,
@@ -294,7 +341,7 @@ fn resolve<A: Accessibility>(ax: &A, path: &ElementPath) -> Result<A::Node, Erro
         let children = ax.children(&node)?;
         node = usize::try_from(*index)
             .ok()
-            .and_then(|index| children.get(index).cloned())
+            .and_then(|index| children.get(index).cloned().flatten())
             .ok_or_else(|| {
                 ElementSnafu {
                     reason: format!(
@@ -305,7 +352,7 @@ fn resolve<A: Accessibility>(ax: &A, path: &ElementPath) -> Result<A::Node, Erro
                 .build()
             })?;
     }
-    let role = ax.role(&node)?.unwrap_or_default();
+    let role = ax.role(&node)?.unwrap_or_else(|| UNKNOWN_ROLE.to_string());
     ensure!(
         role == path.role,
         ElementSnafu {
@@ -351,7 +398,11 @@ fn element_at<A: Accessibility>(ax: &A, x: f64, y: f64) -> Result<AccessibilityA
         let index = ax
             .children(parent)?
             .iter()
-            .position(|candidate| ax.same(candidate, child))
+            .position(|candidate| {
+                candidate
+                    .as_ref()
+                    .is_some_and(|candidate| ax.same(candidate, child))
+            })
             .ok_or_else(|| {
                 ElementSnafu {
                     reason: "the element at the point is not among its parent's children",
@@ -361,7 +412,7 @@ fn element_at<A: Accessibility>(ax: &A, x: f64, y: f64) -> Result<AccessibilityA
         indexes.push(u32::try_from(index).unwrap_or(u32::MAX));
     }
     let attributes = ax.read(&found)?;
-    let actions = ax.actions(&found)?;
+    let actions = ax.actions(&found).unwrap_or_default();
     let (element, _) = element(attributes, actions, pid, indexes);
     Ok(AccessibilityAnswer::Element { element })
 }

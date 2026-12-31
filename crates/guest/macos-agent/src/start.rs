@@ -119,6 +119,8 @@ mod macos {
         let guest = MacosGuest::new(Arc::clone(&core), gate.clone())
             .map_err(system("start the exit watcher"))?;
         let agent = Agent::new(Arc::new(guest), AgentBounds::DEFAULT);
+        let public = agent.clone();
+        (core.service).at_new_run(move |copy| public.bound_to_new_run(copy));
         let management = Agent::new(
             Arc::new(ManagementPort::new(Arc::clone(&core))),
             management_bounds(),
@@ -149,9 +151,17 @@ mod macos {
             }
         });
         let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default());
+        let gated = Arc::clone(&core);
         let forward_loop = accept_loop(forwards, move |stream: FdStream| {
             let forwarder = forwarder.clone();
-            async move { forwarder.serve(stream).await }
+            let bound = gated.service.bound();
+            async move {
+                match bound {
+                    true => forwarder.serve(stream).await,
+                    // No work reaches a guest whose network and identity the node has not set.
+                    false => forwarder.refuse(stream).await,
+                }
+            }
         });
         let management_loop = accept_loop(binding, move |stream: FdStream| {
             let agent = management.clone();

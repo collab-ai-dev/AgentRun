@@ -1,9 +1,9 @@
 //! Core Graphics: keyboard events posted at the HID event tap, the geometry an `AXValue` wraps,
-//! and the process's PostEvent grant.
+//! the windows on the screen, and the process's PostEvent grant.
 
 use core::ffi::c_ulong;
 
-use crate::core_foundation::__CFType;
+use crate::core_foundation::{__CFType, CFArrayRef};
 
 /// A coordinate.
 pub type CGFloat = f64;
@@ -19,6 +19,11 @@ pub type CGEventSourceStateID = i32;
 pub type UniChar = u16;
 /// A count of UTF-16 units.
 pub type UniCharCount = c_ulong;
+
+/// A window's number.
+pub type CGWindowID = u32;
+/// Which windows a list holds.
+pub type CGWindowListOption = u32;
 
 /// An event.
 pub type CGEventRef = *const __CFType;
@@ -46,6 +51,13 @@ pub const kCGHIDEventTap: CGEventTapLocation = 0;
 /// A source whose state is the HID system's.
 pub const kCGEventSourceStateHIDSystemState: CGEventSourceStateID = 1;
 
+/// No window: a list is relative to none.
+pub const kCGNullWindowID: CGWindowID = 0;
+/// The windows on the screen, front to back.
+pub const kCGWindowListOptionOnScreenOnly: CGWindowListOption = 1 << 0;
+/// Without the desktop's own windows.
+pub const kCGWindowListExcludeDesktopElements: CGWindowListOption = 1 << 4;
+
 pub const kCGEventFlagMaskShift: CGEventFlags = 0x0002_0000;
 pub const kCGEventFlagMaskControl: CGEventFlags = 0x0004_0000;
 pub const kCGEventFlagMaskAlternate: CGEventFlags = 0x0008_0000;
@@ -72,4 +84,10 @@ unsafe extern "C" {
     );
     pub fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
     pub fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
+
+    /// A dictionary for each window of `option` (Copy rule); null without a window server.
+    pub safe fn CGWindowListCopyWindowInfo(
+        option: CGWindowListOption,
+        relativeToWindow: CGWindowID,
+    ) -> CFArrayRef;
 }

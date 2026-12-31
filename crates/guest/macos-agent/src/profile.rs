@@ -2,11 +2,8 @@
 //! user, a confinement and the environment file are not, and neither is any operation of a Linux
 //! guest (mounts, reclaim and quiesce, hotplug, hooks, applications, metadata, workspaces,
 //! metrics). The service's binding is admitted on the management port alone, which only the node
-//! reaches. Every refusal is typed, so a caller never infers support from the system's name.
-//!
-//! The node registers the lifecycle refusals of the profile ([`ProfileAdmission::NODE_REFUSALS`]):
-//! a memory capture restores only on its node, and archives and disk snapshots are refused
-//! before an operation is written.
+//! reaches. Every refusal is typed, so a caller never infers support from the system's name. What a
+//! sandbox's lifecycle refuses of this guest is not the agent's to say.
 
 use agentrun_agent_core::{LaunchKind, LaunchSpec};
 use agentrun_guest_wire::operations::{AgentRequest, Confinement, RunAs};
@@ -112,11 +109,6 @@ const TABLE: [(&str, Admission); AgentRequest::OPERATIONS.len()] = [
 pub struct ProfileAdmission;
 
 impl ProfileAdmission {
-    /// The refusals the node registers for the profile, so the API server refuses such a
-    /// request before it writes an operation.
-    pub const NODE_REFUSALS: [&'static str; 2] =
-        ["guest-refuses/archive", "guest-refuses/disk-snapshot"];
-
     /// How the profile takes the operation `name`; `None` for a name the wire does not define.
     pub fn admission(name: &str) -> Option<Admission> {
         TABLE

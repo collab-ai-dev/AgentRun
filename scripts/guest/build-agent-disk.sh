@@ -7,15 +7,25 @@
 #
 #   scripts/guest/build-agent-disk.sh --system windows --out <disk> [--agent <exe> --helper <exe>]
 #   scripts/guest/build-agent-disk.sh --system macos --out <disk> [--agent <bin> --helper <bin>]
-#                                     [--sign-identity <identity>]
+#                                     --signing-key <pem> --signing-cert <pem> --rcodesign <binary>
+#                                     [--same-signer-as <earlier disk>.manifest]
 #
 # Windows: the programs are cross-built for x86_64-pc-windows-gnu with the MinGW-w64 linker.
 # macOS: the programs are built on a Mac for x86_64-apple-darwin (a macOS guest runs on an Intel
-# host). A shipped macOS agent is signed with the builder's certificate, whose key stays outside the
-# repository: --sign-identity names it in this Mac's keychain, and the agent and the helper are
-# signed (identifier run.agent.agentrun-agent-macos for the agent, hardened runtime, timestamp)
-# before the disk is written, since the disk's digest covers their bytes. Without it the disk holds
-# unsigned programs, which an image's privacy grants do not name.
+# host), and may be given to this script on Linux. The agent is signed here with the builder's own
+# certificate, whose key stays outside the repository, by rcodesign (apple-codesign), which needs no
+# Mac, no Apple account and no network. An image's privacy grants name the agent's identifier and
+# that certificate, so they hold for every agent it signs; a lost key means a new image. A key and a
+# certificate are made once with
+#
+#   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout key.pem -out cert.pem \
+#     -subj "/CN=agentrun guest agent" -addext "basicConstraints=critical,CA:false" \
+#     -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning"
+#
+# The disk's writer reads the requirement back from the signed agent, refuses one that names no
+# certificate, and puts it in the attestation as agent_requirement. --same-signer-as refuses a disk
+# whose agent the grants of an earlier disk's images would not name. The helper is signed ad hoc:
+# the agent starts it, and no grant names it.
 set -euo pipefail
 export LC_ALL=C
 
@@ -33,18 +43,34 @@ system=
 out=
 agent=
 helper=
-identity=
+signing_key=
+signing_cert=
+rcodesign=
+same_signer_as=
 while [ $# -gt 0 ]; do
     case "$1" in
         --system) system=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --agent) agent=$2; shift 2 ;;
         --helper) helper=$2; shift 2 ;;
-        --sign-identity) identity=$2; shift 2 ;;
+        --signing-key) signing_key=$2; shift 2 ;;
+        --signing-cert) signing_cert=$2; shift 2 ;;
+        --rcodesign) rcodesign=$2; shift 2 ;;
+        --same-signer-as) same_signer_as=$2; shift 2 ;;
         *) die "unknown argument $1" ;;
     esac
 done
 [ -n "$system" ] && [ -n "$out" ] || die "--system and --out are required"
+if [ "$system" = macos ]; then
+    [ -n "$signing_key" ] && [ -n "$signing_cert" ] && [ -n "$rcodesign" ] \
+        || die "a macOS agent is signed here: give --signing-key, --signing-cert and --rcodesign"
+    [ -f "$signing_key" ] && [ -f "$signing_cert" ] || die "the signing key and the certificate are files"
+    command -v "$rcodesign" >/dev/null || die "no program $rcodesign"
+    [ -z "$same_signer_as" ] || grep -q '^agent_requirement=' "$same_signer_as" \
+        || die "$same_signer_as names no agent_requirement"
+else
+    [ -z "$signing_key$signing_cert$rcodesign$same_signer_as" ] || die "only a macOS agent is signed"
+fi
 mkdir -p "$(dirname "$out")"
 out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
 target_dir=${CARGO_TARGET_DIR:-$out.work/target}
@@ -68,7 +94,6 @@ case "$system" in
             [ -f "$file" ] || die "no $file"
             head -c 2 "$file" | grep -q '^MZ' || die "$file is not a Windows executable"
         done
-        [ -z "$identity" ] || die "--sign-identity signs a macOS agent only"
         ;;
     macos)
         package=agentrun-macos-agent
@@ -89,21 +114,18 @@ case "$system" in
                 *) die "$file is not a Mach-O executable" ;;
             esac
         done
-        if [ -n "$identity" ]; then
-            command -v codesign >/dev/null || die "signing needs codesign (a Mac)"
-            staged=$out.work/signed
-            mkdir -p "$staged"
-            cp -f "$agent" "$staged/agentrun-agent-macos"
-            cp -f "$helper" "$staged/agentrun-desktop-macos"
-            codesign --force --sign "$identity" --identifier "$MACOS_IDENTIFIER" --options runtime \
-                --timestamp "$staged/agentrun-agent-macos" || die "cannot sign the agent"
-            codesign --force --sign "$identity" --options runtime --timestamp \
-                "$staged/agentrun-desktop-macos" || die "cannot sign the helper"
-            agent=$staged/agentrun-agent-macos
-            helper=$staged/agentrun-desktop-macos
-        else
-            echo "build-agent-disk: the macOS programs are unsigned (no --sign-identity)" >&2
-        fi
+        staged=$out.work/signed
+        mkdir -p "$staged"
+        # Before the disk is written: its digest covers their bytes.
+        "$rcodesign" sign --pem-file "$signing_key" --pem-file "$signing_cert" \
+            --binary-identifier "$MACOS_IDENTIFIER" --timestamp-url none \
+            "$agent" "$staged/agentrun-agent-macos" >"$out.work/sign.log" 2>&1 \
+            || die "cannot sign the agent: $(tail -n 2 "$out.work/sign.log" | tr '\n' ' ')"
+        "$rcodesign" sign --timestamp-url none "$helper" "$staged/agentrun-desktop-macos" \
+            >"$out.work/sign.log" 2>&1 \
+            || die "cannot sign the helper: $(tail -n 2 "$out.work/sign.log" | tr '\n' ' ')"
+        agent=$staged/agentrun-agent-macos
+        helper=$staged/agentrun-desktop-macos
         ;;
     *) die "no system $system" ;;
 esac
@@ -122,6 +144,10 @@ attestation=$out.manifest
 grep -qxF "agent_wire_version=$wire" "$attestation" \
     || die "the attestation's wire version is not the agent's $wire"
 grep -qxF "disk_sha256=$(sha256 "$out")" "$attestation" || die "the attestation's digest is not the disk's"
+if [ -n "$same_signer_as" ] \
+    && ! grep -qxF "$(grep '^agent_requirement=' "$same_signer_as")" "$attestation"; then
+    die "the images prepared with $same_signer_as grant nothing to this agent: another certificate signed it"
+fi
 [ "$attestation" = "$out.manifest" ] || cp -f "$attestation" "$out.manifest"
 chmod 0444 "$out"
 echo "build-agent-disk: $out ($(wc -c <"$out" | tr -d ' ') bytes)"

@@ -2,6 +2,8 @@
 //! timeout, set once on the system-wide element; an application that does not answer in time is
 //! busy, and the helper exits with its retry status.
 
+use std::time::{Duration, Instant};
+
 use agentrun_desktop_protocol::Frame;
 use agentrun_desktop_protocol::bounds::MAX_ELEMENT_TEXT_CHARS;
 use agentrun_macos_sys::accessibility::{
@@ -14,11 +16,14 @@ use agentrun_macos_sys::accessibility::{
     kAXErrorCannotComplete, kAXErrorNoValue, kAXErrorSuccess, kAXValueTypeAXError,
     kAXValueTypeCGPoint, kAXValueTypeCGSize,
 };
-use agentrun_macos_sys::core_graphics::{CGPoint, CGSize};
+use agentrun_macos_sys::core_graphics::{
+    CGPoint, CGSize, CGWindowListCopyWindowInfo, kCGNullWindowID,
+    kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
+};
 
 use super::cf::{self, CfObject};
 use crate::error::{AccessibilitySnafu, BusySnafu, ElementSnafu, Error, NoGrantSnafu};
-use crate::serve::{Accessibility, Attributes};
+use crate::serve::{Accessibility, Attributes, Window};
 
 /// How long one accessibility message waits for its application.
 const MESSAGING_TIMEOUT_SECONDS: f32 = 3.0;
@@ -44,11 +49,14 @@ struct Names {
     role: CfObject,
     children: CfObject,
     parent: CfObject,
-    focused_application: CfObject,
     value: CfObject,
     frontmost: CfObject,
     focused: CfObject,
     press: CfObject,
+    // The keys of a window's description are strings whose text is their own name.
+    window_owner: CfObject,
+    window_owner_name: CfObject,
+    window_layer: CfObject,
 }
 
 /// The system's Accessibility API.
@@ -56,6 +64,7 @@ pub(crate) struct MacAccessibility {
     system_wide: CfObject,
     names: Names,
     yes: CfObject,
+    made: Instant,
 }
 
 impl std::fmt::Debug for MacAccessibility {
@@ -101,11 +110,13 @@ impl MacAccessibility {
             role: cf::string("AXRole")?,
             children: cf::string("AXChildren")?,
             parent: cf::string("AXParent")?,
-            focused_application: cf::string("AXFocusedApplication")?,
             value: cf::string("AXValue")?,
             frontmost: cf::string("AXFrontmost")?,
             focused: cf::string("AXFocused")?,
             press: cf::string("AXPress")?,
+            window_owner: cf::string("kCGWindowOwnerPID")?,
+            window_owner_name: cf::string("kCGWindowOwnerName")?,
+            window_layer: cf::string("kCGWindowLayer")?,
         };
         // SAFETY: the element is live. Set on the system-wide element, the timeout holds for
         // every element; a failure leaves the system's default.
@@ -117,6 +128,7 @@ impl MacAccessibility {
             system_wide,
             names,
             yes: cf::true_value().ok_or_else(|| unmade("a boolean"))?,
+            made: Instant::now(),
         })
     }
 
@@ -168,12 +180,23 @@ impl MacAccessibility {
         (object.type_id() == AXUIElementGetTypeID()).then_some(object)
     }
 
-    /// The elements of an array value.
-    fn elements(object: Option<CfObject>) -> Vec<CfObject> {
+    /// The elements of an array value, each in its place.
+    fn elements(object: Option<CfObject>) -> Vec<Option<CfObject>> {
         object
             .and_then(|object| cf::items(&object))
-            .map(|items| items.into_iter().filter_map(Self::element).collect())
+            .map(|items| items.into_iter().map(Self::element).collect())
             .unwrap_or_default()
+    }
+
+    /// A window from its description; `None` for one that names no owner.
+    fn window(&self, description: &CfObject) -> Option<Window> {
+        let entry = |key: &CfObject| cf::entry(description, key);
+        Some(Window {
+            pid: i32::try_from(cf::integer(&entry(&self.names.window_owner)?)?).ok()?,
+            layer: cf::integer(&entry(&self.names.window_layer)?)?,
+            owner: entry(&self.names.window_owner_name)
+                .and_then(|name| cf::text(&name, MAX_ELEMENT_TEXT_CHARS)),
+        })
     }
 }
 
@@ -218,17 +241,34 @@ impl Accessibility for MacAccessibility {
         element.ok_or_else(|| unmade("an application's element"))
     }
 
-    fn frontmost(&self) -> Result<(i32, CfObject), Error> {
-        let application = self
-            .copy(&self.system_wide, &self.names.focused_application)?
-            .and_then(Self::element)
-            .ok_or_else(|| {
-                ElementSnafu {
-                    reason: "no application is frontmost",
-                }
-                .build()
-            })?;
-        Ok((self.pid(&application)?, application))
+    /// Owners and layers need no grant; a window's title would need the one for recording the
+    /// screen, and is not read.
+    fn windows(&self) -> Result<Vec<Window>, Error> {
+        // SAFETY: the array answered is null or owned under the Copy rule.
+        #[allow(unsafe_code)]
+        let list = unsafe {
+            CfObject::take(
+                CGWindowListCopyWindowInfo(
+                    kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                    kCGNullWindowID,
+                )
+                .cast(),
+            )
+        };
+        let windows = list.and_then(|list| cf::items(&list)).ok_or_else(|| {
+            ElementSnafu {
+                reason: "the window server answers no list of windows",
+            }
+            .build()
+        })?;
+        Ok(windows
+            .iter()
+            .filter_map(|window| self.window(window))
+            .collect())
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.made.elapsed()
     }
 
     #[allow(unsafe_code)]
@@ -317,7 +357,7 @@ impl Accessibility for MacAccessibility {
         }
     }
 
-    fn children(&self, node: &CfObject) -> Result<Vec<CfObject>, Error> {
+    fn children(&self, node: &CfObject) -> Result<Vec<Option<CfObject>>, Error> {
         Ok(Self::elements(self.copy(node, &self.names.children)?))
     }
 

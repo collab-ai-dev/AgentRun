@@ -261,6 +261,12 @@ fn a_command_fails_on_its_status_or_its_error_text() {
         ..Outcome::default()
     };
     assert!(failed(Judge::Silent, &talkative));
+    let blank = Outcome {
+        success: true,
+        stdout: "\n".to_string(),
+        ..Outcome::default()
+    };
+    assert!(!failed(Judge::Silent, &blank));
     assert!(!failed(Judge::Status, &talkative));
     assert!(failed(Judge::Status, &Outcome::default()));
 }
@@ -299,13 +305,62 @@ fn a_failed_command_is_not_yet_and_stops_the_apply() {
         ..Script::default()
     };
     let routed = network(Some(address("10.0.0.2", 24, "10.0.0.1")), None, None);
-    let error = apply(&script, &routed, None, false, &|_| {}).unwrap_err();
+    let settle = Duration::from_millis(50);
+    let error = apply_within(&script, &routed, None, false, settle, &|_| {}).unwrap_err();
     assert!(error.retryable);
     assert!(error.message.contains("arp -S 10.0.0.1"));
     assert_eq!(
         script.ran.lock().last().unwrap(),
         "arp -S 10.0.0.1 02:ab:00:00:00:01"
     );
+}
+
+/// Refuses each of two commands twice, as macOS does before the link is up.
+#[derive(Default)]
+struct Booting {
+    ran: Mutex<Vec<String>>,
+}
+
+impl CommandRunner for Booting {
+    fn run(&self, step: &Step) -> std::io::Result<Outcome> {
+        let line = step.describe();
+        let mut ran = self.ran.lock();
+        ran.push(line.clone());
+        let early = line.starts_with("networksetup -setMTU") || line.starts_with("arp -S");
+        Ok(Outcome {
+            success: !early || ran.iter().filter(|other| **other == line).count() > 2,
+            stdout: ORDER.to_string(),
+            ..Outcome::default()
+        })
+    }
+}
+
+#[test]
+fn what_is_refused_early_in_a_boot_is_tried_again_and_nothing_before_it_is() {
+    let runner = Booting::default();
+    let routed = network(Some(address("10.0.0.2", 24, "10.0.0.1")), None, None);
+    apply(&runner, &routed, None, false, &|_| {}).unwrap();
+    let ran = runner.ran.lock();
+    let times = |start: &str| ran.iter().filter(|line| line.starts_with(start)).count();
+    assert_eq!(times("networksetup -setMTU"), 3);
+    assert_eq!(times("arp -S"), 3);
+    assert_eq!(times("networksetup -setmanual"), 1);
+    assert_eq!(times("networksetup -setnetworkserviceenabled"), 1);
+}
+
+#[test]
+fn another_command_that_fails_is_not_tried_again() {
+    let script = Script {
+        order: ORDER.to_string(),
+        fail: Some("networksetup -setmanual"),
+        ..Script::default()
+    };
+    let routed = network(Some(address("10.0.0.2", 24, "10.0.0.1")), None, None);
+    let error = apply(&script, &routed, None, false, &|_| {}).unwrap_err();
+    assert!(error.retryable);
+    let ran = script.ran.lock();
+    let tries = ran.iter().filter(|line| line.contains("-setmanual"));
+    assert_eq!(tries.count(), 1);
 }
 
 #[test]

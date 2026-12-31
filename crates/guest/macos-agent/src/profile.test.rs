@@ -67,14 +67,6 @@ fn the_binding_is_taken_on_the_management_port_alone() {
     assert_eq!(error.code, AgentErrorCode::PermissionDenied);
 }
 
-#[test]
-fn the_node_registers_the_lifecycle_refusals() {
-    assert_eq!(
-        ProfileAdmission::NODE_REFUSALS,
-        ["guest-refuses/archive", "guest-refuses/disk-snapshot"]
-    );
-}
-
 fn spec(kind: LaunchKind, run_as: Option<RunAs>, confinement: Option<Confinement>) -> LaunchSpec {
     LaunchSpec {
         kind,

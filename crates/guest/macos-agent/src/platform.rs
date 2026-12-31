@@ -27,8 +27,6 @@ pub struct MacosCore {
     pub agent_start_uptime_us: u64,
     /// The uptime at the listeners' bind, once bound.
     pub ready_uptime_us: AtomicU64,
-    /// Whether the agent sets the realtime clock from a restore seed (it runs as root).
-    pub sets_clock: bool,
     /// The service's binding.
     pub service: Arc<Service>,
 }
@@ -44,7 +42,6 @@ impl MacosCore {
             rootfs,
             agent_start_uptime_us,
             ready_uptime_us: AtomicU64::new(0),
-            sets_clock: rustix::process::geteuid().is_root(),
             service,
         }
     }
@@ -60,19 +57,14 @@ impl MacosCore {
             hooks: None,
         }
     }
+}
 
-    /// A restore seed on a macOS guest sets the clock; the machine identity is the template's,
-    /// which its forks share, and no DAMON reclaim runs.
-    fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {
-        if let Some(clock) = plan.set_clock_unix_nanos
-            && self.sets_clock
-        {
-            crate::clock::set_realtime(clock).map_err(|error| {
-                agentrun_agent_core::internal(format!("cannot set the clock: {error}"))
-            })?;
-        }
-        Ok(())
-    }
+/// A seed would name a run beside the service's binding, whose sandbox, network and randomness
+/// it does not carry.
+fn no_seed() -> AgentError {
+    agentrun_agent_core::unsupported(
+        "a macOS guest takes no restore seed: the node binds its new run on the management port",
+    )
 }
 
 /// The platform behind the agent port: exec, sessions without a PTY, files and the profile's
@@ -123,8 +115,12 @@ impl GuestPlatform for MacosGuest {
         crate::clock::uptime_us()
     }
 
-    fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {
-        self.core.take_seed(plan)
+    fn take_seed(&self, _plan: &SeedPlan) -> Result<(), AgentError> {
+        Err(no_seed())
+    }
+
+    fn bound_restore_id(&self) -> Option<String> {
+        self.core.service.restore_id()
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
@@ -218,8 +214,12 @@ impl GuestPlatform for ManagementPort {
         crate::clock::uptime_us()
     }
 
-    fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {
-        self.core.take_seed(plan)
+    fn take_seed(&self, _plan: &SeedPlan) -> Result<(), AgentError> {
+        Err(no_seed())
+    }
+
+    fn bound_restore_id(&self) -> Option<String> {
+        self.core.service.restore_id()
     }
 
     fn spawn(&self, _spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {

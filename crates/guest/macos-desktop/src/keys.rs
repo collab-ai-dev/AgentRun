@@ -2,6 +2,9 @@
 //! chord as a virtual key with its modifiers held. The helper posts one stroke (its key down and
 //! key up) per interval.
 //!
+//! A typed character carries its own key's code beside its text: a terminal, a game or a dialog
+//! that waits for Return reads the code and not the text.
+//!
 //! A chord's character maps to its key on the ANSI layout where it has one, so a shortcut such as
 //! Command-C reaches the application as that key; any other character goes as a Unicode event
 //! with the chord's modifiers.
@@ -37,8 +40,9 @@ impl Modifiers {
 pub enum StrokeKey {
     /// A virtual key code.
     Code(u16),
-    /// One character's UTF-16 units, posted as a Unicode key event.
-    Text(Vec<u16>),
+    /// One character's UTF-16 units, posted as a Unicode key event on the key of `code`. The
+    /// units say what is typed, so an uppercase letter holds no Shift.
+    Text { code: u16, units: Vec<u16> },
 }
 
 /// One key down and up.
@@ -53,12 +57,29 @@ pub fn plan(text: &str, chords: &[Chord]) -> Vec<Stroke> {
     let mut strokes: Vec<Stroke> = text
         .chars()
         .map(|character| Stroke {
-            key: StrokeKey::Text(character.encode_utf16(&mut [0u16; 2]).to_vec()),
+            key: text_key(character),
             modifiers: Modifiers::default(),
         })
         .collect();
     strokes.extend(chords.iter().map(chord));
     strokes
+}
+
+fn text_key(character: char) -> StrokeKey {
+    StrokeKey::Text {
+        code: typed_code(character),
+        units: character.encode_utf16(&mut [0u16; 2]).to_vec(),
+    }
+}
+
+/// The code of the key that types `character` on the ANSI layout; 0 where no single key does.
+fn typed_code(character: char) -> u16 {
+    match character {
+        '\n' | '\r' => named_code(NamedKey::Return),
+        '\t' => named_code(NamedKey::Tab),
+        ' ' => named_code(NamedKey::Space),
+        _ => character_code(character).map_or(0, |(code, _)| code),
+    }
 }
 
 fn chord(chord: &Chord) -> Stroke {
@@ -70,7 +91,7 @@ fn chord(chord: &Chord) -> Stroke {
                 modifiers.shift |= shifted;
                 StrokeKey::Code(code)
             }
-            None => StrokeKey::Text(key.character.encode_utf16(&mut [0u16; 2]).to_vec()),
+            None => text_key(key.character),
         },
     };
     Stroke { key, modifiers }

@@ -4,8 +4,8 @@
 //! changed). One binding runs at a time; until one holds, the agent port answers handshakes with
 //! an error ([`crate::gate`]).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use agentrun_guest_wire::AgentError;
@@ -71,7 +71,12 @@ pub struct Service {
     state: Mutex<BindingState>,
     bound: AtomicBool,
     serial: tokio::sync::Mutex<()>,
+    new_run: OnceLock<NewRun>,
 }
+
+/// What ends the captured run of a restored guest, told whether the new one is another
+/// sandbox's.
+type NewRun = Box<dyn Fn(bool) + Send + Sync>;
 
 impl std::fmt::Debug for Service {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -93,7 +98,19 @@ impl Service {
             state: Mutex::new(BindingState::new()),
             bound: AtomicBool::new(false),
             serial: tokio::sync::Mutex::new(()),
+            new_run: OnceLock::new(),
         }
+    }
+
+    /// Has each resume that gives the guest a new run call `end`, before it answers, with
+    /// whether the new run is another sandbox's. The first call counts.
+    pub fn at_new_run(&self, end: impl Fn(bool) + Send + Sync + 'static) {
+        let _ = self.new_run.set(Box::new(end));
+    }
+
+    /// The restore the service is bound to.
+    pub fn restore_id(&self) -> Option<String> {
+        self.state.lock().restore_id().map(str::to_owned)
     }
 
     /// Whether the service holds a binding.
@@ -109,6 +126,11 @@ impl Service {
     /// A line for the agent's log.
     pub fn note(&self, line: &str) {
         self.system.note(line);
+    }
+
+    fn mix(&self, entropy: &[u8; 32]) -> Result<(), AgentError> {
+        (self.system.mix_entropy(entropy))
+            .map_err(|error| internal("mix the node's randomness in", &error))
     }
 
     /// Applies `network` on the blocking pool and logs it with its duration.
@@ -176,7 +198,8 @@ impl Service {
         let step = self.state.lock().resume(&request)?;
         match step {
             ResumeStep::Repeat { set_clock } => {
-                if let Some(clock) = set_clock.filter(|clock| *clock > 0) {
+                self.mix(&entropy)?;
+                if let Some(clock) = set_clock {
                     self.system
                         .set_clock(clock)
                         .map_err(|error| internal("set the clock", &error))?;
@@ -184,19 +207,20 @@ impl Service {
                 }
             }
             ResumeStep::Run { network, previous } => {
+                // The randomness first: the clones of one checkpoint share their generator until
+                // it is mixed in, and what runs next draws from it.
+                self.mix(&entropy)?;
                 self.system
-                    .mix_entropy(&entropy)
-                    .map_err(|error| internal("mix the node's randomness in", &error))?;
-                if request.wall_clock_unix_nanos > 0 {
-                    self.system
-                        .set_clock(request.wall_clock_unix_nanos)
-                        .map_err(|error| internal("set the clock", &error))?;
-                }
+                    .set_clock(request.wall_clock_unix_nanos)
+                    .map_err(|error| internal("set the clock", &error))?;
                 if let Some(network) = network {
                     self.apply(network, previous, true).await?;
                 }
+                let copy = self.state.lock().copies(&request);
+                if let Some(end) = self.new_run.get() {
+                    end(copy);
+                }
                 self.state.lock().resumed(&request);
-                self.bound.store(true, Ordering::Release);
             }
         }
         Ok(ServiceResumed {

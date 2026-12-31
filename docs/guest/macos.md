@@ -17,16 +17,16 @@
 | Agent | `agentrun-agent-macos`, a launchd daemon on the shared agent core, run from the agent disk once its volume is mounted |
 | Bootstrap | `ServiceBootstrap` on the management port: the agent sets the clock with `clock_settime` to the nanosecond, and sets the one Ethernet service manual with `networksetup`, with permanent neighbours for the gateway |
 | Readiness | The agent answers and its root is a writable APFS volume at `/System/Volumes/Data` of the whole disk (the system volume is a sealed read-only snapshot); a macOS guest reads no VM generation counter |
-| Resume | `ServiceResume` on the management port for each new run: the instance, the sandbox, the tenancy and generation, the execution; the agent mixes the node's randomness into the kernel's generator, sets the clock and applies the network where it changed |
+| Resume | `ServiceResume` on the management port for each new run: the instance, the sandbox, the tenancy and generation, the restore; the agent ends the captured run's connections, mixes the node's randomness into the kernel's generator, sets the clock and applies the network where it changed |
 
 **XNU keeps time by the TSC alone**, so a node of macOS guests starts only where KVM scales the TSC, and every restore keeps the rate it was captured at.
 
 ## What the profile admits
 
 A cold create, a kill, a memory capture that restores **on its node** (pause, local resume, restore, fork, automatic pause), and a template's startup checkpoint, which a create
-on any node of its class restores. Archive and disk snapshots are refused (the node registers `guest-refuses/archive` and `guest-refuses/disk-snapshot`). Exec, files and TCP
-forwards are admitted; a PTY, a named POSIX user and the environment file are not. A restore makes a new framebuffer, which the snapshot does not hold: the node moves the mouse
-one pixel and back so the guest draws its screen again. A fork's children keep the agent's request history and share the template's machine identity; the node's randomness reseeds
+on any node of its class restores. Everything else that a sandbox can be asked is refused by the profile, before an operation is written: archive and moves, disk snapshots, rollback, replicas, warm stock, a resize, mounts, an application that the template starts, hooks and an environment. Exec, files and TCP
+forwards are admitted; a PTY, a named POSIX user and the environment file are not. A restore makes a new framebuffer, which the snapshot does not hold: before the guest runs again the node leaves
+one datagram in the mouse's socket, a pixel to the right and back, and the guest draws its whole screen when its driver takes it. A fork's children keep its processes and their output, forget the parent's requests and uploads, and share the template's machine identity; the node's randomness reseeds
 the kernel's generator, not what an application drew into its own memory.
 
 Evidence (sandbox-lab): a create from a macOS startup checkpoint took 112 to 153 ms (one of 790 ms), a resume on its node 0.84 to 1.79 s, a fork child 0.68 and 0.70 s, and a cold
@@ -54,6 +54,10 @@ of the shape's memory (type 26, 2666); a generated MADT with a Local APIC per vC
 `-v serial=3 debug=0x100` (preparation); `csr-active-config` `00000000` (the image) or `67000000` (preparation). The VM has an 8 MiB framebuffer, 39
 physical address bits, and a tablet and a mouse. The shape is written to `runtime.json` as `vm_shape`.
 
+**The network interface is one macOS knows.** The preparation's VM has the MAC address of every guest (`02:53:42:00:00:02`,
+[node/network/topology.md](../node/network/topology.md)), so configd's database in the image holds the interface; the second boot leaves its service with no lease. Evidence (sandbox-lab): macOS
+names `en0` about 5 s after its kernel starts where it knows the address, and 18.9 s after where it does not, single readings.
+
 **Preparation writes**, in the boot with SIP's file protections off: the automatic login (`/etc/kcpassword`, the password XORed with the login
 window's key, and `autoLoginUser`); the privacy grants, rows of `/Library/Application Support/com.apple.TCC/TCC.db` for `kTCCServiceAccessibility` and
 `kTCCServicePostEvent` naming the agent's path (client type 1, auth value 2, reason 4, version 1, flags 0) with the compiled designated requirement of
@@ -66,8 +70,8 @@ Interactive, its standard error to a log file); and `AutomountDisksWithoutUserLo
 | 2 | The overlay and the agent disk | OpenCore starts from the disk's EFI with SIP on; through the agent, check that the user logs in by itself, that SIP is on, and that the helper reads Finder's tree and posts a key; seal |
 
 The Setup Assistant shows Apple's software license: the recipe presses `Agree` only on a page that shows the license, and **only when the operator passes `--accept-macos-license`**;
-otherwise it stops and records the page's texts. Each boot must end in a guest power-off and a clean VMM exit before conversion; `runtime.json` names the runtime, the agent's wire and the
-VM shape, and `encode-disk` encodes the raw disk under it. The run publishes nothing.
+otherwise it stops and records the page's texts. Each boot must end in a guest power-off and a clean VMM exit before conversion; `runtime.json` names the runtime with its
+VM shape, the agent disk's attestation the agent's wire, and `encode-disk` encodes the raw disk under it. The run publishes nothing.
 
 ## The guest network
 
@@ -138,6 +142,9 @@ The `DNS` block is written only with a resolver.
    - For `scutil`, any standard output at all is a failure.
 
    - Every such failure answers retryable "not yet".
+
+   - Early in a boot, `-setMTU` is refused until configd has named the interface and `arp -S` until the link's route exists. The agent tries those two again every 20 ms, for 2 s
+     in all, and repeats nothing before them; a longer wait is the node's.
 
 5. **Resume onto another network (`ServiceResume` with a changed network).** Before the commands above:
 

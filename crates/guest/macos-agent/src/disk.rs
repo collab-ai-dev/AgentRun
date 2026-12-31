@@ -425,8 +425,15 @@ fn fs_info(free: u32, next_free: u32) -> [u8; SECTOR_BYTES] {
     info
 }
 
-/// The disk's manifest, `key=value` lines a node reads as its tools image's attestation.
-pub fn attestation(disk: &[u8], agent: &[u8], helper: &[u8]) -> String {
+/// The disk's manifest, `key=value` lines a node reads as its tools image's attestation. The agent's
+/// `requirement` is for whoever builds the next disk: an image's grants hold for an agent of the same
+/// one.
+pub fn attestation(
+    disk: &[u8],
+    agent: &[u8],
+    helper: &[u8],
+    requirement: &crate::signature::Requirement,
+) -> String {
     let hex = |bytes: &[u8]| -> String {
         Sha256::digest(bytes)
             .iter()
@@ -438,7 +445,8 @@ pub fn attestation(disk: &[u8], agent: &[u8], helper: &[u8]) -> String {
     format!(
         "format=agent-disk-fat32\nguest_os=macos\nvolume_label={VOLUME_LABEL}\n\
          disk_guid={DISK_GUID}\npartition_guid={PARTITION_GUID}\ndisk_sha256={}\n\
-         agent_sha256={}\nhelper_sha256={}\nagent_wire_version={}\n",
+         agent_sha256={}\nhelper_sha256={}\nagent_wire_version={}\n\
+         agent_requirement={requirement}\n",
         hex(disk),
         hex(agent),
         hex(helper),

@@ -177,7 +177,9 @@ fn files_past_the_volume_are_refused() {
 #[test]
 fn the_attestation_checks_out() {
     let disk = build(&[]).unwrap();
-    let text = attestation(&disk, b"agent", b"helper");
+    let agent = crate::signature::tests::signed_agent([0x5a; 20]);
+    let requirement = crate::signature::requirement(&agent).unwrap();
+    let text = attestation(&disk, &agent, b"helper", &requirement);
     let parsed = ToolsAttestation::parse(&text).unwrap();
     assert_eq!(parsed.format(), ToolsFormat::AgentDiskFat32);
     assert_eq!(parsed.agent_wire_version(), GuestWireVersion::CURRENT);
@@ -186,4 +188,9 @@ fn the_attestation_checks_out() {
     };
     assert_eq!(disk_attestation.partition_guid, PARTITION_GUID);
     assert_eq!(disk_attestation.volume_label, VOLUME_LABEL);
+    // What a node does not check it keeps: the next disk's builder reads the line.
+    assert_eq!(
+        disk_attestation.recorded["agent_requirement"],
+        requirement.to_string()
+    );
 }

@@ -24,7 +24,10 @@ fn a_stroke_makes_its_key_events_without_posting_them() {
     let keyboard = MacKeyboard::new();
     for stroke in [
         Stroke {
-            key: StrokeKey::Text(vec![0xD83D, 0xDE00]),
+            key: StrokeKey::Text {
+                code: 0,
+                units: vec![0xD83D, 0xDE00],
+            },
             modifiers: Modifiers::default(),
         },
         Stroke {

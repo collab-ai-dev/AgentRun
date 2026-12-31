@@ -14,9 +14,6 @@ use crate::error::{ElementSnafu, Error};
 use crate::keys::{Modifiers, Stroke, StrokeKey};
 use crate::serve::Keyboard;
 
-/// The key code a Unicode key event carries: its string is what the application reads.
-const UNICODE_KEY_CODE: u16 = 0;
-
 /// The event flags of `modifiers`.
 pub(crate) fn flags(modifiers: Modifiers) -> CGEventFlags {
     let mut flags = 0;
@@ -54,8 +51,7 @@ impl MacKeyboard {
     #[allow(unsafe_code)]
     pub(crate) fn event(&self, stroke: &Stroke, down: bool) -> Result<CfObject, Error> {
         let code = match &stroke.key {
-            StrokeKey::Code(code) => *code,
-            StrokeKey::Text(_) => UNICODE_KEY_CODE,
+            StrokeKey::Code(code) | StrokeKey::Text { code, .. } => *code,
         };
         let source = self
             .source
@@ -71,7 +67,7 @@ impl MacKeyboard {
                     }
                     .build()
                 })?;
-        if let StrokeKey::Text(units) = &stroke.key {
+        if let StrokeKey::Text { units, .. } = &stroke.key {
             // SAFETY: the event is live and the units are readable for their stated count.
             unsafe {
                 CGEventKeyboardSetUnicodeString(

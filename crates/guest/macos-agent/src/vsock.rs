@@ -129,20 +129,28 @@ mod macos {
         }
     }
 
-    /// Accepts connections forever: one from the host goes to `serve`, any other is closed; a
-    /// failed accept is retried after a pause.
+    /// Accepts connections forever: one from the host goes to `serve`, any other is closed and
+    /// logged at each power of two; a failed accept is retried after a pause.
     pub async fn accept_loop<F, Fut>(listener: VsockListener, serve: F)
     where
         F: Fn(FdStream) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut failures = 0u32;
+        let mut foreign = 0u64;
         loop {
             match listener.accept().await {
                 Ok((stream, cid)) => {
                     failures = 0;
                     if cid == HOST_CID {
                         tokio::spawn(serve(stream));
+                        continue;
+                    }
+                    foreign += 1;
+                    if foreign.is_power_of_two() {
+                        crate::log::line(&format!(
+                            "closed connection {foreign} of a peer that is not the host: CID {cid}"
+                        ));
                     }
                 }
                 Err(_) => {
