@@ -793,40 +793,162 @@ fn a_checkpoint_the_backend_says_nothing_of_keeps_its_memory_a_blob() {
     assert!(steps.iter().all(|step| memory_plan(step).is_none()));
 }
 
-#[test]
-fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_its_lineage() {
-    let node = FakeNode::layered();
+/// The chain that the job of `artifact` takes its checkpoint's memory as, which the row of its
+/// artifact names too.
+fn sealed_memory(node: &FakeNode, artifact: ArtifactId) -> agentrun_identity::ChainIdentity {
     let engine = node.engine();
-    let id = crate::testing::sandbox();
-    engine.create(node.boot_request(id)).unwrap();
-    let request = || SnapshotRequest {
-        mutation: mutation(),
-        hook_timeout_ms: None,
-    };
-    engine.snapshot(id, request()).unwrap();
-    let artifact = engine.snapshot(id, request()).unwrap().artifact_id;
     engine
         .ensure_publication(order(artifact, OperationId::new_create()))
         .unwrap();
     engine.turn_publication(artifact).unwrap();
     let steps = node.publisher.state.lock().steps.clone();
-    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    let encode = steps
+        .iter()
+        .find(|step| step["step"] == "encode" && step["artifact_id"] == artifact.to_string())
+        .expect("an encode step");
+    let plan = memory_plan(encode).expect("a memory plan");
     let sealed = &plan["sealed"];
     assert_eq!(sealed["file"], crate::subsystems::MEMORY_BASE, "{plan}");
-    // The chain stands in the node's publication store, the empty generation then one owning
-    // the lineage's pages, and the artifact row the order carries names it.
-    let chain = agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap();
+    assert_eq!(memory_chain(encode).as_ref(), Some(&sealed["chain"]));
+    agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap()
+}
+
+/// The generations of `chain`, which the node's publication store holds whole.
+fn generations(
+    node: &FakeNode,
+    chain: agentrun_identity::ChainIdentity,
+) -> Vec<agentrun_artifact_format::Generation> {
     let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
-    let encoded = agentrun_publication::memory::sealed_chain(&store, chain, artifact).unwrap();
-    let document = encoded.document.document();
-    assert_eq!(document.generations.len(), 2);
-    assert!(document.generations[0].is_empty_of(document.total_pages()));
-    assert!(document.generations[1].owned_pages <= document.total_pages());
-    let named = steps
+    assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
+    crate::entry::memory_bases::tests::document_of(node, chain).generations
+}
+
+/// The checkpoints of a guest whose memory is layers over one image: the first keeps the image,
+/// the others the layers since.
+fn over_one_image(node: &FakeNode, layered: usize) -> Vec<ArtifactId> {
+    let engine = node.engine();
+    let id = crate::testing::sandbox();
+    engine.create(node.boot_request(id)).unwrap();
+    let mut taken = Vec::new();
+    for _ in 0..=layered {
+        taken.push(snapshot_of(node, id));
+    }
+    taken.split_off(1)
+}
+
+#[test]
+fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_the_chain_of_its_base() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let taken = over_one_image(&node, 2);
+    let chains: Vec<_> = taken
         .iter()
-        .find_map(memory_chain)
-        .expect("the row names a chain");
-    assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
+        .map(|artifact| sealed_memory(&node, *artifact))
+        .collect();
+    assert_ne!(chains[0], chains[1]);
+    let (first, second) = (generations(&node, chains[0]), generations(&node, chains[1]));
+    // The image's own generations, and one of what the guest wrote over it.
+    let record = crate::entry::create::load_checkpoint(&engine.core, &taken[0]).unwrap();
+    let base = std::path::Path::new(&record.directory).join(crate::subsystems::MEMORY_BASE);
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    std::fs::write(&state, b"vm state").unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let len = std::fs::metadata(&base).unwrap().len();
+    let seed = agentrun_publication::memory::encode_seed(
+        &store,
+        &agentrun_publication::memory::SeedInput {
+            image: &base,
+            state: &state,
+            regions: &[agentrun_artifact_format::Region { guest_base: 0, len }],
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: "fake".to_owned(),
+                snapshot_format: "fake-v1".to_owned(),
+                cpu_template: "T0".to_owned(),
+            },
+            compression: node.settings.memory_object_compression,
+            subject: taken[0],
+            producer: "agentrun-test 1",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    let of_image = &seed.document.document().generations;
+    // Both name the objects that any chain of the image does: they are stored once, and a node
+    // that holds the image decoded maps it under each of them.
+    for chain in [&first, &second] {
+        assert_eq!(chain[..of_image.len()], of_image[..]);
+        assert_eq!(chain.len(), of_image.len() + 1);
+    }
+}
+
+/// A sandbox that was paused without its memory and booted on another node serves its disks from
+/// a published closure, and its memory is all its own. The image of its first capture alone is
+/// not what it held at the second.
+#[test]
+fn memory_layers_beside_served_disks_are_published_with_their_base() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let artifact = over_one_image(&node, 1)[0];
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:0123".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
+    };
+    let path = std::path::Path::new(&record.directory).join(crate::subsystems::SERVED_CLOSURE);
+    std::fs::write(path, serde_json::to_vec(&closure).unwrap()).unwrap();
+    let chain = sealed_memory(&node, artifact);
+    assert!(generations(&node, chain).len() > 1);
+}
+
+/// Without its base a checkpoint's memory layers are half of a memory, which a restore would take
+/// for the whole.
+#[test]
+fn memory_layers_whose_base_is_gone_are_refused_never_sent_alone() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let artifact = over_one_image(&node, 1)[0];
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let base = std::path::Path::new(&record.directory).join(crate::subsystems::MEMORY_BASE);
+    std::fs::remove_file(&base).unwrap();
+    std::os::unix::fs::symlink("gone", &base).unwrap();
+    let error = engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::ArtifactUnavailable { .. }),
+        "{error:?}"
+    );
+    assert!(engine.publication_status(artifact).unwrap().is_none());
+}
+
+/// A reclaim of the store ends what a finished publication held. One that is being encoded over
+/// the same base names its objects only once its row is written.
+#[test]
+fn an_encode_here_waits_for_no_reclaim_and_no_reclaim_runs_beside_it() {
+    let node = FakeNode::layered();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let alone = store.reclaiming().unwrap().unwrap();
+    let artifact = over_one_image(&node, 1)[0];
+    let engine = node.engine().clone();
+    let asked = std::thread::spawn(move || {
+        engine
+            .ensure_publication(order(artifact, OperationId::new_create()))
+            .map(|status| status.phase)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !asked.is_finished(),
+        "it encodes while the store is reclaimed"
+    );
+    drop(alone);
+    assert_eq!(asked.join().unwrap().unwrap(), JobPhase::Encoding);
+    assert!(store.reclaiming().unwrap().is_some());
 }
 
 /// The first value named `key` in a step, not null.

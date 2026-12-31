@@ -230,6 +230,11 @@ pub enum PublicationError {
 }
 
 impl PublicationError {
+    /// A reclaim of the store runs that did not end while an encode waited for it.
+    pub fn reclaiming() -> PublicationError {
+        ReclaimingSnafu.build()
+    }
+
     /// What this failure means for the job.
     pub fn class(&self) -> FailureClass {
         match self {

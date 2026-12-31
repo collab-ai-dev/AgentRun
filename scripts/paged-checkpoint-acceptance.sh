@@ -1015,11 +1015,11 @@ step_1() {
   pause_sealed first "${first}" || return 1
   publish first || return 1
   if (( layered )); then
-    encoded=$(log_count "${node_log}" "a checkpoint's memory layers are encoded as one generation")
+    encoded=$(log_count "${node_log}" "a checkpoint's memory layers are encoded over the chain of their base")
     if (( encoded >= 1 )); then
-      acc_pass "step 1: the checkpoint's memory layers are encoded as one generation"
+      acc_pass "step 1: the checkpoint's memory layers are encoded over the chain of their base"
     else
-      acc_fail "step 1: no line says the checkpoint's memory layers were encoded as one generation"
+      acc_fail "step 1: no line says the checkpoint's memory layers were encoded over the chain of their base"
     fi
   fi
   release first || return 1

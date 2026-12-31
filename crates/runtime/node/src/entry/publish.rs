@@ -888,6 +888,7 @@ fn served_memory_plan<D: Driver + 'static>(
             dir: &holds,
             head,
             base: &base,
+            beneath: None,
             regions: &regions,
             vmm: agentrun_artifact_format::VmmIdentity {
                 backend: layout.backend,
@@ -953,10 +954,11 @@ pub(crate) fn kept_memory_reads(
     (!runs.is_empty()).then_some(runs)
 }
 
-/// The memory's encode plan of a checkpoint whose memory its hold keeps as layers over a base:
-/// the lineage encoded here into the publication store as one generation, which the publication
-/// takes as a sealed chain standing for the base file. None leaves the memory a blob of the
-/// closure.
+/// The memory's encode plan of a checkpoint whose hold keeps memory layers over a base that is a
+/// file of this node: the layers encoded here as one generation over the chain the base is the
+/// image of, which the publication takes as a sealed chain standing for the base file. None where
+/// the hold keeps no memory layers. Layers that no plan takes are refused: the base alone is not
+/// the guest's memory.
 fn lineage_plan<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
@@ -968,37 +970,28 @@ fn lineage_plan<D: Driver + 'static>(
     )>,
 > {
     let directory = std::path::Path::new(&checkpoint.directory);
-    let layout = match core.driver.memory_layers_layout(directory) {
-        Ok(Some(layout)) => layout,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory is published as a blob");
-            return Ok(None);
-        }
-    };
     let Some(held) = core.assembly.held_memory(directory) else {
         return Ok(None);
     };
-    let (Some(newest), Some(file)) = (
-        held.layers.first(),
-        held.base
-            .strip_prefix(directory)
-            .ok()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned),
-    ) else {
-        return Ok(None);
+    let unavailable = |what: String| EngineError::ArtifactUnavailable {
+        what: format!("the memory layers of {artifact}: {what}"),
+        location: snafu::location!(),
     };
-    // The publication leaves out the closure file the chain stands for: the base, a file of
-    // the checkpoint's.
-    if !std::fs::metadata(&held.base).is_ok_and(|meta| meta.is_file()) {
-        return Ok(None);
-    }
-    let (Some(dir), Some(head)) = (
-        newest.parent(),
-        newest.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return Ok(None);
+    let layout = core
+        .driver
+        .memory_layers_layout(directory)
+        .map_err(|error| unavailable(error.to_string()))?
+        .ok_or_else(|| unavailable("the checkpoint states no layout of them".to_owned()))?;
+    let newest = held.layers.first();
+    let dir = newest.and_then(|layer| layer.parent());
+    let head = newest.and_then(|layer| layer.file_name()?.to_str());
+    let file = (held.base.strip_prefix(directory).ok()).and_then(|name| name.to_str());
+    let is_file = std::fs::metadata(&held.base).is_ok_and(|meta| meta.is_file());
+    let (Some(dir), Some(head), Some(file), true) = (dir, head, file, is_file) else {
+        return Err(unavailable(format!(
+            "they lie over {}, which is no file of the checkpoint",
+            held.base.display()
+        )));
     };
     let regions: Vec<agentrun_artifact_format::Region> = layout
         .regions
@@ -1008,48 +1001,49 @@ fn lineage_plan<D: Driver + 'static>(
             len: *len,
         })
         .collect();
+    let vmm = agentrun_artifact_format::VmmIdentity {
+        backend: layout.backend,
+        snapshot_format: layout.snapshot_format,
+        cpu_template: checkpoint.cpu_template.clone(),
+    };
     let state = directory.join(&layout.state);
     let producer = format!("agentrun-node {}", env!("CARGO_PKG_VERSION"));
+    let compression = core.settings.memory_object_compression;
     let store = crate::entry::maintenance::publication_store(&core.settings)?;
-    let encoded = agentrun_publication::memory::encode_lineage(
+    let base = agentrun_publication::memory::SeedInput {
+        image: &held.base,
+        state: &state,
+        regions: &regions,
+        vmm: vmm.clone(),
+        compression,
+        subject: artifact,
+        producer: &producer,
+    };
+    let parent = crate::entry::memory_bases::chain_of(core, &store, &base)
+        .map_err(|error| unavailable(format!("the chain of their base: {error}")))?;
+    let encoded = agentrun_publication::memory::encode_layers_over(
         &store,
-        &agentrun_publication::memory::LineageInput {
-            seed: agentrun_publication::memory::SeedInput {
-                image: &held.base,
-                state: &state,
-                regions: &regions,
-                vmm: agentrun_artifact_format::VmmIdentity {
-                    backend: layout.backend,
-                    snapshot_format: layout.snapshot_format,
-                    cpu_template: checkpoint.cpu_template.clone(),
-                },
-                compression: core.settings.memory_object_compression,
-                subject: artifact,
-                producer: &producer,
-            },
+        &agentrun_publication::memory::LayersOver {
+            parent,
             dir,
             head,
+            base: &held.base,
+            beneath: Some(&held.base),
+            regions: &regions,
+            vmm,
+            state: &state,
+            compression,
+            subject: artifact,
+            producer: &producer,
         },
         &agentrun_publication::Stop::new(),
-    );
-    let encoded = match encoded {
-        Ok(encoded) => encoded,
-        Err(error) if agentrun_error::ErrorExt::is_retryable(&error) => {
-            return Err(EngineError::ArtifactUnavailable {
-                what: format!("the memory encode of {artifact}: {error}"),
-                location: snafu::location!(),
-            });
-        }
-        Err(error) => {
-            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory layers are published as a blob");
-            return Ok(None);
-        }
-    };
+    )
+    .map_err(|error| unavailable(error.to_string()))?;
     let chain = encoded.identity();
-    tracing::info!(%artifact, %chain, "a checkpoint's memory layers are encoded as one generation");
+    tracing::info!(%artifact, %parent, %chain, "a checkpoint's memory layers are encoded over the chain of their base");
     Ok(Some((
         agentrun_publication::MemoryPlan::Sealed {
-            file,
+            file: file.to_owned(),
             chain,
             referenced: Vec::new(),
         },
@@ -1190,7 +1184,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
             order.encode.memory = Some(plan);
         }
-        if order.encode.memory.is_none() && served.is_none() {
+        // A closure may serve the disks alone: the guest booted over them, and its memory is its own.
+        let beneath = served.as_ref().and_then(|held| held.memory.clone());
+        if order.encode.memory.is_none() && beneath.is_none() {
             let plan = memory_plan(core, &checkpoint, order.artifact_id)?;
             // A recorded chain stands for the image: the row names it, as the encode checks.
             if let Some(agentrun_publication::MemoryPlan::Sealed { chain, .. }) = &plan
@@ -1200,19 +1196,22 @@ impl<D: Driver + 'static> Engine<D> {
             }
             order.encode.memory = plan;
         }
+        // What an encode here writes, and what it finds in the store, no job names yet: no reclaim
+        // of the store runs until this one's row does.
+        let mut _encoding = None;
         if order.encode.memory.is_none() {
+            let store = crate::entry::maintenance::publication_store(&core.settings)?;
+            _encoding = Some(encoding(&store).map_err(store_error::<D>("wait for its reclaim"))?);
             // A layered checkpoint's memory is encoded here, once per artifact; a second caller
             // waits and finds the job the first wrote.
             let flight = core.encodes.enter(order.artifact_id);
             let running = flight.lock();
             let found = read_job(core, &order.artifact_id);
-            let memory = served.as_ref().and_then(|held| held.memory.clone());
-            let lineage = match (&found, memory) {
+            let lineage = match (&found, beneath) {
                 (Ok(Some(_)) | Err(_), _) => Ok(None),
                 (Ok(None), Some(parent)) => {
                     served_memory_plan(core, &checkpoint, order.artifact_id, parent)
                 }
-                (Ok(None), None) if served.is_some() => Ok(None),
                 (Ok(None), None) => lineage_plan(core, &checkpoint, order.artifact_id),
             };
             drop(running);
@@ -2047,6 +2046,16 @@ fn store_error<D: Driver + 'static>(
             agentrun_error::BoxError::new(error),
         )
     }
+}
+
+/// Holds the store for an encode, once a reclaim that runs ends.
+fn encoding(
+    store: &agentrun_publication::store::PublicationStore,
+) -> agentrun_publication::Result<agentrun_publication::store::Activity> {
+    use agentrun_publication::store::RECLAIM_WAIT;
+    store
+        .encoding_within(RECLAIM_WAIT, &agentrun_publication::Stop::new())?
+        .ok_or_else(agentrun_publication::PublicationError::reclaiming)
 }
 
 /// The publication store held by its reclaim alone, with who owns its files beside the

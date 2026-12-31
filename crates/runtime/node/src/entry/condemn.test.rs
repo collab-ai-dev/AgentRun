@@ -370,6 +370,7 @@ fn hold_by(node: &FakeNode, holder: Holder) -> (String, Option<OriginRead>) {
             fs::write(image, b"decoded").unwrap();
             layer
         }
+        Holder::MemoryBase => crate::entry::memory_bases::tests::based(node),
         Holder::Toolkit => {
             let image = crate::entry::exports::tests::mounted_image(node).1;
             crate::entry::exports::tests::unused_for_long(node);
@@ -435,6 +436,7 @@ fn every_holder_s_objects_are_claimed() {
         Holder::Run,
         Holder::Checkpoint,
         Holder::Image,
+        Holder::MemoryBase,
         Holder::Toolkit,
         Holder::Custody,
         Holder::Import,

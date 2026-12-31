@@ -331,7 +331,7 @@ fn encode_within(
     // The objects an encode writes are named only once its record is: reclamation waits for it.
     let _activity = store
         .encoding_within(wait, stop)?
-        .ok_or_else(|| crate::error::ReclaimingSnafu.build())?;
+        .ok_or_else(crate::PublicationError::reclaiming)?;
     let chained = check_plans(order, row)?;
     // A plan that reads no file of the closure for a disk or a memory: its layers lie elsewhere.
     let unread: Vec<&str> = [

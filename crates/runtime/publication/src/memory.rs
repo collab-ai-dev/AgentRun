@@ -1,5 +1,5 @@
 //! The memory of a publication: a full image encoded as a seed, a layered checkpoint's memory
-//! encoded as one generation over its lineage, or a chain the control process encoded, checked.
+//! encoded as one generation over the chain of its base, or a chain the control process encoded, checked.
 //!
 //! A seed starts with the **empty generation** of its length: every page owned as zero, one
 //! bitmap object serving as both its bitmaps (the same for every chain of that length), and no
@@ -169,18 +169,6 @@ pub struct SeedInput<'a> {
     pub subject: ArtifactId,
     /// The producer build the document names.
     pub producer: &'a str,
-}
-
-/// What a layered checkpoint's memory is encoded from: the layers a hold keeps over the base
-/// the checkpoint keeps.
-#[derive(Clone, Debug)]
-pub struct LineageInput<'a> {
-    /// The seed's input, its `image` the base the oldest layer stands on.
-    pub seed: SeedInput<'a>,
-    /// The directory of the layers.
-    pub dir: &'a Path,
-    /// The newest layer's name in it.
-    pub head: &'a str,
 }
 
 /// Where an encode reads the guest's pages.
@@ -394,72 +382,6 @@ pub fn encode_seed(
     outcome
 }
 
-/// Encodes a layered checkpoint's memory as a seed of its lineage's view: the empty generation,
-/// then one generation owning the pages the base holds data in or a layer owns, each read from
-/// the layer that holds it and each a layer owns as zero stored as zero. A chain that stands on
-/// a remote part, whose pages only its device serves, is refused.
-pub fn encode_lineage(
-    store: &PublicationStore,
-    input: &LineageInput<'_>,
-    stop: &Stop,
-) -> Result<EncodedMemory> {
-    let seed = &input.seed;
-    let pages = seed
-        .regions
-        .iter()
-        .map(|r| r.len / PAGE_SIZE)
-        .fold(0u64, u64::saturating_add);
-    let chain = DiskChain::from_head(input.dir, input.head).context(ChainSnafu)?;
-    if pages == 0 || chain.size() != pages * PAGE_SIZE {
-        return refused(format!(
-            "a memory chain of {} bytes for regions of {pages} pages",
-            chain.size()
-        ));
-    }
-    if seed.compression != Compression::None
-        && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
-    {
-        return TooLargeSnafu {
-            reason: "compressed memory above 1 TiB",
-        }
-        .fail();
-    }
-    let reader = ChainReader::open(&chain, seed.image).context(ChainSnafu)?;
-    let base = File::open(seed.image).context(IoSnafu {
-        op: "open",
-        path: seed.image,
-    })?;
-    // The pages worth reading: the base's data and every page a layer owns.
-    let mut read = vec![0u64; pages.div_ceil(64) as usize];
-    let mut mark = |page: u64| set(&mut read, page);
-    let data = FileMapping::data(&base, 0..pages * PAGE_SIZE);
-    for run in data.context(ExtentsSnafu { path: seed.image })? {
-        (run.start / PAGE_SIZE..run.end.div_ceil(PAGE_SIZE).min(pages)).for_each(&mut mark);
-    }
-    let mut position = 0;
-    while let Some(map) = reader.map(position) {
-        stop.check()?;
-        map.owned().for_each(|(block, _)| mark(block));
-        position += 1;
-    }
-    let runs = page_runs(&read, pages);
-    let (staged, file) = store.create_staged("generation")?;
-    let outcome = encode_pages(
-        store,
-        seed,
-        &Pages::Chain {
-            reader: &reader,
-            runs,
-        },
-        pages,
-        &staged,
-        file,
-        stop,
-    );
-    let _ = std::fs::remove_file(&staged);
-    outcome
-}
-
 /// What the chains of a running handoff's rounds name of the VMM until the stop's capture names
 /// its own.
 pub const ROUNDS_VMM: &str = "rounds";
@@ -653,19 +575,23 @@ pub fn encode_over(
     finish(store, document)
 }
 
-/// A layered checkpoint's memory over a served chain: the layers its hold keeps over the
-/// memory device, encoded as one generation over the chain the device served.
+/// A layered checkpoint's memory over a chain: the layers its hold keeps over the memory device
+/// that served the chain, or over the image of it, encoded as one generation over the chain.
 #[derive(Clone, Debug)]
 pub struct LayersOver<'a> {
-    /// The chain the device served; the store holds its document.
+    /// The chain the layers lie over; the store holds its document.
     pub parent: ChainIdentity,
     /// The directory of the layers.
     pub dir: &'a Path,
     /// The newest layer's name.
     pub head: &'a str,
-    /// A file of the chain's size in place of the device the layers stood on: only the pages a
-    /// layer owns are read, never this.
+    /// The chain's image, or a file of its size in place of the device the layers stood on: only
+    /// the pages a layer owns are read, never this.
     pub base: &'a Path,
+    /// The chain's image, where `base` is it: a page at an end of a run of the layers that this
+    /// file holds alike is left out. None compares nothing: what a device serves would have to be
+    /// fetched for it.
+    pub beneath: Option<&'a Path>,
     /// The guest's regions, whose pages the parent's must number.
     pub regions: &'a [Region],
     /// The VMM.
@@ -681,11 +607,12 @@ pub struct LayersOver<'a> {
     pub producer: &'a str,
 }
 
-/// Encodes the layers `input` names as one more generation of the chain the guest's memory
-/// device served: the generation owns each page a layer owns, read from the newest layer that
-/// holds it, a page a layer owns as zero stored as zero. Nothing of the parent is read. Layers
-/// over a remote part of the parent stop at the part: the part is the parent's newest
-/// generations, and only the layers above it are encoded.
+/// Encodes the layers `input` names as one more generation of the chain they lie over: the
+/// generation owns each page a layer owns, read from the newest layer that
+/// holds it, a page a layer owns as zero stored as zero. A page of data that the image beneath
+/// holds alike is left out at the ends of a run and kept inside it: a restore maps each run as one
+/// piece, which a page left out would split. Layers over a part of the parent stop at the part, which a device serves or this node holds a filled
+/// copy of: the part is the parent's newest generations, and only the layers above it are encoded.
 pub fn encode_layers_over(
     store: &PublicationStore,
     input: &LayersOver<'_>,
@@ -714,25 +641,26 @@ pub fn encode_layers_over(
         }
         .fail();
     }
-    // The layers above a remote part, which must be the parent's newest generations.
-    let part = chain.sealed().iter().position(|sealed| {
-        sealed.header.part_kind == agentrun_cow::delta::PartKind::RemoteDescriptor
-    });
-    if let Some(at) = part {
-        let names_parent = chain.sealed()[at]
-            .header
-            .remote
-            .as_ref()
-            .is_some_and(|remote| {
-                remote.digest == *input.parent.as_bytes()
-                    && usize::try_from(remote.last).ok() == parent.generations.len().checked_sub(1)
-            });
-        if !names_parent {
-            return refused(format!(
-                "layers over a remote part that is not the newest of {}",
-                input.parent
-            ));
-        }
+    // The layers above a part, which must be the parent's newest generations. A filled copy of
+    // another chain's holds its pages here, and is a layer like the others.
+    let is_parents = |header: &agentrun_cow::DeltaHeader| {
+        header.remote.as_ref().is_some_and(|remote| {
+            remote.digest == *input.parent.as_bytes()
+                && usize::try_from(remote.last).ok() == parent.generations.len().checked_sub(1)
+        })
+    };
+    let served = |header: &agentrun_cow::DeltaHeader| {
+        header.part_kind == agentrun_cow::delta::PartKind::RemoteDescriptor
+    };
+    let part = chain
+        .sealed()
+        .iter()
+        .position(|sealed| served(&sealed.header) || is_parents(&sealed.header));
+    if part.is_some_and(|at| !is_parents(&chain.sealed()[at].header)) {
+        return refused(format!(
+            "layers over a remote part that is not the newest of {}",
+            input.parent
+        ));
     }
     let above = part.map_or(usize::MAX, |at| at + usize::from(chain.writer().is_some()));
     let reader = ChainReader::open(&chain, input.base).context(ChainSnafu)?;
@@ -749,6 +677,14 @@ pub fn encode_layers_over(
         reader: &reader,
         runs: page_runs(&owned, pages),
     };
+    // Over a part, the image does not hold what lies beneath the layers.
+    if let Some(beneath) = input.beneath.filter(|_| part.is_none()) {
+        let runs = without_equal_ends(&source, beneath, pages, stop)?;
+        source = Pages::Chain {
+            reader: &reader,
+            runs,
+        };
+    }
     let layers;
     if kept < parent.generations.len() {
         layers = source;
@@ -791,6 +727,45 @@ pub fn encode_layers_over(
         what: "a memory chain document",
     })?;
     finish(store, document)
+}
+
+/// The runs of `layers`, each without the pages of data at its two ends that the image `beneath`
+/// holds alike. A page of zeros stays: a run owns it as given back.
+fn without_equal_ends(
+    layers: &Pages<'_>,
+    beneath: &Path,
+    pages: u64,
+    stop: &Stop,
+) -> Result<Vec<std::ops::Range<u64>>> {
+    let image = opened(beneath)?;
+    let mut page = vec![0u8; PAGE_SIZE as usize];
+    let mut under = vec![0u8; PAGE_SIZE as usize];
+    let mut is_equal = |at: u64| -> Result<bool> {
+        layers.read(at / PAGE_SIZE, &mut page, beneath)?;
+        if page.iter().all(|&byte| byte == 0) {
+            return Ok(false);
+        }
+        read_full(&image, &mut under, at).context(IoSnafu {
+            op: "read",
+            path: beneath,
+        })?;
+        Ok(page == under)
+    };
+    let mut kept = Vec::new();
+    for run in layers.runs(pages * PAGE_SIZE, beneath) {
+        stop.check()?;
+        let mut run = run?;
+        while !run.is_empty() && is_equal(run.start)? {
+            run.start += PAGE_SIZE;
+        }
+        while !run.is_empty() && is_equal(run.end - PAGE_SIZE)? {
+            run.end -= PAGE_SIZE;
+        }
+        if !run.is_empty() {
+            kept.push(run);
+        }
+    }
+    Ok(kept)
 }
 
 /// Whether the store holds `chain` whole: its document and every object it names, each at its

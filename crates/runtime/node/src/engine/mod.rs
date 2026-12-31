@@ -318,6 +318,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) encodes: crate::entry::encode::EncodeFlights,
     pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
     /// The VMMs a running inventory ended: it owes no one an account of them.
+    /// The chains of the memory bases that checkpoints were published over lately.
+    pub(crate) memory_bases: crate::entry::memory_bases::MemoryBases,
     pub(crate) ended_vmms: Mutex<AHashSet<BackendId>>,
     /// The admissions that are retired and whose record the next commit of their row writes.
     pub(crate) cut_admissions: Mutex<AHashMap<SandboxId, crate::entry::admit::CutAdmission>>,
@@ -631,6 +633,7 @@ impl<D: Driver + 'static> Engine<D> {
             unaccounted: Mutex::new(AHashSet::new()),
             ended_vmms: Mutex::new(AHashSet::new()),
             cut_admissions: Mutex::new(AHashMap::new()),
+            memory_bases: crate::entry::memory_bases::MemoryBases::default(),
             progress,
             recovery_stopped: AtomicBool::new(false),
             swept: Mutex::new(None),

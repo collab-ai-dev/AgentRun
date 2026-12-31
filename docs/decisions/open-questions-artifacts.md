@@ -212,23 +212,23 @@ ask): the vCPUs resume, the guest thaws, the row goes. The node's kill points ar
 
 ## Found while building the encode of a layered checkpoint's memory
 
-### A lineage over a published base is encoded as a seed
+### A checkpoint records no chain of the base its layers lie over
 
 [artifacts/encode.md](../artifacts/encode.md#what-is-encoded-and-when) encodes a layered checkpoint's memory as one
-generation over the chain of its lineage. A checkpoint keeps only the base its oldest layer stands on (`memory.base`). It
-does not record the published chain, if any, that the base was laid out from. **Reading taken**: the node encodes the
-lineage when it builds the publication's encode order, into the publication store the remote process reads. It reads the
-hold's layers over the base, each page from the layer that holds it, and encodes one generation that owns every page: a
-seed under `snapshot.memory_object_compression`. Its objects are named by content, so an encode after a restart names
-the same chain. The order then carries the chain as sealed, standing for `memory.base`, and the artifact row it
-carries names the chain. A base laid out from a template's published chain is therefore sent again rather than
-referenced, until a checkpoint records its base's chain. A layer chain that stands on a remote part, whose pages only the
-part's device serves, is refused, and its memory stays a blob of the closure, as before.
+generation over the chain of its lineage. A checkpoint keeps the base its oldest layer stands on (`memory.base`), and its row
+names no chain of it. **Reading taken**: the node asks what the base file is the image of when it builds the publication's encode
+order. The base is a link, so its device and inode are those of the file it came from: the image of a checkpoint that this node
+published or that came with a chain, or an image it decoded. Where none is found the base is encoded as a seed, whose objects have the names
+that any other encode of the file gives them. The record of a pair in the row would answer the same question after the checkpoint that
+owns the image was released; a seed answers it then, at the cost of one read of the image.
+
+The order carries the chain as sealed, standing for `memory.base`, and the artifact row it carries names the chain. **A checkpoint whose
+layers no plan takes is refused**: its base alone is a valid image of an older memory, and a restore of it would look whole.
 
 ### Smaller readings of the lineage encode
 
-- The backend states a layered checkpoint's regions through a new driver call, `memory_layers_layout`. Firecracker answers
-  it from its manifest. Cloud Hypervisor answers neither this call nor `memory_image` yet.
+- The backend states a layered checkpoint's regions through a driver call, `memory_layers_layout`. Both VMMs answer it from
+  their manifests, as they answer `memory_image` for a full image.
 - The encode runs in the publication's ensure, once per artifact. A second ensure waits for it and finds the job the
   first one wrote. A failure that can clear (a disk or a store) refuses the ensure as `artifact_unavailable`, so the
   caller tries again.

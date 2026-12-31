@@ -112,7 +112,7 @@ and lost, so that nobody tries it again without new evidence.
 | Written pages from the dirty log, not pagemap | [node/memory/capture.md](../node/memory/capture.md) | M-57 |
 | The dirty log after the first capture of a guest that runs on | [node/memory/capture.md](../node/memory/capture.md#start-the-dirty-log-after-the-first-capture) | M-98 |
 | Captures written with `O_DIRECT`, no page cache charged | [node/memory/capture.md](../node/memory/capture.md#the-paused-capture) | M-30, M-56 |
-| A page equal to the page beneath left out of an extension; generations beneath opened only when a page reaches them | [artifacts/encode.md](../artifacts/encode.md) | M-61 |
+| A page equal to the image beneath left out at the two ends of a run that a layered checkpoint publishes | [artifacts/encode.md](../artifacts/encode.md) | M-61, M-273 |
 
 ### Pause, capture and handoff
 

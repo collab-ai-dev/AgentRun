@@ -108,13 +108,18 @@ The collector's claims hold the chain of each lineage that an artifact row or a 
 layers over a chain's part or device reads that chain.
 
 **A base with no lineage** (the empty base of a booted guest, or any checkpoint whose lineage is none) gets a chain seeded
-for it: the node encodes the base file as an image, a seed (the empty base's is the empty generation alone). The control process keeps
-each seeded chain for its life, keyed by the base file's identity (device, inode, size, last-write seconds and nanoseconds:
+for it: the node encodes the base file as an image, a seed (the empty base's is the empty generation alone). Before it encodes
+one it looks for the chain that the base file is the image of already: the chain this node made of it for the publication of the
+checkpoint that owns the file, the one that checkpoint came with, or the one it was decoded from here. An image of a chain's
+oldest generations alone, as the empty base of a length is of every chain of that length, is not the image of the chain. The control process keeps
+each chain it found or made until no publication asked for it for an hour, keyed by the base file's identity (device, inode, size, last-write seconds and nanoseconds:
 a filesystem gives a freed inode to the next file) and by what a chain over it must share (backend, snapshot format, CPU
 template, page size, memory regions); guests of one size under two CPU templates share an empty base but no chain. While the
-process keeps a seeded chain it claims the chain's document and objects against the collector, so a reclaim after an export
-that ended unconfirmed leaves them. A restart seeds again. The chains of layered checkpoints the process encoded are kept
-too, at most 4,096 of them, cleared whole when full; one published again is encoded again.
+process keeps such a chain it claims the chain's document and objects against the collector, so a reclaim after an export
+that ended unconfirmed leaves them; one whose objects are gone all the same is made again. Two publications over one base at once
+encode it once. A restart seeds again. A layered
+checkpoint is encoded once for its publication: the job's row names its chain from then on. The store is not reclaimed from
+before that encode until the row stands.
 
 The layered encode leaves out pages equal to the chain beneath for every publication class except a handoff's. Where a layer
 cannot be mapped, the encoder reads it in windows of at most 4 MiB.

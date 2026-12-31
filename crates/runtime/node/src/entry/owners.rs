@@ -16,6 +16,8 @@
 //!   generations and state it names. A run keeps its own, since it may outlive its checkpoint;
 //! - every decoded image: the layers of the chain it is the realization of, which a capture over
 //!   it references by name;
+//! - every memory base that a checkpoint was published over lately: what its chain names, which the
+//!   next publication over the base names again;
 //! - every import in custody: the names its install linked; and every import's kept entry.
 //!
 //! The names hold in both stores the node serves objects from: the publication store
@@ -325,6 +327,7 @@ impl<D: Driver + 'static> Core<D> {
         };
         let published = crate::entry::publish::publication_owners(self, skip)?;
         hold(Holder::Publication, published);
+        hold(Holder::MemoryBase, self.memory_base_paths()?);
         let (attempt, manifest) = match except {
             Except::Import { attempt, manifest } => (Some(attempt), Some(manifest)),
             _ => (None, None),
@@ -361,6 +364,27 @@ impl<D: Driver + 'static> Core<D> {
         hold(Holder::Import, kept);
         hold(Holder::DiskVersion, self.version_paths()?);
         Ok(holders)
+    }
+
+    /// What the chains of the memory bases that were published over lately name in the publication
+    /// store. A document that is gone holds nothing: its base is encoded again.
+    fn memory_base_paths(&self) -> Result<BTreeSet<String>> {
+        let published = self.publication_dir();
+        let mut paths = BTreeSet::new();
+        for chain in self.memory_bases.chains_at(std::time::Instant::now()) {
+            let document = ObjectDigest::from_bytes(*chain.as_bytes());
+            let path = published.join(object_path(&ObjectName::Content(document)));
+            let who = || format!("the chain {chain} of a memory base");
+            match std::fs::read_to_string(&path) {
+                Ok(text) => paths.extend(
+                    chain_paths(&text, &document)
+                        .ok_or_else(|| unreadable(who(), &"it does not decode"))?,
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(unreadable(who(), &error)),
+            }
+        }
+        Ok(paths)
     }
 
     /// The toolkit images of the node's sandboxes, and those a start, an export or a move used so

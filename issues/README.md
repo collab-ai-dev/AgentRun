@@ -374,3 +374,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0283](bug/0283-a-live-mount-loses-sight-of-a-stored-file-after-a-rename-beside-it.md) | bug | A live mount loses sight of a stored file, or of a directory's mode, after a rename | closed | p1 | none |
 | [0284](bug/0284-a-tenant-holds-one-sandbox-over-its-margin-in-two-seeds.md) | bug | A tenant holds one sandbox more than its limit and margin in two seeds of the simulated store workload | open | p3 | none |
 | [0285](feature/0285-no-worker-encodes-a-held-captures-memory.md) | feature | Only a publication encodes the memory of a held handoff capture; no worker does, and nothing counts what is owed | open | p3 | none |
+| [0286](bug/0286-memory-layers-beside-served-disks-are-not-published.md) | bug | A checkpoint's memory is published without the layers over its base, where its disks are served | closed | p1 | none |

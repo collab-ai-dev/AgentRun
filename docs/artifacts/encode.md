@@ -20,16 +20,15 @@ A layered checkpoint's generation **keeps the runs its seal planned**: the encod
 equals the chain beneath only at the two ends of each run the layers own, and stores every page between, zero pages as
 given back and every other page as data, even one equal to the page beneath. A restore of the published part maps each run
 as one piece of its own, so a page left out inside a run would split it ([node/memory/capture.md](../node/memory/capture.md#run-cap-and-joins)).
-A handoff's generation compares nothing. Measured (M-273): the part grew 4.6 % and the base's pieces at a restore fell from
+The image of the chain beneath, which this node holds as the base of those layers, is what each page is compared with. Layers over
+a memory device or over a filled part compare nothing, since the pages beneath could have to be fetched for it, and neither
+does a handoff's generation. Measured (M-273): the part grew 4.6 % and the base's pieces at a restore fell from
 317 to 186.
 
-**A page equal to the page beneath it is left out** of an extension: the encoder compares each page against the parent's
-generations that the node holds whole, from the newest down to the first it does not hold, so nothing is fetched (a page
-beneath a generation not held is stored). Each generation beneath is opened (its bitmaps read and verified) only when a
-page first reaches it, newest first, and the first that cannot be opened ends the comparison for everything beneath it: opening
-them all at the start would read and hash 256 MiB of bitmaps per encode of a 64 GiB guest at a depth of 64 (computed, not
-measured). A stop never compares: it has no time for it. Measured (M-61): 43 % of the data
-pages an idle 1 GiB guest stored each minute equaled the page beneath, 78 % with DAMON off.
+**An extension compares nothing**, neither a round's nor the stop's: it stores every page that its file holds, a zero page as
+given back. To compare a page is to read it beneath, from generations that the guest's node may not hold, and a stop has no time
+for it. What that costs an idle guest was measured (M-61): 43 % of the data pages an idle 1 GiB guest stored each minute equaled
+the page beneath, 78 % with DAMON off.
 
 **A handoff's encode compresses on `snapshot.encode_threads` (4) threads**, what a 512 MiB guest's frames need (a design goal): a
 stopped guest waits for it. The process has one set of these threads for the memory frames and the disk layers of every round and

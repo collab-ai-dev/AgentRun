@@ -260,6 +260,8 @@ pub enum Holder {
     /// the whole closure of a start.
     Read,
     /// A version of a disk that is at the origin, or on its way there.
+    /// The chain of a memory base that a checkpoint was published over lately.
+    MemoryBase,
     DiskVersion,
     /// A file of the node's own stores.
     File,
