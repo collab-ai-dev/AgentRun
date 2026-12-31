@@ -4,7 +4,9 @@
 //!
 //! Arguments follow the test harness's: names (substrings) select scenarios, `--exact` matches
 //! them whole, `--skip NAME` leaves one out, `--list` prints the catalog, `--test-threads N`
-//! bounds how many run at once; other flags of the standard harness are accepted and ignored.
+//! bounds how many run at once, and `--require ID[,ID]` fails the run unless each scenario it names
+//! passed: a release names what it may not ship without, and a host that cannot run it is no pass.
+//! Other flags of the standard harness are accepted and ignored.
 //!
 //! Each worker runs its scenarios in a slot of the host of its own ([`crate::slot`]): the node
 //! names, planes and network accounts no other worker or run uses. The run takes its slots before
@@ -252,6 +254,22 @@ struct Args {
     list: bool,
     threads: Option<usize>,
     ignored_only: bool,
+    /// The scenarios the run fails without, whatever kept them from a pass.
+    required: Vec<String>,
+}
+
+/// Why each of `required` is no pass of `verdicts`.
+fn unmet(required: &[String], verdicts: &[Verdict]) -> Vec<String> {
+    required
+        .iter()
+        .filter_map(
+            |id| match verdicts.iter().find(|verdict| verdict.id == id) {
+                Some(verdict) if verdict.status == "pass" => None,
+                Some(verdict) => Some(format!("{id}: {} ({})", verdict.status, verdict.reason)),
+                None => Some(format!("{id}: not run")),
+            },
+        )
+        .collect()
 }
 
 fn parse_args() -> Args {
@@ -270,6 +288,11 @@ fn parse_args() -> Args {
                     args.skips.push(name);
                 }
             }
+            "--require" => {
+                if let Some(ids) = words.next() {
+                    args.required.extend(ids.split(',').map(str::to_owned));
+                }
+            }
             "--test-threads" => {
                 args.threads = words.next().and_then(|n| n.parse().ok());
             }
@@ -282,6 +305,8 @@ fn parse_args() -> Args {
                     args.threads = n.parse().ok();
                 } else if let Some(name) = other.strip_prefix("--skip=") {
                     args.skips.push(name.to_owned());
+                } else if let Some(ids) = other.strip_prefix("--require=") {
+                    args.required.extend(ids.split(',').map(str::to_owned));
                 } else if other.starts_with("--backend=") {
                 } else if !other.starts_with('-') {
                     args.filters.push(other.to_owned());
@@ -399,7 +424,7 @@ fn print_verdict(verdict: &Verdict) {
         "fail" => "FAILED".to_owned(),
         "sim-only" => format!("ignored, simulated backend only: {}", verdict.reason),
         "unbuilt" => format!("ignored, not built yet: {}", verdict.reason),
-        "needs-host" => format!("ignored, needs a larger host: {}", verdict.reason),
+        "needs-host" => format!("ignored, needs another host: {}", verdict.reason),
         "needs-backend" => format!("ignored, needs another backend: {}", verdict.reason),
         "needs-symbols" => format!(
             "ignored, needs a node built with its kill points' symbols: {}",
@@ -647,6 +672,10 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                 "needs-backend",
                 reason[crate::real::OTHER_BACKEND.len()..].to_owned(),
             ),
+            Err(reason) if reason.starts_with(crate::real::NEEDS_HOST) => (
+                "needs-host",
+                reason[crate::real::NEEDS_HOST.len()..].to_owned(),
+            ),
             Err(reason) if reason.starts_with(NOT_ADMITTED_PREFIX) => (
                 "not-admitted",
                 reason[NOT_ADMITTED_PREFIX.len()..].to_owned(),
@@ -682,6 +711,13 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
             println!("    {}", verdict.id);
         }
     }
+    let unmet = unmet(&args.required, &verdicts);
+    if !unmet.is_empty() {
+        println!("\nrequired and not passed:");
+        for what in &unmet {
+            println!("    {what}");
+        }
+    }
     let clock_gap = stepped();
     if clock_gap > 0.0 {
         println!(
@@ -696,14 +732,15 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
             path.display()
         ),
     }
+    let sound = failed.is_empty() && unmet.is_empty();
     println!(
         "\ntest result: {}. {passed} passed; {} failed; {linux} ignored; 0 measured; 0 filtered out\n",
-        if failed.is_empty() { "ok" } else { "FAILED" },
+        if sound { "ok" } else { "FAILED" },
         failed.len()
     );
     let _ = std::io::stdout().flush();
     crate::node::remove_leftovers();
     // Scenario threads that never answered hold nodes that would never stop: the process ends
     // without waiting for them.
-    std::process::exit(if failed.is_empty() { 0 } else { 101 })
+    std::process::exit(if sound { 0 } else { 101 })
 }

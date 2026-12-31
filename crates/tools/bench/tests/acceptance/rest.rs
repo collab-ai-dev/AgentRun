@@ -78,10 +78,16 @@ fn r3() -> Vec<Scenario> {
         )
         .within(crate::protection::bound()),
         Scenario::after(
-            "r3.cloud-hypervisor-pvm",
+            "r3.cloud-hypervisor",
             "R3",
-            "The R1 scenarios each backend admits on Cloud Hypervisor and PVM",
-            cloud_hypervisor_pvm,
+            "The R1 scenarios that Cloud Hypervisor admits",
+            cloud_hypervisor,
+        ),
+        Scenario::after(
+            "r3.pvm",
+            "R3",
+            "The R1 scenarios on a PVM host, and the drills that only such a host runs",
+            pvm,
         ),
     ]
 }
@@ -92,7 +98,7 @@ fn r4() -> Vec<Scenario> {
             "r4.windows-macos-android",
             "R4",
             "Each profile's admitted operations, and a refusal for each refused one",
-            "Windows and macOS guests run on Cloud Hypervisor under KVM (macOS on Apple hardware) and Android on Firecracker, with their own agents in real guest images",
+            "Windows and macOS guests run on Cloud Hypervisor under KVM with their own agents in real guest images; Android on Firecracker is judged by the drills android and cell-android of scripts/regression.sh, which need an Android kernel and image",
         ),
         Scenario::linux(
             "r4.desktops",
@@ -1237,13 +1243,69 @@ async fn replica_of(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<serde_j
 
 /// The R3 roll-up over a Cloud Hypervisor run: every R1 scenario of the catalog ran in it and
 /// passed or was not admitted. Its PVM part needs PVM's guest kernel, which no run has.
-fn cloud_hypervisor_pvm(run: &crate::runner::Run<'_>) -> crate::runner::Summary {
+fn cloud_hypervisor(run: &crate::runner::Run<'_>) -> crate::runner::Summary {
     if crate::real::backend() != crate::real::Backend::CloudHypervisor {
         return Err(format!(
             "{}a Cloud Hypervisor run's R1 verdicts",
             crate::real::OTHER_BACKEND
         ));
     }
+    r1_verdicts(run, "Cloud Hypervisor")
+}
+
+/// The report of the drills on a PVM host: a JSON object a line, `{"drill", "status", "detail"}`,
+/// as `scripts/pvm-acceptance.py` writes it.
+const PVM_DRILLS: &str = "AGENTRUN_ACCEPTANCE_PVM_DRILLS";
+
+fn pvm(run: &crate::runner::Run<'_>) -> crate::runner::Summary {
+    if !std::path::Path::new("/sys/module/kvm_pvm").exists() {
+        return Err(format!(
+            "{}a host whose KVM is kvm_pvm",
+            crate::real::NEEDS_HOST
+        ));
+    }
+    if crate::real::backend() != crate::real::Backend::Firecracker {
+        return Err(format!(
+            "{}a Firecracker run's R1 verdicts",
+            crate::real::OTHER_BACKEND
+        ));
+    }
+    let verdicts = r1_verdicts(run, "PVM")?;
+    let path = std::env::var_os(PVM_DRILLS)
+        .ok_or_else(|| format!("{verdicts}, and {PVM_DRILLS} names no report of the drills"))?;
+    let report = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{}: {error}", path.to_string_lossy()))?;
+    Ok(format!("{verdicts}; {}", drills_passed(&report)?))
+}
+
+/// Whether every drill of a report passed. A drill that was not run is no pass.
+fn drills_passed(report: &str) -> Result<String, String> {
+    let mut passed = 0;
+    let mut open = Vec::new();
+    for line in report.lines().filter(|line| !line.trim().is_empty()) {
+        let line: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| format!("a drill's line: {error}"))?;
+        let text = |key: &str| line[key].as_str().unwrap_or_default().to_owned();
+        if text("status") == "pass" {
+            passed += 1;
+        } else {
+            open.push(format!(
+                "{} {}: {}",
+                text("drill"),
+                text("status"),
+                text("detail")
+            ));
+        }
+    }
+    if passed > 0 && open.is_empty() {
+        Ok(format!("{passed} drills pass"))
+    } else {
+        Err(format!("{passed} drills pass; not passed: {open:?}"))
+    }
+}
+
+/// The verdicts of this run on every R1 scenario.
+fn r1_verdicts(run: &crate::runner::Run<'_>, on: &str) -> crate::runner::Summary {
     let mut failed = Vec::new();
     let mut unbuilt = Vec::new();
     let mut unselected = Vec::new();
@@ -1258,12 +1320,10 @@ fn cloud_hypervisor_pvm(run: &crate::runner::Run<'_>) -> crate::runner::Summary 
         }
     }
     if failed.is_empty() && unbuilt.is_empty() && unselected.is_empty() {
-        Ok(format!(
-            "{admitted} R1 scenarios pass on Cloud Hypervisor; the PVM part is not run"
-        ))
+        Ok(format!("{admitted} R1 scenarios pass on {on}"))
     } else {
         Err(format!(
-            "R1 on Cloud Hypervisor: failed {failed:?}; no real body {unbuilt:?}; not selected {unselected:?}"
+            "R1 on {on}: failed {failed:?}; no real body {unbuilt:?}; not selected {unselected:?}"
         ))
     }
 }

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
-| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, restore the control store, rotate a credential or the forwarded metadata key, stage and activate a tools release |
+| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, make a PVM host, restore the control store, rotate a credential or the forwarded metadata key, stage and activate a tools release |
 | Owner area | operations |
 | Depends on | [operations/README.md](README.md), [lifecycle/migration.md](../lifecycle/migration.md), [artifacts/collection.md](../artifacts/collection.md) |
 
@@ -68,6 +68,32 @@ host, and ask again with `?confirm=true`. Retirement withdraws the incarnation: 
    before the node is retired: `agentrun_disk_version_uploads_waiting` of the node is 0 when all that were asked for are.
 
 3. Install the new host, run host setup, start the units with the same node ID: a new incarnation registers.
+
+## Make a PVM host
+
+For a host without hardware virtualization ([vmm/pvm.md](../vmm/pvm.md)). It needs Debian or Ubuntu and no Secure Boot.
+
+1. **Decide on Meltdown.** Read `/sys/devices/system/cpu/vulnerabilities/meltdown` on the host. `Mitigation: PTI` means
+   that `kvm_pvm` runs only with the mitigation off; give `--pti-off` below only if you accept that.
+
+2. **Build the host's kernel** on any build machine, with the host's own configuration where the two differ:
+   `scripts/pvm-host.sh build-kernel --work-dir DIR [--base-config FILE]`. It leaves about 6 GiB in `DIR` and prints the
+   tarball's path.
+
+3. **Install it** on the host, as root: `scripts/pvm-host.sh install --kernel TARBALL [--pti-off]`. It is the default boot
+   entry from then on, and the hardware KVM modules no longer load. Reboot.
+
+4. **Check it**: `scripts/doctor.sh` passes `kvm-pvm`. Then set the host up as any node's (`agentrund --setup-host`).
+
+5. **Prepare the runtime** with `scripts/prepare-agentrun-runtime.sh`, leaving the `--kernel-…` pins out: it builds the PVM
+   guest kernel at the host kernel's commit. `agentrund --doctor --json` must then pass and show a `kvm_abi` that ends
+   with `-pvm`.
+
+6. **Pin a kernel for it in the tools release.** A version whose tools hold no kernel for PVM nodes boots on none of them
+   ([control-plane/templates.md](../control-plane/templates.md)).
+
+To go back, remove `/etc/modprobe.d/agentrun-pvm.conf`, `/etc/modules-load.d/agentrun-pvm.conf` and
+`/etc/default/grub.d/90-agentrun-pvm.cfg`, run `update-initramfs -u -k all` and `update-grub`, and reboot.
 
 ## Restore the control store
 
@@ -193,7 +219,8 @@ Four conditions cover most of what a user of the E2B SDK sees. The numbers are w
 
 ## Stage and activate a tools release
 
-1. Build the images, publish them (`agentrun-remote-image publish-tools`), and stage the release (`PUT /internal/v1/tools-releases/{name}`).
+1. Build the images (a new macOS agent disk with `--same-signer-as` the attestation of the one it follows, else the desktop of every
+image prepared with that one stops answering), publish them (`agentrun-remote-image publish-tools`), and stage the release (`PUT /internal/v1/tools-releases/{name}`).
 
 2. Wait until every node's facts show it boots the release's layout and wire major (nodes hold staged images through the push).
 

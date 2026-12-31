@@ -47,13 +47,18 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 | Evacuation into full nodes | 42 guests leave a drained node for two that have sold 95 % of their memory, while others ask for the same room: each guest is given to one node only, so none is stopped for a node that then has no room (simulated backend) |
 | Host loss | A withdrawn host's replicated sandboxes restore elsewhere with what their last delta round held, on disk and in memory, and not only with the first full copy; nothing restores for a node that is only silent |
 | Protected guests | Busy guests of one node (4 for each CPU of the host, at most 32), each with a period of 30 s: every one gets its replica within its period and a tenth, and the node's own metrics say so (simulated backend; `AGENTRUN_PROTECTION_SECS` and `_PERIOD_SECS` make it longer, `_GUESTS` sets how many there are, 100 in M-372) |
-| Cloud Hypervisor, PVM | The R1 scenarios each backend admits |
+| Cloud Hypervisor | The R1 scenarios it admits; judged by a run with `--backend cloud_hv` |
+| PVM | The R1 scenarios on a host whose KVM is `kvm_pvm`, and the drills that only such a host runs, each a line of the report that `scripts/pvm-acceptance.py` writes there: one that was not run is no pass. On another host the scenario says that it needs one |
+
+A release runs the harness with `--require` and the scenarios it may not ship without: a required scenario that did not
+pass, whatever kept it, fails the run. `--require r3.cloud-hypervisor` runs on a hardware host and `--require r3.pvm` on
+a PVM host. A simulated PVM host ([vmm/pvm.md](../vmm/pvm.md#a-simulated-host)) counts for function and not for speed.
 
 ## R4: other guests and the sentry
 
 | Scenario | Pass condition |
 |---|---|
-| Windows, macOS, Android | Each profile's admitted operations, and a refusal for each refused one |
+| Windows, macOS, Android | Each profile's admitted operations, and a refusal for each refused one. Android is judged by the drills `android` and `cell-android` with an image and a kernel that the operator gives ([guest/android.md](../guest/android.md)); a run without them says that it did not run |
 | Desktops | Native and browser RDP, accessibility requests, screen and pointer, revocation on close and fork |
 | Sentry | The gate passes in full ([sentry/gates.md](../sentry/gates.md)) |
 | OCI | A containerd pod with the sentry's OCI runtime: create, start, exec, kill, delete, a console |

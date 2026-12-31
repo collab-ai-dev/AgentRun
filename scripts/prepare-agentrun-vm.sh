@@ -16,13 +16,14 @@
 #   AGENTRUN_REMOTE_RUNTIME_DIR    runtime profile directory (default <checkout>/../runtime)
 #   AGENTRUN_REMOTE_KERNEL_SOURCE  a remote kernel clone to clone the pin from (optional)
 #   AGENTRUN_REMOTE_NODE_CONFIG    a remote node file to move onto the pair (optional)
-#   AGENTRUN_KERNEL_TAG, AGENTRUN_KERNEL_COMMIT   the kernel pin (default: build-kernel.sh's)
+#   AGENTRUN_KERNEL_TAG, AGENTRUN_KERNEL_COMMIT   the kernel pin (default: build-kernel.sh's; a PVM host
+#                                  takes the pinned PVM kernel and neither of them)
 # and the values the remote profile carries, as the remote sees them: AGENTRUN_TOOLS ROOTFS
 # BUSYBOX PROBE_V4 PROBE_V6 DNS_RESOLVER SCRATCH CONFIG DATA_DIR ARTIFACT_ROOT ENDPOINT TEMPLATE
 # ADMIN_TOKEN_FILE CONTROL_TOKEN_FILE TENANT_TOKEN_FILE.
 #
 # Before it prepares anything it waits (up to --timeout, default 600 s, polling every 5 s) for the
-# remote checkout to actually hold this work: four scripts byte-identical on both sides, and the
+# remote checkout to actually hold this work: the scripts it runs byte-identical on both sides, and the
 # remote's own computed Firecracker source digest equal to the local one. A sync that looked
 # finished while the remote tree still held older scripts is caught here.
 set -euo pipefail
@@ -32,7 +33,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 tree_root=$(cd "$here/.." && pwd)
 NAME=prepare-agentrun-vm
 SYNCED="scripts/install-firecracker-build.sh scripts/prepare-agentrun-runtime.sh
-scripts/acceptance-lib.sh scripts/guest/build-kernel.sh"
+scripts/acceptance-lib.sh scripts/guest/build-kernel.sh scripts/guest/pvm-source.sh"
 
 say() { echo "$NAME: $*" >&2; }
 fail() { echo "$NAME: $*" >&2; exit 1; }
@@ -70,7 +71,7 @@ pin() { sed -n "s/^$1=//p" "$tree_root/scripts/guest/build-kernel.sh" | head -1;
 kernel_tag=${AGENTRUN_KERNEL_TAG:-$(pin AL_TAG)}
 kernel_commit=${AGENTRUN_KERNEL_COMMIT:-$(pin AL_COMMIT)}
 
-# What the remote must hold: these four scripts, byte for byte, and this Firecracker source.
+# What the remote must hold: these scripts, byte for byte, and this Firecracker source.
 local_sums=$(cd "$tree_root" && for file in $SYNCED; do printf '%s  %s\n' "$(sha256sum "$file" | cut -d' ' -f1)" "$file"; done)
 local_digest=$("$here/install-firecracker-build.sh" --source-digest) || fail "cannot compute the local Firecracker source digest"
 deadline=$((SECONDS + timeout))
@@ -90,9 +91,11 @@ done
 
 # Every value quoted for the remote shell.
 args=(--firecracker-install-dir "${AGENTRUN_REMOTE_VMM_DIR:-$round/bin}"
-    --kernel-version 6.18 --kernel-tag "$kernel_tag" --kernel-commit "$kernel_commit"
     --kernel-install-dir "${AGENTRUN_REMOTE_KERNEL_DIR:-$round/kernels}"
     --runtime-dir "${AGENTRUN_REMOTE_RUNTIME_DIR:-$round/runtime}")
+# A PVM host takes the pinned PVM kernel, and no other.
+remote "test -d /sys/module/kvm_pvm" \
+    || args+=(--kernel-version 6.18 --kernel-tag "$kernel_tag" --kernel-commit "$kernel_commit")
 [ -z "${AGENTRUN_REMOTE_KERNEL_SOURCE:-}" ] || args+=(--kernel-source-dir "$AGENTRUN_REMOTE_KERNEL_SOURCE")
 [ -z "${AGENTRUN_REMOTE_NODE_CONFIG:-}" ] || args+=(--node-config "$AGENTRUN_REMOTE_NODE_CONFIG")
 for pair in tools:TOOLS rootfs:ROOTFS busybox:BUSYBOX probe-v4:PROBE_V4 probe-v6:PROBE_V6 \
