@@ -62,7 +62,7 @@ fn shrinking_to_the_floor_gives_the_budget_back() {
     let budget = ByteBudget::new(1000);
     let mut ring = OutputRing::new();
     ring.push(bytes(0..30), None, LIMITS, &budget);
-    assert_eq!(ring.shrink_to_floor(LIMITS, &budget), 22);
+    assert_eq!(ring.shrink_to_floor(None, LIMITS, &budget), 22);
     assert_eq!(budget.used(), 0);
     assert_eq!(ring.len(), 8);
     assert_eq!(ring.end(), 30);
@@ -72,17 +72,72 @@ fn shrinking_to_the_floor_gives_the_budget_back() {
 }
 
 #[test]
-fn a_read_answers_one_slice_from_the_offset() {
+fn shrinking_keeps_what_an_attached_client_has_not_read() {
+    let budget = ByteBudget::new(1000);
+    let mut ring = OutputRing::new();
+    ring.push(bytes(0..30), Some(0), LIMITS, &budget);
+    assert_eq!(ring.shrink_to_floor(Some(10), LIMITS, &budget), 10);
+    assert_eq!(all(&ring, 10), (10, (10..30).collect()));
+    assert_eq!(ring.shrink_to_floor(Some(30), LIMITS, &budget), 12);
+    assert_eq!(ring.len(), 8);
+}
+
+#[test]
+fn a_read_joins_the_short_pushes_that_wait() {
     let budget = ByteBudget::new(1000);
     let mut ring = OutputRing::new();
     ring.push(bytes(0..4), None, LIMITS, &budget);
     ring.push(bytes(4..10), None, LIMITS, &budget);
-    let (from, chunk) = ring.read(2, 100).unwrap();
-    assert_eq!((from, &chunk[..]), (2, &[2u8, 3][..]));
-    let (from, chunk) = ring.read(5, 3).unwrap();
-    assert_eq!((from, &chunk[..]), (5, &[5u8, 6, 7][..]));
+    let (from, joined) = ring.read(2, 100).unwrap();
+    assert_eq!((from, &joined[..]), (2, &[2u8, 3, 4, 5, 6, 7, 8, 9][..]));
+    let (from, part) = ring.read(5, 3).unwrap();
+    assert_eq!((from, &part[..]), (5, &[5u8, 6, 7][..]));
     assert!(ring.read(10, 10).is_none());
     assert!(ring.read(0, 0).is_none());
+}
+
+/// Limits of a ring that keeps everything a test pushes.
+const ROOMY: RingLimits = RingLimits {
+    floor: 1 << 20,
+    max: 1 << 20,
+};
+
+#[test]
+fn a_long_read_is_handed_out_as_a_slice_of_it() {
+    let budget = ByteBudget::new(0);
+    let mut ring = OutputRing::new();
+    let long = Bytes::from(vec![7u8; 32 << 10]);
+    ring.push(Bytes::from_static(b"short"), None, ROOMY, &budget);
+    ring.push(long.clone(), None, ROOMY, &budget);
+    let (_, slice) = ring.read(5, 32 << 10).unwrap();
+    assert_eq!(slice.as_ptr(), long.as_ptr());
+    let (_, slice) = ring.read(5 + (16 << 10), 32 << 10).unwrap();
+    assert_eq!(slice.as_ptr(), long[16 << 10..].as_ptr());
+    // The short bytes before it go with it.
+    let (from, joined) = ring.read(0, 32 << 10).unwrap();
+    assert_eq!((from, joined.len()), (0, 32 << 10));
+    assert_eq!(&joined[..6], b"short\x07");
+}
+
+#[test]
+fn a_stream_of_short_writes_costs_what_the_ring_counts() {
+    let budget = ByteBudget::new(0);
+    let mut ring = OutputRing::new();
+    for at in 0..100_000u32 {
+        ring.push(Bytes::copy_from_slice(&[at as u8]), None, ROOMY, &budget);
+    }
+    let held: usize = (ring.chunks.iter())
+        .map(|chunk| match &chunk.bytes {
+            Kept::Read(bytes) => bytes.len(),
+            Kept::Gathered(bytes) => bytes.capacity(),
+        })
+        .sum();
+    assert!(held < 2 * 100_000, "{held}");
+    assert!(ring.chunks.len() < 10);
+    let (_, frame) = ring.read(0, 32 << 10).unwrap();
+    assert_eq!(frame.len(), 32 << 10);
+    let (from, rest) = ring.read(99_999, 32 << 10).unwrap();
+    assert_eq!((from, rest.len()), (99_999, 1));
 }
 
 #[test]

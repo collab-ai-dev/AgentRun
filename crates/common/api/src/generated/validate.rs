@@ -3615,6 +3615,10 @@ fn check_error_body(v: &Value, at: &At<'_>) -> R {
                 refuse(!(is_integer(x85)), at86, "not integer")?;
                 refuse(below(x85, 0), at86, "below 0")?;
             }
+            "reason" => {
+                refuse(!(x85.is_string()), at86, "not string")?;
+                refuse(chars_above(x85, 64), at86, "longer than 64 characters")?;
+            }
             _ => {}
         }
     }

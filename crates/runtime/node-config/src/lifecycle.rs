@@ -20,6 +20,9 @@ pub struct LifecycleSettings {
     pub terminal_retention_secs: u64,
     /// The longest budget a create may ask for, in seconds.
     pub max_create_budget_secs: u64,
+    /// How long the first answer of a guest on the node's kernel may take after its boot or its
+    /// restore, in seconds.
+    pub guest_answer_timeout_secs: u64,
     /// Bounds a create's `not_after` and how long a cancel record is kept, in seconds.
     pub create_operation_lifetime_secs: u64,
     /// One archive attempt's commit deadline, in seconds.
@@ -43,6 +46,7 @@ impl Default for LifecycleSettings {
         LifecycleSettings {
             terminal_retention_secs: DAY_SECS,
             max_create_budget_secs: 3_600,
+            guest_answer_timeout_secs: 30,
             create_operation_lifetime_secs: 3_600,
             publication_deadline_secs: 1_800,
             kept_copy_max_age_secs: 300,
@@ -82,6 +86,12 @@ impl LifecycleSettings {
             self.agent_probe_period_secs,
             1,
             DAY_SECS,
+        );
+        check.range(
+            "lifecycle.guest_answer_timeout_secs",
+            self.guest_answer_timeout_secs,
+            5,
+            600,
         );
         check.at_least(
             "lifecycle.kept_copy_max_age_secs",

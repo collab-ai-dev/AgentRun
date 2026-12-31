@@ -117,6 +117,22 @@ fn a_held_guest_that_surely_did_not_run_goes_back_to_its_checkpoint() {
     assert!(view.exiting.is_zero() && view.admitting.is_zero());
 }
 
+#[test]
+fn a_guest_that_prepared_for_a_move_is_told_once_that_it_runs_on() {
+    let node = FakeNode::local_hooked(crate::subsystems::TemplateHooks {
+        before_checkpoint: true,
+        after_restore: true,
+    });
+    let (id, backend) = held(&node);
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert_eq!(node.host.live(), [backend], "in the VM it had");
+    let script = node.guest.script.lock();
+    let points: Vec<_> = script.hooks.iter().map(|(_, point, _)| *point).collect();
+    use crate::subsystems::HookPoint::{BeforeCheckpoint, SourceResumed};
+    assert_eq!(points, [BeforeCheckpoint, SourceResumed]);
+}
+
 /// The guest may run: its disks may be newer than its checkpoint, and it is not ended for a
 /// restore that would join the two.
 #[test]

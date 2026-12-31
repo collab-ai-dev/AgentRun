@@ -149,6 +149,7 @@ fn complete_made(tx: &mut dyn Tx, view: &mut InternalOperationView) -> Result<()
         manifest_digest: made.record.manifest_digest,
         ready_revision: made.record.ready_revision,
         error: None,
+        sealed_at: None,
     });
     view.status = OperationStatus::Completed;
     view.error = None;
@@ -500,6 +501,7 @@ pub(super) fn complete_build(
         manifest_digest: Some(request.digest.clone()),
         ready_revision: None,
         error: None,
+        sealed_at: None,
     });
     save_change(tx, &mut build)
 }

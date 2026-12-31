@@ -26,6 +26,9 @@ pub struct ErrorBody {
     /// Only on `owner_unavailable` where the cell looked past the silent owner: when the last replica of the protected sandbox was committed. A sandbox whose host is lost restores from it.
     #[serde(rename = "replicated_at_ms", skip_serializing_if = "Option::is_none")]
     pub replicated_at_ms: Option<u64>,
+    /// Only on `owner_unavailable` of a guest port whose sandbox runs: what the guest's agent said of the port. `guest_port_refused`: nothing listens there, as while a server starts. `guest_port_timeout`, `guest_port_unreachable`, `guest_port_unavailable`: the port did not take the connection. `forward_exhausted`: the guest forwards as many connections as it may. A client reads a reason it does not know as none.
+    #[serde(rename = "reason", skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl ErrorBody {
@@ -44,6 +47,7 @@ impl ErrorBody {
             sandbox_ids: None,
             retry_after_ms: None,
             replicated_at_ms: None,
+            reason: None,
         }
     }
 }

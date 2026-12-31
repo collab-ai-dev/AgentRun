@@ -1454,7 +1454,7 @@ fn other_guest() -> Outcome {
             }
             let _ = client.delete_sandbox(&prober).await;
         }
-        listening.kill(None).await.ctx("stop the listener")?;
+        listening.kill(None);
         let heard = listening.wait().await.ctx("the listener's end")?;
         let lines = String::from_utf8_lossy(&heard.stdout).into_owned();
         let peers: Vec<&str> = lines

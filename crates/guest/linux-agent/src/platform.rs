@@ -317,28 +317,23 @@ impl GuestPlatform for LinuxGuest {
                 });
             }
             AgentRequest::GetApplication => {
-                let environment = self.environment.get();
-                Ok(AgentResponse::Application(
-                    self.application.status(&environment),
-                ))
+                Ok(AgentResponse::Application(self.application.status()))
             }
             AgentRequest::StartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.get();
                 return Box::pin(async move {
                     application
-                        .start(request, &environment)
+                        .start(request)
                         .await
                         .map(AgentResponse::Application)
                 });
             }
             AgentRequest::RestartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.get();
                 let key = operation.idempotency_key.to_string();
                 return Box::pin(async move {
                     application
-                        .restart(&key, &request, &environment)
+                        .restart(&key, &request)
                         .await
                         .map(AgentResponse::Application)
                 });

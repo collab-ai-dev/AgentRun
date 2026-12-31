@@ -9,6 +9,7 @@ mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;
 mod carried_scratch;
+mod carried_start;
 pub mod claims;
 pub(crate) mod condemn;
 pub(crate) mod create;
@@ -173,6 +174,7 @@ pub use warm::{
 
 pub(crate) use kill::{EndRecord, end_run, end_run_as};
 pub(crate) use stopped_guests::StoppedGuests;
+pub(crate) use warm::RefillWaits;
 
 use crate::clock::after_secs;
 use crate::engine::{Core, Engine, next_generation};
@@ -403,6 +405,9 @@ pub struct StartOptions {
     /// The start is a fork child its coordinator placed here: it waits at the restore gate for
     /// a place, within its budget, where a restore would be refused.
     pub fork_child: bool,
+    /// The caller holds the start's place in the restore gate ([`Engine::hold_restore`]), which
+    /// it took before the start waited for its lane.
+    pub place_held: bool,
     /// The tenant's archive target as the start names it (an origin, or `none`): a pause of
     /// the sandbox carries it.
     pub archive_target: Option<String>,

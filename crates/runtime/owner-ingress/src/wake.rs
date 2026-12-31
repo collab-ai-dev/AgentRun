@@ -6,7 +6,6 @@
 //! derived from the same pair, so even asks of two flights join one idempotent resume. A flight
 //! older than the wait bound is replaced, so an ask whose answer was lost is asked again.
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -86,16 +85,16 @@ impl Wakes {
         sandbox: SandboxId,
         run: Run,
     ) -> Result<Option<Run>, Refusal> {
-        let mut outcome = {
+        let (mut outcome, until) = {
             let mut flights = self.flights.lock();
             let now = Instant::now();
             let joined = flights
                 .by_run
                 .get(&(sandbox, run))
                 .filter(|flight| now.duration_since(flight.started) < self.timeout)
-                .map(|flight| flight.outcome.subscribe());
+                .map(|flight| (flight.outcome.subscribe(), flight.started + self.timeout));
             match joined {
-                Some(outcome) => outcome,
+                Some(joined) => joined,
                 None => {
                     let ask = self.next_ask.fetch_add(1, Ordering::Relaxed);
                     let (sender, outcome) = watch::channel(None);
@@ -125,11 +124,12 @@ impl Wakes {
                             "the control process cannot be asked to resume the sandbox",
                         ));
                     }
-                    outcome
+                    (outcome, now + self.timeout)
                 }
             }
         };
-        let answered = tokio::time::timeout(self.timeout, outcome.wait_for(Option::is_some)).await;
+        // The wait is the wake's: who joins it late waits for what is left.
+        let answered = tokio::time::timeout_at(until, outcome.wait_for(Option::is_some)).await;
         let result = match answered {
             Ok(Ok(answer)) => answer.clone(),
             Ok(Err(_)) | Err(_) => None,
@@ -149,12 +149,12 @@ impl Wakes {
 
     /// Ends the flight a `Resumed` answers. An answer to no flight is ignored.
     pub fn resumed(&self, answer: wire::Resumed) {
-        let flight = {
+        let (key, flight) = {
             let mut flights = self.flights.lock();
             let Some(key) = flights.by_ask.remove(&answer.ask) else {
                 return;
             };
-            flights.by_run.remove(&key)
+            (key, flights.by_run.remove(&key))
         };
         let Some(flight) = flight else { return };
         let outcome = match answer.outcome {
@@ -164,6 +164,7 @@ impl Wakes {
             }
             Some(wire::resumed::Outcome::Refused(refused)) => {
                 METRICS.wakes_total.with(WakeLabel::Refused).inc();
+                tracing::debug!(sandbox = %key.0, reason = %refused.reason, "a wake was refused");
                 WakeOutcome::Refused(refusal_of(&refused))
             }
             None => {
@@ -201,17 +202,14 @@ pub(crate) fn refusal_of(refused: &wire::ResumeRefused) -> Refusal {
             "only an explicit resume resumes this sandbox",
         );
     }
-    if let Some(ms) = refused.retry_after_ms {
-        let secs = u32::try_from(ms.div_ceil(1_000)).unwrap_or(u32::MAX);
-        return Refusal::unavailable(RefusalReason::Guest, "the sandbox's resume failed")
-            .with_retry_after_secs(secs);
-    }
-    // A refusal that names a data-plane code is answered with it; any other is the owner's.
-    match DataPlaneCode::from_str(refused.reason.trim()) {
-        Ok(code) if !matches!(code, DataPlaneCode::InvalidIngressRequest) => {
-            Refusal::code(code, RefusalReason::Guest, "the sandbox's resume failed")
+    // Its reason may name what is the host's own: the log alone has it.
+    let refusal = Refusal::unavailable(RefusalReason::Guest, "the sandbox's resume failed");
+    match refused.retry_after_ms {
+        Some(ms) => {
+            let secs = u32::try_from(ms.div_ceil(1_000)).unwrap_or(u32::MAX);
+            refusal.with_retry_after_secs(secs)
         }
-        _ => Refusal::unavailable(RefusalReason::Guest, "the sandbox's resume failed"),
+        None => refusal,
     }
 }
 

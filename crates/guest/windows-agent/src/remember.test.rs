@@ -9,6 +9,7 @@ fn accepted(id: u64) -> Remembered {
         answer: AgentResponse::ExecAccepted(ExecAccepted {
             started: true,
             execution_id: id,
+            input_credit: None,
         }),
         started: Some(id),
     }

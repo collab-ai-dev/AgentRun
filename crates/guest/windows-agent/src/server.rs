@@ -3,28 +3,29 @@
 //!
 //! Each connection has a reader (the thread that serves it) and a writer thread. The reader
 //! reads frames in order and never waits on work: it answers the handshake, applies input,
-//! kills, upload bytes and download credit in frame order, and admits every request into a job
-//! thread of its own or refuses it at once. An admitted request runs to its end whatever happens
-//! to its connection; a job that attaches a connection to an execution, or opens a download,
-//! goes on to forward its output or bytes once its answer is queued.
+//! kills, upload bytes and credit in frame order, and admits every request into a job thread of
+//! its own or refuses it at once. An admitted request runs to its end whatever happens to its
+//! connection; a job that attaches a connection to an execution, or opens a download, goes on to
+//! forward its output or bytes once its answer is queued. A frame about a process or a transfer
+//! that ended meanwhile is no error: its sender could not know.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use agentrun_guest_wire::agent::v1::{FileCredit, FileInput};
+use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
+use agentrun_guest_wire::agent::v1::{self as pb, FileCredit, FileInput, OutputCredit};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, AttachRequest, AttachResponse, DownloadOpened, ExchangeMarks,
     ExecAccepted, ExecRequest, GuestFrame, Hello, HelloAck, HostFrame, InputRefusedFrame,
-    KillExecutionFrame, OpenTransferRequest, Ready, RequestFrame, ServiceBootstrap, ServiceResume,
-    TransferDigest, TransferDirection, UploadOpened,
+    KillExecutionFrame, OpenTransferRequest, OutputStream, Ready, RequestFrame, ServiceBootstrap,
+    ServiceResume, StreamOffset, TransferDigest, TransferDirection, UploadOpened,
 };
 use agentrun_guest_wire::{
     AgentError, AgentErrorCode, ForwardRefusal, GuestWireVersion, IdempotencyKey, canonical_json,
     encode_control, payload_length,
 };
-use base64::Engine;
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
@@ -36,51 +37,21 @@ use crate::frames::{self, HostMessage};
 use crate::network::NetworkPlan;
 use crate::outbox::{Outbox, run_writer};
 use crate::platform::{DownloadSource, LaunchSpec, Platform, UploadOpen, boot_marks};
-use crate::process::{Process, ProcessTable, Reserve};
+use crate::process::{Attached, ExitWatch, Process, ProcessTable, Reserve, Wanted};
 use crate::profile::{self, Port};
 use crate::refusal::{
     conflict, exhausted, indeterminate, internal, invalid, not_found, retryable, unsupported,
 };
 use crate::remember::{Claim, Outcome, Remembered, RememberedTable};
+use crate::slots::{Slot, Slots};
 use crate::transfer::{
     Download, DownloadSpan, Upload, UploadEnd, UploadLedger, UploadLookup, UploadStep, failed,
 };
 use crate::transport::{Transport, receive_exact};
 
-/// A bounded count of things in use.
-#[derive(Debug)]
-struct Slots {
-    used: AtomicUsize,
-    max: usize,
-}
-
-impl Slots {
-    fn new(max: usize) -> Arc<Slots> {
-        Arc::new(Slots {
-            used: AtomicUsize::new(0),
-            max,
-        })
-    }
-
-    fn take(self: &Arc<Slots>) -> Option<Slot> {
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                (used < self.max).then_some(used + 1)
-            })
-            .ok()
-            .map(|_| Slot(Arc::clone(self)))
-    }
-}
-
-/// One slot of a bound, given back when dropped.
-#[derive(Debug)]
-struct Slot(Arc<Slots>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::AcqRel);
-    }
-}
+/// The executions whose ended input a connection was told of, at most: past them it may hear of
+/// one again.
+const TOLD_MOST: usize = 1024;
 
 /// A connection's admission, held while it is served.
 #[derive(Debug)]
@@ -134,6 +105,8 @@ struct Connection {
     downloads: Mutex<HashMap<u64, Arc<Download>>>,
     request_ids: Mutex<HashSet<u64>>,
     activity: Activity,
+    /// The peer ended its side: it sends no byte and grants none.
+    peer_ended: AtomicBool,
 }
 
 impl Connection {
@@ -146,6 +119,41 @@ impl Connection {
         let mut attached = self.attached.lock();
         attached.retain(|weak| weak.strong_count() > 0);
         attached.push(Arc::downgrade(process));
+    }
+
+    /// Holds an upload that this connection attached to. One that was closed meanwhile lets go of
+    /// it: whoever takes it over finds it.
+    fn hold_upload(&self, upload: &Arc<Upload>) {
+        let mut uploads = self.uploads.lock();
+        uploads.insert(upload.transfer_id, Arc::clone(upload));
+        if self.outbox.is_closed() {
+            uploads.remove(&upload.transfer_id);
+            drop(uploads);
+            upload.detach(self.id);
+        }
+    }
+
+    /// Holds a download of this connection, as [`Connection::hold_upload`] does an upload.
+    fn hold_download(&self, download: &Arc<Download>) {
+        let mut downloads = self.downloads.lock();
+        downloads.insert(download.transfer_id, Arc::clone(download));
+        if self.outbox.is_closed() {
+            download.close();
+        } else if self.peer_ended.load(Ordering::Acquire) {
+            download.grant(u64::MAX);
+        }
+    }
+
+    /// The peer ended its side and can grant no more: what it asked for is sent whole.
+    fn grant_everything(&self) {
+        self.peer_ended.store(true, Ordering::Release);
+        for download in self.downloads.lock().values() {
+            download.grant(u64::MAX);
+        }
+        let attached = self.attached.lock();
+        for process in attached.iter().filter_map(Weak::upgrade) {
+            process.grant_all_output(self.id);
+        }
     }
 
     /// Ends the connection: nothing more is written, its executions let go of it, its downloads
@@ -183,7 +191,7 @@ struct Shared<P> {
     connection_slots: Arc<Slots>,
     management_slots: Arc<Slots>,
     forward_slots: Arc<Slots>,
-    open_transfers: AtomicUsize,
+    transfer_slots: Arc<Slots>,
     next_connection: AtomicU64,
     next_transfer: AtomicU64,
     keepalive_frame: Vec<u8>,
@@ -214,12 +222,17 @@ impl<P> std::fmt::Debug for Agent<P> {
 enum Then {
     /// The execution's output, from the attachment's offsets.
     Attach(Arc<Process>, u64),
+    /// The execution's exit alone.
+    Exit(Arc<Process>, ExitWatch),
+    /// What becomes of an upload whose answer said this credit.
+    Upload(Arc<Upload>, u64),
     /// A download's bytes.
     Download {
         download: Arc<Download>,
         source: Box<dyn DownloadSource>,
         span: DownloadSpan,
         digest: bool,
+        place: Slot,
     },
 }
 
@@ -313,7 +326,7 @@ impl<P: Platform> Agent<P> {
                 connection_slots: Slots::new(bounds.connections),
                 management_slots: Slots::new(bounds.management_connections),
                 forward_slots: Slots::new(bounds.forwards),
-                open_transfers: AtomicUsize::new(0),
+                transfer_slots: Slots::new(bounds.open_transfers),
                 next_connection: AtomicU64::new(1),
                 next_transfer: AtomicU64::new(1),
                 keepalive_frame,
@@ -394,7 +407,11 @@ impl<P: Platform> Agent<P> {
         let bounds = shared.bounds;
         let accepted = Instant::now();
         let id = shared.next_connection.fetch_add(1, Ordering::AcqRel);
-        let outbox = Outbox::new(bounds.control_frames, bounds.output_chunks);
+        let outbox = Outbox::new(
+            bounds.control_frames,
+            bounds.output_chunks,
+            bounds.output_bytes,
+        );
         let connection = Arc::new(Connection {
             id,
             port,
@@ -405,6 +422,7 @@ impl<P: Platform> Agent<P> {
             downloads: Mutex::new(HashMap::new()),
             request_ids: Mutex::new(HashSet::new()),
             activity: Activity::default(),
+            peer_ended: AtomicBool::new(false),
         });
         shared
             .connections
@@ -434,18 +452,20 @@ impl<P: Platform> Agent<P> {
             shared.connections.lock().remove(&id);
             return;
         };
-        let _ = transport.set_read_deadline(Some(bounds.io_timeout));
+        let _ = transport.set_read_deadline(Some(bounds.hello_timeout));
         let mut reader = Reader {
             shared: Arc::clone(shared),
             connection: Arc::clone(&connection),
             keepalive,
             hello: false,
+            told: HashSet::new(),
             accepted,
             accepted_uptime_us,
         };
         match reader.read() {
             Ending::Clean => {
                 // A peer that ended only its side still hears its answers and its output.
+                connection.grant_everything();
                 connection.activity.wait_idle(&outbox);
                 outbox.finish();
             }
@@ -466,6 +486,8 @@ struct Reader<P> {
     connection: Arc<Connection>,
     keepalive: Arc<AtomicBool>,
     hello: bool,
+    /// The executions whose input ended, as this connection heard.
+    told: HashSet<u64>,
     accepted: Instant,
     accepted_uptime_us: u64,
 }
@@ -523,7 +545,8 @@ impl<P: Platform> Reader<P> {
 
     fn send(&self, frame: &GuestFrame) -> Flow {
         let frame = frames::control(frame).ok_or(())?;
-        self.connection.outbox.control(frame).map_err(drop)
+        let patience = self.shared.bounds.answer_timeout;
+        (self.connection.outbox.control(frame, patience)).map_err(drop)
     }
 
     fn handle(&mut self, message: HostMessage) -> Flow {
@@ -550,18 +573,6 @@ impl<P: Platform> Reader<P> {
             HostMessage::Refused { request_id, error } => {
                 self.send(&frames::error(Some(request_id), error))
             }
-            HostMessage::Control(HostFrame::ExecutionInput(input)) => {
-                let data = match input.data.as_deref().map(decode_base64).transpose() {
-                    Ok(data) => data.unwrap_or_default(),
-                    Err(error) => return self.send(&frames::error(None, error)),
-                };
-                self.execution_input(
-                    input.execution_id,
-                    input.offset.unwrap_or(0),
-                    data,
-                    input.eof.unwrap_or(false),
-                )
-            }
             HostMessage::ExecutionInput {
                 execution_id,
                 offset,
@@ -569,10 +580,18 @@ impl<P: Platform> Reader<P> {
                 eof,
             } => self.execution_input(execution_id, offset, data, eof),
             HostMessage::Control(HostFrame::KillExecution(kill)) => self.kill(kill),
+            HostMessage::Control(HostFrame::EndTransfer(end)) => {
+                self.end_transfer(end.transfer_id);
+                Ok(())
+            }
             HostMessage::SessionInput { request_id } => self.send(&frames::error(
                 Some(request_id),
                 unsupported("a Windows guest has no sessions"),
             )),
+            HostMessage::OutputCredit(credit) => {
+                self.output_credit(credit);
+                Ok(())
+            }
             HostMessage::FileInput(input) => self.file_input(input),
             HostMessage::FileCredit(credit) => self.file_credit(credit),
         }
@@ -658,6 +677,8 @@ impl<P: Platform> Reader<P> {
         self.send(&ready)?;
         self.hello = true;
         self.keepalive.store(true, Ordering::Release);
+        let transport = &self.connection.transport;
+        let _ = transport.set_read_deadline(Some(self.shared.bounds.io_timeout));
         Ok(())
     }
 
@@ -690,11 +711,21 @@ impl<P: Platform> Reader<P> {
         if let Err(error) = admitted {
             return self.send(&frames::error(Some(request_id), error));
         }
-        if !self.connection.request_ids.lock().insert(request_id) {
-            return self.send(&frames::error(
-                Some(request_id),
-                conflict(format!("request {request_id} is already in flight")),
-            ));
+        let refused = {
+            let mut waiting = self.connection.request_ids.lock();
+            if waiting.len() >= self.shared.bounds.jobs {
+                // Their answers wait for a peer that does not read them.
+                Some(exhausted("the connection's requests are full"))
+            } else if waiting.insert(request_id) {
+                None
+            } else {
+                Some(conflict(format!(
+                    "request {request_id} is already in flight"
+                )))
+            }
+        };
+        if let Some(refused) = refused {
+            return self.send(&frames::error(Some(request_id), refused));
         }
         let Some(slot) = self.shared.jobs.take() else {
             self.connection.request_ids.lock().remove(&request_id);
@@ -722,18 +753,41 @@ impl<P: Platform> Reader<P> {
 
     fn execution_input(&mut self, execution_id: u64, offset: u64, data: Bytes, eof: bool) -> Flow {
         let process = self.shared.processes.lock().get(execution_id);
-        let Some(process) = process else {
-            return self.send(&frames::error(
-                None,
-                not_found(format!("no execution {execution_id}")),
-            ));
+        let offered = process.map(|process| process.offer_input(offset, data, eof));
+        let (accepted, ended) = match offered {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(refused)) => (refused.accepted, refused.ended),
+            None => (0, true),
         };
-        match process.offer_input(offset, data, eof) {
-            Ok(()) => Ok(()),
-            Err(refused) => self.send(&GuestFrame::InputRefused(InputRefusedFrame {
-                execution_id,
-                accepted: refused.accepted,
-            })),
+        if ended {
+            // Once, whatever the peer had sent before it heard.
+            if self.told.len() >= TOLD_MOST {
+                self.told.clear();
+            }
+            if !self.told.insert(execution_id) {
+                return Ok(());
+            }
+        }
+        self.send(&GuestFrame::InputRefused(InputRefusedFrame {
+            execution_id,
+            accepted,
+            ended: ended.then_some(true),
+        }))
+    }
+
+    /// The peer takes a stream of an execution that it attached to as far as the credit says.
+    fn output_credit(&self, credit: OutputCredit) {
+        let Some(Credited::ExecutionId(execution_id)) = credit.process else {
+            return;
+        };
+        let stream = match pb::OutputStream::try_from(credit.stream) {
+            Ok(pb::OutputStream::Stdout) => OutputStream::Stdout,
+            Ok(pb::OutputStream::Stderr) => OutputStream::Stderr,
+            _ => return,
+        };
+        let process = self.shared.processes.lock().get(execution_id);
+        if let Some(process) = process {
+            process.grant_output(self.connection.id, stream, credit.up_to);
         }
     }
 
@@ -746,23 +800,22 @@ impl<P: Platform> Reader<P> {
                 unsupported("a Windows guest ends an execution at once: a kill has no grace"),
             ));
         }
+        // One that is gone needs no kill, and its exit was told.
         let process = self.shared.processes.lock().get(kill.execution_id);
-        match process {
-            Some(process) => {
-                process.kill();
-                Ok(())
-            }
-            None => self.send(&frames::error(
-                None,
-                not_found(format!("no execution {}", kill.execution_id)),
-            )),
+        if let Some(process) = process {
+            process.kill();
         }
+        Ok(())
     }
 
     fn file_input(&mut self, input: FileInput) -> Flow {
         let connection = &self.connection;
         let upload = connection.uploads.lock().get(&input.transfer_id).cloned();
         let Some(upload) = upload else {
+            // Of one that ended or went to another connection this one heard.
+            if input.transfer_id < self.shared.next_transfer.load(Ordering::Acquire) {
+                return Ok(());
+            }
             return self.send(&failed(
                 input.transfer_id,
                 not_found(format!(
@@ -773,15 +826,12 @@ impl<P: Platform> Reader<P> {
         };
         if !upload.attached_to(connection.id) {
             connection.uploads.lock().remove(&input.transfer_id);
-            return self.send(&failed(
-                input.transfer_id,
-                conflict("another connection took the upload over"),
-            ));
+            return Ok(());
         }
         match upload.receive(input.offset, input.data, input.eof) {
             UploadStep::Queued => Ok(()),
             UploadStep::StartWriter => {
-                start_writer(Arc::clone(&self.shared), upload);
+                start_writer(Arc::clone(&self.shared), upload, connection.guard());
                 Ok(())
             }
             UploadStep::Broken(error) => {
@@ -799,42 +849,51 @@ impl<P: Platform> Reader<P> {
         }
         Ok(())
     }
-}
 
-fn decode_base64(text: &str) -> Result<Bytes, AgentError> {
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .map(Bytes::from)
-        .map_err(|_| invalid("the bytes are not standard base64"))
+    /// The peer gives a transfer of this connection up.
+    fn end_transfer(&self, transfer_id: u64) {
+        let connection = &self.connection;
+        let upload = connection.uploads.lock().remove(&transfer_id);
+        if let Some(upload) = upload.filter(|upload| upload.attached_to(connection.id)) {
+            forget_upload(&self.shared, &upload);
+            upload.end();
+        }
+        if let Some(download) = connection.downloads.lock().remove(&transfer_id) {
+            download.close();
+        }
+    }
 }
 
 /// Forgets an upload that ended without a result.
 fn forget_upload<P>(shared: &Shared<P>, upload: &Arc<Upload>) {
-    if shared.uploads.lock().remove(upload) {
-        shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
-    }
+    shared.uploads.lock().remove(upload);
 }
 
-/// Starts an upload's writer, which writes its queued bytes and records how it ended.
-fn start_writer<P: Platform>(shared: Arc<Shared<P>>, upload: Arc<Upload>) {
+/// Starts an upload's writer, which writes its queued bytes, records how it ended and tells it:
+/// in this order, so that an open of its key after its end finds the result. Its connection stays
+/// for it while the peer ended only its side.
+fn start_writer<P: Platform>(shared: Arc<Shared<P>>, upload: Arc<Upload>, activity: ActivityGuard) {
     let stack = shared.bounds.thread_stack;
     let work = {
         let upload = Arc::clone(&upload);
         let shared = Arc::clone(&shared);
-        move || match upload.write() {
-            // Whoever ended it has forgotten it.
-            UploadEnd::Idle | UploadEnd::Ended => {}
-            UploadEnd::Done(result) => {
-                if shared.uploads.lock().complete(&upload, result) {
-                    shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
+        move || {
+            match upload.write() {
+                // Whoever ended it has forgotten it.
+                UploadEnd::Idle | UploadEnd::Ended => {}
+                UploadEnd::Done(result) => {
+                    shared.uploads.lock().complete(&upload, result);
                 }
+                UploadEnd::Failed(_) => forget_upload(&shared, &upload),
             }
-            UploadEnd::Failed(_) => forget_upload(&shared, &upload),
+            upload.tell();
+            drop(activity);
         }
     };
     if spawn_thread("agentrun-upload", stack, work).is_err() {
-        upload.end();
+        upload.refuse(exhausted("cannot start the upload's writer"));
         forget_upload(&shared, &upload);
+        upload.tell();
     }
 }
 
@@ -844,36 +903,51 @@ fn run_job<P: Platform>(mut job: Job<P>) {
     } else {
         handle(&job).map_err(|failure| failure.error)
     };
-    let outbox = Arc::clone(&job.connection.outbox);
-    let then = match outcome {
-        Ok(handled) => {
-            let frame = frames::control(&frames::response(job.request_id, handled.answer));
-            match frame.map(|frame| outbox.data(frame)) {
-                Some(Ok(())) => handled.then,
-                _ => None,
-            }
-        }
-        Err(error) => {
-            if let Some(frame) = frames::control(&frames::error(Some(job.request_id), error)) {
-                let _ = outbox.data(frame);
-            }
-            None
-        }
-    };
-    // The request is answered: its job slot and ID are free while its output follows.
+    // The work is done: a peer that does not read its answer holds no place of the others.
     drop(job.slot.take());
-    job.connection.request_ids.lock().remove(&job.request_id);
+    let connection = Arc::clone(&job.connection);
+    let outbox = Arc::clone(&connection.outbox);
+    let (frame, then) = match outcome {
+        Ok(handled) => (
+            frames::response(job.request_id, handled.answer),
+            handled.then,
+        ),
+        Err(error) => (frames::error(Some(job.request_id), error), None),
+    };
+    let answered = frames::control(&frame).is_some_and(|frame| outbox.data(frame).is_ok());
+    // Its ID is free while its output follows.
+    connection.request_ids.lock().remove(&job.request_id);
     match then {
         None => {}
         Some(Then::Attach(process, generation)) => {
-            job.connection.track(&process);
-            process.forward(generation, job.shared.bounds.output_read_bytes);
+            if answered {
+                connection.track(&process);
+                if connection.peer_ended.load(Ordering::Acquire) {
+                    process.grant_all_output(connection.id);
+                }
+                process.forward(generation, &outbox, job.shared.bounds.output_read_bytes);
+            } else {
+                process.detach(connection.id);
+            }
+        }
+        Some(Then::Exit(process, watch)) => {
+            if answered {
+                connection.track(&process);
+                watch.follow(&outbox);
+            }
+        }
+        // Without the answer its connection is gone, and it waits for another.
+        Some(Then::Upload(upload, credit)) => {
+            if answered {
+                upload.announce(connection.id, credit);
+            }
         }
         Some(Then::Download {
             download,
             mut source,
             span,
             digest,
+            place,
         }) => {
             download.send(
                 &mut *source,
@@ -882,11 +956,10 @@ fn run_job<P: Platform>(mut job: Job<P>) {
                 &outbox,
                 job.shared.bounds.download_chunk,
             );
-            job.connection
-                .downloads
-                .lock()
-                .remove(&download.transfer_id);
-            job.shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
+            let mut downloads = connection.downloads.lock();
+            downloads.remove(&download.transfer_id);
+            drop(downloads);
+            drop(place);
         }
     }
 }
@@ -928,14 +1001,14 @@ fn remembered<P: Platform>(job: &Job<P>) -> Result<Handled, AgentError> {
             })
         }
         Claim::Wait(heard) => match heard.recv() {
-            Ok(Outcome::Answer(remembered)) => Ok(replay(job, remembered)),
+            Ok(Outcome::Answer(remembered)) => replay(job, remembered),
             Ok(Outcome::Unchanged(error)) => Err(error),
             Ok(Outcome::Indeterminate) => Err(indeterminate(
                 "the outcome of the request under this key cannot be known",
             )),
             Err(_) => Err(internal("the request under this key stopped")),
         },
-        Claim::Answer(remembered) => Ok(replay(job, remembered)),
+        Claim::Answer(remembered) => replay(job, remembered),
         Claim::Conflict => Err(conflict("the key holds a different request")),
         Claim::Indeterminate => Err(indeterminate(
             "the outcome of the request under this key cannot be known",
@@ -944,19 +1017,39 @@ fn remembered<P: Platform>(job: &Job<P>) -> Result<Handled, AgentError> {
     }
 }
 
-/// Answers a remembered outcome; a remembered start attaches this connection from the first
-/// byte, and one whose execution was forgotten since is answered alone.
-fn replay<P: Platform>(job: &Job<P>, remembered: Remembered) -> Handled {
-    let then = remembered.started.and_then(|id| {
-        let process = job.shared.processes.lock().get(id)?;
-        let attached = process.attach(job.connection.id, Arc::clone(&job.connection.outbox), &[]);
-        Some(Then::Attach(process, attached.generation))
-    });
-    Handled {
-        answer: remembered.answer,
-        then,
-        started: remembered.started,
+/// Answers a remembered outcome. A remembered start attaches this connection from the first byte
+/// kept; one whose execution was forgotten since has nothing to follow, and says so.
+fn replay<P: Platform>(job: &Job<P>, remembered: Remembered) -> Result<Handled, AgentError> {
+    let mut answer = remembered.answer;
+    let Some(id) = remembered.started else {
+        return Ok(Handled::answer(answer));
+    };
+    let process = (job.shared.processes.lock().get(id))
+        .ok_or_else(|| not_found("the process that this request started is forgotten"))?;
+    let window = match &job.request {
+        AgentRequest::Execute(request) => request.output_window,
+        _ => None,
+    };
+    let attached = attached(job, &process, &[], window);
+    if let AgentResponse::ExecAccepted(accepted) = &mut answer {
+        accepted.input_credit = Some(attached.input_credit);
     }
+    Ok(Handled {
+        answer,
+        then: Some(Then::Attach(process, attached.generation)),
+        started: Some(id),
+    })
+}
+
+/// Attaches the job's connection to `process`.
+fn attached<P>(
+    job: &Job<P>,
+    process: &Process,
+    offsets: &[StreamOffset],
+    window: Option<u64>,
+) -> Attached {
+    let outbox = Arc::clone(&job.connection.outbox);
+    process.attach(job.connection.id, outbox, Wanted { offsets, window })
 }
 
 fn handle<P: Platform>(job: &Job<P>) -> Result<Handled, Failure> {
@@ -1049,7 +1142,6 @@ fn resume<P: Platform>(job: &Job<P>, request: &ServiceResume) -> Result<Handled,
                 let open = shared.uploads.lock().clear();
                 for upload in &open {
                     upload.end();
-                    shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
                 }
                 if shared.platform.has_desktop() {
                     shared.platform.revoke_desktop(&request.sandbox_id)?;
@@ -1088,24 +1180,16 @@ fn retire_captured<P>(shared: &Shared<P>, keep: u64) {
 
 fn execute<P: Platform>(job: &Job<P>, request: &ExecRequest) -> Result<Handled, Failure> {
     let shared = &job.shared;
-    let connection = &job.connection;
     let reserved = shared.processes.lock().reserve(request.name.as_deref());
     let reservation = match reserved {
         Ok(reservation) => reservation,
+        // Its client keeps it: whoever wants its output attaches.
         Err(Reserve::NameRunning(running)) => {
-            let process = shared.processes.lock().get(running);
-            let then = process.map(|process| {
-                let attached = process.attach(connection.id, Arc::clone(&connection.outbox), &[]);
-                Then::Attach(process, attached.generation)
-            });
-            return Ok(Handled {
-                answer: AgentResponse::ExecAccepted(ExecAccepted {
-                    started: false,
-                    execution_id: running,
-                }),
-                then,
-                started: Some(running),
-            });
+            return Ok(Handled::answer(AgentResponse::ExecAccepted(ExecAccepted {
+                started: false,
+                execution_id: running,
+                input_credit: None,
+            })));
         }
         Err(Reserve::Exhausted) => {
             return Err(exhausted("executions running are at their bound").into());
@@ -1148,11 +1232,12 @@ fn execute<P: Platform>(job: &Job<P>, request: &ExecRequest) -> Result<Handled, 
             indeterminate: true,
         });
     }
-    let attached = process.attach(connection.id, Arc::clone(&connection.outbox), &[]);
+    let attached = attached(job, &process, &[], request.output_window);
     Ok(Handled {
         answer: AgentResponse::ExecAccepted(ExecAccepted {
             started: true,
             execution_id: id,
+            input_credit: Some(attached.input_credit),
         }),
         then: Some(Then::Attach(process, attached.generation)),
         started: Some(id),
@@ -1204,12 +1289,26 @@ fn attach<P: Platform>(job: &Job<P>, request: &AttachRequest) -> Result<Handled,
         .lock()
         .get(request.id)
         .ok_or_else(|| not_found(format!("no execution {}", request.id)))?;
-    let connection = &job.connection;
-    let attached = process.attach(
-        connection.id,
-        Arc::clone(&connection.outbox),
-        request.output.as_deref().unwrap_or_default(),
-    );
+    if request.exit_only == Some(true) {
+        let watch = process
+            .watch(job.shared.bounds.exit_watches)
+            .ok_or_else(|| exhausted("the execution's exit is waited for at its bound"))?;
+        let (input_offset, exit_code) = process.standing();
+        return Ok(Handled {
+            answer: AgentResponse::Attached(AttachResponse {
+                kind: request.kind,
+                id: request.id,
+                output: Vec::new(),
+                input_offset,
+                exit_code,
+                input_credit: None,
+            }),
+            then: Some(Then::Exit(process, watch)),
+            started: None,
+        });
+    }
+    let held = request.output.as_deref().unwrap_or_default();
+    let attached = attached(job, &process, held, request.output_window);
     Ok(Handled {
         answer: AgentResponse::Attached(AttachResponse {
             kind: request.kind,
@@ -1217,31 +1316,27 @@ fn attach<P: Platform>(job: &Job<P>, request: &AttachRequest) -> Result<Handled,
             output: attached.output,
             input_offset: attached.input_offset,
             exit_code: attached.exit_code,
+            input_credit: Some(attached.input_credit),
         }),
         then: Some(Then::Attach(process, attached.generation)),
         started: None,
     })
 }
 
-/// Makes room for one more transfer: at the bound, the upload without a connection longest is
-/// forgotten.
-fn room_for_transfer<P>(shared: &Shared<P>) -> Result<(), AgentError> {
-    if shared.open_transfers.load(Ordering::Acquire) < shared.bounds.open_transfers {
-        return Ok(());
+/// A place for one more transfer: at the bound, that of the upload without a connection longest.
+fn place_for_transfer<P>(shared: &Shared<P>) -> Result<Slot, AgentError> {
+    if let Some(place) = shared.transfer_slots.take() {
+        return Ok(place);
     }
     let reclaimed = {
         let mut ledger = shared.uploads.lock();
         let oldest = ledger.longest_detached();
         oldest.filter(|upload| ledger.remove(upload))
     };
-    match reclaimed {
-        Some(upload) => {
-            upload.end();
-            shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
-            Ok(())
-        }
-        None => Err(exhausted("open transfers are full")),
+    if let Some(upload) = reclaimed {
+        upload.end();
     }
+    (shared.transfer_slots.take()).ok_or_else(|| exhausted("open transfers are full"))
 }
 
 fn open_transfer<P: Platform>(
@@ -1256,7 +1351,7 @@ fn open_transfer<P: Platform>(
             if let Some(handled) = take_over_upload(job) {
                 return Ok(handled);
             }
-            room_for_transfer(shared)?;
+            let place = place_for_transfer(shared)?;
             let transfer_id = shared.next_transfer.fetch_add(1, Ordering::AcqRel);
             let sink = shared.platform.open_upload(&UploadOpen {
                 path: request.path.clone(),
@@ -1280,22 +1375,14 @@ fn open_transfer<P: Platform>(
                     return take_over_upload(job)
                         .ok_or_else(|| conflict("the upload under this key changed"));
                 }
-                ledger.insert(Arc::clone(&upload));
+                // Attached before another can find it: it never waits for a connection in vain.
+                let opened = attach_upload(connection, &upload);
+                ledger.insert(upload, place);
+                Ok(opened)
             }
-            shared.open_transfers.fetch_add(1, Ordering::AcqRel);
-            let (offset, credit) = upload.attach(connection.id, Arc::clone(&connection.outbox));
-            connection
-                .uploads
-                .lock()
-                .insert(transfer_id, Arc::clone(&upload));
-            Ok(Handled::answer(AgentResponse::UploadOpened(UploadOpened {
-                transfer_id,
-                offset,
-                credit,
-            })))
         }
         TransferDirection::Download(download) => {
-            room_for_transfer(shared)?;
+            let place = place_for_transfer(shared)?;
             let (source, size) = shared.platform.open_download(&request.path)?;
             let offset = download.offset.unwrap_or(0);
             let span = DownloadSpan::of(offset, download.length, size)?;
@@ -1304,11 +1391,7 @@ fn open_transfer<P: Platform>(
                 transfer_id,
                 offset.saturating_add(download.window),
             ));
-            shared.open_transfers.fetch_add(1, Ordering::AcqRel);
-            connection
-                .downloads
-                .lock()
-                .insert(transfer_id, Arc::clone(&opened));
+            connection.hold_download(&opened);
             Ok(Handled {
                 answer: AgentResponse::DownloadOpened(DownloadOpened {
                     transfer_id,
@@ -1320,6 +1403,7 @@ fn open_transfer<P: Platform>(
                     source,
                     span,
                     digest,
+                    place,
                 }),
                 started: None,
             })
@@ -1337,17 +1421,21 @@ fn take_over_upload<P>(job: &Job<P>) -> Option<Handled> {
         UploadLookup::Ended(result) => {
             Some(Handled::answer(AgentResponse::UploadCompleted(result)))
         }
-        UploadLookup::Open(upload) => {
-            let (offset, credit) = upload.attach(connection.id, Arc::clone(&connection.outbox));
-            connection
-                .uploads
-                .lock()
-                .insert(upload.transfer_id, Arc::clone(&upload));
-            Some(Handled::answer(AgentResponse::UploadOpened(UploadOpened {
-                transfer_id: upload.transfer_id,
-                offset,
-                credit,
-            })))
-        }
+        UploadLookup::Open(upload) => Some(attach_upload(connection, &upload)),
+    }
+}
+
+/// Attaches `upload` to `connection`, and answers where it stands.
+fn attach_upload(connection: &Connection, upload: &Arc<Upload>) -> Handled {
+    let (offset, credit) = upload.attach(connection.id, Arc::clone(&connection.outbox));
+    connection.hold_upload(upload);
+    Handled {
+        answer: AgentResponse::UploadOpened(UploadOpened {
+            transfer_id: upload.transfer_id,
+            offset,
+            credit,
+        }),
+        then: Some(Then::Upload(Arc::clone(upload), credit)),
+        started: None,
     }
 }

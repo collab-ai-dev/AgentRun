@@ -188,6 +188,7 @@ impl Programs {
                                         response: AgentResponse::ExecAccepted(ExecAccepted {
                                             started: true,
                                             execution_id: 1,
+                                            input_credit: Some(1 << 20),
                                         }),
                                     })
                                 }

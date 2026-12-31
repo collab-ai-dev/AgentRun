@@ -132,3 +132,9 @@ fn only_the_end_of_one_connection_is_accepted_past() {
         assert_eq!(accept_disposition(code), Disposition::Fatal, "{code}");
     }
 }
+
+#[test]
+fn an_accept_that_keeps_failing_is_tried_ever_less_often() {
+    let pauses = [1, 2, 3, 7, 8, 9, u32::MAX].map(|failures| accept_pause(failures).as_millis());
+    assert_eq!(pauses, [10, 20, 40, 640, 1000, 1000, 1000]);
+}

@@ -29,14 +29,14 @@ use agentrun_node_store::{NodeState, OperationEntry, OperationPhase, SandboxEntr
 use agentrun_vmm_driver::Driver;
 use parking_lot::Mutex;
 
-use crate::engine::{Access, Core, Engine, GateState, LiveVm, advance};
-use crate::entry::resume::{commit_restored, settle_failed_restore};
+use crate::engine::{Access, AttemptGuard, Core, Engine, GateState, LiveVm, Patience, advance};
+use crate::entry::resume::{commit_restored, enter_own, settle_failed_restore};
 use crate::entry::resume_mounts::{self, Resumed};
 use crate::error::{EngineError, Result};
 use crate::recovery::{Deferred, InventoryReport};
 use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
 use crate::service_guest::BindFor;
-use crate::subsystems::{CancelFlag, GuestError};
+use crate::subsystems::GuestError;
 
 /// The interrupted operations finished at once: each reads or writes a guest's memory.
 const PARALLEL: usize = 4;
@@ -132,6 +132,10 @@ impl<D: Driver + 'static> Engine<D> {
         let (ready, done) = (Mutex::new(ready), Mutex::new(report));
         let run = || {
             loop {
+                // The rest stands as inventory left it, for the next start of the process.
+                if core.recovery_stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 let next = ready.lock().pop_front();
                 let Some(work) = next else {
                     return;
@@ -211,6 +215,8 @@ impl<D: Driver + 'static> Engine<D> {
                 core.gate.settled(&sandbox, GateState::Unfinished);
                 return false;
             }
+            // A kill, and the end of the process, end the restore before they wait for the lock.
+            let attempt = enter_own(core, work.row());
             // What the interrupted process left: its servers hold ports it alone knew, and a
             // server that ended meanwhile has none.
             if let Err(error) = core.mounts.release_servers(sandbox) {
@@ -218,12 +224,14 @@ impl<D: Driver + 'static> Engine<D> {
             }
             let outcome = match work {
                 Unfinished::Owed(_) => Ok(()),
-                Unfinished::Adopted { row, operation } => self.finish_adopted(&row, &operation),
+                Unfinished::Adopted { row, operation } => {
+                    self.finish_adopted(&row, &operation, &attempt)
+                }
                 Unfinished::Again {
                     row,
                     operation,
                     directory,
-                } => self.restore_again(&row, &operation, &directory),
+                } => self.restore_again(&row, &operation, &directory, &attempt),
             };
             if let Err(error) = outcome {
                 tracing::warn!(%sandbox, %error, "an interrupted resume was not finished");
@@ -245,7 +253,12 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Gives an adopted guest its mounts and commits its run; one that cannot have them is
     /// quarantined with the reason.
-    fn finish_adopted(&self, row: &Arc<SandboxEntry>, operation: &OperationEntry) -> Result<()> {
+    fn finish_adopted(
+        &self,
+        row: &Arc<SandboxEntry>,
+        operation: &OperationEntry,
+        attempt: &AttemptGuard,
+    ) -> Result<()> {
         let core = &self.core;
         let sandbox = row.sandbox_id;
         let restoring = advance(&operation.to_draft(), OperationPhase::Restoring);
@@ -255,12 +268,17 @@ impl<D: Driver + 'static> Engine<D> {
             let failure = RestoreFailure::InDoubt { vm: None, error };
             return Err(settle_failed_restore(core, row, &restoring, failure)?);
         };
-        if let Some(error) = self.never_bound(row, execution, &live) {
+        if let Some(error) = self.never_bound(row, execution, &live, attempt) {
             let failure = end_after_failure(core, operation.operation_id, live, error);
             return Err(settle_failed_restore(core, row, &restoring, failure)?);
         }
-        match self.set_up_adopted(row, operation, execution, &live) {
-            Ok(()) => commit_restored(core, row, &restoring, execution, live).map(|_| ()),
+        match self.set_up_adopted(row, operation, execution, &live, attempt) {
+            Ok(()) => commit_restored(core, row, &restoring, execution, live, attempt).map(|_| ()),
+            // Its guest runs on, and the next start of the process adopts it as this one did.
+            Err(error) if core.attempts.is_closed() => {
+                core.file(sandbox, live);
+                Err(error)
+            }
             Err(error) => {
                 let failure = RestoreFailure::InDoubt {
                     vm: Some(live),
@@ -279,6 +297,7 @@ impl<D: Driver + 'static> Engine<D> {
         row: &SandboxEntry,
         execution: ExecutionId,
         live: &LiveVm<D::Vm>,
+        attempt: &AttemptGuard,
     ) -> Option<EngineError> {
         let core = &self.core;
         let sandbox = row.sandbox_id;
@@ -290,7 +309,7 @@ impl<D: Driver + 'static> Engine<D> {
             live.backend_id,
             live.generation,
         );
-        let waiting = CancelFlag::new().or_exit(core.driver.when_ended(&live.vm));
+        let waiting = (attempt.cancel_flag()).or_exit(core.driver.when_ended(&live.vm));
         let until = Instant::now() + core.settings.after_restore_bound;
         match core.bind_service(description.spec(), &target, BindFor::Adopt, until, &waiting) {
             Err(error @ GuestError::Disqualified { .. }) => {
@@ -306,6 +325,7 @@ impl<D: Driver + 'static> Engine<D> {
         operation: &OperationEntry,
         execution: ExecutionId,
         live: &LiveVm<D::Vm>,
+        start: &AttemptGuard,
     ) -> Result<()> {
         let core = &self.core;
         let sandbox: SandboxId = row.sandbox_id;
@@ -336,11 +356,17 @@ impl<D: Driver + 'static> Engine<D> {
                 &target,
                 &live.vm,
                 Resumed::Adopted(&key),
-                Instant::now() + core.settings.after_restore_bound,
+                Patience {
+                    until: Instant::now()
+                        + core.settings.after_restore_bound
+                        + crate::settings::HOOK_ANSWER_MARGIN,
+                    cancel: start.cancel_flag(),
+                },
             ) {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
+            start.patience().check(sandbox)?;
             if attempt >= TRIES || !error.is_retryable() {
                 return Err(error);
             }

@@ -40,8 +40,10 @@ it holds no thread, so a burst of one kind never takes the threads another needs
 
 - The starts lane is the one bound on the guests the node starts at once. A restore also takes a
 place in the **restore gate**, which bounds the restores the node holds, running or waiting for a
-place of the lane. The gate refuses rather than waits (`max_concurrent_restores`). A fork child's
-materialize waits for a place in the gate, because no other node can take it. A placement worker
+place of the lane. The gate refuses rather than waits (`max_concurrent_restores`). A call takes its place in the gate first, then one of the
+lane, then a thread; a placed restore takes it when the node accepts it. A fork child's
+materialize waits for a place in the gate, because no other node can take it, and holds neither a lane place nor a thread
+meanwhile. A placement worker
 takes a place of the lane before it runs the create it took from its queue. A call keeps its gate
 place and its lane place until it returns, even where its caller stops waiting. A startup build
 starts its guest on a thread of its own, outside the lane: the control plane bounds builds.
@@ -295,7 +297,8 @@ the log says more. The sweep's age is reported and never judged.
 feed stops, and systemd aborts and restarts the process.
 
 - A stop sends `STOPPING=1`, ends accepting, and gives exchanges in flight `node.stop_drain_secs`
-(10, range 1 to 300) before it ends them. It then writes its metrics to
+(10, range 1 to 300) before it ends them. It cancels every start under way, and each that would begin: none of them waits
+out its guest. A create ends, and a resume or a rollback is left for the next process. It then writes its metrics to
 `<run_dir>/metrics/exit.prom`, keeping the file it replaces as `exit.prom.last`.
 
 ## Admission fence

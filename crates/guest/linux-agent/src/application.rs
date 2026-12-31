@@ -442,9 +442,8 @@ struct State {
     declaration: Option<StartApplicationRequest>,
     generation: u64,
     phase: Option<ApplicationPhase>,
+    /// The epoch and the revision of the environment its last launch took.
     environment: (String, u64),
-    /// The environment the application's launches take.
-    env: BTreeMap<String, String>,
     running: Option<Running>,
     failure: Option<Failure>,
     /// The last replacement.
@@ -502,6 +501,9 @@ impl From<String> for Failure {
     }
 }
 
+/// The environment the agent holds now.
+type Now = Arc<dyn Fn() -> Environment + Send + Sync>;
+
 /// Ends a launch's process group: `true` for SIGKILL, `false` for SIGTERM.
 type Stopper = Arc<dyn Fn(bool) + Send + Sync>;
 
@@ -514,6 +516,8 @@ struct Running {
 /// The template's application.
 pub struct Application<H: AppHost> {
     host: Arc<H>,
+    /// Asked at each launch: what was held at an earlier one may be another run's, or taken back.
+    environment: Now,
     state: Arc<Mutex<State>>,
     gate: Gate,
     /// Serializes starts, replacements and what a supervision does with an end.
@@ -531,10 +535,11 @@ impl<H: AppHost> std::fmt::Debug for Application<H> {
 }
 
 impl<H: AppHost> Application<H> {
-    /// No application yet, over `host`.
-    pub fn new(host: Arc<H>) -> Application<H> {
+    /// No application yet, over `host`, whose launches take what `environment` answers then.
+    pub fn new(host: Arc<H>, environment: Now) -> Application<H> {
         Application {
             host,
+            environment,
             state: Arc::new(Mutex::new(State::default())),
             gate: Arc::new(Mutex::new(None)),
             turn: Arc::default(),
@@ -546,20 +551,21 @@ impl<H: AppHost> Application<H> {
         *self.gate.lock() = Some(gate);
     }
 
-    /// The application as it stands under `environment`.
-    pub fn status(&self, environment: &Environment) -> ApplicationStatus {
+    /// The application as it stands.
+    pub fn status(&self) -> ApplicationStatus {
+        let environment = (self.environment)();
         let state = self.state.lock();
-        status_of(&state, environment)
+        status_of(&state, &environment)
     }
 
     /// Launches the declared application once; the node owns its readiness.
     pub async fn start(
         &self,
         request: StartApplicationRequest,
-        environment: &Environment,
     ) -> Result<ApplicationStatus, AgentError> {
         check_declaration(&request)?;
         let _turn = self.turn.lock().await;
+        let environment = &(self.environment)();
         {
             let state = self.state.lock();
             if let Some(held) = &state.declaration {
@@ -570,10 +576,9 @@ impl<H: AppHost> Application<H> {
             }
         }
         let env = launch_env(&request, environment);
-        let launched = self.host.launch(request.command.clone(), env.clone()).await;
+        let launched = self.host.launch(request.command.clone(), env).await;
         let mut state = self.state.lock();
         state.declaration = Some(request);
-        state.env = env;
         state.generation = 1;
         state.environment = (environment.epoch.clone(), environment.revision);
         match launched {
@@ -597,9 +602,9 @@ impl<H: AppHost> Application<H> {
         &self,
         key: &str,
         request: &RestartApplicationRequest,
-        environment: &Environment,
     ) -> Result<ApplicationStatus, AgentError> {
         let _turn = self.turn.lock().await;
+        let environment = &(self.environment)();
         let (declaration, generation, running, before) = {
             let state = self.state.lock();
             if let Some(last) = &state.last
@@ -659,7 +664,6 @@ impl<H: AppHost> Application<H> {
             state.generation = next;
             state.phase = Some(ApplicationPhase::Starting);
             state.environment = (environment.epoch.clone(), environment.revision);
-            state.env = env.clone();
             // The supervision of the run before ends here: another generation runs.
             state.running = None;
         }
@@ -826,6 +830,7 @@ impl<H: AppHost> Application<H> {
         };
         let state = Arc::clone(&self.state);
         let host = Arc::clone(&self.host);
+        let now = Arc::clone(&self.environment);
         let gate = Arc::clone(&self.gate);
         let turn = Arc::clone(&self.turn);
         let mut signal = Arc::clone(&running.signal);
@@ -892,6 +897,7 @@ impl<H: AppHost> Application<H> {
                     pause = (pause * 2).min(RESTART_MOST);
                     // Held until the new run is the application's: a replacement ends it then.
                     let _turn = turn.lock().await;
+                    let environment = now();
                     let (command, env) = {
                         let held = state.lock();
                         if !held.is_run(generation, id) {
@@ -900,7 +906,8 @@ impl<H: AppHost> Application<H> {
                         let Some(declaration) = &held.declaration else {
                             return;
                         };
-                        (declaration.command.clone(), held.env.clone())
+                        let env = launch_env(declaration, &environment);
+                        (declaration.command.clone(), env)
                     };
                     let launched = host.launch(command, env).await;
                     let mut held = state.lock();
@@ -910,6 +917,7 @@ impl<H: AppHost> Application<H> {
                                 held.phase = Some(ApplicationPhase::Running);
                                 held.failure = None;
                             }
+                            held.environment = (environment.epoch, environment.revision);
                             signal = Arc::from(next.signal);
                             held.running = Some(Running {
                                 id: next.id,
@@ -974,6 +982,7 @@ fn beside(command: &ExecRequest) -> ExecRequest {
         name: None,
         supervision: None,
         oom_score_adj: None,
+        output_window: None,
     }
 }
 

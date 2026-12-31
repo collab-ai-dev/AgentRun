@@ -4,14 +4,48 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use agentrun_identity::{ExecutionId, Run, SandboxId, Tenancy, Uuid};
 use agentrun_node_channel::net::v1 as wire;
+use http::HeaderValue;
 
 pub use wire::{DataPlane, DesktopSystem, Lifecycle, ResumeMode};
 
 use crate::desktop::DesktopPaths;
+use crate::metrics::METRICS;
+
+/// The credential of an SDK daemon, as the header that carries it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SdkCredential(HeaderValue);
+
+impl SdkCredential {
+    /// The credential `text`: 1 to 256 letters, digits, `.`, `_`, `~` and `-`. No request leaves
+    /// without a daemon's credential, so what a header cannot carry is none.
+    pub fn parse(text: &str) -> Option<SdkCredential> {
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte);
+        if !(1..=256).contains(&text.len()) || !text.bytes().all(plain) {
+            return None;
+        }
+        let mut value = HeaderValue::from_str(text).ok()?;
+        value.set_sensitive(true);
+        Some(SdkCredential(value))
+    }
+
+    /// The header's value.
+    pub fn header(&self) -> &HeaderValue {
+        &self.0
+    }
+
+    fn text(&self) -> String {
+        self.0.to_str().unwrap_or_default().to_owned()
+    }
+}
+
+impl std::fmt::Debug for SdkCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SdkCredential(..)")
+    }
+}
 
 /// The SDK daemon's route of a sandbox whose template runs one.
 #[derive(Clone, PartialEq, Eq)]
@@ -21,7 +55,7 @@ pub struct SdkRoute {
     /// Which daemon: one more for each that replaced another.
     pub epoch: u64,
     /// The credential the daemon was initialized with; `None` while the route is closed.
-    pub credential: Option<Arc<str>>,
+    pub credential: Option<SdkCredential>,
 }
 
 impl SdkRoute {
@@ -110,7 +144,7 @@ impl Route {
                     .filter(|port| *port != 0)
                     .ok_or(RouteRefusal::SdkPort)?,
                 epoch: sdk.epoch,
-                credential: sdk.credential.map(Arc::from),
+                credential: sdk.credential.as_deref().and_then(SdkCredential::parse),
             }),
         };
         Ok(Route {
@@ -131,6 +165,38 @@ impl Route {
         })
     }
 
+    /// The route that the control process states with `route`. One that this build cannot read is
+    /// a closed one and not a missing one: the sandbox is on this node, and nobody who looks for
+    /// it elsewhere finds it. None where it does not even name a sandbox.
+    pub fn stated(route: wire::Route) -> Option<Route> {
+        let sandbox_id = SandboxId::parse(&route.sandbox_id).ok();
+        match Route::from_wire(route) {
+            Ok(route) => Some(route),
+            Err(refusal) => {
+                METRICS.routes_unreadable_total.inc();
+                let sandbox = sandbox_id.map(tracing::field::display);
+                tracing::warn!(sandbox, reason = refusal.as_str(), "a route cannot be read");
+                sandbox_id.map(Route::closed)
+            }
+        }
+    }
+
+    /// The route of a sandbox that takes no session.
+    fn closed(sandbox_id: SandboxId) -> Route {
+        Route {
+            sandbox_id,
+            state: Lifecycle::Unspecified,
+            resume_mode: None,
+            auto_resume: None,
+            vsock: None,
+            run: None,
+            sdk: None,
+            data_plane: DataPlane::Held,
+            desktop: None,
+            desktop_system: DesktopSystem::Unspecified,
+        }
+    }
+
     /// The route as the channel spells it.
     pub fn to_wire(&self) -> wire::Route {
         wire::Route {
@@ -146,7 +212,7 @@ impl Route {
             sdk: self.sdk.as_ref().map(|sdk| wire::SdkRoute {
                 port: u32::from(sdk.port),
                 epoch: sdk.epoch,
-                credential: sdk.credential.as_deref().map(str::to_owned),
+                credential: sdk.credential.as_ref().map(SdkCredential::text),
             }),
             data_plane: self.data_plane as i32,
             auto_resume: self.auto_resume,

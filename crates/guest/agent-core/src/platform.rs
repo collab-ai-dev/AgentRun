@@ -206,7 +206,8 @@ pub struct UploadOpen {
 }
 
 /// An upload's file. Its calls block; the core makes them on the blocking pool, one job of an
-/// upload at a time, and never calls `fsync`.
+/// upload at a time, and never calls `fsync`. One that is dropped without a commit leaves no more
+/// behind than one that was aborted.
 pub trait UploadSink: Send + 'static {
     /// Writes `data` at `offset`.
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;

@@ -185,7 +185,9 @@ bytes. A process that has not exited is never evicted.
 Names live in the process registry, which a snapshot carries.
 
 8. A process's environment is the agent's own, the sandbox's defaults over it, the request's over them, and its user's home as `HOME`
-where none names one. That holds for executions, sessions, supervised restarts (with the defaults of that moment) and hooks. The
+where none names one. That holds for executions, sessions, supervised restarts and hooks. A start of the application, a replacement and a
+supervised restart take their turn first and read the defaults then, so what waited behind another start does not start with a map
+that a delivery replaced meanwhile; the application's state records the epoch and revision it was started with. The
 SDK daemon takes no defaults: its initialization carries the whole map, and a later map takes its place. A request that
 names an empty name, a name with `=` or a zero byte, or an `AGENTRUN_INTERNAL_*` name is refused before anything starts.
 
@@ -525,7 +527,7 @@ passes ([Android mode](#android-mode)).
 
 | Timeout | Default |
 |---|---|
-| The whole wait | Its start's deadline; a firmware guest's boot also `vmm.cloud_hv.guest_boot_timeout_secs` |
+| The whole wait, after a boot and after a restore | `lifecycle.guest_answer_timeout_secs` (30); a firmware guest's is `vmm.cloud_hv.guest_boot_timeout_secs`; never past its start's deadline |
 | One connect and exchange | 5 s |
 | Longest gap between attempts | 2 ms; 100 ms for the management port of a firmware guest, whose system boots for tens of seconds |
 

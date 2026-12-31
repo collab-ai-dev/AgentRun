@@ -63,7 +63,7 @@ async fn an_agent_stream_ends_when_either_peer_is_silent() {
         tokio::time::sleep(Duration::from_secs(15)).await;
         let _ = client_peer.write_all(b"k").await;
     }
-    assert_eq!(relay.await.unwrap().end, RelayEnd::Silent);
+    assert_eq!(relay.await.unwrap().end, RelayEnd::GuestSilent);
 }
 
 #[tokio::test(start_paused = true)]

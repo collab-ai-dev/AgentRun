@@ -94,39 +94,49 @@ impl Haste {
         sandbox: &SandboxId,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        if self.cuts(sandbox) {
-            return None;
+        unless(sandbox, &|| self.cuts(sandbox), work)
+    }
+}
+
+/// Runs `work` for `sandbox` on a thread of its own and answers what it answers; none once `cut`
+/// says so, which is asked every few milliseconds, and `work` is then left to end by itself.
+pub(crate) fn unless<T: Send + 'static>(
+    sandbox: &SandboxId,
+    cut: &dyn Fn() -> bool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if cut() {
+        return None;
+    }
+    let (tell, told) = sync_channel(1);
+    let work = Arc::new(Mutex::new(Some(work)));
+    let given = Arc::clone(&work);
+    let spawned = std::thread::Builder::new()
+        .name("engine-wait".to_owned())
+        .spawn(move || {
+            let work = given.lock().take();
+            if let Some(work) = work {
+                let _ = tell.send(work());
+            }
+        });
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(error) => {
+            tracing::warn!(%sandbox, %error, "no thread for a wait: a kill waits for it");
+            let work = work.lock().take();
+            return work.map(|work| work());
         }
-        let (tell, told) = sync_channel(1);
-        let work = Arc::new(Mutex::new(Some(work)));
-        let given = Arc::clone(&work);
-        let spawned = std::thread::Builder::new()
-            .name("engine-wait".to_owned())
-            .spawn(move || {
-                let work = given.lock().take();
-                if let Some(work) = work {
-                    let _ = tell.send(work());
-                }
-            });
-        let thread = match spawned {
-            Ok(thread) => thread,
-            Err(error) => {
-                tracing::warn!(%sandbox, %error, "no thread for a wait: a kill waits for it");
-                let work = work.lock().take();
-                return work.map(|work| work());
-            }
-        };
-        loop {
-            match told.recv_timeout(TICK) {
-                Ok(answer) => return Some(answer),
-                Err(RecvTimeoutError::Timeout) if self.cuts(sandbox) => return None,
-                Err(RecvTimeoutError::Timeout) => {}
-                // The work panicked: the caller does too, as if it had run it itself.
-                Err(RecvTimeoutError::Disconnected) => match thread.join() {
-                    Err(panic) => std::panic::resume_unwind(panic),
-                    Ok(()) => return None,
-                },
-            }
+    };
+    loop {
+        match told.recv_timeout(TICK) {
+            Ok(answer) => return Some(answer),
+            Err(RecvTimeoutError::Timeout) if cut() => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+            // The work panicked: the caller does too, as if it had run it itself.
+            Err(RecvTimeoutError::Disconnected) => match thread.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => return None,
+            },
         }
     }
 }

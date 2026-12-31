@@ -8,15 +8,15 @@
 use std::sync::Arc;
 
 use agentrun_error::Disposition;
-use agentrun_identity::{OperationId, SandboxId};
+use agentrun_identity::{ExecutionId, OperationId, SandboxId};
 use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::discovery::AdoptionExpectation;
 use snafu::ResultExt;
 
 use crate::engine::{
-    Access, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied, begin,
-    failed, replay,
+    Access, Cancels, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied,
+    begin, failed, replay,
 };
 use crate::entry::ended::state_end;
 use crate::entry::{Mutation, SandboxView, check_run, ended_draft};
@@ -72,6 +72,17 @@ impl Drop for Hurry<'_> {
     }
 }
 
+/// Whether a kill that names `run` means the run the node holds of `sandbox`, or none that it
+/// knows is another.
+fn names_this_run<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    run: Option<ExecutionId>,
+) -> bool {
+    let held = || core.row(&sandbox).and_then(|row| row.record.execution_id);
+    run.is_none_or(|run| held().is_none_or(|held| held == run))
+}
+
 /// The end reason of a run whose sandbox runs elsewhere.
 pub(crate) const SUPERSEDED: &str = "superseded";
 
@@ -91,8 +102,12 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         core.check_alive()?;
         let mut timeline = crate::metrics::timeline(OperationLabel::VmmKill);
-        let cancelled = core.attempts.cancel(&sandbox);
-        let _hurry = Hurry::of(core, sandbox);
+        // A run the caller does not mean is neither hurried nor cancelled: the kill is refused
+        // once it holds the lock. The hurry comes first: a start that enters after the cancel
+        // sees it.
+        let _hurry = names_this_run(core, sandbox, mutation.run).then(|| Hurry::of(core, sandbox));
+        let which = mutation.run.map_or(Cancels::All, Cancels::Run);
+        let cancelled = core.attempts.cancel(&sandbox, which);
         let _lock = core.lock(sandbox, Access::Kill)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {

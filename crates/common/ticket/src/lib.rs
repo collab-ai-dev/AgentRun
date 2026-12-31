@@ -37,7 +37,7 @@ mod fuzz;
 pub use clock::now_secs;
 pub use error::{IssueError, KeyError, Malformation, ScopeMismatch, TicketError};
 pub use forwarded::{
-    DEFAULT_FORWARDED_MAX_AGE_SECS, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER,
+    CAP_QUERY, DEFAULT_FORWARDED_MAX_AGE_SECS, FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER,
     FORWARDED_PROTO_HEADER, FORWARDED_SIGNATURE_HEADER, FORWARDED_VERSION_TAG, ForwardedError,
     ForwardedMetadata, ForwardedScheme, ForwardedSignature, ForwardingKey, ForwardingKeys,
     SealedBy,

@@ -19,12 +19,26 @@ A snapshot is a fork source with no children.
 
 | Step | Action | On failure |
 |---|---|---|
-| 1 | Run the guest's `before_checkpoint` hook | An abort fails the capture `not_applied`; the parent runs on |
+| 1 | Run the guest's `before_checkpoint` hook | An abort fails the capture `not_applied`; the parent runs on. A capture that fails later is followed by [`source_resumed`](pause-resume.md#hooks-and-the-application-after-a-restore) too |
 | 2 | Journal a `fork_source` operation with the artifact ID and the child plan digest | — |
 | 3 | **Commit `snapshotting`** (no children) or `forking` | — |
 | 4 | Capture online: detach filesystem mounts; pause the vCPUs; the VMM writes the VM state and the memory layer; the node cuts the disks ([node/disks/chains.md](../node/disks/chains.md#cut)); resume the vCPUs; reattach | [Capture failure](#capture-failure) |
 | 5 | Seal: under the lock, retain the captured disk chain and read the pager's record and the network policy; with no lock, describe the blobs; under the lock again, if the row is still in the state the capture left, the node database records the artifact and a pending memory encode, then the shard **commits** `running` and the operation ([node/store.md](../node/store.md#write-path) rule 5) | A preparation that fails ends the operation `failed`; the sandbox stays `running` |
 | 6 | Release the lock; run the guest's `after_restore` hook with reason `source_resumed`; encode the memory on the fork's own thread | A child that restores from the artifact waits for the encode and is refused `artifact_unavailable`, retryable, while the encode fails |
+
+A version published with the memory of a running sandbox is captured the same way, hook included.
+
+**In a cell the node takes a fork source and answers `202` before anything waits.** The hook may take minutes, and the
+coordinator asks again every few seconds: the capture runs in the background's lane, where no kill and no pause waits behind it, and a
+request for a source that runs or waits starts nothing. What can be told at once (no such sandbox, a state that captures nothing,
+a mount that forbids it, no room on the disk) is the answer of the call. While the source waits or its hook runs, its disposition is
+`indeterminate` in the phase `prepared`; from the journal on, the journal's. A refusal that no repeat changes (an aborting hook, a late
+source) is kept for an hour as `not_applied` with its reason. One that passes, and every source of a process that restarted, is forgotten: the
+coordinator is answered `not_found` and asks again under the same operation. A node takes 64 sources at once and refuses the next,
+retryable.
+
+The request names `not_after_ms`, up to which its caller waits. A node that has not begun by then asks its guest nothing and captures nothing
+(`attempt_expired`); it looks when the source gets its place and again under the sandbox's lock.
 
 The seal commit writes no publication intent. In a cell, the API server accepts a snapshot as a `fork` operation with no
 children: it derives the artifact ID from the operation, stages the artifact with the operation, and forwards the fork source
@@ -49,7 +63,8 @@ sandbox ceiling. It refuses a `spread` that needs a second node when `publish` i
 `relax`: that is about a cell with too few nodes, and a checkpoint that is not published leaves its node nowhere.
 
 2. It ranks candidates for each child and writes the operation with the plan. The plan records the
-acceptance time, which every child ID derives from.
+acceptance time, which every child ID derives from, and until when the parent may be captured: a pause's time for the same hook (180 s
+and the hook's `hook_timeout_ms`, 600 s where none is named, and 10 s). The operation's own deadline is that much later.
 
 3. The fork source runs on the parent's node (above).
 
@@ -71,7 +86,7 @@ ceiling are the ones that the fork's acceptance read, never the parent's. A plan
 |---|---|
 | No node can take it at acceptance | The child is `rejected` and names no node. The fork is refused `capacity_unavailable` only when no child fits. |
 | Refused, and another node may take it | It moves to its next candidate under a new ID; [the code decides](../control-plane/workers.md#fork-coordinator) |
-| Unknown outcome | It stays bound to its node and is asked for again there under the same ID: a child that ran answers ready, whatever became of it since, and one that ended there is `gone` and is rejected at once. Else until the fork's child deadline (`fork_child_deadline_secs`, 600). Then a pending child is rejected `attempt_expired`, and an unknown one is cancelled at its instance, which is owed the cancel as a node notice when it does not answer. |
+| Unknown outcome | It stays bound to its node and is asked for again there under the same ID: a child that ran answers ready, whatever became of it since, and one that ended there is `gone` and is rejected at once. Else until the fork's child deadline (`fork_child_deadline_secs`, 600, from the seal of the parent's checkpoint). Then a pending child is rejected `attempt_expired`, and an unknown one is cancelled at its instance, which is owed the cancel as a node notice when it does not answer. |
 | Its node leaves the cell | Before it was sent, it moves to its next candidate. After that it is `rejected` with `owner_unavailable`. |
 | Cancelled | Terminal, `attempt_cancelled` |
 

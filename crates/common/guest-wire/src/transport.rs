@@ -21,9 +21,17 @@ pub const AGENT_PORT: u32 = 1024;
 /// The port-forward line protocol's port.
 pub const FORWARD_PORT: u32 = 1025;
 
-/// An agent service's management port (Windows, macOS): only the node reaches it, and the
-/// public relay never selects it.
+/// The management port: only the node dials it, and the public relay never selects it. The Linux
+/// agent serves the whole wire there, with places that no client can take. An agent that is a
+/// service of its system (Windows, macOS) takes its binding there and nothing else.
 pub const MANAGEMENT_PORT: u32 = 1026;
+
+/// The connections to the agent port that take every class of work.
+pub const AGENT_CONNECTIONS: usize = 64;
+
+/// The agent streams of its clients that a node opens to one guest at once. The places it leaves
+/// serve what the node asks of a guest on a client's behalf, such as a desktop's picture.
+pub const CLIENT_STREAMS: u32 = 60;
 
 /// The VMM's hybrid vsock socket, relative to the VM's run directory.
 pub const VSOCK_SOCKET: &str = "vsock.sock";

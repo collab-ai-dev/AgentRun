@@ -41,7 +41,8 @@ use crate::command_line::wide;
 use crate::error::{Error, ListenSnafu, ListenTimeoutSnafu, system as system_error};
 use crate::forward::{dial, serve_forward};
 use crate::listen::{
-    Disposition, StartupClock, StartupError, WAIT_HINT, accept_disposition, bind_with_retry,
+    Disposition, StartupClock, StartupError, WAIT_HINT, accept_disposition, accept_pause,
+    bind_with_retry,
 };
 use crate::profile::Port;
 use crate::server::Agent;
@@ -63,9 +64,6 @@ const STOP_DEADLINE: Duration = Duration::from_secs(40);
 
 /// How often a thread that still accepts is woken: a call before it waits wakes nothing.
 const WAKE_EVERY: Duration = Duration::from_millis(10);
-
-/// The pause after an accept that failed for a moment.
-const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// Reports the service's state to the manager; `failure` is a stopped service's own error.
 #[allow(unsafe_code)]
@@ -327,16 +325,26 @@ fn accept_loop(
     port: Option<Port>,
 ) -> Result<(), i32> {
     let bounds = *agent.bounds();
+    let mut failures: u32 = 0;
     loop {
         let accepted = listener.accept(bounds.io_timeout);
         if is_stopping() {
             return Ok(());
         }
         let (stream, peer) = match accepted {
-            Ok(accepted) => accepted,
+            Ok(accepted) => {
+                failures = 0;
+                accepted
+            }
             Err(code) if accept_disposition(code) == Disposition::Fatal => return Err(code),
-            Err(_) => {
-                std::thread::sleep(ACCEPT_RETRY);
+            Err(code) => {
+                failures = failures.saturating_add(1);
+                if failures.is_power_of_two() {
+                    super::note(&format!(
+                        "no connection could be accepted {failures} times in a row: error {code}"
+                    ));
+                }
+                std::thread::sleep(accept_pause(failures));
                 continue;
             }
         };

@@ -2280,3 +2280,135 @@ async fn a_boot_of_a_cell_keeps_versions_only_of_a_data_disk() {
     assert_ne!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
     assert_ne!(answer.status, StatusCode::BAD_REQUEST, "{:#}", answer.body);
 }
+
+/// A node whose templates run `before_checkpoint`.
+fn preparing() -> TestNode {
+    let hooks = agentrun_node::subsystems::TemplateHooks {
+        before_checkpoint: true,
+        after_restore: false,
+    };
+    TestNode::hooked(hooks, |_, _| {}, true)
+}
+
+/// How often a guest was asked to prepare for a checkpoint.
+fn asked(node: &TestNode) -> usize {
+    let script = node.guest.script.lock();
+    let of = agentrun_node::subsystems::HookPoint::BeforeCheckpoint;
+    script.hooks.iter().filter(|(_, at, _)| *at == of).count()
+}
+
+/// The body of a fork source of a sandbox of the test tenant, and its operation.
+fn source_body(sandbox: SandboxId, not_after_ms: Option<i64>) -> (Value, Uuid) {
+    let mutation = mutation(tenant());
+    let operation: Uuid = serde_json::from_value(mutation["operation_id"].clone()).unwrap();
+    let artifact = agentrun_identity::ArtifactId::of_operation(
+        false,
+        sandbox.tenant(),
+        OperationId::from_uuid(operation),
+        agentrun_identity::ArtifactPurpose::ForkSource,
+    );
+    let mut body = json!({
+        "mutation": mutation,
+        "artifact_id": artifact.to_string(),
+        "fan_out": 0,
+        "child_plan_digest": format!("sha256:{}", "0".repeat(64)),
+    });
+    if let Some(at) = not_after_ms {
+        body["not_after_ms"] = json!(at);
+    }
+    valid::<internal::NodeForkSourceRequest>(&body);
+    (body, operation)
+}
+
+/// What the node says of `operation`, once `done` holds.
+async fn said(router: &axum::Router, operation: Uuid, done: impl Fn(&Value) -> bool) -> Value {
+    let path = format!("/internal/v1/operations/{operation}/disposition");
+    let mut said = Value::Null;
+    for _ in 0..500 {
+        said = call(router, "GET", &path, Some(CONTROL), &[], None)
+            .await
+            .body;
+        if done(&said) {
+            return said;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{said:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_source_is_answered_before_its_guest_prepared() {
+    let node = preparing();
+    let router = node.router();
+    let sandbox = node.create();
+    let lasts = std::time::Duration::from_millis(600);
+    node.guest.script.lock().hook_lasts = lasts;
+    let (body, operation) = source_body(sandbox, Some(i64::MAX));
+    let path = verb(&sandbox.to_string(), "fork-source");
+    let begun = std::time::Instant::now();
+    // Asked again meanwhile, it starts nothing more.
+    for _ in 0..3 {
+        let body = Some(body.clone());
+        let taken = call(&router, "POST", &path, Some(CONTROL), &[], body).await;
+        assert_eq!(taken.status, StatusCode::ACCEPTED, "{:#}", taken.body);
+        valid::<internal::NodeOperationAccepted>(&taken.body);
+    }
+    let open = said(&router, operation, |_| true).await;
+    assert_eq!(open["disposition"], "indeterminate", "{open:#}");
+    assert!(begun.elapsed() < lasts, "no call waited for the hook");
+    let sealed = said(&router, operation, |said| said["disposition"] == "applied").await;
+    valid::<internal::NodeOperationDisposition>(&sealed);
+    assert_eq!(
+        sealed["fork_source_sealed"]["artifact"]["artifact_id"],
+        body["artifact_id"]
+    );
+    assert_eq!(asked(&node), 1);
+    // Asked again after it, the node replays it.
+    let again = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
+    assert_eq!(again.status, StatusCode::ACCEPTED);
+    let again = said(&router, operation, |said| said["disposition"] == "applied").await;
+    assert_eq!(again["fork_source_sealed"], sealed["fork_source_sealed"]);
+    assert_eq!(asked(&node), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_source_that_was_refused_says_why_until_nobody_asks() {
+    let node = preparing();
+    let router = node.router();
+    let sandbox = node.create();
+    let path = verb(&sandbox.to_string(), "fork-source");
+    let is_over = |said: &Value| said["disposition"] == "not_applied";
+
+    // Its guest's hook aborts it.
+    node.guest.script.lock().abort_before_checkpoint = vec![sandbox];
+    let (body, operation) = source_body(sandbox, None);
+    for _ in 0..2 {
+        let body = Some(body.clone());
+        let taken = call(&router, "POST", &path, Some(CONTROL), &[], body).await;
+        assert_eq!(taken.status, StatusCode::ACCEPTED, "{:#}", taken.body);
+        let ended = said(&router, operation, is_over).await;
+        valid::<internal::NodeOperationDisposition>(&ended);
+        assert_eq!(ended["phase"], "failed");
+        assert_eq!(ended["error"]["retryable"], false, "{ended:#}");
+        assert_eq!(ended["error"]["code"], "lifecycle_conflict", "{ended:#}");
+    }
+    assert_eq!(asked(&node), 1, "asked once");
+
+    // Nobody waits for it any more: its guest is asked nothing.
+    let (body, operation) = source_body(sandbox, Some(1));
+    let taken = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
+    assert_eq!(taken.status, StatusCode::ACCEPTED, "{:#}", taken.body);
+    let ended = said(&router, operation, is_over).await;
+    assert_eq!(ended["error"]["code"], "attempt_expired", "{ended:#}");
+    assert_eq!(asked(&node), 1);
+
+    // What can be told at once is the answer of the call, and leaves nothing behind.
+    let gone = SandboxId::standalone_create(tenant(), node.tag());
+    let (body, operation) = source_body(gone, None);
+    let path = verb(&gone.to_string(), "fork-source");
+    let refused = call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{:#}", refused.body);
+    let path = format!("/internal/v1/operations/{operation}/disposition");
+    let unknown = call(&router, "GET", &path, Some(CONTROL), &[], None).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}

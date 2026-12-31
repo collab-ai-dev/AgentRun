@@ -25,13 +25,19 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         privileged: false,
         oom: Arc::default(),
     };
-    let application = Arc::new(crate::application::Application::new(Arc::new(
-        crate::application::LinuxAppHost {
+    let environment = Arc::new(crate::application::HeldEnvironment::new(
+        crate::application::Environment::new(EPOCH.to_owned()),
+        dir.join("environment.env"),
+    ));
+    let held = Arc::clone(&environment);
+    let application = Arc::new(crate::application::Application::new(
+        Arc::new(crate::application::LinuxAppHost {
             births: births.clone(),
             launcher: launcher.clone(),
             sentry: None,
-        },
-    )));
+        }),
+        Arc::new(move || held.get()),
+    ));
     LinuxGuest {
         rootfs: RootfsState {
             transport: RootfsTransport::Block,
@@ -90,10 +96,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         oom: Arc::new(OomRecord::default()),
         metadata: Arc::new(Metadata::default()),
         started: Instant::now(),
-        environment: Arc::new(crate::application::HeldEnvironment::new(
-            crate::application::Environment::new(EPOCH.to_owned()),
-            dir.join("environment.env"),
-        )),
+        environment,
         application,
         places: crate::within::Places::root(),
         storage: crate::storage::Storage::new(crate::within::Places::root(), None),

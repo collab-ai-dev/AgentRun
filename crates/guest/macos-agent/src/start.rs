@@ -14,6 +14,12 @@ pub fn workers(vcpus: usize) -> usize {
 /// The blocking pool's threads: starts, file jobs and the network's commands.
 pub const BLOCKING_THREADS: usize = 16;
 
+/// The descriptors a full agent needs; one thread at a time starts a process.
+pub fn descriptor_need() -> u64 {
+    let bounds = agentrun_agent_state::AgentBounds::DEFAULT;
+    bounds.descriptor_need(bounds.threads(BLOCKING_THREADS, 1))
+}
+
 /// How long the listeners' bind is retried, once a second.
 pub const LISTEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -39,7 +45,7 @@ mod macos {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use agentrun_agent_core::{Agent, ForwardTimings, Forwarder};
+    use agentrun_agent_core::{Agent, ForwardTimings, Forwarder, Tally};
     use agentrun_agent_state::AgentBounds;
 
     use super::{BLOCKING_THREADS, LISTEN_TIMEOUT, management_bounds, workers};
@@ -55,7 +61,7 @@ mod macos {
     pub fn run() -> Result<(), Error> {
         let agent_start_uptime_us = clock::uptime_us();
         let rootfs = rootfs::evidence(rootfs::read(rootfs::DATA_VOLUME));
-        raise_descriptor_limit(AgentBounds::DEFAULT.descriptor_need());
+        raise_descriptor_limit(super::descriptor_need());
         let vcpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers(vcpus))
@@ -110,6 +116,40 @@ mod macos {
         }
     }
 
+    /// Runs a listener's accept loop, and starts it again (bound anew) 1 s after it panics.
+    async fn supervise<S, Fut>(port: u32, first: VsockListener, gate: SpawnGate, serve: S)
+    where
+        S: Fn(FdStream) -> Fut + Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut listener = first;
+        while tokio::spawn(accept_loop(listener, serve.clone()))
+            .await
+            .is_err()
+        {
+            log::line(&format!(
+                "the listener of vsock port {port} panicked; it starts again in 1 s"
+            ));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            listener = match bind(port, &gate).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    log::line(&format!("vsock port {port} is served no more: {error}"));
+                    return;
+                }
+            };
+        }
+    }
+
+    /// Counts a connection to `port` that found every place taken.
+    fn no_place(port: u32, full: &Tally) {
+        if let Some(count) = full.count() {
+            log::line(&format!(
+                "vsock port {port}: closed a connection past the bound ({count} so far)"
+            ));
+        }
+    }
+
     async fn serve(
         rootfs: agentrun_guest_wire::operations::RootfsState,
         agent_start_uptime_us: u64,
@@ -137,23 +177,26 @@ mod macos {
         ));
         let serving = agent.clone();
         let gated = Arc::clone(&core);
-        let wire_loop = accept_loop(wire, move |stream: FdStream| {
+        let full = Arc::new(Tally::default());
+        let wire_loop = supervise(AGENT_PORT, wire, gate.clone(), move |stream: FdStream| {
             let agent = serving.clone();
             let core = Arc::clone(&gated);
+            let full = Arc::clone(&full);
             async move {
                 let accepted = clock::uptime_us();
-                let Some(stream) = crate::gate::admit(stream, &core.service, crate::BUILD).await
-                else {
-                    return;
+                // The place comes first: a connection that waits for the binding has one.
+                let Some(slot) = agent.admit_connection() else {
+                    return no_place(AGENT_PORT, &full);
                 };
-                if let Some(slot) = agent.admit_connection() {
+                let passed = crate::gate::admit(stream, &core.service, crate::BUILD).await;
+                if let Some(stream) = passed {
                     agent.serve(stream, slot, accepted).await;
                 }
             }
         });
         let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default());
         let gated = Arc::clone(&core);
-        let forward_loop = accept_loop(forwards, move |stream: FdStream| {
+        let serve_forward = move |stream: FdStream| {
             let forwarder = forwarder.clone();
             let bound = gated.service.bound();
             async move {
@@ -163,16 +206,21 @@ mod macos {
                     false => forwarder.refuse(stream).await,
                 }
             }
-        });
-        let management_loop = accept_loop(binding, move |stream: FdStream| {
+        };
+        let forward_loop = supervise(FORWARD_PORT, forwards, gate.clone(), serve_forward);
+        let full = Arc::new(Tally::default());
+        let serve_binding = move |stream: FdStream| {
             let agent = management.clone();
+            let full = Arc::clone(&full);
             async move {
                 let accepted = clock::uptime_us();
-                if let Some(slot) = agent.admit_connection() {
-                    agent.serve(stream, slot, accepted).await;
+                match agent.admit_connection() {
+                    Some(slot) => agent.serve(stream, slot, accepted).await,
+                    None => no_place(MANAGEMENT_PORT, &full),
                 }
             }
-        });
+        };
+        let management_loop = supervise(MANAGEMENT_PORT, binding, gate.clone(), serve_binding);
         tokio::join!(wire_loop, forward_loop, management_loop);
         Ok(())
     }

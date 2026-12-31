@@ -1,29 +1,97 @@
-//! The registry of running creates and restores: a kill cancels a running attempt before it
-//! takes the lock; the sweep never ends a sandbox with an attempt in flight; a redelivery of a
-//! running attempt joins it.
+//! The registry of the starts under way: a kill cancels them before it takes the lock; the sweep
+//! never ends a sandbox with an attempt in flight; a redelivery of a running attempt joins it.
+//!
+//! - A create, and a restore from the archive, enters before it takes the sandbox's lock, and one
+//!   of a sandbox runs at a time ([`Attempts::enter`]).
+//! - A start of a sandbox that the node holds (a resume, a rollback, a restore that a restart
+//!   finishes) enters once it holds the lock, beside a create that waits for it
+//!   ([`Attempts::enter_held`]). It joins nothing: who asks for the same resume again waits for
+//!   the lock and finds the operation.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use agentrun_identity::SandboxId;
+use agentrun_identity::{ExecutionId, SandboxId};
 use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::{BudgetExhaustedSnafu, CancelledSnafu, Result};
 use crate::subsystems::CancelFlag;
 
+/// What an attempt starts, which says who may cancel it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starts {
+    /// The sandbox's first run: a create, or a child of a fork.
+    First,
+    /// Another run of a sandbox that exists. The run is the one a caller can name: the one that is
+    /// restored again of a resume or a rollback, the new one of a restore from the archive. None
+    /// where nobody can name it: a cancel of any run ends it.
+    Another(Option<ExecutionId>),
+}
+
+/// Which attempts of a sandbox a cancel ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cancels {
+    /// Every one: the sandbox ends.
+    All,
+    /// Its create. A cancel that comes late ends no later start.
+    Create,
+    /// Those of this run, and its create, before which there was no other run.
+    Run(ExecutionId),
+}
+
+impl Cancels {
+    /// Whether the cancel ends an attempt that `starts` this.
+    fn meets(self, starts: Starts) -> bool {
+        match (self, starts) {
+            (Cancels::All, _) | (_, Starts::First) => true,
+            (Cancels::Create, Starts::Another(_)) => false,
+            (Cancels::Run(run), Starts::Another(of)) => of.is_none_or(|of| of == run),
+        }
+    }
+}
+
+/// How long the waits of a start last at most, and what ends them before.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Patience<'a> {
+    pub until: Instant,
+    pub cancel: &'a CancelFlag,
+}
+
+impl Patience<'_> {
+    /// Refuses to go on with the start of `sandbox` once it was cancelled.
+    pub(crate) fn check(&self, sandbox: SandboxId) -> Result<()> {
+        if self.cancel.is_set() {
+            return CancelledSnafu { sandbox }.fail();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct Attempt {
+    starts: Starts,
+    /// Whether another delivery of the same start joins it.
+    joined: bool,
     cancel: CancelFlag,
     deadline: Instant,
     done: Mutex<bool>,
     ended: Condvar,
 }
 
+#[derive(Debug, Default)]
+struct Table {
+    /// Of nearly every sandbox one: a create that is delivered again may wait for the lock while
+    /// a resume holds it.
+    of: AHashMap<SandboxId, Vec<Arc<Attempt>>>,
+    /// The process stops: what enters now is cancelled.
+    closed: bool,
+}
+
 /// The running attempts.
 #[derive(Debug, Default)]
 pub struct Attempts {
-    map: Mutex<AHashMap<SandboxId, Arc<Attempt>>>,
+    table: Mutex<Table>,
 }
 
 /// What entering the registry found.
@@ -41,66 +109,115 @@ impl Attempts {
         Attempts::default()
     }
 
-    /// Enters an attempt of `sandbox` bounded by `deadline`, or joins the one running.
-    pub fn enter(self: &Arc<Self>, sandbox: SandboxId, deadline: Instant) -> Entered {
-        let mut map = self.map.lock();
-        if let Some(running) = map.get(&sandbox) {
+    /// Enters a create or a restore from the archive, of `sandbox` and bounded by `deadline`, or
+    /// joins the one running.
+    pub fn enter(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        starts: Starts,
+        deadline: Instant,
+    ) -> Entered {
+        let mut table = self.table.lock();
+        let running = table
+            .of
+            .get(&sandbox)
+            .and_then(|attempts| attempts.iter().find(|attempt| attempt.joined));
+        if let Some(running) = running {
             return Entered::Joined(AttemptJoin {
                 attempt: Arc::clone(running),
             });
         }
+        Entered::Mine(self.add(&mut table, sandbox, starts, true, deadline))
+    }
+
+    /// Enters the start of another run of `sandbox`, whose lock the caller holds. `run` is the one
+    /// that a caller can name.
+    pub fn enter_held(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        run: Option<ExecutionId>,
+        deadline: Instant,
+    ) -> AttemptGuard {
+        let starts = Starts::Another(run);
+        self.add(&mut self.table.lock(), sandbox, starts, false, deadline)
+    }
+
+    fn add(
+        self: &Arc<Self>,
+        table: &mut Table,
+        sandbox: SandboxId,
+        starts: Starts,
+        joined: bool,
+        deadline: Instant,
+    ) -> AttemptGuard {
         let attempt = Arc::new(Attempt {
+            starts,
+            joined,
             cancel: CancelFlag::new(),
             deadline,
             done: Mutex::new(false),
             ended: Condvar::new(),
         });
-        map.insert(sandbox, Arc::clone(&attempt));
-        Entered::Mine(AttemptGuard {
+        if table.closed {
+            attempt.cancel.cancel();
+        }
+        table.of.entry(sandbox).or_default().push(attempt.clone());
+        AttemptGuard {
             attempts: Arc::clone(self),
             attempt,
             sandbox,
-        })
+        }
     }
 
-    /// Cancels the running attempt of `sandbox`; answers whether one ran.
-    pub fn cancel(&self, sandbox: &SandboxId) -> bool {
-        match self.map.lock().get(sandbox) {
-            Some(attempt) => {
+    /// Cancels the attempts of `sandbox` that `which` names; answers whether one ran.
+    pub fn cancel(&self, sandbox: &SandboxId, which: Cancels) -> bool {
+        let table = self.table.lock();
+        let mut ran = false;
+        for attempt in table.of.get(sandbox).into_iter().flatten() {
+            if which.meets(attempt.starts) {
                 attempt.cancel.cancel();
-                true
+                ran = true;
             }
-            None => false,
         }
+        ran
     }
 
-    /// Cancels every running attempt, as a stopping process does: each wait of its start sees
-    /// the cancel at its next poll. Answers how many ran.
-    pub fn cancel_all(&self) -> usize {
-        let map = self.map.lock();
-        for attempt in map.values() {
+    /// Cancels every running attempt and each that enters from now on: the process stops. Each
+    /// wait of a start sees the cancel at its next look. Answers how many ran.
+    pub fn close(&self) -> usize {
+        let mut table = self.table.lock();
+        table.closed = true;
+        let mut ran = 0;
+        for attempt in table.of.values().flatten() {
             attempt.cancel.cancel();
+            ran += 1;
         }
-        map.len()
+        ran
+    }
+
+    /// Whether the process stops, which cancelled whatever start was cancelled last.
+    pub fn is_closed(&self) -> bool {
+        self.table.lock().closed
     }
 
     /// Whether an attempt of `sandbox` runs.
     pub fn running(&self, sandbox: &SandboxId) -> bool {
-        self.map.lock().contains_key(sandbox)
+        self.table.lock().of.contains_key(sandbox)
     }
 
-    /// The count of running attempts.
+    /// The sandboxes with a running attempt.
     pub fn count(&self) -> usize {
-        self.map.lock().len()
+        self.table.lock().of.len()
     }
 
     fn leave(&self, sandbox: &SandboxId, attempt: &Arc<Attempt>) {
-        let mut map = self.map.lock();
-        if map
-            .get(sandbox)
-            .is_some_and(|running| Arc::ptr_eq(running, attempt))
-        {
-            map.remove(sandbox);
+        let mut table = self.table.lock();
+        let Some(attempts) = table.of.get_mut(sandbox) else {
+            return;
+        };
+        attempts.retain(|running| !Arc::ptr_eq(running, attempt));
+        if attempts.is_empty() {
+            table.of.remove(sandbox);
         }
     }
 }
@@ -122,6 +239,14 @@ impl AttemptGuard {
     /// The attempt's deadline.
     pub fn deadline(&self) -> Instant {
         self.attempt.deadline
+    }
+
+    /// How long the waits of the attempt last.
+    pub(crate) fn patience(&self) -> Patience<'_> {
+        Patience {
+            until: self.attempt.deadline,
+            cancel: &self.attempt.cancel,
+        }
     }
 
     /// Refuses an attempt that was cancelled or whose budget ran out.

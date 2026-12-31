@@ -14,8 +14,8 @@ use agentrun_agent_state::{AgentBounds, ProcessKind, ProcessRef};
 use agentrun_guest_wire::AgentErrorCode;
 use agentrun_guest_wire::boot::ENVD_NAME;
 use agentrun_guest_wire::operations::{
-    AttachResponse, CloseSessionResponse, CreateSessionResponse, ExecAccepted, ExecutionInputFrame,
-    GuestFrame, HostFrame, KillExecutionFrame, OutputStreamName,
+    AttachResponse, CloseSessionResponse, CreateSessionResponse, ExecAccepted, GuestFrame,
+    HostFrame, KillExecutionFrame, OutputStream, OutputStreamName,
 };
 use serde_json::{Value, json};
 use support::{Answer, Client, Event, FakePlatform, agent};
@@ -50,13 +50,10 @@ async fn an_execution_answers_then_its_output_then_its_exit() {
         )
         .await;
     let answer = client.answer(id).await;
-    assert_eq!(
-        accepted(&answer),
-        ExecAccepted {
-            started: true,
-            execution_id: 1
-        }
-    );
+    let start = accepted(&answer);
+    assert!(start.started);
+    assert_eq!(start.execution_id, 1);
+    assert_eq!(start.input_credit, Some(AgentBounds::DEFAULT.input_floor));
     let (out, err, exit) = client.until_exit().await;
     assert_eq!(out, b"ok\n");
     assert!(err.is_empty());
@@ -106,7 +103,7 @@ async fn a_remembered_start_is_replayed_and_attaches_the_retrying_connection_fro
     let id = first
         .request("same", "execute", exec(&["echo", "once"]))
         .await;
-    let original = first.answer(id).await;
+    let original = accepted(&first.answer(id).await);
     first.until_exit().await;
     // The same key and content on another connection: the remembered answer, the output from
     // its first byte, and the exit; nothing starts again.
@@ -115,7 +112,9 @@ async fn a_remembered_start_is_replayed_and_attaches_the_retrying_connection_fro
     let id = second
         .request("same", "execute", exec(&["echo", "once"]))
         .await;
-    assert_eq!(second.answer(id).await, original);
+    let again = accepted(&second.answer(id).await);
+    assert_eq!(again.execution_id, original.execution_id);
+    assert!(again.started);
     let (out, _, exit) = second.until_exit().await;
     assert_eq!(out, b"once\n");
     assert_eq!(exit_code(&exit), 0);
@@ -186,9 +185,9 @@ async fn a_duplicate_waits_for_the_running_request_and_hears_its_answer() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     agent.platform().gate.notify_one();
     let mut others = Vec::new();
-    let answer_a = first.outcome(a, &mut others).await.unwrap();
-    let answer_b = second.outcome(b, &mut others).await.unwrap();
-    assert_eq!(answer_a, answer_b);
+    let answer_a = accepted(&first.outcome(a, &mut others).await.unwrap());
+    let answer_b = accepted(&second.outcome(b, &mut others).await.unwrap());
+    assert_eq!(answer_a.execution_id, answer_b.execution_id);
     assert_eq!(record.spawns.lock().len(), 1);
 }
 
@@ -216,15 +215,7 @@ async fn input_is_taken_once_by_offset_and_a_gap_is_refused() {
             other => panic!("{other:?}"),
         }
     }
-    // The input in JSON form, then its end.
-    client
-        .send(&HostFrame::ExecutionInput(ExecutionInputFrame {
-            execution_id: execution,
-            offset: Some(6),
-            data: Some("Z2g=".to_string()),
-            eof: Some(true),
-        }))
-        .await;
+    client.execution_input(execution, 6, b"gh", true).await;
     let (rest, _, exit) = client.until_exit().await;
     out.extend_from_slice(&rest);
     assert_eq!(out, b"abcdefgh");
@@ -234,6 +225,7 @@ async fn input_is_taken_once_by_offset_and_a_gap_is_refused() {
 #[tokio::test]
 async fn input_past_its_room_is_refused_where_room_ended() {
     let bounds = AgentBounds {
+        input_floor: 2,
         process_input_bytes: 4,
         ..AgentBounds::DEFAULT
     };
@@ -386,19 +378,16 @@ async fn a_kill_signals_the_group_and_a_grace_sends_sigterm_first() {
     let (_, _, exit) = client.until_exit().await;
     assert_eq!(exit_code(&exit), 137);
 
-    // A kill of no execution is not found.
+    // A kill of no execution has nothing to end, and one that ended is no execution any more.
     client
         .send(&HostFrame::KillExecution(KillExecutionFrame {
             execution_id: 99,
             grace_ms: None,
         }))
         .await;
-    match client.next().await {
-        Some(Event::Control(GuestFrame::Error(error))) => {
-            assert_eq!(error.error.code, AgentErrorCode::NotFound)
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(client.quiet_for(Duration::from_millis(50)).await);
+    let id = client.request("p", "probe", None).await;
+    client.answer(id).await;
 }
 
 /// A client of an agent whose clock is the test's: it moves on while everything waits.
@@ -475,7 +464,8 @@ async fn a_name_runs_once_and_a_second_start_answers_the_running_one() {
         second,
         ExecAccepted {
             started: false,
-            execution_id: first.execution_id
+            execution_id: first.execution_id,
+            input_credit: None,
         }
     );
     assert_eq!(record.spawns.lock().len(), 1);
@@ -536,16 +526,9 @@ async fn a_shell_session_takes_input_requests_and_closes() {
     assert_eq!(answer.operation, "session_created");
     let created: CreateSessionResponse = serde_json::from_value(answer.payload.unwrap()).unwrap();
     let session = created.session_id;
-    // Input as a request in JSON (base64 "hi"), then as a protobuf frame.
-    let id = client
-        .request(
-            "i1",
-            "session_input",
-            Some(json!({"session_id": session, "offset": 0, "data": "aGk="})),
-        )
-        .await;
+    client.session_input(76, session, 0, b"hi", false).await;
     let mut others = Vec::new();
-    let answer = client.outcome(id, &mut others).await.unwrap();
+    let answer = client.outcome(76, &mut others).await.unwrap();
     assert_eq!(answer.operation, "session_input_accepted");
     client.session_input(77, session, 2, b"!", false).await;
     let answer = client.outcome(77, &mut others).await.unwrap();
@@ -899,4 +882,232 @@ async fn a_kill_and_a_close_after_the_end_end_what_was_left_running() {
     }
     assert!(record.left.lock().is_empty());
     assert_eq!(record.after_reap.load(Ordering::Acquire), 0);
+}
+
+fn attach(execution: u64, more: Value) -> Option<Value> {
+    let mut request = json!({"kind": "execution", "id": execution});
+    for (name, value) in more.as_object().unwrap() {
+        request[name] = value.clone();
+    }
+    Some(request)
+}
+
+/// Reads the output of one execution until `bytes` of it came.
+async fn output_of(client: &mut Client, bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < bytes {
+        match client.next().await {
+            Some(Event::ExecutionOutput { offset, data, .. }) => {
+                assert_eq!(offset as usize, out.len());
+                out.extend_from_slice(&data);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn output_goes_as_far_as_its_client_granted_and_holds_up_nothing_else() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let start = json!({"argv": ["spew", "100000"], "output_window": 1000});
+    let id = client.request("spew", "execute", Some(start)).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    assert_eq!(output_of(&mut client, 1000).await.len(), 1000);
+    assert!(client.quiet_for(Duration::from_millis(50)).await);
+    // Another process of the same connection goes on.
+    let id = client
+        .request("echo", "execute", exec(&["echo", "x"]))
+        .await;
+    client.answer(id).await;
+    let (out, _, _) = client.until_exit().await;
+    assert_eq!(out, b"x\n");
+    client
+        .output_credit(execution, OutputStream::Stdout, 5000)
+        .await;
+    let mut got = 1000;
+    while got < 5000 {
+        match client.next().await {
+            Some(Event::ExecutionOutput { offset, data, .. }) => {
+                assert_eq!(offset, got);
+                got += data.len() as u64;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(got, 5000);
+    assert!(client.quiet_for(Duration::from_millis(50)).await);
+    client
+        .output_credit(execution, OutputStream::Stdout, u64::MAX)
+        .await;
+    while got < 100_000 {
+        match client.next().await {
+            Some(Event::ExecutionOutput { data, .. }) => got += data.len() as u64,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(
+        client.next().await,
+        Some(Event::Control(GuestFrame::Exit(_)))
+    ));
+}
+
+/// A client that sends no further than it was granted is never refused, however much it sends.
+#[tokio::test]
+async fn input_within_its_credit_is_never_refused() {
+    let bounds = AgentBounds {
+        input_floor: 1024,
+        process_input_bytes: 8 * 1024,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("cat", "execute", exec(&["cat"])).await;
+    let started = accepted(&client.answer(id).await);
+    let execution = started.execution_id;
+    assert_eq!(started.input_credit, Some(1024));
+    client.input_credit.insert(execution, 1024);
+    let input: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let (mut sent, mut out) = (0, Vec::new());
+    while out.len() < input.len() {
+        let up_to = (client.input_credit[&execution] as usize).min(input.len());
+        if sent < up_to {
+            let eof = up_to == input.len();
+            let data = &input[sent..up_to];
+            client
+                .execution_input(execution, sent as u64, data, eof)
+                .await;
+            sent = up_to;
+        }
+        match client.next().await {
+            Some(Event::ExecutionOutput { data, .. }) => out.extend_from_slice(&data),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(out, input);
+    let (_, _, exit) = client.until_exit().await;
+    assert_eq!(exit_code(&exit), 0);
+}
+
+#[tokio::test]
+async fn a_client_hears_once_that_an_execution_takes_no_input() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("e", "execute", exec(&["exit", "0"])).await;
+    let ended = accepted(&client.answer(id).await).execution_id;
+    client.until_exit().await;
+    for execution in [ended, 99] {
+        for offset in [0, 3] {
+            client
+                .execution_input(execution, offset, b"abc", false)
+                .await;
+        }
+        match client.next().await {
+            Some(Event::Control(GuestFrame::InputRefused(refused))) => {
+                assert_eq!(refused.execution_id, execution);
+                assert_eq!(refused.ended, Some(true));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A kill of one that is gone is no error of the connection either.
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: 99,
+            grace_ms: None,
+        }))
+        .await;
+    let id = client.request("p", "probe", None).await;
+    assert_eq!(client.answer(id).await.operation, "alive");
+}
+
+#[tokio::test]
+async fn the_connection_that_loses_a_process_hears_so_and_the_exit_alone_takes_it_from_nobody() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let mut client = Client::connect(&agent);
+        client.hello().await;
+        clients.push(client);
+    }
+    let [first, second, watcher] = &mut clients[..] else {
+        unreachable!()
+    };
+    let start = json!({"argv": ["cat"], "name": "daemon"});
+    let id = first.request("a", "execute", Some(start.clone())).await;
+    let execution = accepted(&first.answer(id).await).execution_id;
+    // Neither a start under its name nor a wait for its end takes it from its client.
+    let id = second.request("b", "execute", Some(start)).await;
+    assert!(!accepted(&second.answer(id).await).started);
+    let exit_only = attach(execution, json!({"exit_only": true}));
+    let id = watcher.request("w", "attach", exit_only).await;
+    assert_eq!(watcher.answer(id).await.operation, "attached");
+    first.execution_input(execution, 0, b"one", false).await;
+    assert_eq!(output_of(first, 3).await, b"one");
+
+    let id = second
+        .request("c", "attach", attach(execution, json!({})))
+        .await;
+    assert_eq!(second.answer(id).await.operation, "attached");
+    match first.next().await {
+        Some(Event::Control(GuestFrame::Detached(detached))) => {
+            assert_eq!(detached.id, execution);
+        }
+        other => panic!("{other:?}"),
+    }
+    second.execution_input(execution, 3, b"two", true).await;
+    let (out, _, _) = second.until_exit().await;
+    assert_eq!(out, b"onetwo");
+    match watcher.next().await {
+        Some(Event::Control(GuestFrame::Exit(exit))) => {
+            assert_eq!(exit.result.execution_id, execution);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(first.quiet_for(Duration::from_millis(50)).await);
+}
+
+/// A peer that ended its side cannot grant more: what it asked for comes to it whole.
+#[tokio::test]
+async fn a_client_that_ended_its_side_gets_the_rest_of_its_output() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let start = json!({"argv": ["gated", "spew", "100000"], "output_window": 10});
+    client.request("spew", "execute", Some(start)).await;
+    client.close().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    agent.platform().gate.notify_one();
+    match client.next().await {
+        Some(Event::Control(GuestFrame::Response(_))) => {}
+        other => panic!("{other:?}"),
+    }
+    let (out, _, exit) = client.until_exit().await;
+    assert_eq!(out.len(), 100_000);
+    assert_eq!(exit_code(&exit), 0);
+    assert_eq!(client.next().await, None);
+}
+
+#[tokio::test]
+async fn a_start_whose_process_is_forgotten_is_not_answered_as_running() {
+    let bounds = AgentBounds {
+        exited_kept: 1,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, record) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    for key in ["a", "b", "c"] {
+        let id = client.request(key, "execute", exec(&["echo", key])).await;
+        client.answer(id).await;
+        client.until_exit().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = client.request("a", "execute", exec(&["echo", "a"])).await;
+    assert_eq!(client.refusal(id).await.code, AgentErrorCode::NotFound);
+    assert_eq!(record.spawns.lock().len(), 3);
 }

@@ -34,7 +34,7 @@ use crate::oom::OomRecord;
 use crate::users::{Identity, environment, resolve};
 
 /// The birth threads.
-const BIRTH_THREADS: usize = 4;
+pub(crate) const BIRTH_THREADS: usize = 4;
 /// The births that wait for a thread at most.
 pub const BIRTHS_QUEUED: usize = 256;
 

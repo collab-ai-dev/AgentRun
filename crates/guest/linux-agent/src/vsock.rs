@@ -1,7 +1,8 @@
-//! The vsock listeners: port 1024 (the wire) and 1025 (forwards). The agent serves only peer CID
-//! 2, the host: a connection from any other CID (a guest process through the loopback transport)
-//! is closed. It accepts only once a poll shows a connection waiting, and retries a failed
-//! accept after a pause from 10 ms to 1 s.
+//! The vsock listeners: port 1024 (the wire), 1025 (forwards) and 1026 (the wire for the node
+//! itself). The agent serves only peer CID 2, the host: a connection from any other CID (a guest
+//! process through the loopback transport) is closed. It accepts only once a poll shows a
+//! connection waiting, and retries a failed accept after a pause from 10 ms to 1 s. What it turns
+//! away is counted on the console.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -9,12 +10,8 @@ use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
 
-/// The wire's port.
-pub const AGENT_PORT: u32 = 1024;
-/// The forwards' port.
-pub const FORWARD_PORT: u32 = 1025;
-/// The only peer the agent serves: the host.
-pub const HOST_CID: u32 = 2;
+use agentrun_agent_core::Tally;
+pub use agentrun_guest_wire::transport::{AGENT_PORT, FORWARD_PORT, HOST_CID, MANAGEMENT_PORT};
 
 /// The pause after the `failures`-th failed accept in a row: 10 ms, doubled, at most 1 s.
 pub fn accept_pause(failures: u32) -> Duration {
@@ -75,24 +72,41 @@ pub trait Accept: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = std::io::Result<(crate::spawn::FdStream, u32)>> + Send;
 }
 
-/// Accepts connections forever: one from the host goes to `serve`, any other is closed; a
-/// failed accept is retried after a pause.
-pub async fn accept_loop<L, F, Fut>(listener: L, serve: F)
+/// Accepts connections of `port` forever: one from the host goes to `serve`, any other is closed;
+/// a failed accept is retried after a pause, and at once where it says nothing of the listener.
+pub async fn accept_loop<L, F, Fut>(port: u32, listener: L, serve: F)
 where
     L: Accept,
     F: Fn(crate::spawn::FdStream) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let mut failures = 0u32;
+    let (strangers, failed) = (Tally::default(), Tally::default());
     loop {
         match listener.accept().await {
             Ok((stream, cid)) => {
                 failures = 0;
                 if cid == HOST_CID {
                     tokio::spawn(serve(stream));
+                } else if let Some(count) = strangers.count() {
+                    crate::log::line(&format!(
+                        "vsock port {port}: closed a connection of CID {cid}, which is not the \
+                         host ({count} so far)"
+                    ));
                 }
             }
-            Err(_) => {
+            // The peer is gone, or a signal came.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(error) => {
+                if let Some(count) = failed.count() {
+                    crate::log::line(&format!(
+                        "vsock port {port}: cannot accept a connection: {error} ({count} so far)"
+                    ));
+                }
                 failures = failures.saturating_add(1);
                 tokio::time::sleep(accept_pause(failures)).await;
             }

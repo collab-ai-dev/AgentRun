@@ -332,6 +332,46 @@ async fn a_drain_stops_accepting_and_ends_what_is_left() {
     );
 }
 
+#[tokio::test]
+async fn a_drain_waits_for_the_streams_that_left_their_connection() {
+    let h = harness();
+    h.ingress
+        .table
+        .restate(vec![running(sandbox(1), run(1, 1))]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepting = CancellationToken::new();
+    let listener = ListenerTransport::cleartext().listen(listener).unwrap();
+    let serving = tokio::spawn(serve(Arc::clone(&h.ingress), listener, accepting.clone()));
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let request = Request::builder()
+        .uri(format!("/v1/sandboxes/{}/ports/7000", sandbox(1)))
+        .header("host", "owner")
+        .header("connection", "upgrade")
+        .header("upgrade", "agentrun-vsock")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Empty::new())
+        .unwrap();
+    let response = http1(address).await.send_request(request).await.unwrap();
+    let mut stream = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    let mut echo = async |said: &[u8]| {
+        stream.write_all(said).await.unwrap();
+        let mut echoed = vec![0u8; said.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, said);
+    };
+    echo(b"before").await;
+    accepting.cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    echo(b"while it drains").await;
+    assert!(!serving.is_finished(), "a stream still carries bytes");
+    drop(stream);
+    // Well within the drain's bound: nothing is left to wait for.
+    let served = tokio::time::timeout(Duration::from_secs(5), serving);
+    served.await.unwrap().unwrap();
+    assert!(!h.ingress.stops().sessions.is_cancelled() || h.ingress.limits.open() == 0);
+}
+
 /// A connection whose serving side sees nothing of it while the gate is shut: a process that has
 /// no processor for a moment, after which everything that arrived is read at once.
 struct Gated {

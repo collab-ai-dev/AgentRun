@@ -111,8 +111,10 @@ node is last on every list that lacks it, for the checkpoint lies there and the 
 | The request, the tenant or the attempt is refused | Is rejected |
 
 A child that was sent before, or that failed instead of being refused, is cancelled at its node before it moves, so no slot gets two sandboxes. A child with an unknown outcome ends `owner_unavailable` once its node's
-incarnation is withdrawn, whose guests are gone with it; a node that is only silent keeps it. The deadlines are looked at first in every pass, whatever the parent's node answers: past the
-fork's child deadline (`fork_child_deadline_secs`, 600, never shorter than `start_timeout_secs`) a child that was never sent is rejected `attempt_expired`, and an
+incarnation is withdrawn, whose guests are gone with it; a node that is only silent keeps it. The deadlines are looked at first in every pass, whatever the parent's node answers. **There are two,
+one after the other.** Until the seal the parent has the time that its request names (`not_after_ms`, which allows for its guest's hook); a fork whose parent was not captured by
+then ends with every child `attempt_expired`. The children have theirs (`fork_child_deadline_secs`, 600, never shorter than `start_timeout_secs`) from `sealed_at`, which
+the coordinator records in the operation's `artifact_progress` with the seal, so a hook of minutes takes nothing from them. Past it a child that was never sent is rejected `attempt_expired`, and an
 unknown one is cancelled at its node (an ended child is rejected, a ready one counts as ready, a node that does not answer is owed the cancel as a node notice). The
 fork then completes. [lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#fork) holds the states.
 

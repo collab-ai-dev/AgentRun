@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::body::Body;
 use crate::config::IngressConfig;
-use crate::route::{Lifecycle, SdkRoute};
+use crate::route::{Lifecycle, SdkCredential, SdkRoute};
 use crate::sdk_calls::{SdkOutcome, SdkPart, SdkTime, Woke};
 use crate::service::tests::{
     FakeGuest, Harness, code_of, forwarded_request, harness, harness_with, no_session, state,
@@ -89,7 +89,7 @@ fn route(n: u8, epoch: u64, credential: Option<&str>) -> Route {
     route.sdk = Some(SdkRoute {
         port: PORT,
         epoch,
-        credential: credential.map(Arc::from),
+        credential: credential.map(|text| SdkCredential::parse(text).unwrap()),
     });
     route
 }
@@ -322,12 +322,12 @@ async fn a_call_wakes_a_sandbox_that_paused_with_its_route_closed() {
 
     let answer = call(&h, "/files", Method::GET);
     let ask = asked_to_resume(&mut h).await;
-    apply(&h, route(2, 4, Some("of the new run")));
+    apply(&h, route(2, 4, Some("of-the-new-run")));
     resumed(&h, &ask);
     assert_eq!(answer.await.unwrap().status(), StatusCode::OK);
     assert_eq!(
         *h.ingress.dial.reached.lock(),
-        [("/files".to_owned(), "of the new run".to_owned())]
+        [("/files".to_owned(), "of-the-new-run".to_owned())]
     );
     // Other tests count too: a count only grows.
     let after = counts();

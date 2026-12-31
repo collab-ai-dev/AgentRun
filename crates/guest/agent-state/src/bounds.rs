@@ -1,6 +1,8 @@
 //! The bounds a client can make an agent hold. Each is a design goal, not measured; together
 //! they size the agent's descriptor limit.
 
+use agentrun_guest_wire::transport::AGENT_CONNECTIONS;
+
 /// Every bound of one agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentBounds {
@@ -8,6 +10,10 @@ pub struct AgentBounds {
     pub connections: usize,
     /// Connections past those that take only lifecycle, control and recovery work.
     pub recovery_connections: usize,
+    /// Connections to the node's own port that take every class of work.
+    pub node_connections: usize,
+    /// Connections to it past those that take only lifecycle, control and recovery work.
+    pub node_recovery_connections: usize,
     /// Forwarded TCP connections.
     pub forwards: usize,
     /// Ordinary jobs at once, over every connection.
@@ -35,16 +41,17 @@ pub struct AgentBounds {
     pub connection_queue_bytes: usize,
     /// Control frames the reader may queue to one connection.
     pub reader_control_frames: usize,
-    /// Input bytes queued to one process.
+    /// Input bytes granted to one process and not written to it.
     pub process_input_bytes: u64,
-    /// Input bytes queued to every process.
-    pub all_input_bytes: u64,
+    /// The input a process may have in flight whatever the budget.
+    pub input_floor: u64,
+    /// Input granted to every process past each one's floor.
+    pub input_past_floor: u64,
     /// Transfers open at once.
     pub open_transfers: usize,
-    /// The credit an upload is granted ahead of what is written.
+    /// The credit an upload is granted ahead of what is written: with every transfer open, as
+    /// many times this wait for a disk.
     pub upload_window: u64,
-    /// Upload bytes credited and not yet written, over every upload.
-    pub upload_unwritten_bytes: u64,
     /// Download bytes queued to one connection.
     pub download_queue_bytes: usize,
     /// Output over every stream past each stream's floor.
@@ -72,8 +79,10 @@ pub struct AgentBounds {
 impl AgentBounds {
     /// The defaults.
     pub const DEFAULT: AgentBounds = AgentBounds {
-        connections: 64,
+        connections: AGENT_CONNECTIONS,
         recovery_connections: 4,
+        node_connections: 6,
+        node_recovery_connections: 2,
         forwards: 256,
         jobs: 256,
         in_flight_per_connection: 32,
@@ -88,10 +97,10 @@ impl AgentBounds {
         connection_queue_bytes: 4 << 20,
         reader_control_frames: 64,
         process_input_bytes: 1 << 20,
-        all_input_bytes: 32 << 20,
+        input_floor: 16 << 10,
+        input_past_floor: 16 << 20,
         open_transfers: 16,
-        upload_window: 4 << 20,
-        upload_unwritten_bytes: 32 << 20,
+        upload_window: 2 << 20,
         download_queue_bytes: 1 << 20,
         output_past_floor: 16 << 20,
         ring_floor: 64 << 10,
@@ -105,14 +114,27 @@ impl AgentBounds {
         file_lane_slots: 16,
     };
 
-    /// The descriptors the bounds need when every one is full: a process holds its pidfd, its
-    /// three pipe ends, the child's three ends while it starts and the status pipe of its
-    /// launcher; a forward its vsock stream and a dial of each family; and one each for a
-    /// watch, a transfer, the two listeners, the kernel log and the guard's events file.
-    pub fn descriptor_need(&self) -> u64 {
-        let processes = self.live_processes as u64 * 8;
-        let forwards = self.forwards as u64 * 3;
-        processes + forwards + self.watches as u64 + self.open_transfers as u64 + 4
+    /// The descriptors the bounds need when every one is full and `threads` of the agent work on
+    /// files: a process holds its pidfd, its three pipe ends, the child's three ends while it
+    /// starts and the status pipe of its launcher; a forward its vsock stream and a dial of each
+    /// family; a thread a file, its directory and the end of a pipe; and one each for a
+    /// connection, a watch and a transfer. The rest is the runtime's own, the listeners, the
+    /// kernel log, the guard's events file and what a library opens for a moment.
+    pub fn descriptor_need(&self, threads: usize) -> u64 {
+        const REST: usize = 128;
+        let processes = self.live_processes * 8;
+        let forwards = self.forwards * 3;
+        let clients = self.connections + self.recovery_connections;
+        let node = self.node_connections + self.node_recovery_connections;
+        let one_each = clients + node + self.watches + self.open_transfers;
+        (processes + forwards + one_each + threads * 3 + REST) as u64
+    }
+
+    /// The threads that a full agent of `blocking` threads for files and `births` for new
+    /// processes has beside those that move bytes: a lifecycle, a recovery and a write-back job
+    /// each has one of its own.
+    pub fn threads(&self, blocking: usize, births: usize) -> usize {
+        blocking + births + self.lifecycle_jobs + self.recovery_jobs + self.write_back_jobs
     }
 }
 

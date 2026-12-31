@@ -225,7 +225,8 @@ answer a quiesce from before its snapshot. An upload's key names the upload itse
 taken before the request starts.
 
 5. A remembered start is answered by attaching the retrying connection from the first byte. Its key outlives the record of its
-process: a retry after the process was forgotten hears the same answer alone, and never starts the command again.
+process: a retry after the process was forgotten never starts the command again, and is refused `not_found`, since it has no
+output and no exit to wait for.
 
 ## Versions
 

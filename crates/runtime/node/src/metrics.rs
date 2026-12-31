@@ -8,7 +8,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_agent_link::ServiceBound;
+use agentrun_agent_link::{ServiceBound, Unready};
+use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
 use agentrun_launch::{HostObject, RefusalCode};
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 use agentrun_node_store::NodeState;
@@ -736,6 +737,37 @@ impl HookEnd {
     }
 }
 
+/// Why a guest was not ready within its start's time, by the last connection to its agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "cause")]
+pub enum UnreadyLabel {
+    /// The VMM has no vsock socket.
+    NoSocket,
+    /// The VMM did not open the agent's port: nobody listens there.
+    VmmRefused,
+    /// The guest took the connection and said nothing.
+    Silent,
+    /// The connection ended before the agent was ready.
+    Closed,
+    /// The agent refused, or answered as another guest than the one expected.
+    Refused,
+    /// The agent sent what the wire does not hold.
+    Wire,
+}
+
+impl From<Unready> for UnreadyLabel {
+    fn from(cause: Unready) -> Self {
+        match cause {
+            Unready::NoSocket => UnreadyLabel::NoSocket,
+            Unready::VmmRefused => UnreadyLabel::VmmRefused,
+            Unready::Silent => UnreadyLabel::Silent,
+            Unready::Closed => UnreadyLabel::Closed,
+            Unready::Refused => UnreadyLabel::Refused,
+            Unready::Wire => UnreadyLabel::Wire,
+        }
+    }
+}
+
 /// The point of a hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "point")]
@@ -765,6 +797,69 @@ pub struct HookRun {
     pub point: HookAt,
     /// How it ended.
     pub outcome: HookEnd,
+}
+
+/// A step of a guest before its capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum CaptureStepOf {
+    /// Its filesystems were written back.
+    Sync,
+    /// Its clean page cache was dropped.
+    DropCaches,
+    /// Its free memory was gathered into whole blocks.
+    CompactMemory,
+    /// The free blocks of its disks were discarded.
+    Fstrim,
+    /// Its reclaim was held until the restore.
+    StopReclaim,
+}
+
+/// How a step of a guest before its capture ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum CaptureStepEnd {
+    /// It ended within its budget.
+    Ran,
+    /// Its budget ran out.
+    TimedOut,
+    /// The guest's kernel cannot do it.
+    Unsupported,
+    /// The guest's kernel refused it.
+    Failed,
+    /// The guest's agent gave no answer.
+    Unanswered,
+}
+
+/// One step of a guest before its capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct CaptureStep {
+    /// The step.
+    pub step: CaptureStepOf,
+    /// How it ended.
+    pub outcome: CaptureStepEnd,
+}
+
+impl CaptureStep {
+    /// The labels of `step`, which the guest says ended as `outcome`; `None`: it said nothing.
+    pub fn of(step: ReclaimStep, outcome: Option<ReclaimResult>) -> CaptureStep {
+        CaptureStep {
+            step: match step {
+                ReclaimStep::Sync => CaptureStepOf::Sync,
+                ReclaimStep::DropCaches => CaptureStepOf::DropCaches,
+                ReclaimStep::CompactMemory => CaptureStepOf::CompactMemory,
+                ReclaimStep::Fstrim => CaptureStepOf::Fstrim,
+                ReclaimStep::StopReclaim => CaptureStepOf::StopReclaim,
+            },
+            outcome: match outcome {
+                Some(ReclaimResult::Ran) => CaptureStepEnd::Ran,
+                Some(ReclaimResult::TimedOut) => CaptureStepEnd::TimedOut,
+                Some(ReclaimResult::Unsupported) => CaptureStepEnd::Unsupported,
+                Some(ReclaimResult::Failed) => CaptureStepEnd::Failed,
+                None => CaptureStepEnd::Unanswered,
+            },
+        }
+    }
 }
 
 /// How an ask of a guest for its diagnostics ended.
@@ -941,9 +1036,9 @@ pub struct EngineMetrics {
     /// How long the deletion of objects that nothing names has been due and could not run, by
     /// what it waits on now.
     pub object_reclaim_waits_seconds: Gauge<ReclaimWait, { ReclaimWait::CARDINALITY }>,
-    /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
-    /// in time, or had no answer.
-    pub capture_steps_unfinished_total: Counter,
+    /// Steps asked of guests before their captures (a sync, the drop of the page cache), by step and
+    /// by how each ended.
+    pub capture_steps_total: Counter<CaptureStep, { CaptureStep::CARDINALITY }>,
     /// Pauses whose checkpoint was not recorded: their guests were given their pages and disks
     /// back.
     pub pauses_taken_back_total: Counter,
@@ -1020,6 +1115,9 @@ pub struct EngineMetrics {
     pub vmm_cpu_seconds_total: Counter,
     /// The memory that every VMM of the node uses together.
     pub vmm_memory_bytes: Gauge,
+    /// Guests that were not ready within their start's time, by what the last connection to
+    /// their agent met.
+    pub guest_ready_failures_total: Counter<UnreadyLabel, { UnreadyLabel::CARDINALITY }>,
     /// Hooks asked of guests, by point and by how each ended.
     pub hook_runs_total: Counter<HookRun, { HookRun::CARDINALITY }>,
     /// Guests asked for the diagnostics they recorded.

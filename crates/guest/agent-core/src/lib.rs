@@ -33,6 +33,7 @@ mod process;
 mod rest;
 pub mod sentries;
 mod supervise;
+mod tally;
 mod transfer;
 mod writer;
 
@@ -50,3 +51,4 @@ pub use platform::{
 };
 pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
 pub use supervise::{SUPERVISED_MOST, SupervisionTimings};
+pub use tally::Tally;

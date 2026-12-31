@@ -3,19 +3,21 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use agentrun_agent_core::{
-    Agent, BoxFuture, DownloadSource, ExitInfo, GuestPlatform, LaunchKind, LaunchSpec,
-    PlatformOperation, ProcessControl, ReadyEvidence, Signal, SpawnError, SpawnedProcess,
-    UploadOpen, UploadSink,
+    Agent, BoxFuture, ConnectionSlot, DownloadSource, ExitInfo, GuestPlatform, LaunchKind,
+    LaunchSpec, PlatformOperation, ProcessControl, ReadyEvidence, Signal, SpawnError,
+    SpawnedProcess, UploadOpen, UploadSink,
 };
 use agentrun_agent_state::{AgentBounds, SeedPlan};
+use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
 use agentrun_guest_wire::agent::v1::{
-    ExecutionInput, FileCredit, FileInput, GuestEnvelope, HostEnvelope, SessionInput,
-    guest_envelope, host_envelope,
+    self as pb, ExecutionInput, FileCredit, FileInput, GuestEnvelope, HostEnvelope, OutputCredit,
+    SessionInput, guest_envelope, host_envelope,
 };
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks, FileStatRequest,
@@ -71,8 +73,80 @@ pub struct Record {
     pub resting: Mutex<Vec<String>>,
 }
 
+/// The guest's disk, which stands still while a test holds it: every call to it waits.
+#[derive(Default)]
+pub struct Disk {
+    still: Mutex<bool>,
+    moves: parking_lot::Condvar,
+    waiting: AtomicU32,
+}
+
+impl Disk {
+    /// Holds the disk until the answer is dropped, with a test that fails too: a runtime waits
+    /// for its blocked threads.
+    pub fn hold(self: &Arc<Disk>) -> StillDisk {
+        *self.still.lock() = true;
+        StillDisk(Arc::clone(self))
+    }
+
+    fn call(&self) {
+        let mut still = self.still.lock();
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        while *still {
+            self.moves.wait(&mut still);
+        }
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Waits until `calls` calls stand in the disk.
+    pub async fn stands(&self, calls: u32) {
+        let reached = async {
+            while self.waiting.load(Ordering::Acquire) < calls {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, reached)
+            .await
+            .expect("calls that wait for the disk");
+    }
+}
+
+/// A disk that stands still.
+pub struct StillDisk(Arc<Disk>);
+
+impl Drop for StillDisk {
+    fn drop(&mut self) {
+        *self.0.still.lock() = false;
+        self.0.moves.notify_all();
+    }
+}
+
+/// An upload's file on the disk.
+struct OnDisk {
+    file: Box<dyn UploadSink>,
+    disk: Arc<Disk>,
+}
+
+impl UploadSink for OnDisk {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.disk.call();
+        self.file.write_at(offset, data)
+    }
+
+    fn commit(self: Box<Self>) -> std::io::Result<()> {
+        self.disk.call();
+        self.file.commit()
+    }
+
+    fn abort(self: Box<Self>) {
+        self.file.abort();
+    }
+}
+
 /// The scripted guest.
 pub struct FakePlatform {
+    /// The disk under its files.
+    pub disk: Arc<Disk>,
     pub record: Arc<Record>,
     pub fail_seed: AtomicBool,
     pub gate: Arc<Notify>,
@@ -91,6 +165,7 @@ pub struct FakePlatform {
 impl FakePlatform {
     pub fn new() -> FakePlatform {
         FakePlatform {
+            disk: Arc::default(),
             record: Arc::new(Record::default()),
             fail_seed: AtomicBool::new(false),
             gate: Arc::new(Notify::new()),
@@ -362,7 +437,10 @@ impl GuestPlatform for FakePlatform {
     }
 
     fn open_upload(&self, open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError> {
-        agentrun_agent_core::files::open_upload(open)
+        Ok(Box::new(OnDisk {
+            file: agentrun_agent_core::files::open_upload(open)?,
+            disk: Arc::clone(&self.disk),
+        }))
     }
 
     fn open_download(&self, path: &str) -> Result<(Box<dyn DownloadSource>, u64), AgentError> {
@@ -370,6 +448,7 @@ impl GuestPlatform for FakePlatform {
     }
 
     fn stat(&self, request: &FileStatRequest) -> Result<FileStatResponse, AgentError> {
+        self.disk.call();
         agentrun_agent_core::files::stat(request)
     }
 
@@ -487,12 +566,19 @@ pub struct Client {
     reader: ReadHalf<DuplexStream>,
     writer: WriteHalf<DuplexStream>,
     next_request: u64,
+    /// How far the agent takes the input of each execution, as it last said after the start.
+    pub input_credit: HashMap<u64, u64>,
 }
 
 impl Client {
     /// Connects to `agent` over an in-memory pipe.
     pub fn connect<P: GuestPlatform>(agent: &Agent<P>) -> Client {
         let slot = agent.admit_connection().expect("a connection slot");
+        Client::served(agent, slot)
+    }
+
+    /// Connects to `agent` with the slot that its port gave.
+    pub fn served<P: GuestPlatform>(agent: &Agent<P>, slot: ConnectionSlot) -> Client {
         let (host, guest) = tokio::io::duplex(4 << 20);
         let agent = agent.clone();
         tokio::spawn(async move { agent.serve(guest, slot, 42).await });
@@ -501,6 +587,7 @@ impl Client {
             reader,
             writer,
             next_request: 1,
+            input_credit: HashMap::new(),
         }
     }
 
@@ -642,7 +729,22 @@ impl Client {
         .await;
     }
 
-    /// The next frame, or `None` once the agent closed the connection.
+    /// Takes stream `stream` of execution `id` up to `up_to`.
+    pub async fn output_credit(&mut self, id: u64, stream: OutputStream, up_to: u64) {
+        self.send_envelope(host_envelope::Payload::OutputCredit(OutputCredit {
+            process: Some(Credited::ExecutionId(id)),
+            stream: match stream {
+                OutputStream::Stdout => pb::OutputStream::Stdout,
+                OutputStream::Stderr => pb::OutputStream::Stderr,
+                OutputStream::Pty => pb::OutputStream::Pty,
+            } as i32,
+            up_to,
+        }))
+        .await;
+    }
+
+    /// The next frame, or `None` once the agent closed the connection. The credit for input is
+    /// kept and is no event.
     pub async fn next(&mut self) -> Option<Event> {
         tokio::time::timeout(WAIT, self.read_event())
             .await
@@ -655,6 +757,19 @@ impl Client {
     }
 
     async fn read_event(&mut self) -> Option<Event> {
+        loop {
+            match self.read_envelope().await?.payload.unwrap() {
+                guest_envelope::Payload::ExecutionCredit(credit) => {
+                    let before = self.input_credit.insert(credit.execution_id, credit.up_to);
+                    assert!(before.unwrap_or(0) < credit.up_to, "a credit fell");
+                }
+                guest_envelope::Payload::SessionCredit(_) => {}
+                payload => return Some(event_of(payload)),
+            }
+        }
+    }
+
+    async fn read_envelope(&mut self) -> Option<GuestEnvelope> {
         let mut header = [0u8; 4];
         if self.reader.read_exact(&mut header).await.is_err() {
             return None;
@@ -662,36 +777,7 @@ impl Client {
         let length = u32::from_be_bytes(header) as usize;
         let mut payload = vec![0u8; length];
         self.reader.read_exact(&mut payload).await.ok()?;
-        let envelope = GuestEnvelope::decode(&payload[..]).unwrap();
-        Some(match envelope.payload.unwrap() {
-            guest_envelope::Payload::ControlJson(json) => {
-                Event::Control(serde_json::from_slice(&json).unwrap())
-            }
-            guest_envelope::Payload::ExecutionOutput(output) => Event::ExecutionOutput {
-                id: output.execution_id,
-                stream: output.stream,
-                offset: output.offset,
-                data: output.data,
-            },
-            guest_envelope::Payload::SessionOutput(output) => Event::SessionOutput {
-                id: output.session_id,
-                stream: output.stream,
-                offset: output.offset,
-                data: output.data,
-            },
-            guest_envelope::Payload::FileOutput(output) => Event::FileOutput {
-                id: output.transfer_id,
-                offset: output.offset,
-                data: output.data,
-            },
-            guest_envelope::Payload::FileCredit(credit) => Event::FileCredit {
-                id: credit.transfer_id,
-                up_to: credit.up_to,
-            },
-            guest_envelope::Payload::ResponseData(data) => {
-                panic!("unexpected response data {data:?}")
-            }
-        })
+        Some(GuestEnvelope::decode(&payload[..]).unwrap())
     }
 
     /// The answer or refusal of request `request_id`; other frames before it are kept.
@@ -763,6 +849,36 @@ impl Client {
                 None => panic!("the connection ended before the exit"),
             }
         }
+    }
+}
+
+fn event_of(payload: guest_envelope::Payload) -> Event {
+    match payload {
+        guest_envelope::Payload::ControlJson(json) => {
+            Event::Control(serde_json::from_slice(&json).unwrap())
+        }
+        guest_envelope::Payload::ExecutionOutput(output) => Event::ExecutionOutput {
+            id: output.execution_id,
+            stream: output.stream,
+            offset: output.offset,
+            data: output.data,
+        },
+        guest_envelope::Payload::SessionOutput(output) => Event::SessionOutput {
+            id: output.session_id,
+            stream: output.stream,
+            offset: output.offset,
+            data: output.data,
+        },
+        guest_envelope::Payload::FileOutput(output) => Event::FileOutput {
+            id: output.transfer_id,
+            offset: output.offset,
+            data: output.data,
+        },
+        guest_envelope::Payload::FileCredit(credit) => Event::FileCredit {
+            id: credit.transfer_id,
+            up_to: credit.up_to,
+        },
+        other => panic!("unexpected frame {other:?}"),
     }
 }
 

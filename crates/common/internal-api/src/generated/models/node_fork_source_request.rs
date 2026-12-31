@@ -18,6 +18,9 @@ pub struct NodeForkSourceRequest {
     pub memory_compression: Option<models::MemoryCompression>,
     #[serde(rename = "hook_timeout_ms", skip_serializing_if = "Option::is_none")]
     pub hook_timeout_ms: Option<u32>,
+    /// Unix milliseconds. Past it nobody waits for the capture: a node that did not begin it runs no hook and captures nothing.
+    #[serde(rename = "not_after_ms", skip_serializing_if = "Option::is_none")]
+    pub not_after_ms: Option<i64>,
     #[serde(rename = "drop_page_cache", skip_serializing_if = "Option::is_none")]
     pub drop_page_cache: Option<bool>,
 }
@@ -36,6 +39,7 @@ impl NodeForkSourceRequest {
             child_plan_digest,
             memory_compression: None,
             hook_timeout_ms: None,
+            not_after_ms: None,
             drop_page_cache: None,
         }
     }

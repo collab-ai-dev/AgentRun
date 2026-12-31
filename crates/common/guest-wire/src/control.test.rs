@@ -55,7 +55,6 @@ fn each_frame_encodes_canonically_and_decodes_back() {
 fn every_object_refuses_an_unknown_field() {
     assert!(host(json!({"op": "keepalive"})).is_ok());
     assert!(host(json!({"op": "keepalive", "x": 1})).is_err());
-    assert!(host(json!({"op": "hello", "wire": "1.3", "x": 1})).is_err());
     let hello = |when: Value| host(json!({"op": "hello", "wire": "1.7", "idle_reclaim": when}));
     let when = json!({"after_secs": 0, "min_growth_mib": 1, "max_cpu_millicores": 1});
     assert!(hello(when.clone()).is_ok());
@@ -69,11 +68,6 @@ fn every_object_refuses_an_unknown_field() {
         wrong[field] = value.into();
         assert!(hello(wrong).is_err(), "{field}");
     }
-    assert!(
-        host(json!({"op": "hello", "wire": "1.3",
-            "restore": {"machine_id": "m", "wall_clock_unix_nanos": 1, "x": 1}}))
-        .is_err()
-    );
     assert!(
         host(
             json!({"op": "request", "request_id": 1, "idempotency_key": "k",
@@ -92,6 +86,24 @@ fn every_object_refuses_an_unknown_field() {
         serde_json::from_value::<Hello>(json!({"wire": "1.3", "restore": null})).is_err(),
         "an optional field refuses null"
     );
+}
+
+/// Neither end knows the other's wire while they greet, so what one says beyond what the other
+/// knows is passed over.
+#[test]
+fn a_greeting_may_say_more_than_its_reader_knows() {
+    let HostFrame::Hello(hello) = host(json!({"op": "hello", "wire": "1.99", "x": 1,
+        "restore": {"machine_id": "m", "wall_clock_unix_nanos": 1, "x": 1}}))
+    .unwrap() else {
+        panic!("a hello");
+    };
+    assert_eq!(hello.restore.unwrap().machine_id, "m");
+    let GuestFrame::HelloAck(ack) =
+        guest(json!({"op": "hello_ack", "wire": "1.99", "agent": "a", "x": {"y": 1}})).unwrap()
+    else {
+        panic!("a hello_ack");
+    };
+    assert_eq!(ack.agent, "a");
 }
 
 #[test]
@@ -163,9 +175,44 @@ fn every_host_frame_of_the_wire_decodes() {
         panic!("an execute");
     };
     assert_eq!(exec.argv, ["true"]);
-    let input = json!({"op": "execution_input", "execution_id": 1, "data": "YQ==", "eof": true});
-    assert!(host(input).is_ok());
     assert!(host(json!({"op": "kill_execution", "execution_id": 1, "grace_ms": 5})).is_ok());
+    assert!(host(json!({"op": "end_transfer", "transfer_id": 1})).is_ok());
+}
+
+#[test]
+fn a_streams_bytes_have_no_json_form() {
+    let input = json!({"op": "execution_input", "execution_id": 1, "data": "YQ==", "eof": true});
+    assert!(host(input).is_err());
+    let typed = json!({"op": "request", "request_id": 3, "idempotency_key": "i",
+        "request": {"operation": "session_input", "payload": {"session_id": 1, "data": "YQ=="}}});
+    assert!(host(typed).is_err());
+    for output in [
+        json!({"op": "stdout", "execution_id": 1, "offset": 0, "data": "YQ=="}),
+        json!({"op": "stderr", "execution_id": 1, "offset": 0, "data": "YQ=="}),
+        json!({"op": "session_output", "session_id": 1, "stream": "pty", "data": "YQ=="}),
+        json!({"op": "response_data", "request_id": 1, "data": "YQ=="}),
+    ] {
+        assert!(guest(output.clone()).is_err(), "{output}");
+    }
+}
+
+/// Neither end knows what the other reads until it has the other's version, so what greets may say
+/// more than the reader knows. Everything after it is exact.
+#[test]
+fn a_greeting_of_a_later_minor_is_read_for_what_is_known_of_it() {
+    let hello = json!({"op": "hello", "wire": "1.99", "x_later": [1],
+        "restore": {"machine_id": "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978", "wall_clock_unix_nanos": 1, "x_later": {}}});
+    let HostFrame::Hello(hello) = host(hello).unwrap() else {
+        panic!("a hello");
+    };
+    assert_eq!(
+        hello.restore.unwrap().machine_id,
+        "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978"
+    );
+    let ack = json!({"op": "hello_ack", "wire": "1.99", "agent": "a", "x_later": true});
+    assert!(matches!(guest(ack).unwrap(), GuestFrame::HelloAck(_)));
+    assert!(host(json!({"op": "hello", "x_later": 1})).is_err());
+    assert!(host(json!({"op": "keepalive", "x_later": 1})).is_err());
 }
 
 #[test]

@@ -14,6 +14,7 @@ use agentrun_agent_link::{
 };
 use agentrun_guest_wire::AgentErrorCode;
 use agentrun_guest_wire::operations::{AgentRequest, GuestAddress, GuestNativeNetwork};
+use agentrun_guest_wire::transport::AGENT_PORT;
 use support::{Agent, Bind, Vmm};
 use tokio::time::Instant;
 
@@ -36,7 +37,7 @@ fn guest(answers: impl IntoIterator<Item = Bind>) -> Guest {
     Guest {
         _dir: dir,
         vmm,
-        link: AgentLink::new(VsockTarget::Hybrid { socket }, config),
+        link: AgentLink::new(VsockTarget::Hybrid { socket }, AGENT_PORT, config),
     }
 }
 
@@ -153,7 +154,7 @@ async fn an_answer_that_is_no_binding_to_this_run_ends_the_wait_at_once() {
     let refused = guest([Bind::Refused(AgentErrorCode::InvalidRequest, false)]);
     let asked = binding(ServiceStart::Boot);
     let error = refused.link.bind_service(&asked, soon()).await.unwrap_err();
-    assert!(matches!(error, Error::Refused { .. }), "{error:?}");
+    assert!(error.refusal().is_some(), "{error:?}");
     assert!(error.disqualifies() && error.to_string().contains("not bound"));
     assert_eq!(refused.vmm.agent.binding_asked.lock().len(), 1);
 

@@ -4,65 +4,78 @@
 //! (taking a restore seed is the one piece of work it does), applies the reader class (input,
 //! kills, resizes, file bytes and credit) in frame order, and admits every other request into its
 //! class's jobs or refuses it at once. An admitted request runs to its end whatever happens to
-//! its connection.
+//! its connection. It holds its class's place while it works, and none while it waits for the peer
+//! to read its answer or for another request of its key.
+//!
+//! A peer that ends its side still gets its answers, its attached processes and its downloads. It
+//! can grant no more, so what it asked for comes as fast as it reads.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use agentrun_agent_state::{
-    Claim, Outcome, ProcessKind, ProcessRef, Refusal, RememberedAnswer, Resolution, UploadLookup,
+    Claim, ClaimTicket, Outcome, ProcessKind, ProcessRef, Refusal, RememberedAnswer, Resolution,
+    UploadLedger, UploadLookup,
 };
-use agentrun_guest_wire::agent::v1::{FileCredit, FileInput, SessionInput};
+use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
+use agentrun_guest_wire::agent::v1::{FileCredit, FileInput, OutputCredit, SessionInput};
 use agentrun_guest_wire::boot::ENVD_NAME;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, AttachRequest, AttachResponse, CloseSessionResponse,
-    CreateSessionRequest, CreateSessionResponse, DownloadOpened, ErrorFrame, ExchangeMarks,
-    ExecAccepted, ExecRequest, GuestFrame, Hello, HelloAck, HostFrame, InputRefusedFrame,
-    KillExecutionFrame, OpenTransferRequest, ProcessKind as WireProcessKind, Ready, RequestFrame,
-    Response, SessionKind, TransferDigest, TransferDirection, TransferFailedFrame, UploadOpened,
+    CreateSessionRequest, CreateSessionResponse, DownloadOpened, EndTransferFrame, ErrorFrame,
+    ExchangeMarks, ExecAccepted, ExecRequest, GuestFrame, Hello, HelloAck, HostFrame,
+    InputRefusedFrame, KillExecutionFrame, OpenTransferRequest, ProcessKind as WireProcessKind,
+    Ready, RequestFrame, Response, SessionKind, TransferDigest, TransferDirection,
+    TransferFailedFrame, TransferResult, UploadOpened,
 };
 use agentrun_guest_wire::requests::{OperationRules, RequestClass};
 use agentrun_guest_wire::{
-    AgentError, GuestWireVersion, IdempotencyKey, canonical_json, payload_length,
+    AgentError, FrameBuffer, GuestWireVersion, IdempotencyKey, canonical_json,
 };
-use base64::Engine;
-use bytes::{Bytes, BytesMut};
-use parking_lot::Mutex;
+use bytes::Bytes;
+use parking_lot::{Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::time::Instant;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::time::{Instant, sleep_until};
 
 use crate::agent::{ConnectionSlot, Reply, Shared};
 use crate::error::{conflict, exhausted, indeterminate, internal, invalid, not_found, unsupported};
-use crate::frames::{HostMessage, decode_host};
+use crate::frames::{HostMessage, decode_host, encode_guest, stream_of};
 use crate::hooks::check_set;
 use crate::operations::check;
-use crate::platform::{
-    DownloadSource, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen,
+use crate::platform::{GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen};
+use crate::process::{
+    Attach, Attached, Drain, Found, InputResult, Process, feed, forward, pump, tell_exit, wait_exit,
 };
-use crate::process::{Drain, InputResult, Process, feed, forward, pump, wait_exit};
-use crate::transfer::{Download, InputStep, Upload, UploadEnd, send_download, write_job};
-use crate::writer::{self, ControlLane, LaneSizes, Outbox};
+use crate::transfer::{
+    self, Download, InputStep, OpenSink, OpenSource, TransferEnd, end_frame, send_download,
+    write_job,
+};
+use crate::writer::{self, ControlLane, Credit, Ending, LaneSizes, Outbox};
 
 /// A PTY's size when the request names none.
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLUMNS: u16 = 80;
 
+/// The reader's buffer: what it reads at once of small frames.
+const READ_BLOCK: usize = 16 * 1024;
+
+/// How long a connection may take to say hello.
+const HELLO_WITHIN: Duration = Duration::from_secs(10);
+
+/// The executions whose ended input a connection remembers it was told of.
+const TOLD_MOST: usize = 1024;
+
+/// An upload of a connection.
+type Upload = transfer::Upload<ActivityGuard>;
+
 /// What the reader does after a frame.
 enum Flow {
     Continue,
     Close,
-}
-
-/// How the reader ended.
-enum Ending {
-    /// The peer ended its side between frames.
-    Clean,
-    /// A broken frame, a failed read, or a close the protocol asks for.
-    Broken,
 }
 
 /// Work still running for a connection: its jobs and the forwards of its attachments.
@@ -71,7 +84,9 @@ struct Activity {
     inner: Arc<(AtomicUsize, Notify)>,
 }
 
-struct ActivityGuard(Activity);
+/// Holds a connection whose peer ended its side open for work that still answers it.
+#[derive(Debug)]
+pub(crate) struct ActivityGuard(Activity);
 
 impl Activity {
     fn guard(&self) -> ActivityGuard {
@@ -105,10 +120,97 @@ struct Context<P> {
     id: u64,
     shared: Arc<Shared<P>>,
     outbox: Outbox,
-    uploads: Mutex<HashMap<u64, Arc<Upload>>>,
-    downloads: Mutex<HashMap<u64, Arc<Download>>>,
+    transfers: Mutex<Transfers>,
     request_ids: Mutex<HashSet<u64>>,
     activity: Activity,
+}
+
+/// The transfers of a connection, by their IDs.
+#[derive(Default)]
+struct Transfers {
+    /// Uploads, for as long as they are open.
+    uploads: HashMap<u64, Weak<Upload>>,
+    downloads: HashMap<u64, Arc<Download>>,
+    /// The peer ended its side: it sends no byte and grants none.
+    ended: bool,
+}
+
+impl<P> Context<P> {
+    /// Files `upload` among this connection's; where the peer ended its side meanwhile, one that
+    /// waits for bytes is let go at once.
+    fn hold_upload(&self, upload: &Arc<Upload>) {
+        let ended = {
+            let mut transfers = self.transfers.lock();
+            let open = &mut transfers.uploads;
+            open.retain(|_, upload| upload.strong_count() > 0);
+            open.insert(upload.transfer_id, Arc::downgrade(upload));
+            transfers.ended
+        };
+        if ended {
+            self.let_go(upload, true);
+        }
+    }
+
+    /// Detaches `upload`, for another connection to go on with; with `unfinished`, only one whose
+    /// last byte did not come.
+    fn let_go(&self, upload: &Upload, unfinished: bool) {
+        let mut ledger = self.shared.uploads.lock();
+        if upload.detach(self.id, unfinished) {
+            ledger.detached(&upload.key, upload.transfer_id);
+        }
+    }
+
+    fn uploads(&self) -> Vec<Arc<Upload>> {
+        let transfers = self.transfers.lock();
+        (transfers.uploads.values())
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    /// The peer ended its side. It can send no more bytes, so uploads that wait for some are for
+    /// others to go on with; and it can grant no more, so all that it asked for goes to it.
+    fn reader_ended(&self) {
+        let downloads: Vec<_> = {
+            let mut transfers = self.transfers.lock();
+            transfers.ended = true;
+            transfers.downloads.values().cloned().collect()
+        };
+        for upload in self.uploads() {
+            self.let_go(&upload, true);
+        }
+        for download in downloads {
+            download.grant(u64::MAX);
+        }
+        let processes: Vec<_> = {
+            let table = self.shared.processes.lock();
+            table
+                .records()
+                .map(|(_, process)| process.clone())
+                .collect()
+        };
+        for process in processes {
+            process.grant_all(self.id);
+        }
+    }
+
+    /// Attaches this connection to `process`.
+    fn attach(
+        &self,
+        process: &Arc<Process>,
+        held: &[agentrun_guest_wire::operations::StreamOffset],
+        window: Option<u64>,
+    ) -> Found {
+        let found = process.attach(Attach {
+            connection: self.id,
+            outbox: &self.outbox,
+            held,
+            window,
+        });
+        if self.transfers.lock().ended {
+            process.grant_all(self.id);
+        }
+        found
+    }
 }
 
 /// A request's failure, and whether its outcome cannot be known.
@@ -128,12 +230,14 @@ impl From<AgentError> for Failure {
 
 /// What follows an answer on the connection.
 enum Then {
-    /// The attached process's output, from the attachment's offsets.
-    Attach(Arc<Process>, u64),
+    /// The attached process's output, from the attachment's offsets, and its exit.
+    Attach(Attached),
+    /// The process's exit alone.
+    Exit(Arc<Process>),
     /// A download's bytes.
     Download {
         download: Arc<Download>,
-        source: Box<dyn DownloadSource>,
+        source: OpenSource,
         digest: bool,
     },
 }
@@ -142,6 +246,8 @@ enum Then {
 struct Handled {
     answer: AgentResponse,
     then: Option<Then>,
+    /// The credit whose first value the answer carries.
+    credit: Option<Arc<Credit>>,
     started: Option<ProcessRef>,
 }
 
@@ -150,7 +256,18 @@ impl Handled {
         Handled {
             answer,
             then: None,
+            credit: None,
             started: None,
+        }
+    }
+
+    /// `answer`, and then what `found` attached.
+    fn attached(answer: AgentResponse, found: Attached, started: Option<ProcessRef>) -> Handled {
+        Handled {
+            answer,
+            credit: Some(Arc::clone(&found.input)),
+            then: Some(Then::Attach(found)),
+            started,
         }
     }
 }
@@ -162,13 +279,34 @@ struct Job<P> {
     key: IdempotencyKey,
     request: AgentRequest,
     rules: &'static OperationRules,
-    _permits: Vec<OwnedSemaphorePermit>,
+    /// The place in its class, while it works.
+    place: Mutex<Option<OwnedSemaphorePermit>>,
+    /// Whether an answer was queued.
+    answered: AtomicBool,
+    _slot: OwnedSemaphorePermit,
     _activity: ActivityGuard,
 }
 
+impl<P> Job<P> {
+    /// The work is over, or waits for others: its place in its class is free.
+    fn give_place(&self) {
+        drop(self.place.lock().take());
+    }
+}
+
 impl<P> Drop for Job<P> {
+    /// A job that stopped without an answer, for a defect, says so: its caller would wait.
     fn drop(&mut self) {
         self.context.request_ids.lock().remove(&self.request_id);
+        if !self.answered.load(Ordering::Acquire)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let outbox = self.context.outbox.clone();
+            let frame = error_frame(Some(self.request_id), internal("the request stopped"));
+            runtime.spawn(async move {
+                let _ = outbox.send_control(&frame).await;
+            });
+        }
     }
 }
 
@@ -197,13 +335,15 @@ pub(crate) async fn serve<P, T>(
     let bounds = shared.bounds;
     let mut runs = shared.runs.subscribe();
     let (reader, write_half) = tokio::io::split(transport);
-    let (control, outbox, parts) = writer::lanes(LaneSizes {
+    let how = watch::Sender::new(Ending::Open);
+    let sizes = LaneSizes {
         control_frames: bounds.reader_control_frames,
         data_slots: bounds.data_lane_slots,
         data_bytes: bounds.connection_queue_bytes,
         file_slots: bounds.file_lane_slots,
         file_bytes: bounds.download_queue_bytes,
-    });
+    };
+    let (control, outbox, parts) = writer::lanes(sizes, how.subscribe());
     let keepalive = Arc::new(AtomicBool::new(false));
     let silence = Duration::from_millis(shared.keepalive_after_ms.load(Ordering::Acquire));
     let mut writer_task = tokio::spawn(writer::run(
@@ -216,11 +356,17 @@ pub(crate) async fn serve<P, T>(
         id: shared.next_connection.fetch_add(1, Ordering::AcqRel),
         shared,
         outbox,
-        uploads: Mutex::new(HashMap::new()),
-        downloads: Mutex::new(HashMap::new()),
+        transfers: Mutex::new(Transfers::default()),
         request_ids: Mutex::new(HashSet::new()),
         activity: Activity::default(),
     });
+    let said_hello = Arc::clone(&keepalive);
+    let silent = async move {
+        sleep_until(accepted + HELLO_WITHIN).await;
+        if said_hello.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
+    };
     let mut connection = Connection {
         context: Arc::clone(&context),
         control,
@@ -229,7 +375,8 @@ pub(crate) async fn serve<P, T>(
         accepted,
         accepted_uptime_us,
         in_flight: Arc::new(Semaphore::new(bounds.in_flight_per_connection)),
-        recovery_only: slot.recovery_only,
+        slot,
+        told: HashSet::new(),
     };
     let ending = tokio::select! {
         ending = connection.read(reader) => ending,
@@ -238,20 +385,23 @@ pub(crate) async fn serve<P, T>(
             writer_task.abort();
             Ending::Broken
         }
+        () = silent => Ending::Broken,
     };
-    if let Ending::Clean = ending {
+    how.send_replace(ending);
+    context.reader_ended();
+    if ending == Ending::HalfClosed {
         // A peer that ended only its side still hears its answers and its attached output.
         tokio::select! {
             () = context.activity.idle() => {}
             _ = &mut writer_task => {}
+            _ = runs.changed() => writer_task.abort(),
         }
     }
-    for upload in context.uploads.lock().drain().map(|(_, upload)| upload) {
-        if upload.detach(context.id) {
-            context.shared.uploads.lock().detached(&upload.key);
-        }
+    for upload in context.uploads() {
+        context.let_go(&upload, false);
     }
-    drop(connection);
+    let Connection { control, slot, .. } = connection;
+    drop(control);
     if !writer_task.is_finished() {
         let _ = writer_task.await;
     }
@@ -266,24 +416,22 @@ struct Connection<P> {
     accepted: Instant,
     accepted_uptime_us: u64,
     in_flight: Arc<Semaphore>,
-    recovery_only: bool,
+    slot: ConnectionSlot,
+    /// The executions whose input the peer was told is read no more.
+    told: HashSet<u64>,
 }
 
 impl<P: GuestPlatform> Connection<P> {
     async fn read<R: AsyncRead + Unpin>(&mut self, mut reader: R) -> Ending {
-        let mut buffer = BytesMut::with_capacity(16 * 1024);
+        let mut buffer = FrameBuffer::new(READ_BLOCK);
         loop {
-            let mut header = [0u8; 4];
-            let mut filled = 0;
-            while filled < header.len() {
-                match reader.read(&mut header[filled..]).await {
-                    Ok(0) if filled == 0 => return Ending::Clean,
+            let payload = match buffer.next_frame() {
+                Ok(Some(payload)) => payload,
+                Ok(None) => match reader.read_buf(buffer.space()).await {
+                    Ok(0) if buffer.is_empty() => return Ending::HalfClosed,
                     Ok(0) | Err(_) => return Ending::Broken,
-                    Ok(read) => filled += read,
-                }
-            }
-            let length = match payload_length(header) {
-                Ok(length) => length,
+                    Ok(_) => continue,
+                },
                 Err(_) => {
                     let _ = self.control.send(&error_frame(
                         None,
@@ -292,15 +440,6 @@ impl<P: GuestPlatform> Connection<P> {
                     return Ending::Broken;
                 }
             };
-            buffer.reserve(length);
-            while buffer.len() < length {
-                let want = (length - buffer.len()) as u64;
-                match (&mut reader).take(want).read_buf(&mut buffer).await {
-                    Ok(0) | Err(_) => return Ending::Broken,
-                    Ok(_) => {}
-                }
-            }
-            let payload = buffer.split_to(length).freeze();
             let message = match decode_host(payload) {
                 Ok(message) => message,
                 Err(error) => {
@@ -311,6 +450,9 @@ impl<P: GuestPlatform> Connection<P> {
                     return Ending::Broken;
                 }
             };
+            if self.control.room().await.is_err() {
+                return Ending::Broken;
+            }
             match self.handle(message) {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::Close) | Err(_) => return Ending::Broken,
@@ -352,18 +494,6 @@ impl<P: GuestPlatform> Connection<P> {
             HostMessage::Refused { request_id, error } => {
                 self.send(&error_frame(Some(request_id), error))
             }
-            HostMessage::Control(HostFrame::ExecutionInput(input)) => {
-                let data = match input.data.as_deref().map(decode_base64).transpose() {
-                    Ok(data) => data.unwrap_or_default(),
-                    Err(error) => return self.send(&error_frame(None, error)),
-                };
-                self.execution_input(
-                    input.execution_id,
-                    input.offset.unwrap_or(0),
-                    data,
-                    input.eof.unwrap_or(false),
-                )
-            }
             HostMessage::ExecutionInput {
                 execution_id,
                 offset,
@@ -371,9 +501,20 @@ impl<P: GuestPlatform> Connection<P> {
                 eof,
             } => self.execution_input(execution_id, offset, data, eof),
             HostMessage::Control(HostFrame::KillExecution(kill)) => self.kill_execution(kill),
+            HostMessage::Control(HostFrame::EndTransfer(end)) => {
+                self.end_transfer(end);
+                Ok(Flow::Continue)
+            }
             HostMessage::SessionInput(input) => self.session_input_frame(input),
             HostMessage::FileInput(input) => self.file_input(input),
-            HostMessage::FileCredit(credit) => self.file_credit(credit),
+            HostMessage::FileCredit(credit) => {
+                self.file_credit(credit);
+                Ok(Flow::Continue)
+            }
+            HostMessage::OutputCredit(credit) => {
+                self.output_credit(credit);
+                Ok(Flow::Continue)
+            }
         }
     }
 
@@ -485,8 +626,8 @@ impl<P: GuestPlatform> Connection<P> {
                 conflict(format!("request {request_id} is already in flight")),
             ));
         }
-        let permits = match self.admit(rules.class) {
-            Ok(permits) => permits,
+        let (slot, place) = match self.admit(rules.class) {
+            Ok(admitted) => admitted,
             Err(error) => {
                 self.context.request_ids.lock().remove(&request_id);
                 return self.send(&error_frame(Some(request_id), error));
@@ -498,7 +639,9 @@ impl<P: GuestPlatform> Connection<P> {
             key: idempotency_key,
             request,
             rules,
-            _permits: permits,
+            place: Mutex::new(Some(place)),
+            answered: AtomicBool::new(false),
+            _slot: slot,
             _activity: self.context.activity.guard(),
         };
         match rules.class {
@@ -512,10 +655,13 @@ impl<P: GuestPlatform> Connection<P> {
         Ok(Flow::Continue)
     }
 
-    /// Admits a request of `class`: a slot of this connection and a job of its class.
-    fn admit(&self, class: RequestClass) -> Result<Vec<OwnedSemaphorePermit>, AgentError> {
+    /// Admits a request of `class`: a slot of this connection and a place in its class.
+    fn admit(
+        &mut self,
+        class: RequestClass,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), AgentError> {
         let admission = &self.context.shared.admission;
-        if self.recovery_only && class == RequestClass::Ordinary {
+        if class == RequestClass::Ordinary && !self.slot.takes_ordinary() {
             return Err(exhausted(
                 "connections are full; this one takes only lifecycle and control work",
             ));
@@ -530,10 +676,10 @@ impl<P: GuestPlatform> Connection<P> {
             RequestClass::WriteBack => (&admission.write_back, "write-backs of disks are full"),
             RequestClass::Ordinary | RequestClass::Reader => (&admission.jobs, "jobs are full"),
         };
-        let job = Arc::clone(jobs)
+        let place = Arc::clone(jobs)
             .try_acquire_owned()
             .map_err(|_| exhausted(what))?;
-        Ok(vec![slot, job])
+        Ok((slot, place))
     }
 
     fn reader_request(
@@ -543,19 +689,6 @@ impl<P: GuestPlatform> Connection<P> {
     ) -> Result<Flow, crate::error::Error> {
         let shared = &self.context.shared;
         match request {
-            AgentRequest::SessionInput(input) => {
-                let data = match input.data.as_deref().map(decode_base64).transpose() {
-                    Ok(data) => data.unwrap_or_default(),
-                    Err(error) => return self.send(&error_frame(Some(request_id), error)),
-                };
-                self.session_input(
-                    request_id,
-                    input.session_id,
-                    input.offset.unwrap_or(0),
-                    data,
-                    input.eof.unwrap_or(false),
-                )
-            }
             AgentRequest::ResizePty(resize) => {
                 let session = ProcessRef {
                     kind: ProcessKind::Session,
@@ -618,7 +751,7 @@ impl<P: GuestPlatform> Connection<P> {
                 not_found(format!("no session {session_id}")),
             ));
         };
-        let answer = match process.offer_input(offset, data, eof, &shared.budgets) {
+        let answer = match process.offer_input(offset, data, eof) {
             InputResult::Taken { .. } => Ok(AgentResponse::SessionInputAccepted),
             InputResult::Short { accepted } => Err(exhausted(format!(
                 "the session's input room ended at offset {accepted}"
@@ -649,22 +782,38 @@ impl<P: GuestPlatform> Connection<P> {
             id: execution_id,
         };
         let Some(process) = shared.processes.lock().get(execution) else {
-            return self.send(&error_frame(
-                None,
-                not_found(format!("no execution {execution_id}")),
-            ));
+            return self.input_refused(execution_id, 0, true);
         };
-        match process.offer_input(offset, data, eof, &shared.budgets) {
+        match process.offer_input(offset, data, eof) {
             InputResult::Taken { .. } => Ok(Flow::Continue),
-            InputResult::Short { accepted }
-            | InputResult::Gap { accepted }
-            | InputResult::Closed { accepted } => {
-                self.send(&GuestFrame::InputRefused(InputRefusedFrame {
-                    execution_id,
-                    accepted,
-                }))
+            InputResult::Short { accepted } | InputResult::Gap { accepted } => {
+                self.input_refused(execution_id, accepted, false)
+            }
+            InputResult::Closed { accepted } => self.input_refused(execution_id, accepted, true),
+        }
+    }
+
+    /// Answers an execution's input that was not taken: once for each execution whose input
+    /// `ended`, whatever the peer had sent before it heard.
+    fn input_refused(
+        &mut self,
+        execution_id: u64,
+        accepted: u64,
+        ended: bool,
+    ) -> Result<Flow, crate::error::Error> {
+        if ended {
+            if self.told.len() >= TOLD_MOST {
+                self.told.clear();
+            }
+            if !self.told.insert(execution_id) {
+                return Ok(Flow::Continue);
             }
         }
+        self.send(&GuestFrame::InputRefused(InputRefusedFrame {
+            execution_id,
+            accepted,
+            ended: ended.then_some(true),
+        }))
     }
 
     fn kill_execution(&mut self, kill: KillExecutionFrame) -> Result<Flow, crate::error::Error> {
@@ -673,72 +822,90 @@ impl<P: GuestPlatform> Connection<P> {
             id: kill.execution_id,
         };
         let process = self.context.shared.processes.lock().get(execution);
-        match process {
-            Some(process) => {
-                self.context.shared.rest.signalled(process.pid);
-                process.kill(kill.grace_ms.map(Duration::from_millis));
-                Ok(Flow::Continue)
-            }
-            None => self.send(&error_frame(
-                None,
-                not_found(format!("no execution {}", kill.execution_id)),
-            )),
+        // One that is gone needs no kill, and its exit was told.
+        if let Some(process) = process {
+            self.context.shared.rest.signalled(process.pid);
+            process.kill(kill.grace_ms.map(Duration::from_millis));
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// The peer takes a stream of a process that it attached to as far as the credit says.
+    fn output_credit(&self, credit: OutputCredit) {
+        let (kind, id) = match credit.process {
+            Some(Credited::ExecutionId(id)) => (ProcessKind::Execution, id),
+            Some(Credited::SessionId(id)) => (ProcessKind::Session, id),
+            None => return,
+        };
+        let process = (self.context.shared.processes.lock()).get(ProcessRef { kind, id });
+        if let Some(process) = process
+            && let Some(stream) = stream_of(credit.stream)
+        {
+            process.grant_output(self.context.id, stream, credit.up_to);
         }
     }
 
     fn file_input(&mut self, input: FileInput) -> Result<Flow, crate::error::Error> {
-        let upload = self.context.uploads.lock().get(&input.transfer_id).cloned();
-        let Some(upload) = upload else {
-            return self.send(&failed(
-                input.transfer_id,
-                not_found(format!(
-                    "no upload {} on this connection",
-                    input.transfer_id
-                )),
-            ));
+        let transfer_id = input.transfer_id;
+        let shared = &self.context.shared;
+        let open =
+            (self.context.transfers.lock().uploads.get(&transfer_id)).and_then(Weak::upgrade);
+        let Some(upload) = open else {
+            // Of one that ended or went to another connection this one heard.
+            if transfer_id < shared.next_transfer.load(Ordering::Acquire) {
+                return Ok(Flow::Continue);
+            }
+            let none = not_found(format!("no upload {transfer_id} on this connection"));
+            return self.send(&failed(transfer_id, none));
         };
-        if !upload.attached_to(self.context.id) {
-            self.context.uploads.lock().remove(&input.transfer_id);
-            return self.send(&failed(
-                input.transfer_id,
-                conflict("the upload was taken over by another connection"),
-            ));
-        }
-        match upload.receive(input.offset, input.data, input.eof) {
+        let context = &self.context;
+        let hold = || context.activity.guard();
+        match upload.receive(context.id, input.offset, input.data, input.eof, hold) {
             InputStep::Queued => Ok(Flow::Continue),
             InputStep::StartJob => {
-                start_upload_job(Arc::clone(&self.context.shared), upload);
+                start_upload_job(Arc::clone(shared), upload);
+                Ok(Flow::Continue)
+            }
+            InputStep::Gone => {
+                context.transfers.lock().uploads.remove(&transfer_id);
                 Ok(Flow::Continue)
             }
             InputStep::Broken(error) => {
-                let shared = &self.context.shared;
-                if let Some(sink) = upload.end(&shared.upload_budget) {
-                    tokio::task::spawn_blocking(move || sink.abort());
-                }
-                shared.upload_ended(&upload, UploadEnd::Failed(error.clone()));
-                self.context.uploads.lock().remove(&input.transfer_id);
-                self.send(&failed(input.transfer_id, error))
+                drop(shared.end_upload(&upload, None));
+                self.send(&failed(transfer_id, error))
             }
         }
     }
 
-    fn file_credit(&mut self, credit: FileCredit) -> Result<Flow, crate::error::Error> {
-        if let Some(download) = self.context.downloads.lock().get(&credit.transfer_id) {
+    fn file_credit(&self, credit: FileCredit) {
+        if let Some(download) = (self.context.transfers.lock().downloads).get(&credit.transfer_id) {
             download.grant(credit.up_to);
         }
-        Ok(Flow::Continue)
+    }
+
+    /// The peer gives a transfer of this connection up.
+    fn end_transfer(&self, end: EndTransferFrame) {
+        let (upload, download) = {
+            let mut transfers = self.context.transfers.lock();
+            let upload = transfers.uploads.remove(&end.transfer_id);
+            (
+                upload.and_then(|upload| upload.upgrade()),
+                transfers.downloads.remove(&end.transfer_id),
+            )
+        };
+        if let Some(upload) = upload
+            && upload.held_by(self.context.id)
+        {
+            drop(self.context.shared.end_upload(&upload, None));
+        }
+        if let Some(download) = download {
+            download.stop();
+        }
     }
 }
 
 fn failed(transfer_id: u64, error: AgentError) -> GuestFrame {
     GuestFrame::TransferFailed(TransferFailedFrame { transfer_id, error })
-}
-
-fn decode_base64(text: &str) -> Result<Bytes, AgentError> {
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .map(Bytes::from)
-        .map_err(|_| invalid("the bytes are not standard base64"))
 }
 
 fn elapsed_us(since: Instant) -> u64 {
@@ -747,15 +914,17 @@ fn elapsed_us(since: Instant) -> u64 {
 
 fn start_upload_job<P: GuestPlatform>(shared: Arc<Shared<P>>, upload: Arc<Upload>) {
     tokio::spawn(async move {
-        let end = write_job(Arc::clone(&upload), Arc::clone(&shared.upload_budget)).await;
-        match end {
-            Some(end) => shared.upload_ended(&upload, end),
-            None => {
-                if upload.starved() {
-                    shared.starved_uploads.lock().push(Arc::downgrade(&upload));
-                }
-                shared.feed_starved();
-            }
+        let Some(end) = write_job(Arc::clone(&upload)).await else {
+            return;
+        };
+        let result = match &end {
+            TransferEnd::Done(result) => Some(result.clone()),
+            TransferEnd::Failed(_) => None,
+        };
+        // Told after it is remembered: an open of its key after this finds the result.
+        if let Some(client) = shared.end_upload(&upload, result) {
+            let frame = end_frame(upload.transfer_id, end);
+            let _ = client.outbox.send_control(&frame).await;
         }
     });
 }
@@ -798,49 +967,60 @@ async fn run_job<P: GuestPlatform>(job: Job<P>) {
 }
 
 async fn respond<P: GuestPlatform>(job: &Job<P>, outcome: Result<Handled, AgentError>) {
-    let outbox = &job.context.outbox;
-    match outcome {
+    job.give_place();
+    let context = &job.context;
+    let refusal = |error| error_frame(Some(job.request_id), error);
+    let (frame, credit, then) = match outcome {
         Ok(handled) => {
             let frame = response(job.request_id, handled.answer);
-            if outbox.send_control(&frame).await.is_err() {
-                return;
-            }
-            match handled.then {
-                None => {}
-                Some(Then::Attach(process, generation)) => {
-                    let guard = job.context.activity.guard();
-                    let outbox = outbox.clone();
-                    tokio::spawn(async move {
-                        forward(process, generation, outbox).await;
-                        drop(guard);
-                    });
-                }
-                Some(Then::Download {
-                    download,
-                    source,
-                    digest,
-                }) => {
-                    let guard = job.context.activity.guard();
-                    let context = Arc::clone(&job.context);
-                    tokio::spawn(async move {
-                        send_download(
-                            Arc::clone(&download),
-                            source,
-                            digest,
-                            context.outbox.clone(),
-                        )
-                        .await;
-                        context.downloads.lock().remove(&download.transfer_id);
-                        context.shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
-                        drop(guard);
-                    });
-                }
-            }
+            (frame, handled.credit, handled.then)
         }
+        Err(error) => (refusal(error), None, None),
+    };
+    let (encoded, credit, then) = match encode_guest(&frame) {
+        Ok(encoded) => (Ok(encoded), credit, then),
         Err(error) => {
-            let _ = outbox
-                .send_control(&error_frame(Some(job.request_id), error))
-                .await;
+            let error = internal(format!("the answer fits no frame: {error}"));
+            (encode_guest(&refusal(error)), None, None)
+        }
+    };
+    let Ok(encoded) = encoded else {
+        return;
+    };
+    job.answered.store(true, Ordering::Release);
+    if (context.outbox.send_answer(encoded, credit).await).is_err() {
+        return;
+    }
+    let guard = context.activity.guard();
+    let outbox = context.outbox.clone();
+    match then {
+        None => {}
+        Some(Then::Attach(attached)) => {
+            let connection = context.id;
+            tokio::spawn(async move {
+                forward(attached, connection, outbox).await;
+                drop(guard);
+            });
+        }
+        Some(Then::Exit(process)) => {
+            tokio::spawn(async move {
+                tell_exit(process, outbox).await;
+                drop(guard);
+            });
+        }
+        Some(Then::Download {
+            download,
+            source,
+            digest,
+        }) => {
+            let context = Arc::clone(context);
+            tokio::spawn(async move {
+                send_download(Arc::clone(&download), source, digest, outbox).await;
+                let mut transfers = context.transfers.lock();
+                transfers.downloads.remove(&download.transfer_id);
+                drop(transfers);
+                drop(guard);
+            });
         }
     }
 }
@@ -851,18 +1031,58 @@ fn digest(request: &AgentRequest) -> Option<[u8; 32]> {
     Some(Sha256::digest(&bytes).into())
 }
 
+/// A claim on a key, which ends with this whatever becomes of the request: one that stopped for a
+/// defect would keep its key for good, and those that wait for it with it.
+struct Claimed<'a, P> {
+    shared: &'a Shared<P>,
+    ticket: Option<ClaimTicket>,
+    uncertain: bool,
+}
+
+impl<P> Claimed<'_, P> {
+    fn settle(mut self, outcome: Outcome<Reply>) {
+        if let Some(ticket) = self.ticket.take() {
+            self.shared.settle(ticket, outcome);
+        }
+    }
+}
+
+impl<P> Drop for Claimed<'_, P> {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return;
+        };
+        let outcome = match self.uncertain {
+            true => Outcome::Indeterminate,
+            false => Outcome::Unchanged(Reply::Refused(internal("the request stopped"))),
+        };
+        self.shared.settle(ticket, outcome);
+    }
+}
+
+/// The refusal of a request whose key's outcome cannot be known.
+fn unknown_outcome() -> AgentError {
+    indeterminate("the outcome of the request under this key cannot be known")
+}
+
 /// Runs a request remembered under its key.
 async fn remembered<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, AgentError> {
     let shared = &job.context.shared;
     let digest = digest(&job.request)
         .ok_or_else(|| invalid("the request holds a number that is not an integer"))?;
-    let (waiter, heard) = oneshot::channel();
+    let uncertain = job.rules.uncertain;
+    let (waiter, mut heard) = oneshot::channel();
     let claim = shared
         .idempotency
         .lock()
-        .claim(&job.key, digest, job.rules.uncertain, move || waiter);
+        .claim(&job.key, digest, uncertain, move || waiter);
     match claim {
         Claim::Run(ticket) => {
+            let claimed = Claimed {
+                shared: shared.as_ref(),
+                ticket: Some(ticket),
+                uncertain,
+            };
             let result = handle(job).await;
             let outcome = match &result {
                 Ok(handled) => Outcome::Answer {
@@ -878,10 +1098,7 @@ async fn remembered<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, AgentErro
             if matches!(job.request, AgentRequest::RunHook(_)) && result.is_ok() {
                 shared.hooks.answered(job.key.as_str());
             }
-            let woken = shared.idempotency.lock().finish(ticket, outcome);
-            for (waiter, resolution) in woken {
-                let _ = waiter.send(resolution);
-            }
+            claimed.settle(outcome);
             result.map_err(|failure| {
                 if failure.indeterminate {
                     indeterminate(failure.error.message)
@@ -890,44 +1107,67 @@ async fn remembered<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, AgentErro
                 }
             })
         }
-        Claim::Wait => match heard.await {
-            Ok(Resolution::Answer(remembered)) => replay(job, remembered),
-            Ok(Resolution::Unchanged(Reply::Refused(error))) => Err(error),
-            Ok(Resolution::Unchanged(Reply::Answer(answer))) => Ok(Handled::answer(answer)),
-            Ok(Resolution::Indeterminate) => Err(indeterminate(
-                "the outcome of the request under this key cannot be known",
-            )),
-            Err(_) => Err(internal("the request under this key stopped")),
-        },
+        Claim::Wait => {
+            job.give_place();
+            let resolution = tokio::select! {
+                resolution = &mut heard => resolution,
+                () = job.context.outbox.closed() => {
+                    heard.close();
+                    let mut table = shared.idempotency.lock();
+                    table.drop_waiters(&job.key, |waiter| waiter.is_closed());
+                    return Err(internal("the connection ended"));
+                }
+            };
+            match resolution {
+                Ok(Resolution::Answer(remembered)) => replay(job, remembered),
+                Ok(Resolution::Unchanged(Reply::Refused(error))) => Err(error),
+                Ok(Resolution::Unchanged(Reply::Answer(answer))) => Ok(Handled::answer(answer)),
+                Ok(Resolution::Indeterminate) => Err(unknown_outcome()),
+                Err(_) => Err(internal("the request under this key stopped")),
+            }
+        }
         Claim::Answer(remembered) => replay(job, remembered),
         Claim::Conflict => Err(conflict("the key holds a different request")),
-        Claim::Indeterminate => Err(indeterminate(
-            "the outcome of the request under this key cannot be known",
-        )),
-        Claim::Exhausted(what) => Err(exhausted(format!("{what} are full"))),
+        Claim::Indeterminate => Err(unknown_outcome()),
+        Claim::Exhausted { what, retryable } => Err(AgentError {
+            retryable,
+            ..exhausted(format!("{what} are full"))
+        }),
     }
 }
 
-/// Answers a remembered outcome; a remembered start attaches this connection from the first
-/// byte, and one whose process was forgotten since is answered alone.
+/// How far each stream of the process that `request` starts may go past what its client granted.
+fn window_of(request: &AgentRequest) -> Option<u64> {
+    match request {
+        AgentRequest::Execute(request) => request.output_window,
+        AgentRequest::CreateSession(request) => request.output_window,
+        AgentRequest::Attach(request) => request.output_window,
+        _ => None,
+    }
+}
+
+/// Answers a remembered outcome. A remembered start attaches this connection from the first byte
+/// kept; one whose process the agent forgot since has nothing to follow, and says so.
 fn replay<P: GuestPlatform>(
     job: &Job<P>,
     remembered: RememberedAnswer<Reply>,
 ) -> Result<Handled, AgentError> {
-    let answer = match remembered.answer {
+    let mut answer = match remembered.answer {
         Reply::Answer(answer) => answer,
         Reply::Refused(error) => return Err(error),
     };
-    let then = remembered.started.and_then(|reference| {
-        let process = job.context.shared.processes.lock().get(reference)?;
-        let (_, _, _, generation) = process.attach(&[]);
-        Some(Then::Attach(process, generation))
-    });
-    Ok(Handled {
-        answer,
-        then,
-        started: remembered.started,
-    })
+    let Some(reference) = remembered.started else {
+        return Ok(Handled::answer(answer));
+    };
+    let process = (job.context.shared.processes.lock().get(reference))
+        .ok_or_else(|| not_found("the process that this request started is forgotten"))?;
+    let found = job.context.attach(&process, &[], window_of(&job.request));
+    match &mut answer {
+        AgentResponse::ExecAccepted(accepted) => accepted.input_credit = Some(found.input_credit),
+        AgentResponse::SessionCreated(created) => created.input_credit = Some(found.input_credit),
+        _ => {}
+    }
+    Ok(Handled::attached(answer, found.attached, Some(reference)))
 }
 
 async fn handle<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, Failure> {
@@ -969,9 +1209,7 @@ async fn handle<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, Failure> {
                 .map_err(|_| internal("the stat stopped"))??;
             Ok(Handled::answer(AgentResponse::FileStat(stat)))
         }
-        AgentRequest::SessionInput(_) | AgentRequest::ResizePty(_) => {
-            Err(internal("the request is of the reader's class").into())
-        }
+        AgentRequest::ResizePty(_) => Err(internal("the request is of the reader's class").into()),
         AgentRequest::SetHooks(request) => {
             check_set(request)?;
             shared.hooks.set(request.clone());
@@ -1051,20 +1289,13 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         .reserve(ProcessKind::Execution, request.name.as_deref());
     let reference = match reserved {
         Ok(reference) => reference,
+        // It keeps its client: this one attaches to it by its ID, if it wants to.
         Err(Refusal::NameRunning(running)) => {
-            let process = shared.processes.lock().get(running);
-            let then = process.map(|process| {
-                let (_, _, _, generation) = process.attach(&[]);
-                Then::Attach(process, generation)
-            });
-            return Ok(Handled {
-                answer: AgentResponse::ExecAccepted(ExecAccepted {
-                    started: false,
-                    execution_id: running.id,
-                }),
-                then,
-                started: Some(running),
-            });
+            return Ok(Handled::answer(AgentResponse::ExecAccepted(ExecAccepted {
+                started: false,
+                execution_id: running.id,
+                input_credit: None,
+            })));
         }
         Err(Refusal::Exhausted) => return Err(exhausted("live processes are full").into()),
     };
@@ -1089,15 +1320,13 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         (Some(name), false) => shared.supervisor.release(name),
         (None, _) => {}
     }
-    let (_, _, _, generation) = process.attach(&[]);
-    Ok(Handled {
-        answer: AgentResponse::ExecAccepted(ExecAccepted {
-            started: true,
-            execution_id: reference.id,
-        }),
-        then: Some(Then::Attach(process, generation)),
-        started: Some(reference),
-    })
+    let found = job.context.attach(&process, &[], window_of(&job.request));
+    let answer = AgentResponse::ExecAccepted(ExecAccepted {
+        started: true,
+        execution_id: reference.id,
+        input_credit: Some(found.input_credit),
+    });
+    Ok(Handled::attached(answer, found.attached, Some(reference)))
 }
 
 async fn create_session<P: GuestPlatform>(
@@ -1133,15 +1362,13 @@ async fn create_session<P: GuestPlatform>(
         oom_score_adj: None,
     };
     let process = launch(shared, reference, None, spec, Drain::Bounded).await?;
-    let (_, _, _, generation) = process.attach(&[]);
-    Ok(Handled {
-        answer: AgentResponse::SessionCreated(CreateSessionResponse {
-            kind: request.kind,
-            session_id: reference.id,
-        }),
-        then: Some(Then::Attach(process, generation)),
-        started: Some(reference),
-    })
+    let found = job.context.attach(&process, &[], window_of(&job.request));
+    let answer = AgentResponse::SessionCreated(CreateSessionResponse {
+        kind: request.kind,
+        session_id: reference.id,
+        input_credit: Some(found.input_credit),
+    });
+    Ok(Handled::attached(answer, found.attached, Some(reference)))
 }
 
 /// Starts a reserved process and its tasks: a reader for each stream, a feeder for its input,
@@ -1171,6 +1398,7 @@ pub(crate) async fn launch<P: GuestPlatform>(
         pid,
         &streams,
         spawned.control,
+        Arc::clone(&shared.budgets),
     ));
     shared
         .processes
@@ -1182,28 +1410,19 @@ pub(crate) async fn launch<P: GuestPlatform>(
     }
     for (index, (_, output)) in spawned.outputs.into_iter().enumerate() {
         let reclaimer = Arc::clone(shared);
-        let task = tokio::spawn(pump(
-            Arc::clone(&process),
-            index,
-            output,
-            Arc::clone(&shared.budgets),
-            move |need| reclaimer.reclaim_output(need),
-        ));
+        let task = tokio::spawn(pump(Arc::clone(&process), index, output, move |need| {
+            reclaimer.reclaim_output(need)
+        }));
         process.add_task(task);
     }
     if let Some(input) = spawned.input {
-        let task = tokio::spawn(feed(
-            Arc::clone(&process),
-            input,
-            Arc::clone(&shared.budgets),
-        ));
+        let task = tokio::spawn(feed(Arc::clone(&process), input));
         process.add_task(task);
     }
     let waiter_shared = Arc::clone(shared);
     let waited = Arc::clone(&process);
     tokio::spawn(async move {
-        let budgets = Arc::clone(&waiter_shared.budgets);
-        wait_exit(Arc::clone(&waited), budgets, drain).await;
+        wait_exit(Arc::clone(&waited), drain).await;
         {
             let mut leaders = waiter_shared.leaders.lock();
             if leaders
@@ -1218,7 +1437,7 @@ pub(crate) async fn launch<P: GuestPlatform>(
             .lock()
             .exited(reference, name.as_deref());
         for record in evicted {
-            record.release_output(&waiter_shared.budgets);
+            record.forgotten();
         }
     });
     Ok(process)
@@ -1240,42 +1459,51 @@ fn attach<P: GuestPlatform>(job: &Job<P>, request: &AttachRequest) -> Result<Han
         .lock()
         .get(reference)
         .ok_or_else(|| not_found(format!("no process {} of that kind", request.id)))?;
-    let (output, input_offset, exit_code, generation) =
-        process.attach(request.output.as_deref().unwrap_or_default());
-    Ok(Handled {
-        answer: AgentResponse::Attached(AttachResponse {
+    let answer = |output, input_offset, input_credit, exit_code| {
+        AgentResponse::Attached(AttachResponse {
             kind: request.kind,
             id: request.id,
             output,
             input_offset,
             exit_code,
-        }),
-        then: Some(Then::Attach(process, generation)),
-        started: None,
-    })
+            input_credit,
+        })
+    };
+    if request.exit_only == Some(true) {
+        let (input_offset, exit_code) = process.standing();
+        return Ok(Handled {
+            then: Some(Then::Exit(process)),
+            ..Handled::answer(answer(Vec::new(), input_offset, None, exit_code))
+        });
+    }
+    let held = request.output.as_deref().unwrap_or_default();
+    let found = job.context.attach(&process, held, request.output_window);
+    let answer = answer(
+        found.output,
+        found.input_offset,
+        Some(found.input_credit),
+        found.exit_code,
+    );
+    Ok(Handled::attached(answer, found.attached, None))
 }
 
-/// Makes room for one more transfer: at the cap, the upload without a connection longest is
-/// reclaimed.
-fn room_for_transfer<P: GuestPlatform>(shared: &Shared<P>) -> Result<(), AgentError> {
-    if shared.open_transfers.load(Ordering::Acquire) < shared.bounds.open_transfers {
-        return Ok(());
+/// A place for one more transfer: at the cap, that of the upload without a connection longest.
+/// One whose bytes are being written has its place until they are.
+fn place_for_transfer<P: GuestPlatform>(
+    shared: &Shared<P>,
+) -> Result<OwnedSemaphorePermit, AgentError> {
+    if let Ok(place) = Arc::clone(&shared.transfers).try_acquire_owned() {
+        return Ok(place);
     }
-    let reclaimed = {
-        let mut ledger = shared.uploads.lock();
-        let key = ledger.longest_detached().map(str::to_string);
-        key.and_then(|key| ledger.remove(&key))
+    let mut ledger = shared.uploads.lock();
+    let reclaimed = (ledger.detached_first().into_iter())
+        .find_map(|upload| Some((Arc::clone(upload), upload.reclaim()?)));
+    let Some((upload, sink)) = reclaimed else {
+        return Err(exhausted("open transfers are full"));
     };
-    match reclaimed {
-        Some(upload) => {
-            if let Some(sink) = upload.end(&shared.upload_budget) {
-                tokio::task::spawn_blocking(move || sink.abort());
-            }
-            shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
-            Ok(())
-        }
-        None => Err(exhausted("open transfers are full")),
-    }
+    ledger.remove(&upload.key, upload.transfer_id);
+    drop(ledger);
+    Ok(sink.give_up())
 }
 
 async fn open_transfer<P: GuestPlatform>(
@@ -1287,10 +1515,10 @@ async fn open_transfer<P: GuestPlatform>(
     let digest = request.digest == Some(TransferDigest::Sha256);
     match request.direction {
         TransferDirection::Upload(upload) => {
-            if let Some(handled) = take_over_upload(job)? {
+            if let Some(handled) = known_upload(job) {
                 return Ok(handled);
             }
-            room_for_transfer(shared)?;
+            let place = place_for_transfer(shared)?;
             let transfer_id = shared.next_transfer.fetch_add(1, Ordering::AcqRel);
             let open = UploadOpen {
                 path: request.path.clone(),
@@ -1301,51 +1529,36 @@ async fn open_transfer<P: GuestPlatform>(
                 transfer_id,
             };
             let platform = Arc::clone(&shared.platform);
-            let sink = tokio::task::spawn_blocking(move || platform.open_upload(&open))
-                .await
-                .map_err(|_| internal("the open stopped"))??;
-            let upload = Arc::new(Upload::new(
-                transfer_id,
-                job.key.as_str(),
-                sink,
-                shared.bounds.upload_window,
-                digest,
-            ));
-            {
-                let mut ledger = shared.uploads.lock();
-                if !matches!(ledger.lookup(job.key.as_str()), UploadLookup::Absent) {
-                    drop(ledger);
-                    if let Some(sink) = upload.end(&shared.upload_budget) {
-                        tokio::task::spawn_blocking(move || sink.abort());
-                    }
-                    return take_over_upload(job)?
-                        .ok_or_else(|| conflict("the upload under this key changed").into());
-                }
-                ledger.insert(job.key.as_str(), Arc::clone(&upload));
+            let sink = tokio::task::spawn_blocking(move || {
+                (platform.open_upload(&open)).map(|sink| OpenSink { sink, place })
+            })
+            .await
+            .map_err(|_| internal("the open stopped"))??;
+            let window = shared.bounds.upload_window;
+            let key = job.key.as_str();
+            let upload = Arc::new(Upload::new(transfer_id, key, sink, window, digest));
+            let mut ledger = shared.uploads.lock();
+            if matches!(ledger.lookup(key), UploadLookup::Absent) {
+                ledger.insert(key, transfer_id, Arc::clone(&upload));
+                return Ok(take_upload(context, ledger, &upload));
             }
-            shared.open_transfers.fetch_add(1, Ordering::AcqRel);
-            let (offset, credit) =
-                upload.attach(context.id, context.outbox.clone(), &shared.upload_budget);
-            if upload.starved() {
-                shared.starved_uploads.lock().push(Arc::downgrade(&upload));
+            drop(ledger);
+            // Another open of the key was faster.
+            if let Some((Some(sink), _)) = upload.end() {
+                sink.abort();
             }
-            context
-                .uploads
-                .lock()
-                .insert(transfer_id, Arc::clone(&upload));
-            Ok(Handled::answer(AgentResponse::UploadOpened(UploadOpened {
-                transfer_id,
-                offset,
-                credit,
-            })))
+            known_upload(job).ok_or_else(|| conflict("the upload under this key changed").into())
         }
         TransferDirection::Download(download) => {
-            room_for_transfer(shared)?;
+            let place = place_for_transfer(shared)?;
             let platform = Arc::clone(&shared.platform);
             let path = request.path.clone();
-            let (source, size) = tokio::task::spawn_blocking(move || platform.open_download(&path))
-                .await
-                .map_err(|_| internal("the open stopped"))??;
+            let (source, size) = tokio::task::spawn_blocking(move || {
+                (platform.open_download(&path))
+                    .map(|(source, size)| (OpenSource { source, place }, size))
+            })
+            .await
+            .map_err(|_| internal("the open stopped"))??;
             let offset = download.offset.unwrap_or(0);
             let end = match download.length {
                 Some(length) => offset.saturating_add(length),
@@ -1354,61 +1567,74 @@ async fn open_transfer<P: GuestPlatform>(
             };
             let transfer_id = shared.next_transfer.fetch_add(1, Ordering::AcqRel);
             let download = Arc::new(Download::new(transfer_id, offset, end, download.window));
-            shared.open_transfers.fetch_add(1, Ordering::AcqRel);
-            context
-                .downloads
-                .lock()
-                .insert(transfer_id, Arc::clone(&download));
+            let ended = {
+                let mut transfers = context.transfers.lock();
+                transfers
+                    .downloads
+                    .insert(transfer_id, Arc::clone(&download));
+                transfers.ended
+            };
+            if ended {
+                download.grant(u64::MAX);
+            }
+            let answer = AgentResponse::DownloadOpened(DownloadOpened {
+                transfer_id,
+                offset,
+                size,
+            });
             Ok(Handled {
-                answer: AgentResponse::DownloadOpened(DownloadOpened {
-                    transfer_id,
-                    offset,
-                    size,
-                }),
                 then: Some(Then::Download {
                     download,
                     source,
                     digest,
                 }),
-                started: None,
+                ..Handled::answer(answer)
             })
         }
     }
 }
 
-/// An open with the key of an upload that has not ended takes it over; one with the key of an
-/// upload that ended answers its result.
-fn take_over_upload<P: GuestPlatform>(job: &Job<P>) -> Result<Option<Handled>, Failure> {
-    let context = &job.context;
-    let shared = &context.shared;
-    let found = {
-        let ledger = shared.uploads.lock();
-        match ledger.lookup(job.key.as_str()) {
-            UploadLookup::Open(upload) => Some(Ok(Arc::clone(upload))),
-            UploadLookup::Completed(result) => Some(Err(result.clone())),
-            UploadLookup::Absent => None,
+/// What an open finds under its key: an upload that has not ended is taken over, and one that ended
+/// answers its result.
+fn known_upload<P: GuestPlatform>(job: &Job<P>) -> Option<Handled> {
+    let ledger = job.context.shared.uploads.lock();
+    match ledger.lookup(job.key.as_str()) {
+        UploadLookup::Open(upload) => {
+            let upload = Arc::clone(upload);
+            Some(take_upload(&job.context, ledger, &upload))
         }
-    };
-    match found {
-        None => Ok(None),
-        Some(Err(result)) => Ok(Some(Handled::answer(AgentResponse::UploadCompleted(
-            result,
-        )))),
-        Some(Ok(upload)) => {
-            shared.uploads.lock().attached(job.key.as_str());
-            let (offset, credit) =
-                upload.attach(context.id, context.outbox.clone(), &shared.upload_budget);
-            context
-                .uploads
-                .lock()
-                .insert(upload.transfer_id, Arc::clone(&upload));
-            Ok(Some(Handled::answer(AgentResponse::UploadOpened(
-                UploadOpened {
-                    transfer_id: upload.transfer_id,
-                    offset,
-                    credit,
-                },
-            ))))
-        }
+        UploadLookup::Completed(result) => Some(Handled::answer(AgentResponse::UploadCompleted(
+            result.clone(),
+        ))),
+        UploadLookup::Absent => None,
+    }
+}
+
+/// Attaches `upload` to the connection of `context`, in one step of the `ledger`: its end is told
+/// to the connection that has it then. The one that had it hears that it is gone.
+fn take_upload<P: GuestPlatform>(
+    context: &Context<P>,
+    mut ledger: MutexGuard<'_, UploadLedger<Arc<Upload>, TransferResult>>,
+    upload: &Arc<Upload>,
+) -> Handled {
+    let transfer_id = upload.transfer_id;
+    let hold = || context.activity.guard();
+    let (opened, before) = upload.attach(context.id, context.outbox.clone(), hold);
+    ledger.attached(&upload.key, transfer_id);
+    drop(ledger);
+    context.hold_upload(upload);
+    if let Some(before) = before {
+        let gone = conflict("the upload was taken over by another connection");
+        tokio::spawn(async move {
+            let _ = before.outbox.send_control(&failed(transfer_id, gone)).await;
+        });
+    }
+    Handled {
+        credit: Some(opened.credit),
+        ..Handled::answer(AgentResponse::UploadOpened(UploadOpened {
+            transfer_id,
+            offset: opened.offset,
+            credit: opened.up_to,
+        }))
     }
 }

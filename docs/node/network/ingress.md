@@ -58,6 +58,11 @@ hint; a wrong hint costs one `not_here` and a retry.
 
 ## The order of checks
 
+0. Refuse, with `400 invalid_ingress_request`, what two servers could read differently: a body whose end is stated twice or in a form that
+is not understood, and on the internal route a path with a `.` or `..` segment (plain or encoded) or a query that still has the `cap` of the
+client. The public ingress refuses the same by the same code; the owner is the last server before the guest, whoever sends. An encoded
+separator (`%2F`) passes both: the interfaces of package registries use it.
+
 1. Verify the ticket's signature, key, expiry and scope, offline ([contracts/tickets.md](../../contracts/tickets.md)).
 
 2. Answer `not_here` (421, marked with `x-agentrun-owner-not-here`) for a sandbox the route table does not
@@ -78,7 +83,9 @@ the state.
 6. For a paused sandbox, wake it ([Wake](#wake)); on the SDK route, take a pass through its gate. From here the route of the run that is
 reached decides, and nothing that was read of the one before.
 
-7. Bind the session to the run it reaches, and dial the guest through the VMM's hybrid vsock socket.
+7. Bind the session to the run it reaches, and dial the guest through the VMM's hybrid vsock socket. Only the route moves a sandbox to
+another run: a request that read an older route by then is refused (`503`, `Retry-After: 1`; nothing was sent to the guest) and ends no
+session of the new run.
 
 8. Relay bytes. An agent stream ends when either peer is silent for `agent_silence_secs` (45; both ends send a
 keepalive after 15 s of quiet, so this judges liveness, never whether a command prints). A port stream
@@ -117,6 +124,9 @@ its row's paused state, which no session reaches without a ticket that only a ta
 a route, and owner ingress answers `not_here` for it; an unchanged projection sends nothing. A network process that has heard no full state answers every request with a
 retryable 503.
 
+**A route that this build cannot read is a closed route and not a missing one**: its sandbox takes no session (`503`, retryable,
+`agentrun_net_routes_unreadable_total`). `not_here` would send the caller to the control plane, which names this node again.
+
 The **data-plane state** (`open` or `held`) is not in the row: the control process holds it for a guest in a state
 no session may meet, and the last release opens it. A row committed during a hold keeps the route held.
 
@@ -127,7 +137,11 @@ no session may meet, and the last release opens it. A row committed during a hol
 | `paused` with `auto_resume = false`, or with resume mode `cold_boot` | 409 `explicit_resume_required`: an explicit resume still resumes it |
 | Every other state | Refused (`agentrun_net_session_refusals_total{reason="state"}`; a hold counts `held`) |
 
-A guest keeps its data plane through an operation on its sandbox: a snapshot or a fork does not cut sessions.
+A guest keeps its data plane through an operation on its sandbox: a snapshot or a fork does not cut sessions. **A snapshot that has the guest
+unmount something holds the data plane from before the first unmount until everything is mounted again**
+([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md)): a program that a new session started in between would write beside the mount, or
+keep the empty directory open. A snapshot that takes nothing from its guest holds nothing, since its guest stops for some milliseconds. A
+control process that ends in between does not hold the data plane when it starts again; it has the guest mount what it lacks.
 
 ### Routes on their way to running
 
@@ -172,8 +186,13 @@ A request for a paused sandbox whose resume mode is `memory_restore` asks the co
 it found, on the channel (`Resume`), and waits up to 60 s for the answer (`Resumed`). The control process runs it in
 the start lane, as every other start, under an operation ID derived from the sandbox and the paused execution
 ([contracts/identity.md](../../contracts/identity.md#operations): a traffic resume of a paused run), so every request that asks during one pause
-joins one idempotent resume. A resume that fails answers the request with the resume's error, mapped by
-[contracts/errors.md](../../contracts/errors.md#data-plane-errors). A wake resumes only on the owner node: a
+joins one resume. At most four wakes for each place of that lane wait or run (a constant); past it a wake is refused at once with the
+seconds to wait, 1 to 10, so a burst of traffic to paused sandboxes does not stand in front of every other start of the node. A resume that left the sandbox paused as it was is begun again by the next request: a node that was full for a moment, or a
+restore that failed, does not keep the sandbox asleep.
+
+A refusal says whether only an explicit resume helps (`409 explicit_resume_required`), and else how long to wait (`503` with
+`Retry-After`, at least 1 s). Its reason can name a path of the host, so it stays in the control process's log, under the number of the ask. Before the owner answers a refusal it
+reads the route again: a sandbox that another resume brought back in the meantime is served, and one that ended is `not_here`. A wake resumes only on the owner node: a
 sandbox paused with its memory on another node is not this node's, and its route answers `not_here`.
 
 ## The SDK route
@@ -285,13 +304,23 @@ sandbox that runs on.
 
 `SIGUSR2` to the network unit starts a candidate that inherits the listeners and receives the control state, then
 becomes the unit's main process; agent streams reconnect at the handoff, and other sessions end after `node.stop_drain_secs` (10):
-the predecessor stops accepting at the handoff and drains its connections for that long, then ends the rest. The candidate has
+the predecessor stops accepting at the handoff and drains its connections for that long, then ends the rest. A stream that HTTP/1.1
+upgraded has left its connection, so the drain waits for the open sessions as well, and the process gives those that it ended a second to
+close (a constant). The candidate has
 15 s (a constant) from its start to its readiness; past it the candidate is killed and the old process resumes accepting.
 The unit keeps the listeners across a restart in the service manager's descriptor store (`FileDescriptorStoreMax=3`,
-`FileDescriptorStorePreserve=yes`) and sets `NotifyAccess=all`. Candidate and predecessor talk over an inherited socket pair:
+`FileDescriptorStorePreserve=yes`) and sets `NotifyAccess=all`. **A kept listener serves only where the node file still puts it**: a
+start whose address (or channel path) is another tells the service manager to close the kept one (`FDSTOREREMOVE=1`), waits until it
+has (`BARRIER=1`), binds the new one and gives it to the store; each of the three listeners is judged alone. A candidate moves no
+listener: one whose configuration puts a listener elsewhere refuses the upgrade, and the operator restarts the unit. A stop does not wait for a
+candidate: it ends the candidate and drains. The data listener
+queues 4,096 connections (a constant; the kernel takes `net.core.somaxconn` where that is less, which the start logs), also one that
+was kept: at a restart they wait there, and a connection past the queue is asked for again only after a second. Candidate and predecessor talk over an inherited socket pair:
 the candidate sends `P` and waits for the predecessor's `C`, which the routes the predecessor serves follow as one framed `State`;
 once the candidate serves, it sends `R` and waits for `A`, all
-within the 15 s; the candidate then tells the service manager `MAINPID=<its pid>` and `READY=1`. A successful candidate refuses another
+within the 15 s. **The predecessor names the candidate as the unit's main process before it sends `A`** (`MAINPID=<the candidate's>`,
+`READY=1`, then a wait until the service manager took both, 5 s at most): a main process that exits ends its unit, and a predecessor
+with no connection exits at once. Where a later step fails it names itself again before it ends the candidate. A successful candidate refuses another
 upgrade until its predecessor exits: at most one active process and one draining predecessor. **The handoff needs no control
 process**: the control state a candidate receives is its predecessor's, so an upgrade completes while the control process is down
 or restarting. Once the candidate serves, the predecessor tells the control process (`HandedOver`), which dials the candidate at once,

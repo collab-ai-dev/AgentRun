@@ -26,15 +26,17 @@ mod wake;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_domain::SandboxClass;
-use agentrun_identity::{ArtifactId, BackendId, ExecutionGeneration, OperationId, SandboxId};
+use agentrun_identity::{
+    ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, SandboxId,
+};
 use agentrun_launch::{
-    Addition, AdmitConditions, BackendFit, HostMemoryAdmission, HostObject, HostPressure,
-    LaunchLease, LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources,
-    NodeFacts, PlanConditions, Planes, PressureThresholds, Refusal, Resolution, RestoreGate,
-    RootRealization, RootSources, StartKind as PlanStart, plan,
+    Addition, AdmitConditions, BackendFit, GateEntry, HostMemoryAdmission, HostObject,
+    HostPressure, LaunchLease, LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation,
+    MemorySources, NodeFacts, PlanConditions, Planes, PressureThresholds, Refusal, Resolution,
+    RestoreGate, RootRealization, RootSources, StartKind as PlanStart, plan,
 };
 use agentrun_node_store::{
     Begun, NodeState, NodeStore, OperationDraft, PreparedOperation, PreparedRow, RowDraft,
@@ -48,7 +50,8 @@ use parking_lot::Mutex;
 use snafu::ResultExt;
 
 pub use accepted::{AcceptedCreate, HeldStock, PlacedCreate};
-pub use attempts::{AttemptGuard, AttemptJoin, Attempts, Entered};
+pub(crate) use attempts::Patience;
+pub use attempts::{AttemptGuard, AttemptJoin, Attempts, Cancels, Entered, Starts};
 pub use book::{EngineBook, HostStanding, Intent, RoomStanding, RowTally};
 pub use chores::{Chores, Exit};
 pub use fence::{AdmissionFence, DrainProgress, FenceReason};
@@ -301,7 +304,7 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) disk_used_ppm: std::sync::atomic::AtomicU64,
     /// The walk that measures the node's stores: only the disk's measurement takes it.
     pub(crate) store_walk: parking_lot::Mutex<crate::store_sizes::StoreWalk>,
-    pub(crate) restore_gate: RestoreGates,
+    pub(crate) restore_gate: Arc<RestoreGates>,
     pub(crate) chores: Chores,
     /// The exits that may be deaths, each waiting for its sandbox's lock.
     pub(crate) deaths: Chores,
@@ -348,6 +351,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) started_ms: i64,
     pub(crate) stock: WarmStock,
     pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
+    /// Which of their builds wait after a guest that failed.
+    pub(crate) refill_waits: Mutex<crate::entry::RefillWaits>,
     /// The retirement of the publication store's objects, where it is due and waits.
     pub(crate) retirement: crate::entry::maintenance::Retirement,
     /// The templates that the cell's last push names; none until one was heard.
@@ -640,7 +645,7 @@ impl<D: Driver + 'static> Engine<D> {
             store_walk: parking_lot::Mutex::new(crate::store_sizes::StoreWalk::new(
                 crate::store_sizes::stores_of(&settings),
             )),
-            restore_gate: RestoreGates::new(restore_gate),
+            restore_gate: Arc::new(RestoreGates::new(restore_gate)),
             chores: Chores::new(),
             deaths: Chores::new(),
             envd,
@@ -672,6 +677,7 @@ impl<D: Driver + 'static> Engine<D> {
             stock: WarmStock::telling(moves.clone()),
             moves,
             warm_profiles: Mutex::new(Vec::new()),
+            refill_waits: Mutex::default(),
             retirement: crate::entry::maintenance::Retirement::default(),
             pushed_templates: Mutex::new(None),
             startup_builds: Mutex::new(AHashSet::new()),
@@ -1039,6 +1045,28 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.live.sandboxes()
     }
 
+    /// Takes the place of a restore in the restore gate, for a caller that asks before the restore
+    /// waits for its lane, holds it until the restore ends and says so
+    /// (`StartOptions::place_held`). Refused at once past the bound, as capacity: another node may
+    /// have room.
+    pub fn hold_restore(&self) -> Result<RestorePlace> {
+        RestorePlace::enter(&self.core.restore_gate, GateEntry::Restore)
+            .map_err(EngineError::refused)
+    }
+
+    /// [`Engine::hold_restore`] for a take that waits for its guest.
+    pub fn hold_take(&self) -> Result<RestorePlace> {
+        RestorePlace::enter(&self.core.restore_gate, GateEntry::Take).map_err(EngineError::refused)
+    }
+
+    /// [`Engine::hold_restore`] for a fork's child, which its coordinator named this node for: it
+    /// waits for its place until `deadline`, on no thread.
+    pub async fn hold_child(&self, deadline: Instant) -> Result<RestorePlace> {
+        RestorePlace::child(&self.core.restore_gate, deadline)
+            .await
+            .map_err(EngineError::refused)
+    }
+
     /// The restores the restore gate holds.
     pub fn restores_held(&self) -> u64 {
         self.core.restore_gate.held()
@@ -1224,12 +1252,11 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.envd.stop();
     }
 
-    /// Stops the engine as [`Engine::halt`] does, once it cancels every create and restore in
-    /// flight, then waits until no call holds a place of a lane or `until` passes: a call still
+    /// Stops the engine as [`Engine::halt`] does, once it cancels every start in flight, then waits until no call holds a place of a lane or `until` passes: a call still
     /// running when the runtime shuts down would find its timers gone. Its VMMs run on. Answers
     /// the calls still in flight. It blocks: run it off the runtime's workers.
     pub fn halt_and_drain(&self, until: std::time::Instant) -> usize {
-        let cancelled = self.core.attempts.cancel_all();
+        let cancelled = self.core.attempts.close();
         if cancelled > 0 {
             tracing::info!(cancelled, "the stop cancelled the starts in flight");
         }
@@ -1258,9 +1285,12 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.swept.lock().map(|ended| ended.elapsed())
     }
 
-    /// Has a recovery that waits for a call to tell something give up: the process stops.
+    /// Has a recovery that waits for a call to tell something give up, and cancels every start:
+    /// the process stops. A restore that is cancelled so leaves its row as it is, and the next
+    /// start of the process restores it again.
     pub fn stop_recovery(&self) {
         self.core.recovery_stopped.store(true, Ordering::Release);
+        self.core.attempts.close();
     }
 
     /// What has not moved for `node.progress_stall_secs`: a mark of the process, or the oldest try
@@ -1392,6 +1422,23 @@ impl<D: Driver + 'static> Core<D> {
         } else {
             HaltedSnafu.fail()
         }
+    }
+
+    /// Enters the start of another run of `sandbox`, whose lock the caller holds or which nobody
+    /// else asks anything of, for at most `budget`. `run` is the one a caller can name. One that a
+    /// kill waits for is cancelled.
+    pub(crate) fn enter_start(
+        &self,
+        sandbox: SandboxId,
+        run: Option<ExecutionId>,
+        budget: Duration,
+    ) -> AttemptGuard {
+        let attempt = (self.attempts).enter_held(sandbox, run, Instant::now() + budget);
+        // Asked after it entered: a kill hurries first and cancels then.
+        if self.haste.cuts(&sandbox) {
+            attempt.cancel_flag().cancel();
+        }
+        attempt
     }
 
     /// Takes the sandbox's lock for `access`.
@@ -1721,6 +1768,7 @@ impl<D: Driver + 'static> Core<D> {
             generation,
             backend_id,
             vsock: RunDir::new(&self.settings.system_dir, backend_id).vsock_socket(),
+            agent_port: self.settings.agent_port(),
             gateway: self.network.gateway(),
         }
     }

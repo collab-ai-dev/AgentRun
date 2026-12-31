@@ -18,7 +18,7 @@ use agentrun_mounts::MountError;
 use agentrun_node_store::SandboxEntry;
 use agentrun_vmm_driver::Driver;
 
-use crate::engine::Core;
+use crate::engine::{Core, Patience};
 use crate::entry::admit::{Forwards, await_served, close_admission, reopen_admission_with};
 use crate::entry::capture_mounts::{MOUNTS_BOUND, attach_filesystems, mount_restored_scratch};
 use crate::entry::network_mend::OwedMounts;
@@ -41,7 +41,8 @@ pub(crate) enum Resumed<'a> {
     Adopted(&'a str),
 }
 
-/// Gives the guest of `target`, which runs in `vm` for `row`, what its run needs.
+/// Gives the guest of `target`, which runs in `vm` for `row`, what its run needs. A start that is
+/// cancelled goes on to no further step.
 pub(crate) fn set_up<D: Driver + 'static>(
     core: &Core<D>,
     row: &SandboxEntry,
@@ -49,9 +50,10 @@ pub(crate) fn set_up<D: Driver + 'static>(
     target: &GuestTarget,
     vm: &D::Vm,
     resumed: Resumed<'_>,
-    deadline: Instant,
+    patience: Patience<'_>,
 ) -> Result<()> {
     let sandbox = row.sandbox_id;
+    patience.check(sandbox)?;
     // What an earlier run of it was owed ended with that run.
     core.network_mends.done(&sandbox);
     // A restored VM may hold none of its live filesystems' devices: its capture detached them.
@@ -100,9 +102,11 @@ pub(crate) fn set_up<D: Driver + 'static>(
         // for a guest that is cut off: it stays paused, and is resumed again.
         Err(error) => return Err(error),
     }
+    patience.check(sandbox)?;
     if asks && !revoked {
         let by = Instant::now() + MOUNTS_BOUND;
         await_served(core, operation, sandbox, by)?;
+        patience.check(sandbox)?;
         if !mounted.guest.is_empty() {
             match resumed {
                 Resumed::Adopted(key) => {
@@ -124,6 +128,7 @@ pub(crate) fn set_up<D: Driver + 'static>(
                 .map_err(|error| guest_failure(sandbox, error))?;
         }
     }
+    patience.check(sandbox)?;
     // The exports the sandbox had are there again before it is called running.
     let by = Instant::now() + MOUNTS_BOUND;
     let key = OperationId::new_create().to_string();
@@ -136,12 +141,13 @@ pub(crate) fn set_up<D: Driver + 'static>(
     };
     if restored && row.record.after_restore {
         let asked = Instant::now();
-        let bound = core
-            .settings
-            .after_restore_bound
-            .min(deadline.saturating_duration_since(asked));
-        let ran = run_after_restore(core, target, operation, bound);
+        let most = core.settings.after_restore_bound;
+        let bound = crate::restore::hook_wait(most, patience.until)
+            .ok_or_else(|| super::create::out_of_time(sandbox))?;
+        let cut = || patience.cancel.is_set();
+        let ran = run_after_restore(core, target, operation, bound, &cut);
         PHASES.observe(PhaseLabel::CreateAfterRestore, asked.elapsed());
+        patience.check(sandbox)?;
         ran.map_err(|reason| GuestNotReadySnafu { sandbox, reason }.build())?;
     }
     Ok(())

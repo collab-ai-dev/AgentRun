@@ -41,6 +41,8 @@ tokio.workspace = true
 agentrun-wire-scenarios.workspace = true
 bytes.workspace = true
 tempfile.workspace = true
+# test-util: the clock of the gate's wait.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

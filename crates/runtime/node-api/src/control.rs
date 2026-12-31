@@ -1356,6 +1356,14 @@ async fn restore<D: Driver + 'static>(
         lease_until_ms: request.lease_expires_at,
         execution: Some(ExecutionId::from_uuid(request.execution_id)),
     };
+    // Its place in the restore gate before its wait for the lane: past the bound another node is
+    // asked at once. A restore the node knows is asked again for its answer, and needs none.
+    let known = shared
+        .run(LaneKind::Reads, move |engine| {
+            Ok(engine.restore_status(sandbox, lease.tenancy)? != RestoreStatus::Unknown)
+        })
+        .await?;
+    let place = (!known).then(|| shared.engine.hold_restore()).transpose()?;
     let spec = &request.restore_spec;
     // The restored guest's egress is admitted as its start's was: with no binding it has none.
     let tenant = sandbox.tenant();
@@ -1388,6 +1396,7 @@ async fn restore<D: Driver + 'static>(
         archive_after_secs: request.archive_after_secs,
         replica_period_secs: request.replica_period_secs,
         activation_pause,
+        place_held: place.is_some(),
         inbound_hold: request.inbound_hold,
         deadline_ms: kept_deadline(&request, shared.engine.now_ms()),
         created_at_ms: Some(spec.created_at),
@@ -1406,6 +1415,7 @@ async fn restore<D: Driver + 'static>(
     let owner = shared.owner.clone();
     let (ready, replayed) = shared
         .run(LaneKind::Starts, move |engine| {
+            let _place = place;
             let create = restore_create(engine, sandbox, &request)?;
             let artifact = descriptor_artifact(&request.source)?;
             // The kept copy restores as it lies; a checkpoint the node does not hold is
@@ -1772,6 +1782,9 @@ async fn disposition_inner<D: Driver + 'static>(
     if let Some(answer) = shared.prepares.disposition(operation.uuid()) {
         return Ok(json(StatusCode::OK, &answer));
     }
+    if let Some(answer) = shared.sources.disposition(operation.uuid()) {
+        return Ok(json(StatusCode::OK, &answer));
+    }
     let owner = shared.owner.clone();
     let policies = shared.settings.policies.clone();
     let request_id = crate::answer::request_id();
@@ -2024,8 +2037,10 @@ fn sealed_of<D: Driver + 'static>(
 // ---- a cell's fork: its source and its children
 
 /// A cell's fork source: an online capture of the parent under the fork's operation, as a
-/// snapshot is, whose checkpoint is the artifact the operation derives. A redelivery replays the
-/// sealed checkpoint. Answered `202`: the coordinator reads the seal from the disposition.
+/// snapshot is, whose checkpoint is the artifact the operation derives. What is refused at once is
+/// answered here. The rest is answered `202` before the capture, which waits for the sandbox and
+/// its guest's hook: the coordinator reads the seal, or why there is none, from the disposition. A
+/// redelivery starts nothing beside a capture that runs, and replays a sealed checkpoint.
 async fn fork_source<D: Driver + 'static>(
     shared: &Shared<D>,
     sandbox: SandboxId,
@@ -2049,13 +2064,22 @@ async fn fork_source<D: Driver + 'static>(
         mutation,
         hook_timeout_ms: request.hook_timeout_ms.map(u64::from),
     };
-    shared
-        .run(LaneKind::Mutations, move |engine| {
-            engine.fork_source(sandbox, snapshot)?;
-            Ok(())
-        })
-        .await?;
     let operation = mutation.operation_id.uuid();
+    if let Some(taken) = shared.sources.take(operation)? {
+        shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.check_fork_source(sandbox, &mutation)?)
+            })
+            .await?;
+        let engine = shared.engine.clone();
+        tokio::spawn(capture_source(
+            engine,
+            taken,
+            sandbox,
+            snapshot,
+            request.not_after_ms,
+        ));
+    }
     Ok(json(
         StatusCode::ACCEPTED,
         &internal::NodeOperationAccepted {
@@ -2065,9 +2089,41 @@ async fn fork_source<D: Driver + 'static>(
                 "node://{}/internal/v1/operations/{operation}/disposition",
                 shared.engine.identity().node_id()
             ),
-            current_phase: internal::NodeOperationPhase::Applied,
+            current_phase: internal::NodeOperationPhase::Prepared,
         },
     ))
+}
+
+/// Captures a fork source that was answered `202`, in the lane of the background. A refusal that
+/// passes is forgotten, as one that the journal has: the coordinator asks again, or reads it there.
+async fn capture_source<D: Driver + 'static>(
+    engine: Engine<D>,
+    taken: crate::sources::Taken,
+    sandbox: SandboxId,
+    request: agentrun_node::SnapshotRequest,
+    not_after_ms: Option<i64>,
+) {
+    let operation = request.mutation.operation_id;
+    let source = engine.clone();
+    let capture = move || {
+        let captured = source.fork_source(sandbox, request, not_after_ms);
+        let error = captured.err()?;
+        let known = source.has_operation(sandbox, operation).unwrap_or(true);
+        Some((error, known))
+    };
+    match engine.lanes().run(LaneKind::Background, capture).await {
+        Ok(None) => {}
+        Ok(Some((error, known))) => {
+            tracing::info!(%sandbox, %operation, %error, "a fork source was not captured");
+            let error = NodeApiError::from(error);
+            if !known && !agentrun_error::ErrorExt::is_retryable(&error) {
+                taken.refuse(&error);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%sandbox, %operation, %error, "a fork source found no place in its lane");
+        }
+    }
 }
 
 async fn materialize<D: Driver + 'static>(
@@ -2136,7 +2192,7 @@ async fn materialize_inner<D: Driver + 'static>(
         metadata: std::collections::BTreeMap::new(),
         disk_mib: None,
     };
-    let start = WorkloadStart {
+    let mut start = WorkloadStart {
         create,
         options: StartOptions {
             network,
@@ -2156,12 +2212,24 @@ async fn materialize_inner<D: Driver + 'static>(
     };
     let resolver = shared.settings.resolver.clone();
     let owner = shared.owner.clone();
-    let started = shared
-        .run(LaneKind::Starts, move |engine| {
-            let outcome = start_workload(engine, resolver.as_deref(), start)?;
-            record_of(engine, &outcome.sandbox, &owner)
-        })
-        .await;
+    // The child waits for its place before it waits for the lane, and holds neither meanwhile:
+    // what the lane starts goes on.
+    let until = std::time::Instant::now() + start.create.budget;
+    let started = match shared.engine.hold_child(until).await {
+        Err(error) => Err(error.into()),
+        Ok(place) => {
+            start.options.place_held = true;
+            shared
+                .run(LaneKind::Starts, move |engine| {
+                    let _place = place;
+                    start.create.budget =
+                        until.saturating_duration_since(std::time::Instant::now());
+                    let outcome = start_workload(engine, resolver.as_deref(), start)?;
+                    record_of(engine, &outcome.sandbox, &owner)
+                })
+                .await
+        }
+    };
     let result = match started {
         Ok(record) => internal::NodeMaterializeResult {
             outcome: internal::NodeMaterializeOutcome::Ready,

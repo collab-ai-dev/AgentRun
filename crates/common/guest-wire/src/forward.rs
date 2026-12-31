@@ -190,13 +190,17 @@ impl ForwardReply {
             _ => {
                 let code = line
                     .strip_prefix(b"ERR ")
-                    .and_then(|rest| rest.strip_suffix(b"\n"));
-                match ForwardRefusal::ALL
-                    .into_iter()
-                    .find(|refusal| Some(refusal.as_str().as_bytes()) == code)
-                {
-                    Some(refusal) => Ok(ForwardReply::Refused(refusal)),
-                    None => refuse_line(line, "a forward's answer is OK or ERR with a known code"),
+                    .and_then(|rest| rest.strip_suffix(b"\n"))
+                    .filter(|code| !code.is_empty());
+                match code {
+                    // A code this build does not know says as much: the port got nothing.
+                    Some(code) => Ok(ForwardReply::Refused(
+                        ForwardRefusal::ALL
+                            .into_iter()
+                            .find(|refusal| refusal.as_str().as_bytes() == code)
+                            .unwrap_or(ForwardRefusal::GuestPortUnavailable),
+                    )),
+                    None => refuse_line(line, "a forward's answer is OK or ERR with a code"),
                 }
             }
         }

@@ -564,8 +564,8 @@ impl FirecrackerSettings {
 
 impl CloudHvSettings {
     /// How long a guest's boot may take until its agent answers: a UEFI runtime's, whose system
-    /// boots for tens of seconds, by its system where the file names none. A guest on the node's
-    /// kernel has no limit but its start's own.
+    /// boots for tens of seconds, by its system where the file names none. None for a guest on the
+    /// node's kernel, whose limit is `lifecycle.guest_answer_timeout_secs`.
     pub fn guest_boot_timeout(&self) -> Option<Duration> {
         let secs = self
             .guest_boot_timeout_secs

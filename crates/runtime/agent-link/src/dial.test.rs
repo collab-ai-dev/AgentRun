@@ -32,6 +32,30 @@ async fn a_hybrid_dial_leaves_the_guest_s_bytes_to_the_stream() {
 }
 
 #[tokio::test]
+async fn a_line_in_two_pieces_is_one_line_and_what_follows_is_the_stream_s() {
+    let (mut near, mut far) = UnixStream::pair().unwrap();
+    let telling = tokio::spawn(async move {
+        far.write_all(b"OK 10").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        far.write_all(b"73741824\nguest-bytes").await.unwrap();
+        far
+    });
+    let line = read_line(&mut near, 32).await.unwrap().unwrap();
+    assert_eq!(line, b"OK 1073741824\n");
+    let mut rest = [0u8; 11];
+    near.read_exact(&mut rest).await.unwrap();
+    assert_eq!(&rest, b"guest-bytes");
+    let mut far = telling.await.unwrap();
+
+    // One that ends before its newline, and one past its bound.
+    far.write_all(&[b'x'; 33]).await.unwrap();
+    assert!(read_line(&mut near, 32).await.is_err());
+    far.write_all(b"OK").await.unwrap();
+    drop(far);
+    assert_eq!(read_line(&mut near, 32).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn a_vmm_that_does_not_answer_ok_refuses_the_dial() {
     let (_dir, target) = vmm(b"NO\n").await;
     let error = target.dial(1024, Duration::from_secs(1)).await.unwrap_err();

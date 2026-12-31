@@ -5,16 +5,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
+use agentrun_identity::{BackendId, ExecutionId, SandboxId};
 use agentrun_node_store::{ExpiryAction, NodeState};
 
 use crate::subsystems::{HookPoint, TemplateHooks};
 use crate::testing::{FakeFault, FakeNode, mutation, sandbox};
 use crate::{
-    EngineError, FenceReason, KillOutcome, PauseRequest, ResizeRequest, RollbackRequest,
-    SnapshotRequest,
+    CancelOutcome, EngineError, FenceReason, KillOutcome, Mutation, PauseRequest, ResizeRequest,
+    RollbackRequest, SnapshotRequest, StartOptions,
 };
 
 fn pause() -> PauseRequest {
@@ -33,6 +34,34 @@ fn snapshot_request() -> SnapshotRequest {
         hook_timeout_ms: None,
     }
 }
+
+/// Runs `start` on a thread of its own, and `then` once a VM of `id` lives that is not `before`.
+/// Answers what both did.
+fn beside<T: Send, R>(
+    node: &FakeNode,
+    id: SandboxId,
+    before: Option<BackendId>,
+    start: impl FnOnce() -> T + Send,
+    then: impl FnOnce(BackendId) -> R,
+) -> (T, R) {
+    std::thread::scope(|scope| {
+        let starting = scope.spawn(start);
+        let until = Instant::now() + Duration::from_secs(10);
+        let backend = loop {
+            let live = node.host.live_of(id);
+            match live.iter().find(|(backend, _)| Some(*backend) != before) {
+                Some((backend, _)) => break *backend,
+                None => assert!(Instant::now() < until, "no VM of {id} starts"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let answer = then(backend);
+        (starting.join().unwrap(), answer)
+    })
+}
+
+/// Far below every bound of a start whose guest does not answer.
+const AT_ONCE: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------- the M3 slice on the fake
 
@@ -361,6 +390,60 @@ fn a_before_checkpoint_hook_that_aborts_fails_the_pause_and_the_guest_runs_on() 
     );
 }
 
+/// A guest that prepared for a checkpoint keeps its application closed until it is told that it
+/// runs on: once, by whichever capture came to nothing, and never where its VM may not run.
+#[test]
+fn a_guest_that_prepared_for_a_capture_that_failed_is_told_that_it_runs_on() {
+    let hooks = TemplateHooks {
+        before_checkpoint: true,
+        after_restore: true,
+    };
+    let node = FakeNode::with(hooks, |_| {});
+    let engine = node.engine();
+    let cases = [
+        (Disposition::NotApplied, 1),
+        (Disposition::StillRunning, 1),
+        (Disposition::Gone, 0),
+        (Disposition::Indeterminate, 0),
+    ];
+    for pauses in [false, true] {
+        for (disposition, told) in cases {
+            let id = node.create();
+            node.host.inject(FakeFault::CaptureFails(disposition));
+            let mutation = mutation();
+            let operation = mutation.operation_id;
+            let failed = match pauses {
+                true => engine
+                    .pause(
+                        id,
+                        PauseRequest {
+                            mutation,
+                            ..pause()
+                        },
+                    )
+                    .map(|_| ()),
+                false => {
+                    let request = SnapshotRequest {
+                        mutation,
+                        ..snapshot_request()
+                    };
+                    engine.snapshot(id, request).map(|_| ())
+                }
+            };
+            failed.unwrap_err();
+            let hooks = node.guest.script.lock().hooks.clone();
+            let keys: Vec<_> = (hooks.iter())
+                .filter(|(of, ..)| *of == id)
+                .map(|(_, _, key)| key.clone())
+                .collect();
+            let mut expected = vec![format!("{operation}:before_checkpoint")];
+            expected.extend((0..told).map(|_| format!("{operation}:source_resumed")));
+            assert_eq!(keys, expected, "{disposition:?}, pauses: {pauses}");
+            engine.kill(id, crate::testing::mutation()).unwrap();
+        }
+    }
+}
+
 // ---------------------------------------------------------------- kill, resume and resize
 
 #[test]
@@ -418,6 +501,171 @@ fn a_kill_waits_for_no_hook_of_the_guest() {
         assert!(began.elapsed() < endless / 2, "{:?}", began.elapsed());
         assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended);
         node.guest.script.lock().hook_lasts = Duration::ZERO;
+    }
+}
+
+#[test]
+fn a_kill_ends_each_start_of_a_sandbox_whose_guest_does_not_answer() {
+    let node = FakeNode::local();
+    let engine = node.engine();
+    for case in ["resume", "cold boot", "rollback"] {
+        let id = node.create();
+        let artifact_id = (engine.snapshot(id, snapshot_request()).unwrap()).artifact_id;
+        let before = engine.get(id).unwrap().backend_id();
+        if case != "rollback" {
+            let disks = PauseRequest {
+                filesystem_only: case == "cold boot",
+                ..pause()
+            };
+            engine.pause(id, disks).unwrap();
+            engine.run_chores();
+        }
+        node.host.inject(FakeFault::GuestSilent);
+        let began = Instant::now();
+        let start = || match case {
+            "rollback" => {
+                let mutation = mutation();
+                engine.rollback(
+                    id,
+                    RollbackRequest {
+                        mutation,
+                        artifact_id,
+                    },
+                )
+            }
+            _ => engine.resume(id, mutation()),
+        };
+        let (started, killed) = beside(&node, id, before, start, |_| engine.kill(id, mutation()));
+        assert!(began.elapsed() < AT_ONCE, "{case}: {:?}", began.elapsed());
+        assert!(
+            matches!(killed, Ok(KillOutcome::Ended(_))),
+            "{case}: {killed:?}"
+        );
+        assert!(
+            matches!(started, Err(EngineError::Cancelled { .. })),
+            "{case}: {started:?}"
+        );
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Ended, "{case}");
+        assert!(node.host.live_of(id).is_empty(), "{case}");
+    }
+    engine.run_chores();
+    assert!(engine.ledger_view().committed.is_zero());
+}
+
+#[test]
+fn a_kill_of_another_run_and_a_late_cancel_of_the_create_end_no_resume() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause()).unwrap();
+    node.host.inject(FakeFault::GuestSilent);
+    let another = Mutation {
+        run: Some(ExecutionId::new_v7()),
+        ..mutation()
+    };
+    let start = || engine.resume(id, mutation());
+    let (resumed, (killed, cancelled)) = beside(&node, id, None, start, |backend| {
+        std::thread::scope(|scope| {
+            let killing = scope.spawn(|| engine.kill(id, another));
+            let cancelling = scope.spawn(|| engine.cancel_create(id, None));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(node.host.live_of(id).len(), 1, "the resume goes on");
+            node.host.set_silent(backend, false);
+            (killing.join().unwrap(), cancelling.join().unwrap())
+        })
+    });
+    assert_eq!(resumed.unwrap().state(), NodeState::Running);
+    assert!(killed.is_err(), "{killed:?}");
+    assert!(
+        matches!(cancelled, Ok(CancelOutcome::Ready(_))),
+        "{cancelled:?}"
+    );
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
+}
+
+#[test]
+fn a_kill_ends_a_create_whose_application_does_not_get_ready() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = sandbox();
+    node.guest.script.lock().never_ready.push("server".into());
+    let options = StartOptions {
+        start: Some(serde_json::json!({
+            "argv": ["server"],
+            "readiness": {
+                "probe": {"kind": "tcp", "port": 80},
+                "period_ms": 10,
+                "timeout_secs": 60,
+            },
+        })),
+        ..StartOptions::default()
+    };
+    let mut request = node.boot_request(id);
+    request.budget = Duration::from_secs(60);
+    let began = Instant::now();
+    let start = || engine.create_with_options(request, options);
+    let (created, killed) = beside(&node, id, None, start, |_| {
+        let until = Instant::now() + AT_ONCE;
+        while node.guest.script.lock().probes == 0 {
+            assert!(Instant::now() < until, "the application is asked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.kill(id, mutation())
+    });
+    assert!(began.elapsed() < AT_ONCE * 2, "{:?}", began.elapsed());
+    assert!(matches!(killed, Ok(KillOutcome::Ended(_))), "{killed:?}");
+    assert!(
+        matches!(created, Err(EngineError::Cancelled { .. })),
+        "{created:?}"
+    );
+    assert!(node.host.live_of(id).is_empty());
+}
+
+/// The process stops while a guest it restores is silent. It waits for no bound of the guest, and
+/// the sandbox runs again with the next process: its stop is no failure of the restore.
+#[test]
+fn a_stop_ends_a_restore_at_once_and_the_next_process_restores_it_again() {
+    for rolls_back in [false, true] {
+        let mut node = FakeNode::new();
+        let id = node.create();
+        let artifact_id = {
+            let snapshot = node.engine().snapshot(id, snapshot_request());
+            snapshot.unwrap().artifact_id
+        };
+        let before = node.engine().get(id).unwrap().backend_id();
+        if !rolls_back {
+            node.engine().pause(id, pause()).unwrap();
+        }
+        node.host.inject(FakeFault::GuestSilent);
+        let began = Instant::now();
+        let engine = node.engine().clone();
+        let start = || match rolls_back {
+            true => {
+                let mutation = mutation();
+                engine.rollback(
+                    id,
+                    RollbackRequest {
+                        mutation,
+                        artifact_id,
+                    },
+                )
+            }
+            false => engine.resume(id, mutation()),
+        };
+        let (started, _) = beside(&node, id, before, start, |_| {
+            engine.halt_and_drain(Instant::now() + AT_ONCE)
+        });
+        assert!(began.elapsed() < AT_ONCE, "{:?}", began.elapsed());
+        assert!(
+            matches!(started, Err(EngineError::Cancelled { .. })),
+            "{started:?}"
+        );
+        assert!(node.host.live_of(id).is_empty(), "its VM ended with it");
+        drop(engine);
+        node.restart();
+        let row = node.engine().get(id).unwrap();
+        assert_eq!(row.state(), NodeState::Running, "rolls back: {rolls_back}");
+        assert_eq!(node.host.live_of(id).len(), 1);
     }
 }
 

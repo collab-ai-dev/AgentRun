@@ -98,7 +98,10 @@ fn a_duplicate_waits_for_the_outcome() {
     assert_eq!(table.waiters(), 2);
     assert!(matches!(
         table.claim(&key("a"), [1; 32], false, || 9),
-        Claim::Exhausted("duplicate waiters")
+        Claim::Exhausted {
+            what: "duplicate waiters",
+            retryable: true
+        }
     ));
     let woken = table.finish(
         ticket,
@@ -171,7 +174,10 @@ fn the_uncertain_reservation_is_taken_before_the_request_starts() {
     };
     assert!(matches!(
         table.claim(&key("c"), [1; 32], true, || 0),
-        Claim::Exhausted("uncertain keys")
+        Claim::Exhausted {
+            what: "uncertain keys",
+            retryable: true
+        }
     ));
     // A request that cannot end indeterminate takes no reservation.
     let plain = run(&mut table, "d", 1);
@@ -403,4 +409,47 @@ fn a_cleared_table_knows_no_key_and_an_older_claim_ends_without_a_trace() {
     assert_eq!(table.remembered(), 1);
     let free = table.claim(&key("ended"), [9; 32], false, || 0);
     assert!(matches!(free, Claim::Run(_)), "{free:?}");
+}
+
+#[test]
+fn keys_that_are_all_unknown_make_no_later_try_better() {
+    let mut table = Table::new(limits());
+    for name in ["a", "b"] {
+        let ticket = match table.claim(&key(name), [1; 32], true, || 0) {
+            Claim::Run(ticket) => ticket,
+            other => panic!("{other:?}"),
+        };
+        table.finish(ticket, Outcome::Indeterminate);
+    }
+    assert_eq!((table.uncertain(), table.unknown()), (2, 2));
+    assert!(matches!(
+        table.claim(&key("c"), [1; 32], true, || 0),
+        Claim::Exhausted {
+            what: "uncertain keys",
+            retryable: false
+        }
+    ));
+}
+
+#[test]
+fn a_waiter_whose_connection_ended_gives_its_place_back() {
+    let mut table = Table::new(limits());
+    let ticket = run(&mut table, "a", 1);
+    for waiter in [7, 8] {
+        assert!(matches!(
+            table.claim(&key("a"), [1; 32], false, || waiter),
+            Claim::Wait
+        ));
+    }
+    table.drop_waiters(&key("a"), |waiter| *waiter == 7);
+    table.drop_waiters(&key("other"), |_| true);
+    assert_eq!(table.waiters(), 1);
+    assert!(matches!(
+        table.claim(&key("a"), [1; 32], false, || 9),
+        Claim::Wait
+    ));
+    let woken = table.finish(ticket, Outcome::Unchanged("x"));
+    let woken: Vec<_> = woken.into_iter().map(|(waiter, _)| waiter).collect();
+    assert_eq!(woken, [8, 9]);
+    assert_eq!(table.waiters(), 0);
 }

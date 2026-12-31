@@ -689,6 +689,74 @@ fn a_take_of_frozen_stock_restores_it_and_runs_the_owed_hook() {
 }
 
 #[test]
+fn a_frozen_build_s_guest_prepares_before_its_capture() {
+    let hooks = TemplateHooks {
+        before_checkpoint: true,
+        ..TemplateHooks::default()
+    };
+    let node = FakeNode::with(hooks, |_| {});
+    let id = build_frozen(&node);
+    let asked = |id| {
+        let script = node.guest.script.lock();
+        let of = script.hooks.iter().filter(|(sandbox, ..)| *sandbox == id);
+        of.map(|(_, point, _)| *point).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asked(id),
+        [HookPoint::BeforeCheckpoint],
+        "once, and nothing runs on"
+    );
+    let steps = node.host.journal.take();
+    let hook = (steps.iter()).position(|step| *step == "guest: before_checkpoint");
+    let captured = steps.iter().position(|step| *step == "checkpoint");
+    assert!(hook.is_some() && hook < captured, "{steps:?}");
+
+    // A hook that aborts ends the build, with no checkpoint and no stock.
+    let id = sandbox();
+    node.guest.script.lock().abort_before_checkpoint.push(id);
+    let error = (node.engine())
+        .build_frozen(warm_request(node.boot_request(id), FROZEN))
+        .unwrap_err();
+    assert!(matches!(error, EngineError::HookAborted { .. }), "{error}");
+    assert_eq!(asked(id), [HookPoint::BeforeCheckpoint]);
+    assert!(node.host.live_of(id).is_empty());
+    assert_eq!(node.engine().warm_index().list().len(), 1);
+}
+
+#[test]
+fn stock_whose_guest_fails_is_built_again_later_each_time() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 0, 1)]);
+    let builds = |fails: bool| {
+        if fails {
+            node.host.inject(FakeFault::GuestSilent);
+        }
+        let built = engine.refill_warm();
+        assert!(
+            built.iter().all(|built| built.is_err() == fails),
+            "{built:?}"
+        );
+        engine.run_chores();
+        built.len()
+    };
+    let mut wait = 10_000;
+    for _ in 0..8 {
+        assert_eq!(builds(true), 1);
+        node.clock.advance(wait - 1);
+        assert!(engine.refill_warm().is_empty(), "{wait} ms are not over");
+        node.clock.advance(1);
+        wait = (wait * 2).min(600_000);
+    }
+    // One that comes up ends the row of failures.
+    assert_eq!(builds(false), 1);
+    engine.take(take(FROZEN)).unwrap();
+    assert_eq!(builds(true), 1);
+    node.clock.advance(10_000);
+    assert_eq!(builds(false), 1);
+}
+
+#[test]
 fn a_frozen_take_the_host_refuses_leaves_the_checkpoint_takeable() {
     let node = FakeNode::new();
     let id = build_frozen(&node);

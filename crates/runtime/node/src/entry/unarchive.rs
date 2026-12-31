@@ -30,7 +30,7 @@ use agentrun_node_store::{
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
-use crate::engine::{Access, AttemptGuard, Engine, Entered, ErrorRecord};
+use crate::engine::{Access, AttemptGuard, Cancels, Engine, Entered, ErrorRecord, Starts};
 use crate::entry::kill::KillCause;
 use crate::entry::remote::RemoteDisk;
 use crate::entry::{
@@ -320,9 +320,10 @@ impl<D: Driver + 'static> Engine<D> {
             .min(left);
         let deadline = Instant::now() + request.budget;
         let sandbox = request.sandbox_id;
+        let starts = Starts::Another(lease.execution);
         // A second delivery waits the first out, then finds its answer in the store.
         let attempt = loop {
-            match core.attempts.enter(sandbox, deadline) {
+            match core.attempts.enter(sandbox, starts, deadline) {
                 Entered::Mine(attempt) => break attempt,
                 Entered::Joined(join) => {
                     if !join.wait(deadline) {
@@ -637,7 +638,7 @@ impl<D: Driver + 'static> Engine<D> {
         let restoring = core.row_any(&sandbox)?.is_some_and(|row| {
             row.state == NodeState::Restoring && is_run(&row, tenancy, execution)
         });
-        let cancelled = restoring && core.attempts.cancel(&sandbox);
+        let cancelled = restoring && core.attempts.cancel(&sandbox, Cancels::Run(execution));
         self.end_superseded(sandbox, tenancy, execution, cancelled)
     }
 
@@ -654,7 +655,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         // A restore of that tenancy still fetches: it ends before it writes a row.
         if self.end_accepted_restore(sandbox, Some(tenancy), "its sandbox runs elsewhere")? {
-            core.attempts.cancel(&sandbox);
+            core.attempts.cancel(&sandbox, Cancels::Run(execution));
             return Ok(DiscardOutcome::Discarded);
         }
         let kill = InternalKill::DiscardSupersededRun {

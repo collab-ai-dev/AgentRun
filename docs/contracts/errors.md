@@ -20,6 +20,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 | `sandbox_ids` | array of sandbox IDs, optional | Only on a failed create: every attempt it dispatched. A delete of each is safe. |
 | `retry_after_ms` | integer, optional | Present where `Retry-After` is sent |
 | `replicated_at_ms` | integer, optional | Only on `owner_unavailable` of a protected sandbox whose node is silent: when its last replica was committed |
+| `reason` | string, optional | Only on `owner_unavailable` of a guest port whose sandbox runs: what the guest's agent said of the port, `guest_port_refused` (nothing listens there, as while a server starts), `guest_port_timeout`, `guest_port_unreachable`, `guest_port_unavailable` or `forward_exhausted`. A client reads a reason it does not know as none |
 
 `Retry-After` (whole seconds, at least 1) is sent on every retryable `429` and `503`.
 
@@ -153,7 +154,8 @@ at least 1, on a retryable one. Its HTTP mapping:
 | An admission cancelled, expired, fenced | `attempt_cancelled`, `attempt_expired`, `lifecycle_conflict` | 409 | no |
 | A fault, an artifact or remote process unavailable, an origin error other than integrity | `artifact_unavailable` | 503 | yes |
 | Recovering, a take in flight, the network unavailable, mounts not reconciled, an archive settling, a store refusing writes | `owner_unavailable` | 503 | yes |
-| `guest_not_ready` | `operation_outcome_ambiguous` | 503 | yes |
+| `guest_not_ready` of a create, whose VM ended with it | `sandbox_not_ready` | 422 | no |
+| `guest_not_ready` of another operation | `operation_outcome_ambiguous` | 503 | yes |
 | `ambiguous` | `operation_outcome_ambiguous` | 500 | no |
 | `snapshot_not_ready` | `snapshot_not_ready` | 503 while being prepared, else 409 | while being prepared |
 | `snapshot_not_restorable` | `snapshot_not_restorable` | 503 | yes |
@@ -201,7 +203,7 @@ answers `503 owner_unavailable`; it never reaches a client.
 | 409 | `unsupported` | no | A desktop route on a guest that has no such desktop, or no program for it |
 | 409 | `guest_refused` | no | A desktop's helper refused the request: the element is gone or is another one now. The message is the guest's |
 | 410 | `gone` | no | Deleted, as an API server or the owner answered |
-| 429 | `connection_limit` | yes | A replica's, a node's or a sandbox's connection bound |
+| 429 | `connection_limit` | yes | A replica's, a node's or a sandbox's connection bound, or a sandbox's bound of agent streams |
 | 503 | `restoring` | yes | A restore of the sandbox is on its way, as an API server answered; `Retry-After` is the server's |
 | 503 | `owner_unavailable` | yes | The owner or the guest cannot be reached, or drains; `Retry-After: 1`, or what an API server said |
 | 503 | `route_closed` | yes | The SDK route is closed while the daemon starts; `Retry-After: 1` |

@@ -16,7 +16,7 @@ use http::Method;
 use tokio::time::Instant;
 
 use super::pointer::{Stopped, Wheel};
-use crate::guest::{AGENT_PORT, GuestDial, GuestStream};
+use crate::guest::{GuestDial, GuestStream};
 use crate::program::{self, Failed, Program};
 use crate::refusal::{Refusal, RefusalReason};
 use crate::route::Route;
@@ -119,7 +119,7 @@ impl<D: GuestDial> Wheel for GuestWheel<D> {
         let deadline = Instant::now() + WHEEL_TIMEOUT;
         let stream = self
             .ingress
-            .dial_port(&self.route, AGENT_PORT)
+            .dial_agent(&self.route)
             .await
             .map_err(|refusal| Stopped::NotNow(refusal.message().to_owned()))?;
         match ask(

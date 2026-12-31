@@ -92,6 +92,13 @@ pub fn accept_disposition(code: i32) -> Disposition {
     }
 }
 
+/// The pause after `failures` accepts in a row that failed for a moment: 10 ms, twice as long each
+/// time, up to 1 s.
+pub fn accept_pause(failures: u32) -> Duration {
+    let doubled = 1u64 << failures.saturating_sub(1).min(7);
+    Duration::from_millis((10 * doubled).min(1000))
+}
+
 /// One failed attempt: the step and its Winsock code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttemptError {

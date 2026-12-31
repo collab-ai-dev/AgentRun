@@ -20,7 +20,7 @@ mod progress;
 mod stall;
 mod stall_body;
 
-pub use copy::{Copied, CopyEnd, Direction, PIECE_BYTES, Silence, copy_both};
+pub use copy::{Copied, CopyEnd, Direction, PIECE_BYTES, Quiet, Silence, copy_both};
 pub use heard::{Heard, HeardIo};
 pub use names::{
     NOT_HERE_HEADER, NOT_SWITCHED_HEADER, ORIGIN_CLAIMS, PORT_CLOSED, REFUSED_HEADER,

@@ -519,6 +519,7 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
             sandbox_ids: None,
             retry_after_ms: None,
             replicated_at_ms: None,
+            reason: None,
         }
     });
     Ok(public::Operation {

@@ -10,8 +10,8 @@
 //!   so opened, through its descriptor; a directory is made one component at a time, each below
 //!   the descriptor of the one before; a strict unmount refuses a path that passes a link.
 //! - **Files**: an upload, a download and a stat open their file the same way. An atomic upload
-//!   writes its file below its directory's descriptor and renames it there; a file an upload
-//!   creates is the tenant root's.
+//!   writes its file below the directory that its target lies in, a link followed within the tree,
+//!   and renames it there; a file an upload creates is the tenant root's.
 
 use agentrun_agent_core::{DownloadSource, UploadOpen, UploadSink};
 use agentrun_guest_wire::AgentError;
@@ -202,10 +202,11 @@ mod tree_files {
     use std::fs::{File, Metadata};
     use std::io;
     use std::os::fd::OwnedFd;
-    use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 
     use agentrun_agent_core::files::{
-        DEFAULT_MODE, download_of, in_place, io_refusal, movable, stat_answer,
+        DEFAULT_MODE, LINKS_MOST, download_of, in_place, io_refusal, movable, replaceable, settle,
+        stat_answer,
     };
     use agentrun_agent_core::{DownloadSource, UploadOpen, UploadSink};
     use agentrun_guest_wire::AgentError;
@@ -228,12 +229,70 @@ mod tree_files {
             .map_err(Into::into)
     }
 
-    /// An atomic upload's file beside its target, below its directory's descriptor.
+    /// The tenant path that `path` names once its links are followed within the tree, whether or
+    /// not a file is there.
+    fn landed(tree: &str, path: &str) -> io::Result<String> {
+        let mut path = path.to_owned();
+        for _ in 0..LINKS_MOST {
+            let flags = OFlags::PATH | OFlags::NOFOLLOW;
+            let found = match resolve::open(tree, &path, flags, Mode::empty()) {
+                Ok(found) => found,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+                Err(error) => return Err(error),
+            };
+            // Of the opened link itself; of anything else it is an error.
+            let Ok(link) = rustix::fs::readlinkat(&found, "", Vec::new()) else {
+                return Ok(path);
+            };
+            let link = String::from_utf8(link.into_bytes())
+                .map_err(|_| io::Error::other("a link to a name that is not UTF-8"))?;
+            path = match (link.starts_with('/'), path.rsplit_once('/')) {
+                (false, Some((parent, _))) => format!("{parent}/{link}"),
+                _ => link,
+            };
+        }
+        Err(io::Error::other("too many links lead to the file"))
+    }
+
+    /// An atomic upload's file beside its target, below its directory's descriptor: removed with
+    /// this unless it was renamed.
+    struct Beside {
+        dir: OwnedFd,
+        name: String,
+        renamed: bool,
+    }
+
+    impl Beside {
+        /// Creates the file `name` below `dir`. One that an agent before this left there goes; a
+        /// link is never written through.
+        fn create(dir: OwnedFd, name: String) -> io::Result<(Beside, File)> {
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let create = || rustix::fs::openat(&dir, &name, flags, Mode::from_raw_mode(0o600));
+            let file = match create() {
+                Err(rustix::io::Errno::EXIST) => {
+                    rustix::fs::unlinkat(&dir, &name, AtFlags::empty())?;
+                    create()?
+                }
+                created => created?,
+            };
+            let renamed = false;
+            Ok((Beside { dir, name, renamed }, File::from(file)))
+        }
+    }
+
+    impl Drop for Beside {
+        fn drop(&mut self) {
+            if !self.renamed {
+                let _ = rustix::fs::unlinkat(&self.dir, &self.name, AtFlags::empty());
+            }
+        }
+    }
+
     struct Atomic {
         file: File,
+        beside: Beside,
         tree: String,
-        dir: OwnedFd,
-        temporary: String,
         name: String,
         target: String,
         mode: Option<u32>,
@@ -245,36 +304,16 @@ mod tree_files {
             self.file.write_all_at(data, offset)
         }
 
-        fn commit(self: Box<Self>) -> io::Result<()> {
+        fn commit(mut self: Box<Self>) -> io::Result<()> {
             let replaced = metadata(&self.tree, &self.target, true).ok();
-            let mode = match (self.mode, &replaced) {
-                (Some(mode), _) => mode,
-                (None, Some(replaced)) => replaced.permissions().mode() & 0o7777,
-                (None, None) => DEFAULT_MODE,
-            };
-            let finish = || -> io::Result<()> {
-                match (&replaced, self.mode, self.owner) {
-                    (Some(replaced), None, _) => {
-                        give(&self.file, (replaced.uid(), replaced.gid()))?
-                    }
-                    (None, _, Some(owner)) => give(&self.file, owner)?,
-                    _ => {}
-                }
-                self.file
-                    .set_permissions(std::fs::Permissions::from_mode(mode))?;
-                rustix::fs::renameat(&self.dir, &self.temporary, &self.dir, &self.name)
-                    .map_err(Into::into)
-            };
-            let result = finish();
-            if result.is_err() {
-                let _ = rustix::fs::unlinkat(&self.dir, &self.temporary, AtFlags::empty());
-            }
-            result
+            settle(&self.file, replaced.as_ref(), self.mode, self.owner)?;
+            let dir = &self.beside.dir;
+            rustix::fs::renameat(dir, &self.beside.name, dir, &self.name)?;
+            self.beside.renamed = true;
+            Ok(())
         }
 
-        fn abort(self: Box<Self>) {
-            let _ = rustix::fs::unlinkat(&self.dir, &self.temporary, AtFlags::empty());
-        }
+        fn abort(self: Box<Self>) {}
     }
 
     pub fn open_upload(
@@ -288,6 +327,9 @@ mod tree_files {
         let exists = match metadata(tree, path, true) {
             Ok(found) => {
                 movable(&found, path)?;
+                if open.commit == TransferCommit::Atomic {
+                    replaceable(&found, path)?;
+                }
                 true
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && open.create => false,
@@ -314,7 +356,8 @@ mod tree_files {
                 Ok(in_place(file))
             }
             TransferCommit::Atomic => {
-                let (parent, name) = path
+                let target = landed(tree, path).map_err(refuse)?;
+                let (parent, name) = target
                     .rsplit_once('/')
                     .filter(|(_, name)| !name.is_empty() && *name != "." && *name != "..")
                     .ok_or_else(|| agentrun_agent_core::invalid("an atomic upload names a file"))?;
@@ -326,26 +369,15 @@ mod tree_files {
                 )
                 .map_err(refuse)?;
                 let temporary = format!(".{name}.agentrun-upload.{}", open.transfer_id);
-                let file = rustix::fs::openat(
-                    &dir,
-                    temporary.as_str(),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::TRUNC
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o600),
-                )
-                .map_err(|error| refuse(error.into()))?;
+                let (beside, file) = Beside::create(dir, temporary).map_err(refuse)?;
                 Ok(Box::new(Atomic {
-                    file: File::from(file),
+                    file,
+                    beside,
                     tree: tree.to_owned(),
-                    dir,
-                    temporary,
                     name: name.to_owned(),
-                    target: path.to_owned(),
                     mode: open.mode,
                     owner,
+                    target,
                 }))
             }
         }

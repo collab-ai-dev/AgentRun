@@ -620,10 +620,11 @@ pub(crate) fn closure_row<D: Driver + 'static>(
         .filter(|file| layout.iter().any(|(name, _)| name == file))
         .map(str::to_owned)
         .or_else(|| {
-            // Neither a closure's served record nor its list of scratch disks is its manifest.
+            // What the node writes beside a closure is not its manifest.
             let beside = [
                 crate::subsystems::SERVED_CLOSURE,
                 crate::entry::carried_scratch::SCRATCH_DISKS,
+                crate::entry::carried_start::GUEST_START,
             ];
             let mut json = (layout.iter())
                 .filter(|(name, _)| name.ends_with(".json") && !beside.contains(&name.as_str()));

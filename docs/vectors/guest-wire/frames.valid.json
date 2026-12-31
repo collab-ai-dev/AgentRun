@@ -185,5 +185,34 @@
         }
       }
     }
+  },
+  {
+    "name": "a hello with a field of a later minor",
+    "direction": "host",
+    "bytes_hex": "000000940a91017b226f70223a2268656c6c6f222c22726573746f7265223a7b226d616368696e655f6964223a223466326330613965386237643463336139663165326433633462356136393738222c2277616c6c5f636c6f636b5f756e69785f6e616e6f73223a313736373232353630303030303030303030307d2c2277697265223a22312e32222c22785f6c61746572223a5b315d7d",
+    "expect": {
+      "frame": {
+        "op": "hello",
+        "wire": "1.2",
+        "restore": {
+          "machine_id": "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978",
+          "wall_clock_unix_nanos": 1767225600000000000
+        }
+      }
+    },
+    "later": "x_later"
+  },
+  {
+    "name": "a hello_ack with a field of a later minor",
+    "direction": "guest",
+    "bytes_hex": "0000004e0a4c7b226167656e74223a226167656e7472756e2d6167656e7420312e302e30222c226f70223a2268656c6c6f5f61636b222c2277697265223a22312e32222c22785f6c61746572223a5b315d7d",
+    "expect": {
+      "frame": {
+        "op": "hello_ack",
+        "wire": "1.2",
+        "agent": "agentrun-agent 1.0.0"
+      }
+    },
+    "later": "x_later"
   }
 ]

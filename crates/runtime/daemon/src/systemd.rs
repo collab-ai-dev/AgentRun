@@ -1,7 +1,8 @@
 //! The service manager's side of each process, written by hand: a notify message is one datagram
 //! on `$NOTIFY_SOCKET` (`READY=1`, `STATUS=…`, `WATCHDOG=1`, `STOPPING=1`, `MAINPID=…`), a
 //! descriptor handed to the unit's store is the same datagram with `FDSTORE=1`, `FDNAME=…` and the
-//! descriptor as `SCM_RIGHTS`, the watchdog's period is `$WATCHDOG_USEC` for `$WATCHDOG_PID`, and
+//! descriptor as `SCM_RIGHTS`, a message is heard once the service manager closed the descriptor
+//! that `BARRIER=1` brought it, the watchdog's period is `$WATCHDOG_USEC` for `$WATCHDOG_PID`, and
 //! the descriptors a start inherits are `$LISTEN_FDS` from 3 on, named by `$LISTEN_FDNAMES`, for
 //! `$LISTEN_PID`.
 //!
@@ -10,10 +11,10 @@
 //! environment, and every program the binary starts has [`INHERITED_VARIABLES`] removed.
 
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -34,6 +35,9 @@ pub const INHERITED_VARIABLES: &[&str] = &[
 
 /// The first descriptor the service manager passes.
 pub const LISTEN_FDS_START: RawFd = 3;
+
+/// How long a process waits at most for the service manager to take its messages.
+const HEARD_BOUND: Duration = Duration::from_secs(5);
 
 /// Where the service manager listens for notify messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +97,8 @@ pub enum Notice {
     MainPid(u32),
     /// `EXTEND_TIMEOUT_USEC=…`: the start or stop needs this much longer.
     ExtendTimeout(Duration),
+    /// `FDSTOREREMOVE=1`: the unit's store closes the descriptors of this name.
+    Forget(String),
 }
 
 impl Notice {
@@ -106,6 +112,7 @@ impl Notice {
             Notice::Status(text) => format!("STATUS={}", text.replace('\n', " ")),
             Notice::MainPid(pid) => format!("MAINPID={pid}"),
             Notice::ExtendTimeout(by) => format!("EXTEND_TIMEOUT_USEC={}", by.as_micros()),
+            Notice::Forget(name) => format!("FDSTOREREMOVE=1\nFDNAME={name}"),
         }
     }
 }
@@ -150,6 +157,27 @@ impl Notifier {
     /// restart of the process.
     pub fn store(&self, name: &str, fd: BorrowedFd<'_>) -> io::Result<()> {
         self.datagram(store_message(name).as_bytes(), &[fd])
+    }
+
+    /// Waits until the service manager has taken every message sent before, `bound` at most;
+    /// whether it did.
+    pub fn heard(&self, bound: Duration) -> io::Result<bool> {
+        let (mut ours, theirs) = UnixStream::pair()?;
+        ours.set_read_timeout(Some(bound))?;
+        self.datagram(b"BARRIER=1", &[theirs.as_fd()])?;
+        drop(theirs);
+        match ours.read(&mut [0u8; 1]) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn datagram(&self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
@@ -402,6 +430,22 @@ impl Manager {
         }
     }
 
+    /// Closes what the unit's store keeps under `name`, and waits until the service manager has
+    /// taken that.
+    pub fn forget(&self, name: &str) {
+        self.notify(&[Notice::Forget(name.to_owned())]);
+        self.heard();
+    }
+
+    /// Waits until the service manager has taken what it was told, [`HEARD_BOUND`] at most.
+    pub fn heard(&self) {
+        match self.notifier.as_ref().map(|it| it.heard(HEARD_BOUND)) {
+            None | Some(Ok(true)) => {}
+            Some(Ok(false)) => tracing::warn!("the service manager is slow to take its messages"),
+            Some(Err(error)) => tracing::warn!(%error, "the service manager was not waited for"),
+        }
+    }
+
     /// Feeds the watchdog every half period while `alive` answers `true`, until `stop`; a
     /// failing verdict starves it, and the service manager aborts and restarts the process.
     /// Nothing where the unit has no watchdog.
@@ -434,6 +478,21 @@ impl Manager {
                 starving = true;
             }
         }
+    }
+}
+
+impl agentrun_owner_ingress::Unit for Manager {
+    fn main_process(&self, pid: u32) {
+        self.notify(&[Notice::MainPid(pid), Notice::Ready]);
+        self.heard();
+    }
+
+    fn keep(&self, name: &str, fd: BorrowedFd<'_>) {
+        self.store(name, fd);
+    }
+
+    fn forget(&self, name: &str) {
+        Manager::forget(self, name);
     }
 }
 

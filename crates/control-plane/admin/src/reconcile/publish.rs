@@ -189,6 +189,7 @@ fn progress(state: ArtifactProgressState) -> ArtifactProgress {
         manifest_digest: None,
         ready_revision: None,
         error: None,
+        sealed_at: None,
     }
 }
 
@@ -312,6 +313,7 @@ pub async fn pass<P: Ports>(
                     manifest_digest: None,
                     ready_revision: None,
                     error: Some(reason),
+                    sealed_at: None,
                 });
                 u.error = Some(error);
             })
@@ -397,6 +399,7 @@ pub async fn pass<P: Ports>(
                     manifest_digest: record.manifest_digest.clone(),
                     ready_revision: record.ready_revision,
                     error: None,
+                    sealed_at: None,
                 });
             })
             .await

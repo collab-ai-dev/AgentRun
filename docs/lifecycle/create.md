@@ -249,6 +249,12 @@ build restored from a checkpoint, and every restore of a warm row (a frozen thaw
 hook **owed** (`after_restore_owed`), and the take that hands the sandbox out runs it (step 6 of a take). A cold-booted
 build owes nothing.
 
+A restore starts neither the application nor the hooks: both live in the memory. The checkpoint names them beside its files
+(`start.json`: the template's declared start and hooks, and no variable of the sandbox's environment), and it is published with them. The new
+row keeps them, so that a later pause of its disks alone, on whatever node it runs, is resumed by a boot that starts the same
+application under the same hooks. A sandbox booted from its template has them from the template. A `start.json` that does not read refuses
+the restore before a VM starts.
+
 The failure rows of the boot's steps 11 to 20 apply. The guest's memory pages are fetched in none of these steps: the memory
 source the launch starts serves them.
 
@@ -295,7 +301,8 @@ create placed on a node, under an operation of its own where the take was sent a
 
 `cancel-create` reaches an attempt by its sandbox ID:
 
-1. Cancel the running attempt and any fork child of that ID.
+1. Cancel the running attempt and any fork child of that ID. A resume or a rollback of a sandbox that became ready is no
+attempt of its create: a cancel that comes late ends neither.
 
 2. **Record the cancel** before waiting for the lock. The record lives until
 `create_operation_lifetime_secs` plus `max_create_budget_secs` have passed.

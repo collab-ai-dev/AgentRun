@@ -406,6 +406,7 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
     // A kept listener of another address is let go and the configured one bound. The port is
     // chosen by binding it and letting it go: a test beside this one may take it in between,
     // so another freed port is tried then, eight times at most.
+    let store = std::thread::spawn(move || crate::testkit::wait_for(&socket, "BARRIER=1"));
     let mut tries = 0;
     let (bound, wanted_address) = loop {
         tries += 1;
@@ -428,6 +429,10 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
         }
     };
     assert_eq!(bound.local_addr(), wanted_address);
+    // The unit's store closes the old one: kept on, it would come back at every start.
+    let told = store.join().unwrap();
+    let forgotten = "FDSTOREREMOVE=1\nFDNAME=control";
+    assert!(told.iter().any(|message| message == forgotten), "{told:?}");
 }
 
 #[test]

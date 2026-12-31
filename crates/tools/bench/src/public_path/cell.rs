@@ -3,7 +3,6 @@
 //! the control plane are fakes: the guest is a function over the forwarder's stream, and the
 //! control plane answers one node table.
 
-use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use agentrun_internal_api::models::{DataPlaneNode, DataPlaneNodeTable, DataPlane
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
 use agentrun_node_config::Transport;
-use agentrun_owner_ingress::guest::{GuestDial, read_line};
+use agentrun_owner_ingress::guest::{DialFailure, GuestDial, read_line};
 use agentrun_owner_ingress::server::ListenerTransport;
 use agentrun_owner_ingress::{
     ChannelServer, ControlLink, DataPlane, Ingress, IngressConfig, Lifecycle, RouteTable,
@@ -73,7 +72,7 @@ struct GuestPorts(Guest);
 impl GuestDial for GuestPorts {
     type Stream = DuplexStream;
 
-    async fn dial(&self, _vsock: &Path, _port: u32) -> io::Result<DuplexStream> {
+    async fn dial(&self, _vsock: &Path, _port: u32) -> Result<DuplexStream, DialFailure> {
         let (host, mut guest) = duplex(64 * 1024);
         let serve = self.0;
         tokio::spawn(async move {

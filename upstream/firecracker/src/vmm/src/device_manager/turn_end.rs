@@ -12,7 +12,7 @@ use event_manager::{SubscriberId, SubscriberOps};
 
 use super::{DeviceManager, VirtioDevices};
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
-use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
+use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend, turn_is_owed};
 use crate::{EventManager, Vmm};
 
 impl DeviceManager {
@@ -63,8 +63,55 @@ impl DeviceManager {
 }
 
 impl Vmm {
-    /// The loop's turn ended: the devices that batch their work serve it now.
+    /// The loop's turn ended: the devices that batch their work serve it now, where the turn left
+    /// them any.
     pub fn end_turn(&self, event_manager: &mut EventManager) {
-        self.device_manager.end_turn(event_manager);
+        if turn_is_owed() {
+            self.device_manager.end_turn(event_manager);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vmm_sys_util::tempdir::TempDir;
+
+    use super::*;
+    use crate::builder::tests::{
+        default_kernel_cmdline, default_vmm, default_vmm_with_pci, insert_vsock_device,
+    };
+    use crate::vmm_config::vsock::VsockDeviceConfig;
+
+    /// Whether the device of `vmm` serves its queues at turn ends.
+    fn takes_turns(vmm: &Vmm) -> bool {
+        let mut takers = vmm.device_manager.turn_takers();
+        assert_eq!(takers.len(), 1);
+        let (device, _) = takers.remove(0);
+        let mut device = device.lock().unwrap();
+        device
+            .as_mut_any()
+            .downcast_mut::<Vsock<VsockUnixBackend>>()
+            .unwrap()
+            .takes_turns()
+    }
+
+    #[test]
+    fn test_the_vsock_device_is_told_on_both_transports() {
+        for mut vmm in [default_vmm(), default_vmm_with_pci()] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.as_path().join("v.sock");
+            let config = VsockDeviceConfig {
+                vsock_id: None,
+                guest_cid: 3,
+                uds_path: path.to_str().unwrap().to_string(),
+                dmb_size_mib: None,
+            };
+            let mut event_manager = EventManager::new().unwrap();
+            let mut cmdline = default_kernel_cmdline();
+            insert_vsock_device(&mut vmm, &mut cmdline, &mut event_manager, config);
+            assert!(!takes_turns(&vmm));
+            vmm.device_manager.end_turn(&mut event_manager);
+            assert!(takes_turns(&vmm));
+        }
     }
 }

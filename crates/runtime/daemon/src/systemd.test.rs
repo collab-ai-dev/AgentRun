@@ -232,3 +232,27 @@ fn no_child_inherits_the_service_manager_s_variables() {
     assert!(text.contains("KEEP=1"));
     assert!(!text.contains("NOTIFY_SOCKET"));
 }
+
+#[test]
+fn a_process_waits_until_the_service_manager_took_its_messages() {
+    let dir = crate::testkit::short_dir("sb");
+    let (socket, manager) = crate::testkit::notified(dir.path());
+    let taken = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        crate::testkit::wait_for(&socket, "BARRIER=1")
+    });
+    manager.forget("data");
+    assert_eq!(
+        taken.join().unwrap(),
+        ["FDSTOREREMOVE=1\nFDNAME=data", "BARRIER=1"]
+    );
+
+    // One that takes nothing holds the process no longer than the bound.
+    let (_silent, manager) = {
+        let dir = crate::testkit::short_dir("ss");
+        let (socket, manager) = crate::testkit::notified(dir.path());
+        ((dir, socket), manager)
+    };
+    let notifier = manager.notifier().unwrap();
+    assert!(!notifier.heard(Duration::from_millis(20)).unwrap());
+}

@@ -37,6 +37,9 @@ use crate::text::{B64U_32_LEN, Decimal, decode_32, encode_32, parse_decimal};
 /// The header of the client address.
 pub const FORWARDED_FOR_HEADER: &str = "x-agentrun-forwarded-for";
 
+/// The query parameter in which a client may give its ticket. The public ingress takes it out.
+pub const CAP_QUERY: &str = "cap";
+
 /// The header of the scheme.
 pub const FORWARDED_PROTO_HEADER: &str = "x-agentrun-forwarded-proto";
 

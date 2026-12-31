@@ -2,24 +2,28 @@
 //!
 //! An execution belongs to the service, not to the connection that started it. Each output stream
 //! keeps its last bytes by offset, so an attach replays them from the offset a client holds;
-//! one connection at a time holds the output (a later attach takes it over), and a forwarder sends
-//! the replay, then the live output, then the exit frame once the process exited and its pipes
-//! closed. An output worker whose attached connection is a window behind waits, holding no lock,
-//! so the process's pipe applies backpressure; a detached stream drops its oldest bytes instead.
-//! Input is taken once by offset and fed to the process's pipe by a thread of its own.
+//! one connection at a time holds the output (a later attach takes it over, and the one before
+//! hears of it), and a forwarder sends the replay, then the live output, then the exit frame once
+//! the process exited and its pipes closed, each stream within the credit that its client grants.
+//! An output worker whose attached connection is a window behind waits, holding no lock, so the
+//! process's pipe applies backpressure; a detached stream drops its oldest bytes instead. Input is
+//! taken once by offset and fed to the process's pipe by a thread of its own, and the forwarder
+//! grants the client more as the process reads it.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentrun_guest_wire::operations::{
-    ExecResult, ExitFrame, GuestFrame, OutputStream, OutputStreamName, StreamOffset, StreamReplay,
+    DetachedFrame, ExecResult, ExitFrame, GuestFrame, OutputStream, OutputStreamName, ProcessKind,
+    StreamOffset, StreamReplay,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 
 use crate::frames;
-use crate::outbox::Outbox;
+use crate::outbox::{Frame, Outbox};
 use crate::platform::ProcessControl;
 
 /// The output streams of an execution, in their index order.
@@ -116,14 +120,19 @@ struct Attachment {
     connection: u64,
     outbox: Arc<Outbox>,
     cursors: [u64; 2],
+    /// How far the client takes each stream.
+    credits: [u64; 2],
+    /// The credit of the input that the client was told.
+    input_told: u64,
 }
 
 /// Input taken by offset and queued for the feeder.
 #[derive(Debug, Default)]
 struct Input {
     accepted: u64,
+    /// What went into the process's pipe.
+    fed: u64,
     queue: VecDeque<Bytes>,
-    queued: u64,
     eof: bool,
     /// The feeder ended: no more input is taken.
     closed: bool,
@@ -145,6 +154,32 @@ struct State {
 pub struct InputRefused {
     /// The bytes the execution accepted.
     pub accepted: u64,
+    /// The process reads no more.
+    pub ended: bool,
+}
+
+/// What a connection that attaches asks for.
+#[derive(Clone, Copy, Debug)]
+pub struct Wanted<'a> {
+    /// The offsets it has: a stream not named replays from its first kept byte.
+    pub offsets: &'a [StreamOffset],
+    /// How far past what it took each stream may go; without one there is no bound.
+    pub window: Option<u64>,
+}
+
+/// A frame of a forwarder, and what is noted once it is queued.
+struct Forward {
+    frame: Option<Frame>,
+    then: Then,
+}
+
+enum Then {
+    /// A stream was sent up to an offset.
+    Sent { index: usize, end: u64 },
+    /// The client was told the credit of its input.
+    Credited(u64),
+    /// Nothing follows.
+    End,
 }
 
 /// One execution.
@@ -159,6 +194,8 @@ pub struct Process {
     changed: Condvar,
     control: Arc<dyn ProcessControl>,
     max_input: u64,
+    /// The connections that wait for its exit alone.
+    watches: AtomicUsize,
     runs_desktop_helper: bool,
 }
 
@@ -178,6 +215,8 @@ pub struct Attached {
     pub output: Vec<StreamReplay>,
     /// The input the execution accepted.
     pub input_offset: u64,
+    /// How far the client may send its input.
+    pub input_credit: u64,
     /// Its exit code, once it exited.
     pub exit_code: Option<i64>,
     /// The attachment's generation, which its forwarder holds.
@@ -212,8 +251,30 @@ impl Process {
             changed: Condvar::new(),
             control,
             max_input,
+            watches: AtomicUsize::new(0),
             runs_desktop_helper,
         }
+    }
+
+    /// How far a client may send the input: a window past what the process read. Input that is taken
+    /// no more has no bound, so that a client that waits for room sends on and hears of it.
+    fn input_credit(&self, input: &Input) -> u64 {
+        match input.closed && !input.eof {
+            true => u64::MAX,
+            false => input.fed + self.max_input,
+        }
+    }
+
+    /// The exit frame of an execution that finished.
+    fn exit_frame(&self, state: &State) -> Option<Frame> {
+        frames::control(&GuestFrame::Exit(ExitFrame {
+            result: ExecResult {
+                execution_id: self.id,
+                exit_code: state.exit_code.unwrap_or(-1),
+                setup_error: None,
+                oom_killed: None,
+            },
+        }))
     }
 
     /// Whether it exited and its pipes closed.
@@ -239,18 +300,14 @@ impl Process {
         self.changed.notify_all();
     }
 
-    /// Takes the output over for `connection`, from `offsets` (a stream not named replays from its
-    /// first kept byte).
-    pub fn attach(
-        &self,
-        connection: u64,
-        outbox: Arc<Outbox>,
-        offsets: &[StreamOffset],
-    ) -> Attached {
+    /// Takes the output over for `connection`, as it `wanted`.
+    pub fn attach(&self, connection: u64, outbox: Arc<Outbox>, wanted: Wanted<'_>) -> Attached {
+        let Wanted { offsets, window } = wanted;
         let mut state = self.state.lock();
         state.generations += 1;
         let generation = state.generations;
         let mut cursors = [0u64; 2];
+        let mut credits = [u64::MAX; 2];
         let mut output = Vec::with_capacity(STREAMS.len());
         for (index, stream) in STREAMS.into_iter().enumerate() {
             let name = stream_name(stream);
@@ -261,21 +318,28 @@ impl Process {
             let ring = &state.rings[index];
             let from = asked.max(ring.start()).min(ring.end());
             cursors[index] = from;
+            if let Some(window) = window {
+                credits[index] = from.saturating_add(window);
+            }
             output.push(StreamReplay {
                 stream: name,
                 from,
                 to: ring.end(),
             });
         }
+        let input_credit = self.input_credit(&state.input);
         state.attachment = Some(Attachment {
             generation,
             connection,
             outbox,
             cursors,
+            credits,
+            input_told: input_credit,
         });
         let attached = Attached {
             output,
             input_offset: state.input.accepted,
+            input_credit,
             exit_code: state.exit_code,
             generation,
         };
@@ -298,73 +362,128 @@ impl Process {
         self.changed.notify_all();
     }
 
+    /// The client of `connection` takes `stream` up to `up_to`.
+    pub fn grant_output(&self, connection: u64, stream: OutputStream, up_to: u64) {
+        let Some(index) = STREAMS.iter().position(|kept| *kept == stream) else {
+            return;
+        };
+        self.grant(connection, |credits| {
+            credits[index] = credits[index].max(up_to);
+        });
+    }
+
+    /// The client of `connection` ended its side, and can grant no more: it is sent everything.
+    pub fn grant_all_output(&self, connection: u64) {
+        self.grant(connection, |credits| *credits = [u64::MAX; 2]);
+    }
+
+    fn grant(&self, connection: u64, raise: impl FnOnce(&mut [u64; 2])) {
+        let mut state = self.state.lock();
+        let held = state.attachment.as_mut();
+        if let Some(attachment) = held.filter(|held| held.connection == connection) {
+            raise(&mut attachment.credits);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// The input accepted and the exit code, for whoever takes nobody's place.
+    pub fn standing(&self) -> (u64, Option<i64>) {
+        let state = self.state.lock();
+        (state.input.accepted, state.exit_code)
+    }
+
+    /// A place to wait for the exit alone, of at most `most`.
+    pub fn watch(self: &Arc<Self>, most: usize) -> Option<ExitWatch> {
+        let took = self
+            .watches
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < most).then_some(held + 1)
+            });
+        took.ok().map(|_| ExitWatch(Arc::clone(self)))
+    }
+
     /// Lets go of the output whoever holds it: a restore retires the captured connections.
     pub fn retire_attachment(&self) {
         self.state.lock().attachment = None;
         self.changed.notify_all();
     }
 
-    /// Sends the attachment of `generation` its output, then the exit frame; returns when the
-    /// execution ended, another attach took the output over, or the connection closed.
-    pub fn forward(&self, generation: u64, read_max: usize) {
+    /// What the attachment of `generation` is sent next, or `None` where its connection is gone.
+    fn next_forward(&self, generation: u64, outbox: &Outbox, read_max: usize) -> Option<Forward> {
+        let mut state = self.state.lock();
         loop {
-            let (outbox, frame, step) = {
-                let mut state = self.state.lock();
-                loop {
-                    let Some(attachment) = &state.attachment else {
-                        return;
-                    };
-                    if attachment.generation != generation || attachment.outbox.is_closed() {
-                        return;
-                    }
-                    let next = (0..STREAMS.len()).find_map(|index| {
-                        state.rings[index]
-                            .read(attachment.cursors[index], read_max)
-                            .map(|(from, data)| (index, from, data))
-                    });
-                    if let Some((index, from, data)) = next {
-                        let end = from + data.len() as u64;
-                        let frame = frames::execution_output(self.id, STREAMS[index], from, data);
-                        break (Arc::clone(&attachment.outbox), frame, Some((index, end)));
-                    }
-                    if state.finished {
-                        let frame = frames::control(&GuestFrame::Exit(ExitFrame {
-                            result: ExecResult {
-                                execution_id: self.id,
-                                exit_code: state.exit_code.unwrap_or(-1),
-                                setup_error: None,
-                                oom_killed: None,
-                            },
-                        }));
-                        break (Arc::clone(&attachment.outbox), frame, None);
-                    }
-                    self.changed.wait(&mut state);
-                }
-            };
-            let Some(frame) = frame else {
-                return;
-            };
-            if outbox.data(frame).is_err() {
-                self.detach_generation(generation);
-                return;
+            if outbox.is_closed() {
+                return None;
             }
-            match step {
-                Some((index, end)) => {
-                    let mut state = self.state.lock();
-                    if let Some(attachment) = &mut state.attachment
-                        && attachment.generation == generation
-                    {
-                        attachment.cursors[index] = end;
-                    }
-                    drop(state);
-                    self.changed.notify_all();
-                }
-                None => {
-                    self.detach_generation(generation);
-                    return;
-                }
+            let attachment = state.attachment.as_ref()?;
+            if attachment.generation != generation {
+                let detached = GuestFrame::Detached(DetachedFrame {
+                    kind: ProcessKind::Execution,
+                    id: self.id,
+                });
+                return Some(Forward {
+                    frame: frames::control(&detached),
+                    then: Then::End,
+                });
             }
+            let next = (0..STREAMS.len()).find_map(|index| {
+                let from = attachment.cursors[index];
+                let room = attachment.credits[index].saturating_sub(from);
+                let most = usize::try_from(room).map_or(read_max, |room| room.min(read_max));
+                let (from, data) = state.rings[index].read(from, most)?;
+                Some((index, from, data))
+            });
+            if let Some((index, from, data)) = next {
+                let end = from + data.len() as u64;
+                return Some(Forward {
+                    frame: frames::execution_output(self.id, STREAMS[index], from, data),
+                    then: Then::Sent { index, end },
+                });
+            }
+            let up_to = self.input_credit(&state.input);
+            // A client hears of it seldom: after half of what it may send. Input that ended needs no
+            // more.
+            let rose = !state.input.eof
+                && up_to.saturating_sub(attachment.input_told) >= self.max_input.div_ceil(2);
+            if rose && !state.finished {
+                return Some(Forward {
+                    frame: frames::execution_credit(self.id, up_to),
+                    then: Then::Credited(up_to),
+                });
+            }
+            let mut streams = attachment.cursors.iter().zip(&state.rings);
+            if state.finished && streams.all(|(cursor, ring)| *cursor >= ring.end()) {
+                return Some(Forward {
+                    frame: self.exit_frame(&state),
+                    then: Then::End,
+                });
+            }
+            self.changed.wait(&mut state);
         }
+    }
+
+    /// Sends the attachment of `generation` its output, then the exit frame, to the `outbox` it
+    /// came with; returns when the execution ended, another attach took the output over, or the
+    /// connection closed.
+    pub fn forward(&self, generation: u64, outbox: &Outbox, read_max: usize) {
+        while let Some(Forward { frame, then }) = self.next_forward(generation, outbox, read_max) {
+            if !frame.is_some_and(|frame| outbox.data(frame).is_ok()) {
+                break;
+            }
+            let mut state = self.state.lock();
+            let held = state.attachment.as_mut();
+            let held = held.filter(|held| held.generation == generation);
+            match (then, held) {
+                (Then::End, _) => break,
+                (Then::Sent { index, end }, Some(held)) => held.cursors[index] = end,
+                (Then::Credited(up_to), Some(held)) => held.input_told = up_to,
+                (_, None) => {}
+            }
+            drop(state);
+            self.changed.notify_all();
+        }
+        self.detach_generation(generation);
     }
 
     fn detach_generation(&self, generation: u64) {
@@ -436,6 +555,7 @@ impl Process {
         let mut state = self.state.lock();
         state.exit_code = Some(code);
         state.input.closed = true;
+        state.input.queue.clear();
         let finished = Self::settle(&mut state);
         drop(state);
         self.changed.notify_all();
@@ -455,23 +575,21 @@ impl Process {
     pub fn offer_input(&self, offset: u64, data: Bytes, eof: bool) -> Result<(), InputRefused> {
         let mut state = self.state.lock();
         let input = &mut state.input;
-        let refused = InputRefused {
+        let refused = |ended| InputRefused {
             accepted: input.accepted,
+            ended,
         };
-        if input.closed || (input.eof && (offset + data.len() as u64 > input.accepted)) {
-            return Err(refused);
+        let end = offset.saturating_add(data.len() as u64);
+        if input.closed || (input.eof && end > input.accepted) {
+            return Err(refused(true));
         }
-        if offset > input.accepted {
-            return Err(refused);
+        if offset > input.accepted || end > input.fed + self.max_input {
+            return Err(refused(false));
         }
         let skip = (input.accepted - offset).min(data.len() as u64) as usize;
         let fresh = data.slice(skip..);
-        if input.queued + fresh.len() as u64 > self.max_input {
-            return Err(refused);
-        }
         if !fresh.is_empty() {
             input.accepted += fresh.len() as u64;
-            input.queued += fresh.len() as u64;
             input.queue.push_back(fresh);
         }
         if eof {
@@ -492,7 +610,6 @@ impl Process {
                         return;
                     }
                     if let Some(chunk) = state.input.queue.pop_front() {
-                        state.input.queued -= chunk.len() as u64;
                         break Some(chunk);
                     }
                     if state.input.eof {
@@ -506,11 +623,50 @@ impl Process {
                 self.state.lock().input.closed = true;
                 return;
             };
-            if pipe.write_all(&chunk).and_then(|()| pipe.flush()).is_err() {
-                self.state.lock().input.closed = true;
+            let written = pipe.write_all(&chunk).and_then(|()| pipe.flush());
+            let mut state = self.state.lock();
+            if written.is_err() {
+                state.input.closed = true;
+                state.input.queue.clear();
+                drop(state);
+                self.changed.notify_all();
                 return;
             }
+            state.input.fed += chunk.len() as u64;
+            drop(state);
+            self.changed.notify_all();
         }
+    }
+}
+
+/// A place among those that wait for an execution's exit.
+#[derive(Debug)]
+pub struct ExitWatch(Arc<Process>);
+
+impl ExitWatch {
+    /// Sends the exit frame once the execution finished, or nothing where the connection closes
+    /// before.
+    pub fn follow(self, outbox: &Outbox) {
+        let process = &self.0;
+        let frame = {
+            let mut state = process.state.lock();
+            while !state.finished {
+                if outbox.is_closed() {
+                    return;
+                }
+                process.changed.wait(&mut state);
+            }
+            process.exit_frame(&state)
+        };
+        if let Some(frame) = frame {
+            let _ = outbox.data(frame);
+        }
+    }
+}
+
+impl Drop for ExitWatch {
+    fn drop(&mut self) {
+        self.0.watches.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

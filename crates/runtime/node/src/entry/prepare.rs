@@ -99,7 +99,7 @@ impl<D: Driver + 'static> Engine<D> {
                 hook_timeout_ms: None,
             };
             let capture = agentrun_mounts::CaptureKind::TemplatePublication;
-            self.snapshot_as(sandbox, request, artifact, false, capture)
+            self.snapshot_as(sandbox, request, artifact, false, capture, None)
         });
         self.end_build(sandbox, operation);
         let captured = captured?.artifact_id;

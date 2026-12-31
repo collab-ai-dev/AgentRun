@@ -6,8 +6,11 @@
 
 mod support;
 
+use agentrun_guest_wire::AgentErrorCode;
 use agentrun_guest_wire::agent::v1::{self as pb, host_envelope};
-use agentrun_guest_wire::operations::{AgentResponse, FileKind, GuestFrame};
+use agentrun_guest_wire::operations::{
+    AgentResponse, EndTransferFrame, FileKind, GuestFrame, HostFrame,
+};
 use agentrun_windows_agent::Port;
 use bytes::Bytes;
 use serde_json::json;
@@ -145,5 +148,103 @@ fn a_download_moves_within_credit_and_a_stat_answers() {
         (stat.kind, stat.size, stat.mode),
         (FileKind::Regular, body.len() as u64, None)
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn upload_to(path: &std::path::Path) -> agentrun_guest_wire::AgentRequest {
+    request(json!({
+        "operation": "open_transfer",
+        "payload": {
+            "path": path.to_str().unwrap(),
+            "direction": {"kind": "upload", "commit": "atomic"}
+        }
+    }))
+}
+
+/// Uploads that lost their client keep no place that another needs, and one that a client gives up
+/// keeps none at all.
+#[test]
+fn an_upload_that_nobody_ends_keeps_no_place() {
+    let (agent, mut client) = ready();
+    let dir = temp_dir("places");
+    let most = agent.bounds().open_transfers;
+    for turn in 0..most {
+        let opened = client.call(
+            &format!("a{turn}"),
+            upload_to(&dir.join(format!("a{turn}"))),
+        );
+        opened.unwrap();
+    }
+    let more = client.call("more", upload_to(&dir.join("more")));
+    assert_eq!(more.unwrap_err().code, AgentErrorCode::ResourceExhausted);
+    // Every other request of the connection goes on.
+    client.send(&HostFrame::EndTransfer(EndTransferFrame { transfer_id: 1 }));
+    client.call("more", upload_to(&dir.join("more"))).unwrap();
+    // The bytes that were on their way to it are no error.
+    client.send_binary(file_input(1, 0, b"late", false));
+    assert!(
+        client
+            .call("probe", request(json!({"operation": "probe"})))
+            .is_ok()
+    );
+    drop(client);
+    let mut next = connect(&agent, Port::Agent);
+    next.hello().1.unwrap();
+    for turn in 0..most {
+        let mut tries = 0;
+        // The connection before ends on a thread of its own.
+        while let Err(error) = next.call(
+            &format!("b{turn}-{tries}"),
+            upload_to(&dir.join(format!("b{turn}"))),
+        ) {
+            assert_eq!(error.code, AgentErrorCode::ResourceExhausted);
+            tries += 1;
+            assert!(tries < 500, "the places never came back");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A peer that ended only its side hears how its upload ended, and gets the whole of a download
+/// that it can grant nothing more.
+#[test]
+fn a_peer_that_ended_its_side_still_gets_everything() {
+    let (agent, mut client) = ready();
+    let dir = temp_dir("half");
+    let path = dir.join("f");
+    let Ok(AgentResponse::UploadOpened(opened)) = client.call("up", upload_to(&path)) else {
+        panic!("not opened");
+    };
+    let body = vec![7u8; 500_000];
+    client.send_binary(file_input(opened.transfer_id, 0, &body, true));
+    client.stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let ended = client.next().expect("the end was not told");
+    let Received::Control(GuestFrame::TransferEnded(ended)) = ended else {
+        panic!("unexpected {ended:?}");
+    };
+    assert_eq!(ended.result.bytes, 500_000);
+    assert_eq!(client.next(), None);
+
+    let mut reader = connect(&agent, Port::Agent);
+    reader.hello().1.unwrap();
+    let open = request(json!({
+        "operation": "open_transfer",
+        "payload": {
+            "path": path.to_str().unwrap(), "direction": {"kind": "download", "window": 1000}
+        }
+    }));
+    reader.request("down", open);
+    reader.stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut got = 0;
+    loop {
+        match reader.next().expect("the download was cut") {
+            Received::FileOutput { data, .. } => got += data.len(),
+            Received::Control(GuestFrame::TransferEnded(_)) => break,
+            Received::Control(GuestFrame::Response(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(got, body.len());
     std::fs::remove_dir_all(dir).unwrap();
 }

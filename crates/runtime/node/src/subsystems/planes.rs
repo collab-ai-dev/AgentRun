@@ -172,6 +172,11 @@ pub trait NetworkPlane: Send + Sync {
     fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
     /// Opens the sandbox's egress again: a capture failed with the guest running.
     fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Lets no new session to the guest until as many calls of [`NetworkPlane::let_sessions`]
+    /// came: the guest is without a filesystem of its own for a while. Its egress stays open.
+    fn hold_sessions(&self, _sandbox: SandboxId) {}
+    /// Takes one [`NetworkPlane::hold_sessions`] back.
+    fn let_sessions(&self, _sandbox: SandboxId) {}
     /// Releases the sandbox's network after its run ended. A VMM that took its network may
     /// still be exiting: what it was lent goes back only after [`NetworkPlane::vmm_exited`].
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;

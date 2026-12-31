@@ -32,6 +32,7 @@ agentrun-domain = { path = "crates/common/domain" }
 agentrun-error = { path = "crates/common/error" }
 agentrun-error-macro = { path = "crates/common/error-macro" }
 agentrun-fact-wire = { path = "crates/common/fact-wire" }
+agentrun-guest-client = { path = "crates/common/guest-client" }
 agentrun-guest-wire = { path = "crates/common/guest-wire" }
 agentrun-http-server = { path = "crates/common/http-server" }
 agentrun-identity = { path = "crates/common/identity" }

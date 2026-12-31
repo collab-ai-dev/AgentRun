@@ -249,6 +249,69 @@ pub struct WarmProfile {
     pub last_failure: Option<WarmFailure>,
 }
 
+/// The first wait after a build of a profile's stock whose guest failed; it doubles with each
+/// further one up to [`REFILL_WAIT_MAX`].
+const REFILL_WAIT_FIRST: Duration = Duration::from_secs(10);
+
+/// The longest such wait.
+const REFILL_WAIT_MAX: Duration = Duration::from_secs(600);
+
+/// The tiers of the node's own profiles whose builds wait, by tenant and warm key: a guest whose
+/// application or hook fails does so again, and each try starts a VM.
+#[derive(Debug, Default)]
+pub(crate) struct RefillWaits(ahash::AHashMap<(TenantId, String), RefillWait>);
+
+/// The failures of a tier in a row, and until when it waits, Unix milliseconds.
+#[derive(Debug, Default)]
+struct RefillWait {
+    failures: u32,
+    until_ms: i64,
+}
+
+impl RefillWaits {
+    /// Whether a build of `key` for `tenant` still waits at `now_ms`.
+    fn waits(&self, tenant: TenantId, key: &str, now_ms: i64) -> bool {
+        (self.0.get(&(tenant, key.to_owned()))).is_some_and(|wait| now_ms < wait.until_ms)
+    }
+
+    /// Notes how a build of `key` for `tenant` ended at `now_ms`. One that the node refused, or
+    /// whose template it does not hold, started no guest and waits for nothing.
+    fn note(&mut self, tenant: TenantId, key: &str, ended: Option<&EngineError>, now_ms: i64) {
+        let of = (tenant, key.to_owned());
+        match ended {
+            None => {
+                self.0.remove(&of);
+            }
+            Some(
+                EngineError::HookAborted { .. }
+                | EngineError::StartFailed { .. }
+                | EngineError::GuestNotReady { .. }
+                | EngineError::BudgetExhausted { .. },
+            ) => {
+                let wait = self.0.entry(of).or_default();
+                let doubled = REFILL_WAIT_FIRST.saturating_mul(1 << wait.failures.min(6));
+                wait.failures = wait.failures.saturating_add(1);
+                wait.until_ms = now_ms.saturating_add(millis(doubled.min(REFILL_WAIT_MAX)));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Forgets the tiers that no profile keeps any more.
+    fn keep(&mut self, profiles: &[WarmProfile]) {
+        self.0.retain(|(tenant, key), _| {
+            profiles.iter().any(|profile| {
+                profile.create.sandbox_id.tenant() == *tenant
+                    && (profile.key == *key || profile.frozen_key == *key)
+            })
+        });
+    }
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
 /// A build of a profile's stock that failed: the refusal's code, what it said, and when.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarmFailure {
@@ -444,7 +507,7 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         // An application restart takes a place of the restore gate, past which it is refused
         // as capacity.
-        let _restart_place = if request.restart_application {
+        let _restart_place = if request.restart_application && !options.place_held {
             Some(
                 RestorePlace::enter(&core.restore_gate, GateEntry::Take).map_err(|refusal| {
                     no_warm(NoWarmReason::Capacity);
@@ -715,11 +778,10 @@ impl<D: Driver + 'static> Engine<D> {
             .map_err(destroy)?;
         // Step 6: the owed `after_restore` hook.
         if entry.record.after_restore_owed {
-            let bound = core
-                .settings
-                .take_hook_bound
-                .min(deadline.saturating_duration_since(Instant::now()));
-            crate::restore::run_after_restore(core, &target, &operation, bound).map_err(
+            let bound = crate::restore::hook_wait(core.settings.take_hook_bound, deadline)
+                .ok_or_else(|| destroy(super::create::out_of_time(sandbox)))?;
+            let cut = || core.haste.cuts(&sandbox);
+            crate::restore::run_after_restore(core, &target, &operation, bound, &cut).map_err(
                 |reason| {
                     destroy(EngineError::WarmNotReady {
                         sandbox,
@@ -1013,7 +1075,9 @@ impl<D: Driver + 'static> Engine<D> {
             }));
         };
         let directory = std::path::PathBuf::from(&snapshot.directory);
-        let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Take)
+        let _place = (!options.place_held)
+            .then(|| RestorePlace::enter(&core.restore_gate, GateEntry::Take))
+            .transpose()
             .map_err(|refusal| give_back(EngineError::refused(refusal)))?;
         // The refills make way for a take that starts a VM.
         let _hot = crate::entry::HotWork::begin(core);
@@ -1440,7 +1504,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Builds the stock each profile lacks, one sandbox at a time, its running stock first;
     /// answers what each build did. A refusal (the ceiling, pressure, capacity) stops that tier
-    /// of the profile for this round and is kept as the profile's last failure.
+    /// of the profile for this round and is kept as the profile's last failure. A tier whose guest
+    /// failed waits longer each time.
     pub fn refill_warm(&self) -> Vec<Result<SandboxId>> {
         let core = &self.core;
         let mut built = Vec::new();
@@ -1449,6 +1514,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let profiles = core.warm_profiles.lock().clone();
         let counts = core.stock.counts();
+        core.refill_waits.lock().keep(&profiles);
         for profile in profiles {
             let tenant = profile.create.sandbox_id.tenant();
             let have = |key: &str| {
@@ -1462,7 +1528,10 @@ impl<D: Driver + 'static> Engine<D> {
                 (profile.frozen_key.as_str(), profile.frozen_count, true),
             ];
             for (key, wanted, frozen) in tiers {
-                if wanted == 0 || key.is_empty() {
+                if wanted == 0
+                    || key.is_empty()
+                    || (core.refill_waits.lock()).waits(tenant, key, core.now_ms())
+                {
                     continue;
                 }
                 for _ in have(key)..wanted {
@@ -1487,7 +1556,9 @@ impl<D: Driver + 'static> Engine<D> {
                             profile.options.clone(),
                         )
                         .map(|_| sandbox);
-                    if let Err(error) = &result {
+                    let ended = result.as_ref().err();
+                    (core.refill_waits.lock()).note(tenant, key, ended, core.now_ms());
+                    if let Some(error) = ended {
                         self.keep_failure(&profile.key, error);
                     }
                     let stop = result.is_err() || !self.stock_wanted(tenant, key);

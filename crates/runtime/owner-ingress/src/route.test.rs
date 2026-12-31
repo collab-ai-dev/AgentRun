@@ -49,6 +49,41 @@ fn a_malformed_route_is_refused() {
 }
 
 #[test]
+fn a_route_that_cannot_be_read_is_closed_and_not_missing() {
+    let mut bad = wire_route();
+    bad.execution_id = vec![1, 2, 3];
+    let route = Route::stated(bad).unwrap();
+    assert_eq!(route.sandbox_id, sandbox(1));
+    assert_eq!((route.run, route.vsock.as_ref()), (None, None));
+    assert_eq!(route.meets(), Meets::State);
+    let mut nameless = wire_route();
+    nameless.sandbox_id = "nope".into();
+    assert_eq!(Route::stated(nameless), None);
+}
+
+#[test]
+fn a_credential_that_no_header_carries_closes_the_route() {
+    for (text, open) in [
+        ("0123456789abcdef", true),
+        ("a._~-Z", true),
+        ("", false),
+        ("a b", false),
+        ("a\nb", false),
+        ("\u{e4}", false),
+        (&"x".repeat(257), false),
+    ] {
+        let mut stated = wire_route();
+        stated.sdk = Some(wire::SdkRoute {
+            port: 49_983,
+            epoch: 1,
+            credential: Some(text.to_owned()),
+        });
+        let sdk = Route::from_wire(stated).unwrap().sdk.unwrap();
+        assert_eq!(!sdk.is_closed(), open, "{text:?}");
+    }
+}
+
+#[test]
 fn an_empty_execution_is_no_run_and_an_unknown_state_takes_no_session() {
     let mut wire = wire_route();
     wire.execution_id.clear();
@@ -117,8 +152,9 @@ fn the_sdk_credential_never_prints() {
     let sdk = SdkRoute {
         port: 49_983,
         epoch: 2,
-        credential: Some("secret".into()),
+        credential: SdkCredential::parse("secret"),
     };
+    assert!(!format!("{:?}", sdk.credential).contains("secret"));
     assert!(!format!("{sdk:?}").contains("secret"));
     assert!(!sdk.is_closed());
 }

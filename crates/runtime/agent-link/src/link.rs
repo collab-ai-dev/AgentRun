@@ -5,22 +5,63 @@
 //! never lost.** A connection the agent accepted and did not answer in time is retried on a
 //! fresh connection with the same hello, so a restore's seed is the same on every attempt; the
 //! gap between attempts is one eighth of the time already waited, between 1 ms and the link's
-//! longest. A refusal the guest itself marks retryable is no answer yet.
+//! longest. A refusal the guest itself marks retryable is no answer yet, and neither is one
+//! connection that breaks the wire: two in a row are.
 
 use std::time::Duration;
 
+use agentrun_guest_client::{GuestSession, SessionConfig};
 use agentrun_guest_wire::handshake::{ATTEMPT_TIMEOUT, MAX_RETRY_GAP, retry_gap};
 use agentrun_guest_wire::operations::RestoreSeed;
-use agentrun_guest_wire::transport::AGENT_PORT;
 use agentrun_guest_wire::{ForwardPrelude, Hello, ReadyExpectation};
 use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 use crate::dial::VsockTarget;
 use crate::early::EarlyForward;
-use crate::error::{Error, InconclusiveSnafu, NotAsSpecifiedSnafu};
+use crate::error::{BrokenWireSnafu, Error, InconclusiveSnafu, NotAsSpecifiedSnafu};
 use crate::forward::PortForward;
-use crate::session::{GuestSession, SessionConfig};
+
+/// Why a guest was not ready, by the last connection to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unready {
+    /// The VMM has no vsock socket.
+    NoSocket,
+    /// The VMM did not open the agent's port: nobody listens there yet.
+    VmmRefused,
+    /// The guest took the connection and said nothing.
+    Silent,
+    /// The connection ended before the agent was ready.
+    Closed,
+    /// The agent refused, or answered as another guest than the one expected.
+    Refused,
+    /// The agent sent what the wire does not hold.
+    Wire,
+}
+
+impl Unready {
+    /// Every cause.
+    pub const ALL: [Unready; 6] = [
+        Unready::NoSocket,
+        Unready::VmmRefused,
+        Unready::Silent,
+        Unready::Closed,
+        Unready::Refused,
+        Unready::Wire,
+    ];
+
+    /// Its name in metrics and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Unready::NoSocket => "no_socket",
+            Unready::VmmRefused => "vmm_refused",
+            Unready::Silent => "silent",
+            Unready::Closed => "closed",
+            Unready::Refused => "refused",
+            Unready::Wire => "wire",
+        }
+    }
+}
 
 /// The bounds of a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,22 +94,28 @@ pub struct Connected {
     pub exchange: Duration,
     /// How many attempts it took.
     pub attempts: u32,
+    /// How many the guest took, this one included.
+    pub accepted: u32,
 }
 
 /// The node's link to one guest's agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentLink {
     target: VsockTarget,
+    /// The port the guest's agent answers the node at.
+    port: u32,
     config: LinkConfig,
     /// What the guest's `Ready` must show of it; the default requires nothing.
     expected: ReadyExpectation,
 }
 
 impl AgentLink {
-    /// A link to the guest `target` reaches.
-    pub fn new(target: VsockTarget, config: LinkConfig) -> AgentLink {
+    /// A link to the guest `target` reaches, whose agent answers the node at `port`: a port of the
+    /// node's own where the agent is the guest's init, since the places there are no client's.
+    pub fn new(target: VsockTarget, port: u32, config: LinkConfig) -> AgentLink {
         AgentLink {
             target,
+            port,
             config,
             expected: ReadyExpectation::default(),
         }
@@ -120,7 +167,7 @@ impl AgentLink {
     /// bound and `deadline`.
     pub async fn connect(&self, hello: &Hello, deadline: Instant) -> Result<Connected, Error> {
         let start = Instant::now();
-        let (session, connect) = self.greet(AGENT_PORT, hello, deadline).await?;
+        let (session, connect) = self.greet(self.port, hello, deadline).await?;
         // An answer: a guest that differs from its specification is no guest to retry.
         if let Some(reason) = session.ready().refusal(&self.expected) {
             session.close();
@@ -131,22 +178,26 @@ impl AgentLink {
             connect,
             exchange: start.elapsed().saturating_sub(connect),
             attempts: 1,
+            accepted: 1,
         })
     }
 
     /// Waits until the agent answers the handshake, retrying on fresh connections with the same
     /// hello until `deadline`. An answer that disqualifies the guest (another wire major, a
-    /// refusal, a seed not taken, a `Ready` that differs from its specification, a frame the
-    /// wire refuses) ends the wait at once; a guest that
-    /// never answered is [`Error::Inconclusive`].
+    /// refusal, a seed not taken, a `Ready` that differs from its specification) ends the wait at
+    /// once, and so do two connections in a row that break the wire; a guest that never answered
+    /// is [`Error::Inconclusive`].
     pub async fn wait_ready(&self, hello: &Hello, deadline: Instant) -> Result<Connected, Error> {
         let start = Instant::now();
         let mut attempts = 0;
+        let mut accepted = 0;
+        let mut broken = false;
         loop {
             attempts += 1;
             let last = match self.connect(hello, deadline).await {
                 Ok(mut connected) => {
                     connected.attempts = attempts;
+                    connected.accepted = accepted + 1;
                     return Ok(connected);
                 }
                 Err(error) if error.disqualifies() => return Err(error),
@@ -155,10 +206,18 @@ impl AgentLink {
                     error
                 }
             };
+            accepted += u32::from(matches!(last, Error::Session { .. }));
+            if std::mem::replace(&mut broken, last.breaks_the_wire()) && broken {
+                return BrokenWireSnafu { last: said(&last) }.fail();
+            }
             let now = Instant::now();
             if now >= deadline {
                 return InconclusiveSnafu {
-                    last: last.to_string(),
+                    waited: now - start,
+                    attempts,
+                    accepted,
+                    cause: last.unready(),
+                    last: said(&last),
                 }
                 .fail();
             }
@@ -196,6 +255,22 @@ impl AgentLink {
             .forward_early(prelude, self.config.attempt_timeout)
             .await
     }
+}
+
+/// What `error` says with its causes, in one line.
+fn said(error: &Error) -> String {
+    let mut said = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let cause_said = cause.to_string();
+        // A wrapper that only passes its cause on says the same.
+        if !said.ends_with(&cause_said) {
+            said.push_str(": ");
+            said.push_str(&cause_said);
+        }
+        source = cause.source();
+    }
+    said
 }
 
 #[cfg(test)]

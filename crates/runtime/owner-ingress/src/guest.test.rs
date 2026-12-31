@@ -41,8 +41,29 @@ async fn the_vsock_dial_refuses_another_answer() {
     let dial = VsockDial {
         timeout: Duration::from_secs(5),
     };
-    let error = dial.dial(&path, FORWARD_PORT).await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    let failed = dial.dial(&path, FORWARD_PORT).await.unwrap_err();
+    assert_eq!(failed.cause, DialCause::Refused, "{failed}");
+}
+
+/// Who did not answer is told from what the guest did not take.
+#[tokio::test]
+async fn a_failed_dial_says_what_it_failed_at() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vsock.sock");
+    let dial = VsockDial {
+        timeout: Duration::from_millis(50),
+    };
+    let failed = dial.dial(&path, AGENT_PORT).await.unwrap_err();
+    assert_eq!(failed.cause, DialCause::NoSocket, "{failed}");
+    let failed = dial.forward(&path, 80).await.unwrap_err();
+    assert_eq!(failed.cause, DialCause::NoSocket, "{failed}");
+    let listener = UnixListener::bind(&path).unwrap();
+    let failed = dial.dial(&path, AGENT_PORT).await.unwrap_err();
+    assert_eq!(failed.cause, DialCause::TimedOut, "{failed}");
+    // Its program ended and left the socket's name.
+    drop(listener);
+    let failed = dial.dial(&path, AGENT_PORT).await.unwrap_err();
+    assert_eq!(failed.cause, DialCause::NoSocket, "{failed}");
 }
 
 #[tokio::test]
@@ -55,12 +76,18 @@ async fn the_forward_prelude_reads_ok_or_err() {
         let _ = read_line(&mut guest).await;
         guest.write_all(b"ERR guest_port_refused\n").await.unwrap();
         let _ = read_line(&mut guest).await;
+        guest.write_all(b"ERR a_later_reason\n").await.unwrap();
+        let _ = read_line(&mut guest).await;
         guest.write_all(b"MAYBE\n").await.unwrap();
     });
     assert_eq!(forward(&mut host, 8080).await.unwrap(), Forwarded::Ok);
     assert_eq!(
         forward(&mut host, 8080).await.unwrap(),
         Forwarded::Refused(ForwardRefusal::GuestPortRefused)
+    );
+    assert_eq!(
+        forward(&mut host, 8080).await.unwrap(),
+        Forwarded::Refused(ForwardRefusal::GuestPortUnavailable)
     );
     assert!(forward(&mut host, 8080).await.is_err());
 }

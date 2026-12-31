@@ -186,3 +186,121 @@ fn a_resume_of_a_running_sandbox_answers_what_runs() {
     assert!(matches!(stale, EngineError::StaleRun { .. }), "{stale}");
     assert_eq!(engine.get(id).unwrap().state(), NodeState::Running);
 }
+
+/// What a request of a paused sandbox's data plane asks: every one names the operation of the
+/// pause it met.
+fn wake_of(node: &FakeNode, id: agentrun_identity::SandboxId) -> crate::Mutation {
+    let paused = node.engine().get(id).unwrap().execution_id();
+    let operation = agentrun_identity::OperationId::traffic_resume(id, 1, paused.unwrap());
+    crate::Mutation {
+        operation_id: operation,
+        digest: agentrun_identity::SemanticDigest::of_bytes(operation.uuid().as_bytes()),
+        run: paused,
+    }
+}
+
+/// A node that was full for a moment, and a restore that failed and left the sandbox paused: the
+/// next request of the same pause wakes it.
+#[test]
+fn a_wake_that_changed_nothing_is_begun_again_by_the_next_request() {
+    use crate::testing::FakeFault;
+    use agentrun_error::Disposition;
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause_request()).unwrap();
+    let wake = wake_of(&node, id);
+    let size = 1 << 40;
+    node.disk.set(size, size / 100);
+    engine.sweep();
+    for _ in 0..2 {
+        let full = engine.wake(id, wake).unwrap_err();
+        assert!(matches!(full, EngineError::DiskFull { .. }), "{full}");
+        let recorded = engine.core.operation(&id, &wake.operation_id).unwrap();
+        assert!(recorded.is_none(), "a refusal that changed nothing is kept");
+    }
+    node.disk.set(size, size / 2);
+    engine.sweep();
+    for _ in 0..2 {
+        node.host
+            .inject(FakeFault::RestoreFails(Disposition::NotApplied));
+        engine.wake(id, wake).unwrap_err();
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+    }
+    let woken = engine.wake(id, wake).unwrap();
+    assert_eq!(woken.state(), NodeState::Running);
+    // The others of the same pause get the run that is there, the first one's or a later one's.
+    let joined = engine.wake(id, wake).unwrap();
+    assert_eq!(joined.execution_id(), woken.execution_id());
+    engine.pause(id, pause_request()).unwrap();
+    let late = wake_of(&node, id);
+    let by_caller = engine.resume(id, mutation()).unwrap();
+    let found = engine.wake(id, late).unwrap();
+    assert_eq!(found.execution_id(), by_caller.execution_id());
+}
+
+/// A caller's operation is answered what it came to: only its refusal before anything changed is
+/// judged anew.
+#[test]
+fn a_caller_s_failed_resume_is_replayed_and_a_refused_one_is_judged_again() {
+    use crate::testing::FakeFault;
+    use agentrun_error::Disposition;
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause_request()).unwrap();
+    let size = 1 << 40;
+    node.disk.set(size, size / 100);
+    engine.sweep();
+    let refused = mutation();
+    assert!(engine.resume(id, refused).is_err());
+    node.disk.set(size, size / 2);
+    engine.sweep();
+    let failed = mutation();
+    node.host
+        .inject(FakeFault::RestoreFails(Disposition::NotApplied));
+    engine.resume(id, failed).unwrap_err();
+    engine.resume(id, failed).unwrap_err();
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+    let resumed = engine.resume(id, refused).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+}
+
+/// The owner judges by its copy of the route, which may be old: the engine judges by the row.
+#[test]
+fn traffic_wakes_no_sandbox_that_only_an_explicit_resume_resumes() {
+    let node = FakeNode::local();
+    let engine = node.engine();
+    let by_policy = sandbox();
+    let mut request = node.boot_request(by_policy);
+    request.lifecycle.auto_resume = false;
+    engine
+        .create_with_options(request, StartOptions::default())
+        .unwrap();
+    engine.pause(by_policy, pause_request()).unwrap();
+    let of_disks = node.create();
+    let disks_alone = PauseRequest {
+        filesystem_only: true,
+        ..pause_request()
+    };
+    engine.pause(of_disks, disks_alone).unwrap();
+    for id in [by_policy, of_disks] {
+        let wake = wake_of(&node, id);
+        let refused = engine.wake(id, wake).unwrap_err();
+        assert!(
+            matches!(refused, EngineError::OnlyExplicit { .. }),
+            "{refused}"
+        );
+        assert!(!agentrun_error::ErrorExt::is_retryable(&refused));
+        assert!(
+            engine
+                .core
+                .operation(&id, &wake.operation_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+        engine.run_chores();
+        engine.resume(id, mutation()).unwrap();
+    }
+}

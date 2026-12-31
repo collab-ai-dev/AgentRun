@@ -5,20 +5,21 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentrun_agent_state::{
-    AgentBounds, ByteBudget, IdempotencyLimits, IdempotencyTable, ProcessRef, ProcessTable,
-    Resolution, RingLimits, SeedLedger, UploadLedger,
+    AgentBounds, ByteBudget, ClaimTicket, IdempotencyLimits, IdempotencyTable, InputLimits,
+    Outcome, ProcessRef, ProcessTable, Resolution, RingLimits, SeedLedger, UploadLedger,
 };
 use agentrun_guest_wire::operations::{AgentResponse, TransferResult};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+use crate::connection::ActivityGuard;
 use crate::hooks::Hooks;
 use crate::platform::GuestPlatform;
 use crate::process::{Budgets, Process};
 use crate::rest::Rest;
 use crate::supervise::{SupervisionTimings, Supervisor};
-use crate::transfer::{Upload, UploadEnd};
+use crate::transfer::{Client, Upload};
 
 /// The silence after which a connection sends a keepalive.
 pub const KEEPALIVE_AFTER: Duration = Duration::from_secs(15);
@@ -43,19 +44,62 @@ pub(crate) struct Admission {
     pub(crate) lifecycle: Arc<Semaphore>,
     pub(crate) recovery: Arc<Semaphore>,
     pub(crate) write_back: Arc<Semaphore>,
-    connections: Arc<Semaphore>,
-    recovery_connections: Arc<Semaphore>,
+    clients: Places,
+    node: Places,
+}
+
+/// The connection slots of one port.
+#[derive(Debug)]
+struct Places {
+    ordinary: Arc<Semaphore>,
+    reserve: Arc<Semaphore>,
+}
+
+impl Places {
+    fn new(ordinary: usize, reserve: usize) -> Places {
+        Places {
+            ordinary: Arc::new(Semaphore::new(ordinary)),
+            reserve: Arc::new(Semaphore::new(reserve)),
+        }
+    }
+
+    /// An ordinary slot, else one of the reserve, else none.
+    fn admit(&self) -> Option<ConnectionSlot> {
+        let slot = |places: &Arc<Semaphore>, recovery_only| {
+            let permit = Arc::clone(places).try_acquire_owned().ok()?;
+            Some(ConnectionSlot {
+                _permit: permit,
+                recovery_only,
+                ordinary: Arc::clone(&self.ordinary),
+            })
+        };
+        slot(&self.ordinary, false).or_else(|| slot(&self.reserve, true))
+    }
 }
 
 /// A connection's admission: an ordinary slot, or one of the slots that take only lifecycle,
-/// control and recovery work.
+/// control and recovery work until an ordinary one is free.
 #[derive(Debug)]
 pub struct ConnectionSlot {
     _permit: OwnedSemaphorePermit,
-    pub(crate) recovery_only: bool,
+    recovery_only: bool,
+    /// The ordinary slots of its port.
+    ordinary: Arc<Semaphore>,
 }
 
 impl ConnectionSlot {
+    /// Whether the connection takes ordinary work now: one that came while every ordinary slot was
+    /// taken moves into the first that is free.
+    pub(crate) fn takes_ordinary(&mut self) -> bool {
+        if self.recovery_only
+            && let Ok(permit) = Arc::clone(&self.ordinary).try_acquire_owned()
+        {
+            self._permit = permit;
+            self.recovery_only = false;
+        }
+        !self.recovery_only
+    }
+
     /// Whether the connection takes only lifecycle, control and recovery work.
     pub fn recovery_only(&self) -> bool {
         self.recovery_only
@@ -72,10 +116,10 @@ pub(crate) struct Shared<P> {
     pub(crate) leaders: Mutex<PidMap>,
     pub(crate) budgets: Arc<Budgets>,
     pub(crate) idempotency: Mutex<IdempotencyTable<Reply, Waiter>>,
-    pub(crate) uploads: Mutex<UploadLedger<Arc<Upload>, TransferResult>>,
-    pub(crate) upload_budget: Arc<ByteBudget>,
-    pub(crate) starved_uploads: Mutex<Vec<std::sync::Weak<Upload>>>,
-    pub(crate) open_transfers: AtomicUsize,
+    /// Locked before the upload it finds: an upload's end and a take-over are one step each.
+    pub(crate) uploads: Mutex<UploadLedger<Arc<Upload<ActivityGuard>>, TransferResult>>,
+    /// The places of open transfers, each held by the transfer's open file.
+    pub(crate) transfers: Arc<Semaphore>,
     pub(crate) next_transfer: AtomicU64,
     pub(crate) next_connection: AtomicU64,
     pub(crate) seeds: Mutex<SeedLedger>,
@@ -116,8 +160,12 @@ impl<P: GuestPlatform> Agent<P> {
                 max: bounds.ring_max,
             },
             output: ByteBudget::new(bounds.output_past_floor),
-            input: ByteBudget::new(bounds.all_input_bytes),
-            process_input: bounds.process_input_bytes,
+            inputs: InputLimits {
+                floor: bounds.input_floor,
+                max: bounds.process_input_bytes,
+            },
+            input: ByteBudget::new(bounds.input_past_floor),
+            lingering: AtomicUsize::new(0),
         };
         let rest = Arc::new(Rest::new(platform.daemon_group()));
         Agent {
@@ -132,17 +180,15 @@ impl<P: GuestPlatform> Agent<P> {
                     lifecycle: Arc::new(Semaphore::new(bounds.lifecycle_jobs)),
                     recovery: Arc::new(Semaphore::new(bounds.recovery_jobs)),
                     write_back: Arc::new(Semaphore::new(bounds.write_back_jobs)),
-                    connections: Arc::new(Semaphore::new(bounds.connections)),
-                    recovery_connections: Arc::new(Semaphore::new(bounds.recovery_connections)),
+                    clients: Places::new(bounds.connections, bounds.recovery_connections),
+                    node: Places::new(bounds.node_connections, bounds.node_recovery_connections),
                 },
                 processes: Mutex::new(ProcessTable::new(&bounds)),
                 leaders: Mutex::new(PidMap::new()),
                 budgets: Arc::new(budgets),
                 idempotency: Mutex::new(IdempotencyTable::new(IdempotencyLimits::of(&bounds))),
                 uploads: Mutex::new(UploadLedger::new(bounds.completed_uploads)),
-                upload_budget: Arc::new(ByteBudget::new(bounds.upload_unwritten_bytes)),
-                starved_uploads: Mutex::new(Vec::new()),
-                open_transfers: AtomicUsize::new(0),
+                transfers: Arc::new(Semaphore::new(bounds.open_transfers)),
                 next_transfer: AtomicU64::new(1),
                 next_connection: AtomicU64::new(1),
                 seeds: Mutex::new(SeedLedger::new()),
@@ -203,10 +249,9 @@ impl<P: GuestPlatform> Agent<P> {
             self.shared.idempotency.lock().clear();
             let open = self.shared.uploads.lock().clear();
             for upload in open {
-                if let Some(sink) = upload.end(&self.shared.upload_budget) {
-                    tokio::task::spawn_blocking(move || sink.abort());
+                if let Some((Some(sink), _)) = upload.end() {
+                    sink.abort();
                 }
-                self.shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
@@ -234,20 +279,12 @@ impl<P: GuestPlatform> Agent<P> {
     /// Admits a connection: an ordinary slot, else a recovery slot, else none (the caller
     /// closes it).
     pub fn admit_connection(&self) -> Option<ConnectionSlot> {
-        let admission = &self.shared.admission;
-        if let Ok(permit) = Arc::clone(&admission.connections).try_acquire_owned() {
-            return Some(ConnectionSlot {
-                _permit: permit,
-                recovery_only: false,
-            });
-        }
-        Arc::clone(&admission.recovery_connections)
-            .try_acquire_owned()
-            .ok()
-            .map(|permit| ConnectionSlot {
-                _permit: permit,
-                recovery_only: true,
-            })
+        self.shared.admission.clients.admit()
+    }
+
+    /// Admits a connection to the port that only the node dials, whose slots no client can take.
+    pub fn admit_node_connection(&self) -> Option<ConnectionSlot> {
+        self.shared.admission.node.admit()
     }
 
     /// Serves one connection until it ends. `accepted_uptime_us` is the guest's uptime when it
@@ -305,37 +342,41 @@ impl<P: GuestPlatform> Shared<P> {
             if self.budgets.output.available() >= need {
                 break;
             }
-            record.shrink_output(&self.budgets);
+            record.shrink_output();
         }
     }
 
-    /// An upload ended: the ledger remembers its result, or forgets it.
-    pub(crate) fn upload_ended(&self, upload: &Arc<Upload>, end: UploadEnd) {
-        let removed = {
+    /// Ends `upload`, unless it ended before: the ledger remembers the `result` of one that is
+    /// done and forgets another. Its file is given up unless its writer has it. Answers the
+    /// client to tell.
+    pub(crate) fn end_upload(
+        &self,
+        upload: &Upload<ActivityGuard>,
+        result: Option<TransferResult>,
+    ) -> Option<Client<ActivityGuard>> {
+        let (sink, client) = {
             let mut ledger = self.uploads.lock();
-            match end {
-                UploadEnd::Done(result) => ledger.complete(&upload.key, result),
-                UploadEnd::Failed(_) => ledger.remove(&upload.key),
-            }
+            let ended = upload.end()?;
+            let (key, id) = (&upload.key, upload.transfer_id);
+            match result {
+                Some(result) => ledger.complete(key, id, result),
+                None => ledger.remove(key, id),
+            };
+            ended
         };
-        if removed.is_some() {
-            self.open_transfers.fetch_sub(1, Ordering::AcqRel);
+        if let Some(sink) = sink {
+            sink.abort();
         }
-        self.feed_starved();
+        client
     }
+}
 
-    /// Gives starved uploads the budget other uploads gave back.
-    pub(crate) fn feed_starved(&self) {
-        let starved: Vec<Arc<Upload>> = {
-            let mut list = self.starved_uploads.lock();
-            list.retain(|weak| weak.strong_count() > 0);
-            list.iter().filter_map(std::sync::Weak::upgrade).collect()
-        };
-        for upload in starved {
-            upload.regrant(&self.upload_budget);
+impl<P> Shared<P> {
+    /// Ends the claim `ticket` with `outcome` and tells those that wait for it.
+    pub(crate) fn settle(&self, ticket: ClaimTicket, outcome: Outcome<Reply>) {
+        let woken = self.idempotency.lock().finish(ticket, outcome);
+        for (waiter, resolution) in woken {
+            let _ = waiter.send(resolution);
         }
-        self.starved_uploads
-            .lock()
-            .retain(|weak| weak.upgrade().is_some_and(|upload| upload.starved()));
     }
 }

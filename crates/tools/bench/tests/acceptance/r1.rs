@@ -404,8 +404,11 @@ fn lifecycle_pty() -> Outcome {
                     }
                 }
                 SessionEvent::Exit(_) => break,
-                SessionEvent::InputRefused(error) => {
-                    return Err(format!("input refused: {error:?}"));
+                SessionEvent::Lost { from, to, .. } => {
+                    return Err(format!("the output from {from} to {to} is gone"));
+                }
+                SessionEvent::InputRefused { reason } => {
+                    return Err(format!("input refused: {reason}"));
                 }
             }
         }

@@ -51,7 +51,10 @@ the rest, so silent guests slow the rounds and never stack them. A
 VMM exit or a failed probe destroys the stock. **A take never waits for a probe**, and the taken sandbox keeps its
 stock's exit watch. At high host pressure the probe ends idle stock instead of probing it, for the whole of each tick:
 stock costs no tenant anything. What a live offer holds is promised: neither is done to it before the offer ends. Frozen
-stock is not probed. The node's own profiles are refilled by a thread of their own, for a build takes as long as a create.
+stock is not probed. The node's own profiles are refilled by a thread of their own, for a build takes as long as a create. A build that
+its guest fails (an application that does not start, a hook that aborts, a guest that does not become ready, a budget it used up) is not
+tried again at once: that tenant's key waits 10 s, doubling to 600 s, and a build that succeeds ends the waits. A node without room says
+nothing of the guest and lengthens no wait.
 **A guest that a probe asks still counts as stock**, for the node's refill and in its reports: it is idle again within
 milliseconds, or ends and is missed then. A refill that missed it meanwhile would build one more, which nothing ends.
 
@@ -119,8 +122,8 @@ keeping readiness waits off the mutation lane; past the gate it is refused as ca
 
 A profile keeps `count - frozen_count` running sandboxes and `frozen_count` local checkpoints, both best effort.
 
-- A frozen build runs the application, takes a local memory checkpoint, and completes its preparation before it enters
-the idle index. It becomes takeable in the paused state only after the checkpoint is prepared. Its roster projection
+- A frozen build runs the application and the guest's `before_checkpoint` hook, takes a local memory checkpoint, and completes its
+preparation before it enters the idle index. An aborting hook fails the build. It becomes takeable in the paused state only after the checkpoint is prepared. Its roster projection
 stays `warm` through every internal transition, so no user lists it. Its route is its row's paused state, which no
 session reaches without a ticket that only a take issues.
 

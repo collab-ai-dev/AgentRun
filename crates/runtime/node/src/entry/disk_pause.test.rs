@@ -757,6 +757,73 @@ fn a_cold_boot_hands_over_the_hooks_of_its_boot_record() {
     assert_eq!(script.hooks_set[0].2, hooks);
 }
 
+/// The memory that a restore finds its application in goes with a pause of the disks alone: the
+/// boot after it starts the same again, also where the restore ran on another node than the
+/// captured guest.
+#[test]
+fn a_restored_sandbox_boots_over_its_disks_with_what_its_source_was_started_with() {
+    let node = FakeNode::local();
+    let engine = node.engine();
+    let source = create_with_env(&node);
+    engine.pause(source, pause_disks()).unwrap();
+    let hooks: agentrun_guest_wire::operations::SetHooksRequest =
+        serde_json::from_value(serde_json::json!({
+            "env": {},
+            "after_restore": {
+                "action": {"kind": "exec", "argv": ["reload"]},
+                "mode": "sync",
+                "on_failure": "ignore",
+                "timeout_ms": 1000,
+            },
+        }))
+        .unwrap();
+    let held = hooks.clone();
+    rewrite_boot(&node, source, |boot| {
+        boot.application = Some(application("server"));
+        boot.hooks = Some(held);
+    });
+    engine.run_chores();
+    engine.resume(source, mutation()).unwrap();
+    let remote = node.publish_remote_of(source);
+    let name = crate::entry::carried_start::GUEST_START;
+    assert!(remote.files.iter().any(|file| file.name == name));
+    let mut elsewhere = remote.clone();
+    elsewhere.artifact_id = agentrun_identity::ArtifactId::new_v7(false, crate::testing::tenant());
+
+    // The captured guest's checkpoint on its own node, and the same as another node has it.
+    let held = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact_id = engine.snapshot(source, held).unwrap().artifact_id;
+    let here = sandbox();
+    let mut of_held = node.boot_request(here);
+    of_held.source = crate::StartSource::Checkpoint { artifact_id };
+    engine.create(of_held).unwrap();
+    let there = sandbox();
+    engine
+        .create_from_remote(node.remote_request(there, &elsewhere), elsewhere)
+        .unwrap();
+    for id in [here, there] {
+        let started = |node: &FakeNode| {
+            let script = node.guest.script.lock();
+            let launched = script.launched.iter().filter(|(of, _)| *of == id).count();
+            let handed = script.hooks_set.iter().filter(|(of, ..)| *of == id);
+            (
+                launched,
+                handed
+                    .map(|(_, _, hooks)| hooks.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(started(&node), (0, Vec::new()), "the memory holds both");
+        engine.pause(id, pause_disks()).unwrap();
+        engine.run_chores();
+        engine.resume(id, mutation()).unwrap();
+        assert_eq!(started(&node), (1, vec![hooks.clone()]));
+    }
+}
+
 #[test]
 fn a_cold_boot_whose_application_is_never_ready_stays_paused() {
     let node = FakeNode::local();

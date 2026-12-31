@@ -38,8 +38,8 @@ use snafu::ResultExt;
 
 use crate::clock::after_secs;
 use crate::engine::{
-    Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest, Phase, StartGuard,
-    advance, applied, failed, next_generation,
+    AttemptGuard, Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest,
+    Phase, StartGuard, advance, applied, failed, next_generation,
 };
 use crate::entry::capture::{Captured, remove_checkpoint, sealed_on_disk, unmake_checkpoint};
 use crate::entry::pause::{
@@ -1408,6 +1408,7 @@ impl<D: Driver + 'static> Engine<D> {
         row: &Arc<SandboxEntry>,
         operation: &OperationEntry,
         directory: &Path,
+        attempt: &AttemptGuard,
     ) -> Result<()> {
         let core = &self.core;
         let sandbox = row.sandbox_id;
@@ -1461,7 +1462,7 @@ impl<D: Driver + 'static> Engine<D> {
             operation: &restoring,
             directory: directory.to_path_buf(),
             execution: ExecutionId::of_local_resume(operation.operation_id),
-            deadline: Instant::now() + core.settings.max_create_budget,
+            attempt,
         };
         restore_own(&self.core, &restore, guard).map(|_| ())
     }

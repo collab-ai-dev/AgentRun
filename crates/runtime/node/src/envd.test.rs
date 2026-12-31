@@ -53,6 +53,7 @@ fn target(id: SandboxId) -> GuestTarget {
         generation: ExecutionGeneration(4),
         backend_id: BackendId::new(BackendKind::Firecracker, 1, 1).unwrap(),
         vsock: std::path::PathBuf::from("/nonexistent/vsock"),
+        agent_port: agentrun_guest_wire::transport::MANAGEMENT_PORT,
         gateway: None,
     }
 }
@@ -980,7 +981,13 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     let (backend, generation) = core.live.filed(&id).unwrap();
     let target = core.target(&entry, backend, generation).unwrap();
     node.guest.script.lock().envd_refuses.push(id);
-    let brought = super::bring_up_restored(core, &target, &entry.record, None, soon()).unwrap();
+    let cancel = crate::subsystems::CancelFlag::new();
+    let patience = || crate::engine::Patience {
+        until: soon(),
+        cancel: &cancel,
+    };
+    let brought = super::bring_up_restored(core, &target, &entry.record, None, patience());
+    let brought = brought.unwrap();
     assert!(brought.session.is_none());
     let kept = brought.run;
     assert_eq!(kept.phase, EnvdPhase::Closed);
@@ -1006,7 +1013,8 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     let (backend, generation) = core.live.filed(&plain).unwrap();
     let target = core.target(&entry, backend, generation).unwrap();
     let launches = node.guest.script.lock().envd_launches.len();
-    assert!(super::bring_up_restored(core, &target, &entry.record, None, soon()).is_none());
+    let brought = super::bring_up_restored(core, &target, &entry.record, None, patience());
+    assert!(brought.is_none());
     assert_eq!(node.guest.script.lock().envd_launches.len(), launches);
 }
 

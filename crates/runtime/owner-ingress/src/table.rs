@@ -48,9 +48,13 @@ impl Lookup {
     }
 }
 
+/// On cache lines of its own: a reader writes the lock's word too, which would move the line of a
+/// neighbour between the cores that read it.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 struct Shard {
     slots: RwLock<AHashMap<SandboxId, Slot>>,
+    /// Told by broadcasts alone: a single notice would miss a waiter that was not polled yet.
     changed: Notify,
 }
 
@@ -136,9 +140,9 @@ impl RouteTable {
         let shard = self.shard(sandbox);
         let mut waited = false;
         loop {
+            // Made before the look: a broadcast reaches it from here on, also one before its first
+            // poll. A settled route takes no lock of the notifier so.
             let changed = shard.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             let lookup = self.lookup(sandbox);
             if !lookup.on_its_way() {
                 if waited {
@@ -288,6 +292,20 @@ impl RouteTable {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (sandbox, slot) in slots.iter() {
                 slot.sessions.sdk.acknowledge(*sandbox, link);
+            }
+        }
+    }
+
+    /// Takes each lock that a request takes in the table, one after the other. It returns only where
+    /// every one of them can be had.
+    pub fn probe(&self) {
+        for shard in self.shards.iter() {
+            let slots = shard
+                .slots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for slot in slots.values() {
+                slot.sessions.probe();
             }
         }
     }

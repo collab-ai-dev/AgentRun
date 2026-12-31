@@ -10,6 +10,12 @@ use crate::stall::{StallBounds, StallTable};
 
 const LONG: Silence = Silence::Both(Duration::from_secs(3_600));
 
+/// The silence of a protocol whose ends both speak.
+const SPOKEN: Silence = Silence::EitherEnd {
+    heard: Duration::from_secs(45),
+    taken: Duration::from_secs(300),
+};
+
 struct Copying {
     client: DuplexStream,
     other: DuplexStream,
@@ -97,15 +103,84 @@ async fn a_stream_is_the_same_at_the_other_end() {
 
 #[tokio::test(start_paused = true)]
 async fn either_silent_end_ends_a_stream_whose_ends_both_speak() {
-    let mut c = copying(1024, Silence::EitherEnd(Duration::from_secs(45)), None);
-    let started = Instant::now();
-    // The client keeps talking; the other end says nothing.
-    while !c.copy.is_finished() {
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        let _ = c.client.write_all(b"k").await;
+    for (which, quiet) in [(0, Quiet::Other), (1, Quiet::Client)] {
+        let mut c = copying(1024, SPOKEN, None);
+        let started = Instant::now();
+        // One end keeps talking; the other says nothing.
+        while !c.copy.is_finished() {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let talks = [&mut c.client, &mut c.other][which].write_all(b"k").await;
+            drop(talks);
+        }
+        let end = c.copy.await.unwrap().end;
+        assert!(
+            matches!(end, CopyEnd::Silent(who) if who == quiet),
+            "{end:?}"
+        );
+        assert!(started.elapsed() <= Duration::from_secs(60));
     }
-    assert!(matches!(c.copy.await.unwrap().end, CopyEnd::Silent));
-    assert!(started.elapsed() <= Duration::from_secs(60));
+}
+
+/// An end that closed its side cannot speak: the other's words keep the stream, and their silence
+/// ends it.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_closed_its_side_is_not_silent() {
+    let mut c = copying(1024, SPOKEN, None);
+    c.client.shutdown().await.unwrap();
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        c.other.write_all(b"k").await.unwrap();
+        c.client.read_exact(&mut [0u8; 1]).await.unwrap();
+    }
+    assert!(!c.copy.is_finished());
+    let last = Instant::now();
+    let end = c.copy.await.unwrap().end;
+    assert!(matches!(end, CopyEnd::Silent(Quiet::Other)), "{end:?}");
+    assert_eq!(last.elapsed().as_secs(), 45);
+}
+
+/// While bytes wait for an end, nothing is read from the other, which is not called silent for it:
+/// the one that takes nothing has its own, longer bound.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_takes_nothing_is_told_from_a_silent_one() {
+    for took_after in [Some(60), None] {
+        let mut c = copying(16, SPOKEN, None);
+        let sending = tokio::spawn(async move {
+            let _ = c.other.write_all(&[7; 64]).await;
+            c.other
+        });
+        let started = Instant::now();
+        // The client says that it lives, and reads nothing.
+        let mut turns = 0;
+        while !c.copy.is_finished() && took_after.is_none_or(|bound| turns * 15 < bound) {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let _ = c.client.write_all(b"k").await;
+            turns += 1;
+        }
+        if took_after.is_none() {
+            let end = c.copy.await.unwrap().end;
+            assert!(matches!(end, CopyEnd::Silent(Quiet::ClientTook)), "{end:?}");
+            let lasted = started.elapsed().as_secs();
+            assert!((300..=315).contains(&lasted), "{lasted}");
+            continue;
+        }
+        let mut read = [0u8; 64];
+        c.client.read_exact(&mut read).await.unwrap();
+        assert_eq!(read, [7; 64]);
+        // The sender is heard again, and its silence counts from now.
+        let (mut other, last) = (sending.await.unwrap(), Instant::now());
+        let mut said = [0u8; 4];
+        other.read_exact(&mut said).await.unwrap();
+        assert_eq!(&said, b"kkkk");
+        while !c.copy.is_finished() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = c.client.write_all(b"k").await;
+        }
+        let end = c.copy.await.unwrap().end;
+        assert!(matches!(end, CopyEnd::Silent(Quiet::Other)), "{end:?}");
+        assert!((45..=50).contains(&last.elapsed().as_secs()));
+        drop(other);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -119,7 +194,7 @@ async fn a_byte_either_way_keeps_a_stream_and_none_ends_it() {
     assert!(!c.copy.is_finished());
     let last = Instant::now();
     let copied = c.copy.await.unwrap();
-    assert!(matches!(copied.end, CopyEnd::Silent));
+    assert!(matches!(copied.end, CopyEnd::Silent(Quiet::Both)));
     assert_eq!(copied.up, 3);
     assert_eq!(last.elapsed().as_secs(), 610);
 }

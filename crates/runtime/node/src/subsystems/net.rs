@@ -331,7 +331,10 @@ struct PlaneState {
     leaving: Option<Leaving>,
     routes: BTreeMap<SandboxId, wire::Route>,
     rows: AHashMap<SandboxId, Arc<SandboxEntry>>,
+    /// The sandboxes whose egress is closed.
     held: AHashSet<SandboxId>,
+    /// The guests that a snapshot has without a filesystem of theirs, by how many hold them.
+    parted: AHashMap<SandboxId, u32>,
     sessions: AHashMap<SandboxId, Sessions>,
     admissions: BTreeMap<AdmissionKey, EgressAdmission>,
     retiring: BTreeSet<AdmissionKey>,
@@ -350,12 +353,18 @@ impl PlaneState {
             routes: BTreeMap::new(),
             rows: AHashMap::new(),
             held: AHashSet::new(),
+            parted: AHashMap::new(),
             sessions: AHashMap::new(),
             admissions: BTreeMap::new(),
             retiring: BTreeSet::new(),
             slots: AHashMap::new(),
             drained: AHashMap::new(),
         }
+    }
+
+    /// Whether no new session goes to the guest of `sandbox`.
+    fn holds(&self, sandbox: &SandboxId) -> bool {
+        self.held.contains(sandbox) || self.parted.contains_key(sandbox)
     }
 
     /// Everything the node routes.
@@ -624,7 +633,7 @@ impl NetPlane {
     pub fn seed(&self, rows: &[Arc<SandboxEntry>]) {
         let mut state = self.state.lock();
         for row in rows {
-            let held = state.held.contains(&row.sandbox_id);
+            let held = state.holds(&row.sandbox_id);
             if let Some(route) = route_of(&self.guests, row, held) {
                 state.routes.insert(row.sandbox_id, route);
                 state.rows.insert(row.sandbox_id, Arc::clone(row));
@@ -659,7 +668,7 @@ impl NetPlane {
         entry: Option<Arc<SandboxEntry>>,
         route: Option<wire::Route>,
     ) {
-        let held = state.held.contains(&sandbox);
+        let held = state.holds(&sandbox);
         let message = match (route, entry) {
             (Some(mut route), Some(entry)) => {
                 route.data_plane = data_plane(held);
@@ -673,6 +682,7 @@ impl NetPlane {
             _ => {
                 state.rows.remove(&sandbox);
                 state.held.remove(&sandbox);
+                state.parted.remove(&sandbox);
                 state.sessions.remove(&sandbox);
                 state.drained.remove(&sandbox);
                 if let Some(leaving) = &mut state.leaving {
@@ -689,13 +699,11 @@ impl NetPlane {
         state.send_route(message);
     }
 
-    fn set_held(&self, sandbox: SandboxId, held: bool) {
+    /// Changes who holds `sandbox`, and states its route again.
+    fn hold(&self, sandbox: SandboxId, change: impl FnOnce(&mut PlaneState)) {
         let mut state = self.state.lock();
-        if held {
-            state.held.insert(sandbox);
-        } else {
-            state.held.remove(&sandbox);
-        }
+        change(&mut state);
+        let held = state.holds(&sandbox);
         if let Some(entry) = state.rows.get(&sandbox).cloned() {
             let route = route_of(&self.guests, &entry, held);
             NetPlane::reroute(&mut state, sandbox, Some(entry), route);
@@ -797,18 +805,38 @@ impl RowObserver for NetPlane {
 
 impl NetworkPlane for NetPlane {
     fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError> {
-        self.set_held(sandbox, false);
-        Ok(())
+        self.open_egress(sandbox)
     }
 
     fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError> {
-        self.set_held(sandbox, true);
+        self.hold(sandbox, |state| {
+            state.held.insert(sandbox);
+        });
         Ok(())
     }
 
     fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError> {
-        self.set_held(sandbox, false);
+        self.hold(sandbox, |state| {
+            state.held.remove(&sandbox);
+        });
         Ok(())
+    }
+
+    fn hold_sessions(&self, sandbox: SandboxId) {
+        self.hold(sandbox, |state| {
+            *state.parted.entry(sandbox).or_insert(0) += 1;
+        });
+    }
+
+    fn let_sessions(&self, sandbox: SandboxId) {
+        self.hold(sandbox, |state| {
+            if let Some(holders) = state.parted.get_mut(&sandbox) {
+                *holders -= 1;
+                if *holders == 0 {
+                    state.parted.remove(&sandbox);
+                }
+            }
+        });
     }
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
@@ -903,14 +931,47 @@ impl SessionActivity for NetPlane {
     }
 }
 
-/// What the control process answers a resume ask with.
-pub type ResumeAnswer = Box<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Send + Sync>;
+/// How the control process answers a resume ask: it sends the reply when the resume came to its
+/// end, and returns at once, for the beats come behind the ask.
+pub type ResumeAnswer = Arc<dyn Fn(wire::Resume, ResumeReply) + Send + Sync>;
+
+/// The answer to one resume ask, on the connection that asked.
+#[derive(Debug)]
+pub struct ResumeReply {
+    connection: std::sync::Weak<dyn NetLink>,
+    ask: u64,
+}
+
+impl ResumeReply {
+    /// The reply to `ask` on `connection`.
+    pub fn new(connection: std::sync::Weak<dyn NetLink>, ask: u64) -> Self {
+        ResumeReply { connection, ask }
+    }
+
+    /// Answers the ask. A connection that went in the meantime hears nothing.
+    pub fn send(self, outcome: wire::resumed::Outcome) {
+        if let Some(connection) = self.connection.upgrade() {
+            connection.send(to_net(wire::to_net::Message::Resumed(wire::Resumed {
+                ask: self.ask,
+                outcome: Some(outcome),
+            })));
+        }
+    }
+}
+
+/// The bytes that wait for the network process at most: one that stopped reading is let go of, and
+/// its next connection states everything.
+const MAX_QUEUED_BYTES: usize = 64 << 20;
 
 /// The management connection to the network process.
 pub struct NetConnection {
     frames: mpsc::Sender<Vec<u8>>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    stream: UnixStream,
     ended: Arc<std::sync::atomic::AtomicBool>,
     handed_over: std::sync::atomic::AtomicBool,
+    served: std::sync::atomic::AtomicBool,
+    refusal: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for NetConnection {
@@ -923,6 +984,18 @@ impl NetLink for NetConnection {
     fn send(&self, message: wire::ToNet) {
         match encode_frame(&message) {
             Ok(frame) => {
+                let len = frame.len();
+                let before = self
+                    .queued
+                    .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                // The first frame states every route, however many there are.
+                if before > 0 && before.saturating_add(len) > MAX_QUEUED_BYTES {
+                    if !self.ended() {
+                        tracing::warn!(queued = before, "the network process stopped reading");
+                    }
+                    self.end();
+                    return;
+                }
                 // A connection that ended drops what it is sent: the next states everything.
                 let _ = self.frames.send(frame);
             }
@@ -940,6 +1013,22 @@ impl NetConnection {
         self.ended.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Ends the connection.
+    pub fn end(&self) {
+        self.ended.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Whether a beat came on it: its process serves this node.
+    pub fn served(&self) -> bool {
+        self.served.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Why its process refused it, where it did.
+    pub fn refusal(&self) -> Option<String> {
+        self.refusal.lock().clone()
+    }
+
     /// Whether its process handed over to a successor, which accepts the next connection. This
     /// one goes on beside that until its process is gone.
     pub fn handed_over(&self) -> bool {
@@ -947,40 +1036,49 @@ impl NetConnection {
     }
 
     /// Dials the network process at `socket`, states `plane`'s routes first and links the plane
-    /// to the connection; beats go to the plane and resume asks to `resume`, each answered from
-    /// a thread of its own so a resume never holds the beats behind it.
+    /// to the connection; beats go to the plane and resume asks to `resume`. What is stated has the
+    /// credential of every guest's SDK daemon, so where `account` names the network process's
+    /// user, one that another user serves is told nothing.
     pub fn connect(
         socket: &Path,
         plane: &Arc<NetPlane>,
         resume: ResumeAnswer,
+        account: Option<u32>,
     ) -> std::io::Result<Arc<NetConnection>> {
         let stream = UnixStream::connect(socket)?;
+        if let Some(account) = account {
+            check_server(&stream, account)?;
+        }
         let mut writer = stream.try_clone()?;
         let mut reader = stream;
-        let (frames, queued) = mpsc::channel::<Vec<u8>>();
+        let (frames, waiting) = mpsc::channel::<Vec<u8>>();
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let connection = Arc::new(NetConnection {
             frames,
+            queued: Arc::clone(&queued),
+            stream: reader.try_clone()?,
             ended: Arc::clone(&ended),
             handed_over: std::sync::atomic::AtomicBool::new(false),
+            served: std::sync::atomic::AtomicBool::new(false),
+            refusal: Mutex::new(None),
         });
         let number = plane.relink(Arc::clone(&connection) as Arc<dyn NetLink>);
         let writer_ended = Arc::clone(&ended);
         std::thread::Builder::new()
             .name("net-writer".to_owned())
             .spawn(move || {
-                while let Ok(frame) = queued.recv() {
+                while let Ok(frame) = waiting.recv() {
                     if writer.write_all(&frame).is_err() {
                         break;
                     }
+                    queued.fetch_sub(frame.len(), std::sync::atomic::Ordering::Relaxed);
                 }
                 writer_ended.store(true, std::sync::atomic::Ordering::Release);
                 let _ = writer.shutdown(std::net::Shutdown::Both);
             })?;
         let weak_plane = Arc::downgrade(plane);
         let answers = Arc::downgrade(&connection);
-        let resume: Arc<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Send + Sync> =
-            Arc::from(resume);
         std::thread::Builder::new()
             .name("net-reader".to_owned())
             .spawn(move || {
@@ -1006,29 +1104,17 @@ impl NetConnection {
                     };
                     match message.message {
                         Some(wire::from_net::Message::Beat(beat)) => {
+                            if let Some(connection) = answers.upgrade() {
+                                let served = &connection.served;
+                                served.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             if let Some(plane) = weak_plane.upgrade() {
                                 plane.beat(number, &beat);
                             }
                         }
                         Some(wire::from_net::Message::Resume(ask)) => {
-                            let resume = Arc::clone(&resume);
-                            let answers = answers.clone();
-                            let spawned = std::thread::Builder::new()
-                                .name("net-resume".to_owned())
-                                .spawn(move || {
-                                    let outcome = resume(&ask);
-                                    if let Some(connection) = answers.upgrade() {
-                                        connection.send(to_net(wire::to_net::Message::Resumed(
-                                            wire::Resumed {
-                                                ask: ask.ask,
-                                                outcome: Some(outcome),
-                                            },
-                                        )));
-                                    }
-                                });
-                            if let Err(error) = spawned {
-                                tracing::warn!(%error, "a resume ask was not answered");
-                            }
+                            let reply = ResumeReply::new(answers.clone(), ask.ask);
+                            resume(ask, reply);
                         }
                         Some(wire::from_net::Message::Retired(retired)) => {
                             if let (Some(plane), Some(key)) = (weak_plane.upgrade(), retired.key) {
@@ -1051,7 +1137,9 @@ impl NetConnection {
                             }
                         }
                         Some(wire::from_net::Message::Refused(refused)) => {
-                            tracing::warn!(reason = %refused.reason, "the network process refused the connection");
+                            if let Some(connection) = answers.upgrade() {
+                                *connection.refusal.lock() = Some(refused.reason);
+                            }
                             return;
                         }
                         _ => {}
@@ -1060,6 +1148,25 @@ impl NetConnection {
             })?;
         Ok(connection)
     }
+}
+
+/// Refuses a peer that is neither the user `account` nor root, who may read what is told anyway.
+#[cfg(target_os = "linux")]
+fn check_server(stream: &UnixStream, account: u32) -> std::io::Result<()> {
+    let peer = agentrun_net::channel::frames::peer_uid(stream).map_err(std::io::Error::other)?;
+    if peer == account || peer == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("the user {peer} serves the network channel, and not {account}"),
+    ))
+}
+
+/// This system does not say who serves a socket.
+#[cfg(not(target_os = "linux"))]
+fn check_server(_stream: &UnixStream, _account: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Marks a connection ended when its reader goes, whatever way it goes.

@@ -7,8 +7,10 @@
 //! pointer are plain requests with the same ticket. A refusal answers the data-plane error body.
 
 mod agent;
+mod connect;
 mod desktop;
 mod port;
+mod process;
 mod wire;
 
 use std::fmt;
@@ -25,13 +27,16 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use snafu::ResultExt;
 
-pub use agent::{
-    AgentConnection, ExecEvent, ExecEvents, ExecInput, ExecOutput, Execution, Session,
-    SessionEvent, SessionEvents, SessionInputHandle, agent_key,
-};
+pub(crate) use agent::REQUEST_TIMEOUT;
+pub use agent::{AgentConnection, agent_key};
 pub use agentrun_guest_wire::{AgentError, AgentErrorCode, GuestWireVersion, IdempotencyKey};
+pub use connect::ConnectPolicy;
 pub use desktop::{ACCESSIBILITY_TIMEOUT, Screen};
 pub use port::PortStream;
+pub use process::{
+    ExecEvent, ExecEvents, ExecInput, ExecOutput, Execution, RunOptions, Session, SessionEvent,
+    SessionEvents, SessionInputHandle, StreamCursor,
+};
 pub use wire::{
     DownloadOptions, ExecAccepted, ExecRequest, ExecResult, FileKind, FileStat, HttpLivenessProbe,
     Liveness, LivenessProbe, OutputStream, RestartPolicy, RunAs, SessionCreated, SessionExit,
@@ -269,15 +274,6 @@ impl Client {
             }
         };
         Ok(())
-    }
-
-    /// Opens the agent stream of `target`'s sandbox and runs the handshake. A ticket about to
-    /// expire is renewed first; a retryable refusal is retried after its wait, an expired
-    /// ticket renewed, and an unreachable owner looked up again.
-    pub async fn connect_agent(&self, target: &mut DataPlaneTarget) -> Result<AgentConnection> {
-        let path = format!("/v1/sandboxes/{}/agent", target.sandbox_id);
-        let io = self.upgrade(target, &path, &HeaderMap::new()).await?;
-        AgentConnection::handshake(io).await
     }
 
     /// Opens a byte stream to guest TCP `port` of `target`'s sandbox.

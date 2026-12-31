@@ -49,7 +49,8 @@ pub struct StartupBuilds {
     runs: Mutex<ahash::AHashMap<Uuid, Run>>,
 }
 
-fn now_ms() -> i64 {
+/// Now, Unix milliseconds.
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {

@@ -403,6 +403,14 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("only an explicit resume resumes {sandbox}: {why}"))]
+    OnlyExplicit {
+        sandbox: SandboxId,
+        why: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the archive of {sandbox} settles: {reason}"))]
     ArchiveSettling {
         sandbox: SandboxId,
@@ -674,7 +682,7 @@ impl ErrorExt for EngineError {
                     I::ArtifactUnavailable
                 }
             }
-            EngineError::Archived { .. } => {
+            EngineError::Archived { .. } | EngineError::OnlyExplicit { .. } => {
                 return StatusCode::Public(PublicCode::ExplicitResumeRequired.answer());
             }
             EngineError::ArchiveSettling { .. } => I::ArchiveSettling,

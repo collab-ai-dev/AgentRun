@@ -3698,6 +3698,14 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         Ok(())
     }
 
+    fn hold_sessions(&self, _sandbox: SandboxId) {
+        self.journal.push("network: hold sessions");
+    }
+
+    fn let_sessions(&self, _sandbox: SandboxId) {
+        self.journal.push("network: let sessions");
+    }
+
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.held.lock().remove(&sandbox);
         Ok(())

@@ -8,7 +8,8 @@ mod support;
 use std::time::Duration;
 
 use agentrun_sdk::data_plane::{
-    DataPlaneTarget, ExecRequest, PortOptions, SessionEvent, SessionRequest, UploadOptions,
+    ConnectPolicy, DataPlaneTarget, ExecRequest, PortOptions, RunOptions, SessionEvent,
+    SessionRequest, UploadOptions,
 };
 use agentrun_sdk::{BodyCode, Client, DataPlaneCode, Endpoint, Error, RetryPolicy, SandboxId};
 use serde_json::json;
@@ -19,6 +20,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn client(endpoint: String) -> Client {
     Client::builder(endpoint)
         .token("tenant-token")
+        .connect_policy(ConnectPolicy {
+            answer: Duration::from_millis(150),
+            pause: Duration::from_millis(20),
+            total: Duration::from_millis(600),
+        })
         .retry_policy(RetryPolicy {
             max_attempts: 3,
             initial_backoff: Duration::from_millis(5),
@@ -337,4 +343,112 @@ async fn a_record_without_a_data_plane_cannot_be_reached() {
     .await;
     let error = client(mock.endpoint()).agent(&id()).await.unwrap_err();
     assert!(error.to_string().contains("names no data plane"), "{error}");
+}
+
+fn target(mock: &Mock) -> DataPlaneTarget {
+    let endpoint = Endpoint::parse(&mock.endpoint()).unwrap();
+    DataPlaneTarget::new(id(), endpoint, "atk1.t.t", u64::MAX)
+}
+
+fn upgrades(mock: &Mock) -> usize {
+    let requests = mock.requests();
+    let upgrades = requests.iter().filter(|r| r.header("upgrade").is_some());
+    upgrades.count()
+}
+
+/// A connection that a guest took before it was restored is never answered; a new one is.
+#[tokio::test]
+async fn an_agent_that_does_not_answer_is_asked_over_a_new_connection() {
+    let mock = node(|attempt| match attempt {
+        1 | 2 => Reply::Agent(Hello::Silent),
+        _ => Reply::Agent(Hello::Ready),
+    })
+    .await;
+    let agent = client(mock.endpoint())
+        .connect_agent(&mut target(&mock))
+        .await
+        .unwrap();
+    agent.probe().await.unwrap();
+    assert_eq!(upgrades(&mock), 3);
+}
+
+#[tokio::test]
+async fn an_agent_that_never_answers_ends_the_connect_at_its_bound() {
+    let mock = node(|_| Reply::Agent(Hello::Silent)).await;
+    let started = std::time::Instant::now();
+    let error = client(mock.endpoint())
+        .connect_agent(&mut target(&mock))
+        .await
+        .unwrap_err();
+    let Error::ConnectTimedOut { attempts, last, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!((2..=5).contains(attempts), "{attempts}");
+    assert!(matches!(**last, Error::Timeout { .. }), "{last:?}");
+    assert!(started.elapsed() >= Duration::from_millis(550));
+    assert!(agentrun_error::ErrorExt::is_retryable(&error));
+}
+
+#[tokio::test]
+async fn an_agent_that_can_never_be_talked_to_is_asked_once() {
+    let mock = node(|_| Reply::Agent(Hello::OtherMajor)).await;
+    let error = client(mock.endpoint())
+        .connect_agent(&mut target(&mock))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Wire { .. }), "{error:?}");
+    assert_eq!(upgrades(&mock), 1);
+}
+
+#[tokio::test]
+async fn a_lost_connection_does_not_lose_a_command() {
+    let mock = node(|_| Reply::Agent(Hello::Ready)).await;
+    mock.seen.lock().cuts = 2;
+    let output = client(mock.endpoint())
+        .run_resumable(
+            &mut target(&mock),
+            &ExecRequest::new(["cut"]),
+            &RunOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, support::agent::CUT);
+    assert_eq!((output.exit_code, output.lost_stdout), (0, 0));
+    let from: Vec<_> = (mock.seen.lock().attaches.iter())
+        .map(|attach| attach["output"][0]["offset"].as_u64())
+        .collect();
+    assert_eq!(from, [Some(3), Some(6)]);
+}
+
+/// A pause ends every stream of its sandbox: the command waits there, and is not woken for it.
+#[tokio::test]
+async fn a_paused_sandbox_is_not_resumed_for_the_rest_of_a_command() {
+    let paused = Mock::start(|request| {
+        if request.header("upgrade").is_some() {
+            return Reply::Agent(Hello::Ready);
+        }
+        let mut sandbox = record("http://127.0.0.1:1");
+        sandbox["state"] = json!("paused");
+        ok(sandbox)
+    })
+    .await;
+    paused.seen.lock().cuts = 1;
+    let error = client(paused.endpoint())
+        .run_resumable(
+            &mut target(&paused),
+            &ExecRequest::new(["cut"]),
+            &RunOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    let Error::SandboxPaused {
+        execution, cursor, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*execution, Some(1));
+    let stdout = agentrun_sdk::data_plane::OutputStream::Stdout;
+    assert_eq!(cursor.offset(stdout), 3);
+    assert_eq!(upgrades(&paused), 1);
 }

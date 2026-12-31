@@ -3,7 +3,8 @@
 //!
 //! An in-place upload writes into the file as bytes arrive. An atomic upload writes
 //! `.<name>.agentrun-upload.<id>` beside the target and renames it over the target after the
-//! last byte, keeping the replaced file's owner and mode unless the open names a mode.
+//! last byte. The target is what a link names, not the link. It keeps the replaced file's owner,
+//! and its mode unless the open names one. An upload that ends in any other way leaves no file.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom};
@@ -72,11 +73,92 @@ impl UploadSink for InPlace {
     fn abort(self: Box<Self>) {}
 }
 
-/// An atomic upload's file beside its target.
+/// Refuses an atomic upload over `metadata`: a rename would put a file in a device's place.
+pub fn replaceable(metadata: &Metadata, path: &str) -> Result<(), AgentError> {
+    match metadata.file_type().is_file() {
+        true => Ok(()),
+        false => Err(invalid(format!(
+            "{path}: an atomic upload replaces a regular file"
+        ))),
+    }
+}
+
+/// Gives the file of an atomic upload what it goes on with: the owner of the file it replaces,
+/// else `created`, where one is named; and the mode the open named, else the replaced file's.
+pub fn settle(
+    file: &File,
+    replaced: Option<&Metadata>,
+    mode: Option<u32>,
+    created: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let owner = replaced.map(|file| (file.uid(), file.gid())).or(created);
+    let own = file.metadata()?;
+    if let Some((uid, gid)) = owner
+        && (uid, gid) != (own.uid(), own.gid())
+    {
+        std::os::unix::fs::fchown(file, Some(uid), Some(gid))?;
+    }
+    // After the owner: a change of it takes some bits of the mode away.
+    let kept = replaced.map(|file| file.permissions().mode() & 0o7777);
+    let mode = mode.or(kept).unwrap_or(DEFAULT_MODE);
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// The most links that lead to an upload's target.
+pub const LINKS_MOST: usize = 40;
+
+/// The path that `path` names once its links are followed, whether or not a file is there.
+fn landed(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..LINKS_MOST {
+        let Ok(next) = std::fs::read_link(&path) else {
+            return Ok(path);
+        };
+        path = path.parent().unwrap_or(Path::new("/")).join(next);
+    }
+    Err(io::Error::other("too many links lead to the file"))
+}
+
+/// An atomic upload's file beside its target: removed with this unless it was renamed.
+#[derive(Debug)]
+struct Beside {
+    path: PathBuf,
+    renamed: bool,
+}
+
+impl Beside {
+    /// Creates the file at `path`, which nobody else names. One that an agent before this left
+    /// there goes; a link is never written through.
+    fn create(path: PathBuf) -> io::Result<(Beside, File)> {
+        let create = || {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            options.open(&path)
+        };
+        let file = match create() {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&path)?;
+                create()?
+            }
+            created => created?,
+        };
+        let renamed = false;
+        Ok((Beside { path, renamed }, file))
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Atomic {
     file: File,
-    temporary: PathBuf,
+    beside: Beside,
     target: PathBuf,
     mode: Option<u32>,
 }
@@ -86,33 +168,15 @@ impl UploadSink for Atomic {
         self.file.write_all_at(data, offset)
     }
 
-    fn commit(self: Box<Self>) -> io::Result<()> {
+    fn commit(mut self: Box<Self>) -> io::Result<()> {
         let replaced = std::fs::metadata(&self.target).ok();
-        let mode = match (self.mode, &replaced) {
-            (Some(mode), _) => mode,
-            (None, Some(replaced)) => replaced.permissions().mode() & 0o7777,
-            (None, None) => DEFAULT_MODE,
-        };
-        let finish = || -> io::Result<()> {
-            if let Some(replaced) = &replaced
-                && self.mode.is_none()
-            {
-                std::os::unix::fs::fchown(&self.file, Some(replaced.uid()), Some(replaced.gid()))?;
-            }
-            self.file
-                .set_permissions(std::fs::Permissions::from_mode(mode))?;
-            std::fs::rename(&self.temporary, &self.target)
-        };
-        let result = finish();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&self.temporary);
-        }
-        result
+        settle(&self.file, replaced.as_ref(), self.mode, None)?;
+        std::fs::rename(&self.beside.path, &self.target)?;
+        self.beside.renamed = true;
+        Ok(())
     }
 
-    fn abort(self: Box<Self>) {
-        let _ = std::fs::remove_file(&self.temporary);
-    }
+    fn abort(self: Box<Self>) {}
 }
 
 /// An in-place upload's sink over its open file.
@@ -124,7 +188,12 @@ pub fn in_place(file: File) -> Box<dyn UploadSink> {
 pub fn open_upload(open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError> {
     let target = absolute(&open.path)?;
     match std::fs::metadata(target) {
-        Ok(metadata) => movable(&metadata, &open.path)?,
+        Ok(metadata) => {
+            movable(&metadata, &open.path)?;
+            if open.commit == TransferCommit::Atomic {
+                replaceable(&metadata, &open.path)?;
+            }
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if !open.create {
                 return Err(io_refusal(&error, &open.path));
@@ -148,6 +217,7 @@ pub fn open_upload(open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError>
             Ok(in_place(file))
         }
         TransferCommit::Atomic => {
+            let target = landed(target).map_err(|error| io_refusal(&error, &open.path))?;
             let name = target
                 .file_name()
                 .ok_or_else(|| invalid("an atomic upload names a file"))?;
@@ -155,18 +225,12 @@ pub fn open_upload(open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError>
             let mut temporary_name = std::ffi::OsString::from(".");
             temporary_name.push(name);
             temporary_name.push(format!(".agentrun-upload.{}", open.transfer_id));
-            let temporary = parent.join(temporary_name);
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temporary)
+            let (beside, file) = Beside::create(parent.join(temporary_name))
                 .map_err(|error| io_refusal(&error, &open.path))?;
             Ok(Box::new(Atomic {
                 file,
-                temporary,
-                target: target.to_path_buf(),
+                beside,
+                target,
                 mode: open.mode,
             }))
         }

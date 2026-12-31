@@ -32,7 +32,7 @@ journals the operation before its side effect; a replay with the same digest ans
 `pause`, `resize`, `patch`, `resume`, `rollback`, `fork-source`, `publish-template`, `checkpoint-rootfs` and the inbound hold carry no fence:
 their operation journal and the sandbox lock order them. A mismatch is a typed refusal, never a guess.
 
-3. **Deadlines are carried where a verb waits**: `budget_ms` (create, resize, network policy), `not_after` (create), `deadline_ms` (toolkit build),
+3. **Deadlines are carried where a verb waits**: `budget_ms` (create, resize, network policy), `not_after` (create, `fork-source`), `deadline_ms` (toolkit build),
 `deadline_at` (prefetch, hold). The node never waits past one. Only an archived pause, `fork-source`, `publish-template`, a startup prepare, a
 toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation is queryable by `operations/{id}/disposition`.
 
@@ -49,7 +49,7 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | `POST .../{id}:pause` | Pause (local or archived, with the archive target and delay) |
 | `POST .../{id}:resume`, `:rollback`, `:resize`, `:touch` | As the public routes. A resume and a rollback answer as `:restore` does |
 | `POST .../{id}:checkpoint-rootfs` | Capture a running guest's root disk for publication without stopping it; answers `202` with the operation, the owned block count and the reserved head revision ([node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint)) |
-| `POST .../{id}:fork-source` | Capture the parent of a fork with its child plan digest |
+| `POST .../{id}:fork-source` | Capture the parent of a fork with its child plan digest; answers `202` before the guest's hook runs ([lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#snapshot-and-fork-source)) |
 | `POST /internal/v1/sandboxes:materialize` | Start fork or batch children from an authorized ready artifact, one result per slot (a place in the restore gate, which a child waits for; then a place of the starts lane, which it waits for holding no thread). An archived restore uses `:restore` |
 | `POST .../{id}:restore`, `GET .../{id}:restore-status` | Restore a sandbox whose anchor the caller advanced, under its tenancy and lease; read where the restore stands. A node that holds `node.max_concurrent_restores` restores refuses the next as retryable capacity before it writes anything; an admitted restore waits for a place of the starts lane, holding no thread |
 | `POST .../{id}:fence-restore` | Refuse a pending restore at its tenancy (an archived resume superseded by another) |

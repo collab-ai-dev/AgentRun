@@ -186,13 +186,14 @@ fn a_connection_states_everything_first_takes_beats_and_answers_resume_asks() {
     let connection = NetConnection::connect(
         &socket,
         &plane,
-        Box::new(|ask: &wire::Resume| {
-            wire::resumed::Outcome::Refused(wire::ResumeRefused {
+        Arc::new(|ask: wire::Resume, reply: crate::subsystems::ResumeReply| {
+            reply.send(wire::resumed::Outcome::Refused(wire::ResumeRefused {
                 reason: format!("{} runs", ask.sandbox_id),
                 retry_after_ms: None,
                 explicit_resume_required: false,
-            })
+            }));
         }),
+        None,
     )
     .unwrap();
     let until = Instant::now() + Duration::from_secs(5);
@@ -200,6 +201,8 @@ fn a_connection_states_everything_first_takes_beats_and_answers_resume_asks() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(plane.has_open_session(id), "the beat reached the plane");
+    assert!(connection.served());
+    assert_eq!(connection.refusal(), None);
     std::thread::sleep(Duration::from_millis(100));
     drop(connection);
     plane.relink(Arc::new(KeptLink::default()));
@@ -212,6 +215,63 @@ fn a_connection_states_everything_first_takes_beats_and_answers_resume_asks() {
         &message.message,
         Some(wire::to_net::Message::Resumed(resumed)) if resumed.ask == 9
     )));
+}
+
+/// What is stated first has every guest's credential.
+#[cfg(target_os = "linux")] // The user behind a socket is asked of Linux alone.
+#[test]
+fn a_socket_that_another_user_serves_is_told_nothing() {
+    let own = rustix::process::getuid().as_raw();
+    let dir = tempfile::Builder::new().prefix("nu").tempdir().unwrap();
+    let plane = Arc::new(NetPlane::new(dir.path(), Arc::new(KeptLink::default())));
+    let socket = dir.path().join("net.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let connect = |account| {
+        let resume: crate::subsystems::ResumeAnswer = Arc::new(|_, _| {});
+        NetConnection::connect(&socket, &plane, resume, Some(account))
+    };
+    connect(own).unwrap().end();
+    let refused = connect(own + 1);
+    if own == 0 {
+        // Root reads everything anyway.
+        refused.unwrap().end();
+        return;
+    }
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    listener.accept().unwrap();
+    let (mut second, _) = listener.accept().unwrap();
+    let mut told = Vec::new();
+    std::io::Read::read_to_end(&mut second, &mut told).unwrap();
+    assert!(told.is_empty(), "{} bytes", told.len());
+}
+
+#[test]
+fn a_guest_without_its_mounts_takes_no_new_session_until_every_holder_let_go() {
+    let link = Arc::new(KeptLink::default());
+    let node = FakeNode::new();
+    let plane = NetPlane::new(node.dir.path(), Arc::clone(&link) as _);
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    let row = Arc::new(node.engine().get(id).unwrap().entry().clone());
+    plane.seed(&[row]);
+    let now = || plane.route(&id).unwrap().data_plane;
+    let (open, held) = (wire::DataPlane::Open as i32, wire::DataPlane::Held as i32);
+    plane.hold_sessions(id);
+    plane.hold_sessions(id);
+    assert_eq!(last_route(&link.take()).data_plane, held);
+    // The end of another hold does not end these, nor these another.
+    plane.open_egress(id).unwrap();
+    plane.let_sessions(id);
+    assert_eq!(now(), held);
+    plane.close_egress(id).unwrap();
+    plane.let_sessions(id);
+    assert_eq!(now(), held);
+    plane.open_egress(id).unwrap();
+    assert_eq!(now(), open);
+    // One too many changes nothing.
+    plane.let_sessions(id);
+    assert_eq!(now(), open);
 }
 
 fn admission(

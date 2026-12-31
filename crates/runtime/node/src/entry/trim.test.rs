@@ -201,6 +201,59 @@ fn a_round_goes_on_until_the_guest_swept_every_range() {
     assert!(keys.len() >= 2 && apart == keys, "{keys:?}");
 }
 
+/// Whoever creates from a version with its source's memory starts with what the source holds: it
+/// prepares as for any other checkpoint, and may refuse.
+#[test]
+fn a_source_whose_memory_is_published_prepares_first_and_is_told_that_it_runs_on() {
+    let node = FakeNode::with(
+        crate::subsystems::TemplateHooks {
+            before_checkpoint: true,
+            after_restore: true,
+        },
+        |_| {},
+    );
+    let id = node.create();
+    let publish = |deadline: Duration| {
+        let request = SnapshotRequest {
+            mutation: mutation(),
+            hook_timeout_ms: None,
+        };
+        let operation = request.mutation.operation_id;
+        let new = || ArtifactId::new_v7(false, crate::testing::tenant());
+        let deadline = Instant::now() + deadline;
+        let engine = node.engine();
+        let captured = engine.snapshot_source(id, request, new(), new(), deadline);
+        let hooks = std::mem::take(&mut node.guest.script.lock().hooks);
+        let keys: Vec<_> = hooks.into_iter().map(|(_, _, key)| key).collect();
+        (operation, captured.map(|_| ()), keys)
+    };
+    let minute = Duration::from_secs(60);
+    let (operation, captured, keys) = publish(minute);
+    captured.unwrap();
+    let both = |operation| {
+        ["before_checkpoint", "source_resumed"].map(|point| format!("{operation}:{point}"))
+    };
+    assert_eq!(keys, both(operation));
+
+    node.guest.script.lock().abort_before_checkpoint.push(id);
+    let (operation, captured, keys) = publish(minute);
+    let error = captured.unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::HookAborted { .. }),
+        "{error}"
+    );
+    assert_eq!(keys, both(operation));
+
+    // A publication that is over asks the guest nothing.
+    let (_, captured, keys) = publish(Duration::ZERO);
+    let error = captured.unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::BudgetExhausted { .. }),
+        "{error}"
+    );
+    assert!(keys.is_empty(), "{keys:?}");
+}
+
 /// The disk of a version with its source's memory is read by whoever creates from the version: the
 /// sweep before its capture goes on over every turn, and its end is told.
 #[test]
@@ -248,9 +301,10 @@ fn a_captured_source_is_swept_whole_first_and_its_answer_says_whether_it_was() {
     assert!(!source(first, hour));
     assert_eq!(rounds().len(), asked);
 
-    // One that never ends, and one whose filesystem discards nothing, are captured and told.
+    // One that never ends leaves the capture and its hook their time; it is captured and told, as
+    // is one whose filesystem discards nothing.
     answers(ReclaimResult::TimedOut);
-    assert!(!source(request(), Duration::from_millis(200)));
+    assert!(!source(request(), Duration::from_secs(5)));
     answers(ReclaimResult::Unsupported);
     assert!(!source(request(), hour));
 

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, SandboxId};
@@ -19,8 +19,10 @@ use crate::engine::{
 use crate::entry::capture::{
     Captured, capture_dirs, checkpoint_record, place, prepare_staging, record_checkpoint,
 };
-use crate::entry::pause::{before_checkpoint, capture_failed, hook_bound, source_resumed};
-use crate::entry::{Command, SnapshotOutcome, SnapshotRequest, check_accepts, check_run, live_row};
+use crate::entry::pause::{before_checkpoint, capture_failed, goes_on, hook_bound, source_resumed};
+use crate::entry::{
+    Command, Mutation, SnapshotOutcome, SnapshotRequest, check_accepts, check_run, live_row,
+};
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
 use crate::subsystems::Cut;
@@ -74,16 +76,59 @@ impl<D: Driver + 'static> Engine<D> {
         sandbox: SandboxId,
         request: SnapshotRequest,
     ) -> Result<SnapshotOutcome> {
-        self.trimmed_snapshot(sandbox, request, CaptureKind::Snapshot)
+        self.trimmed_snapshot(sandbox, request, CaptureKind::Snapshot, None)
     }
 
-    /// The source of a fork: a snapshot, refused where the live mounts forbid a fork.
+    /// The source of a fork: a snapshot, refused where the live mounts forbid a fork, and once
+    /// `not_after_ms` (Unix milliseconds) passed: nobody waits for it then, and its guest is asked
+    /// nothing.
     pub fn fork_source(
         &self,
         sandbox: SandboxId,
         request: SnapshotRequest,
+        not_after_ms: Option<i64>,
     ) -> Result<SnapshotOutcome> {
-        self.trimmed_snapshot(sandbox, request, CaptureKind::Fork)
+        self.trimmed_snapshot(sandbox, request, CaptureKind::Fork, not_after_ms)
+    }
+
+    /// Refuses a fork source of `sandbox` that would be refused now, without its lock and without
+    /// a word to its guest. What holds the lock may change the row: it is checked under the lock
+    /// then, and so is all of this again.
+    pub fn check_fork_source(&self, sandbox: SandboxId, mutation: &Mutation) -> Result<()> {
+        let core = &self.core;
+        core.check_alive()?;
+        if self.has_operation(sandbox, mutation.operation_id)? {
+            return Ok(());
+        }
+        let entry = live_row(core, sandbox)?;
+        if core.locks.is_held(&sandbox) {
+            return Ok(());
+        }
+        self.check_capture(&entry, mutation, CaptureKind::Fork)
+    }
+
+    /// Whether the journal of `sandbox` has `operation`.
+    pub fn has_operation(&self, sandbox: SandboxId, operation: OperationId) -> Result<bool> {
+        Ok(self.core.operation(&sandbox, &operation)?.is_some())
+    }
+
+    /// Whether the run of `entry` can be captured online now.
+    fn check_capture(
+        &self,
+        entry: &SandboxEntry,
+        mutation: &Mutation,
+        capture: CaptureKind,
+    ) -> Result<()> {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        check_accepts(entry, Command::Snapshot)?;
+        check_run(entry, mutation.run)?;
+        crate::entry::versioned::keeps_the_disk(entry, capture, false)?;
+        core.admit_capture_disk("a snapshot", sandbox, entry.record.execution_generation)?;
+        match core.mounts.capturable(sandbox, capture) {
+            Ok(()) => Ok(()),
+            Err(reason) => NotCapturableSnafu { sandbox, reason }.fail(),
+        }
     }
 
     fn trimmed_snapshot(
@@ -91,56 +136,68 @@ impl<D: Driver + 'static> Engine<D> {
         sandbox: SandboxId,
         request: SnapshotRequest,
         capture: CaptureKind,
+        not_after_ms: Option<i64>,
     ) -> Result<SnapshotOutcome> {
         self.core.check_alive()?;
+        self.still_awaited(not_after_ms)?;
         // The guest trims its disks before the lock: the capture holds none of what it deleted.
         crate::entry::trim::trim_before_capture(&self.core, sandbox, request.mutation.operation_id);
-        self.snapshot_as(sandbox, request, None, true, capture)
+        self.snapshot_as(sandbox, request, None, true, capture, not_after_ms)
     }
 
-    /// An online capture sealed as `artifact`, running no hook of the guest: a published
-    /// version's startup checkpoint, captured from its build sandbox.
-    pub fn snapshot_named(
-        &self,
-        sandbox: SandboxId,
-        request: SnapshotRequest,
-        artifact: ArtifactId,
-    ) -> Result<SnapshotOutcome> {
-        let capture = CaptureKind::TemplatePublication;
-        self.snapshot_as(sandbox, request, Some(artifact), false, capture)
+    /// Refuses a capture whose `not_after_ms` passed.
+    fn still_awaited(&self, not_after_ms: Option<i64>) -> Result<()> {
+        if not_after_ms.is_some_and(|not_after| self.core.now_ms() > not_after) {
+            return Err(EngineError::refused(agentrun_launch::Refusal::new(
+                agentrun_launch::RefusalCode::RequestDeadlineExceeded,
+                "the capture's not_after passed before it began",
+            )));
+        }
+        Ok(())
     }
 
     /// The startup checkpoint of a version that carries its source's memory: the running source
-    /// captured as `artifact` with its disks, once its guest discarded every block it had freed.
+    /// captured as `artifact` with its disks, once its guest discarded every block it had freed
+    /// and prepared for the checkpoint, as for any other: a hook that aborts it fails this.
     /// Whoever may create from `version` reads those disks block for block. Answers too whether
     /// the guest swept all of them before `deadline`; what it did not is in the checkpoint, and a
     /// version that every tenant may create from is refused for it, with nothing captured.
     pub fn snapshot_source(
         &self,
         sandbox: SandboxId,
-        request: SnapshotRequest,
+        mut request: SnapshotRequest,
         artifact: ArtifactId,
         version: ArtifactId,
         deadline: std::time::Instant,
     ) -> Result<(SnapshotOutcome, bool)> {
         self.core.check_alive()?;
         let operation = request.mutation.operation_id;
-        let swept =
-            crate::entry::trim::sweep_before_capture(&self.core, sandbox, operation, deadline);
+        // The sweep leaves the hook its time, and at least half of what there is.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let of_hook = self.core.settings.hook_bound + crate::settings::HOOK_ANSWER_MARGIN;
+        let until = deadline - of_hook.min(left / 2);
+        let swept = crate::entry::trim::sweep_before_capture(&self.core, sandbox, operation, until);
         if !swept && version.is_published() {
             return Err(EngineError::Unsupported {
-                what: "a published template with its source's memory from a sandbox whose guest did                        not discard every block it freed: its disk may hold deleted files, and every                        tenant could read them"
+                what: "a published template with its source's memory from a sandbox whose guest did \
+                       not discard every block it freed: its disk may hold deleted files, and every \
+                       tenant could read them"
                     .to_owned(),
                 location: snafu::location!(),
             });
         }
-        let captured = self.snapshot_named(sandbox, request, artifact)?;
+        let hook = crate::restore::hook_wait(self.core.settings.hook_bound, deadline)
+            .ok_or_else(|| crate::entry::create::out_of_time(sandbox))?;
+        let asked = (request.hook_timeout_ms).map_or(hook, Duration::from_millis);
+        request.hook_timeout_ms = u64::try_from(asked.min(hook).as_millis()).ok();
+        let capture = CaptureKind::TemplatePublication;
+        let captured = self.snapshot_as(sandbox, request, Some(artifact), true, capture, None)?;
         Ok((captured, swept))
     }
 
     /// An online capture named `artifact` where one is given (a replica round's recovery
     /// checkpoint), running the guest's hooks only where `hooks` says. The live mounts' policy
-    /// allows or refuses it as a `capture`.
+    /// allows or refuses it as a `capture`. Past `not_after_ms` it captures nothing.
     pub(crate) fn snapshot_as(
         &self,
         sandbox: SandboxId,
@@ -148,6 +205,7 @@ impl<D: Driver + 'static> Engine<D> {
         artifact: Option<ArtifactId>,
         hooks: bool,
         capture: CaptureKind,
+        not_after_ms: Option<i64>,
     ) -> Result<SnapshotOutcome> {
         let core = &self.core;
         core.check_alive()?;
@@ -168,14 +226,9 @@ impl<D: Driver + 'static> Engine<D> {
                 sandbox: self.view(live_row(core, sandbox)?),
             });
         }
+        self.still_awaited(not_after_ms)?;
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Snapshot)?;
-        check_run(&entry, mutation.run)?;
-        crate::entry::versioned::keeps_the_disk(&entry, capture, false)?;
-        core.admit_capture_disk("a snapshot", sandbox, entry.record.execution_generation)?;
-        if let Err(reason) = core.mounts.capturable(sandbox, capture) {
-            return NotCapturableSnafu { sandbox, reason }.fail();
-        }
+        self.check_capture(&entry, &mutation, capture)?;
         let Some((backend, generation)) = core.live.filed(&sandbox) else {
             return Err(EngineError::recovering(format!(
                 "sandbox {sandbox}: the node does not hold its VM"
@@ -185,55 +238,60 @@ impl<D: Driver + 'static> Engine<D> {
             .target(&entry, backend, generation)
             .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
         let bound = hook_bound(core, request.hook_timeout_ms, false);
-        if hooks
-            && let Err(abort) =
-                before_checkpoint(core, &entry, &target, mutation.operation_id, bound)
-        {
-            source_resumed(core, &entry, &target, mutation.operation_id);
-            return Err(EngineError::HookAborted {
-                sandbox,
-                reason: abort.reason,
-                disks_alone_at_expiry: false,
-                location: snafu::location!(),
+        let captured = (|| {
+            if hooks
+                && let Err(abort) =
+                    before_checkpoint(core, &entry, &target, mutation.operation_id, bound)
+            {
+                return Err(EngineError::HookAborted {
+                    sandbox,
+                    reason: abort.reason,
+                    disks_alone_at_expiry: false,
+                    location: snafu::location!(),
+                });
+            }
+            let artifact_id = artifact.unwrap_or_else(|| {
+                ArtifactId::of_operation(
+                    false,
+                    sandbox.tenant(),
+                    mutation.operation_id,
+                    ArtifactPurpose::ForkSource,
+                )
             });
-        }
-        let artifact_id = artifact.unwrap_or_else(|| {
-            ArtifactId::of_operation(
-                false,
-                sandbox.tenant(),
+            let (directory, staging) =
+                capture_dirs(core, sandbox, generation, backend, mutation.operation_id);
+            let request = OperationRequest::ForkSource {
+                artifact_id,
+                directory: directory.display().to_string(),
+                child_plan: None,
+            };
+            let operation = begin(
                 mutation.operation_id,
-                ArtifactPurpose::ForkSource,
-            )
-        });
-        let (directory, staging) =
-            capture_dirs(core, sandbox, generation, backend, mutation.operation_id);
-        let request = OperationRequest::ForkSource {
-            artifact_id,
-            directory: directory.display().to_string(),
-            child_plan: None,
-        };
-        let operation = begin(
-            mutation.operation_id,
-            sandbox,
-            &request,
-            Some(mutation.digest),
-        )?;
-        let mut snapshotting = entry.to_draft();
-        snapshotting.state = NodeState::Snapshotting;
-        snapshotting.updated_at_ms = core.now_ms();
-        // The capture starts the record of written pages again: until its seal, no handoff
-        // round knows what the guest's memory lies over.
-        crate::entry::memory_start::capturing(&mut snapshotting.record, artifact_id)?;
-        let checkpointing = advance(&operation, OperationPhase::Checkpointing);
-        core.journal(WriterUse::Step, &checkpointing, Some(snapshotting))?;
-        let snapshotting = live_row(core, sandbox)?;
-        let run = SnapshotRun {
-            operation: checkpointing,
-            artifact_id,
-            directory,
-            staging,
-        };
-        let running = run_snapshot(core, &snapshotting, &run)?;
+                sandbox,
+                &request,
+                Some(mutation.digest),
+            )?;
+            let mut snapshotting = entry.to_draft();
+            snapshotting.state = NodeState::Snapshotting;
+            snapshotting.updated_at_ms = core.now_ms();
+            // The capture starts the record of written pages again: until its seal, no handoff
+            // round knows what the guest's memory lies over.
+            crate::entry::memory_start::capturing(&mut snapshotting.record, artifact_id)?;
+            let checkpointing = advance(&operation, OperationPhase::Checkpointing);
+            core.journal(WriterUse::Step, &checkpointing, Some(snapshotting))?;
+            let snapshotting = live_row(core, sandbox)?;
+            let run = SnapshotRun {
+                operation: checkpointing,
+                artifact_id,
+                directory,
+                staging,
+            };
+            run_snapshot(core, &snapshotting, &run).map(|running| (artifact_id, running))
+        })();
+        if hooks && captured.is_err() && !bound.is_zero() {
+            goes_on(core, &target, mutation.operation_id);
+        }
+        let (artifact_id, running) = captured?;
         if hooks {
             source_resumed(core, &running, &target, mutation.operation_id);
         }
@@ -272,6 +330,7 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
     // The guest runs on: its live mounts' servers stay, and it unmounts them, and the scratch
     // disks a fork's children do not carry, for the capture alone.
     let target = core.target(snapshotting, live.backend_id, live.generation);
+    let held = crate::entry::capture_mounts::hold_sessions(core, sandbox, Cut::Source);
     let unmounted = match &target {
         Some(target) => {
             crate::entry::capture_mounts::unmount(core, target, &live.vm, &operation, Cut::Source)
@@ -309,6 +368,7 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
         &operation,
         false,
     );
+    drop(held);
     let capture = match captured {
         Ok(capture) => {
             kp::kp_s2(&operation);

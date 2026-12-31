@@ -407,6 +407,7 @@ fn data_plane_results() {
         oom_killed: false,
         stdout: b"out\n".to_vec(),
         stderr: b"err\n".to_vec(),
+        ..ExecOutput::default()
     });
     assert_eq!(output.json()["stdout"], "out\n");
     assert_eq!(output.json()["exit_code"], 3);

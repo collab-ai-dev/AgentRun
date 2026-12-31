@@ -100,6 +100,115 @@ pub enum HelperOutcome {
 /// The edges of a screen's encode, in seconds.
 pub const SCREEN_EDGES: [f64; 8] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
 
+/// What a guest was dialled for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "kind")]
+pub enum DialKind {
+    /// Its agent.
+    Agent,
+    /// One of its TCP ports, through the agent's forwarder.
+    Forward,
+}
+
+/// How a dial of a guest ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum DialOutcome {
+    /// The guest took the connection.
+    Ok,
+    /// No VMM listens on the guest's socket.
+    NoSocket,
+    /// The VMM gave no connection to the guest's port.
+    Refused,
+    /// The connection broke before the VMM answered.
+    Closed,
+    /// No answer within the bound.
+    Timeout,
+}
+
+/// One dial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub struct GuestDialed {
+    /// What for.
+    pub kind: DialKind,
+    /// How it ended.
+    pub outcome: DialOutcome,
+}
+
+/// What a guest's forwarder said of a port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum ForwardOutcome {
+    /// The port took the connection.
+    Ok,
+    /// Nothing listens on the port.
+    Refused,
+    /// The port did not take the connection in time.
+    Timeout,
+    /// No way to the port.
+    Unreachable,
+    /// Another failure of the dial inside the guest.
+    Unavailable,
+    /// The guest forwards as many connections as it may.
+    Exhausted,
+    /// The forwarder did not understand the request.
+    Invalid,
+    /// It said nothing within the bound, or broke the connection.
+    NoAnswer,
+}
+
+/// What a relayed stream is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "kind")]
+pub enum RelayKind {
+    /// The guest's agent.
+    Agent,
+    /// A TCP port of the guest.
+    Port,
+    /// An upgraded request to an HTTP server in the guest.
+    Web,
+}
+
+/// Why a relayed stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "end")]
+pub enum RelayEnded {
+    /// Both sides closed it.
+    Closed,
+    /// The client said nothing for the bound, though it could.
+    ClientSilent,
+    /// The guest said nothing for the bound, though it could.
+    GuestSilent,
+    /// The client took nothing of what waited for it.
+    ClientNotReading,
+    /// The guest took nothing of what waited for it.
+    GuestNotReading,
+    /// No byte either way for the bound.
+    Idle,
+    /// The sandbox's run ended.
+    RunEnded,
+    /// The process stopped serving it.
+    Stopped,
+    /// Too many streams of the sandbox stood still.
+    Stalled,
+    /// A read or a write failed.
+    Failed,
+}
+
+/// One relayed stream's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+pub struct Relayed {
+    /// What it was of.
+    pub kind: RelayKind,
+    /// Why it ended.
+    pub end: RelayEnded,
+}
+
+/// The edges of a dial of a guest, in seconds.
+pub const DIAL_EDGES: [f64; 12] = [
+    0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0,
+];
+
 /// The direction of relayed bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 pub enum Direction {
@@ -127,12 +236,24 @@ pub struct IngressMetrics {
     pub sessions_open: Gauge,
     /// Routes the process holds: the sandboxes the control process stated and has not removed.
     pub routes: Gauge,
+    /// Routes the control process stated that this process could not read: their sandboxes take no
+    /// session.
+    pub routes_unreadable_total: Counter,
     /// 1 while the control process manages the process over the network channel; 0 otherwise.
     pub control_connected: Gauge,
     /// Wakes of paused sandboxes asked of the control process, by outcome.
     pub wakes_total: Counter<WakeLabel, { WakeLabel::CARDINALITY }>,
     /// Bytes relayed between clients and guests, by direction.
     pub relay_bytes_total: Counter<Direction, { Direction::CARDINALITY }>,
+    /// Relayed streams that ended, by what they were of and why.
+    pub relay_ends_total: Counter<Relayed, { Relayed::CARDINALITY }>,
+    /// Dials of guests, by what for and how they ended.
+    pub guest_dials_total: Counter<GuestDialed, { GuestDialed::CARDINALITY }>,
+    /// The time of a dial until the guest's agent, or the port behind its forwarder, had it.
+    #[metric(buckets = DIAL_EDGES)]
+    pub guest_dial_seconds: Histogram<12, DialKind, { DialKind::CARDINALITY }>,
+    /// What the guests' forwarders said of their ports.
+    pub guest_forwards_total: Counter<ForwardOutcome, { ForwardOutcome::CARDINALITY }>,
     /// Data-plane connections that ended with an error, by the reason: each cut every stream of
     /// every sandbox on it.
     pub connection_errors_total: Counter<SharedEnd, { SharedEnd::CARDINALITY }>,

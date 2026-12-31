@@ -63,7 +63,7 @@ service holds; an agent restart loses it and fails adoption explicitly.
 The service's bounds: 32 connections; 32 running executions; 64 exited executions kept (`MAX_EXITED`); 1,024 upload records
 (`MAX_RECORDS`); 32 output chunks queued per connection; an upload window of 1 MiB (4 chunks of 256 KiB); `IO_TIMEOUT` 40 s;
 `LISTEN_TIMEOUT` 120 s, retried every 1 s. It bounds them as the wire's bounded retention allows: a start forgets the oldest exited executions
-past `MAX_EXITED` and keeps their keys, so a late retry hears the first answer and runs nothing again; a new upload forgets the oldest ended upload past `MAX_RECORDS`. An output worker whose connection queue is full waits without holding a lock,
+past `MAX_EXITED` and keeps their keys, so a late retry is refused `not_found` and runs nothing again; a new upload forgets the oldest ended upload past `MAX_RECORDS`. An output worker whose connection queue is full waits without holding a lock,
 applying backpressure to its process's pipe.
 
 ## Memory pause, restore and fork

@@ -122,6 +122,8 @@ struct Fake {
     refuses: std::sync::atomic::AtomicBool,
     /// A hold that comes and goes within each check.
     cut: Mutex<Option<Arc<Held>>>,
+    /// The token in the environment of each launch of the application.
+    took: Mutex<Vec<Option<String>>>,
     /// Every launch of the application: its ID and its exit.
     runs: Mutex<Vec<(u64, watch::Receiver<Option<i64>>)>>,
 }
@@ -139,10 +141,13 @@ impl AppHost for Fake {
     fn launch(
         &self,
         command: ExecRequest,
-        _env: BTreeMap<String, String>,
+        env: BTreeMap<String, String>,
     ) -> BoxFuture<Result<Launched, AgentError>> {
         use std::sync::atomic::Ordering;
         let stops = command.argv[0] == "/stop";
+        if !stops {
+            self.took.lock().push(env.get("TOKEN").cloned());
+        }
         if !stops && self.refuses.load(Ordering::SeqCst) {
             return Box::pin(async { Err(agentrun_agent_core::internal("no such file")) });
         }
@@ -217,6 +222,17 @@ impl CheckGate for Held {
     }
 }
 
+/// An agent that holds `environment` all the time.
+fn held(environment: &Environment) -> Now {
+    of(&Arc::new(Mutex::new(environment.clone())))
+}
+
+/// What `agent` holds at each moment.
+fn of(agent: &Arc<Mutex<Environment>>) -> Now {
+    let agent = Arc::clone(agent);
+    Arc::new(move || agent.lock().clone())
+}
+
 fn declared(restart: Option<RestartPolicy>) -> StartApplicationRequest {
     use agentrun_guest_wire::operations::{
         ApplicationReadiness, Liveness, Supervision, TcpLivenessProbe,
@@ -240,6 +256,7 @@ fn declared(restart: Option<RestartPolicy>) -> StartApplicationRequest {
                 restart,
             }),
             oom_score_adj: None,
+            output_window: None,
         },
         readiness: ApplicationReadiness {
             probe: ApplicationProbe::Tcp(TcpLivenessProbe { port: 8080 }),
@@ -255,15 +272,12 @@ async fn an_ended_application_is_failed_with_its_code_and_what_it_wrote_last() {
     let host = Arc::new(Fake::default());
     *host.ends.lock() = Some((3, "no such table\n".to_owned()));
     let environment = Environment::new(EPOCH.to_owned());
-    let application = Application::new(Arc::clone(&host));
+    let application = Application::new(Arc::clone(&host), held(&environment));
     let mut request = declared(None);
     request.command.supervision = None;
-    application
-        .start(request.clone(), &environment)
-        .await
-        .unwrap();
+    application.start(request.clone()).await.unwrap();
     settle().await;
-    let status = application.status(&environment);
+    let status = application.status();
     assert_eq!(status.phase, ApplicationPhase::Failed);
     assert_eq!(status.exit_code, Some(3));
     assert_eq!(status.last_output.as_deref(), Some("no such table"));
@@ -271,17 +285,14 @@ async fn an_ended_application_is_failed_with_its_code_and_what_it_wrote_last() {
     // One that ended with 0 and says how it is stopped only launched what runs.
     for (code, launcher) in [(0, true), (1, false)] {
         *host.ends.lock() = Some((code, String::new()));
-        let application = Application::new(Arc::clone(&host));
+        let application = Application::new(Arc::clone(&host), held(&environment));
         request.stop = Some(agentrun_guest_wire::operations::ApplicationStop {
             argv: vec!["/stop".to_owned()],
             timeout_ms: 100,
         });
-        application
-            .start(request.clone(), &environment)
-            .await
-            .unwrap();
+        application.start(request.clone()).await.unwrap();
         settle().await;
-        let status = application.status(&environment);
+        let status = application.status();
         assert_eq!(status.phase == ApplicationPhase::Running, launcher);
         assert_eq!(status.exit_code, (!launcher).then_some(code));
         assert_eq!(status.last_output, None);
@@ -294,16 +305,10 @@ async fn an_ended_application_is_failed_with_its_code_and_what_it_wrote_last() {
                 expected_generation: Some(1),
                 wait_ms: 1_000,
             };
-            let replaced = application
-                .restart("again", &restart, &environment)
-                .await
-                .unwrap();
+            let replaced = application.restart("again", &restart).await.unwrap();
             assert_eq!(replaced.phase, ApplicationPhase::Ready, "{replaced:?}");
             settle().await;
-            assert_eq!(
-                application.status(&environment).phase,
-                ApplicationPhase::Ready
-            );
+            assert_eq!(application.status().phase, ApplicationPhase::Ready);
         }
     }
 }
@@ -335,25 +340,19 @@ async fn settle() {
 async fn a_live_application_keeps_running_and_a_dead_one_ends_after_its_failures() {
     let host = Arc::new(Fake::default());
     host.alive.store(true, std::sync::atomic::Ordering::SeqCst);
-    let application = Application::new(Arc::clone(&host));
     let environment = Environment::new(EPOCH.to_owned());
-    let started = application
-        .start(declared(None), &environment)
-        .await
-        .unwrap();
+    let application = Application::new(Arc::clone(&host), held(&environment));
+    let started = application.start(declared(None)).await.unwrap();
     assert_eq!(started.phase, ApplicationPhase::Running);
     settle().await;
     assert!(host.checks.load(std::sync::atomic::Ordering::SeqCst) >= 3);
     assert!(host.signals.lock().is_empty());
-    assert_eq!(
-        application.status(&environment).phase,
-        ApplicationPhase::Running
-    );
+    assert_eq!(application.status().phase, ApplicationPhase::Running);
     // Dead: three failures in a row end it with SIGTERM; no restart is declared.
     host.alive.store(false, std::sync::atomic::Ordering::SeqCst);
     settle().await;
     assert_eq!(*host.signals.lock(), vec![false]);
-    let status = application.status(&environment);
+    let status = application.status();
     assert_eq!(status.phase, ApplicationPhase::Failed);
     assert!(status.failure.unwrap().contains("liveness"));
     assert_eq!(status.execution_id, None);
@@ -362,49 +361,40 @@ async fn a_live_application_keeps_running_and_a_dead_one_ends_after_its_failures
 #[tokio::test]
 async fn no_check_runs_while_the_checks_are_held() {
     let host = Arc::new(Fake::default());
-    let application = Application::new(Arc::clone(&host));
+    let environment = Environment::new(EPOCH.to_owned());
+    let application = Application::new(Arc::clone(&host), held(&environment));
     let gate = Arc::new(Held {
         holds: agentrun_agent_core::HoldCount::default(),
         restores: watch::channel(0).0,
     });
     gate.holds.begin();
     application.attach_checks(Arc::clone(&gate) as Arc<dyn CheckGate>);
-    let environment = Environment::new(EPOCH.to_owned());
     application
-        .start(declared(Some(RestartPolicy::OnFailure)), &environment)
+        .start(declared(Some(RestartPolicy::OnFailure)))
         .await
         .unwrap();
     settle().await;
     assert_eq!(host.checks.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(
-        application.status(&environment).phase,
-        ApplicationPhase::Running
-    );
+    assert_eq!(application.status().phase, ApplicationPhase::Running);
     // Released: the dead application ends, and its restart policy counts the end a failure.
     gate.holds.end();
     settle().await;
     assert_eq!(*host.signals.lock(), vec![false]);
-    assert_eq!(
-        application.status(&environment).phase,
-        ApplicationPhase::Running
-    );
+    assert_eq!(application.status().phase, ApplicationPhase::Running);
 }
 
 #[tokio::test]
 async fn a_check_that_a_hold_cut_through_counts_no_failure() {
     let host = Arc::new(Fake::default());
-    let application = Application::new(Arc::clone(&host));
+    let environment = Environment::new(EPOCH.to_owned());
+    let application = Application::new(Arc::clone(&host), held(&environment));
     let gate = Arc::new(Held {
         holds: agentrun_agent_core::HoldCount::default(),
         restores: watch::channel(0).0,
     });
     *host.cut.lock() = Some(Arc::clone(&gate));
     application.attach_checks(Arc::clone(&gate) as Arc<dyn CheckGate>);
-    let environment = Environment::new(EPOCH.to_owned());
-    application
-        .start(declared(None), &environment)
-        .await
-        .unwrap();
+    application.start(declared(None)).await.unwrap();
     // It answers no check, and a hold came and went within each one.
     settle().await;
     assert!(host.checks.load(std::sync::atomic::Ordering::SeqCst) >= 3);
@@ -432,7 +422,7 @@ fn replacing(
 async fn running(
     host: &Arc<Fake>,
     restart: Option<RestartPolicy>,
-    environment: &Environment,
+    environment: Now,
 ) -> Application<Fake> {
     host.alive.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut request = declared(restart);
@@ -443,8 +433,8 @@ async fn running(
         argv: vec!["/stop".to_owned()],
         timeout_ms: 100,
     });
-    let application = Application::new(Arc::clone(host));
-    application.start(request, environment).await.unwrap();
+    let application = Application::new(Arc::clone(host), environment);
+    application.start(request).await.unwrap();
     application
 }
 
@@ -453,32 +443,31 @@ async fn a_failed_stop_replaces_nothing_and_the_next_restart_ends_the_run() {
     use std::sync::atomic::Ordering;
     let host = Arc::new(Fake::default());
     let old = Environment::new(EPOCH.to_owned());
-    let application = running(&host, None, &old).await;
+    let agent = Arc::new(Mutex::new(old.clone()));
+    let application = running(&host, None, of(&agent)).await;
     assert_eq!(host.alive(), [1]);
     host.stop.store(1, Ordering::SeqCst);
-    let new = Environment {
-        revision: 7,
-        ..old.clone()
-    };
+    let new = Environment { revision: 7, ..old };
+    *agent.lock() = new.clone();
     let asked = replacing(&new, 1, 1_000);
-    let failed = application.restart("first", &asked, &new).await.unwrap();
+    let failed = application.restart("first", &asked).await.unwrap();
     assert_eq!(failed.phase, ApplicationPhase::Failed);
     assert!(failed.failure.as_ref().unwrap().contains("exited 1"));
     assert_eq!(failed.generation, 1);
     assert_eq!(host.alive(), [1], "the run before, and nothing beside it");
     assert!(host.signals.lock().is_empty());
-    let status = application.status(&new);
+    let status = application.status();
     assert_eq!(status.phase, ApplicationPhase::Running);
     assert_eq!(status.execution_id, Some(1));
     assert_eq!(status.environment_revision, 0, "it runs under its own");
     // The same request again answers what it was told, and runs no stop.
     let launches = host.launches.load(Ordering::SeqCst);
-    let again = application.restart("first", &asked, &new).await.unwrap();
+    let again = application.restart("first", &asked).await.unwrap();
     assert_eq!(again, failed);
     assert_eq!(host.launches.load(Ordering::SeqCst), launches);
     // The next one whose stop works ends the run, and leaves exactly one.
     host.stop.store(0, Ordering::SeqCst);
-    let replaced = application.restart("second", &asked, &new).await.unwrap();
+    let replaced = application.restart("second", &asked).await.unwrap();
     assert_eq!(replaced.phase, ApplicationPhase::Ready, "{replaced:?}");
     assert_eq!(replaced.generation, 2);
     assert_eq!(replaced.environment_revision, 7);
@@ -492,9 +481,9 @@ async fn a_run_that_outlives_every_signal_is_replaced_by_nothing() {
     let host = Arc::new(Fake::default());
     host.immortal.store(true, Ordering::SeqCst);
     let environment = Environment::new(EPOCH.to_owned());
-    let application = running(&host, None, &environment).await;
+    let application = running(&host, None, held(&environment)).await;
     let asked = replacing(&environment, 1, 60_000);
-    let failed = application.restart("a", &asked, &environment).await;
+    let failed = application.restart("a", &asked).await;
     let failed = failed.unwrap();
     assert_eq!(failed.phase, ApplicationPhase::Failed);
     assert!(failed.failure.unwrap().contains("did not end"));
@@ -503,7 +492,7 @@ async fn a_run_that_outlives_every_signal_is_replaced_by_nothing() {
     // No time at all touches nothing, not even by its stop command.
     let launches = host.launches.load(Ordering::SeqCst);
     let asked = replacing(&environment, 1, 0);
-    let failed = application.restart("b", &asked, &environment).await;
+    let failed = application.restart("b", &asked).await;
     assert_eq!(failed.unwrap().phase, ApplicationPhase::Failed);
     assert_eq!(host.launches.load(Ordering::SeqCst), launches);
 }
@@ -514,13 +503,13 @@ async fn a_restart_in_a_supervisions_pause_leaves_one_process() {
     let host = Arc::new(Fake::default());
     let environment = Environment::new(EPOCH.to_owned());
     *host.ends.lock() = Some((9, String::new()));
-    let application = running(&host, Some(RestartPolicy::Always), &environment).await;
+    let application = running(&host, Some(RestartPolicy::Always), held(&environment)).await;
     // It ended at once, and the supervision waits its first pause.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(host.alive().is_empty());
     *host.ends.lock() = None;
     let asked = replacing(&environment, 1, 5_000);
-    let replaced = application.restart("a", &asked, &environment).await;
+    let replaced = application.restart("a", &asked).await;
     assert_eq!(replaced.unwrap().phase, ApplicationPhase::Ready);
     assert!(
         host.signals.lock().is_empty(),
@@ -543,16 +532,16 @@ async fn a_supervised_start_that_fails_is_tried_again() {
     let host = Arc::new(Fake::default());
     let environment = Environment::new(EPOCH.to_owned());
     *host.ends.lock() = Some((9, String::new()));
-    let application = running(&host, Some(RestartPolicy::OnFailure), &environment).await;
+    let application = running(&host, Some(RestartPolicy::OnFailure), held(&environment)).await;
     host.refuses.store(true, Ordering::SeqCst);
     *host.ends.lock() = None;
     tokio::time::sleep(RESTART_FIRST + Duration::from_secs(1)).await;
-    let status = application.status(&environment);
+    let status = application.status();
     assert_eq!(status.phase, ApplicationPhase::Failed);
     assert!(status.failure.unwrap().contains("did not start again"));
     host.refuses.store(false, Ordering::SeqCst);
     tokio::time::sleep(RESTART_FIRST * 2).await;
-    let status = application.status(&environment);
+    let status = application.status();
     assert_eq!(status.phase, ApplicationPhase::Running);
     assert_eq!(status.failure, None);
     assert_eq!(host.alive().len(), 1);
@@ -563,10 +552,10 @@ async fn a_readiness_that_never_passes_runs_the_stop_and_ends_the_new_run() {
     use std::sync::atomic::Ordering;
     let host = Arc::new(Fake::default());
     let environment = Environment::new(EPOCH.to_owned());
-    let application = running(&host, None, &environment).await;
+    let application = running(&host, None, held(&environment)).await;
     host.alive.store(false, Ordering::SeqCst);
     let asked = replacing(&environment, 1, 1_000);
-    let failed = application.restart("a", &asked, &environment).await;
+    let failed = application.restart("a", &asked).await;
     let failed = failed.unwrap();
     assert_eq!(failed.phase, ApplicationPhase::Failed);
     assert_eq!(failed.generation, 2);
@@ -620,4 +609,59 @@ fn an_acknowledged_update_outlives_every_read_beside_it_and_a_read_writes_no_fil
     assert_eq!(last.revision, 400, "each update took a revision of its own");
     let published = std::fs::read_to_string(&file).unwrap();
     assert_eq!(EnvFile::parse(&published).unwrap(), last.file());
+}
+
+/// A token that was taken back while the application waited to come up again is not what it comes
+/// up with, and neither is what the build of its checkpoint held.
+#[tokio::test(start_paused = true)]
+async fn a_supervised_start_takes_the_environment_of_then() {
+    let host = Arc::new(Fake::default());
+    let with = |revision: u64, token: &str| Environment {
+        revision,
+        entries: BTreeMap::from([("TOKEN".to_owned(), token.to_owned())]),
+        ..Environment::new(EPOCH.to_owned())
+    };
+    let agent = Arc::new(Mutex::new(with(1, "old")));
+    *host.ends.lock() = Some((9, String::new()));
+    let application = running(&host, Some(RestartPolicy::Always), of(&agent)).await;
+    *host.ends.lock() = None;
+    // It ended at once, and waits out its first pause.
+    tokio::time::sleep(RESTART_FIRST / 2).await;
+    assert_eq!(application.status().environment_revision, 1);
+    *agent.lock() = with(2, "new");
+    tokio::time::sleep(RESTART_FIRST).await;
+    assert_eq!(host.alive().len(), 1);
+    let took = [Some("old".to_owned()), Some("new".to_owned())];
+    assert_eq!(*host.took.lock(), took);
+    assert_eq!(application.status().environment_revision, 2);
+}
+
+/// A restart that waits for its turn is checked against what the agent holds once it has it.
+#[tokio::test(start_paused = true)]
+async fn a_restart_is_checked_against_the_environment_of_its_turn() {
+    let host = Arc::new(Fake::default());
+    let old = Environment::new(EPOCH.to_owned());
+    let agent = Arc::new(Mutex::new(old.clone()));
+    let application = running(&host, None, of(&agent)).await;
+    let turn = application.turn.lock().await;
+    let asked = replacing(&old, 1, 1_000);
+    let waiting = application.restart("a", &asked);
+    tokio::pin!(waiting);
+    assert!(futures_now(waiting.as_mut()).await.is_none());
+    agent.lock().revision = 5;
+    drop(turn);
+    let refused = waiting.await.unwrap_err();
+    assert_eq!(refused.code, AgentErrorCode::Conflict);
+    assert_eq!(host.alive(), [1], "it runs on");
+}
+
+/// What `future` answers now, if it does.
+async fn futures_now<F: Future + Unpin>(mut future: F) -> Option<F::Output> {
+    std::future::poll_fn(|context| {
+        std::task::Poll::Ready(match std::pin::Pin::new(&mut future).poll(context) {
+            std::task::Poll::Ready(answer) => Some(answer),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
 }

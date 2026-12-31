@@ -37,9 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentrun_error::BoxError;
-use agentrun_identity::{
-    BackendId, ExecutionId, NodeId, OperationId, SandboxId, SemanticDigest, Uuid,
-};
+use agentrun_identity::{BackendId, NodeId, SandboxId, Uuid};
 use agentrun_net::nft::model::{TableRef, Transaction};
 use agentrun_net::{
     AdmissionMark, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames, HubLimits,
@@ -49,8 +47,8 @@ use agentrun_net::{
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
 use agentrun_node::subsystems::{
-    EgressAdmission, HeldSlot, LentNetwork, NativeGuest, NetPlane, NetworkPlane, PolicyEvidence,
-    PolicyStep, PolicyTransfer,
+    EgressAdmission, HeldSlot, LentNetwork, NET_GRACE, NativeGuest, NetPlane, NetworkPlane,
+    PolicyEvidence, PolicyStep, PolicyTransfer,
 };
 use agentrun_node::{StandingBinding, StandingSlot};
 use agentrun_node_channel::net::v1 as wire;
@@ -1658,6 +1656,14 @@ impl NetworkPlane for NativeNetwork {
         self.net.open_egress(sandbox)
     }
 
+    fn hold_sessions(&self, sandbox: SandboxId) {
+        self.net.hold_sessions(sandbox);
+    }
+
+    fn let_sessions(&self, sandbox: SandboxId) {
+        self.net.let_sessions(sandbox);
+    }
+
     fn release(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {
         self.net.release(sandbox)?;
         // The engine ends the run it holds the sandbox for, so no later one has a slot.
@@ -1859,60 +1865,16 @@ impl RowObserver for NativeNetwork {
     }
 }
 
-/// How the control process answers the network process's resume asks: a traffic resume of
-/// the paused run the request found, under the operation derived from it, so every request of
-/// one pause joins one resume.
-pub fn resume_answer<B: crate::backend::Backend>(
-    engine: agentrun_node::Engine<B>,
-) -> Arc<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Send + Sync> {
-    Arc::new(move |ask: &wire::Resume| {
-        let refused = |reason: String, retry_after_ms: Option<u64>| {
-            wire::resumed::Outcome::Refused(wire::ResumeRefused {
-                reason,
-                retry_after_ms,
-                explicit_resume_required: false,
-            })
-        };
-        let Ok(sandbox) = SandboxId::parse(&ask.sandbox_id) else {
-            return refused("the ask names no sandbox".to_owned(), None);
-        };
-        let Ok(bytes) = <[u8; 16]>::try_from(ask.paused_execution_id.as_slice()) else {
-            return refused("the ask names no paused run".to_owned(), None);
-        };
-        let execution = ExecutionId::from_uuid(Uuid::from_bytes(bytes));
-        let operation = OperationId::traffic_resume(sandbox, ask.paused_tenancy, execution);
-        let mutation = agentrun_node::Mutation {
-            operation_id: operation,
-            digest: SemanticDigest::of_bytes(operation.uuid().as_bytes()),
-            run: Some(execution),
-        };
-        match engine.resume(sandbox, mutation) {
-            Ok(view) => wire::resumed::Outcome::Resumed(wire::ResumedTo {
-                tenancy: view.entry().record.tenancy.0,
-                execution_id: view
-                    .execution_id()
-                    .map(|execution| execution.uuid().as_bytes().to_vec())
-                    .unwrap_or_default(),
-            }),
-            Err(error) => {
-                use agentrun_error::ErrorExt as _;
-                let retry = error
-                    .retry_after()
-                    .map(|after| u64::try_from(after.as_millis()).unwrap_or(u64::MAX));
-                refused(error.to_string(), retry)
-            }
-        }
-    })
-}
-
 /// The link to the network process: `<run_dir>/net/net.sock` dialled, and dialled again
-/// whenever the connection ends or its process handed over to the next (100 ms doubling to 2 s
-/// while it refuses); each connection
-/// states everything first. Runs until `stop`.
+/// whenever the connection ends or its process handed over to the next; each connection states
+/// everything first. The next dial waits 100 ms, doubling to 2 s while no connection served: a
+/// process that accepts and refuses costs no more than one that is not there. `account` is the
+/// network process's user, where the node knows it. Runs until `stop`.
 pub fn spawn_link(
     plane: Arc<NetPlane>,
     socket: PathBuf,
-    resume: Arc<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Send + Sync>,
+    resume: agentrun_node::subsystems::ResumeAnswer,
+    account: Option<u32>,
     stop: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
@@ -1921,41 +1883,81 @@ pub fn spawn_link(
             // From here a network process that does not beat within its grace degrades the
             // node's traffic.
             plane.watch_link();
-            let mut backoff = Duration::from_millis(100);
+            let mut pause = FIRST_REDIAL;
+            // What the last connection that did not serve was told: said once, and not each time.
+            let mut told = None;
             while !stop.is_cancelled() {
-                let answer = Arc::clone(&resume);
                 let connected = agentrun_node::subsystems::NetConnection::connect(
                     &socket,
                     &plane,
-                    Box::new(move |ask| answer(ask)),
+                    Arc::clone(&resume),
+                    account,
                 );
                 match connected {
                     Ok(connection) => {
-                        tracing::info!("the network process's link is up");
-                        backoff = Duration::from_millis(100);
+                        let since = Instant::now();
+                        let mut up = false;
                         while !connection.ended()
                             && !connection.handed_over()
                             && !stop.is_cancelled()
                         {
                             std::thread::sleep(Duration::from_millis(50));
+                            if !up && connection.served() {
+                                up = true;
+                                tracing::info!("the network process's link is up");
+                            }
+                            // An open connection on which no beat comes says nothing of itself: the
+                            // next one finds the process, or that there is none.
+                            let now = Instant::now();
+                            if now.saturating_duration_since(since) >= NET_GRACE
+                                && plane.unserved_at(now)
+                            {
+                                tracing::warn!("the network process is silent: its link is ended");
+                                connection.end();
+                            }
                         }
                         // The connection of a process that handed over goes on beside the next,
                         // held by the plane.
                         if connection.handed_over() {
                             tracing::info!("the network process handed over: dialling the next");
-                        } else if !stop.is_cancelled() {
+                            pause = FIRST_REDIAL;
+                            continue;
+                        }
+                        if connection.served() {
                             tracing::info!("the network process's link ended: dialling again");
+                            pause = FIRST_REDIAL;
+                            told = None;
+                            continue;
+                        }
+                        let refusal = connection.refusal();
+                        if refusal.is_some() && refusal != told {
+                            tracing::warn!(
+                                reason = refusal.as_deref(),
+                                "the network process refuses the connection: it is dialled again"
+                            );
+                            told = refusal;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        let refusal = Some(error.to_string());
+                        if refusal != told {
+                            tracing::error!(%error, "the network process's socket is not used");
+                            told = refusal;
                         }
                     }
                     Err(error) => {
                         tracing::debug!(%error, "the network process does not answer yet");
-                        std::thread::sleep(backoff);
-                        backoff = (backoff * 2).min(Duration::from_secs(2));
                     }
                 }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(LONGEST_REDIAL);
             }
         })
 }
+
+/// The pause before the network process is dialled again, at first and at most.
+const FIRST_REDIAL: Duration = Duration::from_millis(100);
+const LONGEST_REDIAL: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 #[path = "native/testkit.test.rs"]

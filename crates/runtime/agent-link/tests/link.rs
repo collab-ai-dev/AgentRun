@@ -9,8 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agentrun_agent_link::{AgentLink, ByteRelay, Error, LinkConfig, VsockTarget};
+use agentrun_agent_link::{
+    AgentLink, ByteRelay, Error, LinkConfig, SessionError, Unready, VsockTarget,
+};
 use agentrun_guest_wire::operations::RootfsTransport;
+use agentrun_guest_wire::transport::MANAGEMENT_PORT;
 use agentrun_guest_wire::{
     ForwardPrelude, ForwardRefusal, GuestWireVersion, Hello, IdempotencyKey, LowerExpectation,
     ReadyExpectation, RestoreSeed, RootExpectation,
@@ -24,6 +27,7 @@ fn link(vmm: &Vmm) -> AgentLink {
         VsockTarget::Hybrid {
             socket: vmm.socket.clone(),
         },
+        MANAGEMENT_PORT,
         LinkConfig::default(),
     )
 }
@@ -59,8 +63,17 @@ async fn a_guest_that_never_answers_is_inconclusive_and_one_that_answers_wrong_d
         .wait_ready(&Hello::fresh(), Instant::now() + Duration::from_millis(50))
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Inconclusive { .. }), "{error:?}");
-    assert!(vmm.connects.load(Ordering::SeqCst) > 2);
+    let connects = vmm.connects.load(Ordering::SeqCst);
+    assert!(connects > 2);
+    let Error::Inconclusive {
+        attempts, accepted, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!((*attempts, *accepted), (connects, 0));
+    assert_eq!(error.unready(), Unready::VmmRefused);
+    assert!(error.to_string().contains("did not open guest port 1026"));
 
     let dir = tempfile::tempdir().unwrap();
     let agent = Arc::new(Agent::default());
@@ -70,12 +83,72 @@ async fn a_guest_that_never_answers_is_inconclusive_and_one_that_answers_wrong_d
         .wait_ready(&Hello::fresh(), soon())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::WireMismatch { .. }), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            Error::Session {
+                source: SessionError::WireMismatch { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
     assert_eq!(
         vmm.connects.load(Ordering::SeqCst),
         1,
         "no retry after an answer"
     );
+}
+
+#[tokio::test]
+async fn a_guest_that_takes_connections_and_is_silent_is_told_from_one_that_takes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Arc::new(Agent::default());
+    agent.silent.store(true, Ordering::SeqCst);
+    let vmm = Vmm::start(dir.path(), agent);
+    let config = LinkConfig {
+        attempt_timeout: Duration::from_millis(150),
+        ..LinkConfig::default()
+    };
+    let target = VsockTarget::Hybrid {
+        socket: vmm.socket.clone(),
+    };
+    let error = AgentLink::new(target, MANAGEMENT_PORT, config)
+        .wait_ready(&Hello::fresh(), Instant::now() + Duration::from_millis(600))
+        .await
+        .unwrap_err();
+    let Error::Inconclusive {
+        attempts, accepted, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert!((2..=5).contains(accepted), "{accepted}");
+    assert!(accepted <= attempts);
+    assert_eq!(error.unready(), Unready::Silent);
+    assert!(error.to_string().contains("the handshake"), "{error}");
+}
+
+#[tokio::test]
+async fn one_broken_connection_is_tried_again_and_two_in_a_row_are_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Arc::new(Agent::default());
+    agent.garbled.store(1, Ordering::SeqCst);
+    let vmm = Vmm::start(dir.path(), Arc::clone(&agent));
+    let connected = link(&vmm)
+        .wait_ready(&Hello::fresh(), soon())
+        .await
+        .unwrap();
+    assert_eq!((connected.attempts, connected.accepted), (2, 2));
+    agent.garbled.store(2, Ordering::SeqCst);
+    let error = link(&vmm)
+        .wait_ready(&Hello::fresh(), soon())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::BrokenWire { .. }), "{error:?}");
+    assert!(error.disqualifies());
+    assert_eq!(error.unready(), Unready::Wire);
+    assert_eq!(vmm.connects.load(Ordering::SeqCst), 4);
 }
 
 /// What a guest on a writable block root `vda` with no lower shows.
@@ -159,12 +232,23 @@ async fn a_guest_without_a_generation_device_is_refused_on_a_boot_and_on_a_resto
 #[tokio::test]
 async fn a_missing_socket_is_a_guest_that_has_not_answered() {
     let dir = tempfile::tempdir().unwrap();
-    let link = AgentLink::new(VsockTarget::hybrid_in(dir.path()), LinkConfig::default());
+    let target = VsockTarget::hybrid_in(dir.path());
+    let link = AgentLink::new(target, MANAGEMENT_PORT, LinkConfig::default());
     let error = link
         .wait_ready(&Hello::fresh(), Instant::now() + Duration::from_millis(20))
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Inconclusive { .. }), "{error:?}");
+    let Error::Inconclusive {
+        attempts, accepted, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert!(*attempts >= 2, "{attempts}");
+    assert_eq!(*accepted, 0);
+    assert_eq!(error.unready(), Unready::NoSocket);
+    let socket = dir.path().display().to_string();
+    assert!(error.to_string().contains(&socket), "{error}");
 }
 
 #[tokio::test]

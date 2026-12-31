@@ -308,7 +308,11 @@ class Planner {
     for (const [i, m] of members.entries()) {
       const value = closedValue(m.properties[tag]);
       const at = `${where}/oneOf/${i}`;
-      if (m.additionalProperties !== false) this.problem(`${at}: a member must refuse unknown fields`);
+      // `true` says that it takes a field of a later minor: only a member whose sender cannot know yet
+      // what the other end reads says so.
+      if (m.additionalProperties !== false && (adjacent || m.additionalProperties !== true)) {
+        this.problem(`${at}: a member must refuse unknown fields`);
+      }
       if (adjacent) {
         const payload = Object.hasOwn(m.properties, content)
           ? this.typeOf(m.properties[content], `${name}${pascal(value)}`, content, `${at}/properties/${content}`)
@@ -610,7 +614,7 @@ function emitModels(planner, specLabel) {
     header(specLabel).trimEnd(),
     '',
     '//! The guest wire\'s control frames and operation payloads: one type per definition of the operation schema, and one',
-    '//! per inline member of a tagged union. Every object refuses an unknown field and every optional field refuses',
+    '//! per inline member of a tagged union. Every object but the greeting refuses an unknown field and every optional field refuses',
     '//! `null`; the validation module checks the patterns, lengths, bounds and counts the types do not carry.',
     '',
     '#![forbid(unsafe_code)]',

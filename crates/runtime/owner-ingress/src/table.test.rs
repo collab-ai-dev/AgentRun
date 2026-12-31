@@ -37,13 +37,16 @@ fn a_restatement_ends_left_out_and_rerun_sandboxes_and_keeps_the_rest() {
     ]);
     let kept = found(table.lookup(&sandbox(1)))
         .sessions
-        .bind(Some(run(1, 1)));
+        .bind(Some(run(1, 1)))
+        .unwrap();
     let left = found(table.lookup(&sandbox(2)))
         .sessions
-        .bind(Some(run(1, 2)));
+        .bind(Some(run(1, 2)))
+        .unwrap();
     let rerun = found(table.lookup(&sandbox(3)))
         .sessions
-        .bind(Some(run(1, 3)));
+        .bind(Some(run(1, 3)))
+        .unwrap();
     table.restate(vec![
         running(sandbox(1), run(1, 1)),
         running(sandbox(3), run(2, 4)),
@@ -61,7 +64,8 @@ fn a_pause_keeps_the_run_and_its_sessions_and_an_unroute_ends_them() {
     table.restate(vec![running(sandbox(1), run(1, 1))]);
     let ended = found(table.lookup(&sandbox(1)))
         .sessions
-        .bind(Some(run(1, 1)));
+        .bind(Some(run(1, 1)))
+        .unwrap();
     table.upsert(in_state(
         running(sandbox(1), run(1, 1)),
         Lifecycle::PausedLocalReady,

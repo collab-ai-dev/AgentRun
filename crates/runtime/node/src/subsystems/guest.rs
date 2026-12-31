@@ -130,6 +130,8 @@ pub struct GuestTarget {
     pub backend_id: BackendId,
     /// The VMM's hybrid vsock socket.
     pub vsock: PathBuf,
+    /// The guest port at which the agent answers the node.
+    pub agent_port: u32,
     /// The address the guest reaches the node's servers at: its gateway, on a node with a
     /// native network.
     pub gateway: Option<std::net::IpAddr>,
@@ -347,7 +349,40 @@ pub struct ReadyParts {
     pub agent_ready: Option<Duration>,
 }
 
+/// The connection that the steps of one start share. Dropped, it ends.
+#[derive(Default)]
+pub struct HeldLine(Option<Box<dyn FnOnce() + Send>>);
+
+impl HeldLine {
+    /// A line that `end` ends.
+    pub fn new(end: impl FnOnce() + Send + 'static) -> Self {
+        HeldLine(Some(Box::new(end)))
+    }
+}
+
+impl fmt::Debug for HeldLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HeldLine").field(&self.0.is_some()).finish()
+    }
+}
+
+impl Drop for HeldLine {
+    fn drop(&mut self) {
+        if let Some(end) = self.0.take() {
+            end();
+        }
+    }
+}
+
 pub trait GuestAgent: Send + Sync {
+    /// Has the asks of this run's guest share a connection for as long as the answer lives: a
+    /// start asks for many things, one after the other. It ends with the start, since a capture
+    /// cuts a guest's connections without a word to the node.
+    fn hold_line(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> HeldLine {
+        let _ = (sandbox, generation);
+        HeldLine::default()
+    }
+
     /// Waits until the agent answers the opening exchange bound to `target`, which says `hello`,
     /// before `deadline`, polling `cancel`.
     /// A `Ready` that differs from `expected` disqualifies the guest.
@@ -482,6 +517,7 @@ pub trait GuestAgent: Send + Sync {
             name: None,
             supervision: None,
             oom_score_adj: None,
+            output_window: None,
         };
         self.run_exec(target, key, exec, bound)
     }
