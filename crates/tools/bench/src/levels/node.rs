@@ -2,10 +2,10 @@
 //! HTTP/1.1 exchange with its control bearer.
 //!
 //! Routes: `POST /v1/sandboxes` (creates, boots and restores), `DELETE /v1/sandboxes/{id}`,
-//! `POST /v1/sandboxes/{id}:snapshot`, the guest agent's exec, `GET /v1/warm-profiles` and
-//! `PUT|GET|DELETE /v1/warm-profiles/{name}`, all under the tenant's bearer; `GET /metrics` under
-//! the control bearer; and the remote process's `GET /metrics` on its own listener, which asks no
-//! bearer.
+//! `POST /v1/sandboxes/{id}:snapshot`, `:pause` and `:resume`, the guest agent's exec,
+//! `GET /v1/warm-profiles` and `PUT|GET|DELETE /v1/warm-profiles/{name}`, all under the tenant's
+//! bearer; `GET /metrics` under the control bearer; and the remote process's `GET /metrics` on its
+//! own listener, which asks no bearer.
 //!
 //! The client retries nothing, as the reference's: a refusal or a failed call is the run's first
 //! error, never a number that hides its retries.
@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::data_plane::{ExecRequest, RunAs};
-use agentrun_sdk::models::{CreateSandboxRequest, WarmProfileRequest};
-use agentrun_sdk::{Client, PageQuery, RetryPolicy, SandboxId, SnapshotOutcome};
+use agentrun_sdk::models::{CreateSandboxRequest, PauseRequest, ResumeRequest, WarmProfileRequest};
+use agentrun_sdk::{Client, PageQuery, PauseOutcome, RetryPolicy, SandboxId, SnapshotOutcome};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -198,6 +198,36 @@ impl Node {
             Err(error) if error.status() == Some(404) || error.status() == Some(410) => Ok(()),
             Err(error) => Err(node_error("a delete", &error)),
         }
+    }
+
+    /// Pauses `id` with its memory; answers the pause's span. A pause that archives the guest
+    /// fails the run: its resume would read a store and not this node.
+    pub async fn pause(&self, id: &SandboxId) -> Result<Duration> {
+        let start = Instant::now();
+        let paused = self
+            .client
+            .pause_sandbox(id, &PauseRequest::default())
+            .await
+            .map_err(|error| node_error("a pause", &error))?;
+        let span = start.elapsed();
+        match paused {
+            PauseOutcome::Paused(_) => Ok(span),
+            PauseOutcome::Archiving(_) => NodeSnafu {
+                what: "a pause",
+                reason: "the node archives it, and the level times a pause that stays on its node",
+            }
+            .fail(),
+        }
+    }
+
+    /// Resumes `id`; answers the resume's span.
+    pub async fn resume(&self, id: &SandboxId) -> Result<Duration> {
+        let start = Instant::now();
+        self.client
+            .resume_sandbox(id, &ResumeRequest::default())
+            .await
+            .map_err(|error| node_error("a resume", &error))?;
+        Ok(start.elapsed())
     }
 
     /// Takes a snapshot of `id`; answers its artifact.

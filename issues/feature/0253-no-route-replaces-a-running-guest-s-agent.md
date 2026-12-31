@@ -18,9 +18,9 @@ A control route that hands the new agent binary to the running one, an exec that
 
 ## Acceptance criteria
 
-- [ ] The drills' step "the agent of a running guest is upgraded in place" runs and passes.
-- [ ] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
+- [ ] A drill replaces the agent of a running guest: its sessions and supervised commands go on, and the new agent answers.
+- [ ] An agent of another wire major is refused, and the running one goes on.
 
 ## References
 
-- `scripts/unported-steps.tsv` and the `acc_unported` calls of the steps, which say what each lacks.
+- `scripts/managed-cell-acceptance.sh`, the section on a second tools release: a sandbox of before the release keeps the agent it was made with, over a restart of its node and a pause.

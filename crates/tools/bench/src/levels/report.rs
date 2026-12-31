@@ -210,11 +210,12 @@ impl LevelReport {
     }
 
     /// The population the level's target and wall figures read: `exec` for the exec level,
-    /// `batch` for supply and density, else `create`.
+    /// `batch` for supply and density, `resume` for the pause level, else `create`.
     pub fn wall(&self) -> Option<&Population> {
         let name = match self.level {
             Some(Level::Exec) => "exec",
             Some(Level::Supply | Level::Density) => "batch",
+            Some(Level::Pause) => "resume",
             _ => "create",
         };
         self.populations

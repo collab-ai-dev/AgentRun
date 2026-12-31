@@ -39,6 +39,8 @@ pub enum Level {
     Fanout,
     /// A held population that turns over: its creates, and what the node keeps of those that ended.
     Churn,
+    /// A guest's own pause with its memory, and its resume after `--paused-secs`.
+    Pause,
     /// An exec at the sandbox level of confinement.
     SandboxedExec,
     /// An exec round trip through the data plane's ingress.
@@ -72,6 +74,7 @@ impl Level {
             Level::Arrival => "arrival",
             Level::Fanout => "fanout",
             Level::Churn => "churn",
+            Level::Pause => "pause",
             Level::SandboxedExec => "sandboxed-exec",
             Level::DataPlaneExecRtt => "data-plane-exec-rtt",
             Level::ManagedCellWarm => "managed-cell-warm",
@@ -95,7 +98,8 @@ impl Level {
             | Level::Density
             | Level::Arrival
             | Level::Fanout
-            | Level::Churn => None,
+            | Level::Churn
+            | Level::Pause => None,
             Level::SandboxedExec => {
                 Some("the node's exec request names no confinement level to run the command at")
             }
@@ -268,7 +272,7 @@ pub struct LevelArgs {
     /// Creates sent at once by a batch: 20 for `supply`, 16 for `density`.
     #[arg(long)]
     pub batch_size: Option<u32>,
-    /// A running sandbox the exec level runs in, in place of one it creates.
+    /// A running sandbox the exec and pause levels use, in place of one they create.
     #[arg(long)]
     pub sandbox: Option<String>,
     /// The snapshot the snapshot and fanout levels restore: `startup` (the snapshot level's own)
@@ -320,7 +324,7 @@ pub struct LevelArgs {
     /// The commit of the tree under test, as the report names it.
     #[arg(long)]
     pub commit: Option<String>,
-    /// The command the exec level runs.
+    /// The command the exec level runs, and the pause level right after each resume.
     #[arg(long, num_args = 1.., default_values_t = ["true".to_owned()])]
     pub exec_argv: Vec<String>,
     /// The user the exec level's command runs as, by name.
@@ -352,6 +356,9 @@ pub struct LevelArgs {
     /// The churn level's slots begin one after the other over this time.
     #[arg(long, default_value_t = 30)]
     pub ramp_secs: u64,
+    /// How long the pause level leaves the guest paused before it resumes it.
+    #[arg(long, default_value_t = 5)]
+    pub paused_secs: u64,
     /// The p50 the level aims at, in milliseconds, in place of its design goal.
     #[arg(long)]
     pub target_ms: Option<f64>,
@@ -479,8 +486,8 @@ impl LevelArgs {
                     .to_owned(),
             );
         }
-        if self.sandbox.is_some() && self.level != Level::Exec {
-            return Err("--sandbox names the guest of --level exec".to_owned());
+        if self.sandbox.is_some() && !matches!(self.level, Level::Exec | Level::Pause) {
+            return Err("--sandbox names the guest of --level exec or --level pause".to_owned());
         }
         if self.from_snapshot.is_some() && !matches!(self.level, Level::Snapshot | Level::Fanout) {
             return Err(

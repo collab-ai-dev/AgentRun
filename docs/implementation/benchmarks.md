@@ -248,6 +248,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Levels `warm`, `snapshot`, `template`, `exec` | A take of stock; a restore of the startup snapshot; a boot; an exec round trip. Targets 1, 50, 500 and 1.5 ms are design goals | KVM, release build | The per-level regression baselines |
 | `snapshot --concurrency` (burst) | A closed-loop burst of restores | KVM, quiet | The refill concurrency 16 (M-44), the ready leaves (M-45), no in-kernel PIT (M-89), the Cloud Hypervisor stock (M-92) |
 | `density` | Host `MemAvailable` given up by each idle sandbox, and what its VMM's leaf is charged where `--cgroup` names the node's group; only 2 vCPU / 2 GiB counts. `--density-start restore` measures restores of the startup snapshot, whose baseline is `density-restore`: a booted guest's judges no restored one | Linux | M-94 |
+| `pause` | One guest paused with its memory, left for `--paused-secs` (5), resumed and asked for a command at once: the pause, the resume (the level's own figure) and the first command, each apart | KVM, release build | Whether a resume grows with the time paused; the other systems' resumes (below) |
 | Exec levels | Exec at root, user, hardened and sandbox levels, in turn | Node | M-15 |
 | Managed creates | Creates through the cell's API, paired with the network or not, refused creates counted | Cell | A toolkit's cost (M-12) |
 | 1,000-restore populations | Restores from an origin on nodes that never held the checkpoint: memory form × distinct or grouped × size × round trip | Two nodes, KVM, an object store and a delay emulator, scratch on host NVMe | The restore concurrency 1,024, the process pool 1,024 / 2,048, the device stock 4,096 (M-77), kept devices (M-102), the hydration cap, the read advice gate 10 (M-53), read-ahead (M-59), playback (M-33), response pieces (M-78), base symlinks (M-88), start-wait reads (M-75), spare egress groups (M-64) |
@@ -320,7 +321,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Bench | Measures | Host | Decided |
 |---|---|---|---|
 | Tools boot | Tools drive formats and transports, rotated | KVM, warm cache | No default changed |
-| KVM guest | Workloads, secondary page tables, restores; PVM against hardware KVM; extra boot arguments | KVM | `i8042.dumbkbd` and the agent's accept (M-96), mitigations |
+| KVM guest (`agentrun-bench-kvm-guest`) | One guest without a node: workloads, secondary page tables, the end of its VMM, restores whole and over a layer in 1 to 4,096 runs, one start's optimization left out at a time (`--without`), and many restores at once (`--together`); PVM against hardware KVM; extra boot arguments. The report names the KVM module | KVM, no other guest | `i8042.dumbkbd` and the agent's accept (M-96), mitigations |
 | Guest transfer | File, port, NIC and vsock paths; CPU a GiB | root on the node | M-11 |
 | Class isolation | A probe's latency beside neighbours by class | root, quiet | `cpu.idle` for best effort |
 | Startup settle, overlay, freeze | A restored guest's first command and agent wait; overlay sync costs | Node | M-60, M-95 |
@@ -328,7 +329,7 @@ source's runs, and AgentRun's own where a row names its commit.
 
 ### Further scenarios
 
-The lifecycle bench has sixteen levels: besides the four above, `managed-cell-warm`, `managed-cell-snapshot` and
+The lifecycle bench has these levels: besides the four above, `pause`, `churn`, `managed-cell-warm`, `managed-cell-snapshot` and
 `managed-cell-template` (the managed creates), `data-plane-exec-rtt`, `sandboxed-exec`, `host-resident-density`, and the rows
 below. Its common defaults: 3 warm-up and 30 measured samples, 2 vCPUs, 2,048 MiB, a 60 s create timeout. The `template` level
 reports which samples a pool served (`hit`, `miss`, `mixed`, `unattributed`, `unread`), and a sample whose source disagrees with
@@ -363,6 +364,30 @@ each VMM's proportional memory, anonymous and file, every second, and resets the
 populations also vary the root (`image`, `remote`) and the loss (0 and 0.1 %) with round trips of 1, 5 and 25 ms; the fetch
 paths bench also runs `promote`, with defaults of a 30 ms first byte, 60 MiB/s, 256 MiB fills and 1, 4, 8, 16 streams.
 
+### Guests of another system
+
+No figure of AgentRun exists for a Windows, macOS or Android guest. Evidence (sandbox-lab): single readings on a shared host: a create from
+a startup checkpoint in 0.15 to 0.43 s (Windows) and 0.08 to 0.16 s (macOS), a resume in 0.61 to 0.68 s and 0.84 to 1.79 s. They are taken with the
+levels above; the defaults of the levels are for a small Linux guest, so a run names the guest's own shape, create timeout and command:
+
+```sh
+agentrun-bench --level pause --template NAME --vcpus 4 --mem-mib 8192 --create-timeout-secs 600 \
+  --exec-argv 'C:\Windows\System32\cmd.exe' /d /c 'exit /b 0' --token-file FILE --exclusive-host --output REPORT
+```
+
+The bounds are design goals, set well above those readings so that a miss is a change in kind and not noise; the first baselines replace them.
+
+| Figure | Level | Windows | macOS | Android |
+|---|---|---|---|---|
+| Cold boot, p95 | `template` | 60 s | 35 s | 25 s |
+| Create from the startup checkpoint, p50 / p99 | `snapshot`, 300 samples, once with the page cache dropped before each | 300 / 600 ms | 200 / 800 ms | 120 / 300 ms |
+| Resume, p95 | `pause`, at 5 s, 60 s and 10 min paused | 1.0 s | 2.0 s | 1.0 s |
+| An exec, p50 | `exec` | 20 ms | 20 ms | 10 ms |
+
+Beside them, for each system: the first command after a create and after a resume; the private memory of ten guests of one checkpoint
+after 1, 10 and 60 minutes; the CPU of an idle guest, with and without a desktop connection; and the streams of the agent against the Linux
+agent's. A report gives each step apart and no total. A build with symbols, which the kill-point tests need, is never compared with a release build.
+
 ## Owed runs
 
 Each is a run the design names as owed; none is a precondition of building AgentRun. A run is filed with its command, the host it
@@ -382,6 +407,7 @@ needs (quiet, lab, cell), what it decides, what must exist first, and its state.
 | Distribution | Codecs, backends, origin delay and the miss window together; flat images at 25 ms round trip and 8 GiB; four consumers of one template; an external origin |
 | Network | A churn of 300 for a host's IPv6 route; flows from a generator; the TAP queue on a quiet host; inline policy costs |
 | Guest path | Exec levels on a quiet host; file transfer; the handshake's breakdown; a PML dirty log |
+| Guests of another system | The first figures of each ([above](#guests-of-another-system)): whether a resume pays for cold memory, and whether it grows with the time paused, which decides a read-ahead of a sandbox's own capture and what a guest's clock is told |
 | Disks | The Cloud Hypervisor random-write gap; trims and the trim budget; cold Cloud Hypervisor density; peers over HTTP/2 against QUIC |
 | AgentRun's own additions | The CRCs of the delta formats on the capture and restore paths ([D-14](../decisions/register.md#deviations-from-sandbox-lab)); the build's optimization level and link-time optimization |
 | Every shared-host figure this design quotes | A quiet-host rerun before it is published as a result |

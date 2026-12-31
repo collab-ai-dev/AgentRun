@@ -26,6 +26,7 @@ use crate::levels::churn;
 use crate::levels::error::{EXIT_USAGE, LevelsError, NodeSnafu, ReadFileSnafu, Result, UsageSnafu};
 use crate::levels::metrics::{self, NamedPhase, PoolServed};
 use crate::levels::node::{Created, Node, build_startup, create_request};
+use crate::levels::pause;
 use crate::levels::report::{
     BurstFigures, CreateCounts, DensityFigures, LevelReport, Population, RateFigures,
 };
@@ -142,6 +143,7 @@ async fn run_level(
             let request = request(args, boot_source(args), "never")?;
             churn::churn(&node, args, request, &mut report).await
         }
+        Level::Pause => pause::pause(&node, args, &mut report).await,
         unported => UsageSnafu {
             message: format!(
                 "not yet ported: --level {}: {}",
@@ -670,25 +672,28 @@ async fn warm(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Result
     Ok(())
 }
 
-/// Execs in one guest: `--sandbox`, else one booted for the level.
-async fn exec(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Result<()> {
-    let (id, created) = match &args.sandbox {
-        Some(id) => (
-            SandboxId::parse(id).map_err(|error| {
+/// The one guest of a level, `--sandbox` or one booted for it, and whether it was booted here.
+pub(crate) async fn one_guest(node: &Node, args: &LevelArgs) -> Result<(SandboxId, bool)> {
+    match &args.sandbox {
+        Some(id) => {
+            let id = SandboxId::parse(id).map_err(|error| {
                 UsageSnafu {
                     message: format!("--sandbox {id}: {error}"),
                 }
                 .build()
-            })?,
-            false,
-        ),
-        None => (
-            node.create(&request(args, boot_source(args), "never")?)
-                .await?
-                .id,
-            true,
-        ),
-    };
+            })?;
+            Ok((id, false))
+        }
+        None => {
+            let request = request(args, boot_source(args), "never")?;
+            Ok((node.create(&request).await?.id, true))
+        }
+    }
+}
+
+/// Execs in one guest: `--sandbox`, else one booted for the level.
+async fn exec(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Result<()> {
+    let (id, created) = one_guest(node, args).await?;
     let mut spans = Vec::new();
     let outcome = async {
         for round in 0..args.warmup + args.samples() {

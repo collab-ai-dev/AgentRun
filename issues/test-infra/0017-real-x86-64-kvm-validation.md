@@ -23,7 +23,7 @@ development Mac.
 | Sentry | The agent's own sentry in a sentry guest: started at boot (or by the first execution with no tenant root), every execution and session in it, listed first by diagnostics, its watchdog paced by a lease's looks, its end ending every process with 137 (issue 0013) | `docs/sentry/integration.md` ("Start", "Diagnostics") |
 | Sentry | The agent's drills of the view of the mounts in a sentry guest: a mount present at the start and one made after it seen in the sentry with their flags, a strict release with a holder answering busy and the mount coming back, the release after the holder ended, and an ended sentry leaving no bind point, bind or control directory (issue 0048) | `docs/sentry/integration.md` ("Mounts", "Tests") |
 | VMM | The Firecracker and Cloud Hypervisor series (AgentRun's patches): never run on x86_64 KVM | `docs/vmm/firecracker.md`, `docs/vmm/cloud-hypervisor.md` |
-| Guests | Windows and macOS guests on Cloud Hypervisor (macOS on Apple hardware); `r4.windows-macos-android` | `docs/guest/windows.md`, `docs/guest/macos.md`, R4 |
+| Guests | Windows and macOS guests on Cloud Hypervisor, both on an x86_64 host with KVM: Evidence (sandbox-lab): macOS boots there on an Intel server CPU, so it needs no Apple hardware; `r4.windows-macos-android` | `docs/guest/windows.md`, `docs/guest/macos.md`, R4 |
 | PVM | `r3.cloud-hypervisor-pvm` and PVM qualification | `docs/vmm/pvm.md` |
 | Mobility | `r3.migration.running` with the rounds' part taken: a restored guest whose template image the target holds decoded, its rounds placed into a part the restore maps (issue 0008) | `docs/lifecycle/migration.md` |
 | Devices | PCI with MSI/MSI-X interrupts (disabled with `pci=nomsi` on the nested host; see issue 0001) | `docs/vmm/host-qualification.md` |
@@ -46,7 +46,7 @@ development Mac.
 - An x86_64 bare-metal Linux host with KVM of the release's host class, the patched switcher
   kernel, and the memory `r1.burst.1000` needs.
 - A PVM-capable host kernel for the PVM scenario.
-- Apple hardware with a Linux host for macOS guests.
+- A Windows and a macOS image for guests on that host.
 
 ## Evidence
 
