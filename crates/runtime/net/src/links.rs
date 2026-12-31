@@ -249,8 +249,8 @@ impl Request for LinkSetup {
     }
 }
 
-/// Gives a link that is down no queue discipline (`RTM_NEWQDISC` of kind `noqueue` at the root).
-/// Asked before the link comes up, so the kernel's default one is never made: a TAP drops a frame
+/// Gives a link no queue discipline (`RTM_NEWQDISC` of kind `noqueue` at the root).
+/// Asked before a TAP comes up, so the kernel's default one is never made: a TAP drops a frame
 /// its ring has no room for and never pushes back, so that one would hold its tables and no frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoQueue {

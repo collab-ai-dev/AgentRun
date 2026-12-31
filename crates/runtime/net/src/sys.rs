@@ -687,6 +687,16 @@ mod linux {
             let fd = open_tun()?;
             tun_attach(&fd, name)?;
             tun_configure(&fd, false)?;
+            // The link has its carrier again once the kernel's link watch came to it, which beside
+            // many new links takes seconds, and passes nothing before. The question about one link
+            // by its name has the kernel come to it first.
+            let attached = rtnl.link_index(name.as_str()).context(RtnlSnafu)?;
+            ensure!(
+                attached == index,
+                ChannelSnafu {
+                    reason: format!("the TAP {name} was replaced while its queue was attached"),
+                }
+            );
             Ok(TapQueue {
                 fd,
                 name: name.clone(),
@@ -870,6 +880,11 @@ mod linux {
             apply_alone(&mut nf, &install, "the hub's tables")?;
             conntrack.iter().try_for_each(write_sysctl)
         })??;
+        // The root end came up while its peer was down, and the kernel keeps its queue shut until
+        // its link watch comes to it: a second or more beside many new links. Both ends are up
+        // now, and a queue discipline set on it opens the queue at once.
+        rtnl.execute(&NoQueue { index: root_index })
+            .context(RtnlSnafu)?;
         add_routes(&mut rtnl, &plan.root_routes())?;
         Ok(hub)
     }
