@@ -1,7 +1,8 @@
 //! Decoded blocks a reader may keep: the key of a block and the interface of a cache of them.
-//! This crate owns no cache; its owner chooses one (a generation's own frames, a process-wide
-//! cache) and readers read through it.
+//! A device's owner chooses its cache (a generation's own frames, a process-wide cache) and readers
+//! read through it. A pass that reads a whole chain once has one of its own, [`PassBlocks`].
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
@@ -87,3 +88,52 @@ impl KeptBlocks {
         &self.cache
     }
 }
+
+/// What [`PassBlocks`] keeps at most.
+const PASS_BYTES: usize = 1 << 20;
+
+/// The blocks that one pass over a whole chain decoded last, 1 MiB at most. A layer's data lies packed
+/// in the order it was written: one block holds parts of runs that lie apart on the disk, and
+/// without this a pass decodes it once for each of them.
+#[derive(Debug, Default)]
+pub struct PassBlocks {
+    last: parking_lot::Mutex<Last>,
+}
+
+#[derive(Debug, Default)]
+struct Last {
+    blocks: VecDeque<(BlockKey, Arc<Decoded>)>,
+    bytes: usize,
+}
+
+impl PassBlocks {
+    /// An empty one, for one pass.
+    pub fn for_a_pass() -> Arc<dyn DecodedBlocks> {
+        Arc::new(PassBlocks::default())
+    }
+}
+
+impl DecodedBlocks for PassBlocks {
+    fn get(&self, key: &BlockKey) -> Option<Arc<Decoded>> {
+        let last = self.last.lock();
+        // The newest first: a pass comes back to a block soon or not at all.
+        let mut blocks = last.blocks.iter().rev();
+        let found = blocks.find(|(known, _)| known.offset == key.offset && known == key);
+        found.map(|(_, block)| Arc::clone(block))
+    }
+
+    fn insert(&self, key: &BlockKey, block: &Arc<Decoded>) {
+        let mut last = self.last.lock();
+        last.bytes = last.bytes.saturating_add(block.len());
+        last.blocks.push_back((*key, Arc::clone(block)));
+        while last.bytes > PASS_BYTES
+            && let Some((_, gone)) = last.blocks.pop_front()
+        {
+            last.bytes = last.bytes.saturating_sub(gone.len());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "decoded.test.rs"]
+mod tests;

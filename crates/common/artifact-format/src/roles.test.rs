@@ -239,3 +239,61 @@ fn a_role_needs_its_filesystem() {
     };
     metadata.check_filesystem(&two_devices).unwrap();
 }
+
+#[test]
+fn an_erofs_image_is_one_a_guest_maps_as_it_is_stored() {
+    let of = |block_size, incompat_features| {
+        FilesystemProfile::Erofs {
+            block_size,
+            inline_data: false,
+            incompat_features,
+            extra_devices: 0,
+        }
+        .validate()
+    };
+    // Its writers note the padding whether they compress or not.
+    for features in [0, 0x1, 0x4, 0xc, 0xd] {
+        of(4096, features).unwrap();
+    }
+    for features in [0x2, 0x10, 0x20, 0x40, 0x80, 0xf] {
+        assert!(of(4096, features).is_err(), "{features:#x}");
+    }
+    for block in [512, 1024, 16_384, 65_536] {
+        assert!(of(block, 0).is_err(), "{block}");
+    }
+    // A guest makes what it wants on its own disk.
+    for block_size in [1024, 4096, 65_536] {
+        FilesystemProfile::Ext4 {
+            block_size,
+            incompat_features: 0,
+            ro_compat_features: 0,
+        }
+        .validate()
+        .unwrap();
+    }
+}
+
+#[test]
+fn an_overlay_boots_a_kernel_and_its_metadata_is_an_image_of_its_own() {
+    let upper = |metadata: &[u8], runtime| {
+        RootRole::OverlayUpper {
+            layers: vec![digest(b"a"), digest(b"b")],
+            metadata: Some(digest(metadata)),
+            direct: Vec::new(),
+            runtime,
+        }
+        .validate()
+    };
+    upper(b"m", None).unwrap();
+    let error = upper(b"b", None).unwrap_err().to_string();
+    assert!(error.contains("one of its layers"), "{error}");
+    let error = upper(b"m", Some(uefi())).unwrap_err().to_string();
+    assert!(error.contains("boots firmware"), "{error}");
+
+    let mut empty = uefi();
+    if let Boot::Uefi { firmware, .. } = &mut empty.boot {
+        firmware.size_bytes = 0;
+    }
+    let error = empty.validate().unwrap_err().to_string();
+    assert!(error.contains("an empty firmware"), "{error}");
+}

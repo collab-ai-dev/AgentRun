@@ -349,16 +349,19 @@ impl<'a> Reader<'a> {
         match self.peek() {
             Some(b'{') => {
                 let mut members = self.object()?;
-                let mut seen: Vec<&'a str> = Vec::new();
+                let mut keys: Vec<&'a str> = Vec::new();
                 while let Some(key) = self.peek_key(&members)? {
-                    if seen.contains(&key) {
-                        return self.fail("a key repeated");
-                    }
-                    seen.push(key);
+                    keys.push(key);
                     self.consume_key(&mut members)?;
                     self.skip_value(depth + 1)?;
                 }
-                self.end_object(members)
+                self.end_object(members)?;
+                // Sorted, since an object may hold as many keys as its document has room for.
+                keys.sort_unstable();
+                if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return self.fail("a key repeated");
+                }
+                Ok(())
             }
             Some(b'[') => {
                 let mut elements = self.array()?;

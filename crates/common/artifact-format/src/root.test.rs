@@ -292,3 +292,49 @@ fn a_root_names_its_base_image_without_a_copy() {
         root.rootfs_base = Some(unnamed);
     });
 }
+
+#[test]
+fn a_bundle_holds_what_the_root_names_and_each_object_once() {
+    let doc = br#"{"major":2}"#;
+    let refused = |bundle: Vec<SizedObject>, carried: &[&[u8]]| {
+        let root = PublicationRoot {
+            bundle,
+            ..root(doc)
+        };
+        let error = root.encode(carried).unwrap_err();
+        assert_eq!(error.refusal(), Refusal::Invalid, "{error}");
+        assert!(error.to_string().contains("a bundle of"), "{error}");
+    };
+    let named = root(doc).bundle[0];
+    refused(vec![named, named], &[doc, doc]);
+    let foreign = SizedObject {
+        name: ObjectName::Content(ObjectDigest::of_bytes(b"foreign")),
+        size: 7,
+    };
+    refused(vec![named, foreign], &[doc, b"foreign"]);
+    // The manifest's blob, at its size and at another.
+    let blob = |size: u64| SizedObject {
+        name: ObjectName::Content(ObjectDigest::of_bytes(b"state")),
+        size,
+    };
+    refused(vec![blob(5)], &[b"state"]);
+    let whole = PublicationRoot {
+        bundle: vec![blob(4096), named],
+        ..root(doc)
+    };
+    let stored = whole.encode(&[&[0; 4096], doc]).unwrap();
+    assert_eq!(PublicationRoot::decode(&stored).unwrap().root(), &whole);
+}
+
+#[test]
+fn an_object_has_a_largest_size() {
+    let doc = br#"{"major":2}"#;
+    let sized = |size: u64| {
+        let mut root = root(doc);
+        root.memory_chain.as_mut().unwrap().objects[0].size = size;
+        root.encode(&[doc])
+    };
+    sized(crate::MAX_OBJECT_BYTES).unwrap();
+    let error = sized(crate::MAX_OBJECT_BYTES + 1).unwrap_err();
+    assert_eq!(error.refusal(), Refusal::Size, "{error}");
+}

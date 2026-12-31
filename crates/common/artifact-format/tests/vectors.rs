@@ -283,6 +283,7 @@ fn roots() {
     for stem in [
         "root.valid",
         "root.invalid-bundle",
+        "root.invalid-bundled",
         "root.invalid-version",
         "root.invalid-copies",
         "root.valid-image-reads",

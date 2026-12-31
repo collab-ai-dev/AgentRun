@@ -89,3 +89,20 @@ fn a_bitmap_contains_another_page_by_page_and_not_by_count() {
         "of another image"
     );
 }
+
+#[test]
+fn words_make_the_bitmap_that_its_bits_make() {
+    let mut bits = GenerationBitmap::new(1_100);
+    for page in (0..1_100).filter(|page| page % 7 == 0 || page % 64 == 63) {
+        bits.set(page);
+    }
+    let words = |bitmap: &GenerationBitmap| (0..18).map(|w| bitmap.word(w)).collect::<Vec<_>>();
+    assert_eq!(GenerationBitmap::from_words(1_100, words(&bits)), bits);
+    // Too few words are zeros, bits past the end and words past it are none.
+    let short = GenerationBitmap::from_words(130, [u64::MAX]);
+    assert_eq!(short.count_ones(), 64);
+    let long = GenerationBitmap::from_words(130, [u64::MAX; 9]);
+    assert_eq!(long, GenerationBitmap::every_page(130));
+    assert_eq!((long.word(2), long.word(3)), (3, 0));
+    assert_eq!(long.rank(130), 130);
+}

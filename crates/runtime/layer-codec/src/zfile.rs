@@ -222,6 +222,14 @@ impl JumpTable {
         }
     }
 
+    fn heap_bytes(&self) -> usize {
+        let deltas = match &self.deltas {
+            Deltas::U16(d) => std::mem::size_of_val(d.as_slice()),
+            Deltas::U32(d) => std::mem::size_of_val(d.as_slice()),
+        };
+        deltas + std::mem::size_of_val(self.bases.as_slice())
+    }
+
     fn offset(&self, block: u64) -> u64 {
         if block >= self.len() {
             return self.end;
@@ -537,6 +545,11 @@ impl ZFile {
     /// The number of blocks.
     pub fn blocks(&self) -> u64 {
         self.record.index_entries
+    }
+
+    /// The bytes that its jump table takes.
+    pub fn index_bytes(&self) -> usize {
+        self.jump.heap_bytes()
     }
 
     /// The decoded length.
@@ -1062,18 +1075,21 @@ impl ZFile {
         first: u64,
         last: u64,
     ) -> Result<Vec<Decoded>> {
-        let mut out = Vec::with_capacity((last + 1 - first) as usize);
-        for block in first..=last {
-            let Some((offset, len)) = self.frame_extent(block) else {
-                return refuse("a ZFile", Refusal::Range, format!("no block {block}"));
-            };
-            let at = offset.checked_sub(from).map(|a| a as usize);
-            let Some(frame) = at.and_then(|at| frames.get(at..at + len as usize)) else {
-                return refuse("a ZFile", Refusal::Range, "a frame outside its run");
-            };
-            out.push(self.decode_block(block, frame)?);
-        }
-        Ok(out)
+        (first..=last)
+            .map(|block| self.decode_in_run(frames, from, block))
+            .collect()
+    }
+
+    /// Decodes block `block` from its frame in `frames`, which start at `from`.
+    pub fn decode_in_run(&self, frames: &[u8], from: u64, block: u64) -> Result<Decoded> {
+        let Some((offset, len)) = self.frame_extent(block) else {
+            return refuse("a ZFile", Refusal::Range, format!("no block {block}"));
+        };
+        let at = offset.checked_sub(from).map(|a| a as usize);
+        let Some(frame) = at.and_then(|at| frames.get(at..at + len as usize)) else {
+            return refuse("a ZFile", Refusal::Range, "a frame outside its run");
+        };
+        self.decode_block(block, frame)
     }
 
     fn check_range(&self, offset: u64, len: usize) -> Result<()> {

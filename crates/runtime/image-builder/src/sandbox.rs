@@ -189,14 +189,15 @@ impl Stream<'_> {
         Ok(())
     }
 
-    /// Writes the PAX record of an entry's nanoseconds and attributes, where it has any.
+    /// Writes the PAX record of what an entry's header cannot say, where there is any: a time with
+    /// nanoseconds or before 1970, and its attributes.
     fn pax(&mut self, attrs: &Attrs) -> Result<()> {
         let mut records = Vec::new();
-        if attrs.mtime_nsec != 0 {
+        if attrs.mtime_nsec != 0 || attrs.mtime < 0 {
             put_record(
                 &mut records,
                 b"mtime",
-                format!("{}.{:09}", attrs.mtime, attrs.mtime_nsec).as_bytes(),
+                pax_time(attrs.mtime, attrs.mtime_nsec).as_bytes(),
             );
         }
         for (name, value) in &attrs.xattrs {
@@ -299,6 +300,16 @@ impl Stream<'_> {
             )
             .context(TarSnafu)
     }
+}
+
+/// The time `nsec` nanoseconds after the second `sec`, as a PAX record has it: one signed decimal
+/// number. An inode's nanoseconds count forward also before 1970, a decimal's digits do not.
+fn pax_time(sec: i64, nsec: u32) -> String {
+    const SECOND: u128 = 1_000_000_000;
+    let total = i128::from(sec) * SECOND as i128 + i128::from(nsec);
+    let sign = if total < 0 { "-" } else { "" };
+    let total = total.unsigned_abs();
+    format!("{sign}{}.{:09}", total / SECOND, total % SECOND)
 }
 
 /// The path of `name` in the directory at `parent`; refused past what the kernel takes, which

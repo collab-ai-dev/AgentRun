@@ -40,6 +40,13 @@ pub enum FilesystemProfile {
     },
 }
 
+/// The block size of an EROFS image that a guest maps.
+const EROFS_BLOCK_BYTES: u32 = 4096;
+/// The incompatible features of an EROFS image of plain file data: the zero padding that its
+/// writers note whether they compress or not, files of chunks, and a device table. Every other one
+/// tells of data that the host does not decode and a direct map would show as it is stored.
+const EROFS_PLAIN: u32 = 0x1 | 0x4 | 0x8;
+
 impl FilesystemProfile {
     /// The profile's `kind`.
     pub const fn kind(&self) -> &'static str {
@@ -53,12 +60,31 @@ impl FilesystemProfile {
     /// Checks the profile's own fields.
     pub fn validate(&self) -> Result<()> {
         match *self {
-            FilesystemProfile::Ext4 { block_size, .. }
-            | FilesystemProfile::Erofs { block_size, .. } => {
+            // A guest may have made another filesystem on its disk than the one it got.
+            FilesystemProfile::Ext4 { block_size, .. } => {
                 if !is_power_of_two_in(u64::from(block_size), 512, 65_536) {
                     return invalid(
                         "a filesystem profile",
                         "a block size that is not a power of two from 512 to 65,536",
+                    );
+                }
+            }
+            // An image is mapped straight from its device, page by page.
+            FilesystemProfile::Erofs {
+                block_size,
+                incompat_features,
+                ..
+            } => {
+                if block_size != EROFS_BLOCK_BYTES {
+                    return invalid(
+                        "a filesystem profile",
+                        "EROFS blocks other than 4,096 bytes",
+                    );
+                }
+                if incompat_features & !EROFS_PLAIN != 0 {
+                    return invalid(
+                        "a filesystem profile",
+                        "an EROFS image of compressed data, or with features no reader reads",
                     );
                 }
             }
@@ -390,9 +416,17 @@ impl Runtime {
                 ),
             );
         }
-        let Boot::Uefi { disk, vm_shape, .. } = &self.boot else {
+        let Boot::Uefi {
+            firmware,
+            disk,
+            vm_shape,
+        } = &self.boot
+        else {
             return Ok(());
         };
+        if firmware.size_bytes == 0 {
+            return invalid("a UEFI boot", "an empty firmware");
+        }
         if disk.logical_sector_bytes != disk.physical_sector_bytes
             || !matches!(disk.logical_sector_bytes, 512 | 4_096)
         {
@@ -531,9 +565,21 @@ impl RootRole {
                         "an image of metadata must be named exactly when two or more layers are",
                     );
                 }
+                if metadata.is_some_and(|metadata| layers.contains(&metadata)) {
+                    return invalid(
+                        "an overlay upper root",
+                        "an image of metadata that is one of its layers",
+                    );
+                }
                 check_direct(direct)?;
                 if let Some(runtime) = runtime {
                     runtime.validate()?;
+                    if !matches!(runtime.boot, Boot::LinuxKernel) {
+                        return invalid(
+                            "an overlay upper root",
+                            "a runtime that boots firmware, which mounts no overlay",
+                        );
+                    }
                 }
             }
             RootRole::OverlayMetadata { layers } => check_layers(layers, 2)?,

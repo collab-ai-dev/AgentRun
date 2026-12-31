@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use std::cell::{Cell, RefCell};
 
-use agentrun_artifact_format::Extent;
+use agentrun_artifact_format::{DiskLayer, Extent};
 
 use super::{ChainReader, OpenLayer, merged, overlay};
+use crate::error::Refusal;
 use crate::lsmt::{LayerEncoder, SegmentMapping};
 use crate::source::{ByteSource, SliceError};
 use crate::zfile::{ReadScratch, ZFileEncoder};
@@ -712,4 +713,94 @@ fn lacking_now_makes_no_look_that_may_wait_and_takes_what_it_cannot_tell_as_lack
     // The look that may wait finds the untold span held.
     assert!(chain.lacking(untold.0, untold.1).is_empty());
     assert!(source.waits.get() > 0);
+}
+
+/// What a document says of the layer file `raw`, stored as `object`.
+fn described(raw: &[u8], object: &[u8]) -> DiskLayer {
+    let open = OpenLayer::open(raw.to_vec()).unwrap();
+    DiskLayer {
+        media_type: "application/octet-stream".to_owned(),
+        name: name(1),
+        encoded_size: object.len() as u64,
+        payload: Extent {
+            offset: 0,
+            length: object.len() as u64,
+        },
+        layer_size: raw.len() as u64,
+        index: open.lsmt().index(),
+        index_entries: open.lsmt().index_entries(),
+    }
+}
+
+#[test]
+fn a_layer_is_what_its_document_says_before_its_index_is_read() {
+    let raw = layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 4096)]);
+    for object in [raw.clone(), zfile(&raw, 16_384)] {
+        let good = described(&raw, &object);
+        OpenLayer::open_described(object.clone(), &good, DISK).unwrap();
+
+        let asked = RefCell::new(Vec::new());
+        let refused = |described: &DiskLayer, disk: u64| {
+            asked.borrow_mut().clear();
+            let source = Asked {
+                bytes: &object,
+                asked: &asked,
+            };
+            let error = OpenLayer::open_described(source, described, disk).unwrap_err();
+            error.refusal().unwrap()
+        };
+        let index = Extent {
+            length: good.index.length + 16,
+            ..good.index
+        };
+        let longer = DiskLayer {
+            index,
+            index_entries: good.index_entries + 1,
+            ..good.clone()
+        };
+        assert_eq!(refused(&longer, DISK), Refusal::Index);
+        if object == raw {
+            let index = good.index.offset..good.index.offset + good.index.length;
+            let read = |range: &Range<u64>| range.start < index.end && index.start < range.end;
+            assert!(!asked.borrow().iter().any(read), "{:?}", asked.borrow());
+        }
+        let shorter = DiskLayer {
+            layer_size: good.layer_size - 512,
+            ..good.clone()
+        };
+        assert_eq!(refused(&shorter, DISK), Refusal::Layout);
+        let another = DiskLayer {
+            encoded_size: good.encoded_size + 1,
+            ..good.clone()
+        };
+        assert_eq!(refused(&another, DISK), Refusal::Layout);
+        assert!(asked.borrow().is_empty());
+        // A layer of a smaller disk leaves the chain's end to what lies beneath it.
+        assert_eq!(refused(&good, DISK * 2), Refusal::VirtualSize);
+        assert_eq!(refused(&good, DISK / 2), Refusal::VirtualSize);
+    }
+    let small = OpenLayer::open(raw).unwrap();
+    let error = ChainReader::from_layers(DISK * 2, vec![small]).unwrap_err();
+    assert_eq!(error.refusal(), Some(Refusal::VirtualSize));
+}
+
+/// Bytes that note what is read of them.
+#[derive(Debug)]
+struct Asked<'a> {
+    bytes: &'a [u8],
+    asked: &'a RefCell<Vec<Range<u64>>>,
+}
+
+impl ByteSource for Asked<'_> {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        let end = offset + buf.len() as u64;
+        self.asked.borrow_mut().push(offset..end);
+        self.bytes.read_exact_at(offset, buf)
+    }
 }

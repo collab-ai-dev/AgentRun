@@ -5,7 +5,7 @@ use std::fmt;
 use agentrun_identity::{AssignedName, ObjectDigest, TenantId, Uuid};
 use snafu::ResultExt;
 
-use crate::error::{IdentitySnafu, Result, invalid};
+use crate::error::{IdentitySnafu, Result, check_limit, invalid};
 use crate::json::{Reader, Writer};
 
 /// The longest media type, producer or other short text a document holds.
@@ -230,7 +230,16 @@ pub struct SizedObject {
     pub size: u64,
 }
 
+/// The largest object a document names: 4 TiB, above a guest's memory and a disk's layer. What a
+/// reader keeps for an object grows with its size, so a size that is a mistake is refused here.
+pub const MAX_OBJECT_BYTES: u64 = 4 << 40;
+
 impl SizedObject {
+    /// Checks the object's size.
+    pub(crate) fn validate(&self) -> Result<()> {
+        check_limit("an object", self.size, MAX_OBJECT_BYTES)
+    }
+
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self> {
         let mut m = r.object()?;
         r.key(&mut m, "digest")?;
@@ -280,7 +289,8 @@ impl ChainObject {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        check_text("media type", &self.media_type, MAX_SHORT_TEXT)
+        check_text("media type", &self.media_type, MAX_SHORT_TEXT)?;
+        check_limit("an object", self.size, MAX_OBJECT_BYTES)
     }
 
     pub(crate) fn write(&self, w: &mut Writer) {

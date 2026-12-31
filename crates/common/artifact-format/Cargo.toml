@@ -15,6 +15,7 @@ test-support = []
 agentrun-identity.workspace = true
 agentrun-error.workspace = true
 base64.workspace = true
+serde.workspace = true
 # A manifest a JSON body carries is rebuilt into its one encoding.
 serde_json.workspace = true
 crc-fast.workspace = true
@@ -25,6 +26,8 @@ snafu.workspace = true
 [dev-dependencies]
 # Another implementation of the checksum, to compare with.
 crc32c.workspace = true
+# Damaged documents and bitmaps.
+proptest.workspace = true
 
 [lints]
 workspace = true

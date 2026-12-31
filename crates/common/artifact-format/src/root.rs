@@ -1,5 +1,6 @@
 //! The publication root: the one object that names a publication's objects, stored last.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use agentrun_identity::{ArtifactId, ChainIdentity, ContentDigest, CopyId, ObjectDigest, Uuid};
@@ -490,6 +491,49 @@ impl PublicationRoot {
                 reason: format!("no copy of {missing}"),
             }
             .fail();
+        }
+        self.validate_sizes()
+    }
+
+    /// Checks the sizes the root states, and that the bundle holds nothing but objects the root
+    /// or its manifest names, each once and at the size stated there: a reader takes what a root
+    /// carries as the bytes of that name.
+    fn validate_sizes(&self) -> Result<()> {
+        let chains = [&self.memory_chain, &self.rootfs_chain];
+        let mut stated: BTreeMap<ObjectName, Option<u64>> = BTreeMap::new();
+        for chain in chains.into_iter().flatten() {
+            let document = ObjectDigest::from_bytes(*chain.document.as_bytes());
+            stated.insert(ObjectName::Content(document), None);
+            stated.extend((chain.objects.iter()).map(|object| (object.name, Some(object.size))));
+        }
+        stated.extend((self.tools.iter()).map(|tools| (tools.name, Some(tools.size))));
+        for blob in &self.manifest.document().blobs {
+            stated.insert(ObjectName::Content(blob.digest), Some(blob.size));
+        }
+        for object in chains
+            .into_iter()
+            .flatten()
+            .flat_map(|chain| &chain.objects)
+        {
+            object.validate()?;
+        }
+        for object in (self.tools.iter()).chain(&self.image_reads) {
+            object.validate()?;
+        }
+        for object in &self.bundle {
+            // Taken out: a name twice finds nothing the second time.
+            match stated.remove(&object.name) {
+                Some(size) if size.is_none_or(|size| size == object.size) => {}
+                _ => {
+                    return invalid(
+                        "a publication root",
+                        format!(
+                            "a bundle of {}, twice, at another size or named by nothing else",
+                            object.name
+                        ),
+                    );
+                }
+            }
         }
         Ok(())
     }

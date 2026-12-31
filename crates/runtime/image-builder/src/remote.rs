@@ -19,8 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_artifact_format::{
-    ArtifactKind, Blob, BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, Extent,
-    FilesystemProfile, Frozen, MAX_INLINE_BOOTSTRAP_BYTES, Manifest, ObjectName, RootRole, crc32c,
+    ArtifactKind, Blob, BootstrapExtent, CHAIN_MAJOR, Compression, DiskChainDocument, DiskLayer,
+    Extent, FilesystemProfile, Frozen, MAX_INLINE_BOOTSTRAP_BYTES, Manifest, ObjectName, RootRole,
+    crc32c, is_zero,
 };
 use agentrun_identity::{ArtifactId, ObjectDigest};
 use agentrun_layer_codec::{
@@ -76,25 +77,14 @@ impl ObjectCompression {
             }
             Ok(())
         };
-        match text {
-            "lz4" => {
-                check_block()?;
-                Ok(ObjectCompression::Lz4 { block_kib })
-            }
-            "none" => Ok(ObjectCompression::None),
-            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
-                Some(Ok(level)) if (1..=22).contains(&level) => {
-                    check_block()?;
-                    Ok(ObjectCompression::Zstd { level, block_kib })
-                }
-                Some(_) => bad_input(format!(
-                    "object compression `{other}`: a zstd level from 1 to 22"
-                )),
-                None => bad_input(format!(
-                    "object compression `{other}`: `lz4`, `zstd:N` or `none`"
-                )),
-            },
-        }
+        let compression = match Compression::parse(text) {
+            Ok(Compression::None) => return Ok(ObjectCompression::None),
+            Ok(Compression::Lz4) => ObjectCompression::Lz4 { block_kib },
+            Ok(Compression::Zstd(level)) => ObjectCompression::Zstd { level, block_kib },
+            Err(error) => return bad_input(error.to_string()),
+        };
+        check_block()?;
+        Ok(compression)
     }
 }
 
@@ -507,19 +497,12 @@ fn scan_image<W: Write>(
             })?;
             let mut block = 0usize;
             while block < n {
-                if piece[block..block + LOGICAL_BLOCK as usize]
-                    .iter()
-                    .all(|&b| b == 0)
-                {
+                if is_zero(&piece[block..block + LOGICAL_BLOCK as usize]) {
                     block += LOGICAL_BLOCK as usize;
                     continue;
                 }
                 let first = block;
-                while block < n
-                    && !piece[block..block + LOGICAL_BLOCK as usize]
-                        .iter()
-                        .all(|&b| b == 0)
-                {
+                while block < n && !is_zero(&piece[block..block + LOGICAL_BLOCK as usize]) {
                     block += LOGICAL_BLOCK as usize;
                 }
                 let offset = at + first as u64;

@@ -119,3 +119,43 @@ fn layers_beyond_the_qualified_depth_are_refused() {
     doc.lowers.push(doc.lowers[0].clone());
     assert!(doc.freeze().is_err());
 }
+
+#[test]
+fn a_layer_or_a_bootstrap_that_no_node_can_read_is_refused() {
+    type Change = fn(&mut DiskChainDocument);
+    let cases: [(&str, Change); 8] = [
+        ("shorter than its header and trailer", |d| {
+            d.lowers[0].layer_size = 8191;
+            d.lowers[0].index.offset = 4096;
+        }),
+        ("an empty payload", |d| d.lowers[0].payload.length = 0),
+        ("a payload past the object's end", |d| {
+            d.lowers[0].encoded_size = 0;
+        }),
+        ("printable ASCII", |d| {
+            d.lowers[0].media_type = "application/octet\nstream".into();
+        }),
+        ("none of its layers", |d| {
+            d.bootstrap[0].object = ObjectName::Content(ObjectDigest::of_bytes(b"elsewhere"));
+        }),
+        ("empty or past its object", |d| {
+            d.bootstrap[0].extent.length = 0;
+            d.bootstrap[0].bytes = None;
+        }),
+        ("empty or past its object", |d| {
+            d.bootstrap[0].extent.offset = d.lowers[0].encoded_size - 3;
+            d.bootstrap[0].extent.length = 4;
+        }),
+        ("empty or past its object", |d| {
+            d.bootstrap[0].extent.offset = u64::MAX;
+        }),
+    ];
+    document().freeze().unwrap();
+    for (reason, change) in cases {
+        let mut changed = document();
+        change(&mut changed);
+        let error = changed.freeze().unwrap_err();
+        assert_eq!(error.refusal(), Refusal::Invalid, "{reason}");
+        assert!(error.to_string().contains(reason), "{error}, not {reason}");
+    }
+}
