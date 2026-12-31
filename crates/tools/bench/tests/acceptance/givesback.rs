@@ -5,10 +5,10 @@
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::{Client, SandboxId};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::ensure;
-use crate::further::{pause_resume, sh, vmm_of};
+use crate::further::{pause_resume, scratch_mount_declaration, sh, vmm_of};
 use crate::node::{Node, TEMPLATE};
 use crate::runner::{Outcome, Scenario};
 use crate::steps::{Ctx, id_of, model, state};
@@ -104,6 +104,7 @@ async fn create(
     vcpus: u32,
     mem_mib: u64,
     grows_to: Option<u64>,
+    mounts: Value,
 ) -> Result<SandboxId, String> {
     let mut source = json!({
         "kind": "boot", "template": TEMPLATE, "vcpus": vcpus, "mem_mib": mem_mib,
@@ -112,7 +113,9 @@ async fn create(
         source["mem_resize"] = json!({"mode": "grow", "max_mib": max_mib});
     }
     let created = client
-        .create_sandbox(&model(json!({"source": source, "class": class}))?)
+        .create_sandbox(&model(
+            json!({"source": source, "class": class, "mounts": mounts}),
+        )?)
         .await
         .ctx("create a guest")?;
     ensure!(
@@ -218,7 +221,7 @@ fn gives_back() -> Outcome {
         std::fs::read_to_string(path).map_or_else(|e| e.to_string(), |t| t.trim().to_owned())
     };
     node.block_on(async {
-        let id = create(&client, "latency_sensitive", 2, 2_048, None).await?;
+        let id = create(&client, "latency_sensitive", 2, 2_048, None, json!([])).await?;
         secs(15).await;
         // Without `always` the run says little about huge pages, and below 1,048,576 mappings the
         // guest reports coarser blocks and the pieces fail.
@@ -300,7 +303,7 @@ pub(crate) async fn reclaims(client: &Client, id: &SandboxId) -> Result<bool, St
 /// Writes 32 MiB of file pages, twice what a reclaim starts at, and waits for the guest's reclaim
 /// to run: its pacer looks every 30 s.
 pub(crate) async fn starts_reclaim(client: &Client, id: &SandboxId, what: &str) -> Outcome {
-    write_file(client, id, "grown", 32).await?;
+    write_file(client, id, "/var/tmp/grown", 32).await?;
     let since = Instant::now();
     while !reclaims(client, id).await? {
         ensure!(
@@ -313,10 +316,13 @@ pub(crate) async fn starts_reclaim(client: &Client, id: &SandboxId, what: &str) 
     Ok(())
 }
 
-/// Writes a file of `mib` MiB on the root disk, on the disk when it answers.
-async fn write_file(client: &Client, id: &SandboxId, name: &str, mib: u64) -> Outcome {
+/// Where a guest has room for files that a template's own root may not hold: its scratch disk.
+const LARGE: &str = "/scratch";
+
+/// Writes a file of `mib` MiB at `path`, on the disk when it answers.
+async fn write_file(client: &Client, id: &SandboxId, path: &str, mib: u64) -> Outcome {
     let script = format!(
-        "mkdir -p /var/tmp && head -c {} /dev/urandom > /var/tmp/{name} && sync",
+        "exec 2>&1; mkdir -p /var/tmp && head -c {} /dev/urandom > {path} && sync",
         mib * MIB
     );
     run(client, id, &script).await.map(drop)
@@ -328,11 +334,12 @@ fn reclaims_files() -> Outcome {
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
     node.block_on(async {
-        let fixed = create(&client, "best_effort", 1, 1_024, None).await?;
-        let grows = create(&client, "best_effort", 1, 1_024, Some(1_280)).await?;
+        let disk = || json!([scratch_mount_declaration()]);
+        let fixed = create(&client, "best_effort", 1, 1_024, None, disk()).await?;
+        let grows = create(&client, "best_effort", 1, 1_024, Some(1_280), disk()).await?;
         let half_gone = async |id: &SandboxId, name: &str, within: u64, what: &str| {
             let before = file_pages(&client, id).await?;
-            write_file(&client, id, name, FILE_MIB).await?;
+            write_file(&client, id, &format!("{LARGE}/{name}"), FILE_MIB).await?;
             let wanted = before + FILE_MIB * MIB / 2;
             until_file_pages(&client, id, wanted, Duration::from_secs(within), what).await
         };
@@ -358,7 +365,7 @@ fn reclaims_files() -> Outcome {
             secs(45).await;
         }
         eprintln!("the pacer stopped the reclaim within {:?}", since.elapsed());
-        run(&client, &fixed, "rm -f /var/tmp/cold").await?;
+        run(&client, &fixed, &format!("rm -f {LARGE}/cold")).await?;
         half_gone(&fixed, "again", 180, "after the pacer's stop").await?;
         client
             .delete_sandbox(&fixed)
@@ -373,7 +380,8 @@ fn reclaim_restarts() -> Outcome {
     let node = Node::standalone("node-a")?;
     let client = node.client()?;
     node.block_on(async {
-        let id = create(&client, "best_effort", 1, 2_048, None).await?;
+        let disk = json!([scratch_mount_declaration()]);
+        let id = create(&client, "best_effort", 1, 2_048, None, disk).await?;
         let mut left = 0;
         for attempt in 1..=3 {
             // The pacer has seen the module run once.
@@ -383,8 +391,8 @@ fn reclaim_restarts() -> Outcome {
                 &client,
                 &id,
                 &format!(
-                    "mkdir -p /var/tmp; count={MODULE}/bytes_reclaimed_regions; before=$(cat $count); \
-                     head -c {} /dev/urandom > /var/tmp/pass{attempt}; i=0; \
+                    "count={MODULE}/bytes_reclaimed_regions; before=$(cat $count); \
+                     head -c {} /dev/urandom > {LARGE}/pass{attempt} || exit 1; i=0; \
                      while [ $i -lt 900 ]; do \
                        if [ \"$(cat $count)\" != \"$before\" ]; then echo N > {MODULE}/enabled; echo caught; exit 0; fi; \
                        sleep 0.1; i=$((i + 1)); \
@@ -399,13 +407,13 @@ fn reclaim_restarts() -> Outcome {
                 break;
             }
             ensure!(attempt < 3, "the pass could not be caught");
-            let again = format!("echo Y > {MODULE}/enabled; rm -f /var/tmp/pass{attempt}");
+            let again = format!("echo Y > {MODULE}/enabled; rm -f {LARGE}/pass{attempt}");
             run(&client, &id, &again).await?;
         }
         // The pacer's next look finds the module stopped, and what comes above its floor starts a
         // reclaim.
         secs(35).await;
-        write_file(&client, &id, "more", 64).await?;
+        write_file(&client, &id, &format!("{LARGE}/more"), 64).await?;
         let since = Instant::now();
         while !reclaims(&client, &id).await? {
             ensure!(

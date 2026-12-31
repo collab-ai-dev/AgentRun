@@ -429,7 +429,7 @@ mod linux {
         )?;
         let (release, ended) = sync_channel::<OwnedFd>(1);
         std::thread::Builder::new()
-            .name("agentrun-agent-release".to_string())
+            .name("agentrun-free".to_string())
             .stack_size(64 * 1024)
             .spawn(move || {
                 while let Ok(process) = ended.recv() {
@@ -438,7 +438,7 @@ mod linux {
             })?;
         let (looked, first) = sync_channel(1);
         let thread = std::thread::Builder::new()
-            .name("agentrun-agent-guard".to_string())
+            .name("agentrun-guard".to_string())
             .stack_size(256 * 1024)
             .spawn(move || {
                 let tid = rustix::thread::gettid();

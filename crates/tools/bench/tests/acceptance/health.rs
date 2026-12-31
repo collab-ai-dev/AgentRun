@@ -484,12 +484,11 @@ fn early_kill_of_dd(usage: &Value) -> bool {
 /// sample proves reached the guest.
 async fn guard(node: &Node, client: &Client, faults: &mut Vec<String>) -> Outcome {
     let id = boot_diagnosed(client).await?;
-    // The guard is the agent's thread `agentrun-agent-guard`, its name cut to 15 bytes; the
-    // agent's main thread runs at the agent's own priority.
+    // The agent's main thread runs at the agent's own priority.
     let (_, nice) = sh(
         client,
         &id,
-        "for t in /proc/1/task/*; do case \"$(cat \"$t/comm\" 2>/dev/null)\" in agentrun-agent-*) cut -d' ' -f19 \"$t/stat\"; exit 0;; esac; done; echo absent",
+        "for t in /proc/1/task/*; do case \"$(cat \"$t/comm\" 2>/dev/null)\" in agentrun-guard) cut -d' ' -f19 \"$t/stat\"; exit 0;; esac; done; echo absent",
     )
     .await?;
     if nice.trim() != "-20" {

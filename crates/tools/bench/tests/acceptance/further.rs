@@ -358,7 +358,8 @@ fn published_restore() -> Outcome {
 // ----------------------------------------------------------------------------------------------
 // further.08-scratch-disks
 
-fn scratch_mount_declaration() -> Value {
+/// A scratch disk of 1 GiB at `/scratch`.
+pub(crate) fn scratch_mount_declaration() -> Value {
     json!({
         "name": "scratch",
         "guest_path": "/scratch",
