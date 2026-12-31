@@ -65,6 +65,12 @@ const FEATURES: &[&str] = &[
     "local_cow_settle_bound",
     // A drive may offer its guest no flush (`no_guest_flush`).
     "no_guest_flush",
+    // A virtio queue enabled before `FEATURES_OK` is enabled.
+    "virtio_early_queue_enable",
+    // The vsock device's configuration is read at any width.
+    "vsock_config_any_width",
+    // A vsock receive buffer may be a chain of descriptors.
+    "vsock_rx_chained_buffers",
 ];
 
 /// The feature strings of the carried changes.

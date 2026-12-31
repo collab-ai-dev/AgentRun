@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 31 Dec 2026 12:30:00 +0800
+Subject: [PATCH] virtio-devices: input: name the finger, take only a free path
+
+A tablet reported BTN_TOUCH and no tool, and macOS moved its pointer only
+once something had been touched before. Report BTN_TOOL_FINGER as well, so
+that a touch, a move and a lift are the ones of a finger.
+
+The device looked at its socket's path before it bound it, and removed a
+socket that was there. The look is an lstat, which the seccomp filter of
+the VMM thread does not allow in a static build on x86_64, and the removal
+needs a right on the directory that nothing else needs. Whoever starts the
+VMM gives it a directory of its own, so bind and let the bind refuse a path
+that is taken.
+---
+ virtio-devices/src/input.rs       | 44 +++++++++++++++----------------
+ virtio-devices/src/input/tests.rs | 39 +++++++++++++++------------
+ vmm/src/vm_config/input.rs        |  3 +--
+ 3 files changed, 45 insertions(+), 41 deletions(-)
+
+diff --git a/virtio-devices/src/input.rs b/virtio-devices/src/input.rs
+index 1235f74..b9f355c 100644
+--- a/virtio-devices/src/input.rs
++++ b/virtio-devices/src/input.rs
+@@ -5,19 +5,21 @@
+ 
+ //! A virtio-input pointer: a tablet or a mouse fed from a host socket.
+ //!
+-//! The device binds a datagram Unix socket at the configured path (a stale
+-//! socket left there is removed first). The host sends it whole 8-byte
+-//! `virtio_input_event`s (le16 type, le16 code, le32 value), one or more a
+-//! datagram; a datagram that is not a non-empty multiple of 8 bytes, or that
+-//! is longer than 512 events, is dropped whole. Each event fills one buffer
++//! The device binds a datagram Unix socket at the configured path, where
++//! nothing may be yet: whoever starts the VMM gives it a directory of its
++//! own. The host sends it whole 8-byte `virtio_input_event`s (le16 type,
++//! le16 code, le32 value), one or more a datagram; a datagram that is not a
++//! non-empty multiple of 8 bytes, or that is longer than 512 events, is
++//! dropped whole. Each event fills one buffer
+ //! of the guest's event queue. While the guest has no free buffer the device
+ //! stops reading the socket, so further datagrams wait there and a sender
+ //! that does not wait finds the socket full. The status queue is drained.
+ //!
+ //! A tablet reports absolute axes (`ABS_X`, `ABS_Y`, each 0 to 32767), the
+-//! left, right and middle buttons and `BTN_TOUCH`, which macOS needs to place
+-//! its pointer; a mouse relative moves (`REL_X`, `REL_Y`), the same buttons
+-//! and a wheel (`REL_WHEEL`). The configuration space answers the selects
++//! left, right and middle buttons and a finger (`BTN_TOOL_FINGER` with
++//! `BTN_TOUCH`), without which macOS does not move its pointer; a mouse
++//! relative moves (`REL_X`, `REL_Y`), the same buttons and a wheel
++//! (`REL_WHEEL`). The configuration space answers the selects
+ //! `ID_NAME`, `ID_SERIAL` (the device's ID), `ID_DEVIDS`, `PROP_BITS` (none),
+ //! `EV_BITS` and `ABS_INFO`.
+ //!
+@@ -26,10 +28,8 @@
+ //! the path its restored configuration names. Events in flight are not kept.
+ 
+ use std::collections::VecDeque;
+-use std::fs;
+ use std::io::{self, ErrorKind};
+ use std::os::fd::AsRawFd;
+-use std::os::unix::fs::FileTypeExt;
+ use std::os::unix::net::UnixDatagram;
+ use std::path::{Path, PathBuf};
+ use std::result;
+@@ -94,6 +94,7 @@
+ const BTN_LEFT: u16 = 0x110;
+ const BTN_RIGHT: u16 = 0x111;
+ const BTN_MIDDLE: u16 = 0x112;
++const BTN_TOOL_FINGER: u16 = 0x145;
+ const BTN_TOUCH: u16 = 0x14a;
+ const REL_X: u16 = 0x00;
+ const REL_Y: u16 = 0x01;
+@@ -106,8 +107,6 @@
+ pub enum Error {
+     #[error("Cannot bind the input socket {0:?}")]
+     Bind(PathBuf, #[source] io::Error),
+-    #[error("{0:?} exists and is not a socket")]
+-    NotASocket(PathBuf),
+     #[error("Cannot read the input socket")]
+     Receive(#[source] io::Error),
+     #[error("Failed adding used index")]
+@@ -143,7 +142,13 @@ fn product(self) -> u16 {
+     /// The codes of each event type the device reports.
+     fn codes(self, event_type: u8) -> &'static [u16] {
+         match (self, event_type) {
+-            (InputKind::Tablet, EV_KEY) => &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH],
++            (InputKind::Tablet, EV_KEY) => &[
++                BTN_LEFT,
++                BTN_RIGHT,
++                BTN_MIDDLE,
++                BTN_TOOL_FINGER,
++                BTN_TOUCH,
++            ],
+             (InputKind::Tablet, EV_ABS) => &[ABS_X, ABS_Y],
+             (InputKind::Mouse, EV_KEY) => &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE],
+             (InputKind::Mouse, EV_REL) => &[REL_X, REL_Y, REL_WHEEL],
+@@ -214,16 +219,11 @@ fn config_data(kind: InputKind, serial: &str, select: u8, subsel: u8) -> Vec<u8>
+     })
+ }
+ 
+-/// Binds the device's socket at `path`, removing a stale socket there.
++/// Binds the device's socket at `path`. The bind itself refuses a path that
++/// is taken: to look first would take a system call that the VMM's filter
++/// does not allow (an `lstat`, in a static build on x86_64), and to remove
++/// what is there a right that its jail does not give.
+ fn bind(path: &Path) -> result::Result<UnixDatagram, Error> {
+-    match fs::symlink_metadata(path) {
+-        Ok(metadata) if metadata.file_type().is_socket() => {
+-            fs::remove_file(path).map_err(|e| Error::Bind(path.to_path_buf(), e))?;
+-        }
+-        Ok(_) => return Err(Error::NotASocket(path.to_path_buf())),
+-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+-        Err(e) => return Err(Error::Bind(path.to_path_buf(), e)),
+-    }
+     let socket = UnixDatagram::bind(path).map_err(|e| Error::Bind(path.to_path_buf(), e))?;
+     socket
+         .set_nonblocking(true)
+diff --git a/virtio-devices/src/input/tests.rs b/virtio-devices/src/input/tests.rs
+index dab4caf..c6849cc 100644
+--- a/virtio-devices/src/input/tests.rs
++++ b/virtio-devices/src/input/tests.rs
+@@ -65,7 +65,13 @@ fn a_tablet_reports_absolute_axes_buttons_and_touch() {
+     let kind = InputKind::Tablet;
+     assert_eq!(
+         bits(&config(kind, CFG_EV_BITS, EV_KEY).1),
+-        [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH]
++        [
++            BTN_LEFT,
++            BTN_RIGHT,
++            BTN_MIDDLE,
++            BTN_TOOL_FINGER,
++            BTN_TOUCH
++        ]
+     );
+     assert_eq!(bits(&config(kind, CFG_EV_BITS, EV_ABS).1), [ABS_X, ABS_Y]);
+     for event_type in [EV_SYN, EV_REL, 4, 0x11, 0x1f] {
+@@ -132,37 +138,36 @@ fn device(path: &Path, kind: InputKind) -> Input {
+ }
+ 
+ #[test]
+-fn a_stale_socket_is_replaced_and_another_file_is_kept() {
++fn a_device_binds_where_nothing_is_and_leaves_what_is_there() {
+     let dir = socket_dir();
+-    let path = dir.as_path().join("pointer.sock");
+-    let stale = UnixDatagram::bind(&path).unwrap();
++    let path = dir.as_path().join("tablet.sock");
+     let input = device(&path, InputKind::Tablet);
+-
+-    // The new socket is bound at the path, the stale one is not.
+     let sender = UnixDatagram::unbound().unwrap();
+     sender.send_to(&[0; 8], &path).unwrap();
+     let mut buf = [0u8; 16];
+     assert_eq!(input.socket.recv(&mut buf).unwrap(), 8);
+-    stale.set_nonblocking(true).unwrap();
+-    assert_eq!(
+-        stale.recv(&mut buf).unwrap_err().kind(),
+-        ErrorKind::WouldBlock
+-    );
+ 
+     let file = dir.as_path().join("file");
+     File::create(&file).unwrap();
+-    assert!(matches!(
+-        Input::new(
++    for taken in [&path, &file] {
++        let error = Input::new(
+             "pointer1".to_string(),
+             InputKind::Mouse,
+-            &file,
++            taken,
+             false,
+             SeccompAction::Allow,
+             EventFd::new(EFD_NONBLOCK).unwrap(),
+             None,
+-        ),
+-        Err(Error::NotASocket(_))
+-    ));
++        )
++        .err();
++        assert!(
++            matches!(&error, Some(Error::Bind(_, e)) if e.kind() == ErrorKind::AddrInUse),
++            "{error:?}"
++        );
++    }
++    // The first device still has its socket.
++    sender.send_to(&[0; 8], &path).unwrap();
++    assert_eq!(input.socket.recv(&mut buf).unwrap(), 8);
+     assert!(file.exists());
+ }
+ 
+diff --git a/vmm/src/vm_config/input.rs b/vmm/src/vm_config/input.rs
+index c761db0..a9acd0a 100644
+--- a/vmm/src/vm_config/input.rs
++++ b/vmm/src/vm_config/input.rs
+@@ -34,9 +34,8 @@ pub struct InputConfig {
+ 
+ impl ApplyLandlock for InputConfig {
+     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
+-        // The device removes a stale socket and binds its own.
+         if let Some(parent) = self.socket.parent() {
+-            landlock.add_rule(parent, AccessFs::MakeSock | AccessFs::RemoveFile)?;
++            landlock.add_rule(parent, AccessFs::MakeSock.into())?;
+         }
+         landlock.add_rule_with_access(&self.socket, "rw")
+     }

@@ -43,3 +43,5 @@
 0042-rate_limiter-a-request-loses-no-fraction-of-a-token.patch
 0043-virtio-devices-a-part-given-back-splits-its-huge-pag.patch
 0044-tests-the-holes-of-a-restored-memory-take-no-huge-pa.patch
+0045-virtio-devices-input-name-the-finger-take-only-a-fre.patch
+0046-vmm-name-the-queue-and-vsock-changes-in-the-feature-.patch

@@ -5,19 +5,21 @@
 
 //! A virtio-input pointer: a tablet or a mouse fed from a host socket.
 //!
-//! The device binds a datagram Unix socket at the configured path (a stale
-//! socket left there is removed first). The host sends it whole 8-byte
-//! `virtio_input_event`s (le16 type, le16 code, le32 value), one or more a
-//! datagram; a datagram that is not a non-empty multiple of 8 bytes, or that
-//! is longer than 512 events, is dropped whole. Each event fills one buffer
+//! The device binds a datagram Unix socket at the configured path, where
+//! nothing may be yet: whoever starts the VMM gives it a directory of its
+//! own. The host sends it whole 8-byte `virtio_input_event`s (le16 type,
+//! le16 code, le32 value), one or more a datagram; a datagram that is not a
+//! non-empty multiple of 8 bytes, or that is longer than 512 events, is
+//! dropped whole. Each event fills one buffer
 //! of the guest's event queue. While the guest has no free buffer the device
 //! stops reading the socket, so further datagrams wait there and a sender
 //! that does not wait finds the socket full. The status queue is drained.
 //!
 //! A tablet reports absolute axes (`ABS_X`, `ABS_Y`, each 0 to 32767), the
-//! left, right and middle buttons and `BTN_TOUCH`, which macOS needs to place
-//! its pointer; a mouse relative moves (`REL_X`, `REL_Y`), the same buttons
-//! and a wheel (`REL_WHEEL`). The configuration space answers the selects
+//! left, right and middle buttons and a finger (`BTN_TOOL_FINGER` with
+//! `BTN_TOUCH`), without which macOS does not move its pointer; a mouse
+//! relative moves (`REL_X`, `REL_Y`), the same buttons and a wheel
+//! (`REL_WHEEL`). The configuration space answers the selects
 //! `ID_NAME`, `ID_SERIAL` (the device's ID), `ID_DEVIDS`, `PROP_BITS` (none),
 //! `EV_BITS` and `ABS_INFO`.
 //!
@@ -26,10 +28,8 @@
 //! the path its restored configuration names. Events in flight are not kept.
 
 use std::collections::VecDeque;
-use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::result;
@@ -94,6 +94,7 @@ const EV_ABS: u8 = 0x03;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
+const BTN_TOOL_FINGER: u16 = 0x145;
 const BTN_TOUCH: u16 = 0x14a;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
@@ -106,8 +107,6 @@ const BUS_VIRTUAL: u16 = 0x06;
 pub enum Error {
     #[error("Cannot bind the input socket {0:?}")]
     Bind(PathBuf, #[source] io::Error),
-    #[error("{0:?} exists and is not a socket")]
-    NotASocket(PathBuf),
     #[error("Cannot read the input socket")]
     Receive(#[source] io::Error),
     #[error("Failed adding used index")]
@@ -143,7 +142,13 @@ impl InputKind {
     /// The codes of each event type the device reports.
     fn codes(self, event_type: u8) -> &'static [u16] {
         match (self, event_type) {
-            (InputKind::Tablet, EV_KEY) => &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH],
+            (InputKind::Tablet, EV_KEY) => &[
+                BTN_LEFT,
+                BTN_RIGHT,
+                BTN_MIDDLE,
+                BTN_TOOL_FINGER,
+                BTN_TOUCH,
+            ],
             (InputKind::Tablet, EV_ABS) => &[ABS_X, ABS_Y],
             (InputKind::Mouse, EV_KEY) => &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE],
             (InputKind::Mouse, EV_REL) => &[REL_X, REL_Y, REL_WHEEL],
@@ -214,16 +219,11 @@ fn datagram_events(datagram: &[u8]) -> Option<impl Iterator<Item = [u8; EVENT_SI
     })
 }
 
-/// Binds the device's socket at `path`, removing a stale socket there.
+/// Binds the device's socket at `path`. The bind itself refuses a path that
+/// is taken: to look first would take a system call that the VMM's filter
+/// does not allow (an `lstat`, in a static build on x86_64), and to remove
+/// what is there a right that its jail does not give.
 fn bind(path: &Path) -> result::Result<UnixDatagram, Error> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            fs::remove_file(path).map_err(|e| Error::Bind(path.to_path_buf(), e))?;
-        }
-        Ok(_) => return Err(Error::NotASocket(path.to_path_buf())),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::Bind(path.to_path_buf(), e)),
-    }
     let socket = UnixDatagram::bind(path).map_err(|e| Error::Bind(path.to_path_buf(), e))?;
     socket
         .set_nonblocking(true)
