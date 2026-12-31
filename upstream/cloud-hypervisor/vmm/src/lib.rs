@@ -78,6 +78,8 @@ use crate::vm_config::{
     PmemConfig, UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
 };
 
+pub use virtio_devices::given_back;
+
 mod acpi;
 pub mod api;
 mod carried;

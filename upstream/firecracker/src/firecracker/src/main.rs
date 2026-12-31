@@ -296,6 +296,11 @@ fn main_exec() -> Result<(), MainError> {
                     .help("Opens the drive of this regular file with O_DIRECT (benchmarks)."),
             )
             .arg(
+                Argument::new("given-back-huge-pages")
+                    .takes_value(false)
+                    .help("Leaves the host's huge pages whole in memory the guest gives back."),
+            )
+            .arg(
                 Argument::new("vcpu-cgroup-fd")
                     .takes_value(true)
                     .help("An inherited descriptor of a threaded cgroup's cgroup.threads."),
@@ -369,6 +374,9 @@ fn main_exec() -> Result<(), MainError> {
     if let Some(path) = arguments.single_value("direct-io-file") {
         vmm::devices::virtio::block::virtio::direct::set_file(std::path::Path::new(path))
             .map_err(MainError::DirectIo)?;
+    }
+    if arguments.flag_present("given-back-huge-pages") {
+        vmm::vstate::memory::given_back::leave_huge_pages();
     }
     if let Some(value) = arguments.single_value("vcpu-cgroup-fd") {
         vmm::vstate::vcpu_cgroup::set_descriptor(value).map_err(MainError::VcpuCgroup)?;

@@ -556,4 +556,50 @@ mod tests {
         }
         assert_eq!(file_size(&file).unwrap(), 16 * M);
     }
+
+    /// The `VmFlags` of the mapping that holds `address`.
+    fn vm_flags(address: usize) -> Vec<String> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in smaps.lines() {
+            let (first, rest) = line.split_once(' ').unwrap_or((line, ""));
+            if let Some((start, end)) = first.split_once('-') {
+                let bound = |hex| usize::from_str_radix(hex, 16).unwrap();
+                inside = (bound(start)..bound(end)).contains(&address);
+            } else if inside && first == "VmFlags:" {
+                return rest.split_whitespace().map(str::to_owned).collect();
+            }
+        }
+        panic!("no mapping holds {address:#x}");
+    }
+
+    #[test]
+    fn holes_take_no_huge_page_unless_the_vm_asked_for_them() {
+        use std::os::unix::fs::FileExt;
+
+        use vm_migration::protocol::MemoryRange;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(16 * M).unwrap();
+        file.write_all_at(&vec![1u8; 4 * M as usize], 8 * M)
+            .unwrap();
+        if seek_holes(&file, 16 * M).unwrap().is_empty() {
+            // A filesystem that reports the file all data leaves no hole.
+            return;
+        }
+        let mut saved = MemoryRangeTable::default();
+        saved.push(MemoryRange {
+            gpa: 0,
+            length: 16 * M,
+        });
+        for thp in [false, true] {
+            let memory = GuestMemory::from_ranges(&[(GuestAddress(0), 16 * M as usize)]).unwrap();
+            map_over(&memory, &file, &saved, thp, &[], &[]).unwrap();
+            let has = |at: u64, flag: &str| {
+                let host = memory.get_host_address(GuestAddress(at)).unwrap();
+                vm_flags(host as usize).iter().any(|one| one == flag)
+            };
+            assert_eq!((has(M, "nh"), has(13 * M, "nh")), (!thp, !thp));
+            assert_eq!((has(9 * M, "hg"), has(9 * M, "nh")), (thp, false));
+        }
+    }
 }

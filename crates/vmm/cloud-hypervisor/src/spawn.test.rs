@@ -33,6 +33,10 @@ fn the_command_makes_its_socket_and_log_in_vmm() {
             "exit-vmm".to_string(),
         ]
     );
+    let same = command.clone().given_back_huge_pages(false);
+    assert_eq!(same.args, command.args);
+    let left = command.clone().given_back_huge_pages(true);
+    assert_eq!(left.args.last().unwrap(), "--given-back-huge-pages");
     assert_eq!(command.cwd, run_dir.path());
     assert_eq!(staged_api_socket(&run_dir), vmm.join("api.sock"));
 }

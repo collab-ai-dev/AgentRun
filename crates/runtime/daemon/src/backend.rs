@@ -839,6 +839,7 @@ pub fn firecracker_config(
         netns: inputs.netns.clone(),
         max_sandbox_connections: u64::from(configuration.network.ingress.max_sandbox_connections),
         direct_io: features.direct_io_block_devices,
+        given_back_huge_pages: configuration.machine.given_back_huge_pages,
         pool: inputs.pool(),
         stock: firecracker_stock(configuration.network.native.enabled),
         spawn_threads: crate::control::spawn_threads(
@@ -1130,6 +1131,7 @@ pub fn cloud_hypervisor_config(
     config.pool = inputs.pool();
     config.ready_leaves = configuration.pool.process.ready_leaves as usize;
     config.balloon_free_page_reporting = configuration.machine.balloon_free_page_reporting;
+    config.given_back_huge_pages = configuration.machine.given_back_huge_pages;
     config.max_sandbox_connections =
         u64::from(configuration.network.ingress.max_sandbox_connections);
     Ok(config)

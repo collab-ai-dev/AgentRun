@@ -43,6 +43,7 @@ vmm vm_config::input --features kvm
 vmm memory_manager::capture::zero_pages --features kvm
 virtio-devices worker_pause --features kvm
 virtio-devices failed_worker --features kvm
+virtio-devices balloon::given_back --features kvm
 virtio-devices block::local_cow --features kvm,local-cow
 virtio-devices block::guest_flush --features kvm
 rate_limiter exact_rate::

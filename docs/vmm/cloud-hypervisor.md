@@ -351,6 +351,15 @@ the restore builds its devices, the VMM gives KVM the unmasked routes in one cal
 deletes the VM and answers 500. The VMM refuses the option with `resume: true` (400). Each route change otherwise waits for an
 SRCU grace period, about 20 a restore: 7-15 s in all a burst before, 1.1 s after (M-315). Feature `restore_irq_routes_at_once`.
 
+## Memory given back
+
+On a host whose transparent huge pages are `always`, a discard of one part of a guest's 2 MiB page frees nothing until the host
+runs short: the kernel unmaps the part and keeps the page whole. Before the balloon's `MADV_DONTNEED` of a range that holds a
+part of such a page, `MADV_FREE` over the range has the kernel split it at once. A range of whole huge pages takes no such call, a
+page that cannot be split stays whole, and shared memory still has its file punched. The process flag `--given-back-huge-pages`
+leaves the pages whole; the node passes it where `machine.given_back_huge_pages` is set. No feature names it: nothing but the
+time at which the memory leaves depends on it.
+
 ## Build settings
 
 The binary is built without the time-zone database features of its time library, so a VMM reads no

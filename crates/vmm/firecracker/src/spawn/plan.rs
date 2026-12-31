@@ -26,7 +26,7 @@ use agentrun_vmm_driver::jail::spawn::SpawnPlan;
 use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 use agentrun_vmm_driver::{DriverError, Result};
 
-use crate::config::{DIRECT_IO_FLAG, REQUIRED_FLAGS};
+use crate::config::{DIRECT_IO_FLAG, GIVEN_BACK_HUGE_PAGES_FLAG, REQUIRED_FLAGS};
 
 /// The program name a VMM runs under.
 pub const PROGRAM: &str = "firecracker";
@@ -55,6 +55,8 @@ pub struct SpawnInputs<'a> {
     pub vcpu_cgroup: bool,
     /// `--direct-io-block-devices`.
     pub direct_io: bool,
+    /// `--given-back-huge-pages`.
+    pub given_back_huge_pages: bool,
 }
 
 impl SpawnInputs<'_> {
@@ -90,6 +92,9 @@ impl SpawnInputs<'_> {
         argv.extend(REQUIRED_FLAGS.iter().map(|flag| (*flag).to_string()));
         if inputs.direct_io {
             argv.push(DIRECT_IO_FLAG.into());
+        }
+        if inputs.given_back_huge_pages {
+            argv.push(GIVEN_BACK_HUGE_PAGES_FLAG.into());
         }
         if inputs.vcpu_cgroup {
             let Some((_, number)) = descriptors.moves.last() else {

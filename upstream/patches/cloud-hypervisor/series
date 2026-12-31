@@ -41,3 +41,5 @@
 0040-virtio-devices-a-drive-may-offer-its-guest-no-flush.patch
 0041-block-a-LocalCow-queue-runs-its-requests-at-once.patch
 0042-rate_limiter-a-request-loses-no-fraction-of-a-token.patch
+0043-virtio-devices-a-part-given-back-splits-its-huge-pag.patch
+0044-tests-the-holes-of-a-restored-memory-take-no-huge-pa.patch

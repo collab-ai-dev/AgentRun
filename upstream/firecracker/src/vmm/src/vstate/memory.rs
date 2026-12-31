@@ -41,6 +41,8 @@ pub type GuestMemoryMmap = vm_memory::GuestRegionCollection<GuestRegionMmapExt>;
 /// Chosen to enable optimizations on host kernel, e.g. allow huge pages at the beginning of the memory space.
 const GUEST_MEMORY_ALIGNMENT: usize = mib_to_bytes(2);
 /// A mask to extract mmap's flags related to HUGETLB
+/// Guest memory that a guest gives back really leaves the host.
+pub mod given_back;
 /// Memory layers a restore maps over its memory file.
 pub mod layers;
 /// Guest memory restored from a snapshot file, mapped in pieces.
@@ -878,6 +880,7 @@ impl GuestRegionMmapExt {
                     std::io::Error::last_os_error()
                 );
             }
+            given_back::advise_mapped_anew(host, u64_to_usize(end - start));
         }
         Ok(())
     }
@@ -889,6 +892,9 @@ impl GuestRegionMmapExt {
         advice: libc::c_int,
     ) -> Result<(), GuestMemoryError> {
         let host_addr = self.get_host_address(caddr)?;
+        if advice == libc::MADV_DONTNEED {
+            given_back::split_huge_pages(host_addr, len);
+        }
         // SAFETY: `discard_range` checked that the range is aligned and lies within this region.
         let ret = unsafe { libc::madvise(host_addr.cast(), len, advice) };
         if ret < 0 {

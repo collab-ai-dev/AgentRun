@@ -470,6 +470,21 @@ none new (the ioctl is already allowed on the VMM thread, and the size query run
 Measured (M-269): 9,000 VMM seeks against 96,000 in three bursts of 1,000 creates of one template, and a load
 median of 24-46 ms against 27-593 ms.
 
+## Memory given back
+
+**Problem.** On a host whose transparent huge pages are `always`, a guest's anonymous memory comes in pages of 2 MiB, and
+what the balloon gives back of one part of such a page frees nothing until the host runs short: the kernel unmaps the part
+and keeps the page whole.
+
+| Item | Specification |
+|---|---|
+| API | Process flag `--given-back-huge-pages` (no value) leaves the huge pages to the host. The node passes it where `machine.given_back_huge_pages` is set |
+| Behavior | A booted guest: before the `MADV_DONTNEED` of a range that holds a part of a 2 MiB page, `MADV_FREE` over it has the kernel split the page at once. A range of whole huge pages takes no such call. A restored guest: what it gives back is mapped anew without its file, and the new mapping takes `MADV_NOHUGEPAGE`, as the file's holes do at the load |
+| Failure | None fails a request: a page that the kernel cannot split stays whole, and a refused advice is logged once |
+| Persistence | The choice is the process's, in no snapshot and in no answer |
+| Proof | None: the memory leaves later without it, and nothing else depends on it |
+| Cost | The first fill of memory that was given back faults a page at a time. Evidence (sandbox-lab): 256 MiB take 75 ms and not 24 |
+
 ## Vsock descriptors in the VMM's event loop
 
 **Problem.** The upstream vsock backend keeps its own epoll nested in the VMM's event loop, and each add into a

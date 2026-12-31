@@ -61,6 +61,8 @@ pub struct NodeHostConfig {
     pub max_sandbox_connections: u64,
     /// `--direct-io-block-devices`.
     pub direct_io: bool,
+    /// `machine.given_back_huge_pages`.
+    pub given_back_huge_pages: bool,
     pub pool: PoolConfig,
     /// The shapes the stock keeps: a jail's shape takes only inline spawns.
     pub stock: Vec<JailShape>,
@@ -391,6 +393,7 @@ impl NodeHost {
                 tap_queues: taps.len(),
                 vcpu_cgroup: vcpus.is_some(),
                 direct_io: self.config.direct_io,
+                given_back_huge_pages: self.config.given_back_huge_pages,
             }
             .plan()?;
             let spawned = execute(&plan).map_err(|error| not_applied("spawn", error))?;

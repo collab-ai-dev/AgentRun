@@ -89,6 +89,8 @@ pub struct CloudHypervisorConfig {
     pub pool: PoolConfig,
     /// `machine.balloon_free_page_reporting`.
     pub balloon_free_page_reporting: bool,
+    /// `machine.given_back_huge_pages`.
+    pub given_back_huge_pages: bool,
     /// The physical address bits the guests see, where set.
     pub max_phys_bits: Option<u8>,
     /// The devices of desktop guests, on a node that runs them.
@@ -166,6 +168,7 @@ impl CloudHypervisorConfig {
             timeouts: Timeouts::cloud_hypervisor(DEFAULT_API_READY),
             pool: PoolConfig::default(),
             balloon_free_page_reporting: true,
+            given_back_huge_pages: false,
             max_phys_bits: None,
             desktop: None,
             unplug_stall: UNPLUG_STALL,

@@ -352,6 +352,12 @@ fn get_cli_options_sorted(
             .num_args(1..)
             .action(ArgAction::Append)
             .group("vm-config"),
+        Arg::new("given-back-huge-pages")
+            .long("given-back-huge-pages")
+            .help("Leaves the host's huge pages whole in memory the guest gives back")
+            .num_args(0)
+            .action(ArgAction::SetTrue)
+            .group("vmm-config"),
         Arg::new("guest-reset-action")
             .long("guest-reset-action")
             .help(
@@ -731,6 +737,10 @@ fn start_vmm(
     log::set_boxed_logger(Box::new(logger))
         .map(|()| log::set_max_level(log_level))
         .map_err(Error::LoggerSetup)?;
+
+    if cmd_arguments.get_flag("given-back-huge-pages") {
+        vmm::given_back::leave_huge_pages();
+    }
 
     let shutdown_action = parse_shutdown_action(cmd_arguments);
     let reset_action = parse_reset_action(cmd_arguments);

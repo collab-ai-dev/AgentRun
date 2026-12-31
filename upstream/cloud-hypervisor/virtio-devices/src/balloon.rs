@@ -316,6 +316,9 @@ impl BalloonEpollHandler {
             .get_slice(range_base, range_len)
             .map_err(Error::GuestMemory)?;
         assert!(slice.len() >= range_len);
+        if advice == libc::MADV_DONTNEED {
+            crate::given_back::split_huge_pages(slice.ptr_guard_mut().as_ptr(), range_len);
+        }
         let res =
             // SAFETY: FFI call with valid arguments, guaranteed by VolatileSlice
             unsafe {
@@ -1132,6 +1135,10 @@ impl Snapshottable for Balloon {
 }
 impl Transportable for Balloon {}
 impl Migratable for Balloon {}
+
+#[cfg(test)]
+#[path = "given_back_test.rs"]
+mod given_back_test;
 
 #[cfg(test)]
 mod tests {

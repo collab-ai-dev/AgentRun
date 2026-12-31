@@ -16,6 +16,7 @@ vmm vstate::written_pages::
 vmm vstate::snapshot_layer::
 vmm vstate::memory::pieces::
 vmm vstate::memory::layers::
+vmm vstate::memory::given_back::
 vmm vstate::memory::read_advice::
 vmm vstate::vm_ahead::
 vmm vstate::ioevents::

@@ -66,6 +66,7 @@ fn a_jailed_build_waits_for_a_slot_and_a_failed_one_gives_its_slot_back() {
         netns: dir.path().join("netns"),
         max_sandbox_connections: 16,
         direct_io: false,
+        given_back_huge_pages: false,
         pool: PoolConfig {
             low_watermark: 1,
             high_watermark: 2,

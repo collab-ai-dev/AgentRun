@@ -378,7 +378,8 @@ impl Inner {
             self.config.cpu_profile_dir.as_deref(),
         )?;
         let descriptors = descriptor_plan(self.config.max_sandbox_connections)?;
-        let command = VmmCommand::new(&self.config.binary, &run_dir);
+        let command = VmmCommand::new(&self.config.binary, &run_dir)
+            .given_back_huge_pages(self.config.given_back_huge_pages);
         let started = Instant::now();
         let request = SpawnRequest {
             backend_id,

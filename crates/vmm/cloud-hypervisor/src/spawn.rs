@@ -51,6 +51,15 @@ impl VmmCommand {
             cwd: run_dir.path().to_path_buf(),
         }
     }
+
+    /// The command with the host's huge pages left whole in what the guest gives back, where
+    /// `left` (`machine.given_back_huge_pages`).
+    pub fn given_back_huge_pages(mut self, left: bool) -> Self {
+        if left {
+            self.args.push(OsString::from("--given-back-huge-pages"));
+        }
+        self
+    }
 }
 
 /// Where the VMM makes its API socket at start.

@@ -26,6 +26,8 @@ pub const DEFAULT_BURST_RESTORES_AT: u32 = 10;
 pub const REQUIRED_FLAGS: [&str; 3] = ["--enable-pci", "--create-vm-ahead", "--threads-ahead"];
 /// The process flag of direct I/O on host block devices.
 pub const DIRECT_IO_FLAG: &str = "--direct-io-block-devices";
+/// The flag that leaves the host's huge pages whole in what a guest gives back.
+pub const GIVEN_BACK_HUGE_PAGES_FLAG: &str = "--given-back-huge-pages";
 
 /// How a capture writes the guest's memory (`vmm.capture_writes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
