@@ -246,10 +246,22 @@ impl CloudHypervisorDriver {
 
     /// Stops the background refill, and ends every stocked VMM and every VMM a start took and
     /// has not claimed; the leaf keeper stops after them and removes what it holds.
+    ///
+    /// The node's copies of their KVM VMs go before the first kill. This process exits next, and
+    /// the kernel would close the copies it still holds one after another, each after a wait of
+    /// its own; without them the VMMs end their VMs themselves, together, and share one wait.
     pub fn shutdown(&self) {
+        let started = Instant::now();
         let mut drained = self.inner.stock.stop();
         drained.append(&mut self.inner.taken.lock());
+        for unit in &mut drained {
+            unit.kvm_vm = None;
+        }
+        let ended = drained.len();
         self.inner.end_units(drained);
+        if ended > 0 {
+            tracing::info!(ended, took = ?started.elapsed(), "ended the process stock");
+        }
         self.inner.keeper.stop();
         self.inner.keeper.drain();
         self.inner.advice.normal().stop();
@@ -574,19 +586,21 @@ impl Inner {
             .map_err(|error| DriverError::io("create", Disposition::NotApplied, error))
     }
 
-    /// Ends units together: every end starts before any wait. A unit's own delta directories
-    /// go with it, and its held KVM VM goes to a closer thread, exited or not.
+    /// Ends units together: every end starts before any wait, and one bound holds them all. A
+    /// unit's own delta directories go with it, and its held KVM VM goes to a closer thread,
+    /// exited or not.
     pub(crate) fn end_units(&self, units: Vec<Taken>) {
         for unit in &units {
             let _ = unit.spawned.process.kill();
         }
+        let killed = Instant::now();
         for unit in units {
-            let exited = unit
-                .spawned
-                .process
-                .exit()
-                .wait(self.config.timeouts.kill_exit)
-                .is_some();
+            let left = self
+                .config
+                .timeouts
+                .kill_exit
+                .saturating_sub(killed.elapsed());
+            let exited = unit.spawned.process.exit().wait(left).is_some();
             if exited {
                 let _ = unit.run_dir.remove();
                 remove_own_dirs(&unit.own_dirs);
@@ -1407,33 +1421,47 @@ impl Inner {
         Ok(())
     }
 
+    /// Every leftover is killed before the first wait, and one bound holds all the waits: VMMs
+    /// that end their KVM VMs together share the kernel's wait for it.
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
+        let started = Instant::now();
         let found = self.discover()?;
-        let mut ended = 0;
+        let mut bound = Vec::with_capacity(found.pool_leftovers.len());
         for leftover in &found.pool_leftovers {
             let leaf = self.leaf(leftover.backend_id);
-            if let Some(marker) = leftover.marker
-                && self.host.view().start_ticks(marker.pid) == Some(marker.start_ticks)
-            {
-                match self.host.adopt(&leaf, marker.pid, marker.start_ticks) {
-                    Ok(spawned) => {
-                        let _ = spawned.process.kill();
-                        if spawned
-                            .process
-                            .exit()
-                            .wait(self.config.timeouts.kill_exit)
-                            .is_none()
-                        {
-                            tracing::warn!(backend_id = %leftover.backend_id, "a stocked VMM survives its SIGKILL");
+            let process = match leftover.marker {
+                Some(marker)
+                    if self.host.view().start_ticks(marker.pid) == Some(marker.start_ticks) =>
+                {
+                    match self.host.adopt(&leaf, marker.pid, marker.start_ticks) {
+                        Ok(spawned) => {
+                            let _ = spawned.process.kill();
+                            Some(spawned.process)
+                        }
+                        Err(error) => {
+                            tracing::warn!(backend_id = %leftover.backend_id, %error, "a stocked VMM cannot be bound");
                             continue;
                         }
-                        self.keeper.retire(leaf.clone(), false);
-                    }
-                    Err(error) => {
-                        tracing::warn!(backend_id = %leftover.backend_id, %error, "a stocked VMM cannot be bound");
-                        continue;
                     }
                 }
+                _ => None,
+            };
+            bound.push((leftover, leaf, process));
+        }
+        let killed = Instant::now();
+        let mut ended = 0;
+        for (leftover, leaf, process) in bound {
+            if let Some(process) = process {
+                let left = self
+                    .config
+                    .timeouts
+                    .kill_exit
+                    .saturating_sub(killed.elapsed());
+                if process.exit().wait(left).is_none() {
+                    tracing::warn!(backend_id = %leftover.backend_id, "a stocked VMM survives its SIGKILL");
+                    continue;
+                }
+                self.keeper.retire(leaf, false);
             }
             remove_run_dir(&leftover.run_dir).map_err(|error| {
                 DriverError::io("reclaim_pool_leftovers", Disposition::Indeterminate, error)
@@ -1448,6 +1476,9 @@ impl Inner {
                 .collect();
             remove_own_dirs(&own);
             ended += 1;
+        }
+        if ended > 0 {
+            tracing::info!(ended, took = ?started.elapsed(), "ended what the last process left in stock");
         }
         Ok(ended)
     }
@@ -2148,6 +2179,10 @@ impl Driver for CloudHypervisorDriver {
 
     fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
         self.inner.end_nameless(backend_id)
+    }
+
+    fn end_pool(&self) {
+        self.shutdown();
     }
 
     fn reclaim_pool_leftovers(&self) -> Result<usize> {

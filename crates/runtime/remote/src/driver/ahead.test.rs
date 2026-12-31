@@ -33,11 +33,16 @@ fn open(node: &Node, memory: u32) -> Ahead {
 }
 
 fn open_failing(node: &Node, memory: u32, fails: Option<Fails>) -> Ahead {
+    open_yielding(node, memory, fails, AHEAD_YIELD)
+}
+
+fn open_yielding(node: &Node, memory: u32, fails: Option<Fails>, yields: Duration) -> Ahead {
     let plane = Arc::new(Plane::new(node, 1));
     *plane.fails.lock() = fails;
     let stock = node.open(node.settings(0));
     let settings = AheadSettings {
         kinds: vec![(MEMORY, memory)],
+        yields,
     };
     let keeper = Arc::clone(&plane) as Arc<dyn AheadPlane>;
     let ahead = StartedAhead::open(keeper, Arc::clone(&stock), settings).unwrap();
@@ -87,6 +92,27 @@ fn no_device_is_started_ahead_while_a_start_runs() {
     until("the device is started once no start runs", || {
         ahead.ahead.kept(MEMORY) == 1
     });
+    ahead.close();
+}
+
+/// Without a bound a node that never rests would keep no device ahead, and every start would add
+/// and start its own.
+#[test]
+fn a_start_ahead_runs_beside_starts_that_never_end_one_a_wait() {
+    let node = Node::new();
+    let start = node.turns.begin_start();
+    let yields = Duration::from_millis(300);
+    let before = METRICS.device_ahead_beside_starts_total.value();
+    let began = Instant::now();
+    let ahead = open_yielding(&node, 3, None, yields);
+    until("every device is started beside the start", || {
+        ahead.ahead.kept(MEMORY) == 3
+    });
+    // Each of them waited the whole time.
+    let took = began.elapsed();
+    assert!(took >= yields * 3, "{took:?}");
+    assert!(METRICS.device_ahead_beside_starts_total.value() >= before + 3);
+    drop(start);
     ahead.close();
 }
 

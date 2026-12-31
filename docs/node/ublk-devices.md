@@ -355,7 +355,9 @@ when its last member leaves, and the thread starts another.
 5. One thread for each kind starts devices, one at a time over both kinds, and only while no guest's start runs or ended
 less than 100 ms ago, because a start ahead takes the `kernfs` lock a restore's `START_DEV` waits on. A start ahead is
 no guest's: the next one follows it at once, and no stop, deletion or refill makes way for it. One that took 100 ms or
-more says that the kernel's locks are taken, and the next rests for as long. The thread records the device under the device's own mark before anything that
+more says that the kernel's locks are taken, and the next rests for as long. Starts that never pause hold a thread up for 5 s:
+then it starts one device beside them and waits anew (`agentrun_remote_device_ahead_beside_starts_total`), so a node that never
+rests still keeps devices ahead. The thread records the device under the device's own mark before anything that
 can wait, keeps it, and writes the served shapes when they change. With no shape short it looks again after 1 s; after
 a failed start ahead it waits 10 s.
 

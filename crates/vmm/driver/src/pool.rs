@@ -19,10 +19,12 @@
 //! - Refill is bounded background work: `refill_concurrency` builds at once, split across the
 //!   partitions; one at a time while hot work that shares a host-wide lock runs and for
 //!   `hot_grace` after it ([`HotPace::OneBuild`]), or on the CPUs hot work leaves where a build
-//!   shares nothing with hot work but the CPUs ([`HotPace::FreeCpus`]); a slow build (above
-//!   20 ms and four times the fast build time, which drifts toward slower builds) holds the
-//!   parallel builds to half of those that ran beside it, and any other allows one more; a failed build backs its partition off,
-//!   `backoff_min` doubling to `backoff_max`.
+//!   shares nothing with hot work but the CPUs ([`HotPace::FreeCpus`]). A partition with fewer
+//!   ready units than a sixteenth of its floor (1 to 64) refills as if no hot work ran: a start
+//!   that finds no unit builds its own, beside the same work and while it waits.
+//! - A slow build (above 20 ms and four times the fast build time, which drifts toward slower
+//!   builds) holds the parallel builds to half of those that ran beside it, and any other allows
+//!   one more; a failed build backs its partition off, `backoff_min` doubling to `backoff_max`.
 //! - A unit is reserved before it is built and settled once: a reservation dropped unsettled
 //!   holds its place for good. A worker that builds one unit at a time plans one
 //!   ([`ProcessPool::plan_build`]); shutdown drains the pool. [`crate::stock::Stock`] runs the
@@ -202,6 +204,11 @@ impl<S> Partition<S> {
 
     fn deficit(&self) -> usize {
         self.target.saturating_sub(self.ready.len() + self.building)
+    }
+
+    /// Whether so few units are ready that hot work holds its builds no longer.
+    fn is_urgent(&self) -> bool {
+        self.ready.len() < (self.floor / 16).clamp(1, 64)
     }
 
     fn backs_off(&self, now: Instant) -> bool {
@@ -451,9 +458,10 @@ impl<S> ProcessPool<S> {
         }
     }
 
-    /// How many builds may run at once now: the parallel bound while no hot work runs and its
-    /// grace is over; otherwise one ([`HotPace::OneBuild`]) or the CPUs hot work leaves, one at
-    /// least and at most the parallel bound ([`HotPace::FreeCpus`]).
+    /// How many builds may run at once now, those of a partition that is all but empty aside: the
+    /// parallel bound while no hot work runs and its grace is over; otherwise one
+    /// ([`HotPace::OneBuild`]) or the CPUs hot work leaves, one at least and at most the parallel
+    /// bound ([`HotPace::FreeCpus`]).
     pub fn parallel_builds(&self, now: Instant) -> usize {
         if self.hot_work == 0 && self.hot_until.is_none_or(|until| now >= until) {
             return self.parallel;
@@ -464,6 +472,16 @@ impl<S> ProcessPool<S> {
                 .saturating_sub(self.hot_work)
                 .clamp(1, self.parallel.max(1)),
         }
+    }
+
+    /// Whether `partition` may have one more build now, where the pool's pace is `paced` builds.
+    fn has_place(&self, partition: &Partition<S>, paced: usize, now: Instant) -> bool {
+        let bound = if partition.is_urgent() {
+            self.parallel
+        } else {
+            paced
+        };
+        self.in_flight.len() < bound && partition.deficit() > 0 && !partition.backs_off(now)
     }
 
     /// There is something to build with again: a partition that found nothing looks now.
@@ -477,9 +495,8 @@ impl<S> ProcessPool<S> {
 
     /// Whether a plan would reserve a build now.
     pub fn wants_build(&self, now: Instant) -> bool {
-        !self.draining
-            && self.parallel_builds(now) > self.in_flight.len()
-            && (self.partitions.iter()).any(|p| p.deficit() > 0 && !p.backs_off(now))
+        let paced = self.parallel_builds(now);
+        !self.draining && (self.partitions.iter()).any(|p| self.has_place(p, paced, now))
     }
 
     /// When time alone next changes what there is to do, where nothing is to do now: a backoff
@@ -506,7 +523,7 @@ impl<S> ProcessPool<S> {
         self.partitions.iter().filter_map(of).min()
     }
 
-    /// Reserves the builds to start now: up to the parallel bound less the builds in flight,
+    /// Reserves the builds to start now: up to the pace of each partition less the builds in flight,
     /// one partition at a time in turn from the one after the last reserved, each up to its
     /// deficit, none while it backs off. Every reservation must be settled.
     pub fn plan_builds(&mut self, now: Instant) -> Vec<Reservation> {
@@ -526,22 +543,19 @@ impl<S> ProcessPool<S> {
         if self.draining {
             return out;
         }
-        let mut room = self
-            .parallel_builds(now)
-            .saturating_sub(self.in_flight.len())
-            .min(most);
+        let paced = self.parallel_builds(now);
         let count = self.partitions.len();
-        while room > 0 {
+        while out.len() < most {
             let mut reserved = false;
             for step in 0..count {
-                if room == 0 {
+                if out.len() == most {
                     break;
                 }
                 let index = (self.turn + step) % count;
-                let partition = &mut self.partitions[index];
-                if partition.backs_off(now) || partition.deficit() == 0 {
+                if !self.has_place(&self.partitions[index], paced, now) {
                     continue;
                 }
+                let partition = &mut self.partitions[index];
                 partition.building += 1;
                 let id = self.next_id;
                 self.next_id += 1;
@@ -550,7 +564,6 @@ impl<S> ProcessPool<S> {
                     id,
                     shape: partition.shape,
                 });
-                room -= 1;
                 reserved = true;
                 if most == 1 {
                     self.turn = (index + 1) % count;

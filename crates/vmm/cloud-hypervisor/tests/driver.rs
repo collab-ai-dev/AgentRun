@@ -37,7 +37,7 @@ use agentrun_vmm_ir::{
     OwnerKey, RestoreMode, VmDescription, VmSpec,
 };
 use serde_json::{Value, json};
-use support::{FakeHost, Reply};
+use support::{FakeHost, Known, Reply};
 
 const UID_BASE: u32 = 1_000_000;
 const GENERATION: u64 = 4;
@@ -710,6 +710,81 @@ fn a_restarted_node_ends_the_stock_its_predecessor_left() {
     );
 }
 
+/// Three stocked VMMs of `node`, which exit only once all of them were killed.
+fn stock_of_three(node: &Node) -> Vec<Known> {
+    for _ in 0..3 {
+        node.driver.refill_once();
+    }
+    let known = node.host.processes.lock().clone();
+    assert_eq!(known.len(), 3);
+    for (at, unit) in known.iter().enumerate() {
+        let mut with = known.clone();
+        with.remove(at);
+        *unit.process.exits_with.lock() = with.into_iter().map(|other| other.process).collect();
+    }
+    known
+}
+
+fn keeps_three(config: &mut CloudHypervisorConfig) {
+    config.pool.low_watermark = 3;
+    config.pool.high_watermark = 4;
+}
+
+/// VMMs that end their KVM VMs together share the kernel's wait: a node that ends one after
+/// another waits for each.
+#[test]
+fn a_stopped_node_leaves_no_stocked_vmm_and_kills_them_all_before_the_first_wait() {
+    let node = node_with(keeps_three);
+    let stock = stock_of_three(&node);
+    node.driver.end_pool();
+    for unit in &stock {
+        assert!(unit.process.exit().status().is_some());
+    }
+    assert_eq!(
+        fs::read_dir(node.path("sys").join("vms")).unwrap().count(),
+        0
+    );
+    // A node that stops builds no more.
+    assert_eq!(node.driver.refill_once(), 0);
+}
+
+#[test]
+fn leftovers_are_killed_whole_before_the_first_wait() {
+    let node = node_with(keeps_three);
+    let stock = stock_of_three(&node);
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    assert_eq!(restarted.reclaim_pool_leftovers().unwrap(), 3);
+    for unit in &stock {
+        assert!(unit.process.exit().status().is_some());
+    }
+}
+
+#[test]
+fn leftovers_that_do_not_exit_hold_a_start_for_one_bound() {
+    let node = node_with(keeps_three);
+    for unit in stock_of_three(&node) {
+        unit.process.survives_kill.store(true, Ordering::Release);
+    }
+    let mut settings = config(node.dir.path(), &node.key);
+    let bound = Duration::from_millis(400);
+    settings.timeouts.kill_exit = bound;
+    let restarted =
+        CloudHypervisorDriver::new(settings, std::sync::Arc::new(node.host.clone())).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(restarted.reclaim_pool_leftovers().unwrap(), 0);
+    let took = started.elapsed();
+    assert!(took >= bound && took < bound * 2, "{took:?}");
+    // Their directories stay, for the start after this one.
+    assert_eq!(
+        fs::read_dir(node.path("sys").join("vms")).unwrap().count(),
+        3
+    );
+}
+
 // ---- pause and resume
 
 #[test]
@@ -1021,8 +1096,14 @@ fn hot_work_leaves_the_refill_the_cpus_it_does_not_use() {
         };
     });
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    // The stock's floor is 3: the refill builds the CPUs one hot operation leaves, up to it.
-    let beside = cpus.saturating_sub(1).clamp(1, 3);
+    // With one ready the stock is not empty, so the refill of the other two keeps to the CPUs that
+    // one hot operation leaves.
+    while node.driver.stock_ready() < 3 {
+        assert!(node.driver.refill_once() > 0);
+    }
+    let _taken = [(); 2].map(|()| node.take_linux());
+    assert_eq!(node.driver.stock_ready(), 1);
+    let beside = cpus.saturating_sub(1).clamp(1, 2);
     node.driver.begin_hot_work();
     assert_eq!(node.driver.refill_once(), beside);
     node.driver.end_hot_work();
@@ -1034,7 +1115,7 @@ fn hot_work_leaves_the_refill_the_cpus_it_does_not_use() {
             break;
         }
     }
-    assert_eq!(rest, 3 - beside);
+    assert_eq!(rest, 2 - beside);
     assert_eq!(node.driver.stock_ready(), 3);
 }
 

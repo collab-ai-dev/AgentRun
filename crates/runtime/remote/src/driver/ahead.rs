@@ -4,8 +4,9 @@
 //! runs on a restore's path.
 //!
 //! - One thread a kind kept (memory; disk where disks are kept) starts one device at a time,
-//!   and only while no start runs: a start ahead takes the lock a restore's `START_DEV` waits
-//!   on. Each device is in this process's hands and recorded as one that waits
+//!   and while no start runs: a start ahead takes the lock a restore's `START_DEV` waits on. On
+//!   a node whose starts never pause it goes beside them after [`AheadSettings::yields`], one a
+//!   wait: a node that never rested would otherwise keep none. Each device is in this process's hands and recorded as one that waits
 //!   ([`super::hand`]), before anything that can wait and until its server's record names it.
 //! - A taken device whose resize fails is stopped, and its start adds its own.
 //! - A release stops every kept device, 16 at once; a close leaves them with their records, and
@@ -40,6 +41,8 @@ const AHEAD_RETRY: Duration = Duration::from_secs(10);
 /// How long after the last guest's start a thread waits before starting one ahead, and how long
 /// a start ahead may take before the next one rests.
 const HOT_LOOK: Duration = Duration::from_millis(100);
+/// How long a thread waits for the starts to pause before it starts one device beside them.
+pub const AHEAD_YIELD: Duration = Duration::from_secs(5);
 /// Devices a release stops at once.
 const RELEASE_AT_ONCE: usize = 16;
 /// How often a close looks at its threads ending.
@@ -145,6 +148,8 @@ pub struct AheadSettings {
     /// Each kind kept: its shape and its count. Two kinds of one shape share it, their counts
     /// summed.
     pub kinds: Vec<(DeviceShape, u32)>,
+    /// How long a thread waits for the starts to pause before it starts one device beside them.
+    pub yields: Duration,
 }
 
 impl AheadSettings {
@@ -160,7 +165,10 @@ impl AheadSettings {
             }
         }
         kinds.retain(|&(_, count)| count > 0);
-        AheadSettings { kinds }
+        AheadSettings {
+            kinds,
+            yields: AHEAD_YIELD,
+        }
     }
 
     /// Each shape kept and its count.
@@ -189,6 +197,8 @@ struct AheadState {
     /// The size each shape's next start ahead starts its device at: the size the most recent
     /// take of the shape named.
     sizes: BTreeMap<DeviceShape, u64>,
+    /// Since when each shape's thread waits for the starts to pause.
+    yielding: BTreeMap<DeviceShape, Instant>,
     stopped: bool,
     released: bool,
 }
@@ -419,10 +429,17 @@ impl StartedAhead {
         let turns = self.plane.turns();
         let hot = turns.starting() || turns.last_start().is_some_and(|at| at.elapsed() < HOT_LOOK);
         if hot {
-            drop(one);
             let mut state = self.state.lock();
-            self.wake.wait_for(&mut state, HOT_LOOK);
-            return true;
+            let since = *state.yielding.entry(shape).or_insert_with(Instant::now);
+            if since.elapsed() < self.settings.yields {
+                drop(one);
+                self.wake.wait_for(&mut state, HOT_LOOK);
+                return true;
+            }
+            // The starts never paused: one goes beside them, and the wait begins anew.
+            state.yielding.insert(shape, Instant::now());
+        } else {
+            self.state.lock().yielding.remove(&shape);
         }
         if !self.stock.may_add_ahead() {
             drop(one);
@@ -442,6 +459,9 @@ impl StartedAhead {
         let mut state = self.state.lock();
         if let Some(starting) = state.starting.get_mut(&shape) {
             *starting = starting.saturating_sub(1);
+        }
+        if hot {
+            METRICS.device_ahead_beside_starts_total.inc();
         }
         match &started {
             Ok(_) => METRICS.device_ahead_starts_total.inc(),

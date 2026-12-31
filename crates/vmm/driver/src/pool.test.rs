@@ -451,6 +451,49 @@ fn a_pool_that_shares_only_cpus_builds_with_the_cpus_hot_work_leaves() {
 }
 
 #[test]
+fn an_all_but_empty_partition_refills_at_full_width_beside_hot_work() {
+    let now = Instant::now();
+    let config = PoolConfig {
+        low_watermark: 64,
+        high_watermark: 128,
+        resizable_percent: 50,
+        refill_concurrency: 8,
+        ..PoolConfig::default()
+    };
+    for pace in [HotPace::OneBuild, HotPace::FreeCpus(4)] {
+        let mut pool: ProcessPool<u32> =
+            ProcessPool::new(config, &[ISOLATED, JAILED], now).unwrap();
+        pool.pace_hot_work(pace);
+        for _ in 0..9 {
+            pool.begin_hot_work();
+        }
+        // Nothing is ready: both partitions build as if no start ran.
+        let planned = pool.plan_builds(now);
+        assert_eq!(planned.len(), 8, "{pace:?}");
+        let (one, other): (Vec<_>, Vec<_>) =
+            (planned.into_iter()).partition(|reservation| reservation.shape() == ISOLATED);
+        assert_eq!((one.len(), other.len()), (4, 4));
+        // A sixteenth of one partition's floor of 64 is ready, and nothing of the other's.
+        let took = Duration::from_millis(5);
+        for reservation in one {
+            assert!(
+                pool.settle(reservation, BuildOutcome::Built { slot: 0, took }, now)
+                    .is_none()
+            );
+        }
+        for reservation in other {
+            pool.settle(reservation, BuildOutcome::Deferred, now);
+        }
+        assert_eq!(pool.ready(ISOLATED), 4);
+        // The other one backs off, and what is no longer urgent keeps the pace beside the starts.
+        assert_eq!(pool.plan_builds(now).len(), 1, "{pace:?}");
+        assert!(!pool.wants_build(now));
+        assert!(pool.wants_build(now + DEFERRED_BACKOFF));
+        assert_eq!(pool.plan_builds(now + DEFERRED_BACKOFF).len(), 7);
+    }
+}
+
+#[test]
 fn every_take_is_counted_by_its_outcome() {
     use crate::pool_metrics::{ClaimOutcome, METRICS};
     let now = Instant::now();

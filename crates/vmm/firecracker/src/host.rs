@@ -500,13 +500,16 @@ impl NodeHost {
 
     /// Ends units together: every `SIGKILL` first, then every wait, since processes with a KVM
     /// VM exit only once the kernel has torn their VMs down and processes killed together share
-    /// that wait. Each unit's run directory goes with it, and its leaf is retired.
+    /// that wait. One bound holds all the waits. Each unit's run directory goes with it, and its
+    /// leaf is retired.
     fn end_units(&self, units: Vec<Launched>) {
         for unit in &units {
             let _ = unit.process.kill();
         }
+        let killed = Instant::now();
         for unit in units {
-            let exited = unit.process.exit().wait(UNFINISHED_EXIT).is_some();
+            let left = UNFINISHED_EXIT.saturating_sub(killed.elapsed());
+            let exited = unit.process.exit().wait(left).is_some();
             let _ = unit.run_dir.remove();
             self.leaves.retire(unit.leaf.clone(), !exited);
             for dir in &unit.own_dirs {
@@ -530,7 +533,13 @@ impl NodeHost {
 
     /// Ends the stock and stops the refill.
     pub fn shutdown(&self) {
-        self.end_units(self.stock.stop());
+        let started = Instant::now();
+        let stocked = self.stock.stop();
+        let ended = stocked.len();
+        self.end_units(stocked);
+        if ended > 0 {
+            tracing::info!(ended, took = ?started.elapsed(), "ended the process stock");
+        }
         // The keeper stops after the stock ended, then removes what it holds.
         self.leaves.stop();
         self.leaves.drain();

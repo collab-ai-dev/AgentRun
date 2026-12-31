@@ -98,6 +98,8 @@ pub struct RemoteMetrics {
     pub device_ahead_devices: Gauge,
     /// Devices started ahead.
     pub device_ahead_starts_total: Counter,
+    /// Starts ahead that ran beside a guest's start, because the starts never paused.
+    pub device_ahead_beside_starts_total: Counter,
     /// Starts ahead that failed.
     pub device_ahead_start_failures_total: Counter,
     /// Starts that took a device started ahead.
