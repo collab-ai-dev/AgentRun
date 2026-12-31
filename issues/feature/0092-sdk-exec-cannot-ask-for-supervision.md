@@ -3,7 +3,7 @@ id: 92
 title: "The Rust SDK's exec cannot ask for a supervision: the wire request always sends supervision: None"
 type: feature
 labels: [type/feature, area/harness, area/guest, priority/p3]
-status: open
+status: in-progress
 opened: 2026-12-11
 milestone: M8
 ---
@@ -18,7 +18,7 @@ The design describes the capability and a scenario or a release depends on it; w
 
 ## Current behavior
 
-The Rust SDK's exec cannot ask for a supervision: the wire request always sends supervision: None.
+The Rust SDK's `ExecRequest` carries a supervision, `agentrun sandbox exec` has `--name`, `--restart` and `--liveness`, and `further.03-guest-health` and both drills of guest health start supervised commands. None of the three ran on a real backend yet.
 
 ## Proposed solution
 

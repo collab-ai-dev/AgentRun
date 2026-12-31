@@ -114,13 +114,15 @@ async fn exec(session: &GuestSession, what: &str, argv: &[String]) -> Result<(Du
         name: None,
         supervision: None,
         oom_score_adj: None,
+        output_window: None,
     };
     let start = Instant::now();
     let deadline = tokio::time::Instant::now() + BOUND;
-    let (_, mut stream) = session
+    let (_, stream) = session
         .execute(key()?, request, deadline)
         .await
         .map_err(|error| failed(error.to_string()))?;
+    let mut stream = stream.ok_or_else(|| failed("another start has its key".to_owned()))?;
     let (mut output, mut complaints) = (Vec::new(), Vec::new());
     loop {
         let event = tokio::time::timeout_at(deadline, stream.next())

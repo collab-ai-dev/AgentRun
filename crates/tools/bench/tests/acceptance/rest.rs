@@ -500,6 +500,18 @@ fn further() -> Vec<Scenario> {
             "A pause ends an open port stream at its client, and the next stream wakes the sandbox and reaches the same program",
             crate::ports::a_port_stream_after_a_pause_finds_the_same_program,
         ),
+        Scenario::run(
+            "further.23-hooks-that-abort",
+            "R1",
+            "A pause that the guest's hook refuses or outlasts leaves the sandbox running, and a resume that it refuses leaves it paused",
+            crate::hooks::hooks_that_abort,
+        ),
+        Scenario::run(
+            "further.24-streams-over-checkpoints",
+            "R1",
+            "Open port and command streams live through two snapshots and a fork, and the child takes new ones",
+            crate::ports::open_streams_live_through_checkpoints,
+        ),
     ]
 }
 

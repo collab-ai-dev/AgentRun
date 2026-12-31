@@ -8,8 +8,7 @@
 # is a readable failure rather than a traceback.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
-# failed step never stops the run; only a missing precondition does. The seven supervision steps
-# stay in place and are counted as unported: no client of this tree can ask the agent for one.
+# failed step never stops the run; only a missing precondition does.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
@@ -473,18 +472,49 @@ acc_expect "usage.guest.oom_kills after the descendant's kill" 2 \
   "$(sandbox_usage "${id}" | pick 'j["guest"]["oom_kills"]')"
 
 acc_note "4. supervision"
-supervision_why="the agentrun CLI's sandbox exec has no --name, --restart or --liveness options, and its SDK sends no supervision"
-acc_unported "start flaky, supervised with restart on-failure" "${supervision_why}"
-acc_unported "start hung, supervised with restart always and a liveness check of tcp:8099" "${supervision_why}"
-acc_unported "a failing command is started again" "${supervision_why}"
-acc_unported "its last end is its exit" "${supervision_why}"
-acc_unported "a command whose check fails is ended" "${supervision_why}"
-acc_unported "and started again" "${supervision_why}"
-# The pause and resume stay between the sixth step and the seventh, so the order survives when
-# the options arrive.
+# One value of a supervised name's entry in the usage, by a Python expression over it (`e`).
+supervised() { # <sandbox-id> <name> <expression>
+  sandbox_usage "$1" \
+    | pick "[$3 for e in j[\"guest\"][\"supervised\"] if e[\"name\"] == \"$2\"][0]"
+}
+await_supervised() { # <sandbox-id> <name> <expression> <seconds>
+  await_usage "$1" "[$3 for e in j[\"guest\"][\"supervised\"] if e[\"name\"] == \"$2\"][0]" "$4"
+}
+# Each exec answers its command's first end, so both run beside the script.
+start_supervised() { # <sandbox-id> <name> <exec options and command...>
+  local sandbox="$1" name="$2"; shift 2
+  tenant exec "${sandbox}" --name "${name}" "$@" >> "${report_dir}/cli.log" 2>&1 &
+  nf_background+=("$!")
+  if await_supervised "${sandbox}" "${name}" 'True' 15; then
+    acc_pass "start ${name}, supervised"
+  else
+    acc_fail "start ${name}, supervised: the usage names it not"
+  fi
+}
+started() { # <what> <sandbox-id> <name> <counter> <more than>
+  if await_supervised "$2" "$3" "(e.get(\"$4\") or 0) > $5" 60; then
+    acc_pass "$1"
+  else
+    acc_fail "$1: $(supervised "$2" "$3" 'e')"
+  fi
+}
+start_supervised "${id}" flaky --restart on-failure -- sh -c 'sleep 1; exit 3'
+# Nothing listens on the port, so every check fails.
+start_supervised "${id}" hung --restart always --liveness tcp:8099 --liveness-period-ms 1000 \
+  -- sh -c 'sleep 3600'
+started "a failing command is started again" "${id}" flaky restarts 0
+acc_expect "its last end is its exit" "3 False" \
+  "$(supervised "${id}" flaky 'str(e["last_end"]["exit_code"]) + " " + str(e["last_end"]["liveness"])')"
+started "a command whose check fails is ended" "${id}" hung liveness_kills 0
+started "and started again" "${id}" hung restarts 0
+kills="$(supervised "${id}" hung 'e["liveness_kills"]')"
+restarts="$(supervised "${id}" flaky 'e["restarts"]')"
 succeeds "pause ${id}" tenant pause "${id}"
 succeeds "resume ${id}" tenant resume "${id}"
-acc_unported "a resumed guest goes on supervising" "${supervision_why}"
+[[ "${kills}" =~ ^[0-9]+$ ]] || kills=0
+[[ "${restarts}" =~ ^[0-9]+$ ]] || restarts=0
+started "a resumed guest goes on with its liveness checks" "${id}" hung liveness_kills "${kills}"
+started "a resumed guest goes on starting a failing command again" "${id}" flaky restarts "${restarts}"
 
 acc_note "5. the node's check of the agent"
 read -r pid _ <<< "$(vmm_pid "${id}")"

@@ -384,7 +384,11 @@ fn lifecycle_pty() -> Outcome {
         let agent = client.agent(&id).await.ctx("connect")?;
         let mut session = agent
             .open_session(&SessionRequest::pty(
-                ["/bin/sh", "-c", "stty size; read line; echo got:$line"],
+                [
+                    "/bin/sh",
+                    "-c",
+                    "stty size; read line; stty size; echo got:$line",
+                ],
                 24,
                 80,
             ))
@@ -404,14 +408,21 @@ fn lifecycle_pty() -> Outcome {
                     }
                 }
                 SessionEvent::Exit(_) => break,
-                SessionEvent::InputRefused(error) => {
-                    return Err(format!("input refused: {error:?}"));
+                SessionEvent::Lost { from, to, .. } => {
+                    return Err(format!("the output from {from} to {to} is gone"));
+                }
+                SessionEvent::InputRefused { reason } => {
+                    return Err(format!("input refused: {reason}"));
                 }
             }
         }
         ensure!(
             seen.contains("24 80"),
             "the terminal is not 24 by 80: {seen:?}"
+        );
+        ensure!(
+            seen.contains("40 100"),
+            "the terminal did not become 40 by 100: {seen:?}"
         );
         ensure!(
             seen.contains("got:hi"),

@@ -252,7 +252,12 @@ impl Vmm {
 
     /// A session with the guest's agent, which answers once it takes `hello`.
     pub(crate) async fn agent(&self, hello: &Hello) -> Result<GuestSession> {
-        let link = AgentLink::new(VsockTarget::hybrid_in(self.dir()), LinkConfig::default());
+        let target = VsockTarget::hybrid_in(self.dir());
+        let link = AgentLink::new(
+            target,
+            agentrun_guest_wire::transport::MANAGEMENT_PORT,
+            LinkConfig::default(),
+        );
         link.wait_ready(hello, tokio::time::Instant::now() + BOUND)
             .await
             .map(|connected| connected.session)

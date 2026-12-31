@@ -95,7 +95,6 @@ device() { # <name> <path> <why>
 }
 if [ "${os}" = Linux ]; then
     device kvm /dev/kvm "every guest is a KVM guest"
-    device vhost-vsock /dev/vhost-vsock "the agent's channel is vsock"
     device tun /dev/net/tun "a guest's network is a TAP device"
     device ublk /dev/ublk-control "served disks and memory are ublk devices (modprobe ublk_drv)"
     if [ -c /dev/userfaultfd ]; then

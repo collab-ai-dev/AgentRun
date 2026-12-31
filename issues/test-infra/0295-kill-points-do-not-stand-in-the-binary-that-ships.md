@@ -19,6 +19,7 @@ Whether the optimized code writes its records in the order that the other build 
 ## Current behavior
 
 `NEEDS_KILL_POINTS` (`crates/tools/bench/tests/acceptance/real.rs`) names the refusal.
+- The optimizer keeps every kill point as a function of its own: each has its name in its body, so two of them are not folded into one (`crates/runtime/node/src/kp.rs`).
 
 ## Proposed solution
 

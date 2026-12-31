@@ -12,6 +12,9 @@
 //!
 //! further.19-port-stream-over-a-pause: a pause ends an open stream at the client, and the next one
 //! wakes the sandbox and reaches the program that served the first.
+//!
+//! further.24-streams-over-checkpoints: a guest's open streams live through its checkpoints, each
+//! byte once and in order, and a fork's child starts with none of them.
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -320,6 +323,96 @@ pub fn a_port_stream_after_a_pause_finds_the_same_program() -> Outcome {
             since.elapsed().as_secs_f64() * 1e3
         );
         client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok(())
+    })
+}
+
+/// How long an echo may take that a checkpoint falls into: the guest stands still for it.
+const STANDS_STILL: Duration = Duration::from_secs(10);
+
+/// Sends a numbered line every 20 ms and reads each back, until `stop`: the lines, and the longest
+/// that one took.
+async fn count_over(stream: &mut PortStream, stop: &AtomicBool) -> Result<(u64, Duration), String> {
+    let (mut lines, mut longest) = (0u64, Duration::ZERO);
+    while !stop.load(Ordering::Relaxed) {
+        let began = Instant::now();
+        echoes(stream, &format!("line {lines}\n")).await?;
+        longest = longest.max(began.elapsed());
+        lines += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok((lines, longest))
+}
+
+pub fn open_streams_live_through_checkpoints() -> Outcome {
+    crate::real::needs_real("a checkpoint stops a guest's kernel, which holds the connections")?;
+    crate::isolation::program()?;
+    let node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = client
+            .create_sandbox(&boot_request()?)
+            .await
+            .ctx("create by boot")?;
+        let id = id_of(&created)?;
+        let _service = echo_service(&client, &id).await?;
+        let mut target = client.data_plane(&id).await.ctx("the data plane")?;
+        let mut stream = open(&client, &mut target, GUEST_SERVICE_PORT).await?;
+        let agent = client.agent(&id).await.ctx("connect to the guest agent")?;
+        let script = "i=0; while [ ! -e /tmp/stop ]; do echo $i; i=$((i + 1)); sleep 0.1; done";
+        let printing = agent
+            .exec(&ExecRequest::new(["/bin/sh", "-c", script]))
+            .await
+            .ctx("start a command that prints")?;
+
+        let stop = AtomicBool::new(false);
+        let checkpoints = async {
+            let taken = async {
+                for _ in 0..2 {
+                    let request = crate::steps::model(json!({}))?;
+                    client.snapshot_sandbox(&id, &request).await.ctx("a snapshot")?;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let request = crate::steps::model(json!({"count": 1}))?;
+                let forked = client.fork_sandbox(&id, &request).await.ctx("a fork")?;
+                crate::steps::fork_children(&client, forked, Duration::from_secs(60)).await
+            }
+            .await;
+            stop.store(true, Ordering::Relaxed);
+            taken
+        };
+        let (children, counted) = tokio::join!(checkpoints, count_over(&mut stream, &stop));
+        let children = children?;
+        let (lines, longest) = counted.map_err(|why| format!("the stream: {why}"))?;
+        ensure!(longest < STANDS_STILL, "a line took {longest:?}");
+
+        let (code, _) = crate::further::sh(&client, &id, "touch /tmp/stop").await?;
+        ensure!(code == 0, "the source's command answered {code}");
+        let printed = tokio::time::timeout(ECHO_WITHIN, printing.wait())
+            .await
+            .map_err(|_| "the command that prints never ended".to_owned())?
+            .ctx("the command that prints")?;
+        let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
+        let numbers: Vec<_> = printed.lines().collect();
+        let in_order = (numbers.iter().enumerate()).all(|(at, line)| *line == at.to_string());
+        ensure!(in_order && !numbers.is_empty(), "the command's lines read {numbers:?}");
+
+        let child = *children.first().ok_or("the fork has no child")?;
+        let mut target = client.data_plane(&child).await.ctx("the child's data plane")?;
+        let mut own = open(&client, &mut target, GUEST_SERVICE_PORT).await?;
+        echoes(&mut own, "of the child").await?;
+        // The service of the child held the source's connection too, and has heard its end.
+        let held = "n=0; for f in /proc/net/tcp; do n=$(grep -c ' 01 ' $f); done; echo $n";
+        let (_, open) = crate::further::sh(&client, &child, held).await?;
+        println!(
+            "  {lines} lines and {} printed ones over 3 checkpoints, the longest took {:.0} ms; the child has {} open TCP ends",
+            numbers.len(),
+            longest.as_secs_f64() * 1e3,
+            open.trim()
+        );
+        for id in [child, id] {
+            client.delete_sandbox(&id).await.ctx("delete")?;
+        }
         Ok(())
     })
 }

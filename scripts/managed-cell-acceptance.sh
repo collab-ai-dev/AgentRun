@@ -918,11 +918,9 @@ upgrade_status() { # <node index> <id> <ticket>: the status of an agent upgrade 
   curl "${args[@]}" "${url}" 2>/dev/null || true
 }
 upgraded() { [[ "$(upgrade_status "$@")" == 101 ]]; }
-refused_upgrade() {
-  local status
-  status="$(upgrade_status "$@")"
-  [[ -n "${status}" && "${status}" != 101 && "${status}" != 000 ]]
-}
+# A ticket that is not believed, and no other refusal: a node that answers 503 to everything has
+# checked no ticket.
+unbelieved_upgrade() { [[ "$(upgrade_status "$@")" == 401 ]]; }
 ingress_status() { # <capability URL>: what the public ingress answers
   curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null || true
 }
@@ -2857,7 +2855,8 @@ section_tickets() {
   minted="$(mint_connect "${first}")"
   [[ -n "${minted}" ]] || acc_fail "the connect route answered no ticket"
   check "a minted connect ticket upgrades" upgraded "${k}" "${first}" "${minted}"
-  check "a tampered connect ticket is refused" refused_upgrade "${k}" "${first}" "$(tamper "${minted}")"
+  status_is "a tampered connect ticket is refused" 401 \
+    "$(upgrade_status "${k}" "${first}" "$(tamper "${minted}")")"
   url="$(mint_ingress "${first}")"
   [[ -n "${url}" ]] || acc_fail "the ingress route answered no URL"
   serve_http "${first}"
@@ -3027,7 +3026,7 @@ section_rotation() {
   configure ticket-2 ticket-2 ticket-1,ticket-2
   reload_nets
   # A reload is heard a moment after it is sent.
-  if mc_until 30 refused_upgrade "${k}" "${first}" "${old_connect}"; then
+  if mc_until 30 unbelieved_upgrade "${k}" "${first}" "${old_connect}"; then
     acc_pass "the node refuses the old connect ticket once it dropped its key"
   else
     acc_fail "the node still takes a ticket of the key it dropped"

@@ -172,7 +172,14 @@ if (( build )); then
   fi
 fi
 
+# The supervised commands' execs, each of which answers its command's first end.
+supervised_execs=()
 teardown() {
+  local pid
+  for pid in ${supervised_execs[@]+"${supervised_execs[@]}"}; do
+    kill "${pid}" 2>/dev/null
+    wait "${pid}" 2>/dev/null
+  done
   acc_stop_checked node
   acc_kill_on_scratch "${vmm_binary}"
   acc_close_backings "${mount_dir}/run"
@@ -446,6 +453,32 @@ running() { # <sandbox-id>
   sx "$1" 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline" 2>/dev/null; echo; done | grep -cE "^([^ ]*/)?sleep 800 $"'
 }
 
+# How often the guest started a supervised command again; `absent` where the usage names it not.
+restarts_of() { # <sandbox-id> <name>
+  sandbox_usage "$1" \
+    | pick "[e[\"restarts\"] for e in j[\"guest\"][\"supervised\"] if e[\"name\"] == \"$2\"][0]"
+}
+await_restarts() { # <sandbox-id> <name> <at least> <seconds>
+  local restarts deadline
+  deadline=$(( $(acc_now_ms) + $4 * 1000 ))
+  while :; do
+    restarts="$(restarts_of "$1" "$2")"
+    [[ "${restarts}" =~ ^[0-9]+$ ]] && (( restarts >= $3 )) && return 0
+    (( $(acc_now_ms) >= deadline )) && return 1
+    sleep 0.5
+  done
+}
+start_supervised() { # <sandbox-id> <name> <shell script>
+  tenant exec ${run_as[@]+"${run_as[@]}"} --name "$2" --restart on-failure "$1" -- sh -c "$3" \
+    >> "${report_dir}/cli.log" 2>&1 &
+  supervised_execs+=("$!")
+  if await_restarts "$1" "$2" 0 15; then
+    acc_pass "start $2, supervised with restart on-failure"
+  else
+    acc_fail "start $2, supervised with restart on-failure: the usage names it not"
+  fi
+}
+
 # Python programs the commands run.
 http_self_py='
 import http.server
@@ -652,14 +685,18 @@ fi
 
 acc_note "6. confinement and supervision"
 confinement_why="the agentrun CLI's sandbox exec has no --hardened, --sandbox or --timeout-ms options, and its SDK sends no confinement"
-supervision_why="the agentrun CLI's sandbox exec has no --name or --restart options, and its SDK sends no supervision"
 # The agent refuses any confinement but the sentry's; no client here can ask for one.
 acc_unported "a hardened command is refused" "${confinement_why}"
 acc_unported "a bubblewrap sandbox is refused" "${confinement_why}"
-acc_unported "start flaky, supervised with restart on-failure" "${supervision_why}"
-acc_unported "a failing command is started again" "${supervision_why}"
-acc_unported "start bystander, supervised with restart on-failure" "${supervision_why}"
-acc_unported "a second command runs beside it" "${supervision_why}"
+start_supervised "${id}" flaky 'sleep 1; exit 3'
+if await_restarts "${id}" flaky 1 60; then
+  acc_pass "a failing command is started again"
+else
+  acc_fail "a failing command is started again: $(restarts_of "${id}" flaky)"
+fi
+start_supervised "${id}" bystander 'exec sleep 800'
+bystanders="$(running "${id}")"
+acc_expect "a second command runs beside it" 1 "${bystanders}"
 
 acc_note "7. an OOM kill, a pause, and a startup snapshot"
 answer="$(tenant exec -o json ${run_as[@]+"${run_as[@]}"} "${id}" -- sh -c 'exec tail /dev/zero' 2>> "${report_dir}/cli.log")"
@@ -676,13 +713,11 @@ expect_sentry "after the OOM kill" "${id}"
 acc_expect "the usage's last kill: process and scope" "tail cgroup" "$(sandbox_usage "${id}" \
   | pick '"%s %s" % (j["guest"]["recent_oom_kills"][-1]["process"], j["guest"]["recent_oom_kills"][-1]["scope"])')"
 succeeds "the next exec answers" tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- true
-acc_note "bystander processes after the OOM kill: $(running "${id}")"
-acc_unported "the other commands run on" "${supervision_why}"
+acc_expect "the other commands run on" "${bystanders}" "$(running "${id}")"
 succeeds "pause ${id}" tenant pause "${id}"
 succeeds "resume ${id}" tenant resume "${id}"
 expect_sentry "after a resume" "${id}"
-acc_note "bystander processes after the resume: $(running "${id}")"
-acc_unported "what ran before the pause runs after it" "${supervision_why}"
+acc_expect "what ran before the pause runs after it" "${bystanders}" "$(running "${id}")"
 succeeds "the startup snapshot is prepared" admin POST /v1/templates/acceptance/startup
 create "a restore of the startup snapshot" --template acceptance --startup
 restored="${created}"

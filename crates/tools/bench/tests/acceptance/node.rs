@@ -1060,6 +1060,7 @@ impl Node {
                     Arc::new(Manager::none()),
                     token,
                     RunMode::EMBEDDED,
+                    None,
                 ) {
                     eprintln!("the network process ended: {error}");
                 }
