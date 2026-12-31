@@ -395,3 +395,6 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0304](test-infra/0304-the-vsock-devices-have-no-test-under-load.md) | test-infra | The vsock devices of both VMMs have no test with the loads that guests put on them | open | p2 | none |
 | [0305](test-infra/0305-drill-steps-are-missing-for-guests-that-fail-to-start-and-for-hooks.md) | test-infra | Drill steps are missing for guests that fail to start, for hooks at an expiry and for a disk that stands still | open | p2 | none |
 | [0306](feature/0306-the-remote-process-s-end-is-known-from-its-connection-alone.md) | feature | The control process learns that the remote process ended from its connection alone, and has no state for one of another version | open | p3 | none |
+| [0307](feature/0307-the-sentry-s-rarely-used-socket-features-cannot-be-turned-off.md) | feature | The sentry's rarely used socket features cannot be turned off for a sandbox | open | p2 | none |
+| [0308](feature/0308-the-node-does-not-tell-how-a-sentry-ended.md) | feature | The node does not tell how a guest's sentry ended: a panic counts as any other end | open | p3 | none |
+| [0309](bug/0309-the-acl-of-an-image-s-file-cannot-be-changed-before-the-file-is-written.md) | bug | In a guest, the ACL of a file of the image cannot be changed or removed before the file is written | open | p2 | none |

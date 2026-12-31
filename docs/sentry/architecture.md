@@ -852,7 +852,7 @@ class of its own gets a type of its own, as the old-space slot's content does.
 **One path.** Every refusal by a rule of the sentry's own goes through one function of the thread's context: it adds 1 to the
 kind's count, logs the first of the kind at warning level, and returns the errno the caller answers. A second function counts a
 request that is answered 0 with no effect. A refusal is the error path of one call, so the counts share their cache lines and a
-served call pays nothing. There are **9 kinds**; their order is the order of their counts in the metrics.
+served call pays nothing. There are **10 kinds**; their order is the order of their counts in the metrics.
 
 | Index | Name | Request | Errno |
 |---|---|---|---|
@@ -865,6 +865,7 @@ served call pays nothing. There are **9 kinds**; their order is the order of the
 | 6 | `route-read` | A route netlink read of a shape off the list | `EOPNOTSUPP`, in the acknowledgement |
 | 7 | `route-change` | A route netlink request that changes | `EPERM`, in the acknowledgement |
 | 8 | `route-group` | A group of route events off the list, at `bind` or `setsockopt` | `EPERM` |
+| 9 | `fast-open` | `TCP_FASTOPEN` of a TCP socket | 0 with no effect |
 
 `SO_ATTACH_FILTER` on a device-event socket is taken with no count: no event reaches that socket, so a filter has nothing to drop.
 The sentry checks the program's shape (`EINVAL` for a wrong structure size, 0 or more than 4,096 instructions) and reads it, and
@@ -944,7 +945,7 @@ answers its "changed" events (`POLLIN | POLLPRI | POLLERR | 0x40`) once a change
 | CPU clock tick of the watcher | 4 ms |
 | Pages of numbers | A number slot names the real descriptor of a regular file whose filesystem the switcher may serve, or the sentry's `/dev/null` as a sink; nothing else has a slot. When a table takes the pages and names a slot (at an open, or at the file's 8th call) is in [platform.md](platform.md#when-a-table-takes-the-pages-and-names-a-file) |
 | Calls answered by the switcher | `getpid`, `gettid`, `sched_yield`, an uncontended private `FUTEX_WAKE`; `read`, `pread64`, `lseek`, `fstat` of a number the pages of numbers name; `write` of a number whose slot names a sink |
-| Broker answer timeout | 10 s |
+| Broker answer that is late | Logged once past 10 s; no time ends the wait |
 | Sentry thread stacks | 512 KiB for a tenant thread and a plain thread of the kernel crate; 64 to 256 KiB for the binary's own threads ([Threads](#threads)) |
 
 ## Tests

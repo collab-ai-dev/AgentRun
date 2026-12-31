@@ -813,8 +813,9 @@ Length checks count encoded bytes (the Unix socket path bound of 108). Symlink t
 ## Namespace files
 
 A namespace file stats with inode the namespace ID, mode `S_IFREG | 0444`, device 4, and link text `<kind>:[<id>]`. Fixed IDs: IPC
-`0xEFFFFFFF`, UTS `0xEFFFFFFE`, user `0xEFFFFFFD`, PID `0xEFFFFFFC`, cgroup `0xEFFFFFFB`, network `0xF0000000`, mount `0xF0000001`; later
-namespaces of every kind take IDs from `0xF0000002`. `ioctl` on one serves `NS_GET_NSTYPE`, `NS_GET_USERNS`, `NS_GET_PARENT` and
+`0xEFFFFFFF`, UTS `0xEFFFFFFE`, user `0xEFFFFFFD`, PID `0xEFFFFFFC`, cgroup `0xEFFFFFFB`, network `0xF0000000`, mount `0xF0000001`. A
+later namespace of any kind takes the smallest free ID from `0xF0000002`, when it is first asked for, and gives it back at its end, so no
+two that live show one ID. `ioctl` on one serves `NS_GET_NSTYPE`, `NS_GET_USERNS`, `NS_GET_PARENT` and
 `NS_GET_OWNER_UID`.
 
 A bind of a namespace file mounts the namespace itself ([Mount views](#mount-views)). `setns` takes a namespace file or a pidfd:

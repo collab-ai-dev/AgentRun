@@ -220,7 +220,7 @@ another's `SO_PEERCRED`, and the guest kernel follows no tenant link from the se
 (a change reaches the guest as its header and family, an off-list read retyped); a socket received over `SCM_RIGHTS` must be a kind the
 sentry makes; `socketpair` makes Unix pairs only; `MAP_HUGETLB` and `SHM_HUGETLB` are refused; `open_by_handle_at` answers `EPERM`.
 
-9. Each refusal kind of the sentry's own rules (nine kinds) and each call number with no handler is counted (`Metrics`) and logged once: a
+9. Each refusal kind of the sentry's own rules (ten kinds) and each call number with no handler is counted (`Metrics`) and logged once: a
 number below 1,024 under its own key, every number above under one shared key. The filter allows `restart_syscall` (a stop, a freeze
 or a tracer must not kill the sentry in a timed wait) and is installed with `SECCOMP_FILTER_FLAG_TSYNC`.
 
