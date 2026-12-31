@@ -44,6 +44,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument, ObjectName};
 use agentrun_error::BoxError;
@@ -67,11 +68,14 @@ use crate::chains::{
 };
 use crate::error::{ReadSnafu, RemoteError, Result};
 use crate::fill::FillSources;
+use crate::metrics::METRICS;
 use crate::records::backing::{
     BackingDevices, DevicePart, Grant, LowerSpec, MemoryBackingSpec, Playback, RootfsBackingSpec,
 };
 use crate::records::shared::{SharedSource, SharedSpec};
-use instances::{Asked, Founded, LeftInstance, Member, Served, SharedDevices, TakeBack};
+use instances::{
+    Asked, Founded, IdleDevices, LeftInstance, Member, Served, SharedDevices, TakeBack,
+};
 use shared::{DeviceReads, Membership};
 
 pub use plane::{DeviceIdentity, DevicePlane, LeftDevice, PlaneDevice, Stands, Unserved};
@@ -79,6 +83,22 @@ pub use plane::{DeviceIdentity, DevicePlane, LeftDevice, PlaneDevice, Stands, Un
 /// The threads on which a new process takes devices back: each opens a chain, waits for the
 /// driver, and commands it.
 pub const RECOVERY_THREADS: usize = 64;
+/// The threads on which opens found the images of a root beside each other, for the process: an
+/// open that finds none free founds its next image on its own.
+pub const IMAGE_THREADS: usize = 64;
+/// The wait before a device that was not taken back for a reason that may pass is tried again; it
+/// doubles up to [`RECOVERY_AGAIN_MOST`].
+const RECOVERY_AGAIN: Duration = Duration::from_secs(1);
+/// The longest of those waits.
+const RECOVERY_AGAIN_MOST: Duration = Duration::from_secs(30);
+
+/// A device to be taken back, and when it is next tried.
+struct Taking {
+    devices: Arc<SharedDevices>,
+    left: LeftInstance,
+    due: std::time::Instant,
+    wait: Duration,
+}
 
 /// What a device serves, which moves its members' liveness count with every request it answers,
 /// and counts and logs every read it fails, whichever path answered it (the device answers them
@@ -301,6 +321,9 @@ pub struct DriverSettings {
     pub memory_read_ahead_kib: u64,
     /// An image device's read-ahead in KiB (`remote.image_read_ahead_kib`; 0 means 4,096).
     pub image_read_ahead_kib: u64,
+    /// The disk bases, and as many image devices, that stay started with nobody using them
+    /// (`pool.ublk.disk.started_high_watermark`, `started_idle_secs`).
+    pub idle: IdleDevices,
 }
 
 impl Default for DriverSettings {
@@ -312,6 +335,7 @@ impl Default for DriverSettings {
             playback_bytes: images::PLAYED_BYTES,
             memory_read_ahead_kib: agentrun_ublk::MEMORY_READ_AHEAD_KIB,
             image_read_ahead_kib: agentrun_ublk::IMAGE_READ_AHEAD_KIB,
+            idle: IdleDevices::default(),
         }
     }
 }
@@ -340,7 +364,9 @@ pub struct DeviceDriver<P> {
     /// that waits never queues behind them.
     device_reads: Handle,
     /// The bytes those reads hold at once, shared by every device of the process.
-    room: agentrun_remote_reads::ByteRoom,
+    rooms: crate::rooms::ReadRooms,
+    /// The threads on which opens found images beside each other.
+    image_threads: tokio::sync::Semaphore,
     /// The process's decoded block cache, where it keeps one.
     decoded: Option<Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
 }
@@ -434,18 +460,24 @@ impl<P: DevicePlane> DeviceDriver<P> {
             settings,
             runtime,
             memory: SharedDevices::new(instances::shared_dir(run_dir, "memory")),
-            images: SharedDevices::at_most(
+            images: SharedDevices::keeping(
                 instances::shared_dir(run_dir, "images"),
                 settings.max_image_devices,
+                settings.idle,
             ),
-            disks: SharedDevices::new(instances::shared_dir(run_dir, "disks")),
+            disks: SharedDevices::keeping(
+                instances::shared_dir(run_dir, "disks"),
+                usize::MAX,
+                settings.idle,
+            ),
             peers: None,
             prefault: agentrun_pager::PrefaultPool::new(
                 agentrun_pager::NODE_PREFAULT_READS,
                 agentrun_pager::POOL_IDLE,
             ),
             device_reads,
-            room: reads::detached_room(),
+            rooms: crate::rooms::ReadRooms::default(),
+            image_threads: tokio::sync::Semaphore::new(IMAGE_THREADS),
             decoded: None,
         }
     }
@@ -466,9 +498,9 @@ impl<P: DevicePlane> DeviceDriver<P> {
     }
 
     /// The same driver reading the holders discovery and seeds name through `client`, after its
-    /// local sources and its origins.
-    pub fn with_peers(mut self, client: Arc<crate::peer::PeerClient>) -> Self {
-        self.peers = Some(client);
+    /// local sources and its origins; none reads no peer.
+    pub fn with_peers(mut self, client: Option<Arc<crate::peer::PeerClient>>) -> Self {
+        self.peers = client;
         self
     }
 
@@ -609,7 +641,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             broker: broker.clone(),
             objects,
             runtime: self.device_reads.clone(),
-            room: self.room.clone(),
+            rooms: self.rooms.clone(),
             blocking: self.runtime.clone(),
             kind,
         }
@@ -837,11 +869,16 @@ impl<P: DevicePlane> DeviceDriver<P> {
             std::thread::scope(|scope| {
                 let started: Vec<_> = (spec.lowers.iter().enumerate())
                     .filter(|(index, _)| founds[*index])
-                    .map(|(index, lower)| {
+                    .map_while(|(index, lower)| {
+                        let place = self.image_threads.try_acquire().ok()?;
+                        let join = &join;
                         let thread = std::thread::Builder::new()
                             .name(format!("image-{index}"))
-                            .spawn_scoped(scope, || join(lower));
-                        (index, thread)
+                            .spawn_scoped(scope, move || {
+                                let _place = place;
+                                join(lower)
+                            });
+                        Some((index, thread))
                     })
                     .collect();
                 for (index, thread) in started {
@@ -1117,7 +1154,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             Arc::clone(&source),
             waiting,
             self.device_reads.clone(),
-            (self.room.clone(), broker.guest_deadline()),
+            (self.rooms.clone(), broker.guest_deadline()),
         );
         let backing: Box<dyn BlockBacking> = match &reads {
             Some(reads) => Box::new(Recorded {
@@ -1332,9 +1369,26 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
     }
 
     fn check_devices(&self) {
+        let is_full = self.plane.room_low();
+        let mut idle = 0;
         for devices in self.kinds() {
             devices.check();
+            if is_full {
+                devices.end_all_idle();
+            }
+            idle += devices.idle();
         }
+        METRICS
+            .idle_devices
+            .set(i64::try_from(idle).unwrap_or(i64::MAX));
+    }
+
+    fn release_idle(&self) -> u64 {
+        let deadline = std::time::Instant::now() + shared::CLOSE_DEVICES;
+        let kinds = self.kinds().into_iter();
+        let ends: Vec<_> = kinds.flat_map(SharedDevices::end_all_idle).collect();
+        let gone = ends.iter().filter(|end| end.wait(deadline).is_ok());
+        gone.count() as u64
     }
 
     /// Takes every device that a gone process left in hand, then takes them back on threads of
@@ -1344,6 +1398,7 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
             devices.begin_reopen();
         }
         let mut queue = VecDeque::new();
+        let due = std::time::Instant::now();
         for devices in self.kinds() {
             for (name, record) in devices.left() {
                 match self.plane.stands(&record) {
@@ -1351,7 +1406,12 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
                         let is_unfinished = left.unfinished();
                         let refuse = |spec: &SharedSpec| self.refuses(spec, is_unfinished);
                         let entered = devices.enter_left(&name, &record, left, refuse);
-                        queue.extend(entered.map(|left| (Arc::clone(devices), left)));
+                        queue.extend(entered.map(|left| Taking {
+                            devices: Arc::clone(devices),
+                            left,
+                            due,
+                            wait: RECOVERY_AGAIN,
+                        }));
                     }
                     Stands::No => devices.is_gone(&name),
                     Stands::Unknown(reason) => {
@@ -1371,15 +1431,7 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
             let (driver, queue) = (Arc::clone(&self), Arc::clone(&queue));
             let spawned = std::thread::Builder::new()
                 .name("device-recovery".to_owned())
-                .spawn(move || {
-                    loop {
-                        let next = queue.lock().pop_front();
-                        let Some((devices, left)) = next else {
-                            return;
-                        };
-                        driver.take_back(&devices, &left);
-                    }
-                });
+                .spawn(move || driver.take_all_back(&queue));
             if let Err(error) = spawned {
                 // Where no thread could be had the devices end at their deadline.
                 tracing::warn!(%error, "a thread that takes devices back cannot start");
@@ -1422,10 +1474,38 @@ impl<P: DevicePlane> DeviceDriver<P> {
         records.then_some("the first reads of a recording device are lost with its process")
     }
 
-    fn take_back(&self, devices: &Arc<SharedDevices>, left: &LeftInstance) {
-        let began = std::time::Instant::now();
-        devices.take_back(
+    fn take_all_back(&self, queue: &Mutex<VecDeque<Taking>>) {
+        loop {
+            // The one due first; of those due together, the one that stands first.
+            let next = {
+                let mut queue = queue.lock();
+                let first = (0..queue.len()).min_by_key(|at| queue[*at].due);
+                first.and_then(|at| queue.remove(at))
+            };
+            let Some(mut taking) = next else {
+                return;
+            };
+            std::thread::sleep((taking.due).saturating_duration_since(std::time::Instant::now()));
+            if !self.take_back(&taking) {
+                taking.due = std::time::Instant::now() + taking.wait;
+                taking.wait = (taking.wait * 2).min(RECOVERY_AGAIN_MOST);
+                queue.lock().push_back(taking);
+            }
+        }
+    }
+
+    /// Whether the device of `taking` is through; one that is not is tried again.
+    fn take_back(&self, taking: &Taking) -> bool {
+        let Taking {
+            devices,
             left,
+            wait,
+            ..
+        } = taking;
+        let began = std::time::Instant::now();
+        let is_through = devices.take_back(
+            left,
+            *wait,
             |served| self.open_again(&left.spec, served),
             || self.plane.settled(&left.record),
         );
@@ -1436,6 +1516,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             standing = ?devices.standing(&left.name),
             "a recovery of a shared device ended"
         );
+        is_through
     }
 
     /// Opens what the device of `spec` serves, for the process that takes it back.
@@ -1570,10 +1651,6 @@ impl ServedBacking for DeviceBacking {
         self.base
             .as_ref()
             .map_or(Ok(()), ServedBacking::flush_reads)
-    }
-
-    fn in_flight(&self) -> u64 {
-        self.memberships().map(ServedBacking::in_flight).sum()
     }
 
     /// Each device once: two images of one shared device are judged as one.

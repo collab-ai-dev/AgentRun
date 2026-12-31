@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -170,7 +171,7 @@ impl ProviderAdmission {
             state: Arc::clone(&self.state),
             consumer: consumer.to_string(),
             background,
-            bytes,
+            bytes: AtomicU64::new(bytes),
             granted,
         })
     }
@@ -187,7 +188,7 @@ pub struct ServePlace {
     state: Arc<Mutex<State>>,
     consumer: String,
     background: bool,
-    bytes: u64,
+    bytes: AtomicU64,
     granted: u32,
 }
 
@@ -198,10 +199,11 @@ impl ServePlace {
     }
 
     /// Gives back `bytes` of the buffer it held: the part already sent.
-    pub fn release_bytes(&mut self, bytes: u64) {
-        let bytes = bytes.min(self.bytes);
-        self.bytes -= bytes;
+    pub fn release_bytes(&self, bytes: u64) {
         let mut state = self.state.lock();
+        let held = self.bytes.load(Ordering::Relaxed);
+        let bytes = bytes.min(held);
+        self.bytes.store(held - bytes, Ordering::Relaxed);
         state.buffered = state.buffered.saturating_sub(bytes);
     }
 }
@@ -213,7 +215,7 @@ impl Drop for ServePlace {
         if self.background {
             state.background = state.background.saturating_sub(1);
         }
-        state.buffered = state.buffered.saturating_sub(self.bytes);
+        state.buffered = (state.buffered).saturating_sub(self.bytes.load(Ordering::Relaxed));
         if let Some(n) = state.consumers.get_mut(&self.consumer) {
             *n = n.saturating_sub(1);
             if *n == 0 {

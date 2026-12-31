@@ -5,7 +5,8 @@
 //!   exact node incarnation the request names. A key the view does not name, or names with a
 //!   lapsed entry or as another incarnation of its node, is answered busy (the view trails the
 //!   cluster by a refresh, and a node that started again asks before it names the new one); a
-//!   key that names itself another node is refused.
+//!   key that names itself another node is refused. A key that two nodes state (two hosts made of
+//!   one image, with its key file) names neither, until one of them is gone.
 //! - **An endpoint allow list** (standalone nodes): the key must be on the list.
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,8 @@ pub struct Member {
 #[derive(Debug, Default)]
 pub struct MemberView {
     members: RwLock<HashMap<String, Member>>,
+    /// The keys that more than one node stated last.
+    shared: RwLock<HashSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -65,9 +68,11 @@ impl MemberView {
     }
 
     /// Replaces the view with `members` (endpoint to entry), keeping at most 4,096 and clamping
-    /// each expiry to 125 s ahead of `now`.
+    /// each expiry to 125 s ahead of `now`. Of two incarnations of one node the entry that holds
+    /// longer counts, and a key of two nodes is left out.
     pub fn replace(&self, members: impl IntoIterator<Item = (String, Member)>, now: u64) {
         let mut view: HashMap<String, Member> = HashMap::new();
+        let mut shared: HashSet<String> = HashSet::new();
         for (endpoint, mut member) in members {
             if view.len() >= MAX_MEMBERS {
                 break;
@@ -75,12 +80,42 @@ impl MemberView {
             member.expires_at = member
                 .expires_at
                 .min(now.saturating_add(MAX_MEMBER_AHEAD_SECS));
-            view.insert(endpoint, member);
+            match view.get(&endpoint).filter(|held| held.expires_at > now) {
+                // An entry that is over says nothing beside one that holds.
+                Some(_) if member.expires_at <= now => {}
+                Some(held) if node_of(&held.node_instance) != node_of(&member.node_instance) => {
+                    if !self.was_shared(&endpoint) && !shared.contains(&endpoint) {
+                        tracing::warn!(
+                            %endpoint,
+                            one = %held.node_instance,
+                            other = %member.node_instance,
+                            "two nodes state the same peer key: neither is served"
+                        );
+                    }
+                    shared.insert(endpoint);
+                }
+                Some(held) if held.expires_at > member.expires_at => {}
+                _ => {
+                    view.insert(endpoint, member);
+                }
+            }
         }
+        view.retain(|endpoint, _| !shared.contains(endpoint));
+        *self
+            .shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = shared;
         *self
             .members
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = view;
+    }
+
+    fn was_shared(&self, endpoint: &str) -> bool {
+        self.shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(endpoint)
     }
 
     /// Replaces the view from the members record's bytes; a record that does not decode keeps

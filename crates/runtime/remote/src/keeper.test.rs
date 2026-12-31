@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -337,4 +338,36 @@ fn a_new_serving_process_starts_every_clock_again() {
             .pass(after(start, 150), replacement, &root)
             .is_empty()
     );
+}
+
+#[test]
+fn a_backing_that_is_listed_no_longer_is_missing_after_three_passes_under_one_process() {
+    let mut keeper = Keeper::new(settings());
+    let (stood_on, given_back) = (key(BackingKind::Memory, 1), key(BackingKind::Rootfs, 2));
+    let all: HashSet<BackingKey> = [stood_on.clone(), given_back].into();
+    let none = HashSet::new();
+    let stands = |key: &BackingKey| key.execution == 1;
+    assert!(keeper.missing(SERVING, &all, stands).is_empty());
+    for _ in 0..2 {
+        assert!(keeper.missing(SERVING, &none, stands).is_empty());
+    }
+    // Another process serves: what it takes back it may list later. A pass in which none serves
+    // counts for nothing.
+    let next = ProcessState::Serving {
+        pid: 11,
+        start_time: 2,
+    };
+    for process in [next, ProcessState::NotServing, next] {
+        assert!(keeper.missing(process, &none, stands).is_empty());
+    }
+    assert_eq!(
+        keeper.missing(next, &none, stands),
+        std::slice::from_ref(&stood_on)
+    );
+    // Listed again it starts over; once no run stands on it, it is forgotten.
+    let one: HashSet<BackingKey> = [stood_on].into();
+    assert!(keeper.missing(next, &one, stands).is_empty());
+    for _ in 0..5 {
+        assert!(keeper.missing(next, &none, |_| false).is_empty());
+    }
 }

@@ -7,7 +7,7 @@ use agentrun_origin::{FilesystemConfig, OriginConfig};
 use agentrun_ublk::{BlockBacking, DeviceShape};
 use parking_lot::Mutex;
 
-use super::{Composition, compose, import_object_dirs, load_or_mint_identity};
+use super::{Composition, compose, load_or_mint_identity};
 use crate::channel::PeerCheck;
 use crate::driver::{DevicePlane, PlaneDevice, Stands, Unserved};
 use crate::error::Result;
@@ -44,9 +44,6 @@ impl PlaneDevice for FileDevice {
     }
     fn failure(&self) -> Option<String> {
         None
-    }
-    fn in_flight(&self) -> u64 {
-        0
     }
     fn open_block(&self) -> Result<BlockFile> {
         Ok(BlockFile::hold(std::fs::File::open(&self.path).unwrap()))
@@ -126,12 +123,12 @@ async fn a_composed_process_serves_a_memory_backing_through_its_device_plane() {
     let served = Arc::clone(&plane.served);
     let composed = compose(&settings, composition, Some(plane)).await.unwrap();
     assert!(composed.serves_devices);
-    assert_eq!(composed.endpoint.len(), 64);
+    assert_eq!(composed.endpoint.as_ref().unwrap().len(), 64);
     let parts = &composed.parts;
     assert!(parts.service.origin.is_some(), "the durable origin client");
     assert!(parts.service.publications.is_some(), "publication steps");
     assert!(parts.service.imports.is_some(), "named-peer imports");
-    let (_, listener) = parts.provider.as_ref().unwrap();
+    let listener = parts.provider.as_ref().unwrap().listen().await.unwrap();
     assert!(listener.local_addr().unwrap().ip().is_loopback());
     assert!(parts.members.is_some() && parts.admission.is_some());
 
@@ -147,6 +144,83 @@ async fn a_composed_process_serves_a_memory_backing_through_its_device_plane() {
     let mut image = vec![0u8; chain.image.len()];
     served.read_at(0, &mut image).unwrap();
     assert_eq!(image, chain.image, "the device serves the chain's pages");
+}
+
+/// A key file that does not read, an origin whose directory cannot be made and a publication store
+/// whose cannot either: the process is composed all the same, and serves a guest's device.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_no_guest_s_device_needs_keeps_the_process_from_no_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path());
+    let mut composition = composition(dir.path(), true);
+    let chain = memory_chain(32);
+    chain.write_to(&composition.hydration_dirs[0]);
+    let in_the_way = dir.path().join("in-the-way");
+    std::fs::write(&in_the_way, b"no directory").unwrap();
+    composition.artifact_root = in_the_way.join("artifacts");
+    composition.origin = Some(OriginConfig::Filesystem(FilesystemConfig {
+        id: "drill".into(),
+        root: in_the_way.join("origin"),
+    }));
+    let identity = settings.range_identity.parent().unwrap();
+    std::fs::create_dir_all(identity).unwrap();
+    std::fs::write(&settings.range_identity, b"torn").unwrap();
+    std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+    let plane = FilePlane {
+        dir: dir.path().join("dev"),
+        ..FilePlane::default()
+    };
+    let composed = compose(&settings, composition, Some(plane)).await.unwrap();
+    assert!(composed.endpoint.is_none());
+    let parts = &composed.parts;
+    assert!(parts.provider.is_none() && parts.members.is_none());
+    assert!(parts.service.imports.is_none());
+    assert!(parts.service.origin.is_some() && parts.service.publications.is_some());
+    let mut spec = memory_spec(&settings.unit.system_dir, 1, "inc-1");
+    spec.manifest = chain.text.clone();
+    parts
+        .service
+        .backings
+        .open_memory(&serde_json::to_vec(&spec).unwrap())
+        .await
+        .unwrap();
+    // The identity stays as it is: another one would be another node to its peers.
+    assert_eq!(std::fs::read(&settings.range_identity).unwrap(), b"torn");
+}
+
+/// A port that another program has: no record names the endpoint until it is free, and then the
+/// node's peers reach it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_endpoint_that_cannot_be_bound_is_bound_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings(dir.path());
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    settings.provider_bind = taken.local_addr().unwrap();
+    let mut composed = compose::<FilePlane>(&settings, composition(dir.path(), false), None)
+        .await
+        .unwrap();
+    let provider = composed.parts.provider.take().unwrap();
+    let record = provider.record.clone();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, b"of the process before").unwrap();
+    let refused = provider.listen().await;
+    assert!(refused.is_err());
+    assert!(!record.exists());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let serving = tokio::spawn(provider.serve(refused, stop.clone()));
+    drop(taken);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !record.exists() {
+        assert!(std::time::Instant::now() < until, "it is not bound");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let written = std::fs::read(&record).unwrap();
+    let bound: crate::records::peer::PeerEndpointRecord = serde_json::from_slice(&written).unwrap();
+    assert_eq!(bound.bound, settings.provider_bind);
+    assert_eq!(Some(bound.endpoint), composed.endpoint);
+    tokio::net::TcpStream::connect(bound.bound).await.unwrap();
+    stop.cancel();
+    serving.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -386,6 +460,13 @@ impl Drop for Serving {
     }
 }
 
+/// The stores of a composed node, each in turn: where it publishes, and where it installs what it
+/// imported from a peer.
+fn stores(root: &Path) -> [PathBuf; 2] {
+    let [published, installed] = ["data/artifacts", "data"];
+    [published, installed].map(|dir| root.join(dir).join(super::PUBLISHED_DIR))
+}
+
 async fn serving(root: &Path) -> Serving {
     use crate::peer::{ClientSettings, PeerClient, RangeIdentity};
     let consumer = RangeIdentity::from_secret(&[7; 32]).unwrap();
@@ -394,12 +475,15 @@ async fn serving(root: &Path) -> Serving {
     let mut composed = compose::<FilePlane>(&settings, composition(root, true), None)
         .await
         .unwrap();
-    let (server, listener) = composed.parts.provider.take().unwrap();
+    let provider = composed.parts.provider.take().unwrap();
+    let listener = provider.listen().await.unwrap();
+    let server = provider.server;
     let address = listener.local_addr().unwrap();
     let stop = tokio_util::sync::CancellationToken::new();
+    let server_id = composed.endpoint.take().unwrap();
     tokio::spawn(server.serve(listener, stop.clone()));
     let peer =
-        agentrun_remote_reads::PeerEndpoint::parse(&composed.endpoint, "node1/1", vec![address])
+        agentrun_remote_reads::PeerEndpoint::parse(server_id.as_str(), "node1/1", vec![address])
             .unwrap();
     Serving {
         client: PeerClient::new(consumer, "node2/1".into(), ClientSettings::default()),
@@ -413,36 +497,61 @@ fn soon() -> tokio::time::Instant {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_provider_serves_the_chain_documents_the_publication_store_holds() {
+async fn the_provider_serves_the_objects_and_chain_documents_the_node_published_or_imported() {
     use crate::peer::PeerFailure;
-    use crate::peer::wire::{DocumentRead, version};
+    use crate::peer::wire::{DocumentRead, RangePriority, RangeRead, version};
     let dir = tempfile::tempdir().unwrap();
     let serving = serving(dir.path()).await;
-    let store = agentrun_publication::store::PublicationStore::open(
-        &dir.path().join("data/artifacts").join(super::PUBLISHED_DIR),
-    )
-    .unwrap();
-    let document = br#"{"chain":"a document"}"#;
-    let name = content(document);
-    std::fs::write(store.object_path(&name), document).unwrap();
-    let read = |name: agentrun_artifact_format::ObjectName| {
+    let digest_of = |name: agentrun_artifact_format::ObjectName| {
         let agentrun_artifact_format::ObjectName::Content(digest) = name else {
             unreachable!()
         };
-        DocumentRead {
+        digest.as_bytes().to_vec()
+    };
+    let read = |name| DocumentRead {
+        version: version(),
+        request_id: crate::peer::PeerClient::request_id(),
+        digest: digest_of(name),
+        ends: Some(serving.client.ends(&serving.peer)),
+        maximum_bytes: 1 << 20,
+    };
+    for store in stores(dir.path()) {
+        let store = agentrun_publication::store::PublicationStore::open(&store).unwrap();
+        let document = format!(r#"{{"kept at":"{}"}}"#, store.root().display());
+        let name = content(document.as_bytes());
+        std::fs::write(store.object_path(&name), &document).unwrap();
+        let served = serving
+            .client
+            .document(&serving.peer, read(name), soon())
+            .await
+            .unwrap();
+        assert_eq!(served.as_ref(), document.as_bytes());
+        let size = document.len() as u64;
+        let range = RangeRead {
             version: version(),
             request_id: crate::peer::PeerClient::request_id(),
-            digest: digest.as_bytes().to_vec(),
+            artifact_id: String::new(),
+            manifest_digest: vec![0; 32],
+            blob: "memory".into(),
+            object: name.to_string(),
+            object_size: size,
+            first_chunk: 0,
+            chunk_count: 1,
+            offset: 0,
+            length: size,
+            tenant_id: "t0a1b2c3".into(),
             ends: Some(serving.client.ends(&serving.peer)),
-            maximum_bytes: 1 << 20,
-        }
-    };
-    let served = serving
-        .client
-        .document(&serving.peer, read(name), soon())
-        .await
-        .unwrap();
-    assert_eq!(served.as_ref(), document);
+            max_returned_bytes: size,
+            deadline_ms: 2_000,
+            priority: RangePriority::Foreground as i32,
+        };
+        let served = serving
+            .client
+            .range(&serving.peer, range, soon())
+            .await
+            .unwrap();
+        assert_eq!(served.as_ref(), document.as_bytes());
+    }
     let absent = serving
         .client
         .document(
@@ -451,20 +560,11 @@ async fn the_provider_serves_the_chain_documents_the_publication_store_holds() {
             soon(),
         )
         .await;
-    assert!(
-        matches!(
-            absent,
-            Err(PeerFailure::Refused {
-                retryable: false,
-                ..
-            })
-        ),
-        "{absent:?}"
-    );
+    assert!(matches!(absent, Err(PeerFailure::NotHeld)), "{absent:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_provider_serves_the_roots_the_publication_store_keeps() {
+async fn the_provider_serves_the_roots_the_node_published_or_imported() {
     use crate::peer::PeerFailure;
     use crate::peer::wire::{RootRead, version};
     use agentrun_artifact_format::{PublicationRoot, root_name};
@@ -478,10 +578,6 @@ async fn the_provider_serves_the_roots_the_publication_store_keeps() {
     let decoded = PublicationRoot::decode(&bytes).unwrap();
     let artifact = decoded.root().artifact_id;
     let manifest = agentrun_identity::ContentDigest::of_bytes(decoded.root().manifest.bytes());
-    let store = agentrun_publication::store::PublicationStore::open(
-        &dir.path().join("data/artifacts").join(super::PUBLISHED_DIR),
-    )
-    .unwrap();
     let read = |root: agentrun_identity::ObjectDigest| RootRead {
         version: version(),
         request_id: crate::peer::PeerClient::request_id(),
@@ -499,52 +595,18 @@ async fn the_provider_serves_the_roots_the_publication_store_keeps() {
         .root(&serving.peer, read(digest), soon())
         .await;
     assert!(
-        matches!(
-            before,
-            Err(PeerFailure::Refused {
-                retryable: false,
-                ..
-            })
-        ),
+        matches!(before, Err(PeerFailure::NotHeld)),
         "a root the node does not keep is absent: {before:?}"
     );
-    assert_eq!(store.keep_root(&artifact, &bytes).unwrap(), digest);
-    let served = serving
-        .client
-        .root(&serving.peer, read(digest), soon())
-        .await
-        .unwrap();
-    assert_eq!(served.as_ref(), bytes.as_slice());
-}
-
-#[test]
-fn an_import_links_what_the_node_holds_already_and_fetches_only_the_rest() {
-    // A hold sent again (a commit retried) must not fetch a closure the node imported or
-    // published before: the import links from the hydration store, the publication store, and
-    // where the node installs what it imported.
-    let hydrated = vec![
-        PathBuf::from("/data0/hydrated"),
-        PathBuf::from("/data1/hydrated"),
-    ];
-    let dirs = import_object_dirs(
-        &hydrated,
-        Path::new("/data0/artifacts/published/objects"),
-        Path::new("/data0/peer-imports"),
-    );
-    assert_eq!(
-        dirs,
-        vec![
-            PathBuf::from("/data0/hydrated"),
-            PathBuf::from("/data1/hydrated"),
-            PathBuf::from("/data0/artifacts/published/objects"),
-            PathBuf::from("/data0/published/objects"),
-        ]
-    );
-    // Where the store is where the node installs, it is named once.
-    let dirs = import_object_dirs(
-        &hydrated[..1],
-        Path::new("/data0/published/objects"),
-        Path::new("/data0/peer-imports"),
-    );
-    assert_eq!(dirs.len(), 2);
+    for store in stores(dir.path()) {
+        let store = agentrun_publication::store::PublicationStore::open(&store).unwrap();
+        assert_eq!(store.keep_root(&artifact, &bytes).unwrap(), digest);
+        let served = serving
+            .client
+            .root(&serving.peer, read(digest), soon())
+            .await
+            .unwrap();
+        assert_eq!(served.as_ref(), bytes.as_slice());
+        std::fs::remove_file(store.root_path(&digest)).unwrap();
+    }
 }

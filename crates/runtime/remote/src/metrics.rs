@@ -27,6 +27,8 @@ pub struct RemoteMetrics {
     /// The process's proportional set size, in bytes: its private pages and its share of the
     /// pages it maps with other processes. 0 where the kernel states none.
     pub proportional_set_bytes: Gauge,
+    /// The most memory the process's settings let it use, in bytes.
+    pub memory_bound_bytes: Gauge,
     /// How long the process's shared state last left its probe unanswered, in seconds.
     pub unanswered_seconds: Gauge,
     /// How long a task waited for a worker of the background runtime, or waits now, in
@@ -44,6 +46,26 @@ pub struct RemoteMetrics {
     pub peer_dial_micros_total: Counter,
     /// Reads that reused a kept peer connection.
     pub peer_connection_reuses_total: Counter,
+    /// Reads of a named peer asked again: it was busy, or the exchange failed.
+    pub peer_reads_repeated_total: Counter,
+    /// Started devices of nodes that are gone from the host for good, which the sweep stops.
+    pub gone_nodes_devices_total: Counter,
+    /// 1 while the node's peer endpoint is bound.
+    pub peer_endpoint_up: Gauge,
+    /// Digests read with no holder at hand, which the cell is asked about.
+    pub peer_interests: Gauge,
+    /// Digests that left the interests for others, unread the longest.
+    pub peer_interests_dropped_total: Counter,
+    /// Reads of a manifest or a root that name no tenant, about which the cell is not asked.
+    pub peer_reads_without_tenant_total: Counter,
+    /// Fetches of a root or a chain document started.
+    pub documents_fetched_total: Counter,
+    /// Reads of a root or a chain document that joined a fetch in flight.
+    pub documents_joined_total: Counter,
+    /// Requests for a root or a chain document made again after a failure that may pass.
+    pub documents_retried_total: Counter,
+    /// Fetches of a root or a chain document that waited for room for its bytes.
+    pub documents_waited_total: Counter,
     /// Seeds of holders taken.
     pub peer_seeds_total: Counter,
     /// Peer reads served.
@@ -54,8 +76,14 @@ pub struct RemoteMetrics {
     pub peer_serve_busy: Counter,
     /// Background peer reads answered busy.
     pub peer_serve_busy_background: Counter,
+    /// Peer connections ended because their reader took nothing of an answer.
+    pub peer_serve_stalled: Counter,
     /// Peer reads refused by authorization.
     pub peer_serve_unauthorized: Counter,
+    /// Peer reads answered busy because their caller is no current member.
+    pub peer_serve_strangers: Counter,
+    /// Peer connections closed at once: too many handshakes ran, or too many connections were open.
+    pub peer_serve_turned_away: Counter,
     /// Peer reads of what this node does not hold.
     pub peer_serve_not_held: Counter,
     /// Peer reads of what this node holds and could not read.
@@ -64,10 +92,12 @@ pub struct RemoteMetrics {
     pub fill_objects_total: Counter,
     /// Bytes a fill brought in.
     pub fill_bytes_total: Counter,
-    /// Bytes a stopped fill had written whole, which the next one took up again.
+    /// Bytes an ended writer of an object had staged whole, which the next one took up again.
     pub fill_resumed_bytes_total: Counter,
     /// Objects a fill failed.
     pub fill_failures_total: Counter,
+    /// Objects of a memory chain kept from the root that carries them.
+    pub carried_objects_kept_total: Counter,
     /// Flattens that ended flattened.
     pub flattens_total: Counter,
     /// Backing opens.
@@ -94,6 +124,10 @@ pub struct RemoteMetrics {
     pub device_found_wait_micros_total: Counter,
     /// Foundings that gave their block-file place back for a founding place.
     pub device_found_place_trades_total: Counter,
+    /// Devices that stay started with nobody using them now.
+    pub idle_devices: Gauge,
+    /// Opens that joined one of those.
+    pub idle_devices_joined_total: Counter,
     /// Devices kept started ahead of demand now.
     pub device_ahead_devices: Gauge,
     /// Devices started ahead.
@@ -125,6 +159,8 @@ pub struct RemoteMetrics {
     /// Device reads handed off as tasks of the device reads' runtime and not yet answered, by
     /// the kind of device: each waits on a fetch holding no thread.
     pub device_reads_waiting: Gauge<WaitingKind, { WaitingKind::CARDINALITY }>,
+    /// Device reads whose bytes are here and that wait for room among the waiting reads' buffers.
+    pub device_reads_waiting_for_room: Gauge,
     /// The decoded block cache's bound, in bytes.
     pub decoded_cache_capacity_bytes: Gauge,
     /// The bytes it holds.

@@ -14,6 +14,8 @@ pub enum ReadStatus {
     Refused = 2,
     /// Not served now; ask later, hold nothing against the provider.
     Busy = 3,
+    /// The provider does not hold what the read names; ask it for the rest.
+    NotHeld = 4,
 }
 
 /// The priority a range read states.
@@ -53,8 +55,9 @@ pub struct RangeRead {
     pub manifest_digest: Vec<u8>,
     #[prost(string, tag = "5")]
     pub blob: String,
-    #[prost(bytes = "vec", tag = "6")]
-    pub object_digest: Vec<u8>,
+    /// The object's name, by its content or as its writer assigned it.
+    #[prost(string, tag = "6")]
+    pub object: String,
     #[prost(uint64, tag = "7")]
     pub object_size: u64,
     #[prost(uint64, tag = "8")]

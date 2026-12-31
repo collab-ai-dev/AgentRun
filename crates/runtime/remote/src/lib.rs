@@ -25,6 +25,7 @@
 
 pub mod backing;
 pub mod bound;
+mod carried;
 pub mod chains;
 pub mod channel;
 mod checked;
@@ -40,6 +41,7 @@ pub mod fill;
 pub mod flatten;
 pub mod floor;
 pub mod held;
+pub mod held_dirs;
 pub mod hot;
 pub mod inventory;
 pub mod keeper;
@@ -51,8 +53,10 @@ pub mod peer;
 pub mod process;
 pub mod publication;
 pub mod records;
+pub mod rooms;
 pub mod service;
 pub mod settings;
+mod staging;
 pub mod wake;
 
 pub use backing::{BackingDriver, BackingKey, BackingKind, Backings, ServedBacking};

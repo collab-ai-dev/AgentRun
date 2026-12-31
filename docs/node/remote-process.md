@@ -65,13 +65,25 @@ device is put on it with `dup3`, so every descriptor it opens later is above the
 
 9. Bind `<run_dir>/remote.sock` (mode 0600) or take the kept socket; send `READY=1`.
 
-10. Open the peer endpoint ([contracts/peer-transport.md](../contracts/peer-transport.md)) and the
-durable origin client.
+10. Bind the peer endpoint ([contracts/peer-transport.md](../contracts/peer-transport.md)) and record
+it.
 
 11. Open the device stock, take every shared device an earlier process left in hand, then reopen its
 backings ([Health and restart](#health-and-restart)).
 
 12. Serve.
+
+**What no guest's device needs keeps the process from no start.** A process that exits because a port is taken starts again
+and fails again, and every guest of the host waits. So only the steps above it that a device needs refuse a start; the rest is
+named in the log and tried again by itself:
+
+| Part | Where it does not open |
+| --- | --- |
+| Peer endpoint | Bound again after 1 s, doubling to 60 s; `agentrun_remote_peer_endpoint_up` is 0 and no record names the endpoint. The node still reads from its peers |
+| Range identity | One that is missing is minted. One that cannot be read stays as it is, and the process reads from no peer and serves none until it starts again |
+| Durable origin | A credential file that is missing or is no secret file is looked at again; a directory is made by the next write; trusted roots that cannot be read refuse an `https` origin at its handshake. Only a configuration that no wait repairs refuses the start |
+| Publication store, step journal | Each step makes their directories again; one that cannot is refused, retryable |
+| Client of the cell | Each call reads the token and the TLS identity again until they can be read |
 
 On a stop: end its fetches (at most 2 s); stop the device stock's refills (at most 1 s); close every
 block device it holds while it still serves its devices; exit without tearing down any device. It
@@ -87,8 +99,8 @@ under a churn of restores (inferred, not reproduced: a later churn showed no sta
 |---|---|---|
 | A ublk queue's ring loop: take requests, copy each read's answer under user copy, commit answers | A ring thread, beside other queues' loops | `remote.device_ring_threads` (64; 0 means 64). Measured (M-298): at 1,000 restores of 128 checkpoints whose parts the node held, the last guest was ready at 502-513 ms with 64 against 564-638 ms with 16, for 48 more threads and no measured resident memory |
 | A queue's reads and their decode (polled once inline on the ring thread within a small budget) that wait on no fetch, and those that must block on no fetch: a decoded image's file on a cold page cache | The device I/O pool | `remote.device_io_threads` (64) |
-| A memory device's read the node does not hold every byte of (one it holds is answered on its ring thread): handed off, it waits for room among 256 MiB of such reads' buffers holding no buffer and no thread, until the guest read deadline from its hand-off (`remote_read.guest_read_deadline_secs`, 30) and answered an I/O error past it, makes its buffer only then, fetches and decodes; the ring thread copies the answer out and commits it | A task of the device reads' runtime; only a fetch it joins is the serving runtime's | `remote.device_read_threads` (64), which no fill, fetch or publication shares: a guest's fault waits for this read, and on the serving runtime it waited behind work no guest waits for. Measured: at 1,000 restores of 128 checkpoints a read handed off took 6.6 ms on the serving runtime against 0.37 ms answered inline |
-| A served disk base's or an image device's read whose chain lacks bytes the node does not hold (the frames or ranges no decoded block keeps and no local class holds), as its ring thread tells without opening a file or making a read that may wait (bytes it cannot tell so count as lacking): handed off as a memory device's is, it takes room among the same 256 MiB by the same deadline, warms what its chain lacks through the broker (a warm of bytes held fetches nothing), then makes its buffer and decodes on the worker from what is held and from the runs its warms waited for, in the sparse cache yet or not; a read whose warmed bytes went before it read them warms again, at most twice, and fails if they went a third time. A read whose warm fails fails with the warm's reason, and the warms and the wait for a permit keep to the read's one deadline from its hand-off (`agentrun_remote_device_reads_past_deadline_total` counts those past it), so the guest's error comes by the deadline and a fetch never holds a permit. Only a read that lacks nothing and still declines (bytes out of the page cache, a frame that failed its check) or one of a layer with no object to warm reads on a blocking thread of the serving runtime under a permit of the reads the kernel would make wait (below), waiting for it as a task until its deadline; that thread makes the read's own looks into the sparse cache and takes no second permit, and the read may fetch a frame again: never on a device I/O pool thread, which no read that may wait on a fetch holds | A task of the device reads' runtime, as a memory device's read; its last resort a blocking thread of the serving runtime | The same runtime and the same room: a read that waits on a fetch holds no thread, and the queues' depth bounds the tasks (each holds its tag). `agentrun_remote_device_reads_waiting{kind}` counts them |
+| A memory device's read the node does not hold every byte of (one it holds is answered on its ring thread): handed off, it fetches every run it lacks, together, holding no room, no buffer and no thread; once its bytes are here it takes room among 192 MiB of such reads' buffers, makes its buffer and decodes, so reads that wait for a source that answers nothing take no room from another guest's. A read whose bytes were here three times and did not serve it (a frame failed its check) fetches with its buffer, in a room of its own of 64 MiB, so no holder of the first room ever waits for a fetch. The whole read ends by the guest read deadline from its hand-off (`remote_read.guest_read_deadline_secs`, 30), answered an I/O error past it; the ring thread copies the answer out and commits it | A task of the device reads' runtime; only a fetch it joins is the serving runtime's | `remote.device_read_threads` (64), which no fill, fetch or publication shares: a guest's fault waits for this read, and on the serving runtime it waited behind work no guest waits for. Measured: at 1,000 restores of 128 checkpoints a read handed off took 6.6 ms on the serving runtime against 0.37 ms answered inline |
+| A served disk base's or an image device's read whose chain lacks bytes the node does not hold (the frames or ranges no decoded block keeps and no local class holds), as its ring thread tells without opening a file or making a read that may wait (bytes it cannot tell so count as lacking): handed off as a memory device's is, it warms what its chain lacks through the broker (a warm of bytes held fetches nothing), then takes room among the same 192 MiB by the same deadline, makes its buffer and decodes on the worker from what is held and from the runs its warms waited for, in the sparse cache yet or not; a read whose warmed bytes went before it read them warms again, at most twice, and fails if they went a third time. A read whose warm fails fails with the warm's reason, and the warms and the wait for a permit keep to the read's one deadline from its hand-off (`agentrun_remote_device_reads_past_deadline_total` counts those past it), so the guest's error comes by the deadline and a fetch never holds a permit. Only a read that lacks nothing and still declines (bytes out of the page cache, a frame that failed its check) or one of a layer with no object to warm reads on a blocking thread of the serving runtime under a permit of the reads the kernel would make wait (below), waiting for it as a task until its deadline, its buffer in the same room of 64 MiB; that thread makes the read's own looks into the sparse cache and takes no second permit, and the read may fetch a frame again: never on a device I/O pool thread, which no read that may wait on a fetch holds | A task of the device reads' runtime, as a memory device's read; its last resort a blocking thread of the serving runtime | The same runtime and the same room: a read that waits on a fetch holds no thread, and the queues' depth bounds the tasks (each holds its tag). `agentrun_remote_device_reads_waiting{kind}` counts them |
 | Starting devices ahead of demand, and stopping what gone processes left ([ublk-devices.md](ublk-devices.md#device-marks)) | One thread for each kind kept (memory, disk), one device at a time and only while no start runs, and one sweeping thread that ends when its sweep does | 3 |
 | Taking the devices of a gone process back at the start ([ublk-devices.md](ublk-devices.md#recovery-by-a-new-remote-process)) | Threads of their own that end with the last recovery | 64 |
 | Opens, closes and takeovers of backings: their records directories and records, their devices, the block devices' descriptors | The block-file pool (threads `remote-block-file-<n>`), made as jobs need them, kept between jobs and ended after 10 s idle. An open, a close or a takeover takes one of 32 places before it is handed a thread and gives it back on that thread as its work ends, not when its answer's task next runs. A founding of a shared device gives its place back for one of 128 founding places where one is free, and keeps it where none is ([Backings and their records](#backings-and-their-records)) | 32 places and 128 founding places: 160 |
@@ -113,10 +125,15 @@ serve, `waiting_read_threads` + 32 guests' cache writes + 16 background cache wr
 whole-file fetches + the peer serves + 32 record jobs + 4 handoff steps, plus 8, and a lower setting is refused: a permit never waits for a thread.
 Peer imports run 2 at once, peer fetches 2. The process's thread bound is the sum of its terms: the serving runtime's
 workers and blocking threads, the background runtime (its workers and 16 blocking threads), two threads per ring thread, the device I/O pool, the device reads'
-runtime, the control-ring thread, the closing thread, the control channel's thread and workers, the refill threads (2 + the
+runtime (its workers and 8 blocking threads), the control-ring thread, the closing thread, the refill threads (2 + the
 fewer of the queues and `max_vcpus`), the threads that keep devices started ahead (one for each of the two kinds and one
-that sweeps what gone processes left: 3), the threads that take devices back (64), `snapshot.encode_threads`, and the prefault and block-file threads above: 798 threads at
-the defaults.
+that sweeps what gone processes left: 3), the threads that take devices back (64), `snapshot.encode_threads`, the prefault and
+block-file threads above, the threads on which opens found several images beside each other (64 for the process; an open that finds none
+free founds the image on its own thread), those that stop shared devices (32 for each of memory devices, images and disk bases;
+a stop past them waits), and one each for the count of the host's devices, the size of its filesystems, the origin's credentials and
+the removal of an earlier boot's stores: 965 threads at the defaults. To them comes one for each memory device that is
+played back, while it is, at most `node.max_sandboxes`, on a stack of 512 KiB. The channel to the control process is served by tasks
+and has no thread of its own.
 
 **The ring loop.** A queue goes to the ring thread that holds the fewest queues, and counts there from that choice on: queues
 that start together spread, and those of one device are armed at once, each on its thread. The first queue of a device builds every ring
@@ -222,6 +239,12 @@ never the first test: a stuck process may report zero.
 
 3. **A backing ended**, or a serving replacement did not reopen it: the keeper ends the VM.
 
+A backing is lost as well when the serving process lists it no longer although a run of this node still
+stands on it (its directory was removed, for example): after three passes in a row under one process its VM is
+ended. A backing whose records cannot be read is listed as ended, with its directory in the reason: nobody
+will give its guest its device again. What was lost before a control process ever listed it, that process
+does not know.
+
 A pass that panics loses nothing: the keepers come back and the next tick passes.
 
 A VM a keeper ends commits `ended` with `end_reason: backing_lost`
@@ -231,8 +254,13 @@ exit is not recorded as `vmm_exited`; a kill that is not proven leaves the row a
 A verdict ends only a run whose row runs: a start or a restore holds its sandbox's lock until its row
 runs, and the keeper waits out no such lock, so a later pass judges that run once it runs.
 
-Each pass also tells the remote process the closes it missed, and closes backings that no execution of
-the node holds. A run holds each of its backings from the moment the node asks for its open, so a pass
+Beside the passes, on a thread of their own so that a slow close holds up no judgement, the closes that failed
+are asked again, each by its backing's number, and the backings that are left over are closed, eight side by
+side and one round at a time. That "no run holds it" is not enough for the second: the
+table of runs of a control process that starts again fills while it takes inventory, and a close stops
+the device of a guest that may live. So nothing is left over before the inventory ended, nor while the
+row cannot be read, nor while the row is of that execution and in a state in which its VM may run
+(every state but `archiving`, `killing`, `quarantined` and `terminal_local`). A run holds each of its backings from the moment the node asks for its open, so a pass
 never closes a backing whose open runs. It holds them until its VMM exits, whatever its row says: a
 handoff's held VM keeps its backings while its row is `paused`, because a rollback runs it again. A run whose VMM a
 restart adopted holds them in the same way, though an earlier control process opened them.
@@ -454,12 +482,15 @@ snapshot held hot fetched 9 to 11 ranges, about 7.8 MB, against 4 ranges coverin
 ledger of hot entries (one chain of one checkpoint) within `hydration.hot_budget_bytes` (10 GiB), counted from
 what the sparse cache holds, each chunk once. An entry that holds less than half of what it brought in
 is lost, leaves the ledger, and is not filled again for an hour. An entry goes when no pass derives it
-for ten minutes, when its template has not started for `hydration.hot_idle_days` (10), or when the held
-chunks pass the budget (longest unused first); its chunks are then withdrawn from the cache.
+for ten minutes, when its template has not started for `hydration.hot_idle_days` (10, counted from its first fill at the earliest), or when the held
+chunks pass the budget (longest unused first); its chunks that no kept entry names
+are then let go: their records are cleared, and the disk has their space back at once where no backing reads the object, else with
+the object's entry. `agentrun_hot_reclaimed_bytes_total` counts what the disk got back. What the remote process could not let go of is asked for
+again at the next pass.
 
 **A checkpoint whose root names an image-reads document** ([artifacts/formats.md](../artifacts/formats.md#image-reads-document))
-gets one hot job more for each image it recorded that the node does not hold decoded (`hot-image-<chain>`, its key the image's
-chain document): the lay-out fetches the document into the publication store under the root's copy of it, finds each image's chain
+gets one hot job more for each image it recorded that the node does not hold decoded (`hot-image-<chain>-<reads>`, its key the image's
+chain document and a digest of the reads, so templates over one image that read different parts of it each have their job): the lay-out fetches the document into the publication store under the root's copy of it, finds each image's chain
 document among the chains the node was told (its pull of the template records each image's before decoding it), and the job warms the
 image's record through the image's chain, its layers read by the copies the template's push names, cut at
 `hydration.hot_image_cap_bytes` (256 MiB), inside the same `hydration.hot_budget_bytes`. An image whose chain the node was not told,
@@ -495,7 +526,10 @@ completes, at a descriptor below the ublk descriptors.
 ## Held manifests
 
 The remote process's range provider names a manifest digest in its inventory when the node holds any object of that
-digest's entry complete in a served root; peer discovery finds holders from that inventory
+digest's entry complete in a served root. The served roots are the directories that the provider reads: no other list
+exists, so the node states nothing it would not serve. To find the chain documents among the objects, a look in a task of its
+own reads the first bytes of each file once, and a file whole only where it starts as a document does. Peer discovery
+finds holders from that inventory
 ([artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery)). The control process decides what is held and
 keeps its own copy of the index. An entry is a digest a peer reads by, the objects held for it, and, where a canonical
 manifest has the digest, the manifest's binding of blob names to objects; a publication's entry is its closure's blobs and
@@ -555,17 +589,31 @@ every guest's demand read. One deadline covers the whole import and the control 
 1. **Bind.** The worker writes the request to `attempts/<attempt>/order.json` in the attempt's own directory, or reads the
 one there. A different request for the same attempt is refused as invalid.
 
-2. **Documents.** It fetches the publication root, then walks the closure plan. It links each chain document the node
+2. **Documents.** It fetches the publication root, then walks the closure plan. A read the peer answers busy is asked again
+until the import's deadline where no other holder is left to try, and once where one is. An exchange that fails is made
+again on another connection, 4 times or 2 (another holder left), after 50 ms doubling to 500 ms. It links each chain document the node
 already holds (hydration store, materialized documents, publication store, a complete-local origin) and fetches the
 others. It checks each document against its digest either way. A closure over a template names the template's documents
-and never carries them.
+and never carries them. A chain's document must name no object, nor another size of one, that the root's list of the chain
+lacks: such a root is refused here, before an object is fetched, and not by the guest that would miss one. The recorded
+reads of the image a root names are part of the closure.
 
 3. **Objects held.** It links each complete local object at its expected size under a private name, taken before any
-eviction can take the name it is held under. Across filesystems it uses the publication store's verified copy.
+eviction can take the name it is held under. Across filesystems it uses the publication store's verified copy, or copies the
+object and hashes the copy: one that is not the object is removed, and the object is fetched.
 
-4. **Objects fetched.** It fetches the other objects 4 at a time, each in parallel extents, from the named peer only.
-After one object fails it starts no other object, and it drives every started object to its end; it never cancels a
-started object, because its writers must settle while the worker still holds the attempt.
+4. **Objects fetched.** It fetches the other objects 4 at a time, each in parallel extents of 4 MiB (4 of one object and 8 of
+one import at once, the least a provider grants a node), from the named peer only. A blocking thread hashes and writes an
+object's extents in order. An extent that fails is asked for again as a document is; the extents before it stay. Where the
+hydration store is on the attempts' filesystem, an object goes into the store first and is linked into the attempt: an
+import that fails later loses nothing it fetched, and the next attempt links it. After one object fails it starts no other
+object, and it drives every started object to its end.
+
+   **One writer.** An object's staged file in a store, `.staging/<name>`, is claimed under an exclusive lock by whoever
+writes it: a fill, a round's fetch or an import. What an ended writer left whole is taken up again and hashed with the
+rest; a resumed object that does not hash to its digest is fetched once more from its start. A round's fetch waits for
+another writer until its deadline and then finds the object. An import does not wait, since that writer may be a fill nobody
+waits for: it fetches a file of its own in its attempt.
 
 5. **Verify.** It opens the attempt's objects at their sizes and inodes without a payload hash: the peer transport checked
 a fetched object, and this host's own publisher or importer wrote a linked one.
@@ -596,7 +644,7 @@ two more requests. Neither uses discovery or an origin; two run at once.
 | Request | What the remote process does |
 |---|---|
 | `FetchPeerDocument` | Reads one document whole from the named peer, checks it against its digest and answers its bytes, at most `maximum_bytes` |
-| `FetchPeerObjects` | Fetches into the hydration store, for the named tenant and under the named manifest, the objects the store does not hold complete, 4 at a time in Fill-class turns. After one fails it starts no other. It answers `PeerFetched`: the named objects the store now holds complete, their bytes, and the bytes it took from the peer |
+| `FetchPeerObjects` | Fetches into the hydration store, for the named tenant and under the named manifest, the objects the store does not hold complete, 4 at a time in turns of the memory-fill class, each as an import fetches it. After one fails it starts no other. It answers `PeerFetched`: the named objects the store now holds complete, their bytes, the bytes it took from the peer, and why the others are missing where some are |
 
 ## The durable origin client
 
@@ -643,13 +691,23 @@ write-behind rooms, the startup floor).
 | The control process restarts | Nothing changes for the remote process; the new control process re-learns the backings with `List` |
 
 The control process watches the remote process over a health connection (`Watch`, a beat every
-500 ms) and holds a pidfd of the serving process, so a process that exited is not served even before
-the watch reads its connection's end. The process is **hung** after 10 missed beats (5 s), or when its shared state
+500 ms). The end of a watch is the end of the process as far as the node knows: it is **down** until the next beat. A
+dial alone proves nothing, because the service manager keeps the socket of a process that is gone and connects to
+it stay queued; one that finds the queue full gives up after 1 s. The process is **hung** after 10 missed beats (5 s), or when its shared state
 leaves a probe unanswered for 5 s; a silent process is not taken for down before that, which would withdraw the node's
-facts and end every fact stream twice over. The client redials after 100 ms, doubling to 1 s. The process feeds its own
-service-manager watchdog from a probe every 1 s and starves it after 8 s of a serving stall, or once no ring carries its
-device commands ([ublk-devices.md](ublk-devices.md#control-commands)). At a stop it gives fetches
+facts and end every fact stream twice over. Every exchange that waits looks at the judgement each 500 ms and ends, retryably, once
+the process is hung or down; background work has no other bound than a day, since it goes on without its caller and asking
+again only joins it. The client redials after 100 ms, doubling to 1 s. The process feeds its own
+service-manager watchdog from `READY=1` on, since the manager counts from there. While it reopens the backings of an earlier
+process it is fed as long as another one was gone through in the last 300 s (one may wait for its chain at a slow origin, and
+a restart would begin again); once it serves, a probe every 1 s judges it, and it starves after 8 s of a serving stall. In
+both it starves once no ring carries its device commands ([ublk-devices.md](ublk-devices.md#control-commands)). At a stop it gives fetches
 2 s and the device stock 1 s.
+
+**What a process does that does not serve.** While it recovers, and from the begin of a stop on, it tells what it is
+(`Hello`, `Watch`, `List`), takes what it is told (held manifests, peers), and ends work (the cancels, an
+acknowledgement). Everything else is refused, retryably: an open, a close, and every job, fetch and step, whose reads and
+device commands the waiting guests' devices need.
 
 ## Metrics
 
@@ -670,26 +728,28 @@ adds a step and take no lock; what they and the pool wait leave of a request's t
 ## Memory bound
 
 The remote process has no `MemoryMax`, so its memory is bounded by construction, a sum of terms each
-of which a setting bounds:
+of which a setting bounds. The process logs the sum and its terms at the start and serves it as `agentrun_remote_memory_bound_bytes`, beside
+the memory it has (`agentrun_remote_proportional_set_bytes`). On a host with less memory it warns and starts all the same: no load has every term
+full at once.
 
 | Term | Bound |
 |---|---|
 | Decoded block cache | `remote.decoded_cache_mib` (128) |
 | Decode buffer pool | 32 MiB: 512 frames of 64 KiB or 2,048 blocks of 16 KiB |
 | Spare user-copy buffers | 64 MiB ([the ring loop](#threads)) |
-| Buffers of device reads that wait | 256 MiB, one room for every device's reads (memory devices, served disk bases, image devices): a read waiting on a fetch makes its buffer only once it has room among them, and a read past them waits for room as a task that holds none, until its guest read deadline; `agentrun_remote_device_reads_out_of_room_total` counts the reads answered an I/O error there |
+| Buffers of device reads that wait | 256 MiB for every device's reads (memory devices, served disk bases, image devices): 192 MiB for reads whose bytes are here, held while they decode and copy, and 64 MiB for the few that fetch with their buffer. A read past its room waits for it as a task that holds no buffer (`agentrun_remote_device_reads_waiting_for_room`), until its guest read deadline; `agentrun_remote_device_reads_out_of_room_total` counts the reads answered an I/O error there |
 | First windows of guests' requests in flight | `remote.demand_ceiling` (1,024) × 256 KiB; what a window has past them is in the window budget |
 | Document budget | 2 GiB in flight; each document's own length afterward, until its readers release it |
 | Write-behind rooms | 256 MiB guests' runs, 128 MiB background runs |
 | Window budget | `remote.window_budget_mib` (512) |
 | Background requests in flight | `remote.background_budget` (128) × 4 MiB |
 | Device queues | Per device, by queues × depth: no buffer of requests, since a driver without user copy is refused; 195 to 275 KiB of kernel memory measured for a stocked 4-queue device (M-77) |
-| Devices kept started | Host kernel memory, not the process's: about 1.5 MiB each (M-297), at most `pool.ublk.disk.started_high_watermark` (1,024) disk devices and `pool.ublk.memory.low_watermark` (128) memory devices |
+| Devices kept started | Host kernel memory, not the process's: about 1.5 MiB each (M-297), at most `pool.ublk.disk.started_high_watermark` (1,024) devices of disks and as many of images that nobody uses, and `pool.ublk.memory.low_watermark` (128) memory devices |
 | Block device slots | 16,384 reserved descriptors; two for each presented memory device (its read-ahead open and its prefault open) and one for each image device (its read-ahead open) |
 | Prefault buffers | 1 MiB per prefault thread, at most 32 + 8 |
-| Decoded memory frames | 8 frames of 64 KiB per open compressed generation |
+| Decoded memory frames | 8 frames of 64 KiB per open compressed generation, at most one for each of `node.max_sandboxes` |
 | Frame pool for a handoff | 4 steps × `snapshot.encode_threads` × 64 KiB × 2 |
-| Thread stacks | The thread bound × the stack size |
+| Thread stacks | The thread bound × the stack size (2 MiB, and 512 KiB for a memory device's playback) |
 
 `operations/metrics.md` names the gauges that report each term, and
 [architecture/budgets.md](../architecture/budgets.md#remote-process) gives the worked sum for a node

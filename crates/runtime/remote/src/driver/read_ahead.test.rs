@@ -203,9 +203,6 @@ fn a_device_a_plane_does_not_set_keeps_the_hosts_read_ahead() {
         fn failure(&self) -> Option<String> {
             None
         }
-        fn in_flight(&self) -> u64 {
-            0
-        }
         fn open_block(&self) -> crate::error::Result<agentrun_ublk::BlockFile> {
             Err(crate::error::RemoteError::refused("no block device", false))
         }

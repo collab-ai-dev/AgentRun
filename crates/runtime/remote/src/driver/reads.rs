@@ -1,12 +1,14 @@
 //! A memory device's reads: answered on the ring thread where the node holds every byte, and
 //! otherwise handed to a task of the device reads' runtime that holds no thread while it waits.
 //!
-//! A read that must fetch waits for room among the process's buffers of such reads **before**
-//! it makes its own: room for its whole length, or the whole room for a read larger than it. So
-//! a burst of them holds bytes only for the reads actually being served, however full the room
-//! is when a read arrives, and a read past that room waits as a task rather than on a thread.
-//! It waits until its guest read deadline, from its hand-off, and is answered `EIO` past it.
-//! Its room goes back only once its answer is handed to the ring thread.
+//! A read that must fetch holds nothing but its task until its bytes are here: it warms every run
+//! it lacks, together, and only then takes room among the process's buffers of such reads
+//! ([`crate::rooms`]), makes its own, and decodes and copies. So reads that wait for a source that
+//! answers nothing take no room from another guest's. Where the warmed bytes went before the read
+//! took them it warms again, at most [`WARM_AGAIN`] times; what then still declines fetches with its
+//! buffer, in a room of its own. The whole read keeps to its guest read deadline, from its hand-off,
+//! and is answered `EIO` past it. Its room goes back only once its answer is handed to the ring
+//! thread.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,17 +16,11 @@ use std::time::Duration;
 use agentrun_error::BoxError;
 use agentrun_layer_codec::ByteSource;
 use agentrun_pager::{DeviceSource, WaitingSource};
-use agentrun_remote_reads::ByteRoom;
 use agentrun_ublk::{BlockBacking, Detached, Handed};
 use tokio::runtime::Handle;
 
-/// The bytes of memory-device reads waiting on a fetch that the process holds at once.
-pub const DETACHED_READ_BYTES: u64 = 256 << 20;
-
-/// The room the process's device reads that wait share: [`DETACHED_READ_BYTES`].
-pub fn detached_room() -> ByteRoom {
-    ByteRoom::new(DETACHED_READ_BYTES)
-}
+use crate::chains::{WARM_AGAIN, Waiting, out_of_room, past_deadline};
+use crate::rooms::ReadRooms;
 
 /// A memory device's backing: held bytes read on the ring thread, the rest fetched by a task of
 /// the device reads' runtime.
@@ -32,7 +28,7 @@ pub struct MemoryReads<S> {
     waiting: Arc<WaitingSource<S>>,
     source: Arc<DeviceSource<S>>,
     runtime: Handle,
-    room: ByteRoom,
+    rooms: ReadRooms,
     /// A guest's read deadline.
     deadline: Duration,
 }
@@ -45,18 +41,18 @@ impl<S> std::fmt::Debug for MemoryReads<S> {
 
 impl<S: ByteSource + Send + Sync + 'static> MemoryReads<S> {
     /// Serves `source`'s bytes, fetching what the node lacks through `waiting` on `runtime`,
-    /// within `room`, each read that waits for its room until `deadline` after its hand-off.
+    /// within `rooms`, each read until `deadline` after its hand-off.
     pub fn new(
         source: Arc<DeviceSource<S>>,
         waiting: Arc<WaitingSource<S>>,
         runtime: Handle,
-        (room, deadline): (ByteRoom, Duration),
+        (rooms, deadline): (ReadRooms, Duration),
     ) -> Self {
         MemoryReads {
             waiting,
             source,
             runtime,
-            room,
+            rooms,
             deadline,
         }
     }
@@ -78,27 +74,60 @@ impl<S: ByteSource + Send + Sync + 'static> BlockBacking for MemoryReads<S> {
     }
 
     fn read_detached(&self, offset: u64, length: usize, done: Detached) -> Handed {
-        let (waiting, room) = (Arc::clone(&self.waiting), self.room.clone());
+        let (waiting, rooms) = (Arc::clone(&self.waiting), self.rooms.clone());
         let deadline = tokio::time::Instant::now() + self.deadline;
         // The task is dropped where the runtime is gone, and the hand-off then answers EIO.
-        self.runtime.spawn(async move {
-            let counted = crate::chains::Waiting::new(crate::metrics::WaitingKind::Memory);
-            // It waits for room for its whole length (at most the whole room) holding no buffer,
-            // until its deadline, and makes one only once it has that room.
-            let Some(held) = crate::chains::room_until(&room, length as u64, deadline).await else {
-                done.finish(Vec::new(), Err(crate::chains::out_of_room()));
-                drop(counted);
-                return;
-            };
-            let mut buf = done.buffer(length);
-            let read = waiting.read(offset, &mut buf).await.map_err(BoxError::new);
-            done.finish(buf, read);
-            // The buffer counts against the room until its answer is handed back.
-            drop(held);
-            drop(counted);
-        });
+        self.runtime.spawn(read_waiting(
+            waiting,
+            rooms,
+            (offset, length),
+            deadline,
+            done,
+        ));
         Handed::Started
     }
+}
+
+/// What a read says whose fetch took past its deadline.
+const LATE: &str = "a memory device read's fetch did not end by its deadline";
+
+/// Reads `length` bytes at `offset` of the device as a task (see the module).
+async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
+    waiting: Arc<WaitingSource<S>>,
+    rooms: ReadRooms,
+    (offset, length): (u64, usize),
+    deadline: tokio::time::Instant,
+    done: Detached,
+) {
+    let _counted = Waiting::new(crate::metrics::WaitingKind::Memory);
+    for _ in 0..=WARM_AGAIN {
+        let warmed = tokio::time::timeout_at(deadline, waiting.warm(offset, length as u64)).await;
+        let mut delivered = match warmed {
+            Ok(Ok(delivered)) => delivered,
+            Ok(Err(error)) => return done.finish(Vec::new(), Err(BoxError::new(error))),
+            Err(_) => return done.finish(Vec::new(), Err(past_deadline(LATE))),
+        };
+        let Some(_room) = rooms.to_serve(length, deadline).await else {
+            return done.finish(Vec::new(), Err(out_of_room()));
+        };
+        let mut buf = done.buffer(length);
+        match delivered.serve(|| waiting.source().read_held(offset, &mut buf)) {
+            Ok(true) => return done.finish(buf, Ok(())),
+            Ok(false) => {}
+            Err(error) => return done.finish(buf, Err(BoxError::new(error))),
+        }
+    }
+    // Its bytes were here each time and did not serve it: a frame failed its check, which the read
+    // that waits fetches again, or the page cache let them go.
+    let Some(_room) = rooms.to_fetch(length, deadline).await else {
+        return done.finish(Vec::new(), Err(out_of_room()));
+    };
+    let mut buf = done.buffer(length);
+    let read = match tokio::time::timeout_at(deadline, waiting.read(offset, &mut buf)).await {
+        Ok(read) => read.map_err(BoxError::new),
+        Err(_) => Err(past_deadline(LATE)),
+    };
+    done.finish(buf, read);
 }
 
 #[cfg(test)]

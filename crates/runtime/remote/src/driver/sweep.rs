@@ -4,11 +4,14 @@
 //! 1. The started devices, by their records ([`super::hand`]): each is stopped and deleted, on a
 //!    thread of its own, where the mark and the disk's number still say that it is the recorded
 //!    one. A started device that nobody serves holds up every sync of the host.
-//! 2. The devices that were added and never started, by their marks, paced against the starts of
+//! 2. The started devices of a node that is gone from the host for good, by their marks: its
+//!    records went with its directories, and no process of it comes to take them back or to stop
+//!    them. This part runs again each [`GONE_NODES_EVERY`] while the process serves.
+//! 3. The devices that were added and never started, by their marks, paced against the starts of
 //!    this process as a refill is; the stock's stale records; the marks' files that no device
 //!    carries any more.
 //!
-//! Both parts run on this one thread, one after the other: of two threads each could find a
+//! All parts run on this one thread, one after the other: of two threads each could find a
 //! device in the other's hands and leave it there. A device is only touched under the lock of its
 //! mark, and with its ID in this process's hands. A mark that a living process holds is asked
 //! after again.
@@ -20,21 +23,46 @@ use std::time::{Duration, Instant};
 
 use agentrun_ublk::{
     DeviceMark, MayDelete, SWEEP_RETRIES, SWEEP_RETRY_GAP, SystemClock, TURN_WAIT, delete_device,
-    teardown,
+    node_is_gone, teardown,
 };
 use agentrun_ublk_sys::UblkDeviceInfo;
 
 use super::hand::{InHand, StartedRecord};
 use super::stock::{PlaneStock, StockParts, unstarted};
+use crate::metrics::METRICS;
 use crate::records::Loaded;
 
 /// How long the sweep waits for one started device's stop before it goes on with the next one:
 /// the delete waits for whatever has the device open.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
+/// How often the devices of nodes that are gone are looked for.
+const GONE_NODES_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// The sweep thread: one pass, then again [`SWEEP_RETRY_GAP`] apart, at most [`SWEEP_RETRIES`]
-/// times, while one asks to run again.
-pub(super) fn sweep(stock: &Weak<PlaneStock>) {
+/// times, while one asks to run again. Then, on the first such thread (`stays`), the devices of
+/// gone nodes from time to time, until the stock stops.
+pub(super) fn sweep(stock: &Weak<PlaneStock>, stays: bool) {
+    passes(stock);
+    if !stays {
+        return;
+    }
+    let mut last = Instant::now();
+    loop {
+        // Parked, it keeps nothing of the stock; whoever stops the stock wakes it.
+        std::thread::park_timeout(GONE_NODES_EVERY.saturating_sub(last.elapsed()));
+        let Some(stock) = stock.upgrade().filter(|stock| !stock.stopped()) else {
+            return;
+        };
+        if last.elapsed() >= GONE_NODES_EVERY {
+            sweep_gone_nodes(&stock);
+            stock.parts().marks.settle(borne(stock.parts()).as_ref());
+            last = Instant::now();
+        }
+    }
+}
+
+fn passes(stock: &Weak<PlaneStock>) {
     for round in 0..=SWEEP_RETRIES {
         let Some(stock) = stock.upgrade() else {
             return;
@@ -61,6 +89,7 @@ fn pass(stock: &Arc<PlaneStock>) -> bool {
         stock.left_started(dev_id, true);
         again |= sweep_started(stock, hand);
     }
+    again |= sweep_gone_nodes(stock);
     let left = sweep_unstarted(stock);
     stock.parts().marks.settle(borne(stock.parts()).as_ref());
     again | left
@@ -153,6 +182,65 @@ fn sweep_started(stock: &Arc<PlaneStock>, hand: InHand) -> bool {
             return true;
         }
     };
+    stop(stock, hand, disk);
+    false
+}
+
+/// Stops and deletes the started devices of processes whose node is gone from the host for good.
+/// A node whose directory stands may come back for its devices, whatever its records say. Answers
+/// whether to run again: such a process still lives.
+fn sweep_gone_nodes(stock: &Arc<PlaneStock>) -> bool {
+    let parts = stock.parts();
+    let mut again = false;
+    let mut by_mark: BTreeMap<DeviceMark, Vec<u32>> = BTreeMap::new();
+    for (dev_id, info) in observe(parts).unwrap_or_default() {
+        let mark = DeviceMark::new(info.ublksrv_flags).filter(|mark| !parts.marks.holds(*mark));
+        if let Some(mark) = mark.filter(|_| !unstarted(&info)) {
+            by_mark.entry(mark).or_default().push(dev_id);
+        }
+    }
+    // The lock comes second: the next process of a node that is not gone needs it itself.
+    by_mark.retain(|mark, _| node_is_gone(parts.marks.dir(), *mark));
+    for (mark, devices) in by_mark {
+        match parts.marks.may_delete(mark, true) {
+            Ok(MayDelete::Yes) => {}
+            Ok(MayDelete::Never) => continue,
+            Ok(MayDelete::NotNow) | Err(_) => {
+                again = true;
+                continue;
+            }
+        }
+        for dev_id in devices {
+            if stock.stopped() {
+                return false;
+            }
+            let Some(hand) = parts.hands.try_enter(dev_id) else {
+                continue;
+            };
+            let is_theirs =
+                |info: UblkDeviceInfo| info.ublksrv_flags == mark.value() && !unstarted(&info);
+            match (parts.control.info(dev_id), parts.host.disk(dev_id)) {
+                (Ok(info), Ok(disk)) if is_theirs(info) => {
+                    tracing::warn!(
+                        dev_id,
+                        mark = %mark.file_name(),
+                        "a node that is gone from this host left a started device; it is stopped"
+                    );
+                    METRICS.gone_nodes_devices_total.inc();
+                    stock.left_started(dev_id, true);
+                    stop(stock, hand, disk.is_some());
+                }
+                _ => hand.let_go(),
+            }
+        }
+    }
+    again
+}
+
+/// Stops the device in `hand`, which has a `disk` or none, and deletes it, on a thread of its
+/// own: the delete waits for whatever has the device open, and this waits [`STOP_WAIT`] at most.
+fn stop(stock: &Arc<PlaneStock>, hand: InHand, disk: bool) {
+    let dev_id = hand.dev_id();
     let (ended, wait) = sync_channel(1);
     let deleter = Arc::clone(stock);
     let spawned = std::thread::Builder::new()
@@ -170,7 +258,7 @@ fn sweep_started(stock: &Arc<PlaneStock>, hand: InHand) -> bool {
                 Ok(()) => {
                     hand.gone();
                     deleter.left_started(dev_id, false);
-                    tracing::debug!(dev_id, state = ?record.state, "the sweep stopped a gone process's device");
+                    tracing::debug!(dev_id, "the sweep stopped a gone process's device");
                 }
                 Err(error) => {
                     tracing::warn!(dev_id, %error, "a gone process's started device cannot be deleted");
@@ -180,7 +268,7 @@ fn sweep_started(stock: &Arc<PlaneStock>, hand: InHand) -> bool {
         });
     if let Err(error) = spawned {
         tracing::warn!(dev_id, %error, "no thread stops a gone process's device");
-        return false;
+        return;
     }
     if wait.recv_timeout(STOP_WAIT).is_err() {
         tracing::warn!(
@@ -188,7 +276,6 @@ fn sweep_started(stock: &Arc<PlaneStock>, hand: InHand) -> bool {
             "something has a gone process's device open; it goes with it"
         );
     }
-    false
 }
 
 /// Deletes the unstarted devices of gone processes, and removes what says nothing any more.

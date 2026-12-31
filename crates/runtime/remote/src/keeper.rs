@@ -10,7 +10,9 @@
 //!    ended. When several devices hang at once, the keeper waits 60 s for a process restart
 //!    first. A device whose count of requests in flight cannot be read is not judged that pass
 //!    and keeps its clock.
-//! 3. **A backing ended**, or a serving replacement did not reopen it: the VM is ended.
+//! 3. **A backing ended**, or a serving replacement did not reopen it: the VM is ended. So is it
+//!    where the serving process lists a backing no longer that it listed before, in
+//!    [`MISSING_PASSES`] passes in a row: nobody will give its guest its device again.
 //!
 //! The judgment is pure: what it reads is handed to it, so every rule is tested on every host.
 
@@ -26,6 +28,10 @@ pub const MEMORY_HANG_GRACE: Duration = Duration::from_secs(30);
 
 /// How long several devices that hang at once wait for a process restart.
 pub const MANY_HANG_WAIT: Duration = Duration::from_secs(60);
+
+/// The passes in a row in which a backing must be missing from the list. The list of one pass may
+/// be read before an open ends that another record of the pass knows of already.
+pub const MISSING_PASSES: u32 = 3;
 
 /// What a keeper is configured with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +139,10 @@ pub struct Keeper {
     watches: HashMap<DeviceKey, Watch>,
     /// Since when more than one device hangs under the serving process.
     many_since: Option<Instant>,
+    /// The backings listed so far on which a run stands, each with the passes in a row in which the
+    /// process `known_by` listed it no longer.
+    known: HashMap<BackingKey, u32>,
+    known_by: Option<(i32, u64)>,
 }
 
 impl Keeper {
@@ -143,7 +153,36 @@ impl Keeper {
             process: None,
             watches: HashMap::new(),
             many_since: None,
+            known: HashMap::new(),
+            known_by: None,
         }
+    }
+
+    /// The backings that `process` does not know although a run stands on them (`stands`): each was
+    /// listed before, and is missing from `listed` for [`MISSING_PASSES`] passes in a row. The
+    /// caller observes them as not served.
+    pub fn missing(
+        &mut self,
+        process: ProcessState,
+        listed: &HashSet<BackingKey>,
+        stands: impl Fn(&BackingKey) -> bool,
+    ) -> Vec<BackingKey> {
+        let ProcessState::Serving { pid, start_time } = process else {
+            return Vec::new();
+        };
+        if self.known_by.replace((pid, start_time)) != Some((pid, start_time)) {
+            self.known.values_mut().for_each(|missed| *missed = 0);
+        }
+        self.known
+            .retain(|key, _| listed.contains(key) || stands(key));
+        for (key, missed) in &mut self.known {
+            *missed = if listed.contains(key) { 0 } else { *missed + 1 };
+        }
+        for key in listed {
+            self.known.entry(key.clone()).or_default();
+        }
+        let missing = self.known.iter().filter(|(_, n)| **n >= MISSING_PASSES);
+        missing.map(|(key, _)| key.clone()).collect()
     }
 
     fn hang_after(&self, kind: BackingKind) -> Duration {

@@ -200,11 +200,6 @@ pub trait ServedBacking: Send + Sync + fmt::Debug {
     /// Publishes its read record now.
     fn flush_reads(&self) -> Result<()>;
 
-    /// Requests or faults it holds unanswered now.
-    fn in_flight(&self) -> u64 {
-        0
-    }
-
     /// Each lower image's device and block device, in attach order; none for a whole disk.
     fn lowers(&self) -> Vec<(u32, PathBuf)> {
         Vec::new()
@@ -277,6 +272,12 @@ pub trait BackingDriver: Send + Sync + fmt::Debug {
 
     /// Leaves every device started for the next process, once no backing uses one. Blocking.
     fn leave_devices(&self) {}
+
+    /// Stops the devices that stay started with nobody using them, and waits for them for a time;
+    /// answers how many are gone. Blocking.
+    fn release_idle(&self) -> u64 {
+        0
+    }
 
     /// Whether a start that adds a device would take one of the host's last.
     fn device_room_low(&self) -> bool {

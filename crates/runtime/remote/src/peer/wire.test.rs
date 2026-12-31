@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use agentrun_artifact_format::ObjectName;
 use prost::Message;
 
 use super::{RangeAnswer, RangePriority, RangeRead, ReadStatus, admits};
@@ -25,14 +26,20 @@ fn the_valid_vectors_decode_to_their_values_and_encode_back() {
                 let read = RangeRead::decode(encoded.as_slice()).unwrap();
                 assert!(admits(read.version.as_ref()));
                 assert_eq!(read.request_id, bytes(&value["request_id"]));
-                assert_eq!(read.artifact_id, value["artifact_id"].as_str().unwrap());
+                // What a reader cannot name, or is 0, is not in the message.
+                let number = |name: &str| value[name].as_u64().unwrap_or_default();
+                assert_eq!(
+                    read.artifact_id,
+                    value["artifact_id"].as_str().unwrap_or_default()
+                );
                 assert_eq!(read.manifest_digest, bytes(&value["manifest_digest"]));
                 assert_eq!(read.blob, value["blob"].as_str().unwrap());
-                assert_eq!(read.object_digest, bytes(&value["object_digest"]));
+                assert_eq!(read.object, value["object"].as_str().unwrap());
+                assert!(ObjectName::parse(&read.object).is_ok(), "{}", read.object);
                 assert_eq!(read.object_size, value["object_size"].as_u64().unwrap());
-                assert_eq!(read.first_chunk, value["first_chunk"].as_u64().unwrap());
+                assert_eq!(read.first_chunk, number("first_chunk"));
                 assert_eq!(read.chunk_count, value["chunk_count"].as_u64().unwrap());
-                assert_eq!(read.offset, value["offset"].as_u64().unwrap());
+                assert_eq!(read.offset, number("offset"));
                 assert_eq!(read.length, value["length"].as_u64().unwrap());
                 assert_eq!(read.tenant_id, value["tenant_id"].as_str().unwrap());
                 assert_eq!(
@@ -46,8 +53,13 @@ fn the_valid_vectors_decode_to_their_values_and_encode_back() {
             "agentrun.peer.v1.RangeAnswer" => {
                 let answer = RangeAnswer::decode(encoded.as_slice()).unwrap();
                 assert_eq!(answer.request_id, bytes(&value["request_id"]));
-                assert_eq!(answer.status, ReadStatus::Busy as i32);
-                assert!(answer.retryable);
+                let (status, retryable) = match value["status"].as_str().unwrap() {
+                    "READ_STATUS_BUSY" => (ReadStatus::Busy, true),
+                    "READ_STATUS_NOT_HELD" => (ReadStatus::NotHeld, false),
+                    other => panic!("a status {other}"),
+                };
+                assert_eq!(answer.status, status as i32);
+                assert_eq!(answer.retryable, retryable);
                 assert_eq!(answer.encode_to_vec(), encoded);
             }
             other => panic!("a vector of {other}"),

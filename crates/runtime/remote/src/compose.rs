@@ -24,7 +24,6 @@ use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::OriginTarget;
 use agentrun_remote_reads::{Engine, MissingReport, OriginSource, RemoteSource};
 use snafu::ResultExt;
-use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 
 use crate::backing::{BackingDriver, Backings, BackingsSettings, LIVENESS_INTERVAL, NoDriver};
@@ -34,14 +33,15 @@ use crate::copies::{CellCalls, CellCopies};
 use crate::documents::DocumentFetches;
 use crate::driver::{DeviceDriver, DevicePlane};
 use crate::durable::{DurableOrigin, PublishPermits};
-use crate::error::{IoSnafu, LayerSnafu, OriginSnafu, PublicationSnafu, Result};
+use crate::error::{IoSnafu, LayerSnafu, OriginSnafu, Result};
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
+use crate::held_dirs::HeldDirs;
 use crate::missing::MissingCopies;
 use crate::peer::{
     Authorization, ClientSettings, LocalHeld, MemberView, PeerClient, PeerImports, PeerServer,
     ProviderAdmission, RangeIdentity,
 };
-use crate::process::{DiscoveryRecords, ProcessParts};
+use crate::process::{DiscoveryRecords, PeerProvider, ProcessParts};
 use crate::publication::PublicationSteps;
 use crate::service::ServiceParts;
 use crate::settings::ProcessSettings;
@@ -83,46 +83,6 @@ pub struct Composition {
     /// run that no stopped guest waits for; none leaves both on the runtime that starts the
     /// process.
     pub background: Option<Handle>,
-}
-
-/// Where the peer provider reads what this node holds: objects in the hydration store and the
-/// publication store; canonical documents (chain documents are content-named objects) in the
-/// publication store, then the hydration store; publication roots where the publication store
-/// keeps them.
-pub fn held_dirs(
-    hydration_dirs: &[PathBuf],
-    store: &PublicationStore,
-) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-    let mut objects = hydration_dirs.to_vec();
-    objects.push(store.objects());
-    let mut documents = vec![store.objects()];
-    documents.extend(hydration_dirs.iter().cloned());
-    (objects, documents, vec![store.roots()])
-}
-
-/// Where the node installs the objects of a closure imported from a peer, beside the imports
-/// root: `<data>/published/objects`.
-pub const INSTALLED_OBJECTS: [&str; 2] = ["published", "objects"];
-
-/// The directories a peer import links complete objects from before it fetches any: the
-/// hydration store, the publication store and where the node installs what it imported, so a
-/// hold sent again for a closure the node holds fetches nothing.
-pub fn import_object_dirs(
-    hydration_dirs: &[PathBuf],
-    store_objects: &Path,
-    imports_root: &Path,
-) -> Vec<PathBuf> {
-    let mut dirs = hydration_dirs.to_vec();
-    dirs.push(store_objects.to_path_buf());
-    if let Some(data) = imports_root.parent() {
-        let installed = INSTALLED_OBJECTS
-            .iter()
-            .fold(data.to_path_buf(), |dir, part| dir.join(part));
-        if !dirs.contains(&installed) {
-            dirs.push(installed);
-        }
-    }
-    dirs
 }
 
 /// Loads the range identity at `path`, or mints it where no file exists: 32 random bytes, mode
@@ -169,42 +129,35 @@ pub fn load_or_mint_identity(path: &Path) -> Result<RangeIdentity> {
 /// Opens the durable origin `config` names, a body that stays silent for `body_stall_percent` of
 /// its request's timeout given up (`remote_read.body_stall_percent`).
 pub fn open_origin(config: &OriginConfig, body_stall_percent: u32) -> Result<Origin> {
-    let client = OriginClient::new(agentrun_origin::ClientSettings {
+    let settings = agentrun_origin::ClientSettings {
         body_stall_percent,
         ..agentrun_origin::ClientSettings::default()
-    })
-    .context(OriginSnafu)?;
-    Origin::open(config, &client).context(OriginSnafu)
-}
-
-/// The sparse chunk cache at `dir`. One that cannot be opened is none: every read still
-/// answers, from its other classes, and the node says so.
-fn open_sparse_cache(dir: &Path) -> Option<Arc<dyn agentrun_remote_reads::ChunkStore>> {
-    match agentrun_remote_reads::SparseCache::new(dir) {
-        Ok(cache) => Some(Arc::new(cache)),
-        Err(error) => {
-            tracing::warn!(
-                dir = %dir.display(),
-                %error,
-                "the sparse chunk cache is not open: every read that misses fetches"
-            );
-            None
+    };
+    let client = match OriginClient::new(settings.clone()) {
+        Err(error @ agentrun_origin::OriginError::TlsRoots { .. }) => {
+            tracing::error!(%error, "the host's trusted roots are not read: an https origin is refused at its handshake");
+            OriginClient::plain(settings)
         }
-    }
+        opened => opened,
+    };
+    Origin::late(config, &client.context(OriginSnafu)?).context(OriginSnafu)
 }
 
 /// The composed process: its parts, and what the composition decided.
 #[derive(Debug)]
 pub struct Composed {
     pub parts: ProcessParts,
-    /// The peer endpoint's ID.
-    pub endpoint: String,
+    /// The peer endpoint's ID; none where the range identity cannot be read, so that the process
+    /// reads from no peer and serves none.
+    pub endpoint: Option<String>,
     /// Whether backings are served by a device plane.
     pub serves_devices: bool,
 }
 
 /// Composes the remote process over `plane` (none: every backing open is refused as
-/// unsupported). Binds the provider's listener where the node serves its peers.
+/// unsupported). What the process offers and does not need for a guest's device (the peer endpoint,
+/// the range identity, the origin, the publication store) keeps it from no start: what does not
+/// open is named in the log, and refused or tried again by itself.
 pub async fn compose<P: DevicePlane + 'static>(
     settings: &ProcessSettings,
     composition: Composition,
@@ -251,10 +204,12 @@ pub async fn compose<P: DevicePlane + 'static>(
             }
         });
     let published = composition.artifact_root.join(PUBLISHED_DIR);
-    let store = PublicationStore::open(&published).context(PublicationSnafu)?;
+    let store = PublicationStore::at(&published);
     let fill_sources = FillSources {
         engine: Arc::clone(&engine),
-        cache: open_sparse_cache(&composition.sparse_cache_dir),
+        cache: Some(Arc::new(agentrun_remote_reads::SparseCache::new(
+            &composition.sparse_cache_dir,
+        ))),
         sources,
         peers: None,
     };
@@ -282,7 +237,11 @@ pub async fn compose<P: DevicePlane + 'static>(
     });
     let publications: Option<Arc<dyn PublicationSteps>> = match &origin {
         Some(origin) => {
-            let journal = StepJournal::open(&settings.unit.system_dir).context(PublicationSnafu)?;
+            let journal = StepJournal::at(&settings.unit.system_dir);
+            // Each step makes them again where they are missing.
+            if let Err(error) = store.make_dirs().and_then(|()| journal.make_dir()) {
+                tracing::error!(%error, "the publication store does not open yet: steps are refused, retryable");
+            }
             let encode_threads = usize::try_from(settings.bounds.encode_threads).unwrap_or(1);
             let target = OriginTarget::with_permits(
                 origin.clone(),
@@ -306,16 +265,28 @@ pub async fn compose<P: DevicePlane + 'static>(
         None => None,
     };
 
-    let identity = load_or_mint_identity(&settings.range_identity)?;
-    let endpoint = identity.endpoint_id();
-    let client = PeerClient::new(
-        identity.clone(),
-        composition.node_instance.clone(),
-        ClientSettings {
-            concurrency_limit: settings.admission.concurrency_limit,
-            ..ClientSettings::default()
-        },
-    );
+    let identity = match load_or_mint_identity(&settings.range_identity) {
+        Ok(identity) => Some(identity),
+        Err(error) => {
+            let error = crate::error::chain_text(&error);
+            tracing::error!(
+                error,
+                "the range identity is not read: no peer is read and none served"
+            );
+            None
+        }
+    };
+    let endpoint = identity.as_ref().map(|identity| identity.endpoint_id());
+    let client = identity.clone().map(|identity| {
+        PeerClient::new(
+            identity,
+            composition.node_instance.clone(),
+            ClientSettings {
+                concurrency_limit: settings.admission.concurrency_limit,
+                ..ClientSettings::default()
+            },
+        )
+    });
     let imports_root = composition
         .hydration_dirs
         .first()
@@ -324,29 +295,30 @@ pub async fn compose<P: DevicePlane + 'static>(
             || settings.unit.system_dir.join(IMPORTS_DIR),
             |dir| dir.join(IMPORTS_DIR),
         );
-    let peer_client = Arc::clone(&client);
+    let peer_client = client.clone();
     // A fill reads the holders discovery names, as a backing does, and so do the reads of roots
     // and chain documents.
-    fills.set_peers(Arc::clone(&client));
-    if let Some(durable) = &durable {
-        durable.set_peers(crate::durable::DocumentPeers::new(
-            Arc::clone(&engine),
-            Arc::clone(&client),
-        ));
+    if let Some(client) = &client {
+        fills.set_peers(Arc::clone(client));
+        if let Some(durable) = &durable {
+            durable.set_peers(crate::durable::DocumentPeers::new(
+                Arc::clone(&engine),
+                Arc::clone(client),
+            ));
+        }
     }
-    let object_dirs =
-        import_object_dirs(&composition.hydration_dirs, &store.objects(), &imports_root);
-    // A backing reads whole the objects a peer import installed for the node, as an import does.
-    let complete = object_dirs.clone();
-    let complete_dirs = object_dirs.clone();
-    let imports = PeerImports::new(
-        client,
-        imports_root,
-        object_dirs,
-        engine.scheduler().clone(),
-    );
-    let (objects, documents, roots) = held_dirs(&composition.hydration_dirs, &store);
-    let (provider, members, admission) = if settings.provider_enabled {
+    let held = HeldDirs::new(&composition.hydration_dirs, store.root(), &imports_root);
+    let imports = client.map(|client| {
+        PeerImports::new(
+            client,
+            imports_root,
+            held.objects.clone(),
+            Some(Arc::clone(fills.hydration())),
+            engine.scheduler().clone(),
+        )
+    });
+    let served_as = identity.filter(|_| settings.provider_enabled);
+    let (provider, members, admission) = if let Some(identity) = served_as {
         let members = MemberView::new();
         let authorization = if settings.allowed_endpoints.is_empty() {
             Authorization::Membership(Arc::clone(&members))
@@ -365,30 +337,15 @@ pub async fn compose<P: DevicePlane + 'static>(
             composition.node_instance.clone(),
             authorization,
             admission.clone(),
-            Arc::new(LocalHeld::new(objects, documents.clone(), roots.clone())),
+            Arc::new(LocalHeld::new(held.clone())),
             settings.provider,
         )?;
-        let listener = TcpListener::bind(settings.provider_bind)
-            .await
-            .context(IoSnafu {
-                what: "bind the peer endpoint at",
-                path: PathBuf::from(settings.provider_bind.to_string()),
-            })?;
-        // The control process states the endpoint to its cell from this record.
-        if let Ok(bound) = listener.local_addr() {
-            let record = crate::records::peer::PeerEndpointRecord {
-                endpoint: endpoint.clone(),
-                bound,
-            };
-            let path = settings
-                .unit
-                .run_dir
-                .join(crate::records::peer::PEER_ENDPOINT_RECORD);
-            if let Err(error) = crate::records::store(&path, &record) {
-                tracing::warn!(%error, "the peer endpoint's record was not written");
-            }
-        }
-        (Some((server, listener)), Some(members), Some(admission))
+        let provider = PeerProvider {
+            server,
+            bind: settings.provider_bind,
+            record: (settings.unit.run_dir).join(crate::records::peer::PEER_ENDPOINT_RECORD),
+        };
+        (Some(provider), Some(members), Some(admission))
     } else {
         (None, None, None)
     };
@@ -406,12 +363,12 @@ pub async fn compose<P: DevicePlane + 'static>(
                 plane,
                 &settings.unit.run_dir,
                 fill_sources,
-                complete,
+                held.objects.clone(),
                 settings.driver,
                 runtime.clone(),
                 composition.device_reads.clone().unwrap_or(runtime),
             )
-            .with_peers(Arc::clone(&peer_client))
+            .with_peers(peer_client)
             .with_decoded_option(
                 decoded
                     .clone()
@@ -439,7 +396,7 @@ pub async fn compose<P: DevicePlane + 'static>(
             fills: Some(fills),
             publications,
             origin: durable,
-            imports: Some(imports),
+            imports,
             stock,
         },
         channel: ChannelSettings::new(composition.channel),
@@ -447,9 +404,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         members,
         admission,
         discovery: Some(DiscoveryRecords::under(&settings.unit.run_dir)),
-        inventory_dirs: complete_dirs,
-        inventory_documents: documents,
-        inventory_roots: roots,
+        held,
         measured: vec![hydration],
         measure_every: settings.measure_every.max(Duration::from_millis(100)),
         decoded,

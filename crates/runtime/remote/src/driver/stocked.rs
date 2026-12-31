@@ -143,10 +143,6 @@ impl PlaneDevice for Held {
         self.device.failure()
     }
 
-    fn in_flight(&self) -> u64 {
-        self.device.in_flight()
-    }
-
     fn open_block(&self) -> Result<BlockFile> {
         let opened = self.device.open_block()?;
         let sequence = self.parts.host.opened(&opened).map_err(device_error)?;
@@ -235,10 +231,6 @@ impl PlaneDevice for Bare {
 
     fn failure(&self) -> Option<String> {
         None
-    }
-
-    fn in_flight(&self) -> u64 {
-        0
     }
 
     fn open_block(&self) -> Result<BlockFile> {

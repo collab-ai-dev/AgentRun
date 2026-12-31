@@ -351,13 +351,6 @@ impl ServedBacking for Membership {
         }
     }
 
-    fn in_flight(&self) -> u64 {
-        self.check();
-        self.devices
-            .device(&self.name)
-            .map_or(0, |device| device.in_flight())
-    }
-
     fn devices(&self) -> BackingDevices {
         BackingDevices {
             device: Some(self.name.clone()),
@@ -410,10 +403,6 @@ impl ServedBacking for Paired {
     /// The base's reads are the image's: the part's device records none.
     fn flush_reads(&self) -> Result<()> {
         self.base.flush_reads()
-    }
-
-    fn in_flight(&self) -> u64 {
-        self.part.in_flight().saturating_add(self.base.in_flight())
     }
 
     fn devices(&self) -> BackingDevices {

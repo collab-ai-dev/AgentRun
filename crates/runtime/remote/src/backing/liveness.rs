@@ -1,8 +1,8 @@
 //! The liveness record: one count that grows only while a serving unit answers its guest
 //! (faults and pages for a fault loop, requests and pages for a memory device, requests for a
-//! disk). It holds no metric. The path that moves the count wakes the unit's writer, which
-//! writes at most once a second and once more when the unit ends. A unit whose guest asks
-//! nothing writes nothing.
+//! disk). It holds no metric. The path that moves the count wakes the unit's writer where that
+//! waits for it, which writes at most once a second and once more when the unit ends. A unit whose
+//! guest asks nothing writes nothing.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +17,11 @@ use crate::records::{RecordVersion, store};
 /// The writer writes at most once in this interval.
 pub const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// A word on cache lines of its own.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct Apart(AtomicBool);
+
 /// A serving unit's liveness count.
 #[derive(Debug, Default)]
 pub struct Liveness {
@@ -24,6 +29,9 @@ pub struct Liveness {
     /// The count its record holds already: none for a new unit, its predecessor's for a
     /// replacement.
     recorded: u64,
+    /// The writer waits for the count to move. Every answered request looks at it, so it lies
+    /// apart from the count that each of them writes.
+    writer_waits: Apart,
     moved: Notify,
     ended: AtomicBool,
     /// Wakes the writer out of its interval's wait once the unit ended.
@@ -50,8 +58,13 @@ impl Liveness {
         if n == 0 {
             return;
         }
-        self.count.fetch_add(n, Ordering::Relaxed);
-        self.moved.notify_one();
+        // In one order with the writer's: it says that it waits, and then looks at the count.
+        self.count.fetch_add(n, Ordering::SeqCst);
+        if self.writer_waits.0.load(Ordering::SeqCst)
+            && self.writer_waits.0.swap(false, Ordering::AcqRel)
+        {
+            self.moved.notify_one();
+        }
     }
 
     /// The count now.
@@ -74,11 +87,16 @@ impl Liveness {
     /// the end; a count that never moved is never written.
     pub async fn write_loop(self: Arc<Self>, path: PathBuf, interval: Duration) {
         let mut written = self.recorded;
+        let mut seen = self.recorded;
         loop {
-            if !self.has_ended() {
+            self.writer_waits.0.store(true, Ordering::SeqCst);
+            // A write that failed is tried again only with the next request.
+            if self.count.load(Ordering::SeqCst) == seen && !self.has_ended() {
                 self.moved.notified().await;
             }
+            self.writer_waits.0.store(false, Ordering::Relaxed);
             let count = self.count();
+            seen = count;
             if written != count {
                 let target = path.clone();
                 let stored = tokio::task::spawn_blocking(move || {

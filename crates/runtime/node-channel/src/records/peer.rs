@@ -181,6 +181,9 @@ pub struct PeerFetched {
     pub objects: Vec<ObjectDigest>,
     pub bytes: u64,
     pub fetched_bytes: u64,
+    /// Why the named objects are not all among them, where they are not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 /// One holder of a seed.

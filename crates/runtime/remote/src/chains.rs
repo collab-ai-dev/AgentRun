@@ -22,13 +22,14 @@ use agentrun_artifact_format::{
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
 use agentrun_pager::{GenerationChain, GenerationPages, PageFetch};
-use agentrun_remote_reads::{ByteRoom, Delivered, ObjectRef, RangeBroker, RoomGuard};
+use agentrun_remote_reads::{Delivered, ObjectRef, RangeBroker};
 use agentrun_ublk::{Detached, Handed};
 use snafu::ResultExt;
 use tokio::runtime::Handle;
 
 use crate::error::{BackingSnafu, FormatSnafu, LayerSnafu, PagerSnafu, RemoteError, Result};
 use crate::metrics::{METRICS, WaitingKind};
+use crate::rooms::ReadRooms;
 
 /// The most bytes of a bitmap or a frame index read whole.
 pub const MAX_INDEX_BYTES: u64 = 256 << 20;
@@ -379,6 +380,17 @@ impl<S: ByteSource> ByteSource for Bootstrapped<S> {
         self.source.withdraw(offset, length)
     }
 
+    fn read_again(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> std::result::Result<bool, Self::Error> {
+        let length = buf.len() as u64;
+        self.bootstrap.withdraw(&self.object, offset, length);
+        self.source.read_again(offset, buf, check)
+    }
+
     fn format_checked(&self) {
         self.source.format_checked();
     }
@@ -390,7 +402,7 @@ thread_local! {
 
 /// How many times a waiting read warms its chain's lacking bytes again where they went before it
 /// read them, before it reads on a blocking thread.
-const WARM_AGAIN: usize = 2;
+pub(crate) const WARM_AGAIN: usize = 2;
 
 /// What lets a disk chain's device read that waits on a fetch run as a task: the broker its
 /// layers' objects are warmed through, and each layer's object (as its reads name it) by its
@@ -404,8 +416,8 @@ pub struct WaitingReads {
     pub objects: Vec<ObjectRef>,
     /// The device reads' runtime.
     pub runtime: Handle,
-    /// The room every device's waiting reads share.
-    pub room: ByteRoom,
+    /// The rooms every device's waiting reads share.
+    pub rooms: ReadRooms,
     /// The runtime whose blocking threads run a read that must block.
     pub blocking: Handle,
     /// The kind of device, as the gauge of waiting reads counts it.
@@ -524,17 +536,6 @@ impl Drop for Waiting {
     }
 }
 
-/// Waits for `length` bytes of `room` until `deadline`, a read's; none past it.
-pub(crate) async fn room_until(
-    room: &ByteRoom,
-    length: u64,
-    deadline: tokio::time::Instant,
-) -> Option<RoomGuard> {
-    tokio::time::timeout_at(deadline, room.take(length))
-        .await
-        .ok()
-}
-
 /// What a read answers that its warm or its wait for a waiting-read permit took past its
 /// deadline, counted.
 pub(crate) fn past_deadline(what: &'static str) -> BoxError {
@@ -551,9 +552,9 @@ pub(crate) fn out_of_room() -> BoxError {
     ))
 }
 
-/// Reads `length` bytes at `offset` of `reader` as a task: room for the whole length first
-/// (at most the whole room), waited for until the read's `deadline` and answered `EIO` past
-/// it, then the warms of what the chain lacks, then the read from held bytes and the bytes its
+/// Reads `length` bytes at `offset` of `reader` as a task: the warms of what the chain lacks
+/// first, then room for the whole length (at most the whole room), waited for until the read's
+/// `deadline` and answered `EIO` past it, then the read from held bytes and the bytes its
 /// warms waited for (whether or not their runs are in the sparse cache yet), decoded on this
 /// worker into a buffer made only once they are here. Where warmed bytes went before the read
 /// took them (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`]
@@ -561,7 +562,7 @@ pub(crate) fn out_of_room() -> BoxError {
 /// wait for a permit keep to the read's one deadline. Only a read that lacks nothing and still
 /// declines (bytes out of the page cache, a frame that failed its check), or one of a layer
 /// with no object to warm, runs as the read that may block, on a blocking thread under a
-/// waiting-read permit. The room goes back once the answer is handed to the ring thread.
+/// waiting-read permit, in the room of reads that fetch with their buffer. The room goes back once the answer is handed to the ring thread.
 async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     reader: Arc<ChainReader<S>>,
     waiting: Arc<WaitingReads>,
@@ -570,15 +571,10 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     deadline: tokio::time::Instant,
     done: Detached,
 ) {
+    // The buffer is made, and its room taken, once the bytes are here: a read that waits for the
+    // origin holds neither. The room and the read's mark go back as the task returns, after its
+    // answer is handed.
     let counted = Waiting::new(waiting.kind);
-    let Some(held) = room_until(&waiting.room, length as u64, deadline).await else {
-        done.finish(Vec::new(), Err(out_of_room()));
-        drop(counted);
-        return;
-    };
-    // The buffer is made once the bytes are here: a read that waits for the origin holds none.
-    // The room and the read's mark go back as the task returns, after its answer is handed.
-    let mut buf = Vec::new();
     let mut tries = 0;
     loop {
         if tries > WARM_AGAIN {
@@ -586,7 +582,7 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
                 "the bytes a device read warmed went before it read them, each time",
                 true,
             );
-            done.finish(buf, Err(BoxError::new(error)));
+            done.finish(Vec::new(), Err(BoxError::new(error)));
             return;
         }
         tries += 1;
@@ -594,18 +590,20 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
             Ok(Ok(Some(delivered))) => delivered,
             Ok(Ok(None)) => break,
             Ok(Err(error)) => {
-                done.finish(buf, Err(error));
+                done.finish(Vec::new(), Err(error));
                 return;
             }
             Err(_) => {
                 let error = past_deadline("a device read's fetch did not end by its deadline");
-                done.finish(buf, Err(error));
+                done.finish(Vec::new(), Err(error));
                 return;
             }
         };
-        if buf.len() != length {
-            buf = done.buffer(length);
-        }
+        let Some(_room) = waiting.rooms.to_serve(length, deadline).await else {
+            done.finish(Vec::new(), Err(out_of_room()));
+            return;
+        };
+        let mut buf = done.buffer(length);
         let read = delivered.serve(|| {
             SCRATCH.with(|scratch| {
                 reader
@@ -642,9 +640,11 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     // for its permit as this task until its deadline (a read still waiting then is dropped,
     // which answers `EIO`). Its looks into the sparse cache run on that thread, so it never waits
     // for a second permit.
-    if buf.len() != length {
-        buf = done.buffer(length);
-    }
+    let Some(held) = waiting.rooms.to_fetch(length, deadline).await else {
+        done.finish(Vec::new(), Err(out_of_room()));
+        return;
+    };
+    let mut buf = done.buffer(length);
     let lane = waiting.broker.engine().waiting_reads().clone();
     let read = lane.run(&waiting.blocking, move || {
         let read = SCRATCH.with(|scratch| {

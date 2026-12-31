@@ -18,7 +18,7 @@
 | Version | `major.minor`; two ends of one major talk whatever their minors (a minor only adds); another major is refused and nothing is served until both run one major. On the remote channel and from the network process, a message of a later minor that an end does not know is skipped. **To the network process** a change it does not know (a `ToNet` whose oneof holds no member it knows) ends the connection, and the control process states everything again when it reconnects; so a new kind of change to the network process is a major, not a minor |
 | Records | JSON files, each naming the channel version that wrote it |
 | Fixtures | Every message and record kind of every version is pinned in the owning crate's fixtures, rewritten only under the fixture-write switch |
-| Schemas | These channels are the node's own: both ends ship in one node release. Their messages and field numbers are [schemas/remote-channel.proto](schemas/remote-channel.proto) and [schemas/net-channel.proto](schemas/net-channel.proto) (field 1 of every top-level message is its version); the owning crate builds from them and pins the fixtures above; this page fixes the messages' order and their records' rules. A record a later release must read follows the version rule above: the same major reads it, skipping fields it does not know; another major is kept and not read |
+| Schemas | These channels are the node's own: both ends ship in one node release. Their messages and field numbers are [schemas/remote-channel.proto](schemas/remote-channel.proto) and [schemas/net-channel.proto](schemas/net-channel.proto) (field 1 of every top-level message is its version); the owning crate builds from them and pins the fixtures above; this page fixes the messages' order and their records' rules. A record a later release must read follows the version rule above: the same major reads it, skipping fields it does not know; another major is kept and not read, but for two fields of a backing owner's record, `version` and `ended`, which keep their names and places in every major: a remote process refuses to start beside a live backing of another major, and one that says `ended: true`, or that has no owner's record, is none |
 
 Initial versions: remote channel 1.0, network channel 1.0. The remote channel is at 1.1: its minor 1 adds a root backing's recording and decoded lowers, its `image_reads`, a backing of the images alone, and the lowers' read records.
 
@@ -71,7 +71,7 @@ the name says seconds; an unknown field is ignored and a missing required field 
 | `PeerImported` (answer `peer_imported`) | `attempt`, `artifact`, `manifest`, `root`, `objects` (u32), `bytes` (u64), `fetched_bytes` (payload taken from the peer, documents included; cache hits, framing and retransmissions excluded) |
 | `PeerDocumentFetch` | `holder`, `source` (as above), `digest` (blob digest), `maximum_bytes`, `deadline_unix_millis` |
 | `PeerObjectsFetch` | `holder`, `source`, `tenant`, `manifest` (the document of the objects' chain), `objects` [{`digest`, `size`}], `deadline_unix_millis` |
-| `PeerFetched` (answer `peer_fetched`) | `objects` (the named objects the hydration store holds complete), `bytes`, `fetched_bytes` |
+| `PeerFetched` (answer `peer_fetched`) | `objects` (the named objects the hydration store holds complete), `bytes`, `fetched_bytes`, `failure` (why the others are not among them, where some are not) |
 | `PeerSeed` (request `seed_peers`) | `digests` (1 to 8 manifest or chain-document digests), `peers` (1 to 8 of {`endpoint`, `node_instance`, `direct_addresses`}), `expires_at` (Unix seconds, at most 125 s after it is told) |
 
 Every other record carries `version` (the channel version, `{major, minor}`); unknown fields are ignored and every enum has an
@@ -121,10 +121,17 @@ it asks.
 - **Fill, flatten, publish.** A request for a key already running waits for it; a fill's or publication's key must be valid.
 `Store` answers `Accepted`, then `Stored`, or refused at the first object that fails. `SeedPeers` is refused (not retryable)
 where the process dials no peer or the seed fails its check. `FlushMemory` is refused where no memory backing of that execution
-serves (retryable while recovering); `FlushMemory` of kind `rootfs` publishes the root device's record and each recording lower's. A
+serves; `FlushMemory` of kind `rootfs` publishes the root device's record and each recording lower's. A
 backing with a recording lower is not taken back by a replacement process: it ends, and its opener opens it again. Any other
 backing with lowers takes each image back by its recorded device; a shared image device another member took back already is
 joined, and it plays nothing back.
+
+- **A process that does not serve** (it recovers, or stops) answers `Hello`, `Watch`, `List`, `HeldManifests`, `SeedPeers`,
+`AcknowledgePublication` and the cancels, and refuses every other request, retryably, whatever it asks.
+
+- **A caller that leaves.** The connection of a fetch, a fill or a verification may end before its outcome: the wait for the
+outcome ends with it. A fetch ends then, and so does a fill into the publication store with its last caller; a fill of the
+node's own store, a flatten and a publication step go on, and the next request for the key joins them.
 
 - **Deadlines** are wall-clock Unix milliseconds, since the two processes share no monotonic clock; the reader clamps one to at
 most 24 hours ahead. An accept error sleeps 50 ms and goes on; a peer that fails the uid check loses only its connection.

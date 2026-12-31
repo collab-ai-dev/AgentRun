@@ -70,12 +70,19 @@ fn a_live_backing_of_another_major_refuses_the_start() {
     )
     .unwrap();
     refuse_other_major(dir.path()).unwrap();
-    std::fs::write(
-        backing.join("worker.spec.json"),
-        br#"{"version":{"major":2,"minor":0}}"#,
-    )
-    .unwrap();
+    let other = br#"{"version":{"major":2,"minor":0}}"#;
+    std::fs::write(backing.join("worker.spec.json"), other).unwrap();
+    // Nobody was told that it is open.
+    refuse_other_major(dir.path()).unwrap();
+    // An owner that says nothing of an end counts as live.
+    std::fs::write(backing.join("owner.json"), other).unwrap();
+    let error = refuse_other_major(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("x-1"), "{error}");
+    let owner = |ended: bool| format!(r#"{{"version":{{"major":2,"minor":0}},"ended":{ended}}}"#);
+    std::fs::write(backing.join("owner.json"), owner(false)).unwrap();
     assert!(refuse_other_major(dir.path()).is_err());
+    std::fs::write(backing.join("owner.json"), owner(true)).unwrap();
+    refuse_other_major(dir.path()).unwrap();
 }
 
 #[tokio::test]
@@ -154,4 +161,57 @@ async fn a_stop_gives_its_tasks_one_wait_between_them_and_ends_the_rest() {
     // The scheduler ends the aborted tasks once this one waits.
     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     assert!(aborts.iter().all(|task| task.is_finished()));
+}
+
+#[test]
+fn a_runtime_runs_no_more_work_at_once_than_the_bound_counts() {
+    use crate::bound::{BACKGROUND_BLOCKING, BoundSettings, DEVICE_READS_BLOCKING};
+    let settings = BoundSettings {
+        serving_threads: 3,
+        background_threads: 2,
+        device_read_threads: 4,
+        ..BoundSettings::default()
+    };
+    let runtimes = super::Runtimes::build(&settings).unwrap();
+    let most = |runtime: &tokio::runtime::Runtime, jobs: u64| {
+        let (gate, running) = (
+            Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new())),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        );
+        let started: Vec<_> = (0..jobs)
+            .map(|_| {
+                let (gate, running) = (Arc::clone(&gate), Arc::clone(&running));
+                runtime.spawn_blocking(move || {
+                    running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut is_open = gate.0.lock();
+                    while !*is_open {
+                        gate.1.wait(&mut is_open);
+                    }
+                })
+            })
+            .collect();
+        let mut seen = 0;
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            seen = running.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        *gate.0.lock() = true;
+        gate.1.notify_all();
+        for job in started {
+            runtime.block_on(job).unwrap();
+        }
+        seen
+    };
+    let workers = |runtime: &tokio::runtime::Runtime| runtime.metrics().num_workers();
+    assert_eq!(workers(&runtimes.serving), 3);
+    assert_eq!(workers(&runtimes.background), 2);
+    assert_eq!(workers(&runtimes.device_reads), 4);
+    assert_eq!(
+        most(&runtimes.background, BACKGROUND_BLOCKING + 3),
+        BACKGROUND_BLOCKING
+    );
+    assert_eq!(
+        most(&runtimes.device_reads, DEVICE_READS_BLOCKING + 3),
+        DEVICE_READS_BLOCKING
+    );
 }

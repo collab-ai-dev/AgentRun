@@ -315,7 +315,7 @@ fn a_failed_start_ahead_leaves_no_device_and_no_record() {
 #[test]
 fn a_living_process_s_started_devices_are_left() {
     let node = Node::new();
-    let live = MarkFile::create(&node.marks).unwrap();
+    let live = MarkFile::create(&node.marks, None).unwrap();
     let dev_id = node.kernel.add_as(MEMORY, live.mark().value(), FLAGS);
     node.kernel.start_as(dev_id, 77);
     let next = node.open_unswept(node.settings(0));

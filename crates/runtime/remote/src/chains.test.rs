@@ -318,8 +318,8 @@ impl agentrun_remote_reads::RemoteSource for Gated {
 #[test]
 fn a_chain_read_that_waits_holds_no_pool_thread() {
     use agentrun_remote_reads::{
-        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
-        RangeBroker, ReadKind, RemoteSource, SparseCache,
+        BrokerConfig, BrokerKind, BrokerSettings, ChunkStore, Engine, EngineSettings, RangeBroker,
+        ReadKind, RemoteSource, SparseCache,
     };
     use agentrun_ublk::{BlockBacking, Detached, Handed};
 
@@ -351,8 +351,7 @@ fn a_chain_read_that_waits_holds_no_pool_thread() {
         inner: crate::testkit::MemorySource::with(objects),
         open: gated,
     });
-    let cache: Arc<dyn ChunkStore> =
-        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let broker = {
         let _entered = serving.enter();
         RangeBroker::new(
@@ -388,7 +387,7 @@ fn a_chain_read_that_waits_holds_no_pool_thread() {
             broker: broker.clone(),
             objects: vec![object],
             runtime: reads.handle().clone(),
-            room: ByteRoom::new(256 << 20),
+            rooms: crate::rooms::ReadRooms::default(),
             blocking: serving.handle().clone(),
             kind: crate::metrics::WaitingKind::Disk,
         },
@@ -554,8 +553,8 @@ impl<S: ByteSource> ByteSource for Blocking<S> {
 #[test]
 fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_delivered() {
     use agentrun_remote_reads::{
-        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
-        RangeBroker, ReadKind, RemoteSource, SparseCache,
+        BrokerConfig, BrokerKind, BrokerSettings, ChunkStore, Engine, EngineSettings, RangeBroker,
+        ReadKind, RemoteSource, SparseCache,
     };
     use agentrun_ublk::{Detached, Handed};
     use std::sync::atomic::Ordering;
@@ -585,7 +584,7 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
         let dir = tempfile::tempdir().unwrap();
         let origin = crate::testkit::MemorySource::with(objects.clone());
         let cache = Arc::new(Lagging {
-            inner: Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap()),
+            inner: Arc::new(SparseCache::new(&dir.path().join("sparse"))),
             shut: parking_lot::Mutex::new(false),
             opened: parking_lot::Condvar::new(),
         });
@@ -629,7 +628,7 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
                 broker: broker.clone(),
                 objects: vec![object],
                 runtime: reads.handle().clone(),
-                room: ByteRoom::new(256 << 20),
+                rooms: crate::rooms::ReadRooms::default(),
                 blocking: serving.handle().clone(),
                 kind: crate::metrics::WaitingKind::Disk,
             },
@@ -772,8 +771,8 @@ impl agentrun_remote_reads::ChunkStore for Waits {
 #[test]
 fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
     use agentrun_remote_reads::{
-        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
-        RangeBroker, ReadKind, RemoteSource, SparseCache,
+        BrokerConfig, BrokerKind, BrokerSettings, ChunkStore, Engine, EngineSettings, RangeBroker,
+        ReadKind, RemoteSource, SparseCache,
     };
     use agentrun_ublk::{Detached, Handed};
     use std::sync::atomic::Ordering;
@@ -817,15 +816,13 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
     };
     {
         // An earlier process cached the layer whole.
-        let earlier = broker_over(Arc::new(
-            SparseCache::new(&dir.path().join("sparse")).unwrap(),
-        ));
+        let earlier = broker_over(Arc::new(SparseCache::new(&dir.path().join("sparse"))));
         serving
             .block_on(earlier.warm_as(&object, 0, object.size, ReadKind::Fill))
             .unwrap();
     }
     let fetched = origin.fetches.load(Ordering::SeqCst);
-    let inner = Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let inner = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let cache = Arc::new(Waits {
         inner: Arc::clone(&inner),
         waits: std::sync::atomic::AtomicUsize::new(0),
@@ -851,7 +848,7 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
             broker: broker.clone(),
             objects: vec![object],
             runtime: reads.handle().clone(),
-            room: ByteRoom::new(256 << 20),
+            rooms: crate::rooms::ReadRooms::default(),
             blocking: serving.handle().clone(),
             kind: crate::metrics::WaitingKind::Disk,
         },
@@ -889,8 +886,8 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
 #[test]
 fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_permit() {
     use agentrun_remote_reads::{
-        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
-        RangeBroker, ReadKind, RemoteSource, SparseCache,
+        BrokerConfig, BrokerKind, BrokerSettings, ChunkStore, Engine, EngineSettings, RangeBroker,
+        ReadKind, RemoteSource, SparseCache,
     };
     use agentrun_ublk::{Detached, Handed};
     use std::sync::atomic::Ordering;
@@ -916,8 +913,7 @@ fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_pe
     let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
     let object = ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
     let origin = crate::testkit::MemorySource::with(objects);
-    let cache: Arc<dyn ChunkStore> =
-        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let deadline = std::time::Duration::from_secs(1);
     let broker = {
         let _entered = serving.enter();
@@ -956,7 +952,7 @@ fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_pe
             broker: broker.clone(),
             objects: vec![object],
             runtime: reads.handle().clone(),
-            room: ByteRoom::new(256 << 20),
+            rooms: crate::rooms::ReadRooms::default(),
             blocking: serving.handle().clone(),
             kind: crate::metrics::WaitingKind::Disk,
         },
@@ -1008,8 +1004,8 @@ fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_pe
 #[test]
 fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread() {
     use agentrun_remote_reads::{
-        BrokerConfig, BrokerKind, BrokerSettings, ByteRoom, ChunkStore, Engine, EngineSettings,
-        RangeBroker, ReadKind, RemoteSource, SparseCache,
+        BrokerConfig, BrokerKind, BrokerSettings, ChunkStore, Engine, EngineSettings, RangeBroker,
+        ReadKind, RemoteSource, SparseCache,
     };
     use agentrun_ublk::{Detached, Handed};
 
@@ -1033,8 +1029,7 @@ fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread(
     let lower = lower.finish().unwrap().0;
     let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
     let origin = crate::testkit::MemorySource::with(objects);
-    let cache: Arc<dyn ChunkStore> =
-        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let broker = {
         let _entered = serving.enter();
         RangeBroker::new(
@@ -1071,7 +1066,7 @@ fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread(
             broker: broker.clone(),
             objects: Vec::new(),
             runtime: reads.handle().clone(),
-            room: ByteRoom::new(256 << 20),
+            rooms: crate::rooms::ReadRooms::default(),
             blocking: serving.handle().clone(),
             kind: crate::metrics::WaitingKind::Disk,
         },

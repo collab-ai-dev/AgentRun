@@ -19,18 +19,19 @@ use crate::channel::frames::{FrameReader, write_frame};
 use crate::channel::protocol::request_envelope;
 use crate::documents::DocumentFetches;
 use crate::durable::DurableOrigin;
-use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
+use crate::fill::{FillSettings, FillSources, FillTarget, Fills, StoreDirs};
 use crate::service::{RemoteService, ServiceParts};
 use crate::testkit::{FakeDriver, content, copy};
 
 fn server(system: &std::path::Path, check: PeerCheck) -> Arc<ChannelServer> {
-    server_with(system, check, None)
+    server_with(system, check, None, None)
 }
 
 fn server_with(
     system: &std::path::Path,
     check: PeerCheck,
     origin: Option<Arc<DurableOrigin>>,
+    fills: Option<Arc<Fills>>,
 ) -> Arc<ChannelServer> {
     let driver = FakeDriver::new(&system.join("dev"));
     let backings = Backings::new(
@@ -48,12 +49,13 @@ fn server_with(
         start_time: 5,
         backings,
         engine: None,
-        fills: None,
+        fills,
         publications: None,
         origin,
         imports: None,
         stock: None,
     });
+    service.set_serving();
     ChannelServer::new(service, ChannelSettings::new(check))
 }
 
@@ -121,12 +123,15 @@ impl RemoteSource for Stalled {
     }
 }
 
-/// A server whose origin is `stalled`, and its engine.
-fn stalling(dir: &std::path::Path, stalled: &Arc<Stalled>) -> (Arc<ChannelServer>, Arc<Engine>) {
+/// A server whose origin is `stalled`, its engine and its fills.
+fn stalling(
+    dir: &std::path::Path,
+    stalled: &Arc<Stalled>,
+) -> (Arc<ChannelServer>, Arc<Engine>, Arc<Fills>) {
     let engine = Engine::new(EngineSettings::default());
     let fills = Fills::new(
         Arc::new(StoreDirs::new(vec![dir.join("hydrated")], 95)),
-        None,
+        Some(Arc::new(StoreDirs::new(vec![dir.join("publication")], 95))),
         FillSources {
             engine: Arc::clone(&engine),
             cache: None,
@@ -144,10 +149,12 @@ fn stalling(dir: &std::path::Path, stalled: &Arc<Stalled>) -> (Arc<ChannelServer
         origin,
         engine.scheduler().clone(),
         DocumentFetches::default(),
-        fills,
+        Arc::clone(&fills),
     ));
     let uid = rustix::process::getuid().as_raw();
-    (server_with(dir, PeerCheck::only(uid), Some(origin)), engine)
+    let served = Some(Arc::clone(&fills));
+    let server = server_with(dir, PeerCheck::only(uid), Some(origin), served);
+    (server, engine, fills)
 }
 
 /// The fetch of one object of 6 bytes into `dir`, for `purpose`.
@@ -177,7 +184,7 @@ async fn answer_on(client: &UnixStream) -> wire::answer::Answer {
 async fn a_fetch_ends_with_the_connection_of_its_caller() {
     let dir = tempfile::tempdir().unwrap();
     let stalled = Arc::new(Stalled::default());
-    let (server, _engine) = stalling(dir.path(), &stalled);
+    let (server, _engine, _fills) = stalling(dir.path(), &stalled);
     let (client, end) = UnixStream::pair().unwrap();
     let serving = tokio::spawn(async move { server.connection(end).await });
     let request = fetch_for(dir.path(), wire::FetchPurpose::StartWaits);
@@ -199,7 +206,7 @@ async fn a_fetch_ends_with_the_connection_of_its_caller() {
 async fn a_fetch_for_later_starts_leaves_the_fills_queue_once_a_start_waits() {
     let dir = tempfile::tempdir().unwrap();
     let stalled = Arc::new(Stalled::default());
-    let (server, engine) = stalling(dir.path(), &stalled);
+    let (server, engine, _fills) = stalling(dir.path(), &stalled);
     let scheduler = engine.scheduler().clone();
     // The fills of disks have what they may have while a guest waits.
     let _held = scheduler
@@ -228,7 +235,7 @@ async fn a_fetch_for_later_starts_leaves_the_fills_queue_once_a_start_waits() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_names_its_purpose_and_only_a_fetch_that_runs_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, _engine) = stalling(dir.path(), &Arc::default());
+    let (server, _engine, _fills) = stalling(dir.path(), &Arc::default());
     for request in [
         fetch_for(dir.path(), wire::FetchPurpose::Unspecified),
         request_envelope(wire::request::Request::FetchWaited(wire::FetchWaited {})),
@@ -244,4 +251,67 @@ async fn a_fetch_names_its_purpose_and_only_a_fetch_that_runs_is_waited_for() {
         );
         serving.await.unwrap().unwrap();
     }
+}
+
+/// The bytes of a fill into the publication store are for its callers alone: once the last one's
+/// connection ends, so does the fill. A fill of the node's own store goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_nobody_waits_for_ends_where_it_was_for_its_callers_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = Arc::new(Stalled::default());
+    let (server, _engine, fills) = stalling(dir.path(), &stalled);
+    let fill = |store: wire::FillStore| {
+        let object = content(format!("{store:?}").as_bytes());
+        let job = serde_json::json!({
+            "version": {"major": 1, "minor": 0},
+            "key": format!("fill-{}", store as i32),
+            "kind": "rootfs",
+            "tenant_id": "t0a1b2c3",
+            "objects": [{
+                "source": "manifest",
+                "blob": "disk",
+                "copy": copy(),
+                "digest": object.to_string(),
+                "size": 6,
+            }],
+        });
+        request_envelope(wire::request::Request::Fill(wire::Fill {
+            job: serde_json::to_vec(&job).unwrap(),
+            store: store as i32,
+        }))
+    };
+    let callers = async |store: wire::FillStore, count: usize| {
+        let mut callers = Vec::new();
+        for _ in 0..count {
+            let (client, end) = UnixStream::pair().unwrap();
+            let server = Arc::clone(&server);
+            let serving = tokio::spawn(async move { server.connection(end).await });
+            write_frame(&client, &fill(store), None).await.unwrap();
+            let accepted = answer_on(&client).await;
+            assert!(
+                matches!(accepted, wire::answer::Answer::Accepted(_)),
+                "{accepted:?}"
+            );
+            callers.push((client, serving));
+        }
+        stalled.asked.notified().await;
+        callers
+    };
+    drop(callers(wire::FillStore::Hydration, 1).await);
+    let mut two = callers(wire::FillStore::Publication, 2).await;
+    let (client, serving) = two.remove(0);
+    drop(client);
+    serving.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fills.running(), 2, "another caller waits for it");
+    let (client, serving) = two.remove(0);
+    drop(client);
+    serving.await.unwrap().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fills.running() == 2 {
+        assert!(std::time::Instant::now() < deadline, "the fill goes on");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Its caller left first of all.
+    assert!(fills.cancel(FillTarget::Hydration, "fill-1"));
 }

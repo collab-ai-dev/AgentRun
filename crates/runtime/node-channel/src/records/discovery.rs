@@ -77,7 +77,7 @@ pub struct Interest {
     pub artifact_id: Option<ArtifactId>,
 }
 
-/// The interests, oldest first; at most 64.
+/// The interests of one post; at most 64.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterestsRecord {
     pub interests: Vec<Interest>,

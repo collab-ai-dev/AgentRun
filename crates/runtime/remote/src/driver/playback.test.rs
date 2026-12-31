@@ -203,8 +203,7 @@ async fn a_playback_warm_fetches_under_the_granted_copy() {
     // Only the durable origin holds the chain, under its grants' copy.
     let origin =
         crate::testkit::MemorySource::origin(chain.objects.clone(), crate::testkit::copy());
-    let cache: Arc<dyn ChunkStore> =
-        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let broker = RangeBroker::new(
         Engine::new(EngineSettings::default()),
         BrokerConfig {

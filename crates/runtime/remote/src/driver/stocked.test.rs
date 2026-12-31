@@ -280,7 +280,7 @@ fn the_record_of_a_device_that_had_the_id_before_does_not_say_of_this_one() {
 #[test]
 fn a_device_of_a_process_that_lives_is_not_stopped() {
     let node = Node::new();
-    let live = MarkFile::create(&node.marks).unwrap();
+    let live = MarkFile::create(&node.marks, None).unwrap();
     let dev_id = node.kernel.add_as(MEMORY, live.mark().value(), FLAGS);
     node.kernel.start_of(dev_id, 7, SIZE);
     let stock = node.open_unswept(node.settings(0));
@@ -519,7 +519,7 @@ impl Process {
         backings: &Backings,
     ) -> (Process, bool) {
         std::fs::create_dir_all(dir.join("marks")).unwrap();
-        let mark = MarkFile::create(&dir.join("marks")).unwrap();
+        let mark = MarkFile::create(&dir.join("marks"), None).unwrap();
         let life = Arc::new(Life {
             kernel: Arc::clone(&node.kernel),
             pid,
@@ -587,7 +587,8 @@ impl Process {
                             read_ahead: None,
                         })
                     };
-                    devices.take_back(&left, prepare, || plane.settled(&left.record));
+                    let again = std::time::Duration::from_secs(1);
+                    devices.take_back(&left, again, prepare, || plane.settled(&left.record));
                 })
             }));
         }

@@ -21,6 +21,7 @@ fn the_collections_the_process_serves_register_with_no_name_conflict() {
         "agentrun_remote_device_ahead_devices ",
         "agentrun_remote_device_ahead_misses_total ",
         "agentrun_remote_device_reads_waiting{kind=\"disk\"}",
+        "agentrun_remote_device_reads_waiting_for_room ",
         "agentrun_remote_ublk_reads_total{",
         "agentrun_remote_fetched_bytes_total{kind=\"rootfs\"}",
         "agentrun_remote_scheduler_startup_floor_holds_total ",

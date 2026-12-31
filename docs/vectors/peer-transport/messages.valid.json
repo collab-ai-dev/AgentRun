@@ -10,7 +10,7 @@
       "artifact_id": "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
       "manifest_digest": "abababababababababababababababababababababababababababababababab",
       "blob": "memory",
-      "object_digest": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "object": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
       "object_size": 1048576,
       "first_chunk": 2,
       "chunk_count": 4,
@@ -21,7 +21,28 @@
       "deadline_ms": 2000,
       "priority": "RANGE_PRIORITY_FOREGROUND"
     },
-    "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c31a2e617274312d74306131623263332d30313930663165326433633437613562386336643765386639306131623263332220abababababababababababababababababababababababababababababababab2a066d656d6f72793220cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd38808040400248045080800258808004620874306131623263337080800478d00f800101"
+    "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c31a2e617274312d74306131623263332d30313930663165326433633437613562386336643765386639306131623263332220abababababababababababababababababababababababababababababababab2a066d656d6f727932477368613235363a6364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636438808040400248045080800258808004620874306131623263337080800478d00f800101"
+  },
+  {
+    "name": "a range read of an object that its writer named",
+    "message": "agentrun.peer.v1.RangeRead",
+    "value": {
+      "version": {
+        "major": 1
+      },
+      "request_id": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "manifest_digest": "abababababababababababababababababababababababababababababababab",
+      "blob": "rootfs",
+      "object": "uuid7:t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "object_size": 1048576,
+      "chunk_count": 1,
+      "length": 16384,
+      "tenant_id": "t0a1b2c3",
+      "max_returned_bytes": 16384,
+      "deadline_ms": 2000,
+      "priority": "RANGE_PRIORITY_FOREGROUND"
+    },
+    "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c32220abababababababababababababababababababababababababababababababab2a06726f6f746673322f75756964373a74306131623263332d303139306631653264336334376135623863366437653866393061316232633338808040480158808001620874306131623263337080800178d00f800101"
   },
   {
     "name": "a busy answer",
@@ -35,5 +56,17 @@
       "retryable": true
     },
     "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c318033801"
+  },
+  {
+    "name": "an answer that the provider does not hold the object",
+    "message": "agentrun.peer.v1.RangeAnswer",
+    "value": {
+      "version": {
+        "major": 1
+      },
+      "request_id": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "status": "READ_STATUS_NOT_HELD"
+    },
+    "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c31804"
   }
 ]

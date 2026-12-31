@@ -19,6 +19,9 @@ pub const HANDOFF_STEPS: u64 = agentrun_publication::runner::HANDOFF_STEPS as u6
 /// The background runtime's blocking threads: what the steps of its publications read, write and
 /// compress. Work past them queues.
 pub const BACKGROUND_BLOCKING: u64 = 16;
+/// The device reads' runtime's blocking threads: a check of a run against its object's record.
+/// Work past them queues.
+pub const DEVICE_READS_BLOCKING: u64 = 8;
 /// Blocking threads beyond the sum of the classes.
 pub const BLOCKING_SPARE: u64 = 8;
 /// The block-file pool's threads: one for each of its places, and one for each founding that
@@ -47,8 +50,9 @@ pub struct BoundSettings {
     pub peer_serves: u64,
     /// The serving runtime's blocking threads as configured; 0 is the default.
     pub blocking_threads: u64,
-    /// The control channel's workers.
-    pub channel_workers: u64,
+    /// `node.max_sandboxes`: the most memory devices that are played back, and compressed
+    /// generations that are open.
+    pub max_sandboxes: u64,
     /// Queues of a device, for the refill threads.
     pub device_queues: u64,
     /// `machine.max_vcpus`.
@@ -80,7 +84,7 @@ impl Default for BoundSettings {
             waiting_read_threads: WAITING_READ_THREADS,
             peer_serves: 32,
             blocking_threads: 0,
-            channel_workers: 4,
+            max_sandboxes: 1_000,
             device_queues: 4,
             max_vcpus: 32,
             encode_threads: 4,
@@ -139,12 +143,20 @@ impl BoundSettings {
 /// The threads that keep devices started ahead, one for each of the two kinds, and the one that
 /// stops what gone processes left on the host.
 pub const AHEAD_THREADS: u64 = 3;
+/// The threads that there is one of: for the count of the host's devices, the size of its
+/// filesystems, the origin's credentials, and the removal of an earlier boot's stores.
+pub const SINGLE_THREADS: u64 = 4;
+/// The kinds of shared devices, each of which has its threads that stop devices.
+const SHARED_KINDS: u64 = 3;
 
 /// The device stock's refill threads: one a shape, at most two more shapes than the queues a
 /// device of `device_queues` queues on a guest of `max_vcpus` uses.
 pub fn refill_threads(device_queues: u64, max_vcpus: u64) -> u64 {
     2 + device_queues.min(max_vcpus)
 }
+
+/// The threads that play memory devices back, one a device: the one term whose stacks are small.
+const PLAYBACKS: &str = "memory devices played back";
 
 /// The process's thread bound: the sum of its terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,10 +180,12 @@ impl ThreadBound {
             ),
             ("ring threads, two each", 2 * rings),
             ("device I/O pool", settings.device_io_threads),
-            ("device reads' runtime", settings.device_read_threads),
+            (
+                "device reads' runtime",
+                settings.device_read_threads + DEVICE_READS_BLOCKING,
+            ),
             ("control ring", 1),
             ("closing thread", 1),
-            ("control channel", 1 + settings.channel_workers),
             (
                 "refill threads",
                 refill_threads(settings.device_queues, settings.max_vcpus),
@@ -190,6 +204,16 @@ impl ThreadBound {
                 settings.prefault_threads_node + PREFAULT_SPARE,
             ),
             ("block-file threads", BLOCK_FILE_THREADS),
+            (
+                "threads that found an open's images",
+                crate::driver::IMAGE_THREADS as u64,
+            ),
+            (
+                "threads that stop shared devices",
+                SHARED_KINDS * crate::driver::instances::STOP_THREADS as u64,
+            ),
+            ("one for each of four jobs", SINGLE_THREADS),
+            (PLAYBACKS, settings.max_sandboxes),
         ];
         Ok(ThreadBound { terms })
     }
@@ -261,55 +285,71 @@ fn read_number(path: &std::path::Path) -> Option<u64> {
     text.parse().ok()
 }
 
-/// The process's memory bound: a sum of terms each of which a setting bounds.
+/// Kernel memory of a device's queues, in bytes: the most measured of a device of four queues.
+const DEVICE_QUEUES_BYTES: u64 = 275 * KIB;
+
+/// The process's memory bound: a sum of terms each of which a setting bounds. It lies far above
+/// what the process keeps: no load has every term full at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryBound {
     pub terms: Vec<(&'static str, u64)>,
 }
 
-/// What the memory bound counts besides the settings: the node's load.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MemoryLoad {
-    /// Devices with user copy off and their queues' bytes (queues × depth × request size).
-    pub device_queue_bytes: u64,
-    /// Open compressed generations, each holding 8 decoded frames of 64 KiB.
-    pub open_compressed_generations: u64,
-}
-
 impl MemoryBound {
-    /// The bound of `settings` under `load`.
-    pub fn of(settings: &BoundSettings, load: MemoryLoad) -> Result<Self> {
-        let threads = ThreadBound::of(settings)?.total();
+    /// The bound of `settings`.
+    pub fn of(settings: &BoundSettings) -> Result<Self> {
+        let playbacks = settings.max_sandboxes;
+        let threads = ThreadBound::of(settings)?.total() - playbacks;
         let terms = vec![
             ("decoded block cache", settings.decoded_cache_mib * MIB),
-            ("decode buffer pool", 32 * MIB),
-            ("spare user-copy buffers", 64 * MIB),
-            ("buffers of memory-device reads that wait", 256 * MIB),
+            (
+                "decode buffer pool",
+                agentrun_layer_codec::DECODE_POOL_BYTES as u64,
+            ),
+            ("spare user-copy buffers", agentrun_ublk::SPARE_BYTES as u64),
+            (
+                "buffers of device reads that wait",
+                crate::rooms::DETACHED_READ_BYTES,
+            ),
             (
                 "first windows of guests' requests in flight",
                 settings.demand_ceiling * 256 * KIB,
             ),
-            ("documents in flight", 2048 * MIB),
-            ("write-behind rooms", 384 * MIB),
+            (
+                "documents in flight",
+                crate::documents::DOCUMENT_BUDGET_KIB as u64 * KIB,
+            ),
+            (
+                "write-behind rooms",
+                agentrun_remote_reads::GUEST_WRITE_BEHIND
+                    + agentrun_remote_reads::BACKGROUND_WRITE_BEHIND,
+            ),
             ("window budget", settings.window_budget_mib * MIB),
             (
                 "background requests in flight",
                 settings.background_budget * 4 * MIB,
             ),
-            ("device queues", load.device_queue_bytes),
+            (
+                "device queues",
+                settings.max_sandboxes * DEVICE_QUEUES_BYTES,
+            ),
             (
                 "prefault buffers",
                 (settings.prefault_threads_node + PREFAULT_SPARE) * MIB,
             ),
             (
                 "decoded memory frames",
-                load.open_compressed_generations * 8 * 64 * KIB,
+                settings.max_sandboxes * 8 * 64 * KIB,
             ),
             (
                 "frame pool for a handoff",
                 HANDOFF_STEPS * settings.encode_threads * 64 * KIB * 2,
             ),
-            ("thread stacks", threads * settings.stack_bytes),
+            (
+                "thread stacks",
+                threads * settings.stack_bytes
+                    + playbacks * crate::driver::playback::PLAYBACK_STACK as u64,
+            ),
         ];
         Ok(MemoryBound { terms })
     }
@@ -317,6 +357,22 @@ impl MemoryBound {
     /// The bound, in bytes.
     pub fn total(&self) -> u64 {
         self.terms.iter().map(|(_, n)| n).sum()
+    }
+}
+
+/// The host's memory, in bytes; none off Linux.
+pub fn host_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let host = rustix::system::sysinfo();
+        // The fields' widths are the target's.
+        #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
+        let total = u64::try_from(host.totalram).ok()?;
+        Some(total * u64::from(host.mem_unit))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 

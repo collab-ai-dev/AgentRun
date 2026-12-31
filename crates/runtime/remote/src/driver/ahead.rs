@@ -36,7 +36,9 @@ pub const NOMINAL_BYTES: u64 = 1 << 30;
 pub const STARTED_BLOCK: u32 = 4096;
 /// How often a thread with no shape short looks again.
 const AHEAD_EVERY: Duration = Duration::from_secs(1);
-/// How long a thread waits after a failed start ahead.
+/// How long a thread waits after a failed start ahead, twice as long after each next one, and at
+/// most: a failure of a burst is over soon, and one that stays is asked about seldom.
+const AHEAD_AGAIN: Duration = Duration::from_millis(100);
 const AHEAD_RETRY: Duration = Duration::from_secs(10);
 /// How long after the last guest's start a thread waits before starting one ahead, and how long
 /// a start ahead may take before the next one rests.
@@ -199,6 +201,8 @@ struct AheadState {
     sizes: BTreeMap<DeviceShape, u64>,
     /// Since when each shape's thread waits for the starts to pause.
     yielding: BTreeMap<DeviceShape, Instant>,
+    /// Each shape's starts ahead that failed since one of it succeeded.
+    failed: BTreeMap<DeviceShape, u32>,
     stopped: bool,
     released: bool,
 }
@@ -473,6 +477,7 @@ impl StartedAhead {
                 device.retire();
             }
             Ok(device) => {
+                state.failed.remove(&shape);
                 state.kept.entry(shape).or_default().push(device);
                 METRICS.device_ahead_devices.inc();
                 // A slow start says that the kernel's locks are taken: it gets as long a rest.
@@ -481,10 +486,15 @@ impl StartedAhead {
                 }
             }
             Err(error) => {
+                let failed = state.failed.entry(shape).or_insert(0);
+                let pause = AHEAD_AGAIN
+                    .saturating_mul(1 << (*failed).min(16))
+                    .min(AHEAD_RETRY);
+                *failed = failed.saturating_add(1);
                 drop(state);
-                tracing::warn!(queues = shape.queues, %error, "a start ahead failed; the next waits 10 s");
+                tracing::warn!(queues = shape.queues, %error, pause_ms = pause.as_millis(), "a start ahead failed; the next one waits");
                 let mut state = self.state.lock();
-                let deadline = Instant::now() + AHEAD_RETRY;
+                let deadline = Instant::now() + pause;
                 while !state.stopped && !state.released && Instant::now() < deadline {
                     let _ = self.wake.wait_until(&mut state, deadline);
                 }

@@ -12,6 +12,7 @@ use agentrun_ublk::DeviceShape;
 
 use crate::bound::BoundSettings;
 use crate::driver::DriverSettings;
+use crate::driver::instances::IdleDevices;
 use crate::keeper::KeeperSettings;
 use crate::peer::{AdmissionLimits, ProviderSettings};
 use crate::process::RemoteUnit;
@@ -125,6 +126,7 @@ impl ProcessSettings {
             peer_serves: u64::from(provider.limits.max_requests),
             device_queues: u64::from(device.queues),
             max_vcpus,
+            max_sandboxes: section.node.max_sandboxes,
             encode_threads: u64::from(section.snapshot.encode_threads),
             decoded_cache_mib: remote.decoded_cache_mib,
             window_budget_mib: remote.window_budget_mib,
@@ -173,6 +175,10 @@ impl ProcessSettings {
                 },
                 memory_read_ahead_kib: remote.memory_read_ahead_kib,
                 image_read_ahead_kib: remote.image_read_ahead_kib,
+                idle: IdleDevices {
+                    most: section.pool.ublk.disk.started_high_watermark as usize,
+                    time: Duration::from_secs(section.pool.ublk.disk.started_idle_secs),
+                },
             },
             provider_enabled: provider.enabled,
             provider_bind: provider.bind_addr,

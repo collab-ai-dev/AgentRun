@@ -14,6 +14,11 @@
 //! - **A failed device** first tells its members, whose guests end, and takes no more of them;
 //!   then it stops. Its delete waits for every open of the block device, which the members' VMMs
 //!   have. An end is never turned back.
+//! - **A device that nobody uses** stays for a time where the kind keeps such devices
+//!   ([`IdleDevices`]): the next open of the same bytes joins it, its first reads made and its pages
+//!   in the host's cache. It reads under its founder's copies, which nothing claims any more once
+//!   its last member left, so an open joins it only where it names the same ones. It gives way to a
+//!   founding that finds no room, and goes before the process does.
 //! - **The records.** The specification is written before the device starts and the device's
 //!   record right after; that one goes before the device is stopped. A started device that has no
 //!   record here has one as a started disk ([`super::hand`]).
@@ -21,7 +26,7 @@
 //!   takes it back by its name on a few threads; backings join theirs by the name they recorded
 //!   and wait for nothing. What nobody named by the end of that pass goes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +45,7 @@ use crate::backing::{BackingEvents, Liveness, OpenPlace};
 use crate::clock::unix_millis;
 use crate::error::{FoundingElsewhereSnafu, IoSnafu, RemoteError, Result, chain_text};
 use crate::metrics::METRICS;
-use crate::records::backing::{DeviceRecord, DeviceShapeRecord};
+use crate::records::backing::{DeviceRecord, DeviceShapeRecord, Grant};
 use crate::records::shared::{SHARED_DEVICE, SHARED_SPEC, SharedSource, SharedSpec};
 use crate::records::{self, Loaded, RecordDir, RecordVersion};
 
@@ -49,10 +54,16 @@ pub const DEVICE_FAILED: &str = "the shared device failed";
 /// How long a new process takes to take one device back, with the open of its chain. The guests'
 /// reads of the device wait all that time.
 pub const RECOVERY_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a new process tries a device whose chain cannot be read for a reason that may pass: an
+/// origin that is down, a credential that is not there yet. Its guests stall meanwhile, and the
+/// keepers end one whose requests wait for longer than their own bound.
+pub const RECOVERY_WAITS: Duration = Duration::from_secs(600);
 /// How long until a stop is recorded again where its record was not written.
 const RECORD_AGAIN: Duration = Duration::from_secs(1);
 /// How long a process that ends waits for the recoveries that already command the driver.
 const LEAVE_RECOVERIES: Duration = Duration::from_secs(1);
+/// The threads that stop the devices of one kind: a device whose stop finds them all busy waits.
+pub const STOP_THREADS: usize = 32;
 
 /// What the reads of a shared device move: the device's own count of answered requests, which a
 /// keeper judges for every member alike, and one member's liveness count at a time, handed on
@@ -125,6 +136,15 @@ pub struct Founded {
     pub part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
 }
 
+/// The devices of a kind that stay started with nobody using them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleDevices {
+    /// The most of them; 0 keeps none.
+    pub most: usize,
+    /// How long one of them stays.
+    pub time: Duration,
+}
+
 /// Where an instance stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
@@ -194,11 +214,19 @@ struct Instance {
     taken_back: bool,
     /// When a recovery is given up.
     deadline: Option<Instant>,
+    /// No try of a recovery begins after this.
+    tried_until: Option<Instant>,
     /// Told when the thread that starts it is through.
     started: watch::Sender<bool>,
     gone: Arc<Gone>,
     /// No thread could be had for its stop: asked for again.
     threadless: bool,
+    /// Since when nobody uses it, where it stays all the same.
+    idle_since: Option<Instant>,
+    /// It goes because it was idle: a process that ends waits for that.
+    ends_idle: bool,
+    /// The copies its founder read under.
+    grants: Vec<Grant>,
 }
 
 impl Instance {
@@ -216,13 +244,18 @@ impl Instance {
             left: None,
             taken_back: false,
             deadline: None,
+            tried_until: None,
             started: watch::channel(false).0,
             gone: Arc::new(Gone::default()),
             threadless: false,
+            idle_since: None,
+            ends_idle: false,
+            grants: Vec::new(),
         }
     }
 
     fn enter(&mut self, member: &Member) {
+        self.idle_since = None;
         if self.members.is_empty() {
             self.served.0.store(Some(Arc::clone(&member.liveness)));
         }
@@ -271,9 +304,27 @@ struct Table {
     /// The instance that an open of the key joins.
     joinable: HashMap<String, String>,
     instances: HashMap<String, Instance>,
+    /// The devices whose stop no thread has begun, and the threads that stop devices.
+    stops: VecDeque<(String, Arc<dyn PlaneDevice>)>,
+    stoppers: usize,
 }
 
 impl Table {
+    /// Whether an open of its key joins the instance `name`.
+    fn is_joinable(&self, name: &str) -> bool {
+        let instance = self.instances.get(name);
+        instance.is_some_and(|i| self.joinable.get(&i.key).is_some_and(|n| n == name))
+    }
+
+    /// The instances that nobody uses, the one longest so first.
+    fn idle(&self) -> Vec<String> {
+        let mut idle: Vec<(Instant, &String)> = (self.instances.iter())
+            .filter_map(|(name, instance)| Some((instance.idle_since?, name)))
+            .collect();
+        idle.sort_unstable();
+        idle.into_iter().map(|(_, name)| name.clone()).collect()
+    }
+
     /// No open joins the instance `name` from now on.
     fn close_to_opens(&mut self, name: &str) {
         let key = self.instances.get(name).map(|instance| &instance.key);
@@ -312,9 +363,22 @@ pub struct SharedDevices {
     dir: PathBuf,
     /// The most of them that opens join, those that are started now among them.
     most: usize,
+    /// Those that stay when nobody uses them.
+    keeps: IdleDevices,
     table: Mutex<Table>,
     /// Woken when a thread that starts a device is through.
     started: Condvar,
+}
+
+/// A thread that stops devices. One that panics counts among them no longer.
+struct Stopper<'a>(&'a SharedDevices);
+
+impl Drop for Stopper<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.table.lock().stoppers -= 1;
+        }
+    }
 }
 
 /// A thread that starts an instance's device. Dropped with no word, it failed.
@@ -361,9 +425,15 @@ impl SharedDevices {
 
     /// [`SharedDevices::new`], where no open founds one past `most`.
     pub fn at_most(dir: PathBuf, most: usize) -> Arc<Self> {
+        Self::keeping(dir, most, IdleDevices::default())
+    }
+
+    /// [`SharedDevices::at_most`], where devices that nobody uses stay as `keeps` says.
+    pub fn keeping(dir: PathBuf, most: usize, keeps: IdleDevices) -> Arc<Self> {
         Arc::new(SharedDevices {
             dir,
             most,
+            keeps,
             table: Mutex::new(Table::default()),
             started: Condvar::new(),
         })
@@ -433,6 +503,9 @@ impl SharedDevices {
             if table.phase == Phase::Stopping {
                 return Err(RemoteError::refused("the process ends", true));
             }
+            if asked.shares {
+                self.end_idle_of_other_copies(&mut table, &asked);
+            }
             let standing = table
                 .joinable
                 .get(&asked.key)
@@ -448,8 +521,17 @@ impl SharedDevices {
                 else {
                     return Err(founding_elsewhere(&asked.key, instance));
                 };
+                if instance.idle_since.is_some() {
+                    METRICS.idle_devices_joined_total.inc();
+                }
                 instance.enter(&member);
                 return Ok(Membership::new(self, name.clone(), member, presented));
+            }
+            if asked.shares && table.joinable.len() >= self.most {
+                let oldest = table.idle().into_iter().next();
+                if let Some(oldest) = oldest {
+                    self.end_idle(&mut table, &oldest);
+                }
             }
             let standing = table.joinable.len();
             if asked.shares && standing >= self.most {
@@ -463,6 +545,7 @@ impl SharedDevices {
             }
             let name = new_name(&asked.key);
             let mut instance = Instance::starting(&asked.key, member.backing);
+            instance.grants = asked.source.grants();
             instance.enter(&member);
             let served = Arc::clone(&instance.served);
             table.instances.insert(name.clone(), instance);
@@ -613,10 +696,14 @@ impl SharedDevices {
             return;
         }
         let members_unknown = table.members_unknown;
+        let is_joinable = table.is_joinable(name);
         let Some(instance) = table.instances.get_mut(name) else {
             return;
         };
-        let is_unused = instance.members.is_empty() && !(instance.taken_back && members_unknown);
+        let stays = is_joinable
+            && (instance.idle_since).is_some_and(|since| since.elapsed() < self.keeps.time);
+        let is_unused =
+            instance.members.is_empty() && !(instance.taken_back && members_unknown) && !stays;
         if instance.standing == Standing::Leaving || !(instance.reason.is_some() || is_unused) {
             return;
         }
@@ -629,11 +716,12 @@ impl SharedDevices {
             instance.started.send_replace(true);
         }
         instance.standing = Standing::Leaving;
+        instance.ends_idle |= instance.idle_since.take().is_some();
         let (gone, device) = (Arc::clone(&instance.gone), instance.device.clone());
         table.close_to_opens(name);
         match device {
             Some(device) => {
-                let is_run = self.spawn_stop(name, device);
+                let is_run = self.spawn_stop(table, name, device);
                 if let Some(instance) = table.instances.get_mut(name) {
                     instance.threadless = !is_run;
                 }
@@ -652,15 +740,50 @@ impl SharedDevices {
         }
     }
 
-    fn spawn_stop(self: &Arc<Self>, name: &str, device: Arc<dyn PlaneDevice>) -> bool {
-        let (devices, name) = (Arc::clone(self), name.to_owned());
+    /// Has the device stopped by one of at most [`STOP_THREADS`] threads; answers whether one
+    /// will.
+    fn spawn_stop(
+        self: &Arc<Self>,
+        table: &mut Table,
+        name: &str,
+        device: Arc<dyn PlaneDevice>,
+    ) -> bool {
+        table.stops.push_back((name.to_owned(), device));
+        if table.stoppers >= STOP_THREADS {
+            return true;
+        }
+        let devices = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("shared-device-stop".to_owned())
-            .spawn(move || devices.stop(&name, device.as_ref()));
-        if let Err(error) = &spawned {
-            tracing::warn!(%error, "no thread stops a shared device; it is asked for again");
+            .spawn(move || devices.stop_queued());
+        match spawned {
+            Ok(_) => table.stoppers += 1,
+            Err(error) if table.stoppers == 0 => {
+                tracing::warn!(%error, "no thread stops a shared device; it is asked for again");
+                table.stops.pop_back();
+                return false;
+            }
+            // Another thread comes to it.
+            Err(_) => {}
         }
-        spawned.is_ok()
+        true
+    }
+
+    /// Stops the devices that wait for it, until none is left.
+    fn stop_queued(&self) {
+        let _ends = Stopper(self);
+        loop {
+            let next = {
+                let mut table = self.table.lock();
+                let next = table.stops.pop_front();
+                if next.is_none() {
+                    table.stoppers -= 1;
+                }
+                next
+            };
+            let Some((name, device)) = next else { return };
+            self.stop(&name, device.as_ref());
+        }
     }
 
     /// Stops the leaving instance's device: that it is stopped is recorded first, then the record
@@ -703,6 +826,49 @@ impl SharedDevices {
         if let Some(instance) = instance {
             instance.gone.tell(ended);
         }
+        self.started.notify_all();
+    }
+
+    /// The instance `name`, which nobody uses, goes; answers its end.
+    fn end_idle(self: &Arc<Self>, table: &mut Table, name: &str) -> Option<Arc<Gone>> {
+        let instance = table.instances.get_mut(name)?;
+        instance.idle_since.take()?;
+        instance.ends_idle = true;
+        let gone = Arc::clone(&instance.gone);
+        self.decide(table, name);
+        Some(gone)
+    }
+
+    /// Ends the idle device of `asked`'s key where the open names other copies than its founder
+    /// did: those may be deleted by now.
+    fn end_idle_of_other_copies(self: &Arc<Self>, table: &mut Table, asked: &Asked) {
+        let Some(name) = table.joinable.get(&asked.key).cloned() else {
+            return;
+        };
+        let is_another = table.instances.get(&name).is_some_and(|instance| {
+            let named = asked.source.grants();
+            instance.idle_since.is_some() && instance.grants.iter().any(|g| !named.contains(g))
+        });
+        if is_another {
+            self.end_idle(table, &name);
+        }
+    }
+
+    /// Every device that nobody uses goes; answers their ends.
+    pub fn end_all_idle(self: &Arc<Self>) -> Vec<Arc<Gone>> {
+        self.end_all_idle_in(&mut self.table.lock())
+    }
+
+    fn end_all_idle_in(self: &Arc<Self>, table: &mut Table) -> Vec<Arc<Gone>> {
+        let idle = table.idle();
+        (idle.iter())
+            .filter_map(|name| self.end_idle(table, name))
+            .collect()
+    }
+
+    /// The devices that stay with nobody using them.
+    pub fn idle(&self) -> usize {
+        self.table.lock().idle().len()
     }
 
     /// `member` leaves the instance `name`; answers the instance's end where it goes.
@@ -711,7 +877,16 @@ impl SharedDevices {
         let instance = table.instances.get_mut(name)?;
         instance.leave(member);
         let gone = Arc::clone(&instance.gone);
+        let serves = instance.standing == Standing::Presented
+            && (instance.device.as_ref()).is_some_and(|device| device.failure().is_none());
+        if self.keeps.most > 0 && serves && instance.members.is_empty() {
+            instance.idle_since = Some(Instant::now());
+        }
         self.decide(&mut table, name);
+        let idle = table.idle();
+        for name in &idle[..idle.len().saturating_sub(self.keeps.most)] {
+            self.end_idle(&mut table, name);
+        }
         let is_leaving = table
             .instances
             .get(name)
@@ -756,13 +931,20 @@ impl SharedDevices {
                 .then(|| "the shared device was not taken back in time".to_owned()),
             Standing::Leaving => {
                 if let Some(device) = device.filter(|_| instance.threadless).cloned() {
-                    instance.threadless = !self.spawn_stop(name, device);
+                    let is_run = self.spawn_stop(table, name, device);
+                    if let Some(instance) = table.instances.get_mut(name) {
+                        instance.threadless = !is_run;
+                    }
+                    return;
                 }
                 None
             }
         };
-        if let Some(reason) = reason {
-            table.end(name, &reason);
+        let is_idle = instance.idle_since.is_some();
+        if let Some(reason) = &reason {
+            table.end(name, reason);
+        }
+        if reason.is_some() || is_idle {
             self.decide(table, name);
         }
     }
@@ -784,20 +966,27 @@ impl SharedDevices {
         self.decide(&mut table, name);
     }
 
-    /// The process ends: from now on no device is stopped, and none is founded.
-    pub fn stopping(&self) {
-        self.table.lock().phase = Phase::Stopping;
+    /// The process ends: from now on no device is stopped, and none is founded. Those that nobody
+    /// uses go now: the next process has no use for them.
+    pub fn stopping(self: &Arc<Self>) {
+        let mut table = self.table.lock();
+        self.end_all_idle_in(&mut table);
+        table.phase = Phase::Stopping;
     }
 
     /// Leaves every device that serves for the next process, once the threads that command the
-    /// driver are through or [`LEAVE_RECOVERIES`] is over. Blocking.
+    /// driver are through, those that stop idle devices among them, or [`LEAVE_RECOVERIES`] is over.
+    /// Blocking.
     pub fn leave_devices(&self) {
         let deadline = Instant::now() + LEAVE_RECOVERIES;
         let mut table = self.table.lock();
         let starts = |table: &Table| {
             let mut instances = table.instances.values();
-            instances
-                .any(|instance| instance.standing == Standing::Starting && instance.left.is_none())
+            instances.any(|instance| match instance.standing {
+                Standing::Starting => instance.left.is_none(),
+                Standing::Leaving => instance.ends_idle,
+                Standing::Presented => false,
+            })
         };
         while starts(&table) && !self.started.wait_until(&mut table, deadline).timed_out() {}
         let devices: Vec<Arc<dyn PlaneDevice>> = table
@@ -902,7 +1091,9 @@ impl SharedDevices {
                 return None;
             }
         };
-        instance.deadline = Some(Instant::now() + RECOVERY_DEADLINE);
+        let now = Instant::now();
+        instance.deadline = Some(now + RECOVERY_DEADLINE);
+        instance.tried_until = Some(now + RECOVERY_WAITS);
         instance.left = Some(left);
         table.instances.insert(name.to_owned(), instance);
         // The oldest of a key is joined, as it was.
@@ -941,20 +1132,23 @@ impl SharedDevices {
 
     /// Takes back the device of the instance `left` on this thread: `prepare` opens what it
     /// serves, `settled` waits for the driver to notice that its server died, and only then is
-    /// the driver commanded. A device given up meanwhile is left alone.
+    /// the driver commanded. A device given up meanwhile is left alone. False where it failed
+    /// before any command, for a reason that may pass: the device stays as it is, its members
+    /// wait, and it is to be tried again `again` from now.
     pub(super) fn take_back(
         self: &Arc<Self>,
         left: &LeftInstance,
+        again: Duration,
         prepare: impl FnOnce(Arc<Served>) -> Result<TakeBack>,
         settled: impl FnOnce() -> Result<()>,
-    ) {
+    ) -> bool {
         let founding = Founding {
             devices: self,
             name: &left.name,
             told: false,
         };
         let Some(served) = self.served_of(&left.name) else {
-            return;
+            return true;
         };
         let prepared = prepare(served).and_then(|prepared| {
             if prepared.backing.size() != left.record.size {
@@ -973,14 +1167,27 @@ impl SharedDevices {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.end(&left.name, &chain_text(&error));
                 // While backings are entered nothing is decided, and the end is all there is to
                 // say: the device goes with the last of them.
-                return founding.given_up();
+                founding.given_up();
+                let (reason, may_pass) = error.refusal();
+                if may_pass && self.waits(&left.name, again) {
+                    tracing::warn!(
+                        name = left.name,
+                        dev_id = left.record.device_id,
+                        reason,
+                        again_secs = again.as_secs(),
+                        "a shared device is not taken back yet: its guests wait"
+                    );
+                    return false;
+                }
+                self.end(&left.name, &reason);
+                return true;
             }
         };
         let Some(device) = self.command(&left.name) else {
-            return founding.given_up();
+            founding.given_up();
+            return true;
         };
         let taken = device.take_back(prepared.backing).map(|device| {
             let presented = Presented {
@@ -1005,6 +1212,22 @@ impl SharedDevices {
             (founded, presented)
         });
         founding.through(taken);
+        true
+    }
+
+    /// Whether the instance `name`, which was not taken back for a reason that may pass, is tried
+    /// again `again` from now: its deadline moves behind that try.
+    fn waits(&self, name: &str, again: Duration) -> bool {
+        let mut table = self.table.lock();
+        let next = Instant::now() + again;
+        let Some(instance) = (table.instances.get_mut(name)).filter(|i| i.reason.is_none()) else {
+            return false;
+        };
+        let is_tried = instance.tried_until.is_some_and(|until| next < until);
+        if is_tried {
+            instance.deadline = Some(next + RECOVERY_DEADLINE);
+        }
+        is_tried
     }
 
     /// The requests the device of the instance `name` answered under this process; 0 where it is

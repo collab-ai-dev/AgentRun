@@ -15,7 +15,7 @@
 //! 6. a live backing record of another channel major refuses the start;
 //! 7. the socket bound, mode 0600 ([`bind_socket`]) [and `READY=1`]; the channel answers from
 //!    then on, first as recovering;
-//! 8. the peer endpoint and the durable origin client;
+//! 8. the peer endpoint, which is tried again by itself where it cannot be bound;
 //! 9. every backing an earlier process left reopened, then serving.
 //!
 //! On a stop it ends its fetches (at most 2 s for all of them), closes the device stock (its
@@ -37,11 +37,14 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backing::{BackingKind, Recovered};
-use crate::bound::{BACKGROUND_BLOCKING, BoundSettings, ThreadBound};
+use crate::bound::{
+    BACKGROUND_BLOCKING, BoundSettings, DEVICE_READS_BLOCKING, MemoryBound, ThreadBound,
+};
 use crate::channel::server::{ChannelServer, ChannelSettings};
 use crate::clock::{unix_millis, unix_secs};
 use crate::error::{IoSnafu, Result, StartSnafu};
 use crate::fill::StoreDirs;
+use crate::metrics::METRICS;
 use crate::peer::{MemberView, PeerServer, ProviderAdmission};
 use crate::records::{self, FileStamp, Loaded};
 use crate::service::{RemoteService, ServiceParts};
@@ -287,6 +290,7 @@ impl Runtimes {
             })?;
         let device_reads = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(usize::try_from(settings.device_read_threads.max(1)).unwrap_or(1))
+            .max_blocking_threads(usize::try_from(DEVICE_READS_BLOCKING).unwrap_or(1))
             .thread_name("remote-reads")
             .enable_all()
             .build()
@@ -346,11 +350,22 @@ pub fn refuse_other_major(system_dir: &Path) -> Result<()> {
             continue;
         };
         for dir in dirs.flatten() {
-            let spec = dir.path().join(match kind {
-                BackingKind::Memory => records::backing::MEMORY_SPEC,
-                BackingKind::Rootfs => records::backing::ROOT_SPEC,
-            });
-            if let Loaded::OtherMajor(version) = records::load::<VersionOnly>(&spec) {
+            let (spec, owner) = match kind {
+                BackingKind::Memory => (
+                    records::backing::MEMORY_SPEC,
+                    records::backing::MEMORY_OWNER,
+                ),
+                BackingKind::Rootfs => (records::backing::ROOT_SPEC, records::backing::ROOT_OWNER),
+            };
+            // Without an owner nobody was answered that it is open, and one that ended holds no
+            // guest: both only wait for their close.
+            let owner = dir.path().join(owner);
+            if !owner.exists() || records::has_ended(&owner) {
+                continue;
+            }
+            if let Loaded::OtherMajor(version) =
+                records::load::<VersionOnly>(&dir.path().join(spec))
+            {
                 return StartSnafu {
                     reason: format!(
                         "{} is a live backing of channel major {}",
@@ -457,14 +472,79 @@ pub fn apply_hints(engine: &Engine, bytes: &[u8]) -> usize {
                 })
             })
             .collect();
-        // A digest hinted is no longer an interest to post.
-        if !holders.is_empty() {
-            discovery.forget_interest(&digest);
-        }
         discovery.apply_hints(digest, holders, now);
         applied += 1;
     }
     applied
+}
+
+/// The wait before the peer endpoint is bound again; it doubles up to [`BIND_AGAIN_MOST`].
+const BIND_AGAIN: Duration = Duration::from_secs(1);
+/// The longest of those waits.
+const BIND_AGAIN_MOST: Duration = Duration::from_secs(60);
+
+/// The provider of the node's bytes, and where its peers reach it.
+#[derive(Debug)]
+pub struct PeerProvider {
+    pub server: Arc<PeerServer>,
+    /// The address it binds.
+    pub bind: std::net::SocketAddr,
+    /// The record from which the control process states the endpoint to its cell.
+    pub record: PathBuf,
+}
+
+impl PeerProvider {
+    /// Binds the endpoint and writes its record; where it cannot be bound, no record stays that
+    /// names it.
+    pub async fn listen(&self) -> Result<TcpListener> {
+        let listener = match TcpListener::bind(self.bind).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                METRICS.peer_endpoint_up.set(0);
+                let _ = std::fs::remove_file(&self.record);
+                return Err(error).context(IoSnafu {
+                    what: "bind the peer endpoint at",
+                    path: PathBuf::from(self.bind.to_string()),
+                });
+            }
+        };
+        METRICS.peer_endpoint_up.set(1);
+        if let Ok(bound) = listener.local_addr() {
+            let record = records::peer::PeerEndpointRecord {
+                endpoint: self.server.endpoint().to_owned(),
+                bound,
+            };
+            if let Err(error) = records::store(&self.record, &record) {
+                tracing::warn!(%error, "the peer endpoint's record was not written");
+            }
+        }
+        Ok(listener)
+    }
+
+    /// Serves until `stop`, from `listener` or, where the endpoint was not bound, from the try
+    /// that binds it. No guest waits for it: the node reads its peers without an endpoint.
+    pub(crate) async fn serve(self, listener: Result<TcpListener>, stop: CancellationToken) {
+        let mut wait = BIND_AGAIN;
+        let mut listener = listener;
+        let listener = loop {
+            let error = match listener {
+                Ok(listener) => break listener,
+                Err(error) => crate::error::chain_text(&error),
+            };
+            tracing::error!(
+                error,
+                again_secs = wait.as_secs(),
+                "the peer endpoint is not bound: no peer reads from this node"
+            );
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = stop.cancelled() => return,
+            }
+            wait = (wait * 2).min(BIND_AGAIN_MOST);
+            listener = self.listen().await;
+        };
+        self.server.serve(listener, stop).await;
+    }
 }
 
 /// What a remote process runs, beyond its service's parts.
@@ -472,17 +552,14 @@ pub fn apply_hints(engine: &Engine, bytes: &[u8]) -> usize {
 pub struct ProcessParts {
     pub service: ServiceParts,
     pub channel: ChannelSettings,
-    /// The provider and its listener, where the node serves its peers.
-    pub provider: Option<(Arc<PeerServer>, TcpListener)>,
+    /// The provider, where the node serves its peers.
+    pub provider: Option<PeerProvider>,
     /// The provider's members and admission, reloaded from the discovery records.
     pub members: Option<Arc<MemberView>>,
     pub admission: Option<ProviderAdmission>,
     pub discovery: Option<DiscoveryRecords>,
-    /// The directories whose objects the provider inventory finds complete.
-    pub inventory_dirs: Vec<PathBuf>,
-    /// The directories the provider serves chain documents and publication roots from.
-    pub inventory_documents: Vec<PathBuf>,
-    pub inventory_roots: Vec<PathBuf>,
+    /// Where the node keeps what its provider serves, which the inventory states.
+    pub held: crate::held_dirs::HeldDirs,
     /// The stores whose filesystems are measured, and how often.
     pub measured: Vec<Arc<StoreDirs>>,
     pub measure_every: Duration,
@@ -504,12 +581,13 @@ pub struct RemoteProcess {
 
 impl RemoteProcess {
     /// Starts serving on `listener`: the channel answers at once, first as recovering;
-    /// `bound` is called once the socket serves (the binary sends `READY=1`); then every
+    /// `bound` is called with the service once the socket serves (the binary sends `READY=1`, and
+    /// feeds its watchdog from then on); then every
     /// backing an earlier process left is reopened and the process serves.
     pub async fn start(
         parts: ProcessParts,
         listener: UnixListener,
-        bound: impl FnOnce(),
+        bound: impl FnOnce(&Arc<RemoteService>),
     ) -> Result<Self> {
         let system_dir = parts.service.backings.paths().kind_dir(BackingKind::Memory);
         if let Some(system) = system_dir.parent() {
@@ -523,8 +601,9 @@ impl RemoteProcess {
         tasks.push(tokio::spawn(
             Arc::clone(&server).serve(listener, stop.clone()),
         ));
-        bound();
-        if let Some((provider, listener)) = parts.provider {
+        bound(&service);
+        if let Some(provider) = parts.provider {
+            let listener = provider.listen().await;
             tasks.push(tokio::spawn(provider.serve(listener, stop.clone())));
         }
         let recovered = service.backings().recover().await;
@@ -561,9 +640,7 @@ impl RemoteProcess {
                     service: Arc::clone(&service),
                     engine: engine.clone(),
                     admission: parts.admission.clone(),
-                    dirs: parts.inventory_dirs,
-                    documents: parts.inventory_documents,
-                    roots: parts.inventory_roots,
+                    held: parts.held,
                     run_dir: records.run_dir.clone(),
                     generation,
                 },
@@ -606,6 +683,7 @@ impl RemoteProcess {
     /// started for the next process, closing the block devices it holds within 2 s. Each step
     /// is bounded, so a stop ends within the unit's stop timeout whatever its tasks do.
     pub async fn stop(self) {
+        self.service.set_stopping();
         // First: a member that leaves from here on takes no device with it.
         self.service.backings().driver().stopping();
         self.stop.cancel();
@@ -780,6 +858,30 @@ pub fn check_threads(settings: &BoundSettings) -> Result<ThreadBound> {
     let bound = ThreadBound::of(settings)?;
     bound.check(&crate::bound::host_thread_limits())?;
     Ok(bound)
+}
+
+/// Logs and serves the most memory `settings` let the process use. A host with less is only
+/// warned of: no load has every term of the bound full at once.
+pub fn state_memory(settings: &BoundSettings) -> Result<()> {
+    let bound = MemoryBound::of(settings)?;
+    let total = bound.total();
+    (METRICS.memory_bound_bytes).set(i64::try_from(total).unwrap_or(i64::MAX));
+    let terms = bound
+        .terms
+        .iter()
+        .map(|(name, bytes)| format!("{name} {} MiB", bytes >> 20))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match crate::bound::host_memory().filter(|host| *host < total) {
+        Some(host) => tracing::warn!(
+            bound_mib = total >> 20,
+            host_mib = host >> 20,
+            terms,
+            "the settings let this process use more memory than the host has"
+        ),
+        None => tracing::info!(bound_mib = total >> 20, terms, "the most memory it may use"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

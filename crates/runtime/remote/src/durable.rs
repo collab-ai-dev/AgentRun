@@ -9,46 +9,70 @@
 //! A publication root and a chain document are asked of the origin and, where the process reads
 //! peers, of a hinted holder at once. The first whole answer that hashes to the digest the read
 //! names is the read's, and the other request is dropped, so a holder that is gone or busy costs
-//! no wait. A holder that fails gives its place to the next, [`DOCUMENT_HOLDERS`] at most. The
-//! origin is asked in one request, which its kind's bound cuts, and whoever is silent for
-//! [`DOCUMENT_ATTEMPT`] is given up. A read no holder is hinted for notes an interest of its kind
-//! (a root's names its artifact and tenant; a document's neither), so discovery finds its
-//! holders for the next.
+//! no wait. A holder that fails gives its place to the next, [`DOCUMENT_HOLDERS`] at most, and
+//! what each answered goes into the record that every read of blocks chooses its providers by, so
+//! neither asks one that just failed the other. The origin is asked in one request, which its
+//! kind's bound cuts, and is given up when silent for [`DOCUMENT_ATTEMPT`]. After a failure that
+//! may pass it is asked again, [`AGAIN_FIRST`] later and then twice as long up to [`AGAIN_MOST`],
+//! until the latest deadline of the document's readers; one that is down is tried by one reader
+//! each second, as for blocks. Meanwhile the holders are looked up again each [`HOLDERS_AGAIN`]. A
+//! read no holder is hinted for notes an interest of its kind (a root's names its artifact and
+//! tenant; a document's neither), so discovery finds its holders for the next.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_artifact_format::{ObjectName, PublicationRoot, root_name};
-use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, TenantId};
+use agentrun_error::ErrorExt;
+use agentrun_identity::{ArtifactId, ContentDigest, CopyId, ObjectDigest, TenantId};
 use agentrun_origin::{
     CopyKey, DurableLocation, Origin, PartPermits, PutOutcome, ReadBounds, RootCopy, UploadOutcome,
 };
 use agentrun_remote_reads::{
-    MissingReport, ObjectRef, Permit, RangeBroker, ReadKind, RequestClass, RequestScheduler,
+    MissingReport, ObjectRef, Permit, ProviderChoice, ProviderOutcome, ProviderRecord, RangeBroker,
+    ReadKind, RequestClass, RequestScheduler, SplitMix64,
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::checked::check_copy;
-use crate::documents::{DocumentFetches, DocumentKind, HeldDocument};
+use crate::documents::{DocumentFetches, DocumentKind, HeldDocument, Until};
 use crate::error::{OriginSnafu, RemoteError, Result};
 use crate::fill::{Fills, assemble};
+use crate::metrics::METRICS;
 use crate::open_uploads::OpenUploads;
+use crate::peer::PeerFailure;
 
 /// Objects fetched at once by one `FetchFiles`.
 pub const FILES_AT_ONCE: usize = 4;
 /// The most hinted holders a root or document read asks, one after another.
 pub const DOCUMENT_HOLDERS: usize = 2;
-/// The longest one holder is given for a root or a document, and the longest the origin may be
-/// silent in one request for it.
+/// The longest the origin may be silent in one request for a root or a document, and the longest
+/// one holder is given for it.
 pub const DOCUMENT_ATTEMPT: Duration = Duration::from_secs(5);
+/// What a holder is given for a root or a document as it is asked first; each time the holders are
+/// asked again it is twice that, up to [`DOCUMENT_ATTEMPT`].
+pub const HOLDER_ATTEMPT: Duration = Duration::from_secs(1);
+/// How long after they had nothing the holders of a root or a document are looked up again, while
+/// the origin has not answered either.
+pub const HOLDERS_AGAIN: Duration = Duration::from_secs(1);
+/// How long after its first failure the origin is asked again for a root or a document.
+pub const AGAIN_FIRST: Duration = Duration::from_millis(10);
+/// The longest wait between two requests of the origin for one root or document.
+pub const AGAIN_MOST: Duration = Duration::from_millis(250);
+/// What a read of a root or a document counts for among a holder's bytes in flight: its size is
+/// not known before.
+const DOCUMENT_EXPECTED: u64 = 64 << 10;
 /// The largest object stored from a file that names no physical copy, read whole.
 pub const MAX_PLAIN_STORE_BYTES: u64 = 64 << 20;
 
@@ -132,6 +156,91 @@ pub struct FetchInto {
     pub object: String,
     pub size: u64,
     pub path: PathBuf,
+    /// The digest that a holder of it is found by, where its fetch names a reader.
+    pub source: Option<ObjectDigest>,
+}
+
+/// One object of a fetch, and the files that are to hold it.
+struct WholeFile {
+    object: ObjectRef,
+    source: Option<ObjectDigest>,
+    staging: PathBuf,
+    first: PathBuf,
+    others: Vec<PathBuf>,
+}
+
+/// Whether a fetch is over: none of its files is put in place after that, and whoever ends it waits
+/// for one that is being put there.
+#[derive(Clone, Debug, Default)]
+struct Over(Arc<parking_lot::Mutex<bool>>);
+
+impl Over {
+    /// Puts the whole file at `staging` in place of `first`, and a copy of it in place of each of
+    /// `others`. Blocks.
+    fn put(&self, staging: &Path, first: &Path, others: &[PathBuf]) -> io::Result<()> {
+        let is_over = self.0.lock();
+        if *is_over {
+            return Err(io::Error::other("the fetch is over"));
+        }
+        for other in others {
+            // A file of its own: whoever writes to one file of a fetch writes to no other.
+            let copy = beside(other, staging);
+            let copied = std::fs::copy(staging, &copy).and_then(|_| std::fs::rename(&copy, other));
+            if let Err(error) = copied {
+                let _ = std::fs::remove_file(&copy);
+                return Err(error);
+            }
+        }
+        std::fs::rename(staging, first)
+    }
+
+    /// Ends the fetch and removes what it was still writing. Blocks.
+    fn end(&self, begun: &[PathBuf]) {
+        *self.0.lock() = true;
+        for path in begun {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The places for whole files that are fetched at once, whoever asks for them. Files that only later
+/// starts need hold half of them at most, so a start's never wait behind those alone.
+#[derive(Debug)]
+struct FilePlaces {
+    all: Arc<Semaphore>,
+    later: Arc<Semaphore>,
+}
+
+impl FilePlaces {
+    fn new(count: usize) -> Self {
+        FilePlaces {
+            all: Arc::new(Semaphore::new(count)),
+            later: Arc::new(Semaphore::new((count / 2).max(1))),
+        }
+    }
+
+    /// Waits for a place for a file of a fetch whose purpose `purpose` tells.
+    async fn take(
+        &self,
+        purpose: &mut watch::Receiver<FetchPurpose>,
+    ) -> [Option<OwnedSemaphorePermit>; 2] {
+        let later = if *purpose.borrow_and_update() == FetchPurpose::LaterStarts {
+            let waited = async {
+                let waits = |purpose: &FetchPurpose| *purpose == FetchPurpose::StartWaits;
+                if purpose.wait_for(waits).await.is_err() {
+                    // Nobody can change it any more.
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                place = Arc::clone(&self.later).acquire_owned() => place.ok(),
+                () = waited => None,
+            }
+        } else {
+            None
+        };
+        [later, Arc::clone(&self.all).acquire_owned().await.ok()]
+    }
 }
 
 /// The node's durable origin, as the remote process moves bytes to and from it.
@@ -142,6 +251,7 @@ pub struct DurableOrigin {
     documents: DocumentFetches,
     fills: Arc<Fills>,
     fetches: AtomicU64,
+    files: Arc<FilePlaces>,
     uploads: OpenUploads,
     peers: std::sync::OnceLock<DocumentPeers>,
     report: Option<Arc<dyn MissingReport>>,
@@ -207,80 +317,123 @@ impl DocumentPeers {
         use agentrun_remote_reads::{Interest, InterestKind};
         let digest = ask.digest();
         let mut discovery = self.engine.discovery().lock();
-        let holders = discovery.holders(&digest, Instant::now());
-        if holders.is_empty() {
+        discovery.look(&digest, Instant::now(), || {
             let (kind, tenant, artifact) = match ask {
                 PeerAsk::Root {
                     artifact, tenant, ..
                 } => (InterestKind::Root, *tenant, Some(*artifact)),
                 PeerAsk::Document { .. } => (InterestKind::Document, None, None),
             };
-            discovery.note_interest(Interest {
+            Interest {
                 digest,
                 kind,
                 blob: blob.to_string(),
                 tenant,
                 artifact,
-            });
-        }
-        holders
+            }
+        })
     }
 
-    /// The bytes of `ask` from a hinted holder, checked, where one serves them before
-    /// `deadline`: the next one is asked once the one before it failed.
-    async fn read(&self, ask: &PeerAsk, blob: &str, deadline: Instant) -> Option<Bytes> {
-        let digest = ask.digest();
-        for holder in self.holders(ask, blob).iter().take(DOCUMENT_HOLDERS) {
-            let until = deadline.min(Instant::now() + DOCUMENT_ATTEMPT);
-            if until <= Instant::now() {
+    /// The bytes of `ask` from a hinted holder, checked, where one serves them within `attempt`
+    /// and before `until`: the next one is asked once the one before it failed. One that failed
+    /// lately, or answered that it is busy or lacks the document, is passed over.
+    async fn read(
+        &self,
+        ask: &PeerAsk,
+        blob: &str,
+        until: &Until,
+        attempt: Duration,
+    ) -> Option<Bytes> {
+        let name = ObjectName::Content(ask.digest());
+        let holders = self.holders(ask, blob);
+        let providers = self.engine.providers();
+        let records: Vec<Arc<ProviderRecord>> = (holders.iter())
+            .map(|holder| providers.record(&holder.endpoint.provider(), holder.weight))
+            .collect();
+        let now = Instant::now();
+        let order = ProviderChoice::new(draw()).order(&records, false, now);
+        let mut asked = 0;
+        for index in order {
+            let (peer, record) = (&holders[index].endpoint, &records[index]);
+            let now = Instant::now();
+            let end = until
+                .get()
+                .map_or(now + attempt, |end| end.min(now + attempt));
+            if asked == DOCUMENT_HOLDERS || end <= now {
                 return None;
             }
-            let peer = &holder.endpoint;
-            let read = match ask {
-                PeerAsk::Root {
-                    digest,
-                    artifact,
-                    manifest,
-                    tenant,
-                } => {
-                    let read = crate::peer::wire::RootRead {
-                        version: crate::peer::wire::version(),
-                        request_id: crate::peer::PeerClient::request_id(),
-                        artifact_id: artifact.to_string(),
-                        manifest_digest: manifest.as_bytes().to_vec(),
-                        root_digest: digest.as_bytes().to_vec(),
-                        tenant_id: tenant.map(|t| t.to_string()).unwrap_or_default(),
-                        ends: Some(self.client.ends(peer)),
-                        operation_id: Vec::new(),
-                        maximum_bytes: DocumentKind::Root.max_bytes(),
-                    };
-                    self.client.root(peer, read, until).await
-                }
-                PeerAsk::Document { digest } => {
-                    let read = crate::peer::wire::DocumentRead {
-                        version: crate::peer::wire::version(),
-                        request_id: crate::peer::PeerClient::request_id(),
-                        digest: digest.as_bytes().to_vec(),
-                        ends: Some(self.client.ends(peer)),
-                        maximum_bytes: DocumentKind::Other.max_bytes(),
-                    };
-                    self.client.document(peer, read, until).await
-                }
+            if record.lacks(&name, now) {
+                continue;
+            }
+            let Some(place) = record.start(DOCUMENT_EXPECTED, now) else {
+                continue;
             };
-            let checked = read
-                .map_err(|failure| format!("{failure:?}"))
-                .and_then(|bytes| {
-                    let checked = ask.check(&bytes);
-                    checked.map(|()| bytes).map_err(|error| error.to_string())
-                });
-            match checked {
+            asked += 1;
+            let read = self.ask(ask, peer, end).await;
+            let outcome = match &read {
+                Ok(_) => ProviderOutcome::Served { granted: None },
+                Err((_, Some(PeerFailure::Busy { granted }))) => ProviderOutcome::Busy {
+                    background: false,
+                    granted: *granted,
+                },
+                Err((_, Some(PeerFailure::NotHeld))) => ProviderOutcome::Lacks(name),
+                Err(_) => ProviderOutcome::Failed,
+            };
+            record.finish(place, outcome, Instant::now());
+            match read {
                 Ok(bytes) => return Some(bytes),
-                Err(reason) => {
-                    tracing::debug!(peer = peer.endpoint_id(), %digest, %reason, "a hinted holder did not serve a document");
+                Err((reason, _)) => {
+                    tracing::debug!(peer = peer.endpoint_id(), %name, %reason, "a hinted holder did not serve a document");
                 }
             }
         }
         None
+    }
+
+    /// The bytes of `ask` from `peer` before `until`, checked: the failure's text, and the
+    /// failure itself where it is the exchange's.
+    async fn ask(
+        &self,
+        ask: &PeerAsk,
+        peer: &agentrun_remote_reads::PeerEndpoint,
+        until: Instant,
+    ) -> std::result::Result<Bytes, (String, Option<PeerFailure>)> {
+        let read = match ask {
+            PeerAsk::Root {
+                digest,
+                artifact,
+                manifest,
+                tenant,
+            } => {
+                let read = crate::peer::wire::RootRead {
+                    version: crate::peer::wire::version(),
+                    request_id: crate::peer::PeerClient::request_id(),
+                    artifact_id: artifact.to_string(),
+                    manifest_digest: manifest.as_bytes().to_vec(),
+                    root_digest: digest.as_bytes().to_vec(),
+                    tenant_id: tenant.map(|t| t.to_string()).unwrap_or_default(),
+                    ends: Some(self.client.ends(peer)),
+                    operation_id: Vec::new(),
+                    maximum_bytes: DocumentKind::Root.max_bytes(),
+                };
+                self.client.root(peer, read, until).await
+            }
+            PeerAsk::Document { digest } => {
+                let read = crate::peer::wire::DocumentRead {
+                    version: crate::peer::wire::version(),
+                    request_id: crate::peer::PeerClient::request_id(),
+                    digest: digest.as_bytes().to_vec(),
+                    ends: Some(self.client.ends(peer)),
+                    maximum_bytes: DocumentKind::Other.max_bytes(),
+                };
+                self.client.document(peer, read, until).await
+            }
+        };
+        let bytes = read.map_err(|failure| (format!("{failure:?}"), Some(failure)))?;
+        match ask.check(&bytes) {
+            Ok(()) => Ok(bytes),
+            Err(error) => Err((error.to_string(), None)),
+        }
     }
 }
 
@@ -352,6 +505,7 @@ impl DurableOrigin {
             documents,
             fills,
             fetches: AtomicU64::new(0),
+            files: Arc::new(FilePlaces::new(crate::bound::WHOLE_FILE_FETCHES as usize)),
             uploads: OpenUploads::default(),
             peers: std::sync::OnceLock::new(),
             report: None,
@@ -447,83 +601,75 @@ impl DurableOrigin {
         Ok(report)
     }
 
-    /// Fetches `files` from the origin, 4 objects at once, before `deadline`, for what `purpose`
-    /// says at each moment; answers the bytes fetched. A fetch that fails, or that its deadline ends, removes every file it had
-    /// not finished: the ones in place are whole, and are its caller's to keep or to remove.
+    /// Fetches each of `files` whole, each object once whatever number of them name it, at most
+    /// [`FILES_AT_ONCE`] at a time: from the origin, and for a `reader` from the holders that its
+    /// file's source finds. Answers the bytes of the objects. A fetch that fails, or that is not over
+    /// by `deadline`, leaves the files it finished and nothing else.
     pub async fn fetch_files(
         &self,
         files: Vec<FetchInto>,
+        reader: Option<TenantId>,
         deadline: Instant,
         purpose: watch::Receiver<FetchPurpose>,
     ) -> Result<u64> {
-        let broker = self.fills.broker(RequestClass::Startup)?;
         let fetch = self.fetches.fetch_add(1, Ordering::Relaxed);
+        let mut queue = whole_files(files, fetch)?.into_iter();
+        let mut brokers: Vec<(Option<ObjectDigest>, RangeBroker)> = Vec::new();
         let stop = CancellationToken::new();
+        let over = Over::default();
         let mut begun: Vec<PathBuf> = Vec::new();
         let mut tasks = tokio::task::JoinSet::new();
-        let mut queue = files.into_iter().enumerate();
         let mut bytes = 0u64;
-        let mut failure: Option<RemoteError> = None;
         let outcome = tokio::time::timeout_at(deadline, async {
             loop {
                 while tasks.len() < FILES_AT_ONCE {
-                    let Some((n, file)) = queue.next() else { break };
-                    let object = parse_object(&file.object, file.size)?;
-                    let staging = staging_path(&file.path, fetch, n);
-                    begun.push(staging.clone());
-                    let broker = broker.clone();
-                    let stop = stop.clone();
-                    let mut purpose = purpose.clone();
-                    tasks.spawn(async move {
-                        let target = create_file(&staging).await?;
-                        let asked = purpose.clone();
-                        let kind = || asked.borrow().kind(object.size);
-                        let whole = assemble(&broker, &object, kind, &target, 0, None, &stop);
-                        lifting(&broker, &object, &mut purpose, whole)
-                            .await
-                            .map_err(|reason| RemoteError::refused(reason, true))?;
-                        check_copy(&broker, &object, kind(), &target)
-                            .await
-                            .map_err(|reason| RemoteError::refused(reason, true))?;
-                        let path = file.path.clone();
-                        tokio::task::spawn_blocking(move || std::fs::rename(&staging, &path))
-                            .await
-                            .map_err(|e| RemoteError::refused(e.to_string(), true))?
-                            .map_err(|e| RemoteError::refused(e.to_string(), true))?;
-                        Ok::<u64, RemoteError>(file.size)
-                    });
+                    let Some(file) = queue.next() else { break };
+                    let source = file.source.filter(|_| reader.is_some());
+                    let broker = match brokers.iter().find(|(of, _)| *of == source) {
+                        Some((_, broker)) => broker.clone(),
+                        None => {
+                            let broker = self.file_broker(source, reader)?;
+                            brokers.push((source, broker.clone()));
+                            broker
+                        }
+                    };
+                    begun.push(file.staging.clone());
+                    let (stop, over) = (stop.clone(), over.clone());
+                    let (places, purpose) = (Arc::clone(&self.files), purpose.clone());
+                    tasks.spawn(fetch_whole(broker, file, places, purpose, stop, over));
                 }
-                let Some(joined) = tasks.join_next().await else {
-                    return Ok::<(), RemoteError>(());
-                };
-                match joined {
-                    Ok(Ok(size)) => bytes += size,
-                    Ok(Err(error)) => return Err(error),
-                    Err(error) => return Err(RemoteError::refused(error.to_string(), true)),
+                match tasks.join_next().await {
+                    None => return Ok::<(), RemoteError>(()),
+                    Some(Ok(size)) => bytes += size?,
+                    Some(Err(error)) => return Err(RemoteError::refused(error.to_string(), true)),
                 }
             }
         })
         .await;
-        match outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failure = Some(error),
-            Err(_) => {
-                failure = Some(RemoteError::refused("the fetch's deadline passed", true));
+        let failure = match outcome {
+            Ok(Ok(())) => return Ok(bytes),
+            Ok(Err(error)) => error,
+            Err(_) => RemoteError::refused("the fetch's deadline passed", true),
+        };
+        stop.cancel();
+        tasks.shutdown().await;
+        let _ = tokio::task::spawn_blocking(move || over.end(&begun)).await;
+        Err(failure)
+    }
+
+    /// A broker for files whose holders `source` finds, read for `reader`.
+    fn file_broker(
+        &self,
+        source: Option<ObjectDigest>,
+        reader: Option<TenantId>,
+    ) -> Result<RangeBroker> {
+        match source {
+            Some(source) => {
+                let source = source.to_string();
+                (self.fills).broker_for(RequestClass::Startup, &source, reader, None)
             }
+            None => self.fills.broker(RequestClass::Startup),
         }
-        if let Some(error) = failure {
-            stop.cancel();
-            tasks.shutdown().await;
-            tokio::task::spawn_blocking(move || {
-                for path in begun {
-                    let _ = std::fs::remove_file(&path);
-                }
-            })
-            .await
-            .ok();
-            return Err(error);
-        }
-        Ok(bytes)
     }
 
     /// Fetches the document at `key` whole, shared with every other reader of it: a chain
@@ -625,44 +771,71 @@ impl DurableOrigin {
         let owned = key.to_string();
         let report = self.report.clone();
         let peers = self.peers.get().cloned();
+        let store = Arc::clone(self.fills.hydration());
         self.documents
-            .read(key, kind, Some(deadline), move || async move {
-                let read = read_document(&origin, &owned, kind, deadline, report.as_deref());
-                let Some((ask, blob)) = ask else {
-                    return read.await;
+            .read(key, kind, Some(deadline), move |until| async move {
+                let whole = async {
+                    let read = read_document(&origin, &owned, kind, &until, report.as_deref());
+                    let Some((ask, blob)) = ask else {
+                        return read.await;
+                    };
+                    let origin = async {
+                        let bytes = read.await?;
+                        ask.check(&bytes).map(|()| bytes)
+                    };
+                    let Some(peers) = &peers else {
+                        return origin.await;
+                    };
+                    let holders = |attempt| peers.read(&ask, &blob, &until, attempt);
+                    first_whole(holders, origin).await
                 };
-                let origin = async {
-                    let bytes = read.await?;
-                    ask.check(&bytes).map(|()| bytes)
-                };
-                match &peers {
-                    Some(peers) => first_whole(peers.read(&ask, &blob, deadline), origin).await,
-                    None => origin.await,
+                let bytes = whole.await?;
+                if kind == DocumentKind::Root {
+                    // Before the answer: what is opened next looks for them in the store.
+                    let root = bytes.clone();
+                    let kept =
+                        tokio::task::spawn_blocking(move || crate::carried::keep(&store, &root));
+                    let _ = kept.await;
                 }
+                Ok(bytes)
             })
             .await
     }
 }
 
-/// The answer that is there first of a holder's, `held`, and the origin's; the other request is
-/// dropped. Where one has nothing the other is waited for, and where neither has, the origin's
-/// failure is the read's.
-async fn first_whole(
-    held: impl Future<Output = Option<Bytes>>,
+/// The answer that is there first of the holders', which `holders` asks giving each the time it is
+/// told, and the origin's; the other request is dropped. Holders that had nothing are asked again
+/// while the origin has not answered. Once it failed for good, those being asked are waited for,
+/// and where they have nothing either, its failure is the read's. The holders are asked first: that
+/// notes what this node looks for, also where the origin answers at once.
+async fn first_whole<H>(
+    mut holders: impl FnMut(Duration) -> H,
     origin: impl Future<Output = Result<Bytes>>,
-) -> Result<Bytes> {
-    tokio::pin!(held, origin);
-    let failure = tokio::select! {
-        served = &mut held => match served {
-            Some(bytes) => return Ok(bytes),
-            None => return origin.await,
-        },
-        read = &mut origin => match read {
-            Ok(bytes) => return Ok(bytes),
-            Err(failure) => failure,
-        },
-    };
-    held.await.ok_or(failure)
+) -> Result<Bytes>
+where
+    H: Future<Output = Option<Bytes>>,
+{
+    tokio::pin!(origin);
+    let mut attempt = HOLDER_ATTEMPT;
+    loop {
+        let held = holders(attempt);
+        tokio::pin!(held);
+        tokio::select! {
+            biased;
+            served = &mut held => if let Some(bytes) = served {
+                return Ok(bytes);
+            },
+            read = &mut origin => return match read {
+                Ok(bytes) => Ok(bytes),
+                Err(failure) => held.await.ok_or(failure),
+            },
+        }
+        tokio::select! {
+            read = &mut origin => return read,
+            () = tokio::time::sleep(HOLDERS_AGAIN) => {}
+        }
+        attempt = (attempt * 2).min(DOCUMENT_ATTEMPT);
+    }
 }
 
 /// Checks root bytes against their name and the artifact and manifest they must bind.
@@ -730,18 +903,47 @@ pub fn parse_object(text: &str, size: u64) -> Result<ObjectRef> {
     Ok(ObjectRef::new(name, size))
 }
 
+/// A number no other read of the node draws.
+fn draw() -> u64 {
+    let id = agentrun_identity::Uuid::now_v7();
+    let (_, drawn) = id.as_bytes().split_at(8);
+    drawn
+        .iter()
+        .fold(0, |all, byte| all << 8 | u64::from(*byte))
+}
+
+/// Reads the document at `key` of `origin`, again after each failure that may pass while `until`
+/// leaves time for it.
 async fn read_document(
     origin: &Origin,
     key: &str,
     kind: DocumentKind,
-    deadline: Instant,
+    until: &Until,
     report: Option<&dyn MissingReport>,
 ) -> Result<Bytes> {
-    let bounds = ReadBounds {
-        timeout: DOCUMENT_ATTEMPT,
-        deadline: Some(deadline),
+    let mut wait = AGAIN_FIRST;
+    let read = loop {
+        // One that is down is asked by one of its readers at a time; the others learn from it.
+        if let Some(outage) = origin.outage() {
+            outage.turn().await;
+        }
+        let bounds = ReadBounds {
+            timeout: DOCUMENT_ATTEMPT,
+            deadline: until.get(),
+        };
+        let read = origin.read_whole(key, kind.max_bytes(), bounds).await;
+        match &read {
+            Err(error) if error.is_retryable() && until.has(wait) => {
+                tracing::debug!(key, %error, "a document is asked of the origin again");
+                METRICS.documents_retried_total.inc();
+            }
+            _ => break read,
+        }
+        // Half the wait, and up to half again: readers that failed together come back apart.
+        let more = SplitMix64::new(draw()).below(wait.as_micros() as u64 / 2);
+        tokio::time::sleep(wait / 2 + Duration::from_micros(more)).await;
+        wait = (wait * 2).min(AGAIN_MOST);
     };
-    let read = origin.read_whole(key, kind.max_bytes(), bounds).await;
     if let Err(error) = &read
         && error.http_status() == Some(404)
     {
@@ -756,6 +958,71 @@ async fn read_document(
         ));
     }
     read.context(OriginSnafu)
+}
+
+/// The objects that `files` name, each once with every file that is to hold it.
+fn whole_files(files: Vec<FetchInto>, fetch: u64) -> Result<Vec<WholeFile>> {
+    let mut at: HashMap<(ObjectName, u64, Option<CopyId>), usize> = HashMap::new();
+    let mut whole: Vec<WholeFile> = Vec::with_capacity(files.len());
+    for file in files {
+        let object = parse_object(&file.object, file.size)?;
+        match at.entry((object.name, object.size, object.copy)) {
+            Entry::Occupied(held) => {
+                if let Some(held) = whole.get_mut(*held.get()) {
+                    held.source = held.source.or(file.source);
+                    held.others.push(file.path);
+                }
+            }
+            Entry::Vacant(free) => {
+                let n = whole.len();
+                free.insert(n);
+                whole.push(WholeFile {
+                    object,
+                    source: file.source,
+                    staging: staging_path(&file.path, fetch, n),
+                    first: file.path,
+                    others: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(whole)
+}
+
+/// Fetches one object into its files; answers its size.
+async fn fetch_whole(
+    broker: RangeBroker,
+    file: WholeFile,
+    places: Arc<FilePlaces>,
+    mut purpose: watch::Receiver<FetchPurpose>,
+    stop: CancellationToken,
+    over: Over,
+) -> Result<u64> {
+    let object = file.object;
+    let _place = places.take(&mut purpose).await;
+    let target = create_file(&file.staging).await?;
+    let asked = purpose.clone();
+    let kind = || asked.borrow().kind(object.size);
+    let whole = assemble(&broker, &object, kind, &target, 0, None, &stop);
+    lifting(&broker, &object, &mut purpose, whole)
+        .await
+        .map_err(|reason| RemoteError::refused(reason, true))?;
+    check_copy(&broker, &object, kind(), &target)
+        .await
+        .map_err(|reason| RemoteError::refused(reason, true))?;
+    tokio::task::spawn_blocking(move || over.put(&file.staging, &file.first, &file.others))
+        .await
+        .map_err(|e| RemoteError::refused(e.to_string(), true))?
+        .map_err(|e| RemoteError::refused(e.to_string(), true))?;
+    Ok(object.size)
+}
+
+/// A name in `path`'s directory that says which staged file it is a copy of.
+fn beside(path: &Path, staging: &Path) -> PathBuf {
+    let mut name = staging.file_name().unwrap_or_default().to_os_string();
+    name.push("-");
+    name.push(path.file_name().unwrap_or_default());
+    path.with_file_name(name)
 }
 
 fn staging_path(path: &Path, fetch: u64, n: usize) -> PathBuf {

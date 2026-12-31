@@ -68,7 +68,7 @@ fn a_started_device_goes_whatever_was_being_done_with_it() {
 fn a_record_whose_device_is_another_by_now_costs_nobody_a_device() {
     let node = Node::new();
     let gone = gone_mark(&node.marks);
-    let other = agentrun_ublk::MarkFile::create(&node.marks).unwrap();
+    let other = agentrun_ublk::MarkFile::create(&node.marks, None).unwrap();
     let stock = unswept(&node);
     // The ID went to another process's device.
     let theirs = node.kernel.add_as(MEMORY, other.mark().value(), FLAGS);
@@ -135,4 +135,50 @@ fn a_device_in_this_process_s_hands_is_not_the_sweep_s() {
     assert_eq!(node.started(), vec![dev_id]);
     drop(hands);
     stock.close();
+}
+
+/// A cell that was torn down took its records with it: only the mark's file says whose its
+/// started devices were, and that nobody comes back for them.
+#[test]
+fn the_started_devices_of_a_node_that_is_gone_from_the_host_are_stopped() {
+    let node = Node::new();
+    let stock = unswept(&node);
+    let homes = ["removed", "stands", "lives"].map(|name| node.dir.path().join(name));
+    let [removed, stands, lives] = homes.each_ref().map(|home| {
+        std::fs::create_dir_all(home).unwrap();
+        agentrun_ublk::MarkFile::create(&node.marks, Some(home)).unwrap()
+    });
+    let started = |mark: DeviceMark, pid: i32| {
+        let dev_id = node.kernel.add_as(MEMORY, mark.value(), FLAGS);
+        node.kernel.start_as(dev_id, pid);
+        dev_id
+    };
+    let marks = [removed.mark(), stands.mark(), lives.mark()];
+    let of_removed = [started(marks[0], 900), started(marks[0], 900)];
+    let of_stands = started(marks[1], 901);
+    let of_lives = started(marks[2], 902);
+    drop((removed, stands));
+    node.kernel.server_died(900);
+    node.kernel.server_died(901);
+    // The process of the third still runs, though someone removed its directory.
+    std::fs::remove_dir_all(&homes[0]).unwrap();
+    std::fs::remove_dir_all(&homes[2]).unwrap();
+    // One mark states no node, as that of a process under test.
+    let silent = started(gone_mark(&node.marks), 903);
+
+    stock.start_sweep();
+    until("the devices of the removed node go, and its mark", || {
+        of_removed.iter().all(|id| !node.kernel.holds(*id)) && !node.mark_file(marks[0])
+    });
+    assert!(
+        [of_stands, of_lives, silent]
+            .iter()
+            .all(|id| node.kernel.holds(*id))
+    );
+    assert!(node.mark_file(marks[1]) && node.mark_file(marks[2]));
+    // Its next process still takes the lock of a node that stands.
+    let taken = agentrun_ublk::probe_mark(&node.marks, marks[1]).unwrap();
+    assert!(matches!(taken, agentrun_ublk::MarkState::Free(_)));
+    stock.close();
+    drop(lives);
 }

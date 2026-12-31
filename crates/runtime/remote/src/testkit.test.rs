@@ -1202,9 +1202,6 @@ pub(crate) mod stock {
             let disk = self.sequence.filter(|disk| broken.contains(disk))?;
             Some(format!("disk {disk} is broken"))
         }
-        fn in_flight(&self) -> u64 {
-            0
-        }
         fn open_block(&self) -> Result<BlockFile> {
             let now = self.plane.kernel.sequence(self.dev_id).unwrap_or(0);
             std::fs::create_dir_all(&self.plane.nodes).unwrap();
@@ -1299,7 +1296,7 @@ pub(crate) mod stock {
             let dir = tempfile::tempdir().unwrap();
             let marks = dir.path().join("marks");
             std::fs::create_dir_all(&marks).unwrap();
-            let own = MarkFile::create(&marks).unwrap();
+            let own = MarkFile::create(&marks, None).unwrap();
             Node {
                 marks,
                 records: dir.path().join(STOCK_DIR),
@@ -1318,7 +1315,7 @@ pub(crate) mod stock {
         /// The process is gone: its mark's lock goes, its file stays; the next one mints its own.
         pub(crate) fn restart(&mut self) {
             drop(self.own.take());
-            self.own = Some(MarkFile::create(&self.marks).unwrap());
+            self.own = Some(MarkFile::create(&self.marks, None).unwrap());
             self.turns = DeviceTurns::new();
         }
 
@@ -1405,7 +1402,7 @@ pub(crate) mod stock {
 
     /// A mark another process held and let go: its file stays, unlocked.
     pub(crate) fn gone_mark(marks: &Path) -> DeviceMark {
-        MarkFile::create(marks).unwrap().mark()
+        MarkFile::create(marks, None).unwrap().mark()
     }
 
     pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {

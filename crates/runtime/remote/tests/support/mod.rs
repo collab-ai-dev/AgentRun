@@ -248,16 +248,14 @@ pub async fn start(
             members: None,
             admission: None,
             discovery: None,
-            inventory_dirs: Vec::new(),
-            inventory_documents: Vec::new(),
-            inventory_roots: Vec::new(),
+            held: agentrun_remote::held_dirs::HeldDirs::default(),
             measured: Vec::new(),
             measure_every: Duration::from_secs(5),
             decoded: None,
             floor: None,
         },
         listener,
-        || {},
+        |_| {},
     )
     .await
     .unwrap()

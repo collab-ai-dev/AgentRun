@@ -78,7 +78,7 @@ fn a_request_is_at_most_four_mib() {
 }
 
 fn fills(root: &std::path::Path, source: Arc<MemorySource>) -> Arc<Fills> {
-    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&root.join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&root.join("sparse")));
     Fills::new(
         Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
         None,

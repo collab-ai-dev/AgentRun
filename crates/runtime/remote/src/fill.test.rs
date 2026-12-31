@@ -40,7 +40,7 @@ fn job(key: &str, kind: JobKind, objects: Vec<JobObject>) -> HydrationJob {
 }
 
 fn fills(root: &std::path::Path, source: Arc<MemorySource>, verify_digest: bool) -> Arc<Fills> {
-    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&root.join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&root.join("sparse")));
     Fills::new(
         Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
         Some(Arc::new(StoreDirs::new(vec![root.join("publication")], 95))),
@@ -339,7 +339,10 @@ async fn a_fill_s_first_read_of_a_manifest_no_peer_holds_is_an_interest() {
         .unwrap();
     // No peer holds it: the origin is read, and the manifest is an interest of the job's tenant.
     assert_eq!(outcome.objects[0].fate, Fate::Filled);
-    let interests = engine.discovery().lock().interests();
+    let interests = engine
+        .discovery()
+        .lock()
+        .interests(tokio::time::Instant::now());
     assert_eq!(interests.len(), 1);
     assert_eq!(interests[0].digest, manifest);
     assert_eq!(interests[0].tenant, Some(tenant()));
@@ -351,8 +354,7 @@ async fn a_fill_waits_for_the_restores_settling_its_object_before_it_fetches() {
     let bytes = payload(1 << 20, 9);
     let source = MemorySource::with([(content(&bytes), bytes.clone())]);
     let engine = Engine::new(EngineSettings::default());
-    let cache: Arc<dyn ChunkStore> =
-        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let fills = Fills::new(
         Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
         None,
@@ -432,9 +434,7 @@ async fn a_held_entry_is_copied_whole_and_a_chunk_that_fails_is_fetched_again() 
         "a held entry is copied, not fetched"
     );
     // A byte turned in the entry fails its chunk: it is cleared and fetched again.
-    let entry = SparseCache::new(&dir.path().join("sparse"))
-        .unwrap()
-        .entry_dir(&content(&bytes));
+    let entry = SparseCache::new(&dir.path().join("sparse")).entry_dir(&content(&bytes));
     let data = std::fs::OpenOptions::new()
         .write(true)
         .open(entry.join("data"))
@@ -591,9 +591,7 @@ fn cache_and_broker(fills: &Fills) -> (Arc<dyn ChunkStore>, agentrun_remote_read
 
 /// Turns the first byte of each of `chunks` in `name`'s cache entry under `root`.
 fn corrupt_chunks(root: &std::path::Path, bytes: &[u8], chunks: &[u64]) {
-    let entry = SparseCache::new(&root.join("sparse"))
-        .unwrap()
-        .entry_dir(&content(bytes));
+    let entry = SparseCache::new(&root.join("sparse")).entry_dir(&content(bytes));
     let data = std::fs::OpenOptions::new()
         .write(true)
         .open(entry.join("data"))
@@ -708,9 +706,7 @@ fn compressed_layer() -> Vec<u8> {
 /// Writes zeros over each of `chunks` in `bytes`' cache entry, as a power loss leaves a chunk
 /// whose record was written and whose bytes were not.
 fn lose_chunks(root: &std::path::Path, bytes: &[u8], chunks: &[u64]) {
-    let entry = SparseCache::new(&root.join("sparse"))
-        .unwrap()
-        .entry_dir(&content(bytes));
+    let entry = SparseCache::new(&root.join("sparse")).entry_dir(&content(bytes));
     let data = std::fs::OpenOptions::new()
         .write(true)
         .open(entry.join("data"))

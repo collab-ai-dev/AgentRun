@@ -3,8 +3,9 @@
 //! A provider serves a request in this order: read it (2 s budget, holding no serve place
 //! meanwhile); decode and admit it (identity and size checks, authorization, last a serve
 //! place); read the bytes on a blocking thread under that place; send the answer as the stream
-//! takes it, letting go of the bytes and the place when the last part is sent, the stream is
-//! reset or the connection closes. A range is answered once its first 256 KiB are read, and the
+//! takes it. A part's bytes are let go once the transport sent them, which it does as its reader's
+//! window opens, and the place with the last of them, or when the stream is reset or the
+//! connection closes. A reader that takes nothing of an answer for 5 s loses its connection. A range is answered once its first 256 KiB are read, and the
 //! rest is read behind them, a few pieces ahead of the stream; a read that fails there resets the
 //! stream, and the consumer keeps what it has. A connection that sends no request within 2 s of
 //! its handshake is let go; each end pings every 10 s.
@@ -13,11 +14,12 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use agentrun_artifact_format::ObjectName;
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{Method, Request, Response, StatusCode};
@@ -26,7 +28,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use prost::Message;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +66,18 @@ const NEXT_PIECE: u64 = 1 << 20;
 const MAX_SERVE: u64 = 600_000;
 /// The pieces read ahead of what the stream took.
 const PIECES_AHEAD: usize = 2;
+/// The longest a root or a document may take to be read.
+const DOCUMENT_READ: Duration = Duration::from_secs(10);
+/// The handshakes that run at once; a connection past them is closed at once.
+const HANDSHAKES: usize = 256;
+/// The connections of one key: a reader keeps two, and dials anew while old ones end.
+const CONNECTIONS_OF_ONE: u32 = 8;
+/// The connections of all keys.
+const CONNECTIONS: usize = 4_096;
+/// The least time between two lines on callers that are no members.
+const STRANGERS_LOGGED: Duration = Duration::from_secs(60);
+/// How often a connection looks at the answers on their way.
+const STALL_LOOK: Duration = Duration::from_millis(500);
 
 /// How a provider behaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +90,9 @@ pub struct ProviderSettings {
     pub handshake_wait: Duration,
     /// How often each end pings.
     pub ping: Duration,
+    /// How long a reader may take nothing of a part that is on its way to it. A reader ends a
+    /// read that brings nothing for two seconds itself, so one that still reads never gets here.
+    pub stalled_after: Duration,
 }
 
 impl Default for ProviderSettings {
@@ -83,8 +100,9 @@ impl Default for ProviderSettings {
         ProviderSettings {
             max_read_bytes: 4 << 20,
             request_wait: Duration::from_secs(2),
-            handshake_wait: Duration::from_secs(10),
+            handshake_wait: Duration::from_secs(5),
             ping: Duration::from_secs(10),
+            stalled_after: Duration::from_secs(5),
         }
     }
 }
@@ -97,14 +115,104 @@ struct Rest {
     left: u64,
 }
 
+/// The serve place of one answer, held by its body and by each of its parts on their way.
+#[derive(Debug)]
+struct Sending {
+    place: Arc<ServePlace>,
+    opened: Instant,
+    /// The parts that the transport took and did not send yet.
+    out: AtomicU64,
+    /// When the transport took the first of them or sent the last one before them, in
+    /// milliseconds since `opened`.
+    since: AtomicU64,
+}
+
+impl Sending {
+    fn new(place: Arc<ServePlace>) -> Self {
+        Sending {
+            place,
+            opened: Instant::now(),
+            out: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether a part is on its way and none went for `bound`.
+    fn stalled(&self, bound: Duration) -> bool {
+        // In this order: the body writes the time before it counts its part.
+        self.out.load(Ordering::Acquire) > 0
+            && u128::from(
+                self.now()
+                    .saturating_sub(self.since.load(Ordering::Acquire)),
+            ) >= bound.as_millis()
+    }
+}
+
+/// A part of an answer as the transport holds it: the bytes go back to the provider's buffer
+/// when it lets the part go.
+struct Part {
+    bytes: Bytes,
+    sending: Arc<Sending>,
+}
+
+impl Part {
+    fn on_its_way(bytes: Bytes, sending: &Arc<Sending>) -> Bytes {
+        if sending.out.load(Ordering::Acquire) == 0 {
+            sending.since.store(sending.now(), Ordering::Release);
+        }
+        sending.out.fetch_add(1, Ordering::AcqRel);
+        Bytes::from_owner(Part {
+            bytes,
+            sending: Arc::clone(sending),
+        })
+    }
+}
+
+impl AsRef<[u8]> for Part {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.sending.place.release_bytes(self.bytes.len() as u64);
+        (self.sending.since).store(self.sending.now(), Ordering::Release);
+        self.sending.out.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The answers of one connection that hold a place.
+#[derive(Debug, Default)]
+struct Answers(parking_lot::Mutex<Vec<Weak<Sending>>>);
+
+impl Answers {
+    fn add(&self, sending: &Arc<Sending>) {
+        let mut answers = self.0.lock();
+        answers.retain(|one| one.strong_count() > 0);
+        answers.push(Arc::downgrade(sending));
+    }
+
+    fn any_stalled(&self, bound: Duration) -> bool {
+        let answers = self.0.lock();
+        (answers.iter())
+            .filter_map(Weak::upgrade)
+            .any(|sending| sending.stalled(bound))
+    }
+}
+
 /// The body of an answer: its framed header, then its bytes. The serve place is held until the
-/// last part is taken, or the body is dropped with its stream.
+/// transport sent the last part, or the body is dropped with its stream.
 #[derive(Debug)]
 pub struct ServeBody {
     parts: VecDeque<Bytes>,
     rest: Option<Rest>,
     header_taken: bool,
-    place: Option<ServePlace>,
+    sending: Option<Arc<Sending>>,
 }
 
 impl ServeBody {
@@ -113,11 +221,11 @@ impl ServeBody {
             parts: VecDeque::new(),
             rest: None,
             header_taken: false,
-            place: None,
+            sending: None,
         }
     }
 
-    fn answer(header: &impl Message, payload: Bytes, place: Option<ServePlace>) -> Self {
+    fn answer(header: &impl Message, payload: Bytes, place: Option<Arc<ServePlace>>) -> Self {
         let encoded = header.encode_to_vec();
         let mut framed = BytesMut::with_capacity(4 + encoded.len());
         framed.put_u32(u32::try_from(encoded.len()).unwrap_or(u32::MAX));
@@ -131,7 +239,7 @@ impl ServeBody {
             parts,
             rest: None,
             header_taken: false,
-            place,
+            sending: place.map(|place| Arc::new(Sending::new(place))),
         }
     }
 
@@ -141,19 +249,22 @@ impl ServeBody {
         self
     }
 
-    /// `part` goes to the stream: its share of the buffer goes back, and with the last part the
-    /// place.
-    fn taken(&mut self, part: &Bytes) {
+    /// `part` as it goes to the transport, which asks for it before the reader's window has room:
+    /// it keeps its share of the buffer, and the place, until it was sent.
+    fn taken(&mut self, part: Bytes) -> Bytes {
         // The header is no byte of an object: a refusal serves none.
-        if std::mem::replace(&mut self.header_taken, true) {
-            METRICS.peer_serve_bytes.add(part.len() as u64);
-            if let Some(place) = self.place.as_mut() {
-                place.release_bytes(part.len() as u64);
-            }
+        if !std::mem::replace(&mut self.header_taken, true) {
+            return part;
         }
+        METRICS.peer_serve_bytes.add(part.len() as u64);
+        let part = match &self.sending {
+            Some(sending) => Part::on_its_way(part, sending),
+            None => part,
+        };
         if self.is_end_stream() {
-            self.place = None;
+            self.sending = None;
         }
+        part
     }
 }
 
@@ -166,8 +277,7 @@ impl Body for ServeBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         if let Some(part) = self.parts.pop_front() {
-            self.taken(&part);
-            return Poll::Ready(Some(Ok(Frame::data(part))));
+            return Poll::Ready(Some(Ok(Frame::data(self.taken(part)))));
         }
         let Some(rest) = self.rest.as_mut() else {
             return Poll::Ready(None);
@@ -184,12 +294,11 @@ impl Body for ServeBody {
                 if rest.left == 0 {
                     self.rest = None;
                 }
-                self.taken(&part);
-                Poll::Ready(Some(Ok(Frame::data(part))))
+                Poll::Ready(Some(Ok(Frame::data(self.taken(part)))))
             }
             Err(error) => {
                 self.rest = None;
-                self.place = None;
+                self.sending = None;
                 Poll::Ready(Some(Err(error)))
             }
         }
@@ -205,10 +314,28 @@ impl Body for ServeBody {
     }
 }
 
+/// Runs `read` on a blocking thread and waits for it until `deadline`; `None` where it takes
+/// longer, or panicked. It holds `place` for as long as it runs: nothing ends a read that the disk
+/// does not answer, so its thread and its buffer stay counted.
+async fn reading<T: Send + 'static>(
+    place: &Arc<ServePlace>,
+    deadline: Instant,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let place = Arc::clone(place);
+    let reading = tokio::task::spawn_blocking(move || {
+        let read = read();
+        drop(place);
+        read
+    });
+    tokio::time::timeout_at(deadline, reading).await.ok()?.ok()
+}
+
 /// The reads of one admitted range.
 struct RangeReads {
     held: Arc<dyn HeldBytes>,
-    digest: ObjectDigest,
+    place: Arc<ServePlace>,
+    object: ObjectName,
     size: u64,
     deadline: Instant,
 }
@@ -222,23 +349,23 @@ enum Unread {
 impl RangeReads {
     /// The `length` bytes at `offset`, read on a blocking thread.
     async fn piece(&self, offset: u64, length: u64) -> std::result::Result<Bytes, Unread> {
-        let (held, digest, size) = (Arc::clone(&self.held), self.digest, self.size);
-        let reading = tokio::task::spawn_blocking(move || {
+        let (held, object, size) = (Arc::clone(&self.held), self.object, self.size);
+        let read = move || {
             let mut buf = vec![0u8; length as usize];
-            held.read_object(&digest, size, offset, &mut buf)
+            held.read_object(&object, size, offset, &mut buf)
                 .map(|found| found.then_some(buf))
-        });
-        match tokio::time::timeout_at(self.deadline, reading).await {
-            Ok(Ok(Ok(Some(buf)))) => Ok(Bytes::from(buf)),
-            Ok(Ok(Ok(None))) => {
+        };
+        match reading(&self.place, self.deadline, read).await {
+            Some(Ok(Some(buf))) => Ok(Bytes::from(buf)),
+            Some(Ok(None)) => {
                 METRICS.peer_serve_not_held.inc();
                 Err(Unread::NotHeld)
             }
-            Ok(Ok(Err(error))) => {
+            Some(Err(error)) => {
                 METRICS.peer_serve_read_failures.inc();
                 Err(Unread::Failed(error.to_string()))
             }
-            Ok(Err(_)) | Err(_) => {
+            None => {
                 METRICS.peer_serve_read_failures.inc();
                 Err(Unread::Failed("the read did not finish in time".into()))
             }
@@ -295,6 +422,50 @@ pub struct PeerServer {
     /// The consumers served a range so far, each logged at its first: at most
     /// [`MOST_LOGGED_CONSUMERS`].
     served: parking_lot::Mutex<ahash::AHashSet<String>>,
+    handshakes: Arc<Semaphore>,
+    connections: Arc<Connections>,
+    /// When a caller that is no member was logged last.
+    stranger_logged: parking_lot::Mutex<Option<Instant>>,
+}
+
+/// The connections past their handshake, by the key that each proved.
+#[derive(Debug, Default)]
+struct Connections(parking_lot::Mutex<ahash::AHashMap<[u8; 32], u32>>);
+
+/// One of them.
+#[derive(Debug)]
+struct Connected {
+    all: Arc<Connections>,
+    key: [u8; 32],
+}
+
+impl Connections {
+    /// Counts one more connection of `key`, unless it or all of them have as many as they may.
+    fn enter(self: &Arc<Self>, key: [u8; 32]) -> Option<Connected> {
+        let mut held = self.0.lock();
+        let all: u64 = held.values().map(|&n| u64::from(n)).sum();
+        let of_key = held.get(&key).copied().unwrap_or(0);
+        if all >= CONNECTIONS as u64 || of_key >= CONNECTIONS_OF_ONE {
+            return None;
+        }
+        held.insert(key, of_key + 1);
+        Some(Connected {
+            all: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        let mut held = self.all.0.lock();
+        if let Some(n) = held.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// The most consumers whose first served read a provider logs.
@@ -336,11 +507,14 @@ impl PeerServer {
             held,
             settings,
             served: parking_lot::Mutex::new(ahash::AHashSet::new()),
+            handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
+            connections: Arc::default(),
+            stranger_logged: parking_lot::Mutex::new(None),
         }))
     }
 
     /// Logs the first range served to `consumer`, of `object`.
-    fn first_served(&self, consumer: &str, object: &ObjectDigest) {
+    fn first_served(&self, consumer: &str, object: &ObjectName) {
         let first = {
             let mut served = self.served.lock();
             served.len() < MOST_LOGGED_CONSUMERS
@@ -376,9 +550,15 @@ impl PeerServer {
             };
             match accepted {
                 Ok((tcp, _)) => {
+                    // Nothing is known of the caller yet: past the handshakes that may run the
+                    // connection is closed, and costs neither a task nor a TLS state.
+                    let Ok(turn) = Arc::clone(&self.handshakes).try_acquire_owned() else {
+                        METRICS.peer_serve_turned_away.inc();
+                        continue;
+                    };
                     let this = Arc::clone(&self);
                     let stop = stop.clone();
-                    tokio::spawn(async move { this.connection(tcp, stop).await });
+                    tokio::spawn(async move { this.connection(tcp, turn, stop).await });
                 }
                 Err(error) => {
                     tracing::warn!(%error, "the peer endpoint's accept failed");
@@ -388,7 +568,12 @@ impl PeerServer {
         }
     }
 
-    async fn connection(self: Arc<Self>, tcp: TcpStream, stop: CancellationToken) {
+    async fn connection(
+        self: Arc<Self>,
+        tcp: TcpStream,
+        turn: OwnedSemaphorePermit,
+        stop: CancellationToken,
+    ) {
         let _ = tcp.set_nodelay(true);
         let tls =
             match tokio::time::timeout(self.settings.handshake_wait, self.tls.accept(tcp)).await {
@@ -406,24 +591,42 @@ impl PeerServer {
         let Some(caller) = peer_key(state) else {
             return;
         };
+        drop(turn);
+        let Some(_connected) = self.connections.enter(caller) else {
+            METRICS.peer_serve_turned_away.inc();
+            return;
+        };
         let seen = Arc::new(AtomicBool::new(false));
+        let answers = Arc::new(Answers::default());
         let this = Arc::clone(&self);
         let marked = Arc::clone(&seen);
+        let under_way = Arc::clone(&answers);
         let service = hyper::service::service_fn(move |request: Request<Incoming>| {
             marked.store(true, Ordering::Release);
             let this = Arc::clone(&this);
-            async move { Ok::<_, Infallible>(this.handle(caller, request).await) }
+            let under_way = Arc::clone(&under_way);
+            async move {
+                let answer = this.handle(caller, request).await;
+                if let Some(sending) = &answer.body().sending {
+                    under_way.add(sending);
+                }
+                Ok::<_, Infallible>(answer)
+            }
         });
         let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
             .max_pending_accept_reset_streams(agentrun_tls::MAX_PENDING_RESETS)
+            // A reader has at most every place, and its refused reads need a stream too.
+            .max_concurrent_streams((self.admission.limits().max_requests).saturating_mul(2))
             .keep_alive_interval(Some(self.settings.ping))
-            .keep_alive_timeout(self.settings.ping * 2);
+            .keep_alive_timeout(self.settings.ping);
         let connection = builder.serve_connection(TokioIo::new(tls), service);
         tokio::pin!(connection);
         let first = tokio::time::sleep(self.settings.request_wait);
         tokio::pin!(first);
+        let mut look = tokio::time::interval(STALL_LOOK);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (mut first_checked, mut stopping) = (false, false);
         loop {
             tokio::select! {
@@ -432,6 +635,18 @@ impl PeerServer {
                     first_checked = true;
                     if !seen.load(Ordering::Acquire) {
                         connection.as_mut().graceful_shutdown();
+                    }
+                }
+                // Only here: while its window is closed the transport asks an answer's body for
+                // nothing, so no timer of the body would run.
+                _ = look.tick() => {
+                    if answers.any_stalled(self.settings.stalled_after) {
+                        METRICS.peer_serve_stalled.inc();
+                        tracing::warn!(
+                            consumer = %endpoint_id(&caller),
+                            "a peer takes nothing of an answer: its connection ends"
+                        );
+                        return;
                     }
                 }
                 () = stop.cancelled(), if !stopping => {
@@ -489,12 +704,16 @@ impl PeerServer {
         {
             Verdict::Admit => Caller::Admitted(caller.to_string()),
             Verdict::Busy => {
-                // The answer's kinds carry no reason the consumer logs: the provider says why.
-                tracing::warn!(
-                    consumer = %caller,
-                    consumer_instance = %ends.consumer_node_instance,
-                    "a peer read is answered busy: the caller is not a current member"
-                );
+                METRICS.peer_serve_strangers.inc();
+                // The answer's kinds carry no reason the consumer logs: the provider says why. Any
+                // host that reaches the port gets here, so it says it now and then.
+                if self.logs_a_stranger() {
+                    tracing::warn!(
+                        consumer = %caller,
+                        consumer_instance = %ends.consumer_node_instance,
+                        "a peer read is answered busy: the caller is not a current member"
+                    );
+                }
                 Caller::Answer(
                     ReadStatus::Busy,
                     "the caller is not a current member".into(),
@@ -512,9 +731,18 @@ impl PeerServer {
         }
     }
 
-    fn place(&self, consumer: &str, background: bool, bytes: u64) -> Result<ServePlace, u32> {
+    fn logs_a_stranger(&self) -> bool {
+        let mut logged = self.stranger_logged.lock();
+        let is_due = logged.is_none_or(|at| at.elapsed() >= STRANGERS_LOGGED);
+        if is_due {
+            *logged = Some(Instant::now());
+        }
+        is_due
+    }
+
+    fn place(&self, consumer: &str, background: bool, bytes: u64) -> Result<Arc<ServePlace>, u32> {
         match self.admission.admit(consumer, background, bytes) {
-            Admitted::Place(place) => Ok(place),
+            Admitted::Place(place) => Ok(Arc::new(place)),
             Admitted::Busy { reason, granted } => {
                 METRICS.peer_serve_busy.inc();
                 if reason == Busy::Background {
@@ -529,9 +757,10 @@ impl PeerServer {
         let Ok(read) = RangeRead::decode(bytes) else {
             return status(StatusCode::BAD_REQUEST);
         };
-        if let Err(code) = check_range(&read, self.settings.max_read_bytes) {
-            return status(code);
-        }
+        let object = match check_range(&read, self.settings.max_read_bytes) {
+            Ok(object) => object,
+            Err(code) => return status(code),
+        };
         METRICS.peer_serve_requests.inc();
         let answer =
             |status: ReadStatus, reason: String, retryable: bool, granted: u32| RangeAnswer {
@@ -571,13 +800,12 @@ impl PeerServer {
             }
         };
         let granted = place.granted();
-        let digest =
-            ObjectDigest::from_bytes(read.object_digest.as_slice().try_into().unwrap_or([0; 32]));
-        self.first_served(&consumer, &digest);
+        self.first_served(&consumer, &object);
         let (offset, length) = (read.offset, read.length);
         let reads = RangeReads {
             held: Arc::clone(&self.held),
-            digest,
+            place: Arc::clone(&place),
+            object,
             size: read.object_size,
             deadline: Instant::now() + Duration::from_millis(read.deadline_ms.clamp(1, MAX_SERVE)),
         };
@@ -586,7 +814,7 @@ impl PeerServer {
             Err(Unread::NotHeld) => {
                 return ok(ServeBody::answer(
                     &answer(
-                        ReadStatus::Refused,
+                        ReadStatus::NotHeld,
                         "the object is not held here".into(),
                         false,
                         granted,
@@ -661,18 +889,18 @@ impl PeerServer {
                 .unwrap_or([0; 32]),
         );
         let held = Arc::clone(&self.held);
-        let found = tokio::task::spawn_blocking(move || held.root(&digest)).await;
-        let root = match found {
-            Ok(Ok(Some(root))) => root,
-            Ok(Ok(None)) => {
+        let until = Instant::now() + DOCUMENT_READ;
+        let root = match reading(&place, until, move || held.root(&digest)).await {
+            Some(Ok(Some(root))) => root,
+            Some(Ok(None)) => {
                 METRICS.peer_serve_not_held.inc();
                 return ok(ServeBody::answer(
-                    &answer(ReadStatus::Refused, 0, false),
+                    &answer(ReadStatus::NotHeld, 0, false),
                     Bytes::new(),
                     None,
                 ));
             }
-            Ok(Err(_)) | Err(_) => {
+            Some(Err(_)) | None => {
                 METRICS.peer_serve_read_failures.inc();
                 return ok(ServeBody::answer(
                     &answer(ReadStatus::Refused, 0, true),
@@ -733,9 +961,9 @@ impl PeerServer {
         };
         let digest = ObjectDigest::from_bytes(read.digest.as_slice().try_into().unwrap_or([0; 32]));
         let held = Arc::clone(&self.held);
-        let found = tokio::task::spawn_blocking(move || held.document(&digest)).await;
-        match found {
-            Ok(Ok(Some(document))) if document.len() as u64 <= read.maximum_bytes => {
+        let until = Instant::now() + DOCUMENT_READ;
+        match reading(&place, until, move || held.document(&digest)).await {
+            Some(Ok(Some(document))) if document.len() as u64 <= read.maximum_bytes => {
                 let header = answer(ReadStatus::Served, document.len() as u64, false);
                 ok(ServeBody::answer(
                     &header,
@@ -743,20 +971,20 @@ impl PeerServer {
                     Some(place),
                 ))
             }
-            Ok(Ok(Some(_))) => ok(ServeBody::answer(
+            Some(Ok(Some(_))) => ok(ServeBody::answer(
                 &answer(ReadStatus::Refused, 0, false),
                 Bytes::new(),
                 None,
             )),
-            Ok(Ok(None)) => {
+            Some(Ok(None)) => {
                 METRICS.peer_serve_not_held.inc();
                 ok(ServeBody::answer(
-                    &answer(ReadStatus::Refused, 0, false),
+                    &answer(ReadStatus::NotHeld, 0, false),
                     Bytes::new(),
                     None,
                 ))
             }
-            Ok(Err(_)) | Err(_) => {
+            Some(Err(_)) | None => {
                 METRICS.peer_serve_read_failures.inc();
                 ok(ServeBody::answer(
                     &answer(ReadStatus::Refused, 0, true),
@@ -768,17 +996,22 @@ impl PeerServer {
     }
 }
 
-/// The checks of a range read that decodes: a refusal answered by an HTTP status, not asked
-/// again.
-pub fn check_range(read: &RangeRead, max_read_bytes: u64) -> std::result::Result<(), StatusCode> {
+/// The checks of a range read that decodes, and the object it names: a refusal is answered by an
+/// HTTP status, not asked again.
+pub fn check_range(
+    read: &RangeRead,
+    max_read_bytes: u64,
+) -> std::result::Result<ObjectName, StatusCode> {
     let bad = Err(StatusCode::BAD_REQUEST);
     if !admits(read.version.as_ref())
         || read.request_id.len() != 16
         || read.manifest_digest.len() != 32
-        || read.object_digest.len() != 32
     {
         return bad;
     }
+    let Ok(object) = ObjectName::parse(&read.object) else {
+        return bad;
+    };
     if !matches!(
         RangePriority::try_from(read.priority),
         Ok(RangePriority::Foreground | RangePriority::Background)
@@ -796,7 +1029,7 @@ pub fn check_range(read: &RangeRead, max_read_bytes: u64) -> std::result::Result
     {
         return bad;
     }
-    Ok(())
+    Ok(object)
 }
 
 #[cfg(test)]

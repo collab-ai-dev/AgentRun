@@ -14,6 +14,7 @@ enum ReadStatus {
   READ_STATUS_SERVED = 1;
   READ_STATUS_REFUSED = 2;   // `retryable` says whether the provider failed to read an object it holds
   READ_STATUS_BUSY = 3;      // not served now; ask later, hold nothing against the provider
+  READ_STATUS_NOT_HELD = 4;  // the provider does not hold what the read names; it may serve the rest
 }
 
 enum RangePriority {
@@ -37,7 +38,7 @@ message RangeRead {
   string artifact_id = 3;
   bytes manifest_digest = 4;         // 32 bytes
   string blob = 5;
-  bytes object_digest = 6;           // 32 bytes
+  string object = 6;                 // the object's name: sha256:<64 hex>, or uuid7:<tenant>-<32 hex>
   uint64 object_size = 7;
   uint64 first_chunk = 8;
   uint64 chunk_count = 9;

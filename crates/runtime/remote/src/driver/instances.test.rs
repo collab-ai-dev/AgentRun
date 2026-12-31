@@ -59,9 +59,6 @@ impl PlaneDevice for Device {
         let failed = self.log.failed.lock().contains(&self.dev_id);
         failed.then(|| "queue 0 is gone".to_owned())
     }
-    fn in_flight(&self) -> u64 {
-        3
-    }
     fn open_block(&self) -> Result<BlockFile> {
         Ok(BlockFile::hold(std::fs::File::open(&self.dir).unwrap()))
     }
@@ -616,7 +613,8 @@ impl Bed {
                 read_ahead: None,
             })
         };
-        self.devices.take_back(left, prepare, || Ok(()));
+        let again = Duration::from_secs(1);
+        assert!(self.devices.take_back(left, again, prepare, || Ok(())));
     }
 }
 
@@ -697,11 +695,12 @@ fn a_device_that_is_not_taken_back_ends_its_backings() {
         let (taking, taken) = bed.enter_left(&name, how == "command");
         let first = bed.enter(&name, 1).unwrap();
         match how {
-            "chain" => bed.devices.take_back(
+            "chain" => assert!(bed.devices.take_back(
                 &taking,
+                Duration::from_secs(1),
                 |_| Err(RemoteError::refused("no such object", false)),
                 || panic!("nothing waits for a device that is given up"),
-            ),
+            )),
             "size" => bed.take_back(&taking, 8192),
             _ => bed.take_back(&taking, 4096),
         }
@@ -715,6 +714,40 @@ fn a_device_that_is_not_taken_back_ends_its_backings() {
         // A new open founds the next one meanwhile.
         assert_eq!(bed.open("k", 5, 30).membership.record().device_id, 30);
     }
+}
+
+/// An origin that is down as the process starts ends no guest: the device stays as it is, and it is
+/// taken back once its chain is read, until no further try would begin in time.
+#[test]
+fn a_device_whose_chain_cannot_be_read_yet_waits_and_is_tried_again() {
+    let (bed, name, other) = Bed::left_behind();
+    let (taking, taken) = bed.enter_left(&name, false);
+    let (late, _) = bed.enter_left(&other, false);
+    let first = bed.enter(&name, 1).unwrap();
+    let last = bed.enter(&other, 3).unwrap();
+    bed.devices.end_reopen(false);
+    let fails = |taking: &LeftInstance, again| {
+        bed.devices.take_back(
+            taking,
+            again,
+            |_| Err(RemoteError::refused("the origin is down", true)),
+            || panic!("the driver is not asked before the chain is there"),
+        )
+    };
+    for _ in 0..3 {
+        assert!(!fails(&taking, Duration::from_secs(1)));
+    }
+    bed.devices.check();
+    assert!(first.events.ended().is_none());
+    assert_eq!(bed.devices.standing(&name), Some(Standing::Starting));
+    assert!(!taken.load(Ordering::SeqCst));
+    bed.take_back(&taking, 4096);
+    assert_eq!(bed.devices.standing(&name), Some(Standing::Presented));
+    assert!(first.events.ended().is_none());
+    // The next try would begin too late: the device ends, with what the last one said.
+    assert!(fails(&late, RECOVERY_WAITS));
+    let reason = last.events.ended().unwrap();
+    assert!(reason.contains("the origin is down"), "{reason}");
 }
 
 #[test]
@@ -782,4 +815,140 @@ fn names_are_never_used_again_and_sort_by_their_age() {
     let names: Vec<String> = (0..5).map(|at| new_name(["b", "a"][at % 2])).collect();
     let ages: Vec<&str> = names.iter().map(|name| age_of(name)).collect();
     assert!(ages.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
+}
+
+fn keeping(bed: &mut Bed, most: usize, idle: usize, time: Duration) {
+    let keeps = IdleDevices { most: idle, time };
+    bed.devices = SharedDevices::keeping(shared_dir(bed.dir.path(), "disks"), most, keeps);
+}
+
+const LONG: Duration = Duration::from_secs(3600);
+
+#[test]
+fn a_device_that_nobody_uses_stays_for_the_next_open_of_its_bytes() {
+    let mut bed = Bed::new();
+    keeping(&mut bed, usize::MAX, 2, LONG);
+    let first = bed.open("k", 1, 10);
+    let name = first.membership.name().to_owned();
+    ServedBacking::close(Box::new(first.membership)).unwrap();
+    assert_eq!(bed.devices.standing(&name), Some(Standing::Presented));
+    assert_eq!((bed.devices.idle(), bed.devices.joinable()), (1, 1));
+    bed.devices.check();
+    // The next one starts nothing, and the device's reads move its own count.
+    let next = bed.open("k", 2, 11);
+    assert_eq!(next.membership.name(), name);
+    assert_eq!((bed.devices.idle(), next.events.ended()), (0, None));
+    let table = bed.devices.table.lock();
+    table.instances[&name].served.add(3);
+    drop(table);
+    assert_eq!(next.liveness.count(), 3);
+    drop(next);
+
+    // Of three that nobody uses the one longest so goes, and one that fails goes at once.
+    drop(bed.open("l", 3, 12));
+    drop(bed.open("m", 4, 13));
+    until("the third goes", || bed.log.says("gone 10") == 1);
+    assert_eq!(bed.devices.idle(), 2);
+    bed.log.failed.lock().insert(12);
+    bed.devices.check();
+    until("the failed one goes", || bed.log.says("gone 12") == 1);
+    // What is asked back goes, and says when.
+    let ends = bed.devices.end_all_idle();
+    assert_eq!(ends.len(), 1);
+    ends[0].wait(Instant::now() + LONG).unwrap();
+    assert_eq!(bed.log.says("gone 13"), 1);
+    assert!(bed.devices.names().is_empty());
+}
+
+#[test]
+fn a_device_that_nobody_used_for_its_time_goes() {
+    let mut bed = Bed::new();
+    keeping(&mut bed, usize::MAX, 2, Duration::from_millis(50));
+    drop(bed.open("k", 1, 10));
+    until("it goes", || {
+        bed.devices.check();
+        bed.devices.names().is_empty()
+    });
+    // With no time it goes with its last member.
+    keeping(&mut bed, usize::MAX, 2, Duration::ZERO);
+    let opened = bed.open("k", 2, 11);
+    ServedBacking::close(Box::new(opened.membership)).unwrap();
+    assert_eq!(bed.log.says("gone 11"), 1);
+}
+
+/// The copies that a device's founder read under may be deleted once nobody uses it.
+#[test]
+fn an_open_that_names_other_copies_joins_no_device_that_nobody_uses() {
+    let mut bed = Bed::new();
+    keeping(&mut bed, usize::MAX, 2, LONG);
+    let grant = || Grant {
+        blob: "layer".to_owned(),
+        copy: agentrun_identity::CopyId::new_v7(),
+    };
+    let open = |backing: u64, dev_id: u32, grants: &[Grant]| {
+        let mut asked = bed.asked("k", true);
+        if let SharedSource::Memory { spec, .. } = &mut asked.source {
+            spec.grants = grants.to_vec();
+        }
+        let (member, opening) = bed.member(backing, OpenPlace::none());
+        let founds = |_| bed.found("k", dev_id);
+        opening.opened(bed.devices.found_or_join(asked, member, founds).unwrap())
+    };
+    let (own, other) = (grant(), grant());
+    drop(open(1, 10, std::slice::from_ref(&own)));
+    let both = open(2, 11, &[other.clone(), own]);
+    assert_eq!(both.membership.record().device_id, 10);
+    // One that is in use is joined whatever copies are named: its members claim their names.
+    let joined = open(3, 12, std::slice::from_ref(&other));
+    assert_eq!(joined.membership.record().device_id, 10);
+    drop((both, joined));
+    let next = open(4, 13, &[other]);
+    assert_eq!(next.membership.record().device_id, 13);
+    until("the one nobody used goes", || bed.log.says("gone 10") == 1);
+}
+
+#[test]
+fn a_device_that_nobody_uses_gives_way_to_a_founding_and_goes_before_the_process() {
+    let mut bed = Bed::new();
+    keeping(&mut bed, 1, 4, LONG);
+    drop(bed.open("k", 1, 10));
+    let next = bed.open("l", 2, 11);
+    until("it goes", || bed.log.says("gone 10") == 1);
+    assert_eq!(bed.devices.names(), [next.membership.name()]);
+
+    keeping(&mut bed, usize::MAX, 4, LONG);
+    drop(bed.open("m", 3, 12));
+    let used = bed.open("n", 4, 13);
+    bed.devices.stopping();
+    bed.devices.leave_devices();
+    assert_eq!((bed.log.says("gone 12"), bed.log.says("left 13")), (1, 1));
+    assert_eq!(bed.log.says("stops 13"), 0);
+    drop(used);
+}
+
+/// However many devices go at once, no more than the bound of them are stopped at once, and each
+/// goes in the end.
+#[test]
+fn many_devices_that_go_share_the_threads_that_stop_them() {
+    let bed = Bed::new();
+    let count = u32::try_from(STOP_THREADS).unwrap() + 3;
+    let opened: Vec<_> = (0..count)
+        .map(|n| bed.open(&format!("k{n}"), u64::from(n) + 1, n))
+        .collect();
+    bed.log.held.lock().extend(0..count);
+    drop(opened);
+    let begun = || {
+        let done = bed.log.done.lock();
+        done.iter().filter(|done| done.starts_with("stops")).count()
+    };
+    until("every thread has one", || begun() == STOP_THREADS);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(begun(), STOP_THREADS);
+    assert_eq!(bed.devices.table.lock().stoppers, STOP_THREADS);
+    for n in 0..count {
+        bed.log.free(n);
+    }
+    until("they go", || bed.devices.names().is_empty());
+    until("no thread stays", || bed.devices.table.lock().stoppers == 0);
+    assert_eq!(begun(), STOP_THREADS + 3);
 }

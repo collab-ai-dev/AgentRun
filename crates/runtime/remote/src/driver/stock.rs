@@ -272,6 +272,8 @@ struct State {
     failure_logged: Option<Instant>,
     /// The sweep of what gone processes left is under way.
     sweeping: bool,
+    /// A sweep's thread stays and looks for the devices of gone nodes from time to time.
+    looks_for_gone_nodes: bool,
     /// The started devices of gone processes that the sweep came to and that are not deleted.
     left: BTreeSet<u32>,
 }
@@ -326,6 +328,7 @@ impl PlaneStock {
                 disk_declared,
                 failure_logged: None,
                 sweeping: false,
+                looks_for_gone_nodes: false,
                 left: BTreeSet::new(),
             }),
             wake: Condvar::new(),
@@ -523,6 +526,10 @@ impl PlaneStock {
         self.signal_stop();
         let deadline = Instant::now() + STOP_WAIT;
         let threads = std::mem::take(&mut *self.threads.lock());
+        for thread in &threads {
+            // The sweep's may be parked for an hour.
+            thread.thread().unpark();
+        }
         while threads.iter().any(|t| !t.is_finished()) && Instant::now() < deadline {
             std::thread::sleep(STOP_LOOK);
         }
@@ -605,7 +612,13 @@ impl PlaneStock {
         let mut records: Vec<(u32, Option<DeviceMark>)> = entries
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
-                let dev_id = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if name.starts_with('.') && name.ends_with(".tmp") {
+                    // A process ended between the write of a record and its rename.
+                    let _ = std::fs::remove_file(entry.path());
+                }
+                let dev_id = name.parse::<u32>().ok()?;
                 let mark = std::fs::read_to_string(entry.path())
                     .ok()
                     .and_then(|text| DeviceMark::parse(text.trim()));
@@ -707,13 +720,17 @@ impl PlaneStock {
     /// Starts the sweep of what gone processes left. Everything of theirs that this process
     /// serves on is in its hands by now.
     pub(crate) fn start_sweep(self: &Arc<Self>) {
-        if std::mem::replace(&mut self.state.lock().sweeping, true) {
-            return;
-        }
+        let stays = {
+            let mut state = self.state.lock();
+            if std::mem::replace(&mut state.sweeping, true) {
+                return;
+            }
+            !std::mem::replace(&mut state.looks_for_gone_nodes, true)
+        };
         let stock = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
             .name("device-sweep".to_owned())
-            .spawn(move || super::sweep::sweep(&stock));
+            .spawn(move || super::sweep::sweep(&stock, stays));
         match spawned {
             Ok(thread) => self.threads.lock().push(thread),
             Err(error) => {

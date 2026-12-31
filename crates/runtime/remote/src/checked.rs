@@ -3,8 +3,9 @@
 //! The sparse cache keeps no checksum for the chunks of an object whose format checks every byte
 //! itself: whoever decodes them finds the damaged ones. A copy of such an object into a file of
 //! its own decodes nothing, and a file that is in place is trusted by every later read. So before
-//! it goes in place, each block of the copy is checked against its own checksum; what fails is
-//! withdrawn from the cache, fetched again and written over.
+//! it goes in place, each block of the copy is checked against its own checksum; what fails is let
+//! go from the cache, read again from one source at a time until its bytes differ from the damaged
+//! ones, and written over.
 
 use std::fs::File;
 use std::io;
@@ -81,7 +82,7 @@ fn damaged(file: &File, object: &ObjectRef) -> Result<Vec<(u64, u64)>, String> {
 }
 
 /// Checks `file`, a whole copy of `object` that `broker` read, where only the object's format can
-/// tell its damaged bytes: what fails is withdrawn, read again as `kind` and written over. An
+/// tell its damaged bytes: what fails is let go, read again as `kind` and written over. An
 /// error where the copy stays damaged. Counts the chunks mended as corrupt ones of the cache.
 pub(crate) async fn check_copy(
     broker: &RangeBroker,
@@ -109,18 +110,26 @@ pub(crate) async fn check_copy(
         for (offset, length) in found {
             let chunks = object.chunk_span(offset, length);
             broker.count_whole_copy(0, chunks.end - chunks.start);
-            broker
-                .withdraw(object, offset, length)
-                .await
-                .map_err(|error| error.to_string())?;
             let end = offset + length;
             let mut at = offset;
             while at < end {
                 let mut buf = vec![0u8; (end - at).min(MEND_BYTES) as usize];
-                broker
-                    .read(object, at, &mut buf, kind)
+                let (copy, from) = (Arc::clone(&file), at);
+                let bad = blocking(move || {
+                    let read = copy.read_exact_at(&mut buf, from);
+                    read.map(|()| buf)
+                })
+                .await?
+                .map_err(|error: io::Error| error.to_string())?;
+                let mut buf = vec![0u8; bad.len()];
+                let differs = |bytes: &[u8]| bytes != bad.as_slice();
+                let is_other = broker
+                    .read_again(object, at, &mut buf, kind, &differs)
                     .await
                     .map_err(|error| error.to_string())?;
+                if !is_other {
+                    return Err(stays_damaged(object));
+                }
                 let (copy, from) = (Arc::clone(&file), at);
                 at += buf.len() as u64;
                 blocking(move || copy.write_all_at(&buf, from))
@@ -129,10 +138,11 @@ pub(crate) async fn check_copy(
             }
         }
     }
-    Err(format!(
-        "{} stays damaged after it was fetched again",
-        object.name
-    ))
+    Err(stays_damaged(object))
+}
+
+fn stays_damaged(object: &ObjectRef) -> String {
+    format!("{} stays damaged after it was fetched again", object.name)
 }
 
 /// `work` on a blocking thread.

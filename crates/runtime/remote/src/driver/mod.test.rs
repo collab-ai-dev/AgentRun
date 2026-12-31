@@ -143,9 +143,6 @@ impl PlaneDevice for Device {
         let failed = self.kernel.failed.lock().contains(&self.dev_id);
         failed.then(|| "queue 0 is gone".to_owned())
     }
-    fn in_flight(&self) -> u64 {
-        0
-    }
     fn open_block(&self) -> Result<BlockFile> {
         Ok(BlockFile::hold(std::fs::File::open(&self.path).unwrap()))
     }
@@ -230,9 +227,14 @@ impl LeftDevice for Left {
             quiesce: Duration::ZERO,
         };
         let kernel = self.nodes.kernel.as_ref();
-        recover_device(kernel, &SystemClock, recovery, || Ok(()), || Ok(()))
-            .map_err(super::stock::device_error)?;
-        Ok(self.nodes.device(self.record.device_id, Some(backing)))
+        match recover_device(kernel, &SystemClock, recovery, || Ok(()), || Ok(())) {
+            Ok(_) => Ok(self.nodes.device(self.record.device_id, Some(backing))),
+            // The device stands, and its stop is all that is left.
+            Err(error) => Err(Box::new(Unserved {
+                error: super::stock::device_error(error),
+                device: Some(self.give_up()),
+            })),
+        }
     }
     fn give_up(self: Box<Self>) -> Box<dyn PlaneDevice> {
         self.nodes.device(self.record.device_id, None)
@@ -266,9 +268,14 @@ impl DevicePlane for Plane {
         }
     }
     fn settled(&self, record: &DeviceRecord) -> Result<()> {
-        let state = self.nodes.kernel.state(record.device_id);
-        assert_eq!(state, Some(UBLK_S_DEV_QUIESCED));
-        Ok(())
+        match self.nodes.kernel.state(record.device_id) {
+            // Given up, and deleted, since its turn began.
+            None => Err(RemoteError::refused("the device is gone", false)),
+            state => {
+                assert_eq!(state, Some(UBLK_S_DEV_QUIESCED));
+                Ok(())
+            }
+        }
     }
     fn recovery(&self) -> agentrun_node_channel::remote::v1::DeviceRecovery {
         agentrun_node_channel::remote::v1::DeviceRecovery::ReattachWorker
@@ -667,7 +674,7 @@ fn a_memory_device_s_playback_fetch_runs_on_the_serving_runtime() {
     let source = crate::testkit::MemorySource::with(chain.objects.clone());
     let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let cache = Arc::new(Watched {
-        inner: agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")).unwrap(),
+        inner: agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")),
         threads: Arc::clone(&threads),
     });
     let (driver, _served) = driver_on(
@@ -1532,8 +1539,9 @@ async fn the_images_of_a_start_are_played_back_together_and_once() {
         crate::testkit::MemorySource::with(objects.chain([(name, record.bytes().to_vec())]));
     source.delay_ms.store(30, Ordering::SeqCst);
     let engine = Engine::new(EngineSettings::default());
-    let cache: Arc<dyn agentrun_remote_reads::ChunkStore> =
-        Arc::new(agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn agentrun_remote_reads::ChunkStore> = Arc::new(
+        agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")),
+    );
     let (driver, _) = driver_on(
         dir.path(),
         Arc::new(Kernel::default()),
@@ -1614,8 +1622,9 @@ async fn a_disk_whose_base_is_founded_plays_back_its_chain_s_first_reads_once() 
     for playback_bytes in [super::images::PLAYED_BYTES, 0] {
         let dir = tempfile::tempdir().unwrap();
         let source = crate::testkit::MemorySource::with(objects.clone());
-        let cache: Arc<dyn agentrun_remote_reads::ChunkStore> =
-            Arc::new(agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")).unwrap());
+        let cache: Arc<dyn agentrun_remote_reads::ChunkStore> = Arc::new(
+            agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse")),
+        );
         let (driver, _) = driver_on(
             dir.path(),
             Arc::new(Kernel::default()),
@@ -2153,7 +2162,7 @@ async fn a_new_process_stops_what_it_does_not_take_back_and_ends_its_backings() 
     let driver = Arc::new(driver);
     // Its image's device records the first reads, which are lost with the process.
     let recording = images_spec(dir.path(), vec![lower(&image, true, None)]);
-    // The layers of its chain are gone by the time that a new process reads them.
+    // Its device is another than its record says by the time that a new process takes it.
     let mut lost = crate::testkit::root_spec(dir.path(), 2, "i");
     lost.manifest = disk;
     // Nobody names its device any more.
@@ -2164,6 +2173,8 @@ async fn a_new_process_stops_what_it_does_not_take_back_and_ends_its_backings() 
     };
     let (opened, _, _) = open_disk(&driver, dir.path(), &lost, 2, None);
     let lost = (lost, opened.unwrap());
+    // The kernel gave the second device the higher number.
+    let last = *kernel.devices.lock().keys().max().unwrap();
     let (opened, _) = open_images(&driver, dir.path(), &unnamed, 3);
     assert_eq!(kernel.devices.lock().len(), 3);
     driver.stopping();
@@ -2173,9 +2184,7 @@ async fn a_new_process_stops_what_it_does_not_take_back_and_ends_its_backings() 
         (spec, devices)
     });
     opened.unwrap().leave();
-    for (name, _) in &objects {
-        std::fs::remove_file(dir.path().join("store").join(name.to_string())).unwrap();
-    }
+    (kernel.devices.lock().get_mut(&last).unwrap()).nr_hw_queues += 1;
 
     let (next, _, _) = next_process(dir.path(), driver);
     let [(recording, first), (lost, second)] = left;
@@ -2187,7 +2196,13 @@ async fn a_new_process_stops_what_it_does_not_take_back_and_ends_its_backings() 
     assert!(refused.is_err());
     let (reopened, events, _) = open_disk(&next, dir.path(), &lost, 2, Some(second));
     next.end_reopen(false);
-    until("all three go", || kernel.devices.lock().is_empty());
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !kernel.devices.lock().is_empty() {
+        let left: Vec<u32> = kernel.devices.lock().keys().copied().collect();
+        let kinds = [next.disk_bases(), next.image_devices()];
+        assert!(std::time::Instant::now() < by, "{left:?} stay: {kinds:#?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     // The backing was told, before it had its device or after.
     assert!(reopened.is_err() || events.ended().is_some());
     for devices in [next.disk_bases(), next.image_devices()] {

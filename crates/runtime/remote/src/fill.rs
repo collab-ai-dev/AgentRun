@@ -29,13 +29,12 @@
 //!   cancels when its last caller leaves.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::ObjectDigest;
@@ -45,24 +44,25 @@ use agentrun_remote_reads::{
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use snafu::ResultExt;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::checked::check_copy;
-use crate::error::{RemoteError, Result};
+use crate::error::{IoSnafu, RemoteError, Result, TaskSnafu};
 use crate::metrics::METRICS;
 use crate::records::RecordVersion;
 use crate::records::jobs::{
     Fate, HotOutcome, HotRange, HydrationJob, HydratorOutcome, JobKind, ObjectFate, valid_key,
 };
+pub use crate::staging::{PUBLISH_ATTEMPTS, STAGING_DIR};
+use crate::staging::{PublishError, Staging};
 
 /// Extents in flight for one object.
 pub const EXTENTS_IN_FLIGHT: usize = 8;
 /// The bytes of one extent.
 pub const EXTENT_BYTES: u64 = 4 << 20;
-/// Times a publish is tried.
-pub const PUBLISH_ATTEMPTS: u32 = 4;
 /// Waits, before a fill fetches anything, for the restores still settling `object` (a memory
 /// device's prefault, an image device's playback) to let it go, at most
 /// [`SETTLE_WAIT_LIMIT`]: what they fetched the fill then finds in the sparse cache. Answers
@@ -86,9 +86,6 @@ async fn settle(broker: &RangeBroker, object: &ObjectName, stop: &CancellationTo
         () = stop.cancelled() => false,
     }
 }
-
-/// The staging directory inside a store directory.
-pub const STAGING_DIR: &str = ".staging";
 
 /// Which store a fill fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,7 +224,7 @@ impl std::fmt::Debug for Fills {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Fills")
             .field("hydration", &self.hydration.dirs())
-            .field("running", &self.running.lock().len())
+            .field("running", &self.running())
             .finish_non_exhaustive()
     }
 }
@@ -456,6 +453,11 @@ impl Fills {
         outcome
     }
 
+    /// How many fills run.
+    pub fn running(&self) -> usize {
+        self.running.lock().len()
+    }
+
     /// Stops the fill of `key`, if one runs; what it assembled stays.
     pub fn cancel(&self, target: FillTarget, key: &str) -> bool {
         match self.running.lock().get(&(target, key.to_string())) {
@@ -585,6 +587,12 @@ impl Fills {
                 };
             }
         };
+        // Its last writer, a fetch from a named peer perhaps, may have given it its name before
+        // the claim.
+        if store.holder(&name, object.size).is_some() {
+            staging.discard();
+            return Fate::Held;
+        }
         if !settle(broker, &name, stop).await {
             return Fate::Failed {
                 reason: "the fill was cancelled".into(),
@@ -736,29 +744,30 @@ impl Fills {
         }
     }
 
-    /// Withdraws `ranges` a hot fill brought into the sparse cache: answers the chunks
-    /// withdrawn and the bytes handed back.
-    pub async fn forget(&self, ranges: &[HotRange]) -> Result<(u64, u64)> {
-        let broker = self.broker(RequestClass::DiskFill)?;
-        let mut chunks = 0;
-        let mut bytes = 0;
-        for range in ranges {
-            let reference = ObjectRef::new(ObjectName::Content(range.digest), range.size);
-            for extent in &range.extents {
-                let span = reference.chunk_span(extent.offset, extent.length);
-                let (_, length) = reference.byte_span(&span);
-                broker
-                    .withdraw(&reference, extent.offset, extent.length)
-                    .await
-                    .map_err(|source| RemoteError::Read {
-                        source,
-                        location: snafu::location!(),
-                    })?;
-                chunks += span.end - span.start;
-                bytes += length;
+    /// Lets go of `ranges`, which a hot fill brought into the sparse cache: answers the chunks that
+    /// were there and the bytes that the disk has back. What is being fetched now somebody asked
+    /// for: it is left alone.
+    pub async fn forget(&self, ranges: Vec<HotRange>) -> Result<(u64, u64)> {
+        let Some(cache) = self.sources.cache.clone() else {
+            return Ok((0, 0));
+        };
+        let task = move || {
+            let (mut chunks, mut bytes) = (0, 0);
+            for range in ranges {
+                let reference = ObjectRef::new(ObjectName::Content(range.digest), range.size);
+                let spans: Vec<_> = (range.extents.iter())
+                    .map(|extent| reference.chunk_span(extent.offset, extent.length))
+                    .collect();
+                let gone = cache.forget(&reference, &spans).context(IoSnafu {
+                    what: "let go of a cached copy of",
+                    path: reference.name.to_string(),
+                })?;
+                chunks += gone.chunks;
+                bytes += gone.bytes;
             }
-        }
-        Ok((chunks, bytes))
+            Ok((chunks, bytes))
+        };
+        (self.runtime.spawn_blocking(task).await).context(TaskSnafu)?
     }
 }
 
@@ -768,143 +777,6 @@ fn class_of(kind: JobKind) -> RequestClass {
     match kind {
         JobKind::Memory => RequestClass::MemoryFill,
         _ => RequestClass::DiskFill,
-    }
-}
-
-/// A staged object: its file, under an exclusive lock, and how much of it is whole.
-struct Staging {
-    file: File,
-    path: PathBuf,
-    size: u64,
-    whole: u64,
-    hasher: Option<Sha256>,
-}
-
-enum PublishError {
-    Digest,
-    Io(io::Error),
-}
-
-/// The mark beside a staged file that a whole copy into it began and was not checked.
-fn copying_mark(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".copying");
-    PathBuf::from(name)
-}
-
-impl Staging {
-    /// Claims `path` for an object of `size` bytes; `None` where another pass holds it. An
-    /// interrupted assembly resumes from its whole chunks; a whole copy that was not checked
-    /// leaves nothing to resume, its file cut to nothing.
-    fn claim(path: &Path, size: u64, verify: bool) -> io::Result<Option<Staging>> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-        let copying = copying_mark(path);
-        let unchecked = copying.exists();
-        let held = file.metadata()?.len();
-        let whole = if unchecked {
-            0
-        } else if held == size {
-            size
-        } else {
-            (held.min(size) / CHUNK) * CHUNK
-        };
-        if held != whole {
-            file.set_len(whole)?;
-        }
-        if unchecked {
-            std::fs::remove_file(&copying)?;
-        }
-        let mut staging = Staging {
-            file,
-            path: path.to_path_buf(),
-            size,
-            whole,
-            hasher: verify.then(Sha256::new),
-        };
-        if verify && whole > 0 {
-            staging.rehash()?;
-        }
-        METRICS.fill_resumed_bytes_total.add(whole);
-        Ok(Some(staging))
-    }
-
-    /// Marks the staged file as one a whole copy writes into, before the copy.
-    fn mark_copying(&self) -> io::Result<()> {
-        File::create(copying_mark(&self.path)).map(drop)
-    }
-
-    /// Removes the mark once the copy is checked, cut or never made.
-    fn unmark_copying(&self) -> io::Result<()> {
-        match std::fs::remove_file(copying_mark(&self.path)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
-    }
-
-    /// Cuts the staged file to nothing: what a copy that failed its check wrote is trusted by no
-    /// pass, this one's assembly or a later one's.
-    fn cut(&mut self) -> io::Result<()> {
-        self.file.set_len(0)?;
-        self.whole = 0;
-        Ok(())
-    }
-
-    fn rehash(&mut self) -> io::Result<()> {
-        let Some(hasher) = self.hasher.as_mut() else {
-            return Ok(());
-        };
-        let mut file = &self.file;
-        file.seek(SeekFrom::Start(0))?;
-        let mut left = self.whole;
-        let mut buf = vec![0u8; 1 << 20];
-        while left > 0 {
-            let want = left.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..want])?;
-            hasher.update(&buf[..want]);
-            left -= want as u64;
-        }
-        Ok(())
-    }
-
-    fn publish(self, target: &Path, digest: ObjectDigest) -> Result<(), PublishError> {
-        if self.whole != self.size {
-            return Err(PublishError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the staged object is not whole",
-            )));
-        }
-        if let Some(hasher) = self.hasher {
-            let hashed: [u8; 32] = hasher.finalize().into();
-            if hashed != *digest.as_bytes() {
-                let _ = std::fs::remove_file(&self.path);
-                return Err(PublishError::Digest);
-            }
-        }
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match std::fs::rename(&self.path, target) {
-                Ok(()) => return Ok(()),
-                Err(error) if attempt < PUBLISH_ATTEMPTS => {
-                    tracing::debug!(%error, attempt, "a fill's publish is tried again");
-                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
-                }
-                Err(error) => return Err(PublishError::Io(error)),
-            }
-        }
     }
 }
 
@@ -924,6 +796,8 @@ pub(crate) async fn assemble(
     let mut next = from;
     let mut whole = from;
     let target = Arc::new(file.try_clone().map_err(|e| e.to_string())?);
+    // Nothing was written to it: what is not written reads as zeros.
+    let is_new = target.metadata().map_err(|e| e.to_string())?.len() == 0;
     let mut reads = tokio::task::JoinSet::new();
     let mut landed: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
     // Each extent's buffer is taken again for a later one: none is zeroed afresh.
@@ -962,7 +836,11 @@ pub(crate) async fn assemble(
             // The digest, where one is asked for, is computed on the write's blocking thread.
             let mut owned = hasher.as_deref_mut().map(std::mem::take);
             let (buf, owned) = tokio::task::spawn_blocking(move || {
-                target.write_all_at(&buf, at)?;
+                if is_new {
+                    write_with_holes(&target, &buf, at)?;
+                } else {
+                    target.write_all_at(&buf, at)?;
+                }
                 if let Some(hasher) = owned.as_mut() {
                     hasher.update(&buf);
                 }
@@ -985,6 +863,32 @@ pub(crate) async fn assemble(
         ));
     }
     Ok(whole)
+}
+
+/// The runs of zeros that are left out of a new file.
+const HOLE: usize = 64 << 10;
+
+/// Writes `buf` at `at` of `file`, which holds nothing from there on, and leaves out each run of
+/// [`HOLE`] zeros: an image that is empty for the most part takes no more of the disk than its
+/// bytes. The file ends where `buf` does.
+fn write_with_holes(file: &File, buf: &[u8], at: u64) -> io::Result<()> {
+    static ZEROS: [u8; HOLE] = [0; HOLE];
+    let mut from = 0;
+    let mut offset = 0;
+    for part in buf.chunks(HOLE) {
+        let end = offset + part.len();
+        if *part == ZEROS[..part.len()] {
+            if let Some(bytes) = buf.get(from..offset).filter(|bytes| !bytes.is_empty()) {
+                file.write_all_at(bytes, at + from as u64)?;
+            }
+            from = end;
+        }
+        offset = end;
+    }
+    match buf.get(from..).filter(|bytes| !bytes.is_empty()) {
+        Some(bytes) => file.write_all_at(bytes, at + from as u64),
+        None => file.set_len(at + buf.len() as u64),
+    }
 }
 
 /// How a fill's copy of a whole cache entry ended.

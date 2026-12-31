@@ -41,6 +41,8 @@ use crate::records::backing::{MemoryBackingSpec, Playback as SpecPlayback};
 
 /// The reads one device's prefault keeps in flight at most.
 pub const PREFAULT_THREADS: u32 = 8;
+/// The stack of a thread that plays a memory device back: each device has one while it does.
+pub const PLAYBACK_STACK: usize = 512 << 10;
 
 /// The pages of one MiB.
 const PAGES_PER_MIB: u64 = (1 << 20) / PAGE_SIZE;
@@ -165,6 +167,7 @@ pub fn start(
     let ended = stop.clone();
     let spawned = std::thread::Builder::new()
         .name("memory-prefault".into())
+        .stack_size(PLAYBACK_STACK)
         .spawn(move || {
             let started = std::time::Instant::now();
             let device: Arc<dyn PrefaultDevice> = Arc::new(Block(device));

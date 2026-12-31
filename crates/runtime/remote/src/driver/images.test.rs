@@ -159,8 +159,7 @@ async fn an_image_whose_layer_is_lost_or_whose_device_stops_leaves_the_others_to
         (content(&whole), whole.clone()),
         (content(&stopped), stopped.clone()),
     ]);
-    let cache: Arc<dyn ChunkStore> =
-        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let fills = Fills::new(
         Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
         None,

@@ -41,9 +41,6 @@ pub trait PlaneDevice: Send + Sync + fmt::Debug {
     /// Why the device serves no more: a queue failed or a read panicked. None while it serves.
     fn failure(&self) -> Option<String>;
 
-    /// Requests it holds unanswered.
-    fn in_flight(&self) -> u64;
-
     /// Opens its block device for the control process.
     fn open_block(&self) -> Result<BlockFile>;
 
@@ -125,7 +122,8 @@ pub trait LeftDevice: Send + Sync + fmt::Debug {
     fn unfinished(&self) -> bool;
 
     /// Takes the device back, serving `backing`. The device is quiesced already
-    /// ([`DevicePlane::settled`]). Blocking.
+    /// ([`DevicePlane::settled`]). One that fails stands still: the answer has it, or nobody would
+    /// stop it. Blocking.
     fn take_back(
         self: Box<Self>,
         backing: Box<dyn BlockBacking>,

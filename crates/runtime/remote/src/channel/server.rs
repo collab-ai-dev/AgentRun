@@ -26,7 +26,7 @@ use crate::backing::{ExpectedVmm, Opened, OpenedKind};
 use crate::durable::FetchPurpose;
 use crate::error::Result;
 use crate::metrics::METRICS;
-use crate::service::{Phase, RemoteService, Reply};
+use crate::service::{RemoteService, Reply};
 
 /// How often `Watch` beats.
 pub const BEAT_INTERVAL: Duration = Duration::from_millis(500);
@@ -143,12 +143,12 @@ impl ChannelServer {
         };
         let kind = request_kind(&request);
         tracing::trace!(kind, "a remote channel request");
+        if let Some(reason) = self.service.refuses_now(&request) {
+            return conn.refuse(reason, true).await;
+        }
         match request {
             request::Request::Watch(_) => self.watch(&mut conn).await,
             request::Request::OpenMemory(open) => {
-                if self.service.phase() == Phase::Recovering {
-                    return conn.refuse("the remote process is recovering", true).await;
-                }
                 let opened = self
                     .service
                     .backings()
@@ -157,9 +157,6 @@ impl ChannelServer {
                 self.handoff(conn, opened).await
             }
             request::Request::OpenRootfs(open) => {
-                if self.service.phase() == Phase::Recovering {
-                    return conn.refuse("the remote process is recovering", true).await;
-                }
                 let opened = self
                     .service
                     .backings()
@@ -175,6 +172,21 @@ impl ChannelServer {
                         .await?;
                     let answer = outcome.await;
                     conn.answer(answer).await
+                }
+                Reply::Joined(mut outcome) => {
+                    conn.answer(answer::Answer::Accepted(wire::Accepted {}))
+                        .await?;
+                    loop {
+                        let filled = tokio::select! {
+                            answer = &mut outcome => return conn.answer(answer).await,
+                            filled = conn.fill() => filled,
+                        };
+                        if matches!(filled, Ok(0) | Err(_)) {
+                            tracing::debug!(kind, "the caller of a job left; it waits no longer");
+                            return Ok(());
+                        }
+                        while conn.next_frame()?.is_some() {}
+                    }
                 }
                 // A fetch serves its caller alone, who takes the files: it ends with the
                 // connection. The caller may say on it that a start waits by now.

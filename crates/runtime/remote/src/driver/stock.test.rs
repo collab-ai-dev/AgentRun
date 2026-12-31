@@ -108,7 +108,7 @@ fn a_successor_takes_a_gone_marks_recorded_devices_before_any_add() {
 #[test]
 fn a_live_predecessors_devices_are_neither_taken_nor_swept() {
     let node = Node::new();
-    let live = MarkFile::create(&node.marks).unwrap();
+    let live = MarkFile::create(&node.marks, None).unwrap();
     let dev_id = node.kernel.add_as(MEMORY, live.mark().value(), FLAGS);
     node.record(dev_id, live.mark());
     let stock = node.open(node.settings(1));
@@ -124,7 +124,7 @@ fn a_live_predecessors_devices_are_neither_taken_nor_swept() {
 fn the_sweep_deletes_only_unstarted_devices_of_gone_marks_once_no_start_runs() {
     let node = Node::new();
     let gone = gone_mark(&node.marks);
-    let live = MarkFile::create(&node.marks).unwrap();
+    let live = MarkFile::create(&node.marks, None).unwrap();
     let cut_off = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
     let started = node.kernel.add_as(MEMORY, gone.value(), FLAGS);
     node.kernel.start_as(started, 4242);
@@ -256,7 +256,7 @@ fn a_restart_takes_over_the_stocked_devices_of_every_shape() {
 fn a_held_mark_is_waited_for_and_a_mark_with_no_file_is_never_touched() {
     let node = Node::new();
     // A predecessor whose lock a fork's copy of its descriptor holds a moment longer.
-    let held = MarkFile::create(&node.marks).unwrap();
+    let held = MarkFile::create(&node.marks, None).unwrap();
     let late = held.mark();
     let late_device = node.kernel.add_as(MEMORY, late.value(), FLAGS);
     node.record(late_device, late);

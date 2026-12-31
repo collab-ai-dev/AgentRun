@@ -750,3 +750,109 @@ async fn a_reopened_backing_that_ends_later_is_recorded_ended_and_one_that_is_cl
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(dirs.iter().flatten().all(|(_, dir)| !dir.exists()));
 }
+
+/// The list is asked each second, and a specification holds whole chain documents: those of what
+/// this process serves are not read again.
+#[tokio::test]
+async fn what_the_process_serves_is_listed_without_its_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let memory = serde_json::to_vec(&memory_spec(dir.path(), 5, "inc-1")).unwrap();
+    let root = serde_json::to_vec(&root_spec(dir.path(), 5, "inc-2")).unwrap();
+    let opened = [
+        backings.open_memory(&memory).await.unwrap().id,
+        backings.open_rootfs(&root).await.unwrap().id,
+    ];
+    for kind in [BackingKind::Memory, BackingKind::Rootfs] {
+        let records = backings.paths().dir(&key(kind, 5));
+        for file in std::fs::read_dir(&records).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::write(file.path(), b"unread").unwrap();
+            }
+        }
+    }
+    let listed = backings.list();
+    let told: Vec<_> = (listed.iter())
+        .map(|one| (one.backing, one.incarnation.as_str(), one.ended))
+        .collect();
+    assert_eq!(
+        told,
+        [(opened[0], "inc-1", false), (opened[1], "inc-2", false)]
+    );
+}
+
+/// The answer of an open cannot be written, and the device's close takes long: a new open of the key
+/// must not have its records removed by it.
+#[tokio::test]
+async fn an_abandoned_open_closes_under_its_key_s_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), Arc::clone(&driver), 1);
+    let spec = serde_json::to_vec(&root_spec(dir.path(), 5, "inc-1")).unwrap();
+    let opened = backings.open_rootfs(&spec).await.unwrap();
+    let key = key(BackingKind::Rootfs, 5);
+    driver.closes.shut();
+    let abandoning = tokio::spawn({
+        let (backings, key) = (Arc::clone(&backings), key.clone());
+        async move { backings.abandon(&key, opened.id).await }
+    });
+    for _ in 0..500 {
+        if driver.log.lock().closing == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let refused = backings.open_rootfs(&spec).await;
+    driver.closes.open();
+    let (reason, retryable) = refused.unwrap_err().refusal();
+    assert!(
+        reason.contains("already opening or closing") && retryable,
+        "{reason}"
+    );
+    abandoning.await.unwrap();
+    assert!(!backings.paths().dir(&key).exists());
+    let again = backings.open_rootfs(&spec).await.unwrap();
+    // One that was replaced since is left alone.
+    backings.abandon(&key, opened.id).await;
+    assert_eq!(backings.serving(), 1);
+    assert_eq!(backings.list()[0].backing, again.id);
+}
+
+/// A guest whose backing's records cannot be read gets its device from nobody: its run is told so.
+#[tokio::test]
+async fn records_that_cannot_be_read_are_listed_as_ended_and_go_with_a_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = FakeDriver::new(&dir.path().join("dev"));
+    let backings = table(dir.path(), driver, 1);
+    let keys = [
+        key(BackingKind::Memory, 1),
+        key(BackingKind::Rootfs, 2),
+        key(BackingKind::Rootfs, 3),
+    ];
+    let dirs = keys.each_ref().map(|key| backings.paths().dir(key));
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(dirs[0].join("pager.spec.json"), b"cut sho").unwrap();
+    let other = br#"{"version":{"major":2,"minor":0},"ended":true}"#;
+    std::fs::write(dirs[1].join("worker.spec.json"), other).unwrap();
+    std::fs::write(dirs[1].join("owner.json"), other).unwrap();
+    let recovered = backings.recover().await;
+    assert_eq!(recovered.left.len(), 3, "{recovered:?}");
+    let listed = backings.list();
+    assert_eq!(listed.len(), 3);
+    for one in &listed {
+        assert!(
+            one.ended && one.end_reason.contains("cannot be read"),
+            "{one:?}"
+        );
+    }
+    assert!(listed[0].end_reason.contains(dirs[0].to_str().unwrap()));
+    for (key, dir) in keys.iter().zip(&dirs) {
+        backings.close(key, Some(0)).await.unwrap();
+        assert!(!dir.exists());
+    }
+    assert!(backings.list().is_empty());
+}

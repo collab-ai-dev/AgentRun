@@ -10,18 +10,29 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::{
-    DurableOrigin, FILES_AT_ONCE, FetchInto, FetchPurpose, StoreSource, URGENT_FILE_BYTES,
-    check_root, parse_object,
+    DurableOrigin, FILES_AT_ONCE, FetchInto, FetchPurpose, FilePlaces, StoreSource,
+    URGENT_FILE_BYTES, check_root, parse_object,
 };
 use crate::documents::DocumentFetches;
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
-use crate::testkit::{artifact, content, copy};
+use crate::testkit::{MemorySource, artifact, content, copy};
 
 fn durable(root: &std::path::Path) -> DurableOrigin {
     durable_over(root, Engine::new(EngineSettings::default()))
 }
 
 fn durable_over(root: &std::path::Path, engine: Arc<Engine>) -> DurableOrigin {
+    let origin = DirectoryOrigin::new("drill", &root.join("origin")).unwrap();
+    let source = Arc::new(OriginSource::new(Origin::Directory(origin)));
+    durable_from(root, engine, source)
+}
+
+/// One whose files are read from `source`.
+fn durable_from(
+    root: &std::path::Path,
+    engine: Arc<Engine>,
+    source: Arc<dyn RemoteSource>,
+) -> DurableOrigin {
     let origin = Origin::Directory(DirectoryOrigin::new("drill", &root.join("origin")).unwrap());
     let fills = Fills::new(
         Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
@@ -29,7 +40,7 @@ fn durable_over(root: &std::path::Path, engine: Arc<Engine>) -> DurableOrigin {
         FillSources {
             engine: Arc::clone(&engine),
             cache: None,
-            sources: vec![Arc::new(OriginSource::new(origin.clone())) as Arc<dyn RemoteSource>],
+            sources: vec![source],
             peers: None,
         },
         FillSettings {
@@ -147,7 +158,9 @@ async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
                 object: key.clone(),
                 size: body.len() as u64,
                 path: target.clone(),
+                source: None,
             }],
+            None,
             soon(),
             waited(),
         )
@@ -162,7 +175,9 @@ async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
                 object: PhysicalCopy::new(content(b"nothing"), copy()).key(),
                 size: 7,
                 path: absent.clone(),
+                source: None,
             }],
+            None,
             soon(),
             waited(),
         )
@@ -185,16 +200,31 @@ async fn files_are_fetched_whole_and_a_failed_fetch_leaves_no_part() {
         object,
         size: body.len() as u64,
         path: path.to_owned(),
+        source: None,
     };
     let missing = PhysicalCopy::new(content(b"nothing"), copy()).key();
     let mut files = vec![file(key.clone(), &first)];
-    // More than are fetched at once, so that the first ends before the missing one is asked for.
+    // More objects than are fetched at once, so that the first ends before the missing one is
+    // asked for.
     for n in 0..FILES_AT_ONCE {
+        let mut other = body.to_vec();
+        other[0] = !(n as u8);
+        let key = PhysicalCopy::new(content(&other), copy()).key();
+        let stored = StoreSource::Bytes {
+            data: Bytes::from(other),
+            digest: String::new(),
+        };
+        durable.store(vec![(key.clone(), stored)]).await.unwrap();
         let path = dir.path().join("restore").join(format!("more-{n}"));
-        files.push(file(key.clone(), &path));
+        files.push(file(key, &path));
     }
     files.push(file(missing, &absent));
-    assert!(durable.fetch_files(files, soon(), waited()).await.is_err());
+    assert!(
+        durable
+            .fetch_files(files, None, soon(), waited())
+            .await
+            .is_err()
+    );
     let whole = std::fs::read_dir(dir.path().join("restore")).unwrap();
     let sizes: Vec<u64> = (whole.flatten())
         .map(|entry| entry.metadata().unwrap().len())
@@ -308,7 +338,10 @@ async fn a_root_or_a_document_no_holder_is_hinted_for_notes_an_interest_of_its_k
     let agentrun_artifact_format::ObjectName::Content(digest) = name else {
         unreachable!()
     };
-    let noted = engine.discovery().lock().interests();
+    let noted = engine
+        .discovery()
+        .lock()
+        .interests(tokio::time::Instant::now());
     assert_eq!(noted.len(), 1);
     assert_eq!(noted[0].digest, digest);
     assert_eq!(noted[0].kind, InterestKind::Document);
@@ -331,12 +364,17 @@ async fn a_root_or_a_document_no_holder_is_hinted_for_notes_an_interest_of_its_k
         )
         .await;
     assert!(refused.is_err());
-    let noted = engine.discovery().lock().interests();
+    // The next post names it: the one before stood its time.
+    let next = tokio::time::Instant::now() + agentrun_remote_reads::POST_EVERY;
+    let noted = engine.discovery().lock().interests(next);
     assert_eq!(noted.len(), 2);
-    assert_eq!(noted[1].digest, root);
-    assert_eq!(noted[1].kind, InterestKind::Root);
-    assert_eq!(noted[1].artifact, Some(artifact()));
-    assert_eq!(noted[1].tenant, Some(tenant));
+    let of_root = noted
+        .iter()
+        .find(|interest| interest.digest == root)
+        .unwrap();
+    assert_eq!(of_root.kind, InterestKind::Root);
+    assert_eq!(of_root.artifact, Some(artifact()));
+    assert_eq!(of_root.tenant, Some(tenant));
 }
 
 /// Keeps what it is told.
@@ -403,7 +441,8 @@ async fn the_first_whole_answer_is_the_read_and_a_failure_waits_for_the_other() 
         ((1, None), (30, None), None, 30),
     ] {
         let began = Instant::now();
-        let read = super::first_whole(held(holder.0, holder.1), origin(stored.0, stored.1)).await;
+        let holders = |_| held(holder.0, holder.1);
+        let read = super::first_whole(holders, origin(stored.0, stored.1)).await;
         assert_eq!(began.elapsed(), Duration::from_millis(took_ms));
         match (read, answer) {
             (Ok(bytes), Some(answer)) => assert_eq!(bytes, answer),
@@ -411,4 +450,118 @@ async fn the_first_whole_answer_is_the_read_and_a_failure_waits_for_the_other() 
             (read, answer) => panic!("{read:?} where {answer:?} was due"),
         }
     }
+}
+
+/// An origin that answers at once still finds the holders asked: the ask is what tells the control
+/// plane that this node looks for the document.
+#[tokio::test]
+async fn holders_are_asked_however_fast_the_origin_answers() {
+    let polled = std::cell::Cell::new(0);
+    for _ in 0..64 {
+        let holders = |_| {
+            std::future::poll_fn(|_| {
+                polled.set(polled.get() + 1);
+                std::task::Poll::<Option<Bytes>>::Pending
+            })
+        };
+        let origin = async { Ok(Bytes::from_static(b"stored")) };
+        super::first_whole(holders, origin).await.unwrap();
+    }
+    assert_eq!(polled.get(), 64);
+}
+
+/// Three files of one object are one read, and three files: whoever writes to one of them writes to
+/// no other. What the object has of zeros takes no room.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_that_several_files_name_is_read_once() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = vec![0u8; 4 << 20];
+    for at in [0, 1 << 20, (3 << 20) + 5] {
+        bytes[at] = 1;
+    }
+    let name = content(&bytes);
+    let source = MemorySource::with([(name, bytes.clone())]);
+    let engine = Engine::new(EngineSettings::default());
+    let durable = durable_from(dir.path(), engine, Arc::clone(&source) as _);
+    let paths = ["memory", "disk-0", "disk-1"].map(|n| dir.path().join("restore").join(n));
+    let files = (paths.iter())
+        .map(|path| FetchInto {
+            object: name.to_string(),
+            size: bytes.len() as u64,
+            path: path.clone(),
+            source: None,
+        })
+        .collect();
+    let read = durable
+        .fetch_files(files, None, soon(), waited())
+        .await
+        .unwrap();
+    assert_eq!(read, bytes.len() as u64);
+    let mut inodes = std::collections::HashSet::new();
+    for path in &paths {
+        assert!(std::fs::read(path).unwrap() == bytes);
+        inodes.insert(std::fs::metadata(path).unwrap().ino());
+    }
+    assert_eq!(inodes.len(), 3);
+    let asked: usize = source.copies.lock().len();
+    assert!(asked <= 4, "{asked} requests of at most 4 MiB");
+    // APFS gives a file its blocks in another way.
+    #[cfg(target_os = "linux")]
+    {
+        let blocks = std::fs::metadata(&paths[0]).unwrap().blocks() * 512;
+        assert!(blocks < bytes.len() as u64 / 2, "{blocks}");
+    }
+}
+
+/// An origin that never answers costs a fetch its deadline and no more, and leaves no file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_that_its_deadline_ends_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = vec![7u8; 300_000];
+    let name = content(&bytes);
+    let source = MemorySource::with([(name, bytes)]);
+    source
+        .stalled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let engine = Engine::new(EngineSettings::default());
+    let durable = durable_from(dir.path(), engine, Arc::clone(&source) as _);
+    let into = dir.path().join("restore");
+    let files = vec![FetchInto {
+        object: name.to_string(),
+        size: 300_000,
+        path: into.join("memory"),
+        source: None,
+    }];
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(300);
+    let failed = durable.fetch_files(files, None, deadline, waited()).await;
+    assert!(failed.unwrap_err().refusal().1);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0);
+}
+
+/// Files that only later starts need hold half of the places, so a start finds one; and one that a
+/// start comes to wait for is of the later ones no more.
+#[tokio::test(start_paused = true)]
+async fn a_start_s_files_never_wait_behind_later_ones_alone() {
+    let places = Arc::new(FilePlaces::new(4));
+    let (tell, later) = watch::channel(FetchPurpose::LaterStarts);
+    let waits = |places: &Arc<FilePlaces>, purpose: &watch::Receiver<FetchPurpose>| {
+        let (places, mut purpose) = (Arc::clone(places), purpose.clone());
+        tokio::spawn(async move { places.take(&mut purpose).await })
+    };
+    let _held = [
+        waits(&places, &later).await.unwrap(),
+        waits(&places, &later).await.unwrap(),
+    ];
+    let third = waits(&places, &later);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!third.is_finished());
+    let _start = waits(&places, &waited()).await.unwrap();
+    // A start waits for the third now.
+    tell.send(FetchPurpose::StartWaits).unwrap();
+    let third = third.await.unwrap();
+    assert!(third[0].is_none() && third[1].is_some());
 }

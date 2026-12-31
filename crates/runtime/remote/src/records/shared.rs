@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::RecordVersion;
-use super::backing::{MemoryBackingSpec, RootfsBackingSpec};
+use super::backing::{Grant, MemoryBackingSpec, RootfsBackingSpec};
 
 /// What a shared device serves.
 pub const SHARED_SPEC: &str = "spec.json";
@@ -52,4 +52,17 @@ pub enum SharedSource {
     Disk { spec: Box<RootfsBackingSpec> },
     /// The one lower image that the specification names.
     Image { spec: Box<RootfsBackingSpec> },
+}
+
+impl SharedSource {
+    /// The copies that whoever founds the device reads under.
+    pub fn grants(&self) -> Vec<Grant> {
+        match self {
+            SharedSource::Memory { spec, .. } => spec.grants.clone(),
+            SharedSource::Disk { spec } => spec.grants.clone(),
+            SharedSource::Image { spec } => (spec.lowers.iter())
+                .flat_map(|lower| lower.grants.iter().cloned())
+                .collect(),
+        }
+    }
 }

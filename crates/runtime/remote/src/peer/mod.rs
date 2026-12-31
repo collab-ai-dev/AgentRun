@@ -7,6 +7,7 @@ pub mod authorize;
 pub mod client;
 pub mod identity;
 pub mod import;
+mod objects;
 pub mod provider;
 pub mod server;
 pub mod wire;

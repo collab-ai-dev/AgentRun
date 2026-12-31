@@ -7,7 +7,9 @@
 //!    while each kept one has a read in flight.
 //! 3. A dial connects to every address the provider states at once; the first connection whose
 //!    handshake proves the key the read names carries HTTP/2.
-//! 4. A connection unused for 30 s is let go; one a read failed on is let go too.
+//! 4. A connection unused for 30 s is let go; one a read failed on is let go too, and so is one
+//!    on which a peer sent nothing for [`ClientSettings::silence`]: its host may be gone, and the
+//!    next read is not to wait for it. Reads that still run on it may finish.
 //! 5. A node has at most the reads in flight to one provider that the provider last granted it
 //!    (`concurrency_limit` before the first answer); a read past it is answered busy by the
 //!    node itself, with no round trip. Every answer carries the grant to the record by which the
@@ -21,7 +23,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agentrun_artifact_format::ObjectName;
 use agentrun_remote_reads::{
     BoxFuture, FetchRequest, Holder, PeerEndpoint, PeerSources, Priority, RemoteSource, SourceBody,
     SourceFailure, SourceFault, SourceKind,
@@ -35,6 +36,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use parking_lot::Mutex;
 use prost::Message;
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
@@ -47,6 +49,9 @@ use super::wire::{
 use crate::error::RemoteError;
 use crate::metrics::METRICS;
 
+/// The reads that share one connection before a second is dialled beside it.
+const SHARED_BY: usize = 4;
+
 /// How a consumer behaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientSettings {
@@ -58,8 +63,11 @@ pub struct ClientSettings {
     pub dial_wait: Duration,
     /// Reads in flight to a provider before its first answer.
     pub concurrency_limit: u32,
-    /// How often each end pings.
+    /// How often each end pings; an answer that takes as long again ends the connection.
     pub ping: Duration,
+    /// The longest a read waits for the answer's first byte once its request is sent, and for
+    /// each byte after it.
+    pub silence: Duration,
 }
 
 impl Default for ClientSettings {
@@ -70,6 +78,7 @@ impl Default for ClientSettings {
             dial_wait: Duration::from_secs(5),
             concurrency_limit: 8,
             ping: Duration::from_secs(10),
+            silence: Duration::from_secs(2),
         }
     }
 }
@@ -91,13 +100,35 @@ impl Kept {
     fn usable(&self) -> bool {
         !self.broken.load(Ordering::Acquire) && !self.sender.is_closed()
     }
+
+    fn worth_keeping(&self, idle: Duration) -> bool {
+        self.usable()
+            && (self.in_flight.load(Ordering::Acquire) > 0
+                || self.last_used.lock().elapsed() < idle)
+    }
 }
 
 #[derive(Debug)]
 struct Pool {
     kept: Vec<Arc<Kept>>,
+    /// The dial that runs, which whoever has no connection waits for.
+    dialing: Option<watch::Receiver<Option<Dialed>>>,
     granted: u32,
     reads: u32,
+}
+
+/// What a dial came to.
+type Dialed = std::result::Result<Arc<Kept>, String>;
+
+impl Pool {
+    fn new(granted: u32) -> Self {
+        Pool {
+            kept: Vec::new(),
+            dialing: None,
+            granted,
+            reads: 0,
+        }
+    }
 }
 
 /// A read in flight to a provider: it counts against the provider's grant until dropped.
@@ -142,6 +173,8 @@ pub enum PeerFailure {
     Busy { granted: Option<u32> },
     /// The provider refused; `retryable` where it could not read what it holds.
     Refused { reason: String, retryable: bool },
+    /// The provider does not hold what the read names.
+    NotHeld,
     /// The exchange failed: a dial, a handshake, a stream, a status other than 200.
     Transport(String),
 }
@@ -152,6 +185,11 @@ impl From<PeerFailure> for RemoteError {
             PeerFailure::Busy { .. } => RemoteError::Peer {
                 reason: "the peer is busy".into(),
                 retryable: true,
+                location: snafu::location!(),
+            },
+            PeerFailure::NotHeld => RemoteError::Peer {
+                reason: "the peer does not hold it".into(),
+                retryable: false,
                 location: snafu::location!(),
             },
             PeerFailure::Refused { reason, retryable } => RemoteError::Peer {
@@ -202,13 +240,20 @@ impl PeerClient {
             .map_or(0, |p| p.kept.iter().filter(|k| k.usable()).count())
     }
 
+    /// Lets every kept connection go that no read used for [`ClientSettings::idle`], and forgets
+    /// the providers with none left.
+    pub fn let_idle_go(&self) {
+        let idle = self.settings.idle;
+        self.pools.lock().retain(|_, pool| {
+            pool.kept.retain(|kept| kept.worth_keeping(idle));
+            !pool.kept.is_empty() || pool.reads > 0 || pool.dialing.is_some()
+        });
+    }
+
     fn take_turn(self: &Arc<Self>, endpoint: &str) -> std::result::Result<Turn, PeerFailure> {
         let mut pools = self.pools.lock();
-        let pool = pools.entry(endpoint.to_string()).or_insert(Pool {
-            kept: Vec::new(),
-            granted: self.settings.concurrency_limit,
-            reads: 0,
-        });
+        let pool = (pools.entry(endpoint.to_string()))
+            .or_insert_with(|| Pool::new(self.settings.concurrency_limit));
         if pool.reads >= pool.granted.max(1) {
             return Err(PeerFailure::Busy { granted: None });
         }
@@ -225,43 +270,67 @@ impl PeerClient {
         }
     }
 
-    /// A kept connection to `peer`, or a new one.
-    async fn connection(&self, peer: &PeerEndpoint) -> std::result::Result<Arc<Kept>, PeerFailure> {
+    /// A kept connection to `peer`, or the one that is being dialled. One dial runs for a provider
+    /// at a time, and ends as it ends, whether or not the read that began it still waits. A second
+    /// connection is dialled once [`SHARED_BY`] reads share the first, and none of them waits
+    /// for it.
+    async fn connection(
+        self: &Arc<Self>,
+        peer: &PeerEndpoint,
+    ) -> std::result::Result<Arc<Kept>, PeerFailure> {
         let endpoint = peer.endpoint_id().to_string();
-        {
+        let mut dialing = {
             let mut pools = self.pools.lock();
-            if let Some(pool) = pools.get_mut(&endpoint) {
-                let idle = self.settings.idle;
-                pool.kept.retain(|k| {
-                    k.usable()
-                        && (k.in_flight.load(Ordering::Acquire) > 0
-                            || k.last_used.lock().elapsed() < idle)
-                });
-                let least = pool
-                    .kept
-                    .iter()
-                    .min_by_key(|k| k.in_flight.load(Ordering::Acquire))
-                    .cloned();
-                if let Some(kept) = least
-                    && (kept.in_flight.load(Ordering::Acquire) == 0
-                        || pool.kept.len() >= self.settings.per_provider)
-                {
-                    METRICS.peer_connection_reuses_total.inc();
-                    return Ok(kept);
+            let pool = (pools.entry(endpoint.clone()))
+                .or_insert_with(|| Pool::new(self.settings.concurrency_limit));
+            let idle = self.settings.idle;
+            pool.kept.retain(|kept| kept.worth_keeping(idle));
+            let reads = |kept: &Arc<Kept>| kept.in_flight.load(Ordering::Acquire);
+            let least = pool.kept.iter().min_by_key(|kept| reads(kept)).cloned();
+            let connections = pool.kept.len() + usize::from(pool.dialing.is_some());
+            if connections < self.settings.per_provider
+                && least.as_ref().is_none_or(|kept| reads(kept) >= SHARED_BY)
+                && pool.dialing.is_none()
+            {
+                pool.dialing = Some(self.begin_dial(peer.clone()));
+            }
+            if let Some(kept) = least {
+                METRICS.peer_connection_reuses_total.inc();
+                return Ok(kept);
+            }
+            // None is kept, so one is being dialled.
+            match pool.dialing.clone() {
+                Some(dialing) => dialing,
+                None => return Err(PeerFailure::Transport("no connection is kept".into())),
+            }
+        };
+        let dialed = match dialing.wait_for(Option::is_some).await {
+            Ok(dialed) => dialed.clone(),
+            Err(_) => None,
+        };
+        dialed
+            .unwrap_or_else(|| Err("the dial ended without an answer".into()))
+            .map_err(PeerFailure::Transport)
+    }
+
+    fn begin_dial(self: &Arc<Self>, peer: PeerEndpoint) -> watch::Receiver<Option<Dialed>> {
+        let (tell, told) = watch::channel(None);
+        let client = Arc::clone(self);
+        tokio::spawn(async move {
+            let dialed = match client.dial(&peer).await {
+                Ok(kept) => Ok(Arc::new(kept)),
+                Err(PeerFailure::Transport(reason)) => Err(reason),
+                Err(failure) => Err(RemoteError::from(failure).to_string()),
+            };
+            if let Some(pool) = client.pools.lock().get_mut(peer.endpoint_id()) {
+                pool.dialing = None;
+                if let Ok(kept) = &dialed {
+                    pool.kept.push(Arc::clone(kept));
                 }
             }
-        }
-        let kept = Arc::new(self.dial(peer).await?);
-        let mut pools = self.pools.lock();
-        let pool = pools.entry(endpoint).or_insert(Pool {
-            kept: Vec::new(),
-            granted: self.settings.concurrency_limit,
-            reads: 0,
+            let _ = tell.send(Some(dialed));
         });
-        if pool.kept.len() < self.settings.per_provider {
-            pool.kept.push(Arc::clone(&kept));
-        }
-        Ok(kept)
+        told
     }
 
     async fn dial(&self, peer: &PeerEndpoint) -> std::result::Result<Kept, PeerFailure> {
@@ -312,9 +381,10 @@ impl PeerClient {
         }
     }
 
-    /// Posts `body` to `path` of `peer`: the body of its answer, which `deadline` bounds too.
+    /// Posts `body` to `path` of `peer`: the body of its answer, which `deadline` bounds too. A
+    /// connection on which the exchange fails, or gets no answer in time, is let go.
     async fn send(
-        &self,
+        self: &Arc<Self>,
         peer: &PeerEndpoint,
         path: &'static str,
         body: Vec<u8>,
@@ -330,14 +400,15 @@ impl PeerClient {
                 .body(Full::new(Bytes::from(body)))
                 .map_err(|e| PeerFailure::Transport(e.to_string()))?;
             let mut sender = kept.sender.clone();
+            let silence = self.settings.silence;
             let sent = async {
                 sender
                     .ready()
                     .await
                     .map_err(|e| PeerFailure::Transport(e.to_string()))?;
-                let response = sender
-                    .send_request(request)
+                let response = tokio::time::timeout(silence, sender.send_request(request))
                     .await
+                    .map_err(|_| PeerFailure::Transport(SILENT.into()))?
                     .map_err(|e| PeerFailure::Transport(e.to_string()))?;
                 if response.status() != StatusCode::OK {
                     return Err(PeerFailure::Refused {
@@ -355,6 +426,7 @@ impl PeerClient {
                 body,
                 in_flight,
                 deadline,
+                silence,
             })
         };
         match tokio::time::timeout_at(deadline, exchange).await {
@@ -365,7 +437,7 @@ impl PeerClient {
 
     /// Posts `body` to `path` of `peer` and collects its answer whole.
     async fn post(
-        &self,
+        self: &Arc<Self>,
         peer: &PeerEndpoint,
         path: &'static str,
         body: Vec<u8>,
@@ -434,6 +506,7 @@ impl PeerClient {
             Ok(ReadStatus::Busy) => Err(PeerFailure::Busy {
                 granted: Some(answer.granted_reads),
             }),
+            Ok(ReadStatus::NotHeld) => Err(PeerFailure::NotHeld),
             _ => Err(PeerFailure::Refused {
                 reason: answer.reason,
                 retryable: answer.retryable,
@@ -464,6 +537,7 @@ impl PeerClient {
                 "a root of another length than its answer states".into(),
             )),
             Ok(ReadStatus::Busy) => Err(PeerFailure::Busy { granted: None }),
+            Ok(ReadStatus::NotHeld) => Err(PeerFailure::NotHeld),
             _ => Err(PeerFailure::Refused {
                 reason: "the peer refused the root".into(),
                 retryable: answer.retryable,
@@ -494,6 +568,7 @@ impl PeerClient {
                 "a document of another length than its answer states".into(),
             )),
             Ok(ReadStatus::Busy) => Err(PeerFailure::Busy { granted: None }),
+            Ok(ReadStatus::NotHeld) => Err(PeerFailure::NotHeld),
             _ => Err(PeerFailure::Refused {
                 reason: "the peer refused the document".into(),
                 retryable: answer.retryable,
@@ -509,6 +584,8 @@ impl PeerClient {
 
 /// Why a read past its deadline failed.
 const PAST_DEADLINE: &str = "the read's deadline passed";
+/// Why a read whose peer sent nothing failed.
+const SILENT: &str = "the peer went silent";
 /// Why an answer of other bytes than asked failed.
 const ANOTHER_RANGE: &str = "an answer of another range than asked";
 
@@ -518,13 +595,17 @@ struct Answered {
     body: Incoming,
     in_flight: InFlight,
     deadline: Instant,
+    silence: Duration,
 }
 
 impl Answered {
-    /// The next bytes, or `None` at the body's end. A connection that a body fails on is let go.
+    /// The next bytes, or `None` at the body's end. A connection that a body fails on is let go,
+    /// unless the read had less time than a peer may be silent: that says nothing about it.
     async fn next(&mut self) -> std::result::Result<Option<Bytes>, PeerFailure> {
         loop {
-            let reason = match tokio::time::timeout_at(self.deadline, self.body.frame()).await {
+            let silent_at = Instant::now() + self.silence;
+            let by = self.deadline.min(silent_at);
+            let reason = match tokio::time::timeout_at(by, self.body.frame()).await {
                 Ok(None) => return Ok(None),
                 Ok(Some(Ok(frame))) => match frame.into_data() {
                     Ok(bytes) if !bytes.is_empty() => return Ok(Some(bytes)),
@@ -532,7 +613,10 @@ impl Answered {
                     _ => continue,
                 },
                 Ok(Some(Err(error))) => error.to_string(),
-                Err(_) => PAST_DEADLINE.to_owned(),
+                Err(_) if self.deadline < silent_at => {
+                    return Err(PeerFailure::Transport(PAST_DEADLINE.to_owned()));
+                }
+                Err(_) => SILENT.to_owned(),
             };
             self.in_flight.0.broken.store(true, Ordering::Release);
             return Err(PeerFailure::Transport(reason));
@@ -631,7 +715,7 @@ async fn dial_one(
     builder
         .timer(TokioTimer::new())
         .keep_alive_interval(Some(settings.ping))
-        .keep_alive_timeout(settings.ping * 2)
+        .keep_alive_timeout(settings.ping)
         .keep_alive_while_idle(true);
     let (sender, connection) = builder
         .handshake(TokioIo::new(tls))
@@ -716,6 +800,7 @@ impl From<PeerFailure> for SourceFailure {
             PeerFailure::Busy { granted } => {
                 SourceFailure::new(SourceFault::Busy, "busy").granting(granted)
             }
+            PeerFailure::NotHeld => SourceFailure::new(SourceFault::Lacks, "not held"),
             PeerFailure::Refused { reason, retryable } => SourceFailure::new(
                 if retryable {
                     SourceFault::NotNow
@@ -739,12 +824,6 @@ impl RemoteSource for PeerSource {
         request: FetchRequest,
     ) -> BoxFuture<'_, std::result::Result<Box<dyn SourceBody>, SourceFailure>> {
         Box::pin(async move {
-            let ObjectName::Content(digest) = request.object.name else {
-                return Err(SourceFailure::new(
-                    SourceFault::NotHere,
-                    "a peer serves content-named objects only",
-                ));
-            };
             let span = request.object.chunk_span(request.offset, request.length);
             let read = RangeRead {
                 version: version(),
@@ -752,7 +831,7 @@ impl RemoteSource for PeerSource {
                 artifact_id: self.context.artifact_id.clone(),
                 manifest_digest: self.context.manifest_digest.to_vec(),
                 blob: self.context.blob.clone(),
-                object_digest: digest.as_bytes().to_vec(),
+                object: request.object.name.to_string(),
                 object_size: request.object.size,
                 first_chunk: span.start,
                 chunk_count: span.end - span.start,

@@ -37,7 +37,7 @@ hyper = { workspace = true, features = ["server", "client", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 prost.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "system"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

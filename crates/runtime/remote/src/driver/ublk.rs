@@ -50,7 +50,8 @@ pub struct UblkPlane {
 
 impl UblkPlane {
     /// A plane of `rings` ring threads and a device I/O pool of `io_threads` under a mark
-    /// minted in `mark_dir`, the driver's capabilities decided as `caps`.
+    /// minted in `mark_dir`, the driver's capabilities decided as `caps`; no node answers for its
+    /// devices.
     pub fn start(
         rings: u32,
         io_threads: u32,
@@ -60,7 +61,7 @@ impl UblkPlane {
     ) -> Result<Self> {
         let control = Arc::new(ControlThread::spawn(control_workers).map_err(device_error)?);
         let threads = ring_threads(rings, io_threads)?;
-        let mark = MarkFile::create(mark_dir).map_err(device_error)?;
+        let mark = MarkFile::create(mark_dir, None).map_err(device_error)?;
         Ok(UblkPlane {
             control,
             rings: threads,
@@ -70,15 +71,17 @@ impl UblkPlane {
         })
     }
 
-    /// A plane of `rings` ring threads under a mark minted in `mark_dir`, the driver's
-    /// capabilities those `host` decided over the feature word the driver reports; a driver
-    /// that cannot serve read-only devices is refused before any device is added.
+    /// A plane of `rings` ring threads under a mark minted in `mark_dir` for the node that keeps
+    /// its state in `home`, the driver's capabilities those `host` decided over the feature word
+    /// the driver reports; a driver that cannot serve read-only devices is refused before any
+    /// device is added.
     pub fn on_host(
         rings: u32,
         io_threads: u32,
         control_workers: Option<u32>,
         host: &agentrun_capability::HostCapabilities,
         mark_dir: &std::path::Path,
+        home: &std::path::Path,
     ) -> Result<Self> {
         let control = ControlThread::spawn(control_workers).map_err(device_error)?;
         let features = control.features().map_err(|errno| {
@@ -89,7 +92,7 @@ impl UblkPlane {
         })?;
         let caps = DeviceCapabilities::from_host(host, features);
         caps.check_serves().map_err(device_error)?;
-        Self::with_control(Arc::new(control), rings, io_threads, caps, mark_dir)
+        Self::with_control(Arc::new(control), rings, io_threads, caps, mark_dir, home)
     }
 
     fn with_control(
@@ -98,15 +101,19 @@ impl UblkPlane {
         io_threads: u32,
         caps: DeviceCapabilities,
         mark_dir: &std::path::Path,
+        home: &std::path::Path,
     ) -> Result<Self> {
         let threads = ring_threads(rings, io_threads)?;
-        std::fs::create_dir_all(mark_dir).map_err(|error| {
+        // Its own mode, whatever the process's mask is: who may write there decides which devices go.
+        let mut made = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o755);
+        made.recursive(true).create(mark_dir).map_err(|error| {
             RemoteError::refused(
                 format!("cannot create {}: {error}", mark_dir.display()),
                 false,
             )
         })?;
-        let mark = MarkFile::create(mark_dir).map_err(device_error)?;
+        let mark = MarkFile::create(mark_dir, Some(home)).map_err(device_error)?;
         Ok(UblkPlane {
             control,
             rings: threads,
@@ -386,10 +393,6 @@ impl PlaneDevice for UblkDevice {
     fn failure(&self) -> Option<String> {
         let device = self.device.lock();
         device.as_ref()?.failure().map(str::to_owned)
-    }
-
-    fn in_flight(&self) -> u64 {
-        agentrun_ublk::in_flight(self.dev_id)
     }
 
     fn open_block(&self) -> Result<BlockFile> {

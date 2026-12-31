@@ -1,4 +1,4 @@
-use super::{BoundSettings, MemoryBound, MemoryLoad, ThreadBound};
+use super::{BoundSettings, MemoryBound, ThreadBound};
 
 #[test]
 fn blocking_threads_default_to_the_permit_classes_and_refuse_fewer() {
@@ -21,8 +21,9 @@ fn blocking_threads_default_to_the_permit_classes_and_refuse_fewer() {
 #[test]
 fn the_thread_bound_sums_its_terms_and_checks_the_host() {
     let bound = ThreadBound::of(&BoundSettings::default()).unwrap();
-    // 16 + 224 + 18 + 128 + 64 + 64 + 1 + 1 + 5 + 6 + 3 + 64 + 4 + 40 + 32 + 128.
-    assert_eq!(bound.total(), 798);
+    // 16 + 224 + 18 + 128 + 64 + 72 + 1 + 1 + 6 + 3 + 64 + 4 + 40 + 160 + 64 + 96 + 4, and one
+    // for each of 1,000 sandboxes.
+    assert_eq!(bound.total(), 965 + 1_000);
     assert!(bound.check(&[("kernel.pid_max".into(), 4_194_304)]).is_ok());
     let error = bound.check(&[("pids.max".into(), 400)]).unwrap_err();
     assert!(error.to_string().contains("start is refused"), "{error}");
@@ -31,22 +32,19 @@ fn the_thread_bound_sums_its_terms_and_checks_the_host() {
         ..BoundSettings::default()
     };
     assert_eq!(
-        ThreadBound::of(&zero_rings).unwrap().total(),
-        798,
+        ThreadBound::of(&zero_rings).unwrap(),
+        bound,
         "0 rings means 64"
     );
 }
 
 #[test]
 fn the_memory_bound_is_a_sum_of_bounded_terms() {
-    let bound = MemoryBound::of(
-        &BoundSettings::default(),
-        MemoryLoad {
-            device_queue_bytes: 0,
-            open_compressed_generations: 10,
-        },
-    )
-    .unwrap();
+    let settings = BoundSettings {
+        max_sandboxes: 10,
+        ..BoundSettings::default()
+    };
+    let bound = MemoryBound::of(&settings).unwrap();
     let mib = 1u64 << 20;
     let term = |name: &str| {
         bound
@@ -57,6 +55,10 @@ fn the_memory_bound_is_a_sum_of_bounded_terms() {
             .unwrap()
     };
     assert_eq!(term("decoded block cache"), 128 * mib);
+    assert_eq!(term("decode buffer pool"), 32 * mib);
+    assert_eq!(term("spare user-copy buffers"), 64 * mib);
+    assert_eq!(term("documents in flight"), 2_048 * mib);
+    assert_eq!(term("write-behind rooms"), 384 * mib);
     assert_eq!(term("background requests in flight"), 512 * mib);
     assert_eq!(
         term("first windows of guests' requests in flight"),
@@ -65,11 +67,7 @@ fn the_memory_bound_is_a_sum_of_bounded_terms() {
     // Four steps at once, each with a window of four frames, decoded and encoded.
     assert_eq!(term("frame pool for a handoff"), 4 * 4 * 64 * 1024 * 2);
     assert_eq!(term("decoded memory frames"), 10 * 8 * 64 * 1024);
-    assert_eq!(term("thread stacks"), 798 * 2 * mib);
-    assert_eq!(term("buffers of memory-device reads that wait"), 256 * mib);
-    assert_eq!(
-        bound.total(),
-        bound.terms.iter().map(|(_, b)| b).sum::<u64>()
-    );
+    assert_eq!(term("thread stacks"), 965 * 2 * mib + 10 * mib / 2);
+    assert_eq!(term("buffers of device reads that wait"), 256 * mib);
     assert!(bound.total() > 4 * 1024 * mib);
 }
