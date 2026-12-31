@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use agentrun_identity::{OperationId, Uuid};
+use agentrun_identity::{BackendId, OperationId, SandboxId, Uuid};
 use agentrun_launch::{Charge, MemoryReading, RefusalCode};
 use agentrun_node_store::NodeState;
 use agentrun_placement_actor::{
@@ -11,7 +11,8 @@ use agentrun_placement_actor::{
 
 use super::TicketRequest;
 use crate::entry::warm::warm_request;
-use crate::testing::{FakeDriver, FakeNode, sandbox, tenant};
+use crate::subsystems::TemplateHooks;
+use crate::testing::{FakeDriver, FakeFault, FakeNode, mutation, sandbox, tenant};
 
 const SCHEDULER: &str = "0190f5c2-0000-7000-8000-000000000001";
 const OTHER: &str = "0190f5c2-0000-7000-8000-000000000002";
@@ -310,6 +311,90 @@ fn room_that_frees_is_offered_with_no_tick() {
     moves.mark_unchanged();
     assert!(actor.run(now).is_empty());
     assert!(!moves.has_changed().unwrap());
+}
+
+/// A node with `guests` running and room for no other, whose killed VMMs exit when a test says so.
+fn full_node(guests: usize) -> (FakeNode, Vec<(SandboxId, BackendId)>) {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.kill_exit_bound = Duration::from_millis(20);
+    });
+    let engine = node.engine();
+    let running = (0..guests)
+        .map(|_| {
+            let id = node.create();
+            node.host.inject(FakeFault::KillOutlived);
+            (id, engine.get(id).unwrap().backend_id().unwrap())
+        })
+        .collect();
+    let free = engine.ledger_view().free();
+    engine
+        .with_book(|book| book.reserve_offer(op(), free, Default::default()))
+        .unwrap();
+    (node, running)
+}
+
+#[test]
+fn room_of_an_exiting_vmm_is_offered_when_it_exits() {
+    let (node, running) = full_node(1);
+    let engine = node.engine();
+    let actor = actor(&node);
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    assert!(offers(&actor.enqueue(ticket(&node, op(), 1), now, 10).unwrap()).is_empty());
+    engine.kill(running[0].0, mutation()).unwrap();
+    engine.run_chores();
+    assert!(!engine.ledger_view().exiting.is_zero());
+    assert!(
+        offers(&actor.run(now)).is_empty(),
+        "the memory of a VMM that has not exited is offered"
+    );
+    let mut moves = engine.moves().subscribe();
+    moves.mark_unchanged();
+    node.host.crash(running[0].1, false);
+    engine.run_chores();
+    assert!(moves.has_changed().unwrap(), "the room that moved is told");
+    assert_eq!(offers(&actor.run(now)).len(), 1);
+}
+
+/// Creates sent beside the deletes whose place they take, where the node has no other room: each
+/// waits for a VMM's exit, and none is refused.
+#[test]
+fn replacements_beside_their_deletes_at_a_full_node_are_all_served() {
+    const GUESTS: usize = 6;
+    let (node, running) = full_node(GUESTS);
+    let engine = node.engine();
+    let actor = actor(&node);
+    actor.subscribe(SCHEDULER);
+    let now = Instant::now();
+    let mut offered = Vec::new();
+    std::thread::scope(|scope| {
+        for (id, _) in &running {
+            scope.spawn(|| engine.kill(*id, mutation()).unwrap());
+        }
+        for _ in 0..GUESTS {
+            offered.extend(offers(
+                &actor.enqueue(ticket(&node, op(), 1), now, 10).unwrap(),
+            ));
+        }
+    });
+    engine.run_chores();
+    offered.extend(offers(&actor.run(now)));
+    assert!(offered.is_empty(), "no VMM exited: {offered:?}");
+    let mut served = 0;
+    for (_, backend) in &running {
+        node.host.crash(*backend, false);
+        engine.run_chores();
+        for offer in offers(&actor.run(now)) {
+            let mut create = node.boot_request(sandbox());
+            create.placement_operation_id = Some(offer.operation);
+            let held = actor.redeem(&claim(&offer), now).unwrap();
+            let created = engine.create(create).unwrap();
+            assert_eq!(created.sandbox.state(), NodeState::Running);
+            drop(held);
+            served += 1;
+        }
+    }
+    assert_eq!(served, GUESTS);
 }
 
 #[test]

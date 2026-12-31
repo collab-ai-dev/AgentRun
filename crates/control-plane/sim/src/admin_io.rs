@@ -362,10 +362,10 @@ impl Simulation {
                         // What drains serves nobody, so it may go below the count.
                         !self.nodes[n].draining()
                     });
-                    let before = self.nodes[n].capacity_revision();
+                    let before = self.nodes[n].moves();
                     let (kill, outs) = self.nodes[n].kill_idle(tenant, &sandbox, now);
                     self.node_outs(n, outs);
-                    if self.nodes[n].capacity_revision() != before {
+                    if self.nodes[n].moves() != before {
                         self.report_soon(n);
                     }
                     match kill {

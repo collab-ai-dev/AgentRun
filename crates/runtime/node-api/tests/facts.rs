@@ -756,3 +756,37 @@ async fn a_change_of_the_host_s_memory_is_told_under_a_revision_of_its_own() {
     let host = stream.consumer.state().host().unwrap();
     assert!(host.draining);
 }
+
+/// The share of the busy CPUs moves all the time. It is told with a beat; alone it makes no report,
+/// and it is no change of the room, whose revision a scheduler forgets its refusals by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_reading_moves_no_capacity_revision() {
+    let reading = |busy_ppm| agentrun_node::HostCpu {
+        cpus: 240,
+        busy_ppm,
+        threads_per_core: 2,
+    };
+    let (node, mut stream) = quiet().await;
+    let revision = || node.engine().node_standing(false).1.revision;
+    let stood = revision();
+    node.engine().record_cpu(reading(350_000));
+    assert_eq!(revision(), stood);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The next word is the drain's, and it says nothing of the CPUs before the beat.
+    node.engine().hold_drain("maintenance").unwrap();
+    stream.state().await;
+    let host = *stream.consumer.state().host().unwrap();
+    assert!(host.draining);
+    assert_eq!(host.host_cpu, None);
+
+    let beating = TestNode::build(|_, _| {}, true);
+    let mut stream = opened(&beating).await;
+    beating.engine().record_cpu(reading(350_000));
+    while stream.consumer.state().host().unwrap().host_cpu.is_none() {
+        stream.state().await;
+    }
+    let told = stream.consumer.state().host().unwrap().host_cpu.unwrap();
+    // 22.4 of 64, rounded down.
+    assert_eq!((told.busy_64ths, told.threads_per_core), (22, 2));
+    assert!(told.is_past_limit());
+}

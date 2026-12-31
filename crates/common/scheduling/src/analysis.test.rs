@@ -456,6 +456,79 @@ fn the_fill_rank_fills_every_node_to_the_low_level_first() {
     assert!(rank(100) < no_room_rank(0));
 }
 
+/// A host whose core runs two threads, `busy` sixty-fourths of them busy.
+fn shared_cpu(busy_64ths: u32) -> HostCpu {
+    HostCpu {
+        busy_64ths,
+        threads_per_core: 2,
+    }
+}
+
+#[test]
+fn a_node_past_the_cpu_limit_ranks_after_one_under_it() {
+    let demand = Demand::new();
+    let with = |id: &str, cpu: HostCpu| {
+        let mut node = snapshot(id);
+        node.host_cpu = Some(cpu);
+        node
+    };
+    // Equal in all else; and the busy one is the emptier by what it sold.
+    let calm = with("n1", shared_cpu(21));
+    let mut half = with("n2", shared_cpu(21));
+    half.free = vector(&[("vcpu", 100_000), ("memory", 500), ("sandbox", 100)]);
+    let busy = with("n3", shared_cpu(22));
+    assert!(score(&calm, &demand) < score(&busy, &demand));
+    assert!(score(&half, &demand) < score(&busy, &demand));
+    // Of two past it the less busy one is first, and one that sold nearly all stands among them.
+    let busier = with("n4", shared_cpu(50));
+    assert!(score(&busy, &demand) < score(&busier, &demand));
+    let mut sold = with("n5", shared_cpu(3));
+    sold.free = vector(&[("vcpu", 100_000), ("memory", 130), ("sandbox", 100)]);
+    assert!(score(&busy, &demand) < score(&sold, &demand));
+    // It ranks and never excludes: a node with no room now is behind it.
+    let mut none = with("n6", shared_cpu(0));
+    none.free = vector(&[("vcpu", 100_000), ("memory", 50), ("sandbox", 100)]);
+    assert!(score(&busier, &demand) < score(&none, &demand));
+    // What a busy node holds draws no more creates to it.
+    let image: ArtifactId = "art1-aaaaaaaa-0190f5a87c3e7d4a9b2c1234567890ab"
+        .parse()
+        .unwrap();
+    let mut near = Demand::new();
+    near.constraints.memory_image = Some(image);
+    let mut holder = busy;
+    Arc::make_mut(&mut holder.images).insert(image, true);
+    assert!(score(&calm, &near) < score(&holder, &near));
+    holder.host_cpu = Some(shared_cpu(21));
+    assert!(score(&holder, &near) < score(&calm, &near));
+}
+
+#[test]
+fn a_host_of_whole_cores_reaches_its_cpu_limit_later() {
+    let whole = |busy_64ths| HostCpu {
+        busy_64ths,
+        threads_per_core: 1,
+    };
+    assert!(!shared_cpu(21).is_past_limit() && shared_cpu(22).is_past_limit());
+    assert!(!whole(42).is_past_limit() && whole(43).is_past_limit());
+    // A share past the whole is the whole.
+    assert_eq!(cpu_full_rank(&whole(64)), cpu_full_rank(&whole(900)));
+    assert!(cpu_full_rank(&whole(900)) < no_room_rank(0));
+}
+
+#[test]
+fn under_the_cpu_limit_and_with_no_word_of_it_the_rank_is_as_without_it() {
+    let demand = Demand::new();
+    for free in [1_000, 700, 400, 130, 50] {
+        let mut node = snapshot("n1");
+        node.free = vector(&[("vcpu", 100_000), ("memory", free), ("sandbox", 100)]);
+        let without = score(&node, &demand);
+        for busy in [0, 10, 21] {
+            node.host_cpu = Some(shared_cpu(busy));
+            assert_eq!(score(&node, &demand), without, "{free} {busy}");
+        }
+    }
+}
+
 #[test]
 fn nodes_within_one_bucket_of_use_tie() {
     let settings = PlacementSettings::default();

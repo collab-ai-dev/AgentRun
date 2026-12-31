@@ -165,7 +165,7 @@ impl Simulation {
             return;
         };
         let now = self.clock.now();
-        let before = self.nodes[n].capacity_revision();
+        let before = self.nodes[n].moves();
         let Some(call) = self.calls.get(&id) else {
             return;
         };
@@ -217,7 +217,7 @@ impl Simulation {
         if let Some(reply) = reply {
             self.send_reply(n, id, reply);
         }
-        if self.nodes[n].capacity_revision() != before {
+        if self.nodes[n].moves() != before {
             self.report_soon(n);
         }
     }
@@ -671,11 +671,11 @@ impl Simulation {
         if self.nodes[n].incarnation != incarnation || !self.nodes[n].runs() {
             return;
         }
-        let before = self.nodes[n].capacity_revision();
+        let before = self.nodes[n].moves();
         let now = self.clock.now();
         let outs = self.nodes[n].timer(timer, now);
         self.node_outs(n, outs);
-        if self.nodes[n].capacity_revision() != before {
+        if self.nodes[n].moves() != before {
             self.report_soon(n);
         }
     }
@@ -689,7 +689,7 @@ impl Simulation {
             return;
         }
         let now = self.clock.now();
-        let before = self.nodes[n].capacity_revision();
+        let before = self.nodes[n].moves();
         let outs = match msg {
             ChannelMsg::Ticket(ticket) => self.nodes[n].enqueue_ticket(*ticket, now),
             ChannelMsg::CancelTicket(operation, ticket) => {
@@ -700,7 +700,7 @@ impl Simulation {
             }
         };
         self.node_outs(n, outs);
-        if self.nodes[n].capacity_revision() != before {
+        if self.nodes[n].moves() != before {
             self.report_soon(n);
         }
         self.report_soon(n);

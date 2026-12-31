@@ -227,6 +227,7 @@ message HostState {
   bool traffic_degraded = 3;
   bool draining = 4;
   DrainProgress drain_progress = 5;
+  optional HostCpu host_cpu = 6;
 }
 
 enum Pressure {
@@ -247,6 +248,12 @@ enum DrainProgress {
 message HostMemory {
   uint64 total_mib = 1;
   uint64 used_mib = 2; // in steps of total_mib / 64
+}
+
+message HostCpu {
+  uint32 cpus = 1;             // the logical CPUs that are on
+  uint32 busy_64ths = 2;       // the share of them that ran something, over the last 10 s, rounded down
+  uint32 threads_per_core = 3;
 }
 
 message SandboxCounts {

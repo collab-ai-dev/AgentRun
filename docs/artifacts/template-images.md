@@ -65,6 +65,19 @@ entries, the image configuration, which `/etc/hosts` the template holds (`hosts`
 An operator gives a standalone node its first template by hand: `agentrun-oci-template` over an OCI layout, `agentrun-remote-image encode-overlay` into the directory the node's configuration names as its origin, and `PUT /v1/templates/{name}` on the node's own API
 naming the manifest. The node builds nothing on its own.
 
+### What an image does at rest
+
+Every sandbox of a template runs what its image runs, all the time. A program that wakes on a timer costs
+little in one guest and a host in a thousand of them: a helper that asks for something every 100 ms can
+take 10 thousandths of a CPU and more, and 1,000 idle sandboxes of its image keep 10 CPUs busy. Evidence
+(sandbox-lab): 1,250 restored desktop sandboxes at rest kept 28 of 240 CPUs busy, 17.2 of the 19 thousandths that
+each took by two clipboard helpers that asked the display server every 100 ms; the same helper at an interval of
+1,000 ms brought a whole sandbox from 25.6 to 2.5 thousandths. The guest agent took 0.05 to 0.10 of them.
+
+So let a service wait for an event where it can, and give a poll that has to stay an interval of a second or
+more. A startup build logs what its guest used at rest ("what a startup guest still does at rest"): above
+some 5 thousandths of a CPU, look in the guest for the program that wakes.
+
 ### Image builder recipes
 
 | Image | Command | Result |

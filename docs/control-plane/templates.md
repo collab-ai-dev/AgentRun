@@ -187,7 +187,9 @@ as the SDK does, with the daemon's default user, within 10 s. One that does not 
 know, a directory that does not exist; [contracts/e2b-facade.md](../contracts/e2b-facade.md#what-the-daemon-needs-from-an-image)). What the command
 read stays in the page cache the checkpoint keeps, so the first command of each sandbox finds the shell, its libraries and its profile in memory.
 Then the agent runs the read-only commands of `template.startup_settle` (`ls -al /` by default, each within 5,000 ms), then
-the node waits a fixed 3,000 ms. A settle command that the guest refuses, that fails or that runs past its time is logged and the
+the node waits a fixed 3,000 ms, and logs what the guest's VMM used of the CPUs over the last second of it, in thousandths of a CPU: what a
+guest does at rest, every sandbox of the version does for as long as it lives
+([artifacts/template-images.md](../artifacts/template-images.md#what-an-image-does-at-rest)). A settle command that the guest refuses, that fails or that runs past its time is logged and the
 build goes on (a sentry guest whose tenant has no root refuses these commands, which run as root); a command whose end the node did
 not see fails the build, because the checkpoint could hold it running. Measured (M-60): a restored agent's wait 4.2-7.4 ms to
 3.7-4.0 ms with the wait, and a first command after a restore 45.8-53.5 ms to 32.6-37.7 ms with the commands.
@@ -200,7 +202,8 @@ trim read.
 plan names no step (the default), it carries `stop_reclaim` alone. Each step, the stop included, has
 `template.startup_reclaim.step_budget_ms` (5,000). A step or a stop that does not answer `ran` fails the build; a stop that
 answers `unsupported` (a guest that runs no reclaim) does not. Where the plan names steps, the backend then sheds the guest's free
-pages ([node/memory/README.md](../node/memory/README.md#guest-reclaim)).
+pages ([node/memory/README.md](../node/memory/README.md#guest-reclaim)); one that gives back fewer than asked leaves a larger
+checkpoint. `agentrun_startup_builds_short_total{short}` counts both: `no_reclaim` and `pages_kept`.
 
    6. **Capture.** The node checkpoints the sandbox into the staged artifact as a fork source with no children, whose memory is
 the template's base: an Image the VMM writes directly ([node/memory/README.md](../node/memory/README.md#memory-forms-of-a-checkpoint)).

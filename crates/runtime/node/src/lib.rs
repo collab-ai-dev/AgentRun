@@ -36,6 +36,7 @@ mod envd;
 mod error;
 pub mod flat;
 mod guest_settings;
+mod host_cpu;
 mod hot;
 mod hydrated;
 mod kp;
@@ -115,6 +116,7 @@ pub use envd::{
 };
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use guest_settings::GuestSettings;
+pub use host_cpu::{CpuAverage, CpuTicks, HostCpu, parse_cpu_ticks, read_host_cpu};
 pub use kp::{Crash, Point};
 pub use metrics::{
     BackingEnd, CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed,

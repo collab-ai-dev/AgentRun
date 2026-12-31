@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use agentrun_domain::Size;
+use agentrun_error::Disposition;
 use agentrun_node_store::{NodeState, SandboxRole};
 
 use crate::entry::StartOptions;
+use crate::metrics::StartupShort;
+use crate::subsystems::TemplateHooks;
 use crate::testing::{FakeFault, FakeNode, TEMPLATE, sandbox};
 use crate::{EngineError, StartSource};
 
@@ -154,6 +157,28 @@ fn the_trim_and_the_shed_are_requests_the_agent_wire_takes() {
     );
     assert_eq!(shed.step_budget_ms, 60_000, "the wire's ceiling");
     checked(shed);
+}
+
+#[test]
+fn a_build_whose_guest_does_less_than_asked_is_counted_and_kept() {
+    use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.startup_build.reclaim_steps = vec![ReclaimStep::DropCaches];
+    });
+    let counted = |short| crate::METRICS.startup_builds_short_total.get(short);
+    let before = [StartupShort::NoReclaim, StartupShort::PagesKept].map(counted);
+    (node.guest.script.lock())
+        .reclaim_answers
+        .insert(ReclaimStep::StopReclaim, ReclaimResult::Unsupported);
+    node.host
+        .inject(FakeFault::ShedFails(Disposition::NotApplied));
+    let engine = node.engine();
+    let built = engine
+        .build_startup(TEMPLATE, Size::new(1, 512).unwrap())
+        .unwrap();
+    assert!(engine.holds_artifact(&built.artifact_id));
+    assert!(counted(StartupShort::NoReclaim) > before[0]);
+    assert!(counted(StartupShort::PagesKept) > before[1]);
 }
 
 fn role_of(node: &FakeNode, id: agentrun_identity::SandboxId) -> Option<Option<SandboxRole>> {

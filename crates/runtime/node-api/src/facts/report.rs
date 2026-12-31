@@ -274,6 +274,10 @@ pub(crate) struct Vitals {
     /// The disk the node may still write, in steps of [`DISK_STEP`]; none where its disks are not
     /// measured.
     pub(crate) disk: Option<facts::DiskState>,
+    /// How busy the host's CPUs are. It is read with the rest at the beat and kept between, so that
+    /// a share that moves all the time makes no report of its own; and it is no part of the room,
+    /// whose revision a scheduler forgets its refusals by.
+    pub(crate) cpu: Option<facts::HostCpu>,
 }
 
 impl Vitals {
@@ -302,6 +306,7 @@ impl Vitals {
             mounts,
             range_provider,
             disk: None,
+            cpu: None,
         }
     }
 
@@ -342,6 +347,11 @@ impl Vitals {
                 free_sandbox_bytes: stated(free.sandbox_bytes),
                 free_artifact_bytes: stated(free.artifact_bytes),
             }),
+            cpu: engine.host_cpu().map(|cpu| facts::HostCpu {
+                cpus: cpu.cpus,
+                busy_64ths: u32::try_from(u64::from(cpu.busy_ppm) * 64 / 1_000_000).unwrap_or(64),
+                threads_per_core: cpu.threads_per_core,
+            }),
             ..Vitals::of(holdings, held_images(engine)?, mounts, range_provider)
         })
     }
@@ -354,7 +364,7 @@ pub(crate) struct StateSnapshot {
     pub(crate) totals: facts::StateTotals,
     /// What each tenant holds.
     pub(crate) tenants: Arc<Tenants>,
-    /// The host's pressure and memory, the drain and the traffic.
+    /// The host's pressure, memory and CPUs, the drain and the traffic.
     pub(crate) host: facts::HostState,
     /// The sandboxes by what they do.
     pub(crate) counts: facts::SandboxCounts,
@@ -434,6 +444,7 @@ impl StateSnapshot {
                 traffic_degraded: host.traffic_degraded,
                 draining: host.draining,
                 drain_progress: progress as i32,
+                host_cpu: vitals.cpu,
             },
             counts: facts::SandboxCounts {
                 running: room.rows.running as u64,

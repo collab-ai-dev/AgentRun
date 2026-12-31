@@ -191,7 +191,11 @@ struct Ledger {
     /// The room of the node's sandboxes.
     committed: ResourceVector,
     draining: bool,
+    /// The capacity revision: it rises where the room held changes and where promised room comes
+    /// back, as the node's own does.
     revision: u64,
+    /// Every change of what the node reports.
+    moves: u64,
     /// The room promised to the offer of each operation.
     offered: BTreeMap<OperationId, ResourceVector>,
     /// The idle sandbox the offer of each operation holds in place of room.
@@ -202,6 +206,12 @@ struct Ledger {
 }
 
 impl Ledger {
+    /// The room moved so that a create refused before could succeed.
+    fn rose(&mut self) {
+        self.revision += 1;
+        self.moves += 1;
+    }
+
     fn promised(&self) -> ResourceVector {
         sum(self.offered.values())
     }
@@ -300,14 +310,14 @@ impl PlacementRoom for Room {
             return Err((RejectionCode::CapacityUnavailable, 0));
         }
         ledger.offered.insert(operation, room);
-        ledger.revision += 1;
+        ledger.moves += 1;
         Ok(())
     }
 
     fn release_offer(&self, operation: &OperationId) {
         let mut ledger = self.0.lock();
         if ledger.offered.remove(operation).is_some() {
-            ledger.revision += 1;
+            ledger.rose();
         }
     }
 
@@ -318,7 +328,7 @@ impl PlacementRoom for Room {
         _: u64,
     ) -> Result<ResourceVector, Self::Refusal> {
         let mut ledger = self.0.lock();
-        ledger.revision += 1;
+        ledger.rose();
         ledger
             .offered
             .remove(&operation)
@@ -334,14 +344,14 @@ impl PlacementRoom for Room {
             .map(|(_, _, _, sandbox)| *sandbox)
             .find(|sandbox| !ledger.held.values().any(|held| held == sandbox))?;
         ledger.held.insert(operation, sandbox);
-        ledger.revision += 1;
+        ledger.moves += 1;
         Some(sandbox)
     }
 
     fn release_stock(&self, operation: &OperationId) {
         let mut ledger = self.0.lock();
         if ledger.held.remove(operation).is_some() {
-            ledger.revision += 1;
+            ledger.moves += 1;
         }
     }
 
@@ -626,6 +636,7 @@ impl SimNode {
             committed: ResourceVector::new(),
             draining: false,
             revision: 1,
+            moves: 0,
             offered: BTreeMap::new(),
             held: BTreeMap::new(),
             idle: BTreeSet::new(),
@@ -691,6 +702,11 @@ impl SimNode {
     /// The capacity revision now.
     pub fn capacity_revision(&self) -> u64 {
         self.room.0.lock().revision
+    }
+
+    /// Counts every change of what it reports.
+    pub fn moves(&self) -> u64 {
+        self.room.0.lock().moves
     }
 
     /// Whether it drains.
@@ -794,7 +810,7 @@ impl SimNode {
         let mut ledger = self.room.0.lock();
         ledger.committed = committed;
         ledger.idle = idle;
-        ledger.revision += 1;
+        ledger.rose();
     }
 
     /// The instant of `now` in the actor's calls.

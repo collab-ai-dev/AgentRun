@@ -20,7 +20,7 @@ fn demand(vcpus: u32, memory_mib: u64) -> SandboxDemand {
 }
 
 #[test]
-fn the_worked_example_charges_2872_mib_and_limits_the_leaf_to_2264() {
+fn the_worked_example_charges_2872_mib() {
     let policy = default_policy();
     assert_eq!(policy.overhead().memory_mib(2, 2_048).unwrap(), 103);
     assert_eq!(policy.overhead().vmm_resident_mib(2, 2_048).unwrap(), 88);
@@ -30,7 +30,6 @@ fn the_worked_example_charges_2872_mib_and_limits_the_leaf_to_2264() {
     assert_eq!(charge.sandboxes(), 1);
     assert_eq!(charge.disk_mib(), 4_096);
     assert_eq!(charge.network_slots(), 1);
-    assert_eq!(policy.vmm_memory_max_mib(2, 2_048, 128).unwrap(), 2_264);
 }
 
 #[test]

@@ -279,6 +279,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) pressure: Mutex<HostPressure>,
     /// The size of the host's memory, in bytes.
     pub(crate) host_memory_bytes: std::sync::atomic::AtomicU64,
+    /// How busy the host's CPUs are, as the sampler read them last.
+    pub(crate) host_cpu: Mutex<Option<crate::host_cpu::HostCpu>>,
     /// The host memory reserved for each placed create the node accepted and did not start yet.
     pub(crate) accepted_memory: Mutex<AHashMap<OperationId, MemoryReservation>>,
     /// Told of everything the node reports that moves.
@@ -316,10 +318,10 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) unreserved: Mutex<AHashSet<SandboxId>>,
     /// The memory encodes running, one for each artifact.
     pub(crate) encodes: crate::entry::encode::EncodeFlights,
-    pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
-    /// The VMMs a running inventory ended: it owes no one an account of them.
     /// The chains of the memory bases that checkpoints were published over lately.
     pub(crate) memory_bases: crate::entry::memory_bases::MemoryBases,
+    pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
+    /// The VMMs a running inventory ended: it owes no one an account of them.
     pub(crate) ended_vmms: Mutex<AHashSet<BackendId>>,
     /// The admissions that are retired and whose record the next commit of their row writes.
     pub(crate) cut_admissions: Mutex<AHashMap<SandboxId, crate::entry::admit::CutAdmission>>,
@@ -607,6 +609,7 @@ impl<D: Driver + 'static> Engine<D> {
             host_memory,
             pressure: Mutex::new(pressure),
             host_memory_bytes: std::sync::atomic::AtomicU64::new(memory.total_bytes),
+            host_cpu: Mutex::new(None),
             accepted_memory: Mutex::new(AHashMap::new()),
             revision_floor,
             disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
@@ -630,10 +633,10 @@ impl<D: Driver + 'static> Engine<D> {
             orphans_swept: Mutex::new(Instant::now()),
             unreserved: Mutex::new(AHashSet::new()),
             encodes: crate::entry::encode::EncodeFlights::default(),
+            memory_bases: crate::entry::memory_bases::MemoryBases::default(),
             unaccounted: Mutex::new(AHashSet::new()),
             ended_vmms: Mutex::new(AHashSet::new()),
             cut_admissions: Mutex::new(AHashMap::new()),
-            memory_bases: crate::entry::memory_bases::MemoryBases::default(),
             progress,
             recovery_stopped: AtomicBool::new(false),
             swept: Mutex::new(None),
@@ -966,6 +969,11 @@ impl<D: Driver + 'static> Engine<D> {
         let memory = &self.core.host_memory;
         (METRICS.host_memory_available_bytes).set(bytes(memory.available_bytes()));
         (METRICS.host_memory_reserved_bytes).set(bytes(memory.reserved_bytes()));
+        if let Some(cpu) = self.host_cpu() {
+            let busy = u64::from(cpu.busy_ppm) * u64::from(cpu.cpus) / 1_000;
+            METRICS.host_cpus.set(i64::from(cpu.cpus));
+            METRICS.host_cpus_busy.set(bytes(busy));
+        }
         self.note_warm_stock();
     }
 
@@ -1042,6 +1050,17 @@ impl<D: Driver + 'static> Engine<D> {
         if moved {
             core.moves.note();
         }
+    }
+
+    /// Records how busy the host's CPUs are. The node states it at its next beat; nothing is
+    /// admitted or refused by it.
+    pub fn record_cpu(&self, reading: crate::host_cpu::HostCpu) {
+        *self.core.host_cpu.lock() = Some(reading);
+    }
+
+    /// How busy the host's CPUs are; none before the sampler's second reading.
+    pub fn host_cpu(&self) -> Option<crate::host_cpu::HostCpu> {
+        *self.core.host_cpu.lock()
     }
 
     /// The pressure level the node reports.
@@ -2070,28 +2089,6 @@ impl<D: Driver + 'static> Core<D> {
         Some(crate::flat::RemotePart { chain, first, last })
     }
 
-    /// Takes the lease of the image a restore's plan chose, before the start's admission. An
-    /// image gone since the plan fails the start, retryable, and the start tries no other source.
-    pub(crate) fn lease_flat(
-        &self,
-        offer: &crate::flat::Offer,
-    ) -> Result<(crate::flat::FlatLease, crate::flat::MappedImage)> {
-        let leased = self
-            .flat
-            .lease(offer.id)
-            .and_then(|lease| match &mapped.part {
-                Some(part) => self.parts.lease(part).map(|part| lease.with_part(part)),
-                None => Some(lease),
-            });
-        match leased {
-            Some(lease) => Ok((lease, mapped)),
-            None => {
-                METRICS.flat_memory_misses_total.inc();
-                Err(EngineError::ArtifactUnavailable {
-                    what: format!(
-                        "the flat memory image {} the restore chose, or its filled part, is gone",
-                        offer.id
-                    ),
     /// The filled part `part` where a run in the data directory of `beside` can link it: itself, or
     /// where it lies on another filesystem the one copy of it that data directory keeps. A copy
     /// that finds no room is refused, retryable: the start finds its part on another node, or here
@@ -2123,17 +2120,39 @@ impl<D: Driver + 'static> Core<D> {
         })
     }
 
-                    location: snafu::location!(),
-                })
+    /// Takes the lease of the image a restore's plan chose, before the start's admission. An
+    /// image gone since the plan fails the start, retryable, and the start tries no other source.
     /// A filled part on another filesystem than the image is copied beside the image first.
-            }
-        }
-    }
-
+    pub(crate) fn lease_flat(
+        &self,
+        offer: &crate::flat::Offer,
+    ) -> Result<(crate::flat::FlatLease, crate::flat::MappedImage)> {
         let mut mapped = crate::flat::MappedImage::of(offer);
         if let Some(part) = &mut mapped.part {
             *part = self.part_beside(part, &offer.image)?;
         }
+        let leased = self
+            .flat
+            .lease(offer.id)
+            .and_then(|lease| match &mapped.part {
+                Some(part) => self.parts.lease(part).map(|part| lease.with_part(part)),
+                None => Some(lease),
+            });
+        match leased {
+            Some(lease) => Ok((lease, mapped)),
+            None => {
+                METRICS.flat_memory_misses_total.inc();
+                Err(EngineError::ArtifactUnavailable {
+                    what: format!(
+                        "the flat memory image {} the restore chose, or its filled part, is gone",
+                        offer.id
+                    ),
+                    location: snafu::location!(),
+                })
+            }
+        }
+    }
+
     /// Holds the launch release of a VMM a capture ends until the guard drops, after the seal
     /// retained what the VMM wrote: the layout the seal reads stays while the VMM exits.
     pub(crate) fn hold_release(&self, backend_id: BackendId) -> ReleaseHold<'_, D> {

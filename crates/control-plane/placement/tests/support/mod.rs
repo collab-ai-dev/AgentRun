@@ -373,6 +373,7 @@ pub fn full_report(committed: u64) -> facts::StateReport {
         host: Some(facts::HostState {
             pressure: facts::Pressure::Normal as i32,
             host_memory: None,
+            host_cpu: None,
             traffic_degraded: false,
             draining: false,
             drain_progress: facts::DrainProgress::Open as i32,

@@ -591,22 +591,6 @@ impl ChargePolicy {
             u64::from(demand.native_network),
         ))
     }
-
-    /// The memory limit the kernel holds a VMM to, in MiB: the guest's memory, the VMM's
-    /// resident overhead and the page cache allowance, which the ledger does not charge.
-    pub fn vmm_memory_max_mib(
-        &self,
-        vcpus: u32,
-        guest_mib: u64,
-        page_cache_mib: u64,
-    ) -> Result<u64> {
-        guest_mib
-            .checked_add(self.overhead.vmm_resident_mib(vcpus, guest_mib)?)
-            .and_then(|sum| sum.checked_add(page_cache_mib))
-            .context(OverflowSnafu {
-                what: "VMM memory limit",
-            })
-    }
 }
 
 #[cfg(test)]

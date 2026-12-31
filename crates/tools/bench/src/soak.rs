@@ -240,11 +240,12 @@ pub fn rule_of(series: &str) -> Rule {
 }
 
 /// The gauges of a scrape that count something. A counter only rises and a histogram holds two,
-/// and a gauge in seconds, or of a version or a name, is no size. Nor is the gauge of one sandbox:
-/// it ends with it, and a series for each would make the report grow with every life. What the
-/// largest sandbox holds is one of those, whichever it is; what all hold together is a size.
+/// and a gauge in seconds, of a version or a name, or of how busy the host's CPUs are, is no size.
+/// Nor is the gauge of one sandbox: it ends with it, and a series for each would make the report
+/// grow with every life. What the largest sandbox holds is one of those, whichever it is; what all
+/// hold together is a size.
 pub fn counts_of(scrape: &Scrape) -> impl Iterator<Item = (String, f64)> {
-    const NO_SIZE: [&str; 13] = [
+    const NO_SIZE: [&str; 14] = [
         "_total",
         "_bucket",
         "_sum",
@@ -257,6 +258,7 @@ pub fn counts_of(scrape: &Scrape) -> impl Iterator<Item = (String, f64)> {
         "_fence",
         "_version",
         "_ratio",
+        "_cpus_busy",
         "_bytes_largest",
     ];
     let counts = |series: &str| {

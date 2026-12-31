@@ -9,6 +9,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Instant;
 
 use agentrun_identity::{BackendId, OperationId, SandboxId, TenantId};
 use agentrun_launch::{
@@ -49,10 +50,11 @@ pub struct HostStanding {
     pub traffic_degraded: bool,
 }
 
-/// The room of the node at one capacity revision, read under one hold of the ledger.
+/// The room of the node at one capacity revision, read under one hold of the ledger. Room that is
+/// set aside keeps the revision, so two standings of one revision may offer different rooms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomStanding {
-    /// The capacity revision: two standings of one revision are equal.
+    /// The capacity revision: a create refused at it for want of room finds none before it rises.
     pub revision: u64,
     /// The ledger's totals.
     pub view: LedgerView,
@@ -97,12 +99,13 @@ impl RowTally {
 }
 
 /// The engine's book: the capacity ledger, the charge function, the steps' intents, and the
-/// capacity revision, which rises with every change of the room held or offered.
+/// capacity revision, which rises with every change of the room held and where offered room is
+/// given back.
 #[derive(Debug)]
 pub struct EngineBook {
     ledger: CapacityLedger,
     revision: u64,
-    /// The room held and the room offered at the revision.
+    /// The room held and the room offered when they were last looked at.
     settled: (Option<Charge>, Charge),
     host: HostStanding,
     moves: Moves,
@@ -111,6 +114,8 @@ pub struct EngineBook {
     placed: AHashMap<OperationId, SandboxId>,
     policy: ChargePolicy,
     intents: AHashMap<SandboxId, Intent>,
+    /// The VMMs that keep a charge until they exited, and since when.
+    exiting_since: AHashMap<BackendId, Instant>,
     exited: AHashSet<BackendId>,
     exited_order: VecDeque<BackendId>,
     unannounced: u64,
@@ -163,6 +168,7 @@ impl EngineBook {
             intents: AHashMap::new(),
             exited: AHashSet::new(),
             exited_order: VecDeque::new(),
+            exiting_since: AHashMap::new(),
             unannounced: 0,
         }
     }
@@ -221,22 +227,30 @@ impl EngineBook {
         self.moves = moves;
     }
 
-    /// The capacity revision: no standing read before the last change of the room carries it,
-    /// and every one read from now on carries it or a higher one.
+    /// The capacity revision: no standing read before the last change of the room held carries
+    /// it, and every one read from now on carries it or a higher one.
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Raises the capacity revision where the room held or offered changed since it last rose.
-    /// Room that only moved between two kinds a tenant holds is no change.
+    /// Raises the capacity revision where the room held changed or offered room was given back,
+    /// and tells of every change. Room that only moved between two kinds a tenant holds is no
+    /// change.
+    ///
+    /// Room set aside for an offer is told and raises nothing: a scheduler that was refused asks
+    /// again when the revision rises, and an offer that takes room gives it no reason to.
     pub(crate) fn settle(&mut self) {
         let view = self.ledger.view();
         let now = (view.held(), view.offered);
-        if now != self.settled {
-            self.settled = now;
-            self.revision = self.revision.saturating_add(1);
-            self.moves.note();
+        if now == self.settled {
+            return;
         }
+        let given_back = !self.settled.1.fits_within(&now.1);
+        if now.0 != self.settled.0 || given_back {
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.settled = now;
+        self.moves.note();
     }
 
     /// The room now, under the revision it is stated with, beside `host`: a standing of the
@@ -454,6 +468,9 @@ impl EngineBook {
     /// VMM is remembered, so a later commit that names it keeps nothing.
     pub fn release_exited(&mut self, vmm: BackendId) -> Option<Charge> {
         let released = self.ledger.release_exited(&vmm);
+        if let Some(since) = self.exiting_since.remove(&vmm) {
+            (crate::METRICS.exit_release_seconds).observe_duration(since.elapsed());
+        }
         if released.is_none() && self.exited.insert(vmm) {
             self.exited_order.push_back(vmm);
             while self.exited_order.len() > EXITED_MEMORY {
@@ -475,6 +492,7 @@ impl EngineBook {
         record: &SandboxRecord,
     ) -> Option<Intent> {
         let full = self.charge_in(record, ChargeClass::Full);
+        self.exiting_since.remove(&vmm);
         let admission = self.ledger.readmit_exiting(&vmm, sandbox, full);
         if admission.is_none() {
             self.ledger.release_exited(&vmm);
@@ -566,6 +584,9 @@ impl EngineBook {
         if let Err(error) = result {
             self.unannounced += 1;
             tracing::error!(%sandbox, %error, "the ledger refused a committed change");
+        }
+        if let Some(vmm) = exiting.filter(|vmm| self.ledger.exiting(vmm).is_some()) {
+            self.exiting_since.entry(vmm).or_insert_with(Instant::now);
         }
     }
 

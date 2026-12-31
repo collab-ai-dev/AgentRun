@@ -495,7 +495,11 @@ impl<D: Driver + 'static> Engine<D> {
                 );
             }
             let mut last = None;
+            let mut cpus = crate::host_cpu::CpuAverage::default();
             while !stopper.wait(MEMORY_SAMPLE_PERIOD) {
+                if let Some(reading) = crate::host_cpu::read_host_cpu(&mut cpus) {
+                    engine.record_cpu(reading);
+                }
                 if let Some(reading) = read_host_memory(last.as_ref()) {
                     engine.record_memory(&reading);
                     last = Some(reading);

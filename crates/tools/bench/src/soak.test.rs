@@ -158,7 +158,7 @@ fn only_what_counts_something_is_a_size() {
     let scrape = crate::levels::metrics::parse(
         "agentrun_sandboxes{state=\"running\"} 3\nagentrun_creates_total 900\n\
          agentrun_wait_seconds_bucket{le=\"1\"} 4\nagentrun_wait_seconds_count 4\n\
-         agentrun_oldest_seconds 12\nagentrun_store_epoch 7\n\
+         agentrun_oldest_seconds 12\nagentrun_store_epoch 7\nagentrun_host_cpus_busy 2705\n\
          agentrun_sandbox_host_bytes_largest 8192\n\
          agentrun_sandbox_memory_bytes{sandbox_id=\"a\",tenant_id=\"b\"} 9\n",
     );

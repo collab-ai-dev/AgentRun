@@ -173,6 +173,16 @@ pub enum CheckOutcome {
     Missed,
 }
 
+/// What the guest of a startup build did not do, though its checkpoint is right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "short")]
+pub enum StartupShort {
+    /// It runs no reclaim: no sandbox of the checkpoint gives back a file page it no longer reads.
+    NoReclaim,
+    /// It gave back fewer free pages than it was asked for: the checkpoint is larger.
+    PagesKept,
+}
+
 /// Where a pushed startup checkpoint of the node's class stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "state")]
@@ -250,6 +260,8 @@ pub enum Holder {
     Checkpoint,
     /// A decoded image.
     Image,
+    /// The chain of a memory base that a checkpoint was published over lately.
+    MemoryBase,
     /// A sandbox or a checkpoint whose guest mounts a toolkit, or a start that is about to.
     Toolkit,
     /// An import in custody.
@@ -260,8 +272,6 @@ pub enum Holder {
     /// the whole closure of a start.
     Read,
     /// A version of a disk that is at the origin, or on its way there.
-    /// The chain of a memory base that a checkpoint was published over lately.
-    MemoryBase,
     DiskVersion,
     /// A file of the node's own stores.
     File,
@@ -555,6 +565,10 @@ pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
 ];
 
+/// 10 edges from 5 ms, the exit of a small VMM, to 10 s.
+pub const EXIT_RELEASE_EDGES: [f64; 10] =
+    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
+
 /// 7 edges from a hundredth of what was held to all of it, in thousandths.
 pub const WRITTEN_PERMILLE_EDGES: [f64; 7] = [10.0, 50.0, 100.0, 250.0, 500.0, 750.0, 1_000.0];
 
@@ -815,6 +829,8 @@ pub struct EngineMetrics {
     /// The size of each state report before it is deflated.
     #[metric(buckets = REPORT_BYTES_EDGES)]
     pub stream_report_bytes: Histogram<9, ReportKind, { ReportKind::CARDINALITY }>,
+    /// Startup builds whose guest did less than it was asked for, by what it did not do.
+    pub startup_builds_short_total: Counter<StartupShort, { StartupShort::CARDINALITY }>,
     /// Creates the node refused, by code: placed ones, and those of its own routes.
     pub create_refusals_total: Counter<CreateRefusal, { CreateRefusal::CARDINALITY }>,
     /// The restore gate's bound.
@@ -890,6 +906,10 @@ pub struct EngineMetrics {
     /// What each of them wrote of the memory it held, in thousandths.
     #[metric(buckets = WRITTEN_PERMILLE_EDGES)]
     pub pause_memory_written_permille: Histogram<7>,
+    /// How long the room of a run that ended or was paused stayed with its VMM: from the commit of
+    /// the end to the VMM's exit. A create that takes the place of another waits that long.
+    #[metric(buckets = EXIT_RELEASE_EDGES)]
+    pub exit_release_seconds: Histogram<10>,
     /// Pauses refused with their guests running, since a disk had no room for what they may write.
     pub pauses_without_room_total: Counter,
     /// Own pauses that failed and wait for a retry.
@@ -939,6 +959,10 @@ pub struct EngineMetrics {
     pub host_memory_available_bytes: Gauge,
     /// The host memory that starts reserve until their guests have touched it.
     pub host_memory_reserved_bytes: Gauge,
+    /// The logical CPUs of the host that are on.
+    pub host_cpus: Gauge,
+    /// How many of them ran something over the last 10 s, in thousandths of a CPU.
+    pub host_cpus_busy: Gauge,
     /// The CPU time of every VMM of the node together, those that ended included.
     #[metric(scale = 1_000_000)]
     pub vmm_cpu_seconds_total: Counter,
@@ -1034,6 +1058,9 @@ pub struct EngineMetrics {
     pub flat_memory_misses_total: Counter,
     /// Builds of flat memory images that failed, a cancelled decode included.
     pub flat_memory_build_failures_total: Counter,
+    /// Filled memory parts copied to the data directory of a run on another filesystem: one for
+    /// each part and data directory.
+    pub memory_part_copies_total: Counter,
     /// Maintenance jobs the maintenance ledger refused: no room, or a foreground job waiting.
     pub maintenance_ledger_refused_total: Counter,
     /// Hydration fills running.
@@ -1060,9 +1087,6 @@ pub struct EngineMetrics {
     /// The bytes the hot entries hold, each chunk once.
     pub hot_held_bytes: Gauge,
     /// The bytes of the hot entries' records that their caps left out: a start waits for these.
-    /// Filled memory parts copied to the data directory of a run on another filesystem: one for
-    /// each part and data directory.
-    pub memory_part_copies_total: Counter,
     pub hot_cut_bytes: Gauge,
     /// The bytes of the hot entries let go: not derived, idle, or beyond the budget.
     pub hot_let_go_bytes_total: Counter,

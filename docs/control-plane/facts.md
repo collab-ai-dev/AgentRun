@@ -40,13 +40,15 @@ dial at most 64 nodes at a time, and a replica that starts above 256 nodes sprea
 ## State reports
 
 One publisher builds the node's state for every stream: at every beat (`node.heartbeat_interval_secs`, 5), and when what placement goes by moves (the room held or
-offered, a tenant's part of it, the drain, the pressure, the queue, the warm stock), from memory and at most every 5 ms. What the node holds and its free disk (stated in steps of 64 MiB) are read at the beat, beside
+offered, a tenant's part of it, the drain, the pressure, the queue, the warm stock), from memory and at most every 5 ms. What the node holds, its free disk (stated in steps of 64 MiB) and the busy share of its CPUs are read at the beat, beside
 the publisher, so a slow read delays no report. Each stream sends the state it finds when it reads it, encoded against its own last report, so a burst between two reads
-is one report. **The capacity revision** rises with each change of the held or offered room and never states two rooms: it counts from the milliseconds since
-2026-01-01 times 2^20, above a floor the node database keeps ahead of it, so a daemon that restarts under one incarnation never states a lower one. **A consumer treats a node whose last report is older than three
+is one report. **The capacity revision** rises where a create refused for want of room could succeed now: with each change of the held room, where offered room is
+given back, and with each change of the host's standing. Room set aside for an offer keeps it, and is told all the same: a scheduler asks a node that refused it
+again when the revision rises, so an offer must not send every refused create back to a full node. The capacity revision and the queue revision, which rises with each offer
+made or ended, name a room together. The capacity revision counts from the milliseconds since 2026-01-01 times 2^20, above a floor the node database keeps ahead of it, so a daemon that restarts under one incarnation never states a lower one. **A consumer treats a node whose last report is older than three
 beats as not live.** On a gap the reader asks for a full report, keeps placing with the node's last state meanwhile, and ends the stream when the full report does not
-come within three beats. The scheduler also checks that committed plus offered fits allocatable, that the tenants hold what the totals commit, and that equal
-revisions carry equal content; a report that fails detaches the node. The node computes the digests of its tenants, holdings and warm stock once per state; each reader
+come within three beats. The scheduler also checks that committed plus offered fits allocatable and that the tenants hold what the totals commit; a report that
+fails detaches the node. The node computes the digests of its tenants, holdings and warm stock once per state; each reader
 moves its digest by the entries a report names, keeping each tenant's entry hash, not what it holds. Holdings keep each template's name once per process (16 bytes per
 holding).
 
