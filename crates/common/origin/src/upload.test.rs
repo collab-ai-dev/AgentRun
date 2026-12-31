@@ -202,7 +202,7 @@ async fn a_resume_reuses_parts_whose_number_and_length_match() {
         origin: &origin,
         copy,
         size: 4500,
-        resume: Some(upload.clone()),
+        resume: Some(OpenUpload::new(1000, upload.clone())),
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await
@@ -249,7 +249,7 @@ async fn a_resume_reads_a_part_the_origin_holds_only_to_check_a_content_name() {
             origin: &origin,
             copy,
             size: 4500,
-            resume: Some(upload),
+            resume: Some(OpenUpload::new(1000, upload)),
         }
         .send(Arc::clone(&body), Arc::new(NoPermits))
         .await
@@ -269,7 +269,7 @@ async fn a_vanished_upload_opens_a_new_one() {
         origin: &origin,
         copy,
         size: 2500,
-        resume: Some("0192f1c0a0b07000800000000000dead".to_owned()),
+        resume: Some(OpenUpload::new(1000, "0192f1c0a0b07000800000000000dead")),
     }
     .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
     .await
@@ -294,7 +294,7 @@ async fn an_object_already_present_aborts_the_resumed_upload() {
         origin: &origin,
         copy,
         size: 2500,
-        resume: Some(upload.clone()),
+        resume: Some(OpenUpload::new(1000, upload.clone())),
     }
     .send(Arc::new(bytes), Arc::new(NoPermits))
     .await
@@ -371,4 +371,41 @@ async fn a_file_body_uploads() {
     .unwrap();
     assert_eq!(report.outcome, UploadOutcome::Stored);
     assert_eq!(stored(&origin, &copy, 3333).await, bytes);
+}
+
+/// An upload whose first part never arrived, under a setting that has changed since: its third part
+/// is not the third of today's.
+#[tokio::test]
+async fn a_resume_cuts_the_object_as_the_upload_did() {
+    let (_dir, origin) = origin(1000);
+    let bytes = pattern(5000, 11);
+    let tenant = TenantId::parse("acme0001").unwrap();
+    let copy = PhysicalCopy::mint(ObjectName::Assigned(AssignedName::new_v7(tenant)));
+    let key = copy.key();
+    let upload = origin.create_upload(&key).await.unwrap();
+    origin
+        .upload_part(&key, &upload, 3, bytes.slice(4000..5000))
+        .await
+        .unwrap();
+    let report = Upload {
+        origin: &origin,
+        copy,
+        size: 5000,
+        resume: Some(OpenUpload::new(2000, upload)),
+    }
+    .send(Arc::new(bytes.clone()), Arc::new(NoPermits))
+    .await
+    .unwrap();
+    assert_eq!((report.reused_parts, report.sent_parts), (1, 2));
+    assert_eq!(stored(&origin, &copy, 5000).await, bytes);
+}
+
+#[test]
+fn an_open_upload_is_kept_as_text_with_its_part_size() {
+    let upload = OpenUpload::new(16 << 20, "a/b+c==");
+    assert_eq!(upload.to_string(), "16777216/a/b+c==");
+    assert_eq!(upload.to_string().parse::<OpenUpload>().unwrap(), upload);
+    for text in ["", "a", "16777216", "16777216/", "0/a", "x/a", "/a"] {
+        assert!(text.parse::<OpenUpload>().is_err(), "{text}");
+    }
 }

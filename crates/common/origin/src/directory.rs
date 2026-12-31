@@ -19,8 +19,9 @@ use agentrun_identity::Uuid;
 use bytes::Bytes;
 use snafu::ResultExt;
 
-use crate::error::{IoSnafu, Result, StatusSnafu, TaskSnafu, config, refused};
+use crate::error::{IoSnafu, OriginError, Result, StatusSnafu, TaskSnafu, config, refused};
 use crate::key::check_origin_id;
+use crate::metrics::{METRICS, RequestOutcome};
 use crate::origin::{
     CompleteOutcome, DeleteOutcome, ListFrom, ListPage, ListedObject, Metadata, ObjectMeta,
     PartInfo, PutOutcome, RangeStream, ReadBounds, UploadSettings,
@@ -48,16 +49,42 @@ pub struct DirectoryOrigin {
     inner: Arc<DirInner>,
 }
 
-impl DirectoryOrigin {
-    /// The origin `id` over `root`, made if absent.
-    pub fn new(id: &str, root: &Path) -> Result<Self> {
-        check_origin_id(id)?;
-        for dir in [root.to_path_buf(), root.join(STAGING), root.join(UPLOADS)] {
+impl DirInner {
+    fn make_dirs(&self) -> Result<()> {
+        for dir in [
+            self.root.clone(),
+            self.root.join(STAGING),
+            self.root.join(UPLOADS),
+        ] {
             fs::create_dir_all(&dir).context(IoSnafu {
                 what: "make",
                 path: dir.display().to_string(),
             })?;
         }
+        Ok(())
+    }
+}
+
+impl DirectoryOrigin {
+    /// The origin `id` over `root`, made if absent.
+    pub fn new(id: &str, root: &Path) -> Result<Self> {
+        let origin = Self::over(id, root)?;
+        origin.inner.make_dirs()?;
+        Ok(origin)
+    }
+
+    /// The same, for a process that serves without its origin too: a root that cannot be made is
+    /// named in the log, and made by the first write that finds it possible.
+    pub fn late(id: &str, root: &Path) -> Result<Self> {
+        let origin = Self::over(id, root)?;
+        if let Err(error) = origin.inner.make_dirs() {
+            tracing::error!(%error, "the origin's directories are not made yet; a write makes them");
+        }
+        Ok(origin)
+    }
+
+    fn over(id: &str, root: &Path) -> Result<Self> {
+        check_origin_id(id)?;
         Ok(DirectoryOrigin {
             inner: Arc::new(DirInner {
                 id: id.to_owned(),
@@ -113,7 +140,17 @@ impl DirectoryOrigin {
         Ok(path)
     }
 
+    /// Runs one request of the origin and counts it, as those of a store are counted.
     async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&DirInner) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let answered = self.on_thread(work).await;
+        count(&answered);
+        answered
+    }
+
+    async fn on_thread<T: Send + 'static>(
         &self,
         work: impl FnOnce(&DirInner) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -219,6 +256,7 @@ impl DirectoryOrigin {
     pub async fn put(&self, key: &str, body: Bytes) -> Result<PutOutcome> {
         let target = self.path_of(key)?;
         self.blocking(move |inner| {
+            inner.make_dirs()?;
             let staging = write_staging(inner, |file| file.write_all(&body))?;
             publish(&staging, &target)
         })
@@ -230,6 +268,7 @@ impl DirectoryOrigin {
         self.path_of(key)?;
         let key = key.to_owned();
         self.blocking(move |inner| {
+            inner.make_dirs()?;
             let id = Uuid::now_v7().to_string();
             let dir = inner.root.join(UPLOADS).join(&id);
             fs::create_dir(&dir).context(IoSnafu {
@@ -272,6 +311,7 @@ impl DirectoryOrigin {
         .await
     }
 
+    /// The directory of an open upload. A request that finds none ends here, and is counted here.
     async fn upload_dir(&self, key: &str, upload: &str) -> Result<Option<PathBuf>> {
         self.path_of(key)?;
         if upload.is_empty() || !upload.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -279,16 +319,21 @@ impl DirectoryOrigin {
         }
         let dir = self.inner.root.join(UPLOADS).join(upload);
         let key = key.to_owned();
-        self.blocking(move |_| match fs::read(dir.join("key")) {
-            Ok(stored) if stored == key.as_bytes() => Ok(Some(dir)),
-            Ok(_) => Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).context(IoSnafu {
-                what: "read",
-                path: dir.display().to_string(),
-            }),
-        })
-        .await
+        let found = self
+            .on_thread(move |_| match fs::read(dir.join("key")) {
+                Ok(stored) if stored == key.as_bytes() => Ok(Some(dir)),
+                Ok(_) => Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error).context(IoSnafu {
+                    what: "read",
+                    path: dir.display().to_string(),
+                }),
+            })
+            .await;
+        if !matches!(found, Ok(Some(_))) {
+            count(&found);
+        }
+        found
     }
 
     /// The parts an open upload holds, or `None` when it is gone.
@@ -436,6 +481,15 @@ impl DirectoryOrigin {
         })
         .await
     }
+}
+
+/// Counts a request by how it ended: a status is an answer, as a store's is.
+fn count<T>(answered: &Result<T>) {
+    let outcome = match answered {
+        Err(OriginError::Io { .. } | OriginError::Task { .. }) => RequestOutcome::Failed,
+        _ => RequestOutcome::Answered,
+    };
+    METRICS.requests_total.with(outcome).inc();
 }
 
 fn no_such<T>(what: &'static str, code: &str) -> Result<T> {

@@ -2,8 +2,8 @@
 //!
 //! Every request is signed (SigV4); a body is signed over plain HTTP and sent unsigned over TLS
 //! (`UNSIGNED-PAYLOAD`). Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4
-//! attempts at 100, 200 and 400 ms (no jitter); a `401` or `403` refreshes the credential and
-//! retries once without spending an attempt.
+//! attempts at 100, 200 and 400 ms (no jitter); a refused credential is refreshed and the request
+//! sent once more without spending an attempt.
 
 mod copy;
 
@@ -20,13 +20,17 @@ use tokio::time::Instant;
 
 use crate::client::{Authorize, OriginClient, OriginRequest};
 use crate::credentials::{Credentials, CredentialsProvider};
-use crate::error::{OriginError, RequestSnafu, Result, StatusSnafu, config, config_error, refused};
+use crate::error::{
+    CredentialAwaitedSnafu, OriginError, RequestSnafu, Result, StatusSnafu, config, config_error,
+    refused,
+};
 use crate::metrics::{METRICS, RequestOutcome};
 use crate::origin::{
     Addressing, CompleteOutcome, ConditionalCreate, DeleteOutcome, ListFrom, ListPage,
     ListedObject, Metadata, ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config,
     UploadSettings, WriteCondition, WriteOutcome,
 };
+use crate::refusal::{Refusal, name_the_clocks};
 use crate::sigv4::{self, AmzDate, EMPTY_PAYLOAD_SHA256, Scope, SigningInput, UNSIGNED_PAYLOAD};
 use crate::xml;
 
@@ -40,6 +44,8 @@ pub const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(200),
     Duration::from_millis(400),
 ];
+/// How long a request waits for the credential that a refused one is replaced by.
+const RENEWAL_WAIT: Duration = Duration::from_secs(10);
 /// Keys per listing page asked.
 const LIST_PAGE: u32 = 1000;
 /// The start of the name of a header that a signature covers wherever a request carries it.
@@ -219,6 +225,14 @@ impl Answer {
         xml::text(self.text(), "Code").map(|c| c.into_owned())
     }
 
+    fn refusal(&self) -> Option<Refusal> {
+        let refusal = Refusal::of(self.status.as_u16(), self.error_code().as_deref());
+        if refusal == Some(Refusal::Clock) {
+            name_the_clocks(self.header(http::header::DATE));
+        }
+        refusal
+    }
+
     fn fail<T>(&self, what: &'static str) -> Result<T> {
         StatusSnafu {
             what,
@@ -286,6 +300,12 @@ impl S3Origin {
     /// warmed) now.
     pub fn new(config: &S3Config, client: OriginClient) -> Result<Self> {
         let credentials = CredentialsProvider::new(config.credentials.source())?;
+        Self::with_credentials(config, client, credentials)
+    }
+
+    /// The same, for a process that serves without its origin too ([`CredentialsProvider::late`]).
+    pub fn late(config: &S3Config, client: OriginClient) -> Result<Self> {
+        let credentials = CredentialsProvider::late(config.credentials.source())?;
         Self::with_credentials(config, client, credentials)
     }
 
@@ -448,10 +468,34 @@ impl S3Origin {
             .await;
             let retry = match &result {
                 Ok(answer) => match answer.status.as_u16() {
-                    401 | 403 if !refreshed => {
-                        refreshed = true;
-                        self.inner.credentials.refused(&auth.credentials);
+                    status @ (401 | 403) => {
                         METRICS.requests_total.with(RequestOutcome::Refused).inc();
+                        let refusal = answer.refusal().unwrap_or(Refusal::Unknown);
+                        let is_awaited = self.inner.credentials.refused(&auth.credentials, refusal);
+                        // A source that is read once is worth one more try: the store may have
+                        // refused in error.
+                        let is_worth_it = !matches!(refusal, Refusal::Object | Refusal::Clock);
+                        if refreshed || !is_worth_it {
+                            return if is_awaited {
+                                CredentialAwaitedSnafu {
+                                    what,
+                                    status,
+                                    code: answer.error_code(),
+                                }
+                                .fail()
+                            } else {
+                                result
+                            };
+                        }
+                        refreshed = true;
+                        if is_awaited {
+                            let until = Instant::now() + RENEWAL_WAIT;
+                            let until = deadline.map_or(until, |deadline| until.min(deadline));
+                            self.inner
+                                .credentials
+                                .renewed(&auth.credentials, until)
+                                .await;
+                        }
                         continue;
                     }
                     408 | 425 | 429 | 500..=599 => true,
@@ -540,13 +584,27 @@ impl S3Origin {
             .await
         {
             Ok(body) => Ok(RangeStream::Http(body)),
-            Err(error) => {
-                if error.fault() == crate::Fault::CredentialRefused {
-                    self.inner.credentials.refused(&auth.credentials);
-                }
-                Err(error)
-            }
+            Err(error) => self.awaiting(&auth.credentials, error),
         }
+    }
+
+    /// `error` of a request signed with `credentials`; one that a fresh credential may repair says
+    /// that it is awaited, so that the read asks again and spends no attempt.
+    fn awaiting<T>(&self, credentials: &Arc<Credentials>, error: OriginError) -> Result<T> {
+        if let OriginError::Status {
+            what, status, code, ..
+        } = &error
+            && let Some(refusal) = Refusal::of(*status, code.as_deref())
+            && self.inner.credentials.refused(credentials, refusal)
+        {
+            return CredentialAwaitedSnafu {
+                what: *what,
+                status: *status,
+                code: code.clone(),
+            }
+            .fail();
+        }
+        Err(error)
     }
 
     /// Reads the object at `key` whole in one request, without asking its size first; one of

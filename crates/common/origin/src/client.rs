@@ -30,11 +30,13 @@ use snafu::ResultExt;
 use tokio::time::Instant;
 
 use crate::error::{
-    AddressDeniedSnafu, BodySnafu, OriginError, RequestSnafu, Result, StalledSnafu, StatusSnafu,
-    TimeoutSnafu, TlsRootsSnafu, TransportSnafu, config, refused,
+    AddressDeniedSnafu, BodySnafu, Fault, OriginError, RequestSnafu, Result, StalledSnafu,
+    StatusSnafu, TimeoutSnafu, TlsRootsSnafu, TransportSnafu, config, refused,
 };
 use crate::filter::{AddressFilter, Resolver, denied_host};
 use crate::latency::FirstByteTimes;
+use crate::outage::{Asked, Outage};
+use crate::refusal::{Refusal, name_the_clocks};
 use crate::xml;
 
 /// A response is at most this long.
@@ -213,6 +215,7 @@ struct ClientInner {
     filter: Option<AddressFilter>,
     stall_tokens: StallTokens,
     first_byte: FirstByteTimes,
+    outage: Outage,
 }
 
 /// The HTTP client of one origin: its connections, its stall tokens and its recent times to the
@@ -319,6 +322,7 @@ impl OriginClient {
                     hundredths: AtomicU32::new(STALL_TOKENS_MAX),
                 },
                 first_byte: FirstByteTimes::new(),
+                outage: Outage::default(),
             }),
         })
     }
@@ -333,6 +337,11 @@ impl OriginClient {
     /// refusal needs no object read.
     pub fn first_byte_times(&self) -> &FirstByteTimes {
         &self.inner.first_byte
+    }
+
+    /// Whether the origin answers at all, as the requests of every clone saw it.
+    pub fn outage(&self) -> &Outage {
+        &self.inner.outage
     }
 
     /// Stall tokens held, in hundredths.
@@ -401,16 +410,28 @@ impl OriginClient {
             }
             let wire = Request::from_parts(parts, Full::new(body.clone()));
             let head_wait = bounded(timeout, deadline);
+            let asked = (redirects == 0)
+                .then(|| Asked::new(&self.inner.outage, Instant::now() + head_wait));
             let response =
                 match tokio::time::timeout(head_wait, self.inner.http.request(wire)).await {
                     Ok(Ok(response)) => response,
                     Ok(Err(error)) => {
-                        return match denied_host(&error) {
+                        let denied = denied_host(&error);
+                        if let Some(asked) = asked {
+                            match denied {
+                                Some(_) => asked.unsent(),
+                                None => asked.settle(false),
+                            }
+                        }
+                        return match denied {
                             Some(host) => AddressDeniedSnafu { host }.fail(),
                             None => Err(error).context(TransportSnafu),
                         };
                     }
                     Err(_) => {
+                        if let Some(asked) = asked {
+                            asked.settle(false);
+                        }
                         return TimeoutSnafu {
                             what: "the response head",
                             after: head_wait,
@@ -419,6 +440,9 @@ impl OriginClient {
                     }
                 };
             let status = response.status();
+            if let Some(asked) = asked {
+                asked.settle(Fault::of_status(status.as_u16()) != Fault::NotNow);
+            }
             if is_redirect(status) {
                 redirects += 1;
                 if redirects > self.inner.settings.max_redirects {
@@ -645,6 +669,9 @@ impl OriginResponse {
                 .and_then(|text| xml::text(text, "Code").map(|c| c.into_owned())),
             Err(_) => None,
         };
+        if Refusal::of(status, code.as_deref()) == Some(Refusal::Clock) {
+            name_the_clocks(self.header(http::header::DATE.as_str()));
+        }
         StatusSnafu {
             what: self.what,
             status,

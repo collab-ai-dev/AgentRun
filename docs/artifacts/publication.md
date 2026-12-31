@@ -192,8 +192,18 @@ header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 
 A refresh is due at `fetched + max(lifetime / 4, min(lifetime / 2, lifetime − 15 min))`, where `lifetime` is the expiry minus
 the fetch time. A failing source is tried again after 1 s, doubling to 60 s, with jitter, and never more than once a second.
-A request that finds no usable credential is refused at once as retryable (`credentials pending`); a `401` or `403` asks for a
-refresh, as [Uploads](#uploads) states. A tool that uploads once and ends (a template's or a tools release's publication) has no
+A request that finds no usable credential is refused at once as retryable (`credentials pending`).
+
+What a `401` or `403` refuses is told by its error code, because only a refused credential is repaired by a fresh one:
+
+| Refused | Codes | What follows |
+|---|---|---|
+| The credential | `ExpiredToken`, `TokenRefreshRequired`, `InvalidAccessKeyId`, `InvalidToken`, `SignatureDoesNotMatch`; any `401` | It is withheld and fetched again; a read waits for the fresh one within its deadline and spends no attempt. While the source fails it is handed out again. A source that gives the refused one again is asked at most every 10 s |
+| The object | `AccessDenied` | The origin leaves this read; the credential serves every other one |
+| The clock | `RequestTimeTooSkewed` | The origin leaves this read; the log names both clocks, once a minute |
+| Unknown | No code, or another one | One fetch in 60 s, during which the credential serves on; then it is taken for the object |
+
+A static or environment credential is read once, so nothing is awaited. A tool that uploads once and ends (a template's or a tools release's publication) has no
 later attempt to be answered: it waits for its first credential before its first upload, at most 60 s, and ends with the source's
 own error at the first failed fetch.
 
@@ -211,8 +221,11 @@ changes the protocol.
 | Attempts of a transient failure | 4 | Per request |
 | Objects in flight | 4 | Per publication |
 
-- A put of an object above one part uses a multipart upload. A resumable put returns its upload ID
-when it stops; the job's row keeps it, and the next attempt sends only the missing parts.
+- A put of an object above one part uses a multipart upload. A resumable put returns its upload
+when it stops: its ID and its part size (`<part bytes>/<upload ID>`). The job's row keeps it, and the next attempt sends only the
+missing parts, cut as the upload cut them, also where the setting has changed since. The plan of a send that failed or did not
+answer stays on disk for the next one, so what is stored under a copy is never sent under another; it goes with the outcome that ends the sends,
+or with the job's cancel.
 `AbortUploads` aborts the uploads a cancelled job left.
 
 - **Integrity and resume.** A content name's SHA-256 is computed while the object is read for upload, and a mismatch is
@@ -223,7 +236,8 @@ size is raised to ceil(size / 10,000). A completion whose `200` carries `<Error>
 completion aborts the upload. Every part takes a Publish-class place in the remote scheduler.
 
 - **Retries and timeouts.** Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4 attempts at 100, 200 and
-400 ms (no jitter); a `401` or `403` refreshes the credential and retries once without spending an attempt. The 60 s
+400 ms (no jitter); a refused credential is fetched again and the request sent once more, after at most 10 s, without
+spending an attempt. The 60 s
 timeout bounds the response head and **each body frame**, not the request end to end.
 
 - Every request is signed (SigV4); a body is signed over plain HTTP and sent unsigned over TLS (`UNSIGNED-PAYLOAD`).

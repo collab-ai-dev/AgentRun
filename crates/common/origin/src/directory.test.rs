@@ -267,3 +267,34 @@ async fn a_listing_finds_stored_keys_in_order_and_pages() {
     let everything = origin.list("", None).await.unwrap();
     assert!(everything.objects.iter().all(|o| !o.key.starts_with('.')));
 }
+
+/// A node on a shared directory has the counts of one on a store. Other tests of the process count
+/// too, so what is judged is that each request moves its own.
+#[tokio::test]
+async fn every_request_is_counted_by_how_it_ended() {
+    let (dir, origin) = origin();
+    origin
+        .put(KEY, Bytes::from_static(b"0123456789"))
+        .await
+        .unwrap();
+    let count = |outcome| METRICS.requests_total.get(outcome);
+    let before = count(RequestOutcome::Answered);
+    origin.read_range(KEY, 0, 4, BOUNDS).await.unwrap();
+    assert!(count(RequestOutcome::Answered) > before);
+    let before = count(RequestOutcome::Answered);
+    assert!(origin.list_parts(KEY, "00").await.unwrap().is_none());
+    assert!(
+        count(RequestOutcome::Answered) > before,
+        "an upload that is gone"
+    );
+    // A key that is a directory can be opened and not read.
+    std::fs::create_dir_all(dir.path().join("objects/taken")).unwrap();
+    let before = count(RequestOutcome::Failed);
+    assert!(
+        origin
+            .read_whole("objects/taken", 10, BOUNDS)
+            .await
+            .is_err()
+    );
+    assert!(count(RequestOutcome::Failed) > before);
+}

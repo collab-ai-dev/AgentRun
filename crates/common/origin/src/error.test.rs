@@ -42,10 +42,13 @@ fn a_pending_credential_is_not_ready_and_retryable() {
 #[test]
 fn a_stopped_upload_names_its_upload_and_delegates() {
     let error = UploadStoppedSnafu {
-        upload_id: "u-1".to_owned(),
+        upload: OpenUpload::new(16 << 20, "u-1"),
     }
     .into_error(BoxError::new(status(503)));
-    assert_eq!(error.resumable_upload(), Some("u-1"));
+    assert_eq!(
+        error.resumable_upload(),
+        Some(&OpenUpload::new(16 << 20, "u-1"))
+    );
     assert_eq!(error.fault(), Fault::NotNow);
     assert_eq!(error.status(), Some(503));
     assert_eq!(error.stack_lines().len(), 2, "{error:?}");

@@ -5,16 +5,20 @@
 //!   is raised to `ceil(size / 10,000)`, with at most `max_concurrent_parts` parts in flight.
 //! - A content name's SHA-256 is computed while the object is read, in order, and a mismatch is
 //!   refused before any completion; an assigned name is held to its size.
-//! - A resumable put returns its upload ID when it stops ([`OriginError::resumable_upload`]); a
-//!   resume lists the upload's parts and reuses a part only if both its number and its length
-//!   match (every part is still read to hash it); a vanished upload opens a new one.
+//! - A resumable put returns its upload and that one's part size when it stops
+//!   ([`OriginError::resumable_upload`]). A resume cuts the object as the upload did, whatever the
+//!   setting is by now: the same number at another offset would be other bytes. It lists the
+//!   upload's parts and reuses a part only if both its number and its length match (every part is
+//!   still read to hash it); a vanished upload opens a new one.
 //! - An object already present at completion aborts the upload.
 //! - Every part takes a place from the caller's [`PartPermits`] while it is read and sent.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use agentrun_artifact_format::ObjectName;
@@ -107,6 +111,48 @@ pub struct UploadReport {
     pub upload_id: Option<String>,
 }
 
+/// An upload that was left open, as whoever resumes it keeps it: `<part bytes>/<upload ID>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenUpload {
+    /// The length of each of its parts but the last.
+    pub part_bytes: u64,
+    /// Its ID at the origin.
+    pub id: String,
+}
+
+impl OpenUpload {
+    /// The upload `id` of an object cut into parts of `part_bytes`.
+    pub fn new(part_bytes: u64, id: impl Into<String>) -> Self {
+        OpenUpload {
+            part_bytes,
+            id: id.into(),
+        }
+    }
+}
+
+impl fmt::Display for OpenUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.part_bytes, self.id)
+    }
+}
+
+impl FromStr for OpenUpload {
+    type Err = OriginError;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let parsed = (text.split_once('/')).and_then(|(part_bytes, id)| {
+            let part_bytes = part_bytes.parse().ok().filter(|&bytes| bytes > 0)?;
+            (!id.is_empty()).then(|| OpenUpload::new(part_bytes, id))
+        });
+        parsed.ok_or_else(|| {
+            IntegritySnafu {
+                reason: format!("{text:?} names no open upload"),
+            }
+            .build()
+        })
+    }
+}
+
 /// One object to store as a new physical copy.
 #[derive(Debug)]
 pub struct Upload<'a> {
@@ -117,7 +163,7 @@ pub struct Upload<'a> {
     /// The object's size, as the record that names it says.
     pub size: u64,
     /// The upload the job's row kept from an earlier attempt.
-    pub resume: Option<String>,
+    pub resume: Option<OpenUpload>,
 }
 
 impl Upload<'_> {
@@ -147,7 +193,7 @@ impl Upload<'_> {
                 .fail();
             }
             if let Some(upload) = &self.resume {
-                self.origin.abort_upload(&key, upload).await?;
+                self.origin.abort_upload(&key, &upload.id).await?;
             }
             METRICS.already_present_total.inc();
             return Ok(UploadReport {
@@ -158,7 +204,10 @@ impl Upload<'_> {
             });
         }
         let settings = self.origin.upload_settings();
-        let part_bytes = part_size(settings.part_bytes, self.size);
+        let part_bytes = match &self.resume {
+            Some(upload) => upload.part_bytes,
+            None => part_size(settings.part_bytes, self.size),
+        };
         if self.size <= part_bytes {
             return self.single(&key, body, permits).await;
         }
@@ -192,7 +241,7 @@ impl Upload<'_> {
         };
         if let Some(upload) = &self.resume {
             // The object went up whole this time; the earlier upload is left over.
-            let _ = self.origin.abort_upload(key, upload).await;
+            let _ = self.origin.abort_upload(key, &upload.id).await;
         }
         Ok(UploadReport {
             outcome,
@@ -211,18 +260,21 @@ impl Upload<'_> {
         concurrency: usize,
     ) -> Result<UploadReport> {
         let mut held: HashMap<u32, (u64, String)> = HashMap::new();
+        let stopped = |id: &str, error| stopped(OpenUpload::new(part_bytes, id), error);
         let upload = match &self.resume {
-            Some(upload) => match self.origin.list_parts(key, upload).await {
-                Ok(Some(parts)) => {
-                    held = parts
-                        .into_iter()
-                        .map(|p| (p.number, (p.size, p.tag)))
-                        .collect();
-                    upload.clone()
+            Some(OpenUpload { id: upload, .. }) => {
+                match self.origin.list_parts(key, upload).await {
+                    Ok(Some(parts)) => {
+                        held = parts
+                            .into_iter()
+                            .map(|p| (p.number, (p.size, p.tag)))
+                            .collect();
+                        upload.clone()
+                    }
+                    Ok(None) => self.origin.create_upload(key).await?,
+                    Err(error) => return Err(stopped(upload, error)),
                 }
-                Ok(None) => self.origin.create_upload(key).await?,
-                Err(error) => return Err(stopped(upload, error)),
-            },
+            }
             None => self.origin.create_upload(key).await?,
         };
         let parts = self.size.div_ceil(part_bytes);
@@ -337,14 +389,11 @@ pub fn part_size(configured: u64, size: u64) -> u64 {
     configured.max(size.div_ceil(MAX_PARTS)).max(1)
 }
 
-fn stopped(upload: &str, error: OriginError) -> OriginError {
+fn stopped(upload: OpenUpload, error: OriginError) -> OriginError {
     if error.resumable_upload().is_some() {
         return error;
     }
-    UploadStoppedSnafu {
-        upload_id: upload.to_owned(),
-    }
-    .into_error(BoxError::new(error))
+    UploadStoppedSnafu { upload }.into_error(BoxError::new(error))
 }
 
 async fn join_one(

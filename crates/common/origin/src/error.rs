@@ -7,6 +7,8 @@ use std::time::Duration;
 use agentrun_error::{BoxError, ErrorExt, InternalCode, PublicCode, StatusCode, stack_trace_debug};
 use snafu::{Location, Snafu};
 
+use crate::upload::OpenUpload;
+
 /// What a failed request means for the caller's next step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fault {
@@ -18,7 +20,7 @@ pub enum Fault {
     NotHere,
     /// No usable credential yet: the request was not sent and spends no attempt.
     NotReady,
-    /// `401` or `403`: the origin refused the credential; the provider withholds it and refreshes.
+    /// `401` or `403`, and no fresh credential is awaited for it: the source leaves the read.
     CredentialRefused,
     /// A configuration, integrity or local failure that no retry changes.
     Permanent,
@@ -140,6 +142,15 @@ pub enum OriginError {
         location: Location,
     },
 
+    #[snafu(display("{what} is refused with status {status}{}: a fresh credential is awaited", code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default()))]
+    CredentialAwaited {
+        what: &'static str,
+        status: u16,
+        code: Option<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the credential source failed: {reason}"))]
     CredentialSource {
         reason: String,
@@ -164,9 +175,9 @@ pub enum OriginError {
         location: Location,
     },
 
-    #[snafu(display("the upload stopped; upload {upload_id} can be resumed"))]
+    #[snafu(display("the upload stopped; upload {} can be resumed", upload.id))]
     UploadStopped {
-        upload_id: String,
+        upload: OpenUpload,
         source: BoxError,
         #[snafu(implicit)]
         location: Location,
@@ -215,7 +226,9 @@ impl OriginError {
             | OriginError::Task { .. } => Fault::NotNow,
             OriginError::Status { status, .. } => Fault::of_status(*status),
             OriginError::Refused { .. } => Fault::NotHere,
-            OriginError::CredentialsPending { .. } => Fault::NotReady,
+            OriginError::CredentialsPending { .. } | OriginError::CredentialAwaited { .. } => {
+                Fault::NotReady
+            }
             OriginError::CredentialSource { .. } => Fault::NotReady,
             OriginError::UploadStopped { source, .. } => match cause(source) {
                 Some(cause) => cause.fault(),
@@ -263,9 +276,9 @@ impl OriginError {
     }
 
     /// The upload a stopped multipart put leaves to resume, if any.
-    pub fn resumable_upload(&self) -> Option<&str> {
+    pub fn resumable_upload(&self) -> Option<&OpenUpload> {
         match self {
-            OriginError::UploadStopped { upload_id, .. } => Some(upload_id),
+            OriginError::UploadStopped { upload, .. } => Some(upload),
             _ => None,
         }
     }

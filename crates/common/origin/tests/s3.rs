@@ -14,9 +14,9 @@ use agentrun_identity::ObjectDigest;
 use agentrun_origin::sigv4::{self, AmzDate, Scope, SigningInput};
 use agentrun_origin::{
     Addressing, ClientSettings, CompleteOutcome, ConditionalCreate, CopyOutcome, CopySource,
-    Credentials, CredentialsConfig, CredentialsProvider, DeleteOutcome, Fault, ListFrom, Metadata,
-    NoPermits, ObjectName, Origin, OriginClient, PhysicalCopy, PutOutcome, ReadBounds, S3Config,
-    S3Origin, Upload, UploadOutcome, WriteCondition, WriteOutcome,
+    CredentialSource, Credentials, CredentialsConfig, CredentialsProvider, DeleteOutcome, Fault,
+    ListFrom, Metadata, NoPermits, ObjectName, Origin, OriginClient, PhysicalCopy, PutOutcome,
+    ReadBounds, S3Config, S3Origin, Upload, UploadOutcome, WriteCondition, WriteOutcome,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -802,6 +802,74 @@ async fn a_refused_credential_is_retried_once_without_an_attempt() {
     assert_eq!(fake.server.count(), 4);
 }
 
+/// A rotation whose command takes its time: the reads that met the old key ask again and spend no
+/// attempt, and a refused object costs the node nothing.
+#[tokio::test]
+async fn a_read_outlasts_a_rotation_and_a_forbidden_object_stops_no_other() {
+    let fake = fake().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.json");
+    let give = |key: &str| {
+        let text =
+            format!(r#"{{"Version": 1, "AccessKeyId": "{key}", "SecretAccessKey": "{SK}"}}"#);
+        std::fs::write(&out, text).unwrap();
+    };
+    give("OLD");
+    let runs = dir.path().join("runs");
+    let script = format!(
+        "echo run >> {}; sleep 0.2; cat {}",
+        runs.display(),
+        out.display()
+    );
+    let provider = CredentialsProvider::new(CredentialSource::Process {
+        command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script],
+    })
+    .unwrap();
+    provider.warmed().await.unwrap();
+    let origin = Origin::S3(
+        S3Origin::with_credentials(
+            &config(&fake, ""),
+            OriginClient::plain(ClientSettings::default()).unwrap(),
+            provider.clone(),
+        )
+        .unwrap(),
+    );
+    fake.store.lock().intercept = Some(Box::new(|request| {
+        if request.path().contains("forbidden") {
+            return Some(error(403, "AccessDenied"));
+        }
+        let signed = request.header("authorization").unwrap();
+        signed
+            .contains("Credential=OLD/")
+            .then(|| error(403, "ExpiredToken"))
+    }));
+    for _ in 0..20 {
+        let refused = origin.read_range("objects/forbidden", 0, 8, BOUNDS).await;
+        assert_eq!(refused.err().unwrap().fault(), Fault::CredentialRefused);
+        assert!(provider.current().is_ok(), "the credential is not withheld");
+    }
+    give(AK);
+    // The range says that a credential is awaited; a request of the origin's own waits for it.
+    let awaited = origin
+        .read_range("objects/a", 0, 8, BOUNDS)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(awaited.fault(), Fault::NotReady);
+    assert!(awaited.to_string().contains("ExpiredToken"), "{awaited}");
+    assert!(provider.current().is_err());
+    fake.store.lock().intercept = None;
+    provider.warmed().await.unwrap();
+    let missing = origin
+        .read_range("objects/a", 0, 8, BOUNDS)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(missing.fault(), Fault::NotHere);
+    let runs = std::fs::read_to_string(&runs).unwrap();
+    assert_eq!(runs.lines().count(), 2);
+}
+
 #[tokio::test]
 async fn a_wrong_secret_is_refused_by_the_store() {
     let fake = fake().await;
@@ -1040,7 +1108,7 @@ async fn a_resumed_upload_sends_only_the_missing_parts() {
     .send(Arc::new(body.clone()), Arc::new(NoPermits))
     .await
     .unwrap_err();
-    let upload = error.resumable_upload().unwrap().to_owned();
+    let upload = error.resumable_upload().unwrap().clone();
     assert_eq!(error.fault(), Fault::NotNow);
     fake.store.lock().intercept = None;
     let before = fake.server.log.lock().len();
@@ -1054,7 +1122,7 @@ async fn a_resumed_upload_sends_only_the_missing_parts() {
     .await
     .unwrap();
     assert_eq!(report.outcome, UploadOutcome::Stored);
-    assert_eq!(report.upload_id.as_deref(), Some(upload.as_str()));
+    assert_eq!(report.upload_id.as_ref(), Some(&upload.id));
     let sent: Vec<String> = fake.server.log.lock()[before..]
         .iter()
         .filter(|r| r.method == "PUT")

@@ -457,6 +457,19 @@ impl Origin {
         }
     }
 
+    /// The same, for a process that serves without its origin too: what may still come (a
+    /// credential, a directory) is named in the log and looked at again; only a configuration
+    /// that no wait repairs is refused.
+    pub fn late(config: &OriginConfig, client: &OriginClient) -> Result<Origin> {
+        config.validate()?;
+        match config {
+            OriginConfig::S3(s3) => Ok(Origin::S3(S3Origin::late(s3, client.clone())?)),
+            OriginConfig::Filesystem(fs) => {
+                Ok(Origin::Directory(DirectoryOrigin::late(&fs.id, &fs.root)?))
+            }
+        }
+    }
+
     /// Waits until the origin can sign a request: what a tool that uploads once and ends does
     /// before its first upload ([`CredentialsProvider::warmed`]). A directory signs nothing.
     ///
@@ -492,6 +505,14 @@ impl Origin {
         bounds: ReadBounds,
     ) -> Result<RangeStream> {
         dispatch!(self, o => o.read_range(key, offset, length, bounds).await)
+    }
+
+    /// What is known of whether it is down; a directory never is.
+    pub fn outage(&self) -> Option<&crate::Outage> {
+        match self {
+            Origin::S3(s3) => Some(s3.client().outage()),
+            Origin::Directory(_) => None,
+        }
     }
 
     /// Reads the object at `key` whole in one request, without asking its size first; one of
