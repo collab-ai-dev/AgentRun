@@ -58,7 +58,8 @@ struct Args {
     /// The read-only layer of the guest's root. Every guest shares it: read-only.
     #[arg(long)]
     lower: PathBuf,
-    /// The writable disk over it, of which each guest gets a copy.
+    /// The writable disk over it, of which each guest gets a copy: a template's, or an ext4 image
+    /// with the directories `direct`, `upper` and `work`.
     #[arg(long)]
     upper: PathBuf,
     /// Where the guests' directories go; a short path, since each holds sockets.

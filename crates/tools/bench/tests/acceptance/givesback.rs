@@ -335,7 +335,9 @@ fn reclaims_files() -> Outcome {
     let client = node.client()?;
     node.block_on(async {
         let disk = || json!([scratch_mount_declaration()]);
-        let fixed = create(&client, "best_effort", 1, 1_024, None, disk()).await?;
+        // Both of its files count as its memory where the node's state lies on a RAM disk: a loop
+        // device charges what it writes to the VM that asked for it.
+        let fixed = create(&client, "best_effort", 1, 2_048, None, disk()).await?;
         let grows = create(&client, "best_effort", 1, 1_024, Some(1_280), disk()).await?;
         let half_gone = async |id: &SandboxId, name: &str, within: u64, what: &str| {
             let before = file_pages(&client, id).await?;
