@@ -1170,7 +1170,9 @@ async fn a_condemnation_is_recorded_answered_with_its_claims_and_forgotten() {
 async fn a_hold_of_a_closure_no_named_holder_gives_is_refused_never_answered_as_held() {
     let node = TestNode::new();
     let artifact = agentrun_identity::ArtifactId::new_v7(false, tenant());
-    let hold = |holders: Value| {
+    // The simulated backend's own format, which alone this node reads.
+    let own = "sim-v1\u{1f}none\u{1f}v1";
+    let hold_of = |family: &str, holders: Value| {
         json!({
             "migration_id": agentrun_identity::Uuid::now_v7(),
             "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
@@ -1183,7 +1185,7 @@ async fn a_hold_of_a_closure_no_named_holder_gives_is_refused_never_answered_as_
                 "tenant_id": tenant().to_string(),
                 "compatibility_fingerprint": "f",
                 "cpu_template": "t2",
-                "restore_format": {"family": "firecracker-14", "revision": 1},
+                "restore_format": {"family": family, "revision": 0},
                 "agent_wire": "1.0",
                 "boot_fingerprint": format!("sha256:{}", "33".repeat(32)),
                 "vcpus": 1,
@@ -1194,17 +1196,26 @@ async fn a_hold_of_a_closure_no_named_holder_gives_is_refused_never_answered_as_
             }
         })
     };
+    let hold = |holders: Value| hold_of(own, holders);
     let router = node.router();
     let path = format!("/internal/v1/artifacts/{artifact}:hold");
     let instance = json!({
         "node_id": "node-a",
         "instance_uid": agentrun_identity::Uuid::now_v7(),
     });
-    let named = hold(json!([{
+    let holder = json!([{
         "instance": instance.clone(),
         "endpoint_id": "ab".repeat(32),
         "direct_addresses": ["127.0.0.1:1"],
-    }]));
+    }]);
+    // A closure that no guest here could be restored from is not fetched at all.
+    let foreign = hold_of("firecracker-14", holder.clone());
+    let refused = call(&router, "POST", &path, Some(CONTROL), &[], Some(foreign)).await;
+    assert_eq!(refused.body["code"], "unsupported_combination");
+    let text = refused.body["message"].as_str().unwrap();
+    assert!(text.contains("restore format firecracker-14"), "{text}");
+
+    let named = hold(holder);
     let refused = call(&router, "POST", &path, Some(CONTROL), &[], Some(named)).await;
     // The import's own failure is answered, not a refusal of the request's shape.
     assert!(!refused.status.is_success(), "{:?}", refused.body);
@@ -1246,6 +1257,7 @@ impl agentrun_node_api::ArtifactResolver for Recording {
         &self,
         descriptor: &internal::AuthorizedArtifactDescriptor,
         sandbox: agentrun_identity::SandboxId,
+        _mode: internal::ResumeMode,
         deadline_unix_ms: u64,
     ) -> Result<
         (

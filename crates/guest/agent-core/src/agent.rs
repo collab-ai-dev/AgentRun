@@ -82,6 +82,8 @@ pub(crate) struct Shared<P> {
     pub(crate) hooks: Arc<Hooks>,
     pub(crate) supervisor: Supervisor,
     pub(crate) rest: Arc<Rest>,
+    /// Moves at each new run that a binding on another port gave the guest.
+    pub(crate) runs: tokio::sync::watch::Sender<u64>,
 }
 
 /// The agent core over one platform. Clones share the agent.
@@ -146,6 +148,7 @@ impl<P: GuestPlatform> Agent<P> {
                 seeds: Mutex::new(SeedLedger::new()),
                 hooks: Arc::new(Hooks::default()),
                 supervisor: Supervisor::default(),
+                runs: tokio::sync::watch::Sender::new(0),
             }),
         }
     }
@@ -187,6 +190,25 @@ impl<P: GuestPlatform> Agent<P> {
     /// delay again.
     pub fn restores(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shared.supervisor.subscribe_restores()
+    }
+
+    /// The guest runs on from a capture and was bound to its new run by another way than a seed.
+    /// What a seed's restore resets is reset, and every connection of the captured run ends. A
+    /// `copy` is another sandbox than the captured one: it also forgets that one's requests and
+    /// uploads.
+    pub fn bound_to_new_run(&self, copy: bool) {
+        self.shared.restored();
+        self.shared.runs.send_modify(|runs| *runs += 1);
+        if copy {
+            self.shared.idempotency.lock().clear();
+            let open = self.shared.uploads.lock().clear();
+            for upload in open {
+                if let Some(sink) = upload.end(&self.shared.upload_budget) {
+                    tokio::task::spawn_blocking(move || sink.abort());
+                }
+                self.shared.open_transfers.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
 
     /// The rest of the guest's SDK daemon, which the forwards to its port end.

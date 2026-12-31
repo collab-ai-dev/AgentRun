@@ -30,7 +30,7 @@ use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, SandboxId, Uuid};
 use agentrun_net::{
     Halved, HostNames, HubTables, IfName, Ipam, Purge, Refusal, ReleaseTicket, SlotElements,
-    SlotGeneration, SlotStock, StockSettings, SweepPass, Work, Zone,
+    SlotGeneration, SlotStock, StockSettings, SweepPass, TapSettings, Work, Zone,
 };
 use agentrun_node::StandingSlot;
 use agentrun_node::subsystems::HeldSlot;
@@ -142,8 +142,8 @@ struct Book {
 /// What the book is built from.
 #[derive(Clone, Debug)]
 pub struct SlotSettings {
-    /// The MTU of every TAP.
-    pub mtu: u32,
+    /// What every TAP is made with.
+    pub tap: TapSettings,
     /// The stock's settings.
     pub stock: StockSettings,
     /// The digest of the build plan: a recorded slot of another plan is destroyed.
@@ -391,7 +391,7 @@ impl SlotBook {
     /// transaction. A failed step removes what it made and retires the generation.
     fn build(&self, name: String, tap: IfName) -> Result<Slot, BoxError> {
         let generation = self.allocate()?;
-        let queue = match self.kernel.make_tap(&tap, self.settings.mtu) {
+        let queue = match self.kernel.make_tap(&tap, self.settings.tap) {
             Ok(queue) => queue,
             Err(error) => {
                 self.retire(generation);

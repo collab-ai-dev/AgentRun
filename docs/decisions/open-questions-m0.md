@@ -362,7 +362,7 @@ every real node without one (a managed node's templates pin their own images). A
 `<drive>.manifest`, hashes the drive against its `tools_sha256`, reads the backend kernel's `<kernel>.manifest` (a `kernel_sha256` that is
 not the kernel's, or a revision that is not a whole number above 0 or `none`, fails the start; no attestation reads as no switcher), and
 builds the kit from them; a node without a drive registers no template, and the node file's templates register once inventory ended. A
-registration still takes no mount slot (no scratch base is prepared yet) and no whole-disk root, and its start is checked and kept in the row
+registration still takes no mount slot (no scratch base is prepared yet), and its start is checked and kept in the row
 but its application is not launched at boot (the engine sends no `StartApplication` from the start's shape yet).
 
 ### The form of a registered node's addresses

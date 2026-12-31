@@ -45,3 +45,22 @@ fn the_upload_without_a_connection_longest_is_reclaimed_first() {
     assert_eq!(ledger.lookup("a"), UploadLookup::Absent);
     assert!(format!("{ledger:?}").contains("open: 2"));
 }
+
+#[test]
+fn a_cleared_ledger_answers_the_open_uploads_and_knows_no_key() {
+    let mut ledger: UploadLedger<u32, u32> = UploadLedger::new(2);
+    ledger.insert("open", 1);
+    ledger.insert("ended", 2);
+    ledger.complete("ended", 7);
+    assert_eq!(ledger.clear(), vec![1]);
+    for key in ["open", "ended"] {
+        assert_eq!(ledger.lookup(key), UploadLookup::Absent);
+    }
+    // The room for results is as before.
+    for (index, key) in ["a", "b", "c"].iter().enumerate() {
+        ledger.insert(key, 0);
+        ledger.complete(key, index as u32);
+    }
+    assert_eq!(ledger.lookup("a"), UploadLookup::Absent);
+    assert_eq!(ledger.lookup("b"), UploadLookup::Completed(&1));
+}

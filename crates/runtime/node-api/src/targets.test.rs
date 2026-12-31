@@ -20,7 +20,7 @@ fn template(
         flat_disk: false,
         flat_memory: false,
         tools: None,
-        kernel: None,
+        kernels: None,
         durable_location: None,
         copies: None,
         lower_manifests: None,
@@ -64,6 +64,7 @@ fn a_push_is_accepted_only_where_it_advances_and_each_entry_is_judged_alone() {
                 ],
             ),
             SIM,
+            None,
             &origins,
         )
         .unwrap();
@@ -86,19 +87,20 @@ fn a_push_is_accepted_only_where_it_advances_and_each_entry_is_judged_alone() {
     // Another set under the same fence and revision, or an older one, changes nothing.
     assert!(
         targets
-            .accept(push(1, 1, Vec::new()), SIM, &origins)
+            .accept(push(1, 1, Vec::new()), SIM, None, &origins)
             .is_err()
     );
     assert_eq!(targets.templates().len(), 1);
     // A higher revision, then a higher fence at a lower revision, advance.
     targets
-        .accept(push(1, 2, Vec::new()), SIM, &origins)
+        .accept(push(1, 2, Vec::new()), SIM, None, &origins)
         .unwrap();
     assert!(targets.templates().is_empty());
     let ack = targets
         .accept(
             push(2, 1, vec![template(a, "origin-a", SIM)]),
             SIM,
+            None,
             &origins,
         )
         .unwrap();
@@ -106,9 +108,45 @@ fn a_push_is_accepted_only_where_it_advances_and_each_entry_is_judged_alone() {
     // A fence or revision of 0 is invalid.
     assert!(
         targets
-            .accept(push(0, 3, Vec::new()), SIM, &origins)
+            .accept(push(0, 3, Vec::new()), SIM, None, &origins)
             .is_err()
     );
+}
+
+#[test]
+fn a_template_that_pins_no_kernel_for_the_node_s_kind_is_refused() {
+    use internal::template_target_refusal::Reason;
+    use internal::{NodeBackend::Firecracker, Virt};
+
+    let origins = vec!["origin-a".to_owned()];
+    let a = "art1-t0a1b2c3-0190f000aaaa7bbb8ccc000000000001";
+    let pinned = |kinds: &[Virt]| {
+        let kernel = |virt: &Virt| internal::ToolsKernel {
+            virt: *virt,
+            ..Default::default()
+        };
+        let mut template = template(a, "origin-a", Firecracker);
+        template.kernels = (!kinds.is_empty()).then(|| kinds.iter().map(kernel).collect());
+        template
+    };
+    let both = [Virt::Hardware, Virt::Pvm];
+    for (own, kinds, refused) in [
+        (Virt::Pvm, &both[..1], true),
+        (Virt::Hardware, &both[1..], true),
+        (Virt::Pvm, &both[..], false),
+        (Virt::Hardware, &both[..], false),
+        // Each node boots its own kernel.
+        (Virt::Pvm, &[], false),
+    ] {
+        let mut targets = Targets::default();
+        let push = push(1, 1, vec![pinned(kinds)]);
+        let ack = targets
+            .accept(push, Firecracker, Some(own), &origins)
+            .unwrap();
+        let reasons: Vec<_> = ack.refused.iter().map(|refusal| refusal.reason).collect();
+        let expected = refused.then_some(Reason::KernelNotPinned);
+        assert_eq!(reasons, Vec::from_iter(expected), "{own} of {kinds:?}");
+    }
 }
 
 /// The answer to a push may be lost: its sender asks again, and hears the same.
@@ -119,7 +157,7 @@ fn the_accepted_push_again_is_answered_as_the_first_time() {
     let a = "art1-t0a1b2c3-0190f000aaaa7bbb8ccc000000000001";
     let b = "art1-t0a1b2c3-0190f000aaaa7bbb8ccc000000000002";
     let set = vec![template(a, "origin-a", SIM), template(b, "origin-b", SIM)];
-    let mut take = |push| targets.accept(push, SIM, &origins);
+    let mut take = |push| targets.accept(push, SIM, None, &origins);
     let first = take(push(3, 4, set.clone())).unwrap();
     assert_eq!(first.refused.len(), 1);
     assert_eq!(take(push(3, 4, set.clone())).unwrap(), first);

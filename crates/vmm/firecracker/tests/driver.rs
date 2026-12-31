@@ -98,6 +98,7 @@ fn config(
             minor: 8,
             pvm: false,
         },
+        guest_mark: None,
         features,
         track_dirty_pages: true,
         capture_writes: CaptureWrites::Direct,

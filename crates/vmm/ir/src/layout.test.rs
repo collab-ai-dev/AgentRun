@@ -150,7 +150,7 @@ fn a_firmware_guest_boots_its_whole_disk_then_takes_the_agent_disk() {
     };
     spec.overlay = None;
     spec.data_disks = vec![data_disk("a", false)];
-    let layout = VmDescription::new(spec).unwrap().layout();
+    let layout = VmDescription::new(spec.clone()).unwrap().layout();
     let roles: Vec<_> = layout.drives().iter().map(|d| d.role).collect();
     assert_eq!(
         roles,
@@ -161,7 +161,17 @@ fn a_firmware_guest_boots_its_whole_disk_then_takes_the_agent_disk() {
         ]
     );
     assert_eq!(layout.drives()[0].block_size, BlockSize::B512);
+    assert_eq!(layout.drives()[1].block_size, BlockSize::B512);
     assert!(layout.lower_args().is_empty());
+
+    // The agent disk keeps its own sectors beside a root of larger ones.
+    let Root::Block { block_size, .. } = &mut spec.root else {
+        unreachable!()
+    };
+    *block_size = BlockSize::B4096;
+    let layout = VmDescription::new(spec).unwrap().layout();
+    assert_eq!(layout.drives()[0].block_size, BlockSize::B4096);
+    assert_eq!(layout.drives()[1].block_size, BlockSize::B512);
 }
 
 #[test]

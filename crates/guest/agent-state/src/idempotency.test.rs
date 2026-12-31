@@ -364,3 +364,43 @@ fn a_forgotten_answer_runs_again() {
         Some(answer("two"))
     );
 }
+
+#[test]
+fn a_cleared_table_knows_no_key_and_an_older_claim_ends_without_a_trace() {
+    let mut table = Table::new(limits());
+    let ended = run(&mut table, "ended", 1);
+    table.finish(
+        ended,
+        Outcome::Answer {
+            answer: answer("one"),
+            bytes: 10,
+        },
+    );
+    let running = run(&mut table, "running", 2);
+    table.clear();
+    assert_eq!((table.remembered(), table.remembered_bytes()), (0, 0));
+    // The keys are free, and what ran before says nothing of the new claims.
+    let again = run(&mut table, "running", 3);
+    assert!(
+        table
+            .finish(
+                running,
+                Outcome::Answer {
+                    answer: answer("old"),
+                    bytes: 10,
+                },
+            )
+            .is_empty()
+    );
+    assert_eq!(table.remembered(), 0);
+    table.finish(
+        again,
+        Outcome::Answer {
+            answer: answer("new"),
+            bytes: 10,
+        },
+    );
+    assert_eq!(table.remembered(), 1);
+    let free = table.claim(&key("ended"), [9; 32], false, || 0);
+    assert!(matches!(free, Claim::Run(_)), "{free:?}");
+}

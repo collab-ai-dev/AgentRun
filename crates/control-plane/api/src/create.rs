@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
+use agentrun_artifact_format::GuestOperation;
 use agentrun_cp_e2b::{Size, Startup};
 use agentrun_cp_placement::delivered::Delivered;
 use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, Unplaceable};
@@ -1102,6 +1103,11 @@ impl CreateBoundary {
         if idle_reclaim.is_some() {
             check_guest_rests(runtime)?;
         }
+        let guests = crate::guests::profile_of(runtime);
+        if mode.warm.is_some() {
+            crate::guests::admit(guests, GuestOperation::WarmStart)?;
+        }
+        crate::guests::check_create(guests, &request, &lifecycle)?;
         let mut workload = internal::NodeWorkload {
             restart_application: request.restart_application,
             tenant_id: caller.tenant.to_string(),
@@ -1872,9 +1878,8 @@ impl CreateBoundary {
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
             scratch_mib: None,
         };
-        let virt = crate::policy::virt_of(policy);
         let allowed = Allowed {
-            virt,
+            virt: crate::policy::virt_of(policy),
             remote_memory: &[],
             rootfs: &policy.rootfs,
         };
@@ -1889,6 +1894,7 @@ impl CreateBoundary {
         };
         let view = self.nodes.view();
         let facts = self.placer.node_facts();
+        let virt = asked.constraints.virt;
         let nodes = targets::of_kind(view.nodes().map(|node| &**node), &facts, virt)?;
         let (node, node_class) = pick_build_node(&record, &nodes, &facts, &asked)?;
         let node = node.clone();
@@ -2433,7 +2439,7 @@ pub struct StartupBuild {
 }
 
 /// What a boot of `record` asks of its node beside room.
-fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
+pub(crate) fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
     Ok(Needs {
         template: Some(artifact_of(record)?),
         origin: targets::one_origin(None, Some(record))?,
@@ -2442,7 +2448,8 @@ fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
             .as_ref()
             .and_then(|tools| targets::wire_major(&tools.image.agent_wire)),
         backend: Some(record.backend),
-        guest: Some(targets::guest_capability(record.runtime.as_ref())),
+        guest: targets::guest_capabilities(record.runtime.as_ref()),
+        kernels: targets::kernels_of(record),
         ..Needs::default()
     })
 }
@@ -2804,7 +2811,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         flat_disk: record.flat_disk,
         flat_memory: record.flat_memory,
         tools: record.tools.as_ref().map(|t| t.image.clone()),
-        kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
+        kernels: record.tools.as_ref().and_then(|t| t.kernels.clone()),
         durable_location: record.durable_location.clone(),
         copies: record.copies.clone(),
         lower_manifests: record.lower_manifests.clone(),

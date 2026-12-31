@@ -7,7 +7,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_agent_link::{AgentLink, Connected, Error as LinkError, LinkConfig, VsockTarget};
+use agentrun_agent_link::{
+    AgentLink, Connected, Error as LinkError, LinkConfig, ServiceBinding, ServiceBound, VsockTarget,
+};
+use agentrun_guest_wire::handshake::SERVICE_RETRY_GAP;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationStatus, EnvironmentApplyMode, ExpiryHookAbort,
     HoldWorkloadRequest, HookFailure, HookOutcome as WireOutcome, HookPoint as WirePoint,
@@ -74,12 +77,12 @@ impl LinkedGuest {
     }
 
     fn link(&self, target: &GuestTarget) -> AgentLink {
-        AgentLink::new(
-            VsockTarget::Hybrid {
-                socket: target.vsock.clone(),
-            },
-            self.config,
-        )
+        self.link_of(target, self.config)
+    }
+
+    fn link_of(&self, target: &GuestTarget, config: LinkConfig) -> AgentLink {
+        let socket = target.vsock.clone();
+        AgentLink::new(VsockTarget::Hybrid { socket }, config)
     }
 
     /// Dials and handshakes once, within `bound`.
@@ -743,6 +746,32 @@ impl GuestAgent for LinkedGuest {
             }
             Some(Err(error)) => Err(classify(error)),
         }
+    }
+
+    fn bind_service(
+        &self,
+        target: &GuestTarget,
+        binding: &ServiceBinding,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<ServiceBound, GuestError> {
+        // Its system boots for tens of seconds, and each attempt wakes the VMM.
+        let link = self.link_of(
+            target,
+            LinkConfig {
+                longest_gap: SERVICE_RETRY_GAP,
+                ..self.config
+            },
+        );
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let cancel = cancel.clone();
+        let bound = self.runtime.block_on(async {
+            tokio::select! {
+                bound = link.bind_service(binding, deadline) => Some(bound),
+                () = cancel.ended() => None,
+            }
+        });
+        bound.ok_or(GuestError::Cancelled)?.map_err(classify)
     }
 
     fn probe(&self, target: &GuestTarget, bound: Duration) -> Result<(), GuestError> {

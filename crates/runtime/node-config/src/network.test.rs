@@ -482,3 +482,28 @@ fn a_workers_flows_fit_its_memory_and_leave_every_execution_a_part() {
     assert_eq!(refused(384, 385, 320), [sandbox]);
     assert_eq!(refused(384, 0, 320), [sandbox]);
 }
+
+#[test]
+fn a_stock_holds_no_more_processes_than_the_node_has_guests() {
+    let shipped = ProcessPoolSettings::default();
+    let of = |guests| {
+        let stock = shipped.at_most(guests);
+        (
+            stock.low_watermark,
+            stock.high_watermark,
+            stock.ready_leaves,
+        )
+    };
+    assert_eq!(of(64), (64, 64, 64));
+    assert_eq!(of(1_500), (1_024, 1_500, 1_024));
+    assert_eq!(shipped.at_most(4_096), shipped);
+    assert_eq!(of(0), (1, 1, 1), "a node of no guest keeps one");
+    // What the node file sets lower stands.
+    let small = ProcessPoolSettings {
+        low_watermark: 8,
+        high_watermark: 16,
+        ready_leaves: 4,
+        ..shipped
+    };
+    assert_eq!(small.at_most(64), small);
+}

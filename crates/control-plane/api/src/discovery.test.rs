@@ -36,6 +36,7 @@ fn entry_of(n: u16, incarnation: u8) -> Arc<NodeEntry> {
         kind: None,
         memory_bytes: 0,
         captures_disks: true,
+        guests: &agentrun_artifact_format::profile::LINUX,
         builds_toolkits: true,
     })
 }

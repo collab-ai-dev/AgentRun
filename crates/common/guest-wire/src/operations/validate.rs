@@ -1931,9 +1931,9 @@ static RE_4: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^/dev/vd[a-
 static RE_5: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").ok());
 static RE_6: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$").ok());
-static RE_7: LazyLock<Option<Regex>> =
+static RE_7: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").ok());
+static RE_8: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^art1-[a-z0-9-]{1,120}$").ok());
-static RE_8: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").ok());
 static RE_9: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,36}$").ok());
 
 #[inline]
@@ -8578,8 +8578,11 @@ fn check_service_bootstrap(v: &Value, at: &At<'_>) -> R {
         match k677.as_str() {
             "instance_id" => {
                 refuse(!(x678.is_string()), at679, "not string")?;
-                refuse(chars_below(x678, 1), at679, "shorter than 1 characters")?;
-                refuse(chars_above(x678, 128), at679, "longer than 128 characters")?;
+                refuse(
+                    !fits(&RE_6, x678),
+                    at679,
+                    "does not match ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+                )?;
             }
             "network" => {
                 check_guest_native_network(x678, at679)?;
@@ -8589,8 +8592,11 @@ fn check_service_bootstrap(v: &Value, at: &At<'_>) -> R {
             }
             "sandbox_id" => {
                 refuse(!(x678.is_string()), at679, "not string")?;
-                refuse(chars_below(x678, 1), at679, "shorter than 1 characters")?;
-                refuse(chars_above(x678, 128), at679, "longer than 128 characters")?;
+                refuse(
+                    !fits(&RE_6, x678),
+                    at679,
+                    "does not match ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+                )?;
             }
             "wall_clock_unix_nanos" => {
                 refuse(!(is_integer(x678)), at679, "not integer")?;
@@ -8646,9 +8652,19 @@ fn check_service_resume(v: &Value, at: &At<'_>) -> R {
         match k683.as_str() {
             "instance_id" => {
                 refuse(!(x684.is_string()), at685, "not string")?;
+                refuse(
+                    !fits(&RE_6, x684),
+                    at685,
+                    "does not match ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+                )?;
             }
             "sandbox_id" => {
                 refuse(!(x684.is_string()), at685, "not string")?;
+                refuse(
+                    !fits(&RE_6, x684),
+                    at685,
+                    "does not match ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+                )?;
             }
             "tenancy" => {
                 refuse(!(is_integer(x684)), at685, "not integer")?;
@@ -8656,14 +8672,15 @@ fn check_service_resume(v: &Value, at: &At<'_>) -> R {
             }
             "generation" => {
                 refuse(!(is_integer(x684)), at685, "not integer")?;
-                refuse(below(x684, 0), at685, "below 0")?;
+                refuse(below(x684, 1), at685, "below 1")?;
             }
             "restore_id" => {
                 refuse(!(x684.is_string()), at685, "not string")?;
+                refuse(!fits(&RE_1, x684), at685, "does not match ^[0-9a-f]{32}$")?;
             }
             "wall_clock_unix_nanos" => {
                 refuse(!(is_integer(x684)), at685, "not integer")?;
-                refuse(below(x684, 0), at685, "below 0")?;
+                refuse(below(x684, 1), at685, "below 1")?;
             }
             "network" => {
                 let matched = usize::from(check_guest_native_network(x684, at685).is_ok())
@@ -8676,6 +8693,7 @@ fn check_service_resume(v: &Value, at: &At<'_>) -> R {
             }
             "entropy" => {
                 refuse(!(x684.is_string()), at685, "not string")?;
+                refuse(!fits(&RE_7, x684), at685, "does not match ^[0-9a-f]{64}$")?;
             }
             _ => {
                 return at685.fail("unknown field");
@@ -9241,7 +9259,7 @@ fn check_toolkit_guest_mount(v: &Value, at: &At<'_>) -> R {
             "toolkit" => {
                 refuse(!(x752.is_string()), at753, "not string")?;
                 refuse(
-                    !fits(&RE_7, x752),
+                    !fits(&RE_8, x752),
                     at753,
                     "does not match ^art1-[a-z0-9-]{1,120}$",
                 )?;
@@ -9307,7 +9325,7 @@ fn check_transfer_result(v: &Value, at: &At<'_>) -> R {
             }
             "sha256" => {
                 refuse(!(x755.is_string()), at756, "not string")?;
-                refuse(!fits(&RE_8, x755), at756, "does not match ^[0-9a-f]{64}$")?;
+                refuse(!fits(&RE_7, x755), at756, "does not match ^[0-9a-f]{64}$")?;
             }
             _ => {
                 return at756.fail("unknown field");

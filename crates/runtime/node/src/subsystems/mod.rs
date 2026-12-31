@@ -61,8 +61,8 @@ pub use local::{
 };
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
-    DrainedHook, FRAMEBUFFER, KeptLink, MOUSE, NetConnection, NetLink, NetPlane, NoLink,
-    ResumeAnswer, SlotFacts, TABLET, digest_bytes, export_entry, route_of,
+    DrainedHook, KeptLink, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer, SlotFacts,
+    digest_bytes, export_entry, route_of,
 };
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, Cut, EgressAdmission,

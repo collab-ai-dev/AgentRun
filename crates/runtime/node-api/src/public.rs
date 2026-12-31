@@ -45,7 +45,7 @@ use crate::error::{
 };
 use crate::record::{Owner, beside, disk_mib, public_created, public_resumed, public_sandbox};
 use crate::server::{Shared, journaled};
-use crate::start::{CREATE_WAIT, digest_of, public_start};
+use crate::start::{digest_of, public_start};
 
 /// The header that names a mutation's idempotency key.
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
@@ -319,11 +319,10 @@ async fn create_inner<D: Driver + 'static>(
     let entered = Instant::now();
     let tenant = shared.credentials.tenant(headers)?;
     let request: public::CreateSandboxRequest = decode(body, false)?;
-    let wait = request
-        .timeout_secs
-        .map_or(CREATE_WAIT, Duration::from_secs)
-        .min(CREATE_WAIT)
-        .min(shared.engine.settings().max_create_budget);
+    let settings = shared.engine.settings();
+    let wait = (request.timeout_secs)
+        .map_or_else(|| settings.create_wait(), Duration::from_secs)
+        .min(settings.max_create_budget);
     if wait.is_zero() {
         return Err(NodeApiError::invalid("timeout_secs is at least 1").into());
     }
@@ -814,7 +813,7 @@ async fn fork<D: Driver + 'static>(
                 placement_operation_id: None,
                 target_instance: None,
                 not_after_ms: None,
-                budget: engine.settings().max_create_budget.min(CREATE_WAIT),
+                budget: engine.settings().create_wait(),
                 digest: mutation.digest,
                 source: StartSource::Template {
                     reference: String::new(),

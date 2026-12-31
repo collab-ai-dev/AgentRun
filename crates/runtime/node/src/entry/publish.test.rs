@@ -2141,3 +2141,41 @@ fn a_published_job_nobody_calls_ready_ends_by_itself() {
     assert_eq!(engine.sweep().ended_reclaimed, 1);
     assert!(!content_file(&node, 1).exists());
 }
+
+/// The node has another VMM or host kernel since the capture. The checkpoint is restored where its
+/// own format is read, which is no longer here.
+#[test]
+fn a_checkpoint_keeps_the_format_of_its_capture_over_a_restart_under_another() {
+    use agentrun_vmm_driver::Driver as _;
+    use agentrun_vmm_ir::{IoEngine, KvmAbiClass, RestoreFormatKey};
+
+    let mut node = FakeNode::new();
+    let sandbox = node.create();
+    let request = crate::SnapshotRequest {
+        mutation: crate::testing::mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact = (node.engine().snapshot(sandbox, request))
+        .unwrap()
+        .artifact_id;
+    let format = |node: &FakeNode| {
+        let record = node.engine().checkpoint_record(&artifact).unwrap();
+        record.restore_format
+    };
+    let wrote = format(&node);
+    assert_eq!(wrote, RestoreFormatKey::simulated().unwrap());
+
+    let abi = KvmAbiClass::Linux {
+        major: 6,
+        minor: 12,
+        pvm: true,
+    };
+    let later = RestoreFormatKey::firecracker(IoEngine::Async, abi, 9, 0).unwrap();
+    node.host.write_format(later.clone());
+    node.restart();
+    assert_eq!(node.engine().driver().restore_format_key(), later);
+    assert_eq!(format(&node), wrote);
+    let stated = crate::restore_format_of(&later);
+    assert_eq!(stated.virt, Some(agentrun_internal_api::models::Virt::Pvm));
+    assert_ne!(stated.family, crate::restore_format_of(&wrote).family);
+}

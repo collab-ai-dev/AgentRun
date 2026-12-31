@@ -103,6 +103,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if let Some(lifecycle) = request.lifecycle {
             let lifecycle = lifecycle.over(&entry.record.lifecycle)?;
+            core.admit_expiry(lifecycle.expiry_pause_kind.as_deref())?;
             let unattended = Unattended {
                 expiry_pause: lifecycle.on_expiry == ExpiryAction::Pause,
                 idle_pause: lifecycle.idle_timeout_secs.is_some_and(|secs| secs > 0),

@@ -11,6 +11,9 @@
 //! - A run whose VM was adopted may have written for as long as the node was down, so it never
 //!   goes back to its checkpoint: a failure that another try may pass is tried again, and a
 //!   guest that cannot mount after that is quarantined, its row naming the reason.
+//! - An adopted guest whose agent is a service of its own system is asked first for the binding of
+//!   the run. One that never took it did nothing as this run: its VM is ended, and the sandbox is
+//!   `paused` again.
 //! - One with no VM restores its checkpoint again, and fails as every other resume does: its VM
 //!   is ended, and the sandbox is `paused` again.
 
@@ -31,7 +34,9 @@ use crate::entry::resume::{commit_restored, settle_failed_restore};
 use crate::entry::resume_mounts::{self, Resumed};
 use crate::error::{EngineError, Result};
 use crate::recovery::{Deferred, InventoryReport};
-use crate::restore::RestoreFailure;
+use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
+use crate::service_guest::BindFor;
+use crate::subsystems::{CancelFlag, GuestError};
 
 /// The interrupted operations finished at once: each reads or writes a guest's memory.
 const PARALLEL: usize = 4;
@@ -250,6 +255,10 @@ impl<D: Driver + 'static> Engine<D> {
             let failure = RestoreFailure::InDoubt { vm: None, error };
             return Err(settle_failed_restore(core, row, &restoring, failure)?);
         };
+        if let Some(error) = self.never_bound(row, execution, &live) {
+            let failure = end_after_failure(core, operation.operation_id, live, error);
+            return Err(settle_failed_restore(core, row, &restoring, failure)?);
+        }
         match self.set_up_adopted(row, operation, execution, &live) {
             Ok(()) => commit_restored(core, row, &restoring, execution, live).map(|_| ()),
             Err(error) => {
@@ -259,6 +268,35 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 Err(settle_failed_restore(core, row, &restoring, failure)?)
             }
+        }
+    }
+
+    /// What the guest of `live` answers where its service never took the run that the
+    /// interrupted resume gave it. None where it did, where its agent is no service, and where it
+    /// does not answer: it is asked again once it runs.
+    fn never_bound(
+        &self,
+        row: &SandboxEntry,
+        execution: ExecutionId,
+        live: &LiveVm<D::Vm>,
+    ) -> Option<EngineError> {
+        let core = &self.core;
+        let sandbox = row.sandbox_id;
+        let description = crate::entry::disk_pause::vm_description(core, &live.vm).ok()?;
+        let target = core.run_target(
+            sandbox,
+            row.record.tenancy,
+            execution,
+            live.backend_id,
+            live.generation,
+        );
+        let waiting = CancelFlag::new().or_exit(core.driver.when_ended(&live.vm));
+        let until = Instant::now() + core.settings.after_restore_bound;
+        match core.bind_service(description.spec(), &target, BindFor::Adopt, until, &waiting) {
+            Err(error @ GuestError::Disqualified { .. }) => {
+                Some(wait_failure(sandbox, error, &waiting))
+            }
+            _ => None,
         }
     }
 

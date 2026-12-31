@@ -30,6 +30,7 @@ pub(crate) mod failures;
 pub(crate) mod flat_build;
 pub(crate) mod fork;
 pub(crate) mod going_back;
+mod guest_operations;
 pub(crate) mod handoff;
 pub(crate) mod held;
 pub(crate) mod holding;
@@ -148,8 +149,8 @@ pub use register::{
     read_tools_drive, sentry_boot_line, sentry_of,
 };
 pub use registered::{
-    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, daemon_of, read_reference,
-    read_registered,
+    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, boots_kernel_of, daemon_of,
+    read_reference, read_registered, restore_format_of,
 };
 pub use relief::{FreeDisk, ReliefReport};
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};

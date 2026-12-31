@@ -214,6 +214,9 @@ pub struct EngineSettings {
     pub agent_probe_period: Duration,
     /// The bound of one probe of an agent.
     pub agent_probe_check_bound: Duration,
+    /// `vmm.cloud_hv.guest_boot_timeout_secs`: how long a firmware guest's boot may take until
+    /// its agent answers; none on a node whose guests boot its kernel.
+    pub guest_boot_timeout: Option<Duration>,
     /// Missed probes in a row after which an agent is reported unresponsive.
     pub agent_probe_misses: u32,
     /// `lifecycle.orphan_age_guard_secs`: unclaimed files younger than this stay.
@@ -443,6 +446,7 @@ impl EngineSettings {
             sweep_interval: Duration::from_secs(10),
             agent_probe_period: Duration::from_secs(60),
             agent_probe_check_bound: Duration::from_millis(5_000),
+            guest_boot_timeout: None,
             agent_probe_misses: 3,
             orphan_age_guard: Duration::from_secs(600),
             default_ttl_secs: 86_400,
@@ -548,6 +552,7 @@ impl EngineSettings {
         settings.terminal_retention = Duration::from_secs(lifecycle.terminal_retention_secs);
         settings.sweep_interval = Duration::from_secs(lifecycle.sweep_interval_secs);
         settings.agent_probe_period = Duration::from_secs(lifecycle.agent_probe_period_secs);
+        settings.guest_boot_timeout = control.vmm.cloud_hv.guest_boot_timeout();
         settings.orphan_age_guard = Duration::from_secs(lifecycle.orphan_age_guard_secs);
         settings.default_ttl_secs = lifecycle.expire_ttl.secs();
         settings.default_idle_secs = lifecycle.idle_pause_ttl.secs();
@@ -680,6 +685,28 @@ impl EngineSettings {
     /// The directory of the kills the store could not record.
     pub fn unrecorded_kills_dir(&self) -> PathBuf {
         self.run_dir.join("unrecorded-kills")
+    }
+
+    /// The profile of the node's guests; a node that names no guest of its own runs Linux ones.
+    pub fn guest_profile(&self) -> &'static agentrun_artifact_format::GuestProfile {
+        (self.guest_base.as_ref()).map_or(&agentrun_artifact_format::profile::LINUX, |base| {
+            base.runtime.profile()
+        })
+    }
+
+    /// Whether the node's guests run Android, whose boot goes on after its agent answers.
+    pub(crate) fn boots_android(&self) -> bool {
+        self.guest_profile().bootstrap == agentrun_artifact_format::Bootstrap::AndroidInit
+    }
+
+    /// How long a create of the node's own API waits where its caller does not say: a minute, and
+    /// what the boot of a firmware guest may take before, or that of Android after.
+    pub fn create_wait(&self) -> Duration {
+        let boot = match self.boots_android() {
+            true => crate::android_guest::ANDROID_BOOT,
+            false => self.guest_boot_timeout.unwrap_or_default(),
+        };
+        (Duration::from_secs(60) + boot).min(self.max_create_budget)
     }
 
     /// What a cold boot of a sandbox of `class` takes on its line after the layout's words: the

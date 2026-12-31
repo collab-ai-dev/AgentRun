@@ -35,7 +35,7 @@ use agentrun_identity::SandboxId;
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, frame_length};
 use agentrun_node_store::{NodeState, RowChange, RowObserver, SandboxEntry};
-use agentrun_vmm_driver::jail::run_dir::RunDir;
+use agentrun_vmm_driver::jail::run_dir::{FRAMEBUFFER_LINK, MOUSE_SOCKET, RunDir, TABLET_SOCKET};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use prost::Message;
@@ -146,13 +146,6 @@ pub fn export_entry(entry: &crate::subsystems::ExportTableEntry) -> Option<wire:
     })
 }
 
-/// The desktop devices' names in a VMM's run directory.
-pub const FRAMEBUFFER: &str = "framebuffer";
-/// The tablet's datagram socket.
-pub const TABLET: &str = "tablet.sock";
-/// The mouse's datagram socket.
-pub const MOUSE: &str = "mouse.sock";
-
 /// Where the network plane sends: a connection to the network process, or nothing yet.
 pub trait NetLink: Send + Sync {
     /// Sends one message; never blocks the caller.
@@ -243,9 +236,9 @@ pub fn route_of(system_dir: &Path, entry: &SandboxEntry, held: bool) -> Option<w
     let desktop = (run_dir.as_ref())
         .filter(|_| record.display)
         .map(|dir| wire::DesktopDevices {
-            framebuffer: device(dir, FRAMEBUFFER),
-            tablet: device(dir, TABLET),
-            mouse: device(dir, MOUSE),
+            framebuffer: device(dir, FRAMEBUFFER_LINK),
+            tablet: device(dir, TABLET_SOCKET),
+            mouse: device(dir, MOUSE_SOCKET),
         });
     let resume_mode = matches!(entry.state, NodeState::Paused | NodeState::Archiving).then(|| {
         let cold = record

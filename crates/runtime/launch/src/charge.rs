@@ -529,6 +529,14 @@ impl ChargePolicy {
         }
     }
 
+    /// The policy of a PVM host, whose kernel keeps `mib_per_guest_gib` MiB of shadow page tables
+    /// for each GiB of a guest.
+    pub fn with_shadow_pages(mut self, mib_per_guest_gib: u64) -> Self {
+        let per_guest_gib = &mut self.overhead.memory_per_guest_gib_mib;
+        *per_guest_gib = per_guest_gib.saturating_add(mib_per_guest_gib);
+        self
+    }
+
     /// The overhead.
     pub const fn overhead(&self) -> &Overhead {
         &self.overhead

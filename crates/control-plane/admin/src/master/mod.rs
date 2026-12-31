@@ -294,6 +294,13 @@ impl<P: Ports> MasterRound<P> {
         let without_token = admitted.iter().filter(has_none).count();
         let without_token = i64::try_from(without_token).unwrap_or(i64::MAX);
         ctx.metrics.nodes_without_token.set(without_token);
+        let is_open = |node: &&NodeRecord| {
+            let stated = node.cpu.meltdown.as_deref();
+            stated.is_some_and(|line| line.starts_with("Vulnerable"))
+        };
+        let open = admitted.iter().filter(is_open).count();
+        let open = i64::try_from(open).unwrap_or(i64::MAX);
+        ctx.metrics.nodes_open_to_meltdown.set(open);
 
         let probed = ctx.settings.probe_timeout + budget::REAP;
         let body = reap::run(ctx, &registry, &mut facts, &mut memory.reap, held);

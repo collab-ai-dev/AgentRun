@@ -1,6 +1,6 @@
-//! The tools pin of a template version: the image of a release, and the kernel where the backend
-//! boots one, that every start of the version boots. A pin follows from the version's root and
-//! start alone, and is never changed.
+//! The tools pin of a template version: the image of a release that every start of the version
+//! boots, and where the backend boots a kernel, the release's kernel for each kind of node. A pin
+//! follows from the version's root and start alone, and is never changed.
 
 use agentrun_internal_api::models::{
     NodeBackend, TemplateRuntime, TemplateRuntimeBoot, TemplateTools, ToolsImage, ToolsKernel,
@@ -47,24 +47,19 @@ impl Pinned<'_> {
         use template_platform::{Architecture, Os};
 
         let os = self.runtime.map_or(Os::Linux, |r| r.platform.os);
+        // An Android guest runs the Linux agent, from the same drive.
         let system = match os {
-            Os::Linux => tools_image::System::Linux,
+            Os::Linux | Os::Android => tools_image::System::Linux,
             Os::Windows => tools_image::System::Windows,
             Os::Macos => tools_image::System::Macos,
-            Os::Android => {
-                return tell(
-                    Refusal::LifecycleConflict,
-                    "no tools release serves an android guest",
-                );
-            }
         };
         let architecture = self.runtime.map(|r| match r.platform.architecture {
             Architecture::X8664 => tools_image::Architecture::X8664,
             Architecture::Aarch64 => tools_image::Architecture::Aarch64,
         });
         let flavor = match (os, self.envd) {
-            (Os::Linux, true) => tools_image::Flavor::Envd,
-            (Os::Linux, false) => tools_image::Flavor::Plain,
+            (Os::Linux | Os::Android, true) => tools_image::Flavor::Envd,
+            (Os::Linux | Os::Android, false) => tools_image::Flavor::Plain,
             _ => tools_image::Flavor::Agent,
         };
         let boots_kernel = self
@@ -81,7 +76,9 @@ impl Pinned<'_> {
             NodeBackend::CloudHv => Some(tools_kernel::Backend::CloudHv),
             NodeBackend::Simulated => None,
         }
-        .filter(|_| boots_kernel);
+        // A release's kernels are Linux guests'. Android boots its node's own, which has what
+        // Android asks of a kernel.
+        .filter(|_| boots_kernel && os == Os::Linux);
         Ok(Wanted {
             system,
             architecture,
@@ -108,11 +105,6 @@ pub fn pin(tx: &mut dyn Tx, of: &Pinned<'_>) -> Result<TemplateTools> {
             ),
         );
     };
-    let kernel = match wanted.kernel {
-        Some(backend) => Some(kernel(&release, &image, backend)?),
-        None => None,
-    };
-    // The stage of a release checked its kernels against its sentries: the pair is one.
     if wanted.sentry && image.sentry_revision.is_none() {
         return refuse(
             Refusal::LifecycleConflict,
@@ -123,10 +115,14 @@ pub fn pin(tx: &mut dyn Tx, of: &Pinned<'_>) -> Result<TemplateTools> {
             ),
         );
     }
+    let kernels = match wanted.kernel {
+        Some(backend) => Some(kernels(&release, &image, backend, wanted.sentry)?),
+        None => None,
+    };
     Ok(TemplateTools {
         release: release.name,
         image,
-        kernel,
+        kernels,
     })
 }
 
@@ -229,26 +225,41 @@ fn image(
     Ok(first.cloned())
 }
 
-fn kernel(
+/// The release's kernels that a start of the version boots, in the order of their kinds: those of
+/// the backend and the image's architecture, and under a guest sentry only those whose switcher is
+/// the sentry's.
+fn kernels(
     release: &ToolsRelease,
     image: &ToolsImage,
     backend: tools_kernel::Backend,
-) -> Result<ToolsKernel> {
+    sentry: bool,
+) -> Result<Vec<ToolsKernel>> {
     let architecture = match image.architecture {
         tools_image::Architecture::X8664 => tools_kernel::Architecture::X8664,
         tools_image::Architecture::Aarch64 => tools_kernel::Architecture::Aarch64,
     };
-    let of = |k: &&ToolsKernel| k.backend == backend && k.architecture == architecture;
-    match release.kernels.iter().flatten().find(of) {
-        Some(kernel) => Ok(kernel.clone()),
-        None => refuse(
+    let of = |k: &&ToolsKernel| {
+        k.backend == backend
+            && k.architecture == architecture
+            && (!sentry || k.switcher_revision == image.sentry_revision)
+    };
+    let mut found: Vec<_> = (release.kernels.iter().flatten().filter(of).cloned()).collect();
+    found.sort_by_key(|kernel| kernel.virt);
+    if found.is_empty() {
+        return refuse(
             Refusal::LifecycleConflict,
             format!(
-                "tools release {} has no kernel for the backend {} on {}",
+                "tools release {} has no kernel for the backend {} on {}{}",
                 release.name,
                 text_of(&backend),
-                text_of(&architecture)
+                text_of(&architecture),
+                if sentry {
+                    " with its sentry's switcher"
+                } else {
+                    ""
+                },
             ),
-        ),
+        );
     }
+    Ok(found)
 }

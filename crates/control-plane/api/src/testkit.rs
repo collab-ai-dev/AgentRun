@@ -564,6 +564,7 @@ pub(crate) fn node(
         kind: None,
         memory_bytes: memory_mib * MIB,
         captures_disks: true,
+        guests: &agentrun_artifact_format::profile::LINUX,
         builds_toolkits: true,
     }
 }

@@ -320,6 +320,7 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
     let captured = Captured {
         capture,
         directory: run.directory.clone(),
+        format: core.driver.restore_format_key(),
         stopped: None,
     };
     seal_snapshot(core, snapshotting, run, &captured)

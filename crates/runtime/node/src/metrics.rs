@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use agentrun_agent_link::ServiceBound;
 use agentrun_launch::{HostObject, RefusalCode};
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 use agentrun_node_store::NodeState;
@@ -173,7 +174,7 @@ pub enum CheckOutcome {
     Missed,
 }
 
-/// What the guest of a startup build did not do, though its checkpoint is right.
+/// What a startup build did not do, though its checkpoint is right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "short")]
 pub enum StartupShort {
@@ -181,6 +182,12 @@ pub enum StartupShort {
     NoReclaim,
     /// It gave back fewer free pages than it was asked for: the checkpoint is larger.
     PagesKept,
+    /// What a first restore reads was not recorded: every cold restore of the checkpoint waits
+    /// for each of its pages.
+    NoFirstReads,
+    /// The guest still read when the recording reached its bound: the list is longer than what
+    /// a first restore needs.
+    FirstReadsUnsettled,
 }
 
 /// Where a pushed startup checkpoint of the node's class stands.
@@ -1125,6 +1132,10 @@ pub struct EngineMetrics {
     pub sandbox_memory_bytes: UsageSeries<false>,
     /// The most memory a sandbox's VMM used since it started.
     pub sandbox_memory_peak_bytes: UsageSeries<false>,
+    /// The shadow page tables that KVM keeps for a sandbox's guest on a PVM host.
+    pub sandbox_shadow_page_table_bytes: UsageSeries<false>,
+    /// The most memory a sandbox's VMM may have, on a PVM host.
+    pub sandbox_memory_limit_bytes: UsageSeries<false>,
     /// The bytes a sandbox's VMM read from its devices since it started.
     pub sandbox_io_read_bytes_total: UsageSeries<true>,
     /// The bytes a sandbox's VMM wrote to its devices since it started.
@@ -1153,6 +1164,10 @@ impl EngineMetrics {
             .replace(readings, |usage| Some(usage.memory_bytes));
         self.sandbox_memory_peak_bytes
             .replace(readings, |usage| usage.memory_peak_bytes);
+        self.sandbox_shadow_page_table_bytes
+            .replace(readings, |usage| Some(usage.shadow_pages?.bytes));
+        self.sandbox_memory_limit_bytes
+            .replace(readings, |usage| usage.shadow_pages?.limit_bytes);
         self.sandbox_io_read_bytes_total
             .replace(readings, |usage| Some(usage.io?.read_bytes));
         self.sandbox_io_write_bytes_total
@@ -1177,6 +1192,14 @@ pub enum PhaseLabel {
     Boot,
     /// The driver's restore.
     Restore,
+    /// The binding of a guest whose agent is a service of its own system: its boot is in it.
+    ServiceBind,
+    /// The part of the binding until the guest's port answered: the boot of its system, or the
+    /// return of its network stack after a restore.
+    ServiceConnect,
+    /// The part of the binding from the first request to the answer that binds: what the guest's
+    /// service does for it, its network above all.
+    ServiceAnswer,
     /// The wait for the guest's agent.
     Readiness,
     /// A capture (a frozen warm build's last phase).
@@ -1215,6 +1238,8 @@ pub enum PhaseLabel {
     CreateGuestSetup,
     /// The template's `after_restore` hook, within the guest's setup.
     CreateAfterRestore,
+    /// The wait until Android has booted, within the guest's setup.
+    CreateAndroidBoot,
     /// The scratch disks mounted, within the guest's setup.
     CreateScratchMount,
     /// The live, placeholder and toolkit mounts, within the guest's setup.
@@ -1387,6 +1412,15 @@ pub fn record_ready(timeline: &mut Timeline<'_>, waited: Duration, parts: &Ready
         timeline.record_nested(PhaseLabel::AgentMarkReady, ready);
     }
     tracing::Span::current().record("attempts", parts.attempts);
+}
+
+/// Ends the lap of a guest service's binding, its two parts nested in it. A guest whose agent is
+/// its init has no binding, and records nothing.
+pub fn record_bound(timeline: &mut Timeline<'_>, bound: Option<&ServiceBound>) {
+    let Some(bound) = bound else { return };
+    timeline.record_nested(PhaseLabel::ServiceConnect, bound.connect);
+    timeline.record_nested(PhaseLabel::ServiceAnswer, bound.request);
+    timeline.lap(PhaseLabel::ServiceBind);
 }
 
 #[cfg(test)]

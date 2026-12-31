@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use agentrun_network_policy::Family;
-use agentrun_rtnl::{AddressRequest, Datagrams, NetlinkSocket, RouteRequest};
+use agentrun_rtnl::{AddressRequest, Datagrams, NetlinkSocket, RouteOrigin, RouteRequest};
 use snafu::ResultExt;
 
 use crate::conntrack::{
@@ -649,6 +649,7 @@ pub fn add_routes<T: Datagrams>(
                 index,
                 gateway,
                 destination: route.destination,
+                origin: RouteOrigin::Boot,
             }),
             RouteTarget::Device => match route.destination {
                 Some(destination) => rtnl.execute(&DeviceRoute {

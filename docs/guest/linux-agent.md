@@ -515,18 +515,19 @@ driver for one): the directory `/sys/bus/platform/drivers/vmgenid` holds a link 
 
 5. On a restore, requires `Ready` to name the seed's machine ID.
 
-6. On a cold boot of an Android guest, runs the Android readiness check until it passes ([Android mode](#android-mode)).
+6. With virtio-fs devices, waits for and mounts them.
 
-7. With virtio-fs devices, waits for and mounts them.
+An Android guest that booted is ready later: once its run's egress is open, the node runs the Android readiness check until it
+passes ([Android mode](#android-mode)).
 
 | Timeout | Default |
 |---|---|
-| Boot budget for the agent's answer | 30 s |
+| The whole wait | Its start's deadline; a firmware guest's boot also `vmm.cloud_hv.guest_boot_timeout_secs` |
 | One connect and exchange | 5 s |
-| Longest gap between attempts | 2 ms |
+| Longest gap between attempts | 2 ms; 100 ms for the management port of a firmware guest, whose system boots for tens of seconds |
 
 A caller's deadline and cancellation bound the wait. **An answer the guest gave disqualifies it; a guest that never answered is
-inconclusive, never lost.** The node's perf log records the connect and the handshake apart, the connects tried and the agent's own
+inconclusive, never lost**, and the error says its last reason. A refusal the guest marks retryable is no answer yet. The node's perf log records the connect and the handshake apart, the connects tried and the agent's own
 marks.
 
 ## The SDK daemon
@@ -639,13 +640,15 @@ pinned; `PURGE_ALL_CACHES` needs `CAP_SYS_ADMIN`; `GET_FILE_ID` answers the inod
 
 | Part | Behavior |
 |---|---|
-| Boot | The node adds `agentrun_android=1`. After it enters `user`, the agent starts `agentrun-agent --android-init`, which runs Android's `/init` as PID 1 of new mount, UTS, IPC, cgroup and PID namespaces, with the guest's cgroup2 mount out of its view. Android's init starts with the fixed arguments `qemu=1 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.selinux=permissive androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=240 androidboot.redroid_fps=30`, then `androidboot.redroid_net_ndns=<n>` and the `androidboot.redroid_net_dns<N>` resolvers; the agent writes the init's PID to `/run/agentrun-agent/android-init.pid` |
-| Network | Android shares the guest's network namespace; the agent's channel is vsock, which Android's routing does not reach. The agent passes the guest's resolvers to Android's init as `androidboot.redroid_net_dns<N>` arguments. Android's network setup clears the link's addresses and cycles IPv6, so the readiness check writes back what it took |
-| Readiness | Once the agent answers, `agentrun-agent --android-ready` passes when Android reports `sys.boot_completed=1` and, with a network, its table for the link holds a default route; without IPv4 the guest then solicits a router, and the node's advertisement names its resolver. `--android-ready [--for-ms N]` polls every 250 ms for a window of 10 s by default and exits 0 ready, 1 not ready yet, 2 when Android's init has not been running for a 5 s grace (a boot that will never complete), 3 when the check failed (the node fails the boot at once) |
-| Commands | `agentrun-agent --android-exec -- PROGRAM` runs in Android's namespaces with the environment Android's init gives its services: the exports of `/init.environ.rc` and `/data/system/environ/classpath`. An IPv4 address write-back runs `/vendor/bin/ipconfigstore` |
+| Boot | The node adds `agentrun_android=1`. After it enters `user`, the agent starts `agentrun-agent --android-init`, which runs Android's `/init` as PID 1 of new mount, UTS, IPC, cgroup and PID namespaces, with the guest's cgroup2 mount out of its view and `PATH=/system/bin:/system/xbin` as its whole environment. Android's init starts with the fixed arguments `qemu=1 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.selinux=permissive androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=240 androidboot.redroid_fps=30`, then, where the guest has IPv4 and an IPv4 resolver, `androidboot.redroid_net_ndns=1` and `androidboot.redroid_net_dns1=<resolver>`: Android's static network takes no IPv6 one. `/run/agentrun-agent/android-init.pid` holds the init's PID and when it started, since a PID alone names another process later. The agent's collector empties the file and logs the exit code or the signal when Android's init ends; nothing starts it again |
+| Network | Android shares the guest's network namespace; the agent's channel is vsock, which Android's routing does not reach. Android sets its IPv4 up from the link's address. That setup clears the link's addresses and turns IPv6 off and on again, so the readiness check gives back, once, what it took: the gateways' permanent neighbours, the IPv6 address and the IPv6 default route, as a route that a router advertised. A guest without IPv4 starts with `/vendor/bin/ipconfigstore` covered: of no address it would make a static network on which Android's boot fails over and over |
+| Readiness | `agentrun-agent --android-ready` passes when Android reports `sys.boot_completed=1` and, with a network, its table for the link holds a default route. Without IPv4 it waits until Android has turned IPv6 on again, gives the network back, sends one router solicitation from `::`, and passes once Android has the route: the node's advertisement names its resolver. `--android-ready [--for-ms N]` polls every 250 ms for a window of 10 s by default and exits 0 ready, 1 not ready yet, 2 when Android's init has not been running for a 5 s grace (a boot that will never complete), 3 when the check failed. The node runs it over and over, each time for 10 s, until it passes, for 180 s and no longer than the start's own deadline. On 2 and 3 it fails the start at once, and so it does when the VMM ends. A restore, a fork and a resume wait for nothing: Android had booted when it was captured |
+| Commands | `agentrun-agent --android-exec -- PROGRAM` runs in Android's namespaces with the environment Android's init gives its services: its own, then the exports of `/init.environ.rc` and of `/data/system/environ/classpath`, the last value of a name winning. A command without it runs in the agent's namespaces, where files are read and written too. It answers the program's exit code, or 128 and the signal; one that cannot run answers as `--env-exec` does |
+
+What an operator makes and sets for such guests is in [android.md](android.md).
 
 The profile admits cold create, restore, startup and memory checkpoints, pause, local resume, automatic pause (which stays on its node
-with no archive delay) and fork, commands, files, forwards and PTYs. It refuses disk snapshots, template publication, warm starts, resize,
+with no archive delay, whatever the tenant's archive policy) and fork, commands, files, forwards and PTYs. It refuses disk snapshots, template publication, warm starts, resize,
 mounts and data disks, a template start, replicas, archive and moves (the sandbox does not survive the loss of its node), rollback, a named
 POSIX user, the public environment APIs, 32-bit images and GPU rendering; a refusal answers `unsupported_combination`, before any
 operation is written, from capabilities the node registers.

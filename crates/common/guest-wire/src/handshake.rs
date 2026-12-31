@@ -6,6 +6,9 @@
 //! request before `Hello` answers `conflict`. After the handshake both ends send `Keepalive`
 //! after 15 s of silence, so a peer is judged by silence and never a quiet command.
 //!
+//! An agent that is a service of its own system is bound on the management port before it takes
+//! a hello, and its hello carries no seed: until then it answers an error marked retryable.
+//!
 //! On a restore the agent takes the seed before it answers: it releases a reclaim the capture
 //! stopped, thaws what the capture froze, sets the realtime clock unless a hello of the same
 //! restore set a later one, writes the machine ID once for each seed, and writes the reclaim age.
@@ -32,9 +35,6 @@ use crate::version::GuestWireVersion;
 /// Both ends send `Keepalive` after this much silence.
 pub const KEEPALIVE_AFTER: Duration = Duration::from_secs(15);
 
-/// The node's bound on the agent's first answer after a boot or a restore.
-pub const BOOT_BUDGET: Duration = Duration::from_secs(30);
-
 /// The node's bound on one connect and exchange.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -44,10 +44,15 @@ pub const MIN_RETRY_GAP: Duration = Duration::from_millis(1);
 /// The longest gap between the node's connect attempts.
 pub const MAX_RETRY_GAP: Duration = Duration::from_millis(2);
 
+/// The longest gap for a guest whose agent is a service of a system that boots itself: its boot
+/// takes tens of seconds, and each attempt wakes the VMM. It is also the gap before a request to
+/// bind the service is sent again.
+pub const SERVICE_RETRY_GAP: Duration = Duration::from_millis(100);
+
 /// The gap before the next connect attempt: one eighth of the time already waited, between 1 ms
-/// and 2 ms.
-pub fn retry_gap(waited: Duration) -> Duration {
-    (waited / 8).clamp(MIN_RETRY_GAP, MAX_RETRY_GAP)
+/// and `longest`.
+pub fn retry_gap(waited: Duration, longest: Duration) -> Duration {
+    (waited / 8).clamp(MIN_RETRY_GAP, longest.max(MIN_RETRY_GAP))
 }
 
 impl IdleReclaim {
@@ -133,6 +138,14 @@ impl Ready {
                 "the root evidence differs from the specification: {reason}"
             ));
         }
+        if let Some(restore) = &expected.restored
+            && self.restored.as_ref() != Some(restore)
+        {
+            return Some(format!(
+                "its service is bound to restore `{}`, not to `{restore}`",
+                self.restored.as_deref().unwrap_or("none")
+            ));
+        }
         if expected.generation_device && self.vm_generation_device != Some(true) {
             return Some(
                 "the guest's kernel binds no VM generation device: guests restored from one \
@@ -151,6 +164,9 @@ pub struct ReadyExpectation {
     pub root: Option<RootExpectation>,
     /// Whether the guest's kernel must bind a VM generation device.
     pub generation_device: bool,
+    /// The restore that the guest's service must be bound to; none is not compared. A guest that
+    /// takes a seed is held to the one its hello carried.
+    pub restored: Option<String>,
 }
 
 /// The root a guest's specification lays out. Devices are named as the guest names them,
@@ -160,10 +176,21 @@ pub struct RootExpectation {
     pub transport: RootfsTransport,
     /// The device the root is mounted from; none is not compared.
     pub device: Option<String>,
+    /// The volume of a disk that the guest's own system made; none is not compared.
+    pub volume: Option<VolumeExpectation>,
     /// Whether the root is writable; none is not compared.
     pub writable: Option<bool>,
     pub dax: bool,
     pub lower: LowerExpectation,
+}
+
+/// A volume that the guest's system chose by itself, of a disk that the specification only names
+/// as a whole: it says which volume the guest runs on, and not a recovery one or another disk's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeExpectation {
+    pub filesystem: &'static str,
+    /// What the volume's name begins with: the rest changes from one start to the next.
+    pub source_prefix: &'static str,
 }
 
 /// The lower an overlay root stands on.
@@ -198,6 +225,20 @@ impl RootExpectation {
                 "device is {}, and the specification lays out {device}",
                 actual.device
             ));
+        }
+        if let Some(volume) = self.volume {
+            if actual.filesystem != volume.filesystem {
+                return Some(format!(
+                    "filesystem is `{}`, and the guest's system runs on {}",
+                    actual.filesystem, volume.filesystem
+                ));
+            }
+            if !actual.source.starts_with(volume.source_prefix) {
+                return Some(format!(
+                    "source is `{}`, and the volumes of the guest's system begin with {}",
+                    actual.source, volume.source_prefix
+                ));
+            }
         }
         if let Some(writable) = self.writable
             && actual.read_only == writable

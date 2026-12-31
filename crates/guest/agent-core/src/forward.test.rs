@@ -154,6 +154,15 @@ async fn at_its_bound_the_agent_waits_for_the_prelude_then_answers_forward_exhau
     host.read_to_string(&mut reply).await.unwrap();
     assert_eq!(reply, "ERR forward_exhausted\n");
     serving.await.unwrap();
+    // One that is told so for another reason than the bound, by the same rule.
+    let forwarder = Forwarder::new(4, fast());
+    let (mut host, agent_side) = tokio::io::duplex(4096);
+    let refusing = tokio::spawn(async move { forwarder.refuse(agent_side).await });
+    host.write_all(b"FORWARD 80\n").await.unwrap();
+    let mut reply = String::new();
+    host.read_to_string(&mut reply).await.unwrap();
+    assert_eq!(reply, "ERR guest_port_unavailable\n");
+    refusing.await.unwrap();
     // A peer that sends no prelude hears the same after the wait.
     let forwarder = Forwarder::new(0, fast());
     let (mut host, agent_side) = tokio::io::duplex(4096);

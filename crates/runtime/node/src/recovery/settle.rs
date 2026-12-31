@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_node_store::{NodeState, WriterUse};
 use agentrun_vmm_driver::Driver;
+use agentrun_vmm_ir::VmSpec;
 use parking_lot::{Condvar, Mutex};
 
 use crate::engine::{Access, Core, Engine, FenceReason, GateState, Phase};
 use crate::guest_settings::{GuestSettings, RunStart};
 use crate::metrics::METRICS;
 use crate::progress::RECOVERY;
+use crate::service_guest::BindFor;
 use crate::subsystems::{CancelFlag, GuestError, GuestHello, GuestTarget};
 
 /// What the settling phase found.
@@ -149,28 +151,42 @@ impl<D: Driver + 'static> Engine<D> {
             let exit = core
                 .live
                 .with(&sandbox, |live| core.driver.when_ended(&live.vm));
+            let description = core.live.with(&sandbox, |live| {
+                crate::entry::disk_pause::vm_description(core, &live.vm)
+            });
             // The interval in force reaches a guest that ran on; what its sandbox asked it keeps.
-            let settings = core
-                .live
-                .with(&sandbox, |live| adopted_settings(core, &live.vm))
-                .unwrap_or_default();
+            let settings = match &description {
+                Some(Ok(description)) => adopted_settings(core, description.spec()),
+                _ => GuestSettings::default(),
+            };
             let waiting = match exit {
                 Some(exit) => CancelFlag::new().or_exit(exit),
                 None => CancelFlag::new(),
             };
-            let answer = core
-                .guest
-                // The node gated this guest when it started it.
-                .wait_ready(
-                    &target,
-                    GuestHello {
-                        restore: None,
-                        settings,
-                    },
-                    &agentrun_guest_wire::ReadyExpectation::default(),
-                    Instant::now() + core.settings.agent_probe_check_bound,
-                    &waiting,
-                );
+            // Each of the two exchanges has the bound of one probe.
+            let until = || Instant::now() + core.settings.agent_probe_check_bound;
+            // A service that lost the binding of its run started again: the run is gone.
+            let held = match &description {
+                Some(Ok(description)) => {
+                    let spec = description.spec();
+                    core.bind_service(spec, &target, BindFor::Adopt, until(), &waiting)
+                }
+                _ => Ok(None),
+            };
+            let answer = held.and_then(|_| {
+                core.guest
+                    // The node gated this guest when it started it.
+                    .wait_ready(
+                        &target,
+                        GuestHello {
+                            restore: None,
+                            settings,
+                        },
+                        &agentrun_guest_wire::ReadyExpectation::default(),
+                        until(),
+                        &waiting,
+                    )
+            });
             let mut one = SettleReport::default();
             match answer {
                 Ok(_) => {
@@ -252,13 +268,9 @@ impl<D: Driver + 'static> Engine<D> {
 /// What the settling pass says to a guest that ran on: the interval in force. Its idle caches
 /// stay as its sandbox asked, so nothing is said of them; a guest whose description does not
 /// read is told nothing.
-fn adopted_settings<D: Driver + 'static>(core: &Core<D>, vm: &D::Vm) -> GuestSettings {
+fn adopted_settings<D: Driver + 'static>(core: &Core<D>, spec: &VmSpec) -> GuestSettings {
     let every = core.settings.trim_free_lists_secs;
-    crate::entry::disk_pause::vm_description(core, vm)
-        .and_then(|description| {
-            GuestSettings::of_start(RunStart::Boot, description.spec(), every, None)
-        })
-        .unwrap_or_default()
+    GuestSettings::of_start(RunStart::Boot, spec, every, None).unwrap_or_default()
 }
 
 #[cfg(test)]

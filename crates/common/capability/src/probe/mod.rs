@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use crate::capability::{HostCapability, ProbeSource};
 use crate::decision::ProbeOutcome;
+use crate::doctor::HostLines;
 
 mod command;
 pub(crate) mod judge;
@@ -30,6 +31,11 @@ pub trait Prober {
     /// What the operator should know that refuses nothing: the doctor prints it.
     fn warnings(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// What the host says of itself that no check judges.
+    fn host_lines(&self) -> HostLines {
+        HostLines::default()
     }
 
     /// The kernel precondition of `capability`, probed before its proof is taken: a crate that
@@ -169,6 +175,18 @@ impl Prober for HostProber {
         #[cfg(not(target_os = "linux"))]
         {
             Vec::new()
+        }
+    }
+
+    fn host_lines(&self) -> HostLines {
+        #[cfg(target_os = "linux")]
+        let kernel = Some(linux::kernel_release());
+        #[cfg(not(target_os = "linux"))]
+        let kernel = None;
+        HostLines {
+            kernel,
+            meltdown: crate::meltdown_line(),
+            kvm_abi: None,
         }
     }
 

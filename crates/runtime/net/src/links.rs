@@ -1,9 +1,9 @@
 //! The rtnetlink requests the hub needs beyond those `agentrun-rtnl` defines: a veth pair whose
 //! peer is made in another namespace, a dummy device, a link's MAC, MTU and state in one
 //! request, a link with no queue discipline, a link's deletion, a route to a device or a local
-//! route in a table, and a fwmark rule. Each is an `agentrun_rtnl::Request`, so the same socket sends it.
+//! route in a table, the deletion of a link's multicast route, and a fwmark rule. Each is an `agentrun_rtnl::Request`, so the same socket sends it.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use agentrun_rtnl::Request;
 
@@ -19,6 +19,7 @@ const NLA_F_NESTED: u16 = 0x8000;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_NEWRULE: u16 = 32;
 const RTM_NEWQDISC: u16 = 36;
 
@@ -43,6 +44,7 @@ const RT_SCOPE_LINK: u8 = 253;
 const RTN_UNICAST: u8 = 1;
 const RTN_LOCAL: u8 = 2;
 const RT_TABLE_MAIN: u32 = 254;
+const RT_TABLE_LOCAL: u8 = 255;
 
 const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
@@ -345,6 +347,28 @@ impl Request for DeviceRoute {
     }
 }
 
+/// Deletes the route of every IPv6 multicast address (`ff00::/8`, table `local`) that the kernel
+/// gave a link as it came up (`RTM_DELROUTE`); a link without one answers `ESRCH`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeleteMulticastRoute {
+    /// The link's index.
+    pub index: u32,
+}
+
+impl Request for DeleteMulticastRoute {
+    const NAME: &'static str = "the deletion of a link's multicast route";
+
+    fn encode(&self, sequence: u32) -> Result<Vec<u8>, agentrun_rtnl::Error> {
+        // struct rtmsg: the family, the prefix, the table; who made the route, its scope and its
+        // type are not asked about.
+        let header = [AF_INET6, 8, 0, 0, RT_TABLE_LOCAL, 0, 0, 0, 0, 0, 0, 0];
+        let mut m = Builder::new(RTM_DELROUTE, 0, sequence, &header);
+        let every = Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0);
+        m.attr(RTA_DST, &every.octets()).u32(RTA_OIF, self.index);
+        Ok(m.finish())
+    }
+}
+
 /// A rule that sends packets of a firewall mark to a table (`RTM_NEWRULE`); an existing one
 /// answers `EEXIST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +416,11 @@ impl Request for FwmarkRule {
 /// Whether an rtnetlink error is the kernel's `EEXIST`: the object stands already.
 pub fn exists(error: &agentrun_rtnl::Error) -> bool {
     matches!(error, agentrun_rtnl::Error::Kernel { errno: 17, .. })
+}
+
+/// Whether an rtnetlink error is the kernel's `ESRCH`: no such route.
+pub fn no_route(error: &agentrun_rtnl::Error) -> bool {
+    matches!(error, agentrun_rtnl::Error::Kernel { errno: 3, .. })
 }
 
 /// Whether an rtnetlink error is the kernel's `ENODEV`: no link of that name or index.

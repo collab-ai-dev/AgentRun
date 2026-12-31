@@ -84,11 +84,13 @@ fn block_guest() -> ReadyExpectation {
         root: Some(RootExpectation {
             transport: RootfsTransport::Block,
             device: Some("vda".into()),
+            volume: None,
             writable: Some(true),
             dax: false,
             lower: LowerExpectation::Absent,
         }),
         generation_device: true,
+        restored: None,
     }
 }
 

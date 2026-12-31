@@ -1,6 +1,7 @@
 //! The `vmm` section: the backend, its binaries and kernels, and its tunables.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -38,6 +39,18 @@ pub const MACOS_VCPUS_MAX: u32 = 64;
 
 /// The fewest MiB of a macOS runtime's shape.
 pub const MACOS_MEMORY_MIB_MIN: u64 = 4_096;
+
+/// How long a Windows guest's boot may take where the node file does not say.
+pub const WINDOWS_BOOT_TIMEOUT_SECS: u64 = 300;
+
+/// How long a macOS guest's boot may take where the node file does not say.
+pub const MACOS_BOOT_TIMEOUT_SECS: u64 = 600;
+
+/// The least limit of a firmware guest's boot: on a quiet host its agent answers after 30 s.
+const BOOT_TIMEOUT_MIN_SECS: u64 = 120;
+
+/// The longest limit of a firmware guest's boot.
+const BOOT_TIMEOUT_MAX_SECS: u64 = 3_600;
 
 /// The most MiB of a macOS runtime's shape: 1 TiB, what its firmware tables fit.
 pub const MACOS_MEMORY_MIB_MAX: u64 = 1 << 20;
@@ -207,6 +220,11 @@ impl RuntimeSettings {
             self.architecture() == HOST_ARCHITECTURE,
             &key("platform.architecture"),
             "the host's architecture",
+        );
+        check.rule(
+            self.platform.os != GuestOs::Android || self.architecture() == "x86_64",
+            &key("platform.architecture"),
+            "x86_64: the one architecture an Android kernel is built for",
         );
         let boot = &self.boot;
         for (named, name) in [
@@ -485,6 +503,9 @@ pub struct CloudHvSettings {
     /// The UEFI firmware a UEFI runtime boots: absolute, read only to everyone, of the
     /// runtime's size and SHA-256.
     pub firmware: Option<PathBuf>,
+    /// How long the boot of a UEFI runtime's guest may take until its agent answers, in seconds;
+    /// [`CloudHvSettings::guest_boot_timeout`] where unset.
+    pub guest_boot_timeout_secs: Option<u64>,
     /// Extra kernel boot arguments.
     pub boot_args: Option<String>,
     /// Kernel features.
@@ -515,6 +536,7 @@ impl Default for CloudHvSettings {
             kernel: None,
             runtime: RuntimeSettings::default(),
             firmware: None,
+            guest_boot_timeout_secs: None,
             boot_args: None,
             kernel_features: KernelFeatures::default(),
             disk_queues: 4,
@@ -541,6 +563,19 @@ impl FirecrackerSettings {
 }
 
 impl CloudHvSettings {
+    /// How long a guest's boot may take until its agent answers: a UEFI runtime's, whose system
+    /// boots for tens of seconds, by its system where the file names none. A guest on the node's
+    /// kernel has no limit but its start's own.
+    pub fn guest_boot_timeout(&self) -> Option<Duration> {
+        let secs = self
+            .guest_boot_timeout_secs
+            .unwrap_or(match self.runtime.platform.os {
+                GuestOs::Macos => MACOS_BOOT_TIMEOUT_SECS,
+                _ => WINDOWS_BOOT_TIMEOUT_SECS,
+            });
+        self.runtime.is_uefi().then(|| Duration::from_secs(secs))
+    }
+
     /// Each Cloud Hypervisor VMM's account and core dumps.
     pub fn account(&self) -> VmmAccount {
         VmmAccount {
@@ -552,6 +587,12 @@ impl CloudHvSettings {
 }
 
 impl VmmSettings {
+    /// Whether the node's guests run Android, which Firecracker alone boots.
+    pub fn boots_android(&self) -> bool {
+        self.backend != Some(Backend::CloudHv)
+            && self.firecracker.runtime.platform.os == GuestOs::Android
+    }
+
     pub(crate) fn check(&self, check: &mut Check) {
         let Some(backend) = self.backend else {
             check.fail(
@@ -651,7 +692,20 @@ impl VmmSettings {
                 "vmm.cloud_hv.firmware",
                 "named only with a uefi runtime",
             );
+            check.rule(
+                self.cloud_hv.guest_boot_timeout_secs.is_none(),
+                "vmm.cloud_hv.guest_boot_timeout_secs",
+                "named only with a uefi runtime: another guest's boot ends with its start",
+            );
             return;
+        }
+        if let Some(secs) = self.cloud_hv.guest_boot_timeout_secs {
+            check.range(
+                "vmm.cloud_hv.guest_boot_timeout_secs",
+                secs,
+                BOOT_TIMEOUT_MIN_SECS,
+                BOOT_TIMEOUT_MAX_SECS,
+            );
         }
         runtime.check_uefi(check);
         check.rule(

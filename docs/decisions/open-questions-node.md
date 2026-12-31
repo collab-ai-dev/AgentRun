@@ -55,14 +55,6 @@ start of the control process, so a control process restarted in the same OS proc
 daemon's simulated backend takes the process-wide host of its system directory (`SimHost::shared`); a development node
 runs one control process per OS process, so nothing else changes.
 
-### A macOS guest's second pointer
-
-[guest/macos.md](../guest/macos.md) gives a macOS launch a tablet and a mouse, and the pointer requests of
-[guest/desktop-services.md](../guest/desktop-services.md#screen-and-pointer) include wheel turns, which only the mouse
-(relative axes and a wheel) carries; the node stages, moves and rewrites one pointer socket. **Meanwhile**: the VMM serves
-`input` entries of both kinds and the driver's model names both, but a create and a restore describe the tablet alone,
-until the pointer service lends the mouse's socket beside the tablet's.
-
 ## Found while building the node's lifecycle verbs
 
 ### What the binding digest of a native admission names
@@ -231,8 +223,9 @@ which a sealed file reads as zero; and a map page every folded delta inherits wh
 own boot of the template" and calls a checkpoint sealed on disk when "the manifest exists and decodes", but a pause of the disks alone has
 no VMM to write a manifest, and no page defines the fingerprint. **Reading taken**: the node writes the manifest itself,
 `disk-checkpoint.json` (mode 0400) in the checkpoint directory: the VM's description at the pause (from the driver, else the VM's owner
-manifest), the template reference, and the fingerprint, a SHA-256 of the template's kernel, command line, guest runtime, agent wire and
-network profile. It is written once the guest is paused and its writers are sealed, and before the VM is ended, so a manifest
+manifest), the template reference, and the fingerprint, a SHA-256 of what the disks depend on: the backend, the template and its content,
+the guest's system and architecture, how the root is attached (layout and block size), its images, and the data disks. The kernel, command line, agent,
+network profile and CPU template are the node's at the resume and no part of it: the data must stay reachable after each of them changed. It is written once the guest is paused and its writers are sealed, and before the VM is ended, so a manifest
 that decodes always stands beside whole disks: recovery retains and records it, then ends an adopted VM, as it does for a memory checkpoint. A resume whose fingerprint differs from the node's boot of
 the template now is refused `artifact_unavailable` and the row stays paused. The disks' bases are linked as `drive-<i>.img` and the
 sealed writers held as a memory pause's are; nothing of memory is written.

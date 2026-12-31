@@ -639,7 +639,12 @@ pub(crate) fn resolve_published<D: Driver + 'static>(
     let started = std::time::Instant::now();
     let left = || budget.saturating_sub(started.elapsed());
     let (mut remote, disks) = resolver_of(resolver)?
-        .checkpoint(source, create.sandbox_id, deadline_of(budget))
+        .checkpoint(
+            source,
+            create.sandbox_id,
+            internal::ResumeMode::MemoryRestore,
+            deadline_of(budget),
+        )
         .context(crate::error::ResolveSnafu {
             what: "a published snapshot",
         })?;
@@ -1037,7 +1042,12 @@ async fn pause<D: Driver + 'static>(
     // `reuse` is a hint of how often the snapshot is restored, never a promise: the node prices
     // a clone of the checkpoint at its first restore either way.
     let mutation = mutation_of(&request.mutation, &sandbox, None)?;
-    let plan = pause_plan(&request)?;
+    let guests = shared.engine.settings().guest_profile();
+    let archives = guests.admits(agentrun_artifact_format::GuestOperation::Archive);
+    let plan = pause_plan(&request)?.filter(|plan| {
+        let by_tenant = plan.owner == ArchiveOwner::Node && request.tenant_delay == Some(true);
+        archives || !by_tenant
+    });
     let pause = PauseRequest {
         mutation,
         filesystem_only: request.kind == internal::PauseKind::FilesystemOnly,
@@ -1406,7 +1416,12 @@ async fn restore<D: Driver + 'static>(
                     return Ok(None);
                 };
                 let closure = resolver
-                    .checkpoint(&request.source, sandbox, deadline_of(left))
+                    .checkpoint(
+                        &request.source,
+                        sandbox,
+                        request.resume_mode,
+                        deadline_of(left),
+                    )
                     .context(crate::error::ResolveSnafu {
                         what: "an archived checkpoint",
                     })?;
@@ -2614,7 +2629,12 @@ async fn template_targets<D: Driver + 'static>(
         let files = crate::tools_push::PushedFiles::of(&push);
         let (answer, chains, templates) = {
             let mut targets = shared.targets.lock();
-            let answer = targets.accept(push, shared.owner.backend, &shared.settings.origins)?;
+            let answer = targets.accept(
+                push,
+                shared.owner.backend,
+                shared.engine.virt(),
+                &shared.settings.origins,
+            )?;
             (
                 answer,
                 crate::targets::flat_memory_chains(targets.templates()),
@@ -2656,6 +2676,7 @@ async fn template_targets<D: Driver + 'static>(
                 &templates,
                 crate::tools_push::GuestArchitecture::host(),
                 shared.owner.backend,
+                shared.engine.virt(),
             );
             let holder = crate::tools_push::EngineHolder::new(shared.engine.clone());
             shared.tools.push(Arc::new(holder), set);

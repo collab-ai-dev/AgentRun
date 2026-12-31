@@ -51,7 +51,8 @@ at boot, so it makes the JIT's 2 MiB pack before any startup snapshot; without i
 that applies it.
 
 **Each kernel ships with its attestation** `<kernel>.manifest`: `schema_version=1`, `kernel_sha256`, `kernel_release`,
-`recipe_sha256`, `config_sha256` and `switcher_revision` (the switcher patch's interface revision, or `none`). At start a
+`recipe_sha256`, `config_sha256`, `switcher_revision` (the switcher patch's interface revision, or `none`) and `virt` (the kind of node it boots on:
+`pvm` for the PVM recipe, `hardware` for every other), from which a tools release takes the kernel's kind. At start a
 node reads the attestation beside each linked backend's kernel: a `kernel_sha256` that does not match the kernel's bytes, or
 a malformed revision, fails the start; a revision that differs from the configured drive's sentry revision is logged, and a
 sentry start of a node-configuration template on that backend is refused as infeasible.
@@ -126,14 +127,16 @@ architecture.
 ### Tools releases and pins
 
 A **tools release** is an operator's versioned set of tools images (one per system and architecture) and **guest kernels**
-(at most one per backend and architecture, at most 8: `{architecture, backend, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses an image that no guest of its system can use: a Linux guest
+(at most one per backend, architecture and kind of node, at most 8: `{architecture, backend, virt, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses an image that no guest of its system can use: a Linux guest
 takes a `plain` or an `envd` drive in the `tools-erofs` format, every other guest an `agent` disk in `agent-disk-fat32` with no sentry, and an image names the version and the
-commit of its SDK daemon exactly where it holds one. It refuses a kernel whose switcher
-revision differs from the sentry revision of a sentry drive of its architecture, and a drive that carries a sentry without its
+commit of its SDK daemon exactly where it holds one. It refuses a kernel for hardware nodes whose switcher
+revision differs from the sentry revision of a sentry drive of its architecture, a kernel for PVM nodes of another backend than Firecracker or another architecture than x86_64, and a drive that carries a sentry without its
 revision. **A registered template version pins one image of a release for its life, and, for a Linux guest of Firecracker or
-Cloud Hypervisor, that release's kernel for its backend and architecture**; every boot of the version takes them. A release with
-no such kernel cannot be pinned by such a version (`409`), and a sentry start needs the kernel's switcher revision to equal the
-drive's sentry revision. Windows, macOS and Android versions pin no kernel. The node takes the image from its tools pool or fetches it from its
+Cloud Hypervisor, that release's kernel for its backend and architecture for each kind of node the release serves**; every boot of the version takes them, and a node boots
+the kernel of its own kind ([control-plane/templates.md](../control-plane/templates.md#tools-releases)). A release with
+no such kernel cannot be pinned by such a version (`409`), and a sentry start pins only a kernel whose switcher revision is the
+drive's sentry revision. Windows, macOS and Android versions pin no kernel. An Android version pins the `plain` Linux drive, whose agent has the Android
+mode, and its guests boot their node's own kernel: a node refuses an Android version that names one. The node takes the image from its tools pool or fetches it from its
 durable origin by digest, in one flight per digest, within a fetch budget. The push owner holds the images of every
 staged and active release and those its template targets pin; once a push is taken it evicts any other image older than
 an hour, except its configured drives. A guest that has the image open keeps reading it, and a restore or a cold-boot
@@ -422,8 +425,8 @@ guest runs its agent from it, so an agent upgrade needs no new image.
 
 | Item | Value |
 |---|---|
-| Build | A 64 MiB raw GPT image, one partition of type `0700` with one FAT32 volume `ARAGENT`, a disk and partition GUID fixed per system; it holds the agent and the desktop helper. A macOS agent is signed with a certificate whose key the builder keeps outside the repository, identifier `run.agent.agentrun-agent-macos` |
-| Attestation | `format=agent-disk-fat32`, `guest_os`, `volume_label`, `disk_guid`, `partition_guid`, the digests of the disk, the agent and the helper, `agent_wire_version` |
+| Build | A 64 MiB raw GPT image, one partition of type `0700` with one FAT32 volume `ARAGENT`, a disk and partition GUID fixed per system; it holds the agent and the desktop helper. A macOS agent is signed with a certificate whose key the builder keeps outside the repository, identifier `run.agent.agentrun-agent-macos`; the disk's writer reads the designated requirement back from the signed program and writes no disk of an agent that is unsigned, signed ad hoc or signed under another name |
+| Attestation | `format=agent-disk-fat32`, `guest_os`, `volume_label`, `disk_guid`, `partition_guid`, the digests of the disk, the agent and the helper, `agent_wire_version`; for macOS also `agent_requirement`, the requirement's text, which no node reads: an image's grants hold for every agent of the same one, and `build-agent-disk.sh --same-signer-as` refuses a disk of another |
 | Import | A node whose Cloud Hypervisor runtime boots UEFI imports its configured tools image as the agent disk of its system; it refuses another system's disk, other GUIDs, an agent of a wire major it does not speak, a Linux tools drive, an SDK drive, and a Firecracker driver beside it |
 | Attach | Read-only after the root disk, 512-byte sectors: the firmware boots the root first. A capture records the disk, and a restore is given this node's copy of the same digest |
 | Windows | The image mounts the volume at `C:\Program Files\AgentRun\agent` by its GUID; the service runs the agent there, with no drive letter. The service control manager starts such a service at the end of its automatic starts |
@@ -443,4 +446,5 @@ pays nothing for it, and a daemon upgrade changes only the checkpoints of templa
 3. A sandbox runs one tools image, and one kernel, for its life.
 
 4. A restored guest's kernel is reseeded by its VM generation device before any frame reaches the agent; a guest without
-one is not ready.
+one is not ready. macOS has no driver for one: its agent mixes the node's randomness into the kernel's generator at
+`ServiceResume`, before it takes work.

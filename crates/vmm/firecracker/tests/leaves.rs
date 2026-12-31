@@ -63,6 +63,7 @@ fn ready_leaves_are_kept_taken_oldest_first_and_leftovers_retired() {
         max_sandbox_connections: 16,
         direct_io: false,
         given_back_huge_pages: false,
+        shadow_pages: false,
         pool: PoolConfig {
             low_watermark: 0,
             high_watermark: 0,

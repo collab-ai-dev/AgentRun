@@ -63,29 +63,32 @@ fn a_macos_guest_s_framebuffer_is_made_at_its_size_and_removed_at_its_exit() {
     let id = BackendId::new(BackendKind::CloudHypervisor, 0x1f, 3).unwrap();
     let run_dir = RunDir::new(&dir.path().join("sys"), id);
     run_dir.create(None).unwrap();
-    let path = display.join(format!("{id}.fb"));
+    make_display_dir(&display, &run_dir).unwrap();
+    let path = framebuffer(&display, id);
     // A file an earlier attempt of the same VMM left, of another size, is made again.
     std::fs::write(&path, b"stale").unwrap();
     for _ in 0..2 {
-        make_framebuffer(&path, 1 << 20, None, &run_dir).unwrap();
+        make_framebuffer(&path, 1 << 20, None).unwrap();
         let meta = std::fs::metadata(&path).unwrap();
         assert!(meta.is_file());
         assert_eq!(meta.len(), 1 << 20);
         assert_eq!(meta.mode() & 0o777, 0o660);
-        assert_eq!(std::fs::read_link(run_dir.framebuffer()).unwrap(), path);
+        // The run directory names it, where the node finds the screen.
+        assert_eq!(
+            std::fs::metadata(run_dir.framebuffer()).unwrap().ino(),
+            meta.ino()
+        );
     }
     // The VMM's exit releases its run directory, and the framebuffer with it.
     run_dir.remove().unwrap();
-    assert!(!path.exists());
+    assert!(!path.parent().unwrap().exists());
+    assert!(display.exists());
     assert!(!run_dir.path().exists());
 }
 
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn a_desktop_guest_s_framebuffer_is_refused_off_linux() {
-    let dir = tempfile::tempdir().unwrap();
-    let id = BackendId::new(BackendKind::CloudHypervisor, 0x1f, 3).unwrap();
-    let run_dir = RunDir::new(dir.path(), id);
-    let error = make_framebuffer(&dir.path().join("x.fb"), 1 << 20, None, &run_dir).unwrap_err();
+    let error = make_framebuffer(Path::new("/nowhere/x.fb"), 1 << 20, None).unwrap_err();
     assert!(matches!(error, DriverError::Unsupported { .. }), "{error}");
 }

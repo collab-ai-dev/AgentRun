@@ -25,19 +25,25 @@ fn a_step_plugged_and_unplugged_proves_both() {
             grow: true,
             shrink: true,
             found: "one 128 MiB step plugged and unplugged".to_owned(),
-            booted: true,
+            is_final: true,
         }
     );
     assert_eq!(answer.hint(), None);
     // A VMM that exited after the shrink was proved proved it.
     let late_exit = memory_verdict(Some(128), Some(0), true);
-    assert!(late_exit.grow && late_exit.shrink && late_exit.booted);
+    assert!(late_exit.grow && late_exit.shrink && late_exit.is_final);
 }
 
 #[test]
 fn a_step_that_stays_plugged_proves_the_grow_alone() {
     let answer = memory_verdict(Some(128), Some(64), false);
-    assert!(answer.grow && !answer.shrink && answer.booted, "{answer:?}");
+    assert!(
+        answer.grow && !answer.shrink && !answer.is_final,
+        "{answer:?}"
+    );
+    // Not one block given back is the guest kernel's answer.
+    let whole = memory_verdict(Some(128), Some(128), false);
+    assert!(whole.grow && !whole.shrink && whole.is_final, "{whole:?}");
     assert_eq!(
         answer.found,
         "one 128 MiB step plugged; 64 MiB stayed plugged 5 s after the unplug was asked"
@@ -58,8 +64,8 @@ fn a_step_that_stays_plugged_proves_the_grow_alone() {
 fn a_step_never_plugged_proves_neither() {
     let answer = memory_verdict(Some(0), None, false);
     assert!(!answer.grow && !answer.shrink, "{answer:?}");
-    // The guest booted: what its kernel cannot plug is kept.
-    assert!(answer.booted);
+    // Nobody knows whether the guest booted within the bound: the next start asks again.
+    assert!(!answer.is_final);
     assert_eq!(
         answer.found,
         "0 MiB of a 128 MiB step plugged within 15 s of the boot"
@@ -67,7 +73,7 @@ fn a_step_never_plugged_proves_neither() {
     let hint = answer.hint().unwrap();
     assert!(hint.contains("CONFIG_VIRTIO_MEM"), "{hint}");
     let partial = memory_verdict(Some(64), None, false);
-    assert!(!partial.grow && !partial.shrink && partial.booted);
+    assert!(!partial.grow && !partial.shrink && !partial.is_final);
     let unread = memory_verdict(None, None, false);
     assert_eq!(
         unread.found,
@@ -78,17 +84,17 @@ fn a_step_never_plugged_proves_neither() {
 #[test]
 fn what_a_vmm_that_exited_did_not_prove_is_not_kept() {
     let never = memory_verdict(Some(0), None, true);
-    assert!(!never.grow && !never.booted, "{never:?}");
+    assert!(!never.grow && !never.is_final, "{never:?}");
     assert!(
         never.found.ends_with("; the proof's VMM exited"),
         "{}",
         never.found
     );
     let grown = memory_verdict(Some(128), Some(128), true);
-    assert!(grown.grow && !grown.shrink && !grown.booted, "{grown:?}");
+    assert!(grown.grow && !grown.shrink && !grown.is_final, "{grown:?}");
     // A failure before the guest answered is never kept.
     let failed = MemoryAnswer::failed("vm.boot: refused");
-    assert!(!failed.grow && !failed.shrink && !failed.booted);
+    assert!(!failed.grow && !failed.shrink && !failed.is_final);
     assert_eq!(failed.found, "vm.boot: refused");
 }
 

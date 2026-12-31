@@ -1486,10 +1486,12 @@ fn captured_on_disk<D: Driver + 'static>(
     memory: MemoryForm,
     drops_scratch: bool,
 ) -> Result<Captured> {
-    let description =
-        describe(core, directory).ok_or_else(|| EngineError::ArtifactUnavailable {
-            what: format!("the checkpoint in {}", directory.display()),
-            location: snafu::location!(),
+    let (description, format) =
+        crate::restore::describe_with_format(core, directory).ok_or_else(|| {
+            EngineError::ArtifactUnavailable {
+                what: format!("the checkpoint in {}", directory.display()),
+                location: snafu::location!(),
+            }
         })?;
     Ok(Captured {
         capture: Capture {
@@ -1504,6 +1506,7 @@ fn captured_on_disk<D: Driver + 'static>(
             drops_scratch,
         },
         directory: directory.to_path_buf(),
+        format,
         stopped: None,
     })
 }

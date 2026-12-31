@@ -54,19 +54,26 @@ fn a_whole_disk_needs_its_backend_and_its_block_size() {
     let error = check_description(&windows, &fc, &HostProofs::ALL).unwrap_err();
     assert!(error.to_string().contains("windows"), "{error}");
     assert_eq!(error.disposition(), Disposition::NotApplied);
-    check_description(&windows, &ch, &HostProofs::ALL).unwrap();
-    assert!(
-        check_description(&windows, &sim, &HostProofs::ALL)
-            .unwrap_err()
-            .to_string()
-            .contains("4096-byte")
-    );
-    check_description(
-        &whole_disk(GuestOs::Macos, BlockSize::B4096),
-        &sim,
-        &HostProofs::ALL,
-    )
-    .unwrap();
+    for matrix in [&ch, &sim] {
+        for disk in [BlockSize::B512, BlockSize::B4096] {
+            check_description(
+                &whole_disk(GuestOs::Windows, disk),
+                matrix,
+                &HostProofs::ALL,
+            )
+            .unwrap();
+        }
+    }
+    // The agent disk of such a guest has 512-byte sectors, whatever its root has.
+    let fixed = CapabilityMatrix {
+        guest_block_sizes: GuestBlockSizes::Always4096,
+        ..sim
+    };
+    for disk in [BlockSize::B512, BlockSize::B4096] {
+        let error = check_description(&whole_disk(GuestOs::Macos, disk), &fixed, &HostProofs::ALL)
+            .unwrap_err();
+        assert!(error.to_string().contains("4096-byte"), "{error}");
+    }
 }
 
 #[test]

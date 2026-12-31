@@ -375,6 +375,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<internal::NodeTemplatePublished> {
         let core = &self.core;
         core.check_alive()?;
+        core.admit_operation(agentrun_artifact_format::GuestOperation::DiskSnapshot)?;
         let sandbox = order.sandbox;
         let operation = order.mutation.operation_id;
         let entry = live_row(core, sandbox)?;

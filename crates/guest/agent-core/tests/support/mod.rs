@@ -81,6 +81,8 @@ pub struct FakePlatform {
     pub environment: Mutex<Vec<(String, String)>>,
     /// Whether the guest takes what a hello says of its rest.
     pub rests: AtomicBool,
+    /// The restore that a binding on another port gave the guest.
+    pub bound_restore: Mutex<Option<String>>,
     next_pid: AtomicU32,
 }
 
@@ -94,6 +96,7 @@ impl FakePlatform {
             write_backs_go: parking_lot::Condvar::new(),
             environment: Mutex::default(),
             rests: AtomicBool::new(true),
+            bound_restore: Mutex::default(),
             next_pid: AtomicU32::new(100),
         }
     }
@@ -252,6 +255,10 @@ impl GuestPlatform for FakePlatform {
         }
         self.record.seeds.lock().push(plan.clone());
         Ok(())
+    }
+
+    fn bound_restore_id(&self) -> Option<String> {
+        self.bound_restore.lock().clone()
     }
 
     fn trim_free_lists_every(&self, secs: u32) {

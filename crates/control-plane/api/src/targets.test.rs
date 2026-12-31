@@ -266,6 +266,7 @@ fn entry(kind: Option<NodeKind>) -> NodeEntry {
         cpu_templates: Vec::new(),
         memory_bytes: 64 << 30,
         captures_disks: true,
+        guests: &agentrun_artifact_format::profile::LINUX,
         builds_toolkits: true,
     }
 }
@@ -311,6 +312,57 @@ fn a_running_sandbox_moves_to_a_node_that_reads_what_its_own_saves() {
         &start
     ));
     assert!(!can_take(&source, &silent, VirtRequirement::Pvm, &start));
+    // What it registered with is known without its facts: one that does not read the state would
+    // fail the restore of a guest that has stopped by then.
+    for format in [
+        Some(("firecracker".to_owned(), 2)),
+        Some(("cloud-hypervisor".to_owned(), 3)),
+        None,
+    ] {
+        let other = NodeEntry {
+            restore_format: format,
+            ..entry(Some(NodeKind::Hardware))
+        };
+        assert!(
+            !can_take(&other, &silent, VirtRequirement::Any, &start),
+            "{other:?}"
+        );
+    }
+}
+
+/// The source of a handoff is lost, and the best nodes are of another class: the checkpoint's own
+/// format, which its commit states, leads past them.
+#[test]
+fn a_lost_guest_is_restored_past_the_nodes_that_do_not_read_its_format() {
+    let format = |family: &str| RestoreFormat {
+        family: family.to_owned(),
+        revision: 3,
+    };
+    let nodes = cell_of(
+        4,
+        |n| if n == 3 { 4_096 } else { 1 << 20 },
+        |n, node| {
+            let (family, kind) = match n {
+                3 => ("fc/linux-6.12-pvm", NodeKind::Pvm),
+                _ => ("fc/linux-6.18", NodeKind::Hardware),
+            };
+            node.traits = Arc::new(NodeTraits {
+                kind: Some(kind),
+                restore_formats: vec![format(family)],
+                ..NodeTraits::default()
+            });
+        },
+    );
+    let saved = internal::RestoreFormat {
+        virt: Some(internal::Virt::Pvm),
+        ..internal::RestoreFormat::new("fc/linux-6.12-pvm".to_owned(), 3)
+    };
+    let start = Restore {
+        memory: Some(Memory::of_format("", &saved)),
+        ..restore()
+    };
+    let asked = start.start().unwrap().constraints().clone();
+    assert_eq!(planned(&nodes, 1, asked), ["node-03"]);
 }
 
 #[test]
@@ -394,6 +446,31 @@ fn a_create_asks_of_its_node_what_it_reads_and_nothing_else() {
         }
     );
     // A restore: also all that its checkpoint's memory needs, and where that memory is.
+    // A boot runs where its version has a kernel, and nowhere else.
+    let booted = |virt, kinds: &[NodeKind]| {
+        let boot = Needs {
+            kernels: Some(kinds.to_vec()),
+            ..Needs::default()
+        };
+        boot.constraints(Allowed { virt, ..allowed })
+            .map(|asked| asked.virt)
+    };
+    use NodeKind::{Hardware, Pvm};
+    for (virt, kinds, asked) in [
+        (
+            VirtRequirement::Any,
+            &[Hardware, Pvm][..],
+            VirtRequirement::Any,
+        ),
+        (VirtRequirement::Any, &[Hardware], VirtRequirement::Hardware),
+        (VirtRequirement::Any, &[Pvm], VirtRequirement::Pvm),
+        (VirtRequirement::Pvm, &[Hardware, Pvm], VirtRequirement::Pvm),
+    ] {
+        assert_eq!(booted(virt, kinds).unwrap(), asked, "{virt:?} of {kinds:?}");
+    }
+    let refusal = booted(VirtRequirement::Pvm, &[Hardware]).unwrap_err();
+    assert!(refusal.to_string().contains("no kernel"), "{refusal}");
+
     let restore = Needs {
         template: Some(template),
         origin: one_origin(Some(&checkpoint), Some(&version)).unwrap(),

@@ -147,6 +147,8 @@ A kill of a sandbox that never moved writes no tombstone ([lifecycle/delete-expi
 
 `200` with the record for a local pause (no store write); `202` with an operation for an archived pause (the node commits the archive).
 A request that names no `retention` gets either, by the tenant's policy: with the default policy, which archives at once, it is `202`.
+A guest that no archive can hold (every one but Linux: [guest/README.md](../../guest/README.md)) then stays on its node and answers
+`200`, and `retention: archived` is refused with `400 unsupported_combination`.
 A pause of a paused sandbox answers the record (an archived pause of a local one starts its archive).
 
 `POST /v1/sandboxes/{id}:resume {restart_application?, placement?: local|any, remote_memory?, root?, vcpus?, mem_mib?}` answers `200` with

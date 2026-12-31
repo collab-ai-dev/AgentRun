@@ -181,6 +181,23 @@ fn a_kept_answer_is_read_back_for_its_key_only() {
 }
 
 #[test]
+fn an_answer_of_one_kind_of_kvm_is_not_taken_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("vmm");
+    std::fs::write(&binary, b"one").unwrap();
+    // One host kernel holds both modules, and serves its KVM with either.
+    let under = |module: &str| {
+        let modules = dir.path().join(format!("under-{module}"));
+        std::fs::create_dir_all(modules.join(module)).unwrap();
+        answer_key_on(&[&binary], &modules).unwrap()
+    };
+    let (pvm, intel) = (under("kvm_pvm"), under("kvm_intel"));
+    assert_ne!(pvm, intel);
+    assert_eq!(under("kvm_pvm"), pvm);
+    assert_ne!(under("kvm_amd"), intel);
+}
+
+#[test]
 fn one_pmem_guest_that_fails_fails_the_proof() {
     let dir = std::path::Path::new("proof");
     let held = every_pmem_guest(dir, |dir| Ok(format!("ran in {}", dir.display()))).unwrap();

@@ -213,8 +213,9 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone, ensure_hub,
     };
     use agentrun_net::{
-        FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings, HubTables, Ipam,
-        IpamSettings, MarkRange, SlotElements, host_gate,
+        DeleteMulticastRoute, FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan,
+        HubSettings, HubTables, IfName, Ipam, IpamSettings, MarkRange, SlotElements, TapSettings,
+        host_gate, no_route,
     };
     use agentrun_network_policy::Cidr;
     use agentrun_rtnl::NetlinkSocket;
@@ -250,6 +251,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         ipv6,
         pools,
         fragments: FragmentLimits::default(),
+        solicited: false,
     };
     let tables = HubTables::new(HubSettings {
         names: names.clone(),
@@ -291,11 +293,12 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         rtnl.link_index(hub_names.uplink_root().as_str())
             .expect("the uplink's root end is in the host's namespace");
         let threads = HubThreads::new(Arc::clone(&hub));
+        let tap_settings = plan.tap();
         // A slot's build: its TAP in the hub, then its elements in one transaction.
         let tap = hub_names.stock_tap("hub-test");
         let made = tap.clone();
         let queue = threads
-            .run(move || TapQueue::create(&made, 1_500))
+            .run(move || TapQueue::create(&made, tap_settings))
             .unwrap()
             .unwrap();
         assert_eq!(queue.name(), &tap);
@@ -311,6 +314,34 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
             .unwrap();
         let link = String::from_utf8(link.stdout).unwrap();
         assert!(link.contains(" qdisc noqueue "), "{link}");
+        // It has lost the multicast route that the kernel gave it, which a TAP of guests that
+        // solicit a router keeps. To take one that is gone is told apart from a failure.
+        assert!(tap_settings.without_multicast_route);
+        let keeps = hub_names.stock_tap("hub-solicits");
+        let settings = TapSettings::alone(1_500);
+        let keeping = threads
+            .run(move || TapQueue::create(&keeps, settings))
+            .unwrap()
+            .unwrap();
+        let routes = threads
+            .run(|| {
+                std::process::Command::new("ip")
+                    .args(["-6", "route", "show", "table", "local", "ff00::/8"])
+                    .output()
+            })
+            .unwrap()
+            .unwrap();
+        let routes = String::from_utf8(routes.stdout).unwrap();
+        let of = |tap: &IfName| routes.contains(&format!(" dev {tap} "));
+        assert!(of(keeping.name()) && !of(&tap), "{routes}");
+        let gone = DeleteMulticastRoute {
+            index: queue.index(),
+        };
+        let again = threads
+            .run(move || NetlinkSocket::open().unwrap().execute(&gone))
+            .unwrap();
+        assert!(no_route(&again.unwrap_err()));
+        threads.run(move || keeping.destroy()).unwrap().unwrap();
         let slot = SlotElements {
             tap: tap.clone(),
             index: queue.index(),
@@ -322,7 +353,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         let again = tap.clone();
         assert!(
             threads
-                .run(move || TapQueue::create(&again, 1_500))
+                .run(move || TapQueue::create(&again, tap_settings))
                 .unwrap()
                 .is_err()
         );
@@ -501,8 +532,8 @@ fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_queue_of_another_tap_is_not_taken_back() {
-    use agentrun_net::IfName;
     use agentrun_net::sys::{NetNamespace, TapQueue};
+    use agentrun_net::{IfName, TapSettings};
 
     if !rustix::process::geteuid().is_root() {
         eprintln!("skipped: the kernel test needs root");
@@ -513,8 +544,8 @@ fn a_queue_of_another_tap_is_not_taken_back() {
     let result = namespace.run(|| {
         let first = IfName::new("artback0").unwrap();
         let second = IfName::new("artback1").unwrap();
-        let a = TapQueue::create(&first, 1_500).unwrap();
-        let b = TapQueue::create(&second, 1_500).unwrap();
+        let a = TapQueue::create(&first, TapSettings::alone(1_500)).unwrap();
+        let b = TapQueue::create(&second, TapSettings::alone(1_500)).unwrap();
         let refused = TapQueue::taken_back(&first, a.index(), b.lend().unwrap()).unwrap_err();
         assert!(
             matches!(refused, agentrun_net::NetError::Channel { .. }),
@@ -849,6 +880,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         ipv6: None,
         pools: vec![pool],
         fragments: FragmentLimits::default(),
+        solicited: false,
     };
     let tables = HubTables::new(HubSettings {
         names: names.clone(),
@@ -867,6 +899,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         // A second start over a living hub: the sets, the counters and the rules are there.
         drop(ensure_hub(&plan, &tables).unwrap());
         let threads = HubThreads::new(Arc::clone(&hub));
+        let tap_settings = plan.tap();
         let mut hub_tables = NfSocket::hub(hub_path.clone(), hub.identity());
         let mut next_tables = NfSocket::hub(hub_path.clone(), hub.identity());
         let hub_rules = tables.clone();
@@ -876,7 +909,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
             let generation = ipam.allocate(Instant::now()).unwrap();
             let tap: IfName = hub_names.stock_tap(name);
             let queue = threads
-                .run(move || TapQueue::create(&tap, 1_500))
+                .run(move || TapQueue::create(&tap, tap_settings))
                 .unwrap()
                 .unwrap();
             let elements = SlotElements {
@@ -1181,6 +1214,7 @@ fn a_guest_s_made_up_neighbours_reach_no_table_of_the_host() {
         ipv6,
         pools,
         fragments: FragmentLimits::default(),
+        solicited: false,
     };
     let tables = HubTables::new(HubSettings {
         names: names.clone(),
@@ -1193,11 +1227,12 @@ fn a_guest_s_made_up_neighbours_reach_no_table_of_the_host() {
     let result = scratch.run(move || {
         let hub = Arc::new(ensure_hub(&plan, &tables).unwrap());
         let threads = HubThreads::new(Arc::clone(&hub));
+        let tap_settings = plan.tap();
         let mut hub_tables = NfSocket::hub(hub_path.clone(), hub.identity());
         let generation = ipam.allocate(Instant::now()).unwrap();
         let tap: IfName = hub_names.stock_tap("neigh");
         let queue = threads
-            .run(move || TapQueue::create(&tap, 1_500))
+            .run(move || TapQueue::create(&tap, tap_settings))
             .unwrap()
             .unwrap();
         let elements = SlotElements {

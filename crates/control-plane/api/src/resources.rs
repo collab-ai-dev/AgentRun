@@ -1098,8 +1098,14 @@ impl Resources {
         let lower_manifests = (images.lowers().iter())
             .map(|lower| document_json(lower.bytes()))
             .collect::<Result<Vec<_>>>()?;
+        let runtime = runtime_of(&request.chain)?;
+        crate::guests::check_version(
+            crate::guests::profile_of(runtime.as_ref()),
+            request.start.as_ref(),
+            (request.mount_slots.as_ref()).is_some_and(|slots| !slots.is_empty()),
+        )?;
         let mut body = internal::StoreTemplateRegistration {
-            runtime: runtime_of(&request.chain)?,
+            runtime,
             artifact_id: agentrun_identity::ArtifactId::new_v7(published, caller.tenant)
                 .to_string(),
             owner: caller.tenant.to_string(),

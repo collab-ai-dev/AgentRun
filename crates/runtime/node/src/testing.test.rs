@@ -189,6 +189,8 @@ struct HostState {
     given_back: Vec<BackendId>,
     /// The TAP queues each running VMM holds, which a restarted node takes back.
     tap_queues: usize,
+    /// The restore format the driver of the next start writes; none, the simulated one.
+    format_key: Option<RestoreFormatKey>,
 }
 
 /// What the fakes of a node were asked, in one order: the guest, the network, the VMM and the
@@ -239,6 +241,11 @@ impl FakeHost {
     /// Every running VMM holds `queues` TAP queues, which a restarted node takes back.
     pub fn hold_tap_queues(&self, queues: usize) {
         self.state.lock().tap_queues = queues;
+    }
+
+    /// The next start's driver writes and reads `key`, as after another VMM or host kernel.
+    pub fn write_format(&self, key: RestoreFormatKey) {
+        self.state.lock().format_key = Some(key);
     }
 
     /// Runs `during` while no question to the host is answered.
@@ -605,12 +612,13 @@ impl FakeDriver {
     pub fn new(host: FakeHost, key: OwnerKey, system_dir: &Path) -> Self {
         let mut matrix = CapabilityMatrix::simulated();
         matrix.adoption = Adoption::OwnerClaim;
+        let format_key = host.state.lock().format_key.clone();
         FakeDriver {
             host,
             key,
             system_dir: system_dir.to_path_buf(),
             matrix,
-            format_key: RestoreFormatKey::simulated().unwrap(),
+            format_key: format_key.unwrap_or_else(|| RestoreFormatKey::simulated().unwrap()),
             templates: Mutex::new(derived_set(b"fake")),
             start: u64::from_be_bytes(Uuid::now_v7().as_bytes()[8..].try_into().unwrap()),
             sequence: AtomicU64::new(1),
@@ -1841,6 +1849,61 @@ impl Driver for FakeDriver {
     }
 }
 
+/// What the VMs of a node whose guests are of `os` boot with: a firmware guest's, whose runtime
+/// names the one shape 2 vCPUs and 2,048 MiB where its system runs at one, or a kernel guest's.
+pub fn guest_base(os: agentrun_vmm_ir::GuestOs) -> crate::GuestBase {
+    use agentrun_artifact_format::{
+        Architecture, Boot, Firmware, Os, Platform, Runtime, SectorGeometry, VmShape,
+    };
+    use agentrun_vmm_ir::{GuestArch, GuestBoot, GuestOs, GuestRuntime};
+    let firmware = match os {
+        GuestOs::Windows => Some((Os::Windows, None)),
+        GuestOs::Macos => Some((
+            Os::Macos,
+            Some(VmShape {
+                vcpus: 2,
+                memory_mib: 2_048,
+            }),
+        )),
+        GuestOs::Linux | GuestOs::Android => None,
+    };
+    let root_runtime = firmware.map(|(os, vm_shape)| Runtime {
+        platform: Platform {
+            os,
+            architecture: Architecture::X86_64,
+        },
+        boot: Boot::Uefi {
+            firmware: Firmware {
+                sha256: agentrun_identity::ObjectDigest::of_bytes(b"firmware"),
+                size_bytes: 8,
+            },
+            disk: SectorGeometry {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 512,
+            },
+            vm_shape,
+        },
+    });
+    crate::GuestBase {
+        runtime: GuestRuntime {
+            os,
+            architecture: GuestArch::X86_64,
+            boot: match root_runtime {
+                Some(_) => GuestBoot::Uefi,
+                None => GuestBoot::LinuxKernel,
+            },
+        },
+        root_runtime,
+        kernel: None,
+        boot_args: String::new(),
+        kernel_features: agentrun_vmm_driver::KernelFeatures::default(),
+        default_size: Size::new(2, 2_048).unwrap(),
+        disk_atime: agentrun_vmm_ir::DiskAtime::Noatime,
+        free_page_hinting: false,
+        network_adapter_profile_version: 1,
+    }
+}
+
 /// What the fake guest does with hooks, and what it was asked.
 /// A step of a test in the middle of a guest's write-back.
 #[derive(Clone)]
@@ -1866,6 +1929,14 @@ pub struct Script {
     pub sizes: Vec<(SandboxId, u32, u64)>,
     /// Every seed a restore's guest took.
     pub seeds: Vec<(SandboxId, String)>,
+    /// Every binding of a guest's service, in order.
+    pub bound: Vec<agentrun_agent_link::ServiceBinding>,
+    /// Guests whose service started again and lost its binding.
+    pub unbound: Vec<SandboxId>,
+    /// The guests' agents know no step of a capture: no freeze, no sync, no trim and no shed.
+    pub no_capture_steps: bool,
+    /// The restore that each `Ready` was to name.
+    pub named: Vec<(SandboxId, Option<String>)>,
     /// The reclaim age each restore's hello carried.
     pub reclaim_ages: Vec<(SandboxId, u64)>,
     /// What the hello of each start, and of each ask of an adopted guest, said of a guest's rest.
@@ -2015,6 +2086,8 @@ pub struct Script {
     pub command_end: Option<crate::subsystems::CommandEnd>,
     /// How the commands of a program end, by the first argument of their argv.
     pub program_ends: BTreeMap<String, crate::subsystems::CommandEnd>,
+    /// How the agent's checks of Android end, in their order; each after them finds it ready.
+    pub android_checks: VecDeque<crate::subsystems::CommandEnd>,
     /// Every start of an SDK daemon: the sandbox, its key and the metadata document served.
     pub envd_launches: Vec<(SandboxId, String, String)>,
     /// Every initialization of an SDK daemon: the sandbox and its body.
@@ -2340,15 +2413,40 @@ impl crate::subsystems::EnvdSession for FakeEnvdSession {
 }
 
 impl GuestAgent for FakeGuest {
+    fn bind_service(
+        &self,
+        target: &GuestTarget,
+        binding: &agentrun_agent_link::ServiceBinding,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<agentrun_agent_link::ServiceBound, GuestError> {
+        while let Err(silent) = self.answers(target) {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Err(silent);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut script = self.script.lock();
+        script.bound.push(binding.clone());
+        if script.unbound.contains(&target.sandbox_id) {
+            return Err(GuestError::Disqualified {
+                reason: "the service holds no binding to adopt".into(),
+            });
+        }
+        Ok(agentrun_agent_link::ServiceBound::default())
+    }
+
     fn wait_ready(
         &self,
         target: &GuestTarget,
         hello: GuestHello<'_>,
-        _expected: &agentrun_guest_wire::ReadyExpectation,
+        expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
         let restore = hello.restore;
+        let named = (target.sandbox_id, expected.restored.clone());
+        self.script.lock().named.push(named);
         if restore.is_none() {
             let booted = (target.sandbox_id, fake_epoch(target));
             self.script.lock().booted.insert(booted);
@@ -2436,6 +2534,11 @@ impl GuestAgent for FakeGuest {
         steps: &[agentrun_guest_wire::operations::ReclaimStep],
         bound: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        if self.script.lock().no_capture_steps {
+            return Err(GuestError::Unsupported {
+                reason: "a step of a capture".into(),
+            });
+        }
         self.script
             .lock()
             .sheds
@@ -2492,6 +2595,11 @@ impl GuestAgent for FakeGuest {
         request: &agentrun_guest_wire::ReclaimGuestRequest,
         _bound: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        if self.script.lock().no_capture_steps {
+            return Err(GuestError::Unsupported {
+                reason: "a step of a capture".into(),
+            });
+        }
         let mut script = self.script.lock();
         script
             .reclaims
@@ -2520,10 +2628,20 @@ impl GuestAgent for FakeGuest {
         _bound: Duration,
     ) -> Result<crate::subsystems::CommandEnd, GuestError> {
         let mut script = self.script.lock();
-        let end = (exec.argv.first())
-            .and_then(|program| script.program_ends.get(program))
-            .or(script.command_end.as_ref())
-            .cloned();
+        let checked = match exec
+            .argv
+            .get(1)
+            .is_some_and(|mode| mode == "--android-ready")
+        {
+            true => script.android_checks.pop_front(),
+            false => None,
+        };
+        let end = checked.or_else(|| {
+            (exec.argv.first())
+                .and_then(|program| script.program_ends.get(program))
+                .or(script.command_end.as_ref())
+                .cloned()
+        });
         script.commands.push((target.sandbox_id, exec.argv.clone()));
         script.execs.push((target.sandbox_id, key.to_owned(), exec));
         Ok(end.unwrap_or(crate::subsystems::CommandEnd::Exited {
@@ -2538,6 +2656,11 @@ impl GuestAgent for FakeGuest {
         _key: &str,
         _bound: Duration,
     ) -> Result<(), GuestError> {
+        if self.script.lock().no_capture_steps {
+            return Err(GuestError::Unsupported {
+                reason: "a step of a capture".into(),
+            });
+        }
         let mut script = self.script.lock();
         if script.no_freeze.contains(&target.sandbox_id) {
             return Err(GuestError::Unanswered {

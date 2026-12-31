@@ -49,6 +49,7 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RT_TABLE_MAIN: u8 = 254;
 const RTPROT_BOOT: u8 = 3;
+const RTPROT_RA: u8 = 9;
 const RTN_UNICAST: u8 = 1;
 
 /// The longest interface name, without its NUL.
@@ -125,6 +126,25 @@ pub struct NeighbourRequest {
     pub link_address: [u8; 6],
 }
 
+/// Who a route says it comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteOrigin {
+    /// The system's own setup (`RTPROT_BOOT`).
+    Boot,
+    /// A router's advertisement (`RTPROT_RA`): a system that takes its IPv6 routes from routers
+    /// alone takes this one for its own.
+    RouterAdvertisement,
+}
+
+impl RouteOrigin {
+    fn value(self) -> u8 {
+        match self {
+            RouteOrigin::Boot => RTPROT_BOOT,
+            RouteOrigin::RouterAdvertisement => RTPROT_RA,
+        }
+    }
+}
+
 /// Adds or replaces a route in the main table via a gateway (`RTM_NEWROUTE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteRequest {
@@ -134,6 +154,8 @@ pub struct RouteRequest {
     pub gateway: IpAddr,
     /// The destination and its prefix length; `None` is the default route.
     pub destination: Option<(IpAddr, u8)>,
+    /// Who it says it comes from.
+    pub origin: RouteOrigin,
 }
 
 /// Asks for a link by name (`RTM_GETLINK`); the reply's index is [`Reply::Link`].
@@ -385,7 +407,7 @@ impl Request for RouteRequest {
             0,
             0,
             RT_TABLE_MAIN,
-            RTPROT_BOOT,
+            self.origin.value(),
             RT_SCOPE_UNIVERSE,
             RTN_UNICAST,
         ]);

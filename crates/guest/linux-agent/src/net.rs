@@ -35,6 +35,8 @@ pub enum NetStep {
     Neighbour(IpAddr, [u8; 6]),
     /// Add the default route via a gateway on the native link.
     DefaultRoute(IpAddr),
+    /// The same as a router's advertisement gives it.
+    AdvertisedDefaultRoute(IpAddr),
     /// Write the resolver file.
     Resolver(String),
 }
@@ -83,19 +85,22 @@ pub fn plan(network: Option<&NetworkArguments>) -> Vec<NetStep> {
     steps
 }
 
-/// The steps that write back the IPv4 profile on the native link (Android's network setup clears
-/// the link's addresses): the link up, the address, the gateway as a neighbour and the default
-/// route. None where the profile carries no IPv4.
-pub fn write_back(network: &NetworkArguments) -> Vec<NetStep> {
-    let Some(v4) = network.ipv4 else {
-        return Vec::new();
-    };
-    vec![
-        NetStep::Link(LINK, LinkChange::Up),
-        NetStep::Address(v4.address, v4.prefix, false),
-        NetStep::Neighbour(v4.gateway, network.gateway_mac),
-        NetStep::DefaultRoute(v4.gateway),
-    ]
+/// The steps of [`plan`] that give an Android guest back what Android's own network setup took. That
+/// setup clears the link's addresses and turns IPv6 off and on again, and with them go the gateway's
+/// neighbours, which nobody answers for, and all of IPv6. Its IPv4 address and route Android sets
+/// itself, so neither is here. An IPv6 route it takes only from a router, so the route says that it
+/// comes from one.
+pub fn restoration(network: &NetworkArguments) -> Vec<NetStep> {
+    plan(Some(network))
+        .into_iter()
+        .filter_map(|step| match step {
+            NetStep::Neighbour(..) | NetStep::Address(IpAddr::V6(_), ..) => Some(step),
+            NetStep::DefaultRoute(gateway @ IpAddr::V6(_)) => {
+                Some(NetStep::AdvertisedDefaultRoute(gateway))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The resolver file's text. glibc waits `timeout` for each of `attempts` tries; musl waits it for
@@ -230,7 +235,7 @@ pub fn run_over<T: agentrun_rtnl::Datagrams>(
     system: &mut dyn NetSystem,
     steps: &[NetStep],
 ) -> Result<(), crate::error::Error> {
-    use agentrun_rtnl::{AddressRequest, NeighbourRequest, RouteRequest};
+    use agentrun_rtnl::{AddressRequest, NeighbourRequest, RouteOrigin, RouteRequest};
     use snafu::ResultExt;
 
     use crate::error::{NetworkSnafu, system as failed};
@@ -286,13 +291,17 @@ pub fn run_over<T: agentrun_rtnl::Datagrams>(
                         step: format!("the gateway {address} as a neighbour"),
                     })?;
             }
-            NetStep::DefaultRoute(gateway) => {
+            NetStep::DefaultRoute(gateway) | NetStep::AdvertisedDefaultRoute(gateway) => {
                 let index = native_index(socket, &mut link_index)?;
                 socket
                     .execute(&RouteRequest {
                         index,
                         gateway: *gateway,
                         destination: None,
+                        origin: match step {
+                            NetStep::AdvertisedDefaultRoute(_) => RouteOrigin::RouterAdvertisement,
+                            _ => RouteOrigin::Boot,
+                        },
                     })
                     .context(NetworkSnafu {
                         step: format!("the default route via {gateway}"),

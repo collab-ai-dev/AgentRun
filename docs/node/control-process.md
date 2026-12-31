@@ -193,7 +193,8 @@ body limit is 8 MiB.
 A template name on a node is an alias for one identity (backend, root digest): registering other content under a held name is
 refused (`409 lifecycle_conflict`), the same content is idempotent, because every sealed fingerprint covers the name and the
 identity. A name is 1 to 128 bytes of `[A-Za-z0-9_.-]`. A registration checks that the backend is linked, the guest runtime is
-the driver's, the root's role is `overlay_upper` or `whole_disk` (a whole disk with its imported manifest), the start's argv is
+the driver's, the root's role is `overlay_upper` or `whole_disk` (the disk of the node's own `vmm.cloud_hv.runtime`, to its firmware's
+digest, its sectors and its shape, on the agent disk `vmm.tools_drive` names), the start's argv is
 not empty and holds no empty argument, no live mount is declared, the size is above zero and a device-only VM specification
 (1 vCPU, 1 MiB) passes. The manifest is read at registration only, from an absolute path within its size bound, and the
 lowers from the files their digests name, in attach order. A registration saves the row, prepares the scratch bases, tells the

@@ -280,6 +280,7 @@ impl NativeSettings {
             ipv6,
             pools: pools.clone(),
             fragments: FragmentLimits::default(),
+            solicited: configuration.guests_solicit(),
         };
         let network = &configuration.network;
         let deny = agentrun_net::deny_set_from_files(
@@ -313,7 +314,7 @@ impl NativeSettings {
             inline_builds: pool.slot.inline_builds as usize,
         };
         let slots = SlotSettings {
-            mtu: native.mtu,
+            tap: plan.tap(),
             stock,
             plan: plan_digest(&plan),
             record: configuration.node.system_dir.join(STOCK_RECORD),
@@ -369,8 +370,8 @@ impl NativeSettings {
     }
 }
 
-/// The digest of what a slot's build depends on: the node's tag, the MTU, the guest links and
-/// the transit pools. A recorded slot of another digest is destroyed, not taken over.
+/// The digest of what a slot's build depends on: the node's tag, the MTU, the guest links,
+/// the transit pools and whether the guests solicit a router. A recorded slot of another digest is destroyed, not taken over.
 pub fn plan_digest(plan: &HubPlan) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"agentrun-slot-plan\0\x01");
@@ -385,6 +386,7 @@ pub fn plan_digest(plan: &HubPlan) -> String {
     for pool in &plan.pools {
         hasher.update(format!("{pool};"));
     }
+    hasher.update([u8::from(plan.solicited)]);
     hex::encode(hasher.finalize())
 }
 

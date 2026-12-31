@@ -192,7 +192,7 @@ generation mark and drops it unless the generation is in `guest_open`. The hub's
 drops a listener's packet whose admission mark is not in `open`, and limits each generation's ICMP errors.
 `slot` admits an IPv6 source that is the guest's address, the EUI-64 link-local address of the guest MAC or `::`. A guest may solicit a router only
 from `::` to `ff02::2` at hop limit 255 (`input` accepts one per second per TAP after a burst of 4; it drops every other solicitation); an IPv6-only
-guest's agent sends its one solicitation from `::`. Where the node's resolver is IPv6, the slot's egress worker answers with one advertisement from the
+Android guest's agent sends its one solicitation from `::`. On a node of such guests, whose resolver is IPv6, the slot's egress worker answers with one advertisement from the
 EUI-64 link-local address of the gateway MAC (bound transparently, so the hub needs no address of its own) to `ff02::1` out of the TAP at hop limit 255
 (router lifetime 0, no prefix, an RDNSS option of infinite lifetime naming the resolver), at most once a second per TAP; `output` lets only a router
 advertisement leave by a TAP. The hub itself sets `accept_ra=0` and `router_solicitations=0`.

@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,8 +15,9 @@ use agentrun_guest_wire::agent::v1::{
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, CreateSessionResponse, DownloadOpened, ExecAccepted,
     ExecResult, ExitFrame, FileWatchEvent, FileWatchEventFrame, FileWatchResponse, GuestFrame,
-    HostFrame, ReclaimGuestResponse, Response, RootfsState, RootfsTransport, TransferDirection,
-    TransferEndedFrame, TransferResult, UploadOpened, WatchEventKind, WorkspaceDiffResponse,
+    HostFrame, ReclaimGuestResponse, Response, RootfsState, RootfsTransport, ServiceBootstrapped,
+    ServiceResumed, TransferDirection, TransferEndedFrame, TransferResult, UploadOpened,
+    WatchEventKind, WorkspaceDiffResponse,
 };
 use agentrun_guest_wire::{
     AgentError, AgentErrorCode, ErrorFrame, FRAME_HEADER_BYTES, GuestWireVersion, HelloAck, Ready,
@@ -58,6 +59,22 @@ pub struct Agent {
     remembered: Mutex<HashMap<String, (String, AgentResponse)>>,
     next_id: AtomicU64,
     pub uploaded: Mutex<Vec<u8>>,
+    /// How the management port answers the next requests to bind the service; past them, as it
+    /// is asked.
+    pub binding_answers: Mutex<VecDeque<Bind>>,
+    /// The requests that asked to bind the service, in order.
+    pub binding_asked: Mutex<Vec<AgentRequest>>,
+}
+
+/// An answer of the management port.
+#[derive(Clone, Copy, Debug)]
+pub enum Bind {
+    /// A refusal, with whether it is marked retryable.
+    Refused(AgentErrorCode, bool),
+    /// A binding to another VMM than the request names.
+    AnotherInstance,
+    /// None: the connection stays open.
+    Silent,
 }
 
 impl Default for Agent {
@@ -77,6 +94,8 @@ impl Default for Agent {
             remembered: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             uploaded: Mutex::new(Vec::new()),
+            binding_answers: Mutex::new(VecDeque::new()),
+            binding_asked: Mutex::new(Vec::new()),
         }
     }
 }
@@ -139,6 +158,51 @@ struct Connection {
 }
 
 impl Agent {
+    /// Answers a request to bind the service.
+    fn bind(&self, id: u64, request: AgentRequest, out: &Out) {
+        let answer = self.binding_answers.lock().pop_front();
+        self.binding_asked.lock().push(request.clone());
+        let another = matches!(answer, Some(Bind::AnotherInstance));
+        let instance = |asked: String| if another { "another".to_owned() } else { asked };
+        match answer {
+            Some(Bind::Silent) => return,
+            Some(Bind::Refused(code, retryable)) => {
+                let error = AgentError {
+                    code,
+                    message: "not bound".into(),
+                    retryable,
+                };
+                let request_id = Some(id);
+                return send(out, &GuestFrame::Error(ErrorFrame { request_id, error }));
+            }
+            Some(Bind::AnotherInstance) | None => {}
+        }
+        let response = match request {
+            AgentRequest::ServiceBootstrap(asked) => {
+                AgentResponse::ServiceBootstrapped(ServiceBootstrapped {
+                    instance_id: instance(asked.instance_id),
+                    sandbox_id: asked.sandbox_id,
+                })
+            }
+            AgentRequest::ServiceResume(asked) => AgentResponse::ServiceResumed(ServiceResumed {
+                instance_id: instance(asked.instance_id),
+                sandbox_id: asked.sandbox_id,
+                tenancy: asked.tenancy,
+                generation: asked.generation,
+                restore_id: asked.restore_id,
+            }),
+            _ => return,
+        };
+        let request_id = id;
+        send(
+            out,
+            &GuestFrame::Response(Response {
+                request_id,
+                response,
+            }),
+        );
+    }
+
     /// Serves one connection of the agent port until it ends.
     pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(self: Arc<Self>, stream: S) {
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -326,6 +390,13 @@ impl Agent {
                 let id = request.request_id;
                 let key = request.idempotency_key.as_str().to_string();
                 let content = serde_json::to_string(&request.request).unwrap();
+                if matches!(
+                    request.request,
+                    AgentRequest::ServiceBootstrap(_) | AgentRequest::ServiceResume(_)
+                ) {
+                    self.bind(id, request.request, out);
+                    return true;
+                }
                 if request.request.remembered() {
                     let remembered = self.remembered.lock().get(&key).cloned();
                     if let Some((held, answer)) = remembered {
@@ -579,6 +650,10 @@ impl Vmm {
         match line.as_str() {
             "CONNECT 1024\n" => {
                 stream.write_all(b"OK 1073741824\n").await.unwrap();
+                Arc::clone(&self.agent).serve(stream).await;
+            }
+            "CONNECT 1026\n" => {
+                stream.write_all(b"OK 1073741826\n").await.unwrap();
                 Arc::clone(&self.agent).serve(stream).await;
             }
             "CONNECT 1025\n" => {

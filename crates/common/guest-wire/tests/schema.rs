@@ -150,7 +150,8 @@ fn payloads_the_schema_accepts_round_trip() {
             "service_resume",
             Some(
                 json!({"instance_id": "i", "sandbox_id": "s", "tenancy": 1, "generation": 2,
-                "restore_id": "r", "wall_clock_unix_nanos": 3, "network": null, "entropy": "AAAA"}),
+                "restore_id": "0a".repeat(16), "wall_clock_unix_nanos": 3, "network": null,
+                "entropy": "0f".repeat(32)}),
             ),
         ),
         request("get_metrics", None),
@@ -168,7 +169,8 @@ fn payloads_the_schema_accepts_round_trip() {
         "service_resume",
         Some(
             json!({"instance_id": "i", "sandbox_id": "s", "tenancy": 1, "generation": 2,
-            "restore_id": "r", "wall_clock_unix_nanos": 3, "network": null, "entropy": "AAAA"}),
+            "restore_id": "0a".repeat(16), "wall_clock_unix_nanos": 3, "network": null,
+                "entropy": "0f".repeat(32)}),
         ),
     )) else {
         panic!("a request");
@@ -203,7 +205,8 @@ fn what_the_schema_refuses_is_refused() {
             "service_resume",
             Some(
                 json!({"instance_id": "i", "sandbox_id": "s", "tenancy": 1, "generation": 2,
-                "restore_id": "r", "wall_clock_unix_nanos": 3, "entropy": "AAAA"}),
+                "restore_id": "0a".repeat(16), "wall_clock_unix_nanos": 3,
+                "entropy": "0f".repeat(32)}),
             ),
         ),
         request("get_metrics", Some(json!({}))),
@@ -245,4 +248,41 @@ fn every_guest_frame_round_trips() {
     }
     let bad = json!({"op": "exit", "result": {"execution_id": 0, "exit_code": 0}});
     assert!(decode_control_json::<GuestFrame>(&serde_json::to_vec(&bad).unwrap()).is_err());
+}
+
+/// The agent acts on a resume as root, before anything else of its guest runs: each of its values
+/// has its form when it is decoded.
+#[test]
+fn a_malformed_binding_is_refused_as_it_is_decoded() {
+    let resume = |change: &dyn Fn(&mut Value)| {
+        let mut payload = json!({
+            "instance_id": "vm-1", "sandbox_id": "sbx", "tenancy": 0, "generation": 1,
+            "restore_id": "0a".repeat(16), "wall_clock_unix_nanos": 1, "network": null,
+            "entropy": "0f".repeat(32),
+        });
+        change(&mut payload);
+        let frame = serde_json::to_vec(&request("service_resume", Some(payload))).unwrap();
+        decode_control_json::<HostFrame>(&frame)
+    };
+    resume(&|_| {}).unwrap();
+    let changes: [(&str, Value); 14] = [
+        ("instance_id", json!("")),
+        ("instance_id", json!("bad\0id")),
+        ("instance_id", json!("a".repeat(129))),
+        ("sandbox_id", json!("")),
+        ("sandbox_id", json!("a b")),
+        ("generation", json!(0)),
+        ("wall_clock_unix_nanos", json!(0)),
+        ("restore_id", json!("")),
+        ("restore_id", json!("0A".repeat(16))),
+        ("restore_id", json!("0a".repeat(15))),
+        ("entropy", json!("")),
+        ("entropy", json!("0F".repeat(32))),
+        ("entropy", json!("0f".repeat(33))),
+        ("entropy", json!("zz".repeat(32))),
+    ];
+    for (name, value) in changes {
+        let refused = resume(&|payload| payload[name] = value.clone());
+        assert!(refused.is_err(), "{name} = {value}");
+    }
 }

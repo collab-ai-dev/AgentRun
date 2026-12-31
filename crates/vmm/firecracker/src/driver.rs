@@ -160,6 +160,7 @@ impl FirecrackerDriver {
         let (major, minor) = config.facts.state_format;
         let format_key =
             RestoreFormatKey::firecracker(config.features.io_engine, config.kvm_abi, major, minor)
+                .and_then(|key| key.of_guests(config.guest_mark.as_deref()))
                 .map_err(|error| {
                     DriverError::unsupported("the Firecracker driver", error.to_string())
                 })?;

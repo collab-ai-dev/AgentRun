@@ -150,6 +150,9 @@ fn ask<D: Driver + 'static>(
     key: String,
     round: Option<&str>,
 ) -> Asked {
+    if !core.guest_profile().reclaim {
+        return Asked::Unanswered;
+    }
     let Some(entry) = core.row(&sandbox) else {
         return Asked::Unanswered;
     };

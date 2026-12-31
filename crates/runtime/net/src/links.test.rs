@@ -103,6 +103,14 @@ fn routes_and_rules_encode_their_tables() {
     let attrs = attributes(&local, 12);
     assert_eq!(attrs.len(), 2);
     assert_eq!(attrs[1], (15, 100u32.to_ne_bytes().to_vec()));
+    let gone = DeleteMulticastRoute { index: 9 }.encode(4).unwrap();
+    assert_eq!(&gone[4..6], &25u16.to_ne_bytes());
+    assert_eq!(&gone[6..8], &5u16.to_ne_bytes(), "asked, and answered");
+    assert_eq!(&gone[16..21], &[10, 8, 0, 0, 255]);
+    let attrs = attributes(&gone, 12);
+    assert_eq!(attrs[0].0, 1);
+    assert_eq!(attrs[0].1[..2], [0xff, 0]);
+    assert_eq!(attrs[1], (4, 9u32.to_ne_bytes().to_vec()));
     let rule = FwmarkRule {
         v6: false,
         priority: 100,

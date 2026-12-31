@@ -1755,6 +1755,7 @@ impl agentrun_node_api::ArtifactResolver for Stalled {
         &self,
         _descriptor: &internal::AuthorizedArtifactDescriptor,
         _sandbox: agentrun_identity::SandboxId,
+        _mode: internal::ResumeMode,
         _deadline_unix_ms: u64,
     ) -> Result<
         (

@@ -168,6 +168,7 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
     let mut kernel = internal::ToolsKernel::new(
         internal::tools_kernel::Architecture::X8664,
         internal::tools_kernel::Backend::Firecracker,
+        internal::Virt::Hardware,
         kernel_digest,
         4096,
         "6.18".to_owned(),
@@ -192,7 +193,7 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
         flat_disk: false,
         flat_memory: false,
         tools: Some(tools),
-        kernel: Some(kernel),
+        kernels: Some(vec![kernel]),
     };
     Published { reference, out }
 }
@@ -219,7 +220,10 @@ fn a_reference_names_its_root_copies_and_pins() {
     assert_eq!(tools.agent_wire, AgentVersion { major: 1, minor: 3 });
     assert!(!tools.agent_disk);
     assert!(tools.file.key().starts_with("objects/sha256:"));
-    assert_eq!(template.kernel.as_ref().unwrap().size, 4096);
+    let [(internal::Virt::Hardware, kernel)] = &template.kernels[..] else {
+        panic!("one kernel: {:?}", template.kernels)
+    };
+    assert_eq!(kernel.size, 4096);
 
     let mut nowhere = published.reference.clone();
     nowhere.durable_location = None;
@@ -317,7 +321,7 @@ fn a_registered_template_is_pulled_its_vm_built_from_the_pinned_tools_and_booted
     assert_eq!(pull.template.agent_wire, 1);
     assert_eq!(
         pull.template.kernel.as_ref().unwrap().as_path(),
-        template.kernel.as_ref().unwrap().path(data)
+        template.kernels[0].1.path(data)
     );
     let overlay = spec.overlay.as_ref().unwrap();
     assert_eq!(overlay.images.len(), 3);
@@ -349,7 +353,64 @@ fn a_registered_template_is_pulled_its_vm_built_from_the_pinned_tools_and_booted
     let pooled = tools.file.path(data);
     let mode = fs::metadata(&pooled).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o444);
-    assert!(template.kernel.as_ref().unwrap().path(data).exists());
+    assert!(template.kernels[0].1.path(data).exists());
+}
+
+#[test]
+fn a_node_boots_the_kernel_pinned_for_its_kind_and_no_other() {
+    use internal::Virt;
+
+    let node = node();
+    let published = publish(&node, 1);
+    let mut reference = published.reference.clone();
+    let hardware = reference.kernels.as_ref().unwrap()[0].clone();
+    let pvm = internal::ToolsKernel {
+        virt: Virt::Pvm,
+        digest: format!("sha256:{}", "9".repeat(64)),
+        ..hardware.clone()
+    };
+    let booted = |reference: &internal::RegisteredTemplateRef, own| {
+        let template = RegisteredTemplate::from_reference(reference).unwrap();
+        let kernel = template.kernel_of(own).map(|pin| pin.cloned());
+        let opened = super::pinned_files(reference, own).unwrap();
+        // What a boot takes and what the pool holds for it are one file.
+        assert_eq!(opened.get(1), kernel.as_ref().ok().and_then(Option::as_ref));
+        kernel.map(|pin| pin.map(|pin| pin.digest.to_string()))
+    };
+    reference.kernels = Some(vec![hardware.clone(), pvm.clone()]);
+    for (own, kernel) in [
+        (Some(Virt::Hardware), &hardware),
+        (Some(Virt::Pvm), &pvm),
+        (None, &hardware),
+    ] {
+        assert_eq!(
+            booted(&reference, own).unwrap().as_deref(),
+            Some(kernel.digest.as_str()),
+            "{own:?}"
+        );
+    }
+    reference.kernels = Some(vec![hardware]);
+    let error = booted(&reference, Some(Virt::Pvm)).unwrap_err();
+    let refusal = error.refusal().unwrap();
+    assert_eq!(refusal.code(), agentrun_launch::RefusalCode::NodeInfeasible);
+    // A version that pins none boots each node's own.
+    reference.kernels = None;
+    assert_eq!(booted(&reference, Some(Virt::Pvm)).unwrap(), None);
+}
+
+#[test]
+fn a_node_s_kind_is_that_of_its_restore_format() {
+    use agentrun_vmm_ir::{IoEngine, KvmAbiClass, RestoreFormatKey};
+
+    for (abi, kind) in [
+        ("none", None),
+        ("linux-6.8", Some(internal::Virt::Hardware)),
+        ("linux-6.12-pvm", Some(internal::Virt::Pvm)),
+    ] {
+        let abi = KvmAbiClass::parse(abi).unwrap();
+        let key = RestoreFormatKey::firecracker(IoEngine::Async, abi, 8, 0).unwrap();
+        assert_eq!(super::virt_of(&key), kind);
+    }
 }
 
 #[test]
@@ -648,6 +709,68 @@ fn a_registered_template_s_images_take_the_transport_the_node_decided() {
 
 // ---------------------------------------------------------------- UEFI nodes
 
+/// The overlay root `reference` names, whose document names the Android runtime.
+fn android_root(
+    node: &FakeNode,
+    reference: &internal::RegisteredTemplateRef,
+) -> super::RegisteredRoot {
+    use agentrun_artifact_format::{Architecture, Boot, Os, Platform, Runtime};
+
+    let template = RegisteredTemplate::from_reference(reference).unwrap();
+    let mut root = read_registered(&reads(node), template, u64::MAX).unwrap();
+    let mut document = DiskChainDocument::decode(&root.root)
+        .unwrap()
+        .into_parts()
+        .0;
+    let RootRole::OverlayUpper { runtime, .. } = &mut document.root else {
+        panic!("not an upper")
+    };
+    *runtime = Some(Runtime {
+        platform: Platform {
+            os: Os::Android,
+            architecture: Architecture::X86_64,
+        },
+        boot: Boot::LinuxKernel,
+    });
+    root.root = document.freeze().unwrap().bytes().to_vec();
+    root
+}
+
+#[test]
+fn an_android_version_boots_its_node_s_kernel_and_one_that_pins_a_kernel_is_refused() {
+    let own = agentrun_vmm_ir::HostPath::new("/usr/lib/agentrun/android-vmlinux").unwrap();
+    let base = GuestBase {
+        runtime: GuestRuntime {
+            os: GuestOs::Android,
+            ..GuestRuntime::linux(GuestArch::X86_64)
+        },
+        kernel: Some(own.clone()),
+        ..base()
+    };
+    let node = FakeNode::local_with(move |settings| settings.guest_base = Some(base));
+    let mut reference = publish(&node, 1).reference;
+    let tools = reference.tools.as_mut().unwrap();
+    tools.flavor = internal::tools_image::Flavor::Plain;
+    (tools.envd_version, tools.envd_commit) = (None, None);
+
+    let error = node
+        .engine()
+        .registered_pull(android_root(&node, &reference))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("its version pins one"),
+        "{error}"
+    );
+
+    reference.kernels = None;
+    let pull = node
+        .engine()
+        .registered_pull(android_root(&node, &reference))
+        .unwrap();
+    assert_eq!(pull.template.kernel, Some(own));
+    assert_eq!(pull.template.spec.runtime.os, GuestOs::Android);
+}
+
 fn uefi_runtime(
     os: agentrun_artifact_format::Os,
     firmware: u8,
@@ -708,9 +831,12 @@ fn whole_disk(
         .into_parts()
         .0;
     document.root = RootRole::WholeDisk { runtime };
+    let agentrun_artifact_format::Boot::Uefi { disk, .. } = runtime.boot else {
+        panic!("a whole disk boots UEFI")
+    };
     document.filesystem = agentrun_artifact_format::FilesystemProfile::WholeDisk {
-        logical_sector_bytes: 512,
-        physical_sector_bytes: 512,
+        logical_sector_bytes: disk.logical_sector_bytes,
+        physical_sector_bytes: disk.physical_sector_bytes,
     };
     root.root = document.freeze().unwrap().bytes().to_vec();
     root.images.clear();
@@ -740,15 +866,36 @@ fn a_whole_disk_boots_only_under_the_node_s_exact_runtime() {
         assert!(error.to_string().contains(OWN_RUNTIME), "{error}");
     }
     // Under its own runtime the VM is built: a UEFI guest on its agent disk, with no kernel.
-    match node.engine().registered_pull(whole_disk(&node, windows)) {
-        Ok(pull) => {
-            let spec = &pull.template.spec;
-            assert_eq!(spec.runtime.os, GuestOs::Windows);
-            assert_eq!(spec.runtime.boot, GuestBoot::Uefi);
-            assert!(pull.template.kernel.is_none());
-        }
-        // A backend that boots no UEFI guest refuses its VM, not its runtime.
-        Err(error) => assert!(!error.to_string().contains(OWN_RUNTIME), "{error}"),
+    let pull = node.engine().registered_pull(whole_disk(&node, windows));
+    let template = pull.unwrap().template;
+    assert_eq!(template.spec.runtime.os, GuestOs::Windows);
+    assert_eq!(template.spec.runtime.boot, GuestBoot::Uefi);
+    assert!(template.kernel.is_none());
+}
+
+/// A partition table is found at the second sector: at another sector size than its own the
+/// firmware finds none, and no guest boots.
+#[test]
+fn a_whole_disk_shows_the_sectors_its_partition_table_was_written_in() {
+    use agentrun_artifact_format::{Boot, Os};
+    use agentrun_vmm_ir::{BlockSize, DriveRole, VmDescription};
+
+    for (bytes, root) in [(512, BlockSize::B512), (4_096, BlockSize::B4096)] {
+        let mut runtime = uefi_runtime(Os::Windows, 1);
+        let Boot::Uefi { disk, .. } = &mut runtime.boot else {
+            unreachable!()
+        };
+        disk.logical_sector_bytes = bytes;
+        disk.physical_sector_bytes = bytes;
+        let node = uefi_node(runtime);
+        let pull = node.engine().registered_pull(whole_disk(&node, runtime));
+        let layout = VmDescription::new(pull.unwrap().template.spec)
+            .unwrap()
+            .layout();
+        let sectors = |role| layout.drive(role).map(|drive| drive.block_size);
+        assert_eq!(sectors(DriveRole::TemplateDisk), Some(root));
+        // The agent disk has its own, whatever the root's are.
+        assert_eq!(sectors(DriveRole::Tools), Some(BlockSize::B512));
     }
 }
 

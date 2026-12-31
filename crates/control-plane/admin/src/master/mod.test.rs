@@ -140,3 +140,23 @@ async fn a_node_that_no_token_is_held_for_is_counted_until_it_has_one() {
     round.round().await.unwrap();
     assert_eq!(rig.ctx.metrics.nodes_without_token.value(), 0);
 }
+
+#[tokio::test]
+async fn the_nodes_open_to_meltdown_are_counted_as_their_kernels_say() {
+    let rig = Rig::new();
+    rig.hold().await;
+    let says = |node_id: &str, instance, line: Option<&str>| {
+        let mut node = node_record(node_id, instance, true);
+        node.cpu.meltdown = line.map(str::to_owned);
+        node
+    };
+    rig.store.state.lock().registry = vec![
+        says("n1", 1, Some("Vulnerable")),
+        says("n2", 2, Some("Mitigation: PTI")),
+        says("n3", 3, Some("Vulnerable; PTI disabled")),
+        says("n4", 4, None),
+    ];
+    let round = MasterRound::new(Arc::clone(&rig.ctx), Arc::new(Policies::default()));
+    round.round().await.unwrap();
+    assert_eq!(rig.ctx.metrics.nodes_open_to_meltdown.value(), 2);
+}

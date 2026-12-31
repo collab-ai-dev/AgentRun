@@ -195,6 +195,7 @@ pub(crate) async fn serve<P, T>(
 {
     let accepted = Instant::now();
     let bounds = shared.bounds;
+    let mut runs = shared.runs.subscribe();
     let (reader, write_half) = tokio::io::split(transport);
     let (control, outbox, parts) = writer::lanes(LaneSizes {
         control_frames: bounds.reader_control_frames,
@@ -230,7 +231,14 @@ pub(crate) async fn serve<P, T>(
         in_flight: Arc::new(Semaphore::new(bounds.in_flight_per_connection)),
         recovery_only: slot.recovery_only,
     };
-    let ending = connection.read(reader).await;
+    let ending = tokio::select! {
+        ending = connection.read(reader) => ending,
+        // Nobody of the captured run is at the other end any more: what is queued goes nowhere.
+        _ = runs.changed() => {
+            writer_task.abort();
+            Ending::Broken
+        }
+    };
     if let Ending::Clean = ending {
         // A peer that ended only its side still hears its answers and its attached output.
         tokio::select! {
@@ -389,7 +397,7 @@ impl<P: GuestPlatform> Connection<P> {
             return Ok(Flow::Close);
         };
         let restored = match &hello.restore {
-            None => None,
+            None => shared.platform.bound_restore_id(),
             Some(seed) => {
                 let mut seeds = shared.seeds.lock();
                 let taken = seeds
@@ -901,7 +909,7 @@ async fn remembered<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, AgentErro
 }
 
 /// Answers a remembered outcome; a remembered start attaches this connection from the first
-/// byte.
+/// byte, and one whose process was forgotten since is answered alone.
 fn replay<P: GuestPlatform>(
     job: &Job<P>,
     remembered: RememberedAnswer<Reply>,

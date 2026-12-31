@@ -131,6 +131,17 @@ async fn refuse<S: AsyncWrite + Unpin>(stream: &mut S, refusal: ForwardRefusal) 
     let _ = stream.shutdown().await;
 }
 
+/// Refuses a forward once its prelude came: a peer that still writes when the connection closes
+/// may lose the answer.
+async fn refuse_prelude<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    refusal: ForwardRefusal,
+    timings: ForwardTimings,
+) {
+    let _ = timeout(timings.exhausted, read_prelude(stream)).await;
+    refuse(stream, refusal).await;
+}
+
 /// Serves one forward connection. Without a slot (`None`), the agent is at its bound: it waits
 /// for the prelude, then refuses. One to the port of a daemon that `rest` holds wakes it before
 /// the dial, and keeps it awake to its end.
@@ -143,9 +154,7 @@ pub async fn serve_forward<S>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if slot.is_none() {
-        let _ = timeout(timings.exhausted, read_prelude(&mut stream)).await;
-        refuse(&mut stream, ForwardRefusal::ForwardExhausted).await;
-        return;
+        return refuse_prelude(&mut stream, ForwardRefusal::ForwardExhausted, timings).await;
     }
     let (prelude, leftover) = match timeout(timings.prelude, read_prelude(&mut stream)).await {
         Ok(Ok(read)) => read,
@@ -198,6 +207,16 @@ impl Forwarder {
             rest: Some(rest),
             ..self
         }
+    }
+
+    /// Refuses one forward connection: the guest is not to be reached now.
+    pub async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S) {
+        refuse_prelude(
+            &mut stream,
+            ForwardRefusal::GuestPortUnavailable,
+            self.timings,
+        )
+        .await;
     }
 
     /// Serves one forward connection.

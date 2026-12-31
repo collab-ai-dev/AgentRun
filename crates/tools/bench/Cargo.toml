@@ -47,6 +47,11 @@ path = "src/control/main.rs"
 name = "agentrun-bench-disk-versions"
 path = "src/disk_versions/main.rs"
 
+# What one guest costs on this host's KVM: its work, its memory and its restores, without a node.
+[[bin]]
+name = "agentrun-bench-kvm-guest"
+path = "src/kvm_guest/main.rs"
+
 # What the public ingress pays to find a sandbox's owner, without a network.
 [[bin]]
 name = "agentrun-bench-owner-lookup"
@@ -98,6 +103,8 @@ path = "src/density/main.rs"
 virtual-time = ["tokio/test-util"]
 
 [dependencies]
+# The guest bench speaks to its guests' agents as a node does.
+agentrun-agent-link.workspace = true
 agentrun-artifact-format.workspace = true
 # The scheduling bench's maps of a mock node, on the path of every create.
 ahash.workspace = true
@@ -111,6 +118,9 @@ agentrun-cp-derived.workspace = true
 agentrun-cp-store.workspace = true
 # The scheduling bench runs the production placement worker.
 agentrun-cp-placement.workspace = true
+# The guest bench writes the run tables of its memory layers; the acceptance engine cases run the
+# copy-on-write engine in a child that the harness kills.
+agentrun-cow.workspace = true
 # The desktop bench runs the production gateway between stubs that speak its protocol.
 agentrun-desktop-protocol.workspace = true
 agentrun-dp-desktop-gateway.workspace = true
@@ -119,6 +129,7 @@ agentrun-dp-ingress.workspace = true
 agentrun-error.workspace = true
 # The cold-cell bench's placed creates ask their resources as a scheduler replica does.
 agentrun-fact-wire.workspace = true
+agentrun-guest-wire.workspace = true
 # The desktop bench serves the gateway as its process does.
 agentrun-http-server.workspace = true
 # The cold-cell bench names checkpoints, sandboxes and digests as the node does.
@@ -140,6 +151,8 @@ agentrun-placement-actor.workspace = true
 agentrun-owner-ingress.workspace = true
 # The density bench tells a node's empty VMMs from guests by their run directories.
 agentrun-vmm-driver.workspace = true
+# The guest bench drives a Firecracker by the driver's own API client.
+agentrun-vmm-firecracker.workspace = true
 # The cold-cell bench's placed creates: the node's placement service's generated client.
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
@@ -207,11 +220,8 @@ agentrun-image-builder.workspace = true
 agentrun-agent-state.workspace = true
 agentrun-cp-collector.workspace = true
 agentrun-cp-placement.workspace = true
-# v05's engine cases run the copy-on-write engine in a child the harness kills.
-agentrun-cow.workspace = true
 agentrun-daemon.workspace = true
 agentrun-fact-wire.workspace = true
-agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-metrics.workspace = true

@@ -1761,8 +1761,9 @@ fn a_recorder_s_reads_count_from_the_first_calls_of_its_guest() {
     assert_eq!(flushes(), 0);
 
     node.guest.script.lock().program_ends.clear();
-    let (runs, _) = record(10_000).unwrap();
-    let runs: Vec<_> = (runs.iter())
+    let settled = record(10_000).unwrap();
+    assert!(settled.quiet, "the guest stopped reading");
+    let runs: Vec<_> = (settled.runs.iter())
         .map(|run| (run.first_page, run.pages))
         .collect();
     assert_eq!(runs, [(40, 3), (2, 2)]);

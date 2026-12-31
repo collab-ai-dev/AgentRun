@@ -26,7 +26,7 @@ fn drive_manifest(digest: &str) -> String {
 fn kernel_manifest(digest: &str, revision: &str) -> String {
     format!(
         "schema_version=1\nkernel_sha256={digest}\nkernel_release=6.18.48\nrecipe_sha256={ZERO}\n\
-         config_sha256={ZERO}\nswitcher_revision={revision}\n"
+         config_sha256={ZERO}\nswitcher_revision={revision}\nvirt=hardware\n"
     )
 }
 
@@ -42,6 +42,9 @@ fn a_kernel_attestation_is_read_strictly() {
     let parsed = KernelAttestation::parse(&kernel_manifest(ZERO, "30")).unwrap();
     assert_eq!(parsed.switcher_revision, Some(30));
     assert_eq!(parsed.kernel_release, "6.18.48");
+    assert_eq!(parsed.virt, Virt::Hardware);
+    let pvm = kernel_manifest(ZERO, "none").replace("virt=hardware", "virt=pvm");
+    assert_eq!(KernelAttestation::parse(&pvm).unwrap().virt, Virt::Pvm);
     assert_eq!(
         KernelAttestation::parse(&kernel_manifest(ZERO, "none"))
             .unwrap()
@@ -56,6 +59,8 @@ fn a_kernel_attestation_is_read_strictly() {
         format!("{}extra=1\n", kernel_manifest(ZERO, "none")),
         format!("{}kernel_release=x\n", kernel_manifest(ZERO, "none")),
         kernel_manifest(ZERO, "none").replace("kernel_release=6.18.48\n", ""),
+        kernel_manifest(ZERO, "none").replace("virt=hardware\n", ""),
+        kernel_manifest(ZERO, "none").replace("virt=hardware", "virt=any"),
     ] {
         assert!(KernelAttestation::parse(&bad).is_err(), "{bad}");
     }
@@ -148,6 +153,7 @@ async fn a_release_is_uploaded_and_staged() {
     let kernels = stage.kernels.unwrap();
     assert_eq!(kernels[0].digest, format!("sha256:{}", hex(&kernel_bytes)));
     assert_eq!(kernels[0].switcher_revision, None);
+    assert_eq!(kernels[0].virt, Virt::Hardware);
     let stored: Vec<_> = walk(&dir.path().join("origin"));
     assert_eq!(stored.len(), 2, "{stored:?}");
 }

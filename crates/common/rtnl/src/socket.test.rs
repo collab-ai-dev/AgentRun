@@ -131,6 +131,7 @@ fn a_refusal_answers_the_kernels_errno() {
         index: 2,
         gateway: "10.0.0.1".parse().unwrap(),
         destination: None,
+        origin: crate::RouteOrigin::Boot,
     };
     match socket.execute(&request) {
         Err(Error::Kernel { errno, request, .. }) => {

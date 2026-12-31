@@ -780,7 +780,8 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         }
-        let Some(described) = describe(core, &directory) else {
+        let described = crate::restore::describe_with_format(core, &directory);
+        let Some((described, restore_format)) = described else {
             let _ = remove_checkpoint(core, operation, &directory);
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the fetched closure of {artifact_id} does not describe itself"),
@@ -809,6 +810,7 @@ impl<D: Driver + 'static> Engine<D> {
             after_restore: remote.after_restore,
             agent_wire: remote.agent_wire,
             cpu_template: remote.cpu_template.clone(),
+            restore_format,
             memory_base: remote.memory_base,
             tenancy: 0,
             generation: 0,

@@ -203,6 +203,19 @@ impl RestoreFormatKey {
         )
     }
 
+    /// This key on a node whose guests' state is marked with `mark`: another node reads what it
+    /// saves only where its guests have the same. None leaves the key as it is.
+    pub fn of_guests(self, mark: Option<&str>) -> Result<Self> {
+        match mark {
+            None => Ok(self),
+            Some(mark) => RestoreFormatKey::new(
+                format!("{}/{mark}", self.layout_tag),
+                self.kvm_abi,
+                self.state,
+            ),
+        }
+    }
+
     /// The simulated backend's key: versioned 1.0, KVM ABI class `none`.
     pub fn simulated() -> Result<Self> {
         RestoreFormatKey::new(

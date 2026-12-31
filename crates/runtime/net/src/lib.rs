@@ -64,8 +64,8 @@ pub use ipam::{
 };
 pub use joined::{BatchError, BatchSender, JoinedSocket, MAX_BATCH_MESSAGES};
 pub use links::{
-    DeleteLink, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, NoQueue, VethPeer, exists,
-    no_device,
+    DeleteLink, DeleteMulticastRoute, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth,
+    NoQueue, VethPeer, exists, no_device, no_route,
 };
 pub use marks::{
     ADMISSION_BIT, AdmissionMark, Claim, ClaimDecision, GENERATION_BASE, GenerationMark,
@@ -82,7 +82,7 @@ pub use names::{
 };
 pub use plan::{
     FragmentLimits, HubPlan, PlannedAddress, PlannedNeighbour, PlannedRoute, RouteTarget, Sysctl,
-    TPROXY_RULE_PRIORITY, TPROXY_TABLE,
+    TPROXY_RULE_PRIORITY, TPROXY_TABLE, TapSettings,
 };
 pub use policy::{
     CT_ESTABLISHED_RELATED, CT_INVALID_UNTRACKED, DENIED_DIALS, PolicyTable, PolicyTableSettings,

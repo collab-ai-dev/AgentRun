@@ -55,6 +55,13 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         ),
         (48, 16, 4, 15, 0)
     );
+    assert_eq!(
+        (
+            o.pvm_shadow_limit_per_guest_gib_mib,
+            o.pvm_shadow_charge_per_guest_gib_mib
+        ),
+        (41, 21)
+    );
     assert!(capacity_keys(&c).is_empty());
     let m = MachineSettings::default();
     assert_eq!(

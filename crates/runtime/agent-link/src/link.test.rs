@@ -4,6 +4,7 @@ use super::*;
 fn the_defaults_are_the_wire_s() {
     let config = LinkConfig::default();
     assert_eq!(config.attempt_timeout, Duration::from_secs(5));
+    assert_eq!(config.longest_gap, Duration::from_millis(2));
     assert_eq!(config.session.keepalive_after, Duration::from_secs(15));
     assert!(config.session.silence >= 2 * config.session.keepalive_after);
 }

@@ -30,7 +30,7 @@ use agentrun_vmm_driver::jail::cgroup::{
 use agentrun_vmm_driver::jail::priority::{SPAWNED_OOM_SCORE_ADJ, STOCK_OOM_SCORE_ADJ};
 use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR};
-use agentrun_vmm_driver::jail::usage::{read_usage, stat_value};
+use agentrun_vmm_driver::jail::usage::{read_shadow_pages, read_usage, stat_value};
 use agentrun_vmm_driver::pool::{BuildOutcome, HotPace, PoolConfig, PoolMarker, ProcessPool, Take};
 use agentrun_vmm_driver::spawn::{SpawnDiagnostics, spawn_wait_error, wait_for_api_socket};
 use agentrun_vmm_driver::stock::{Stock, StockKeeper, StockUnit};
@@ -63,6 +63,9 @@ pub struct NodeHostConfig {
     pub direct_io: bool,
     /// `machine.given_back_huge_pages`.
     pub given_back_huge_pages: bool,
+    /// Whether KVM runs the guests here with shadow page tables, which a VMM's group is charged
+    /// for: a PVM host.
+    pub shadow_pages: bool,
     pub pool: PoolConfig,
     /// The shapes the stock keeps: a jail's shape takes only inline spawns.
     pub stock: Vec<JailShape>,
@@ -815,7 +818,11 @@ impl VmmHost for NodeHost {
     }
 
     fn usage(&self, leaf: &CgroupLeaf) -> Option<VmUsage> {
-        read_usage(leaf.path()).ok()
+        let mut usage = read_usage(leaf.path()).ok()?;
+        if self.config.shadow_pages {
+            usage.shadow_pages = read_shadow_pages(leaf.path()).ok();
+        }
+        Some(usage)
     }
 
     fn usage_of_all(&self) -> Option<VmUsage> {

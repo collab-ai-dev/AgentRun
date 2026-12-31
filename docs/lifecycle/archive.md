@@ -22,8 +22,9 @@ answer: the archive may have committed since the caller first asked, and the san
 owner to answer a repeat. One that is open is sent again, under the same operation.
 
 2. Without one it finds the owner first. A sandbox that is absent, over or archived already is
-refused, and nothing is written. Then it writes the operation with a deadline
-(`pause_operation_ttl_secs`, 3600).
+refused, and nothing is written. So is one whose guest's profile takes no archive, where the request
+asks for the archive; where only the tenant's policy does, the pause becomes a local one with no
+archive to come. Then it writes the operation with a deadline (`pause_operation_ttl_secs`, 3600).
 
 3. It forwards the pause to the owner node and answers `202` once the node has journaled it. A
 refusal that is final (decoded, not retryable) ends the operation with its code. Any other failure

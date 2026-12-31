@@ -147,9 +147,7 @@ pub(super) fn probe(prober: &HostProber, capability: C) -> ProbeOutcome {
 pub(super) fn warnings(prober: &HostProber) -> Vec<String> {
     let mut warnings = Vec::new();
     warnings.extend(judge::kvm_warning(&kvm_modules()));
-    if let Ok(line) = std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/meltdown") {
-        warnings.extend(judge::meltdown_warning(&line));
-    }
+    warnings.extend(crate::meltdown_line().and_then(|line| judge::meltdown_warning(&line)));
     warnings.extend(neighbour_limits(prober).1);
     warnings
 }
@@ -175,12 +173,17 @@ fn read_sysctl(path: &str) -> Option<i64> {
     judge::parse_sysctl(&std::fs::read_to_string(path).ok()?)
 }
 
-fn kvm_modules() -> KvmModules {
-    let loaded = |name: &str| Path::new("/sys/module").join(name).exists();
-    let release = rustix::system::uname()
+/// The running kernel's release.
+pub(super) fn kernel_release() -> String {
+    rustix::system::uname()
         .release()
         .to_string_lossy()
-        .into_owned();
+        .into_owned()
+}
+
+fn kvm_modules() -> KvmModules {
+    let loaded = |name: &str| Path::new("/sys/module").join(name).exists();
+    let release = kernel_release();
     let pvm_installed = std::fs::read_to_string(format!("/lib/modules/{release}/modules.dep"))
         .is_ok_and(|text| text.contains("kvm-pvm.ko") || text.contains("kvm_pvm.ko"));
     KvmModules {
@@ -191,6 +194,7 @@ fn kvm_modules() -> KvmModules {
         vendorless: cfg!(target_arch = "aarch64"),
         pvm_installed,
         cmdline: std::fs::read_to_string("/proc/cmdline").unwrap_or_default(),
+        meltdown: crate::meltdown_line(),
     }
 }
 

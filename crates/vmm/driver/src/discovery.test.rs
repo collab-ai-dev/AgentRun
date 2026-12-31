@@ -308,21 +308,23 @@ fn the_proc_view_reads_this_process() {
 fn a_gone_vm_s_run_directory_goes_with_the_framebuffer_its_link_names() {
     let system = tempfile::tempdir().unwrap();
     let display = system.path().join("displays");
-    std::fs::create_dir_all(&display).unwrap();
+    let own = display.join(id(1).to_string());
+    std::fs::create_dir_all(&own).unwrap();
     let run = system.path().join("vms").join(id(1).to_string());
     std::fs::create_dir_all(run.join("vmm")).unwrap();
-    let framebuffer = display.join(format!("{}.fb", id(1)));
+    let framebuffer = own.join("framebuffer");
     std::fs::write(&framebuffer, b"pixels").unwrap();
     std::os::unix::fs::symlink(
         &framebuffer,
         run.join(crate::jail::run_dir::FRAMEBUFFER_LINK),
     )
     .unwrap();
-    std::fs::write(display.join("other.fb"), b"").unwrap();
+    let other = display.join(id(2).to_string());
+    std::fs::create_dir_all(&other).unwrap();
     remove_run_dir(&run).unwrap();
     assert!(!run.exists());
-    assert!(!framebuffer.exists(), "the framebuffer's memory is freed");
-    assert!(display.join("other.fb").exists());
+    assert!(!own.exists(), "the framebuffer's memory is freed");
+    assert!(other.exists());
     // A run directory whose framebuffer went first, or that has none, goes all the same.
     std::fs::create_dir_all(&run).unwrap();
     std::os::unix::fs::symlink(
@@ -335,6 +337,17 @@ fn a_gone_vm_s_run_directory_goes_with_the_framebuffer_its_link_names() {
     std::fs::create_dir_all(&run).unwrap();
     remove_run_dir(&run).unwrap();
     assert!(!run.exists());
+    // Of another directory only the file goes.
+    std::fs::create_dir_all(&run).unwrap();
+    let framebuffer = other.join("framebuffer");
+    std::fs::write(&framebuffer, b"pixels").unwrap();
+    std::os::unix::fs::symlink(
+        &framebuffer,
+        run.join(crate::jail::run_dir::FRAMEBUFFER_LINK),
+    )
+    .unwrap();
+    remove_run_dir(&run).unwrap();
+    assert!(!framebuffer.exists() && other.exists());
 }
 
 #[test]

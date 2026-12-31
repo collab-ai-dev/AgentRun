@@ -239,11 +239,12 @@ is refused. A template's filesystems use 4,096-byte blocks.
 | `disk`, `overlay_upper` | Writable ext4 |
 | `overlay_lower` | EROFS, `inline_data: false`, no extra device |
 | `overlay_metadata {layers}` | EROFS, `inline_data: false`, one extra device per layer |
-| `whole_disk {runtime}` | `whole_disk`: a firmware-booted guest's disk |
+| `whole_disk {runtime}` | `whole_disk`: a firmware-booted guest's disk, with the sectors its runtime's `boot.disk` presents |
 
 Roots: `{"kind": "disk"}`; `{"kind": "whole_disk", "runtime"}`; `{"kind": "overlay_upper", "layers" (1 to 4, unique, base first), "metadata"?, "direct" (strictly ascending, disjoint, at most 16), "runtime"?}`; `{"kind": "overlay_lower"}`; `{"kind": "overlay_metadata", "layers" (2 to 4)}`. A
 `runtime` is `{platform: {os: linux | windows | android | macos, architecture: x86_64 | aarch64}, boot}`, `boot` being `{"kind": "linux_kernel"}` or
-`{"kind": "uefi", firmware: {sha256, size_bytes}, firmware_state: "volatile", disk: {logical_sector_bytes, physical_sector_bytes}, vm_shape?: {vcpus, memory_mib}}`.
+`{"kind": "uefi", firmware: {sha256, size_bytes}, firmware_state: "volatile", disk: {logical_sector_bytes, physical_sector_bytes}, vm_shape?: {vcpus, memory_mib}}`. A `uefi`
+boot's sectors are 512 bytes, logical and physical, or both 4,096; a macOS runtime names its `vm_shape` and no other runtime does.
 
 An `overlay_upper` names 1 to 4 layers, each once, and the image of metadata exactly when it names 2 or
 more. The **image of metadata** holds the directories and inodes of the merged view and none of the

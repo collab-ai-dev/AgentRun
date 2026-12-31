@@ -64,7 +64,7 @@ pub fn image_of(
         filesystem: match root {
             RootRole::WholeDisk { .. } => FilesystemProfile::WholeDisk {
                 logical_sector_bytes: 512,
-                physical_sector_bytes: 4096,
+                physical_sector_bytes: 512,
             },
             RootRole::OverlayLower => erofs(0),
             RootRole::OverlayMetadata { ref layers } => erofs(layers.len()),
@@ -161,7 +161,7 @@ pub fn windows() -> Runtime {
             },
             disk: SectorGeometry {
                 logical_sector_bytes: 512,
-                physical_sector_bytes: 4096,
+                physical_sector_bytes: 512,
             },
             vm_shape: None,
         },

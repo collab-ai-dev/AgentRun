@@ -398,6 +398,17 @@ pub struct VmUsage {
     pub memory_peak_bytes: Option<u64>,
     /// None where the host does not count it.
     pub io: Option<VmIo>,
+    /// None but on a host that runs its guests with shadow page tables.
+    pub shadow_pages: Option<ShadowPages>,
+}
+
+/// The shadow page tables that KVM keeps for a guest, which its VMM's group is charged for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowPages {
+    /// The tables. Their translations, which take as much again, are not counted apart.
+    pub bytes: u64,
+    /// The most memory the group may have; none where it has no limit.
+    pub limit_bytes: Option<u64>,
 }
 
 /// The bytes a VMM read from its devices and wrote to them.

@@ -112,3 +112,16 @@ fn a_bad_request_is_refused_before_anything_is_probed() {
     assert!(prober.asked.borrow().is_empty());
     assert!(family.is_empty());
 }
+
+#[test]
+fn the_meltdown_line_is_stated_as_the_kernel_writes_it() {
+    for (file, line) in [
+        ("Not affected\n", Some("Not affected")),
+        ("Mitigation: PTI\n", Some("Mitigation: PTI")),
+        ("Vulnerable\n", Some("Vulnerable")),
+        ("", None),
+        (" \n", None),
+    ] {
+        assert_eq!(stated(file).as_deref(), line, "{file:?}");
+    }
+}

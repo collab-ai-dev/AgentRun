@@ -283,18 +283,12 @@ if [ "${os}" = Linux ]; then
         record PASS nx-huge-pages "kvm.nx_huge_pages=${nx_huge_pages} is this CPU's mitigation (itlb_multihit: ${multihit:-unknown})"
     fi
 
-    # Which KVM: a PVM host runs its guests as page-table-isolated processes, under a kernel of
-    # its own, and Meltdown's state says what isolation the host kernel pays for.
-    meltdown=$(cat /sys/devices/system/cpu/vulnerabilities/meltdown 2>/dev/null || echo unknown)
-    if [ -d /sys/module/kvm_pvm ]; then
-        record WARN kvm-pvm "kvm_pvm is loaded: guests need a PVM guest kernel and their numbers are not hardware virtualization's (meltdown: ${meltdown})"
-    else
-        kvm_module=none
-        for module in kvm_intel kvm_amd kvm; do
-            if [ -d "/sys/module/${module}" ]; then kvm_module=${module}; break; fi
-        done
-        record PASS kvm-pvm "no kvm_pvm; KVM is ${kvm_module} (meltdown: ${meltdown})"
-    fi
+    # Which KVM serves /dev/kvm, as the node judges it.
+    # shellcheck source=scripts/pvm-lib.sh
+    . "${root}/scripts/pvm-lib.sh"
+    pvm_installed=0
+    if modprobe -n kvm_pvm > /dev/null 2>&1; then pvm_installed=1; fi
+    check_pvm "" "${pvm_installed}"
 
     # A best-effort guest runs in the idle CPU class: any task that wakes takes its CPU at once,
     # but under lazy preemption only at the next tick. The file needs root and debugfs.
@@ -489,6 +483,8 @@ for row in report.get("capabilities", []):
         print(f"PASS\t{name}\t{detail}")
     else:
         print(f"WARN\t{name}\t{detail} (disabled)")
+for refusal in report.get("refusals", []):
+    print(f"FAIL\tnode:refusal\t{refusal}")
 for warning in report.get("warnings", []):
     print(f"WARN\tnode:warning\t{warning}")
 PY

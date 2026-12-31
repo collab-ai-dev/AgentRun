@@ -27,12 +27,31 @@ fn ready(restored: Option<&str>) -> Ready {
 
 #[test]
 fn the_retry_gap_is_an_eighth_of_the_wait_within_bounds() {
-    assert_eq!(retry_gap(Duration::ZERO), MIN_RETRY_GAP);
+    let gap = |waited| retry_gap(waited, MAX_RETRY_GAP);
+    assert_eq!(gap(Duration::ZERO), MIN_RETRY_GAP);
     assert_eq!(
-        retry_gap(Duration::from_micros(12_000)),
+        gap(Duration::from_micros(12_000)),
         Duration::from_micros(1500)
     );
-    assert_eq!(retry_gap(Duration::from_secs(10)), MAX_RETRY_GAP);
+    assert_eq!(gap(Duration::from_secs(10)), MAX_RETRY_GAP);
+}
+
+/// A system that boots itself answers after tens of seconds, and each attempt wakes its VMM; a
+/// restored one answers within milliseconds, and is seen as soon.
+#[test]
+fn a_slow_boot_is_asked_seldom_and_a_quick_answer_is_seen_soon() {
+    let attempts = |until: Duration| {
+        let (mut waited, mut attempts) = (Duration::ZERO, 0);
+        while waited < until {
+            attempts += 1;
+            waited += retry_gap(waited, SERVICE_RETRY_GAP);
+        }
+        (attempts, waited - until)
+    };
+    let (asked, _) = attempts(Duration::from_secs(30));
+    assert!((300..=350).contains(&asked), "{asked}");
+    let (_, late) = attempts(Duration::from_millis(20));
+    assert!(late < Duration::from_millis(5), "{late:?}");
 }
 
 #[test]
@@ -76,6 +95,7 @@ fn overlay_expected() -> ReadyExpectation {
         root: Some(RootExpectation {
             transport: RootfsTransport::Block,
             device: Some("vdb".into()),
+            volume: None,
             writable: Some(true),
             dax: false,
             lower: LowerExpectation::Present {
@@ -85,7 +105,25 @@ fn overlay_expected() -> ReadyExpectation {
             },
         }),
         generation_device: true,
+        restored: None,
     }
+}
+
+/// A guest whose service was bound at its capture says that run until it is bound to this one.
+#[test]
+fn a_service_is_ready_only_for_the_restore_it_is_bound_to() {
+    let expected = ReadyExpectation {
+        restored: Some("this".into()),
+        ..ReadyExpectation::default()
+    };
+    let mut ready = overlay_ready();
+    for held in [None, Some("the capture's")] {
+        ready.restored = held.map(String::from);
+        let refusal = ready.refusal(&expected).unwrap();
+        assert!(refusal.contains("not to `this`"), "{refusal}");
+    }
+    ready.restored = Some("this".into());
+    assert_eq!(ready.refusal(&expected), None);
 }
 
 #[test]
@@ -201,5 +239,49 @@ fn a_hello_needs_the_wire_of_what_it_says() {
         encode_control(&frame).unwrap();
         let json = serde_json::to_vec(&frame).unwrap();
         assert_eq!(decode_control_json::<HostFrame>(&json).unwrap(), frame);
+    }
+}
+
+/// The disk is the guest system's own: which of its volumes it runs on, only the evidence says.
+#[test]
+fn a_guest_that_runs_from_another_volume_of_its_disk_is_not_ready() {
+    let expected = ReadyExpectation {
+        root: Some(RootExpectation {
+            transport: RootfsTransport::WholeDisk,
+            device: Some("/System/Volumes/Data".into()),
+            volume: Some(VolumeExpectation {
+                filesystem: "apfs",
+                source_prefix: "/dev/disk",
+            }),
+            writable: Some(true),
+            dax: false,
+            lower: LowerExpectation::Absent,
+        }),
+        ..ReadyExpectation::default()
+    };
+    let mut good = overlay_ready();
+    good.rootfs = RootfsState {
+        transport: RootfsTransport::WholeDisk,
+        device: "/System/Volumes/Data".into(),
+        source: "/dev/disk3s5".into(),
+        filesystem: "apfs".into(),
+        read_only: false,
+        dax: false,
+        lower: None,
+    };
+    assert_eq!(good.refusal(&expected), None);
+    let cases: [(&str, Change); 4] = [
+        ("filesystem is `hfs`", |r| {
+            r.rootfs.filesystem = "hfs".into()
+        }),
+        ("device is /", |r| r.rootfs.device = "/".into()),
+        ("source is ``", |r| r.rootfs.source = String::new()),
+        ("read_only is true", |r| r.rootfs.read_only = true),
+    ];
+    for (reason, change) in cases {
+        let mut ready = good.clone();
+        change(&mut ready);
+        let refusal = ready.refusal(&expected).expect(reason);
+        assert!(refusal.contains(reason), "{refusal}");
     }
 }

@@ -240,6 +240,7 @@ fn a_firmware_guest_needs_firmware_and_a_macos_one_desktop_devices() {
     assert!(config.cpus.kvm_hyperv);
     assert_eq!(config.disks[0].guest_block_size, 512);
     assert_eq!(config.disks[1].id, "d1");
+    assert_eq!(config.disks[1].guest_block_size, 512);
     // A firmware guest has no command line, so it takes none of the node's words.
     assert!(config.payload.cmdline.is_none());
     spec.runtime.os = GuestOs::Macos;
@@ -248,11 +249,11 @@ fn a_firmware_guest_needs_firmware_and_a_macos_one_desktop_devices() {
     with.desktop = Some(DesktopDevices {
         framebuffer: "/d/fb".into(),
         framebuffer_bytes: 16 << 20,
-        pointer_socket: "/r/vmm/pointer.sock".into(),
+        vmm_dir: "/r/vmm".into(),
     });
     let config = vm_config(&mac, &with).unwrap();
     assert_eq!(config.display.unwrap().size, 16 << 20);
-    assert_eq!(config.input.len(), 1);
+    assert_eq!(config.input, with.desktop.as_ref().unwrap().inputs());
     assert!(!config.cpus.kvm_hyperv);
 }
 

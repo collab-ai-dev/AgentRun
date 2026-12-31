@@ -119,7 +119,7 @@ pub struct RulesetInputs {
     /// the outputs the node links in, which its delta directory's grant covers, and leaves this
     /// empty.
     pub capture_dirs: Vec<PathBuf>,
-    /// A desktop guest's display directory (Cloud Hypervisor): read and write.
+    /// The VM's own display directory, a desktop guest's (Cloud Hypervisor): read and write.
     pub display_dir: Option<PathBuf>,
 }
 

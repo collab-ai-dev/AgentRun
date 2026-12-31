@@ -55,7 +55,7 @@ resources.
 
 **One function charges a running sandbox**: its vCPUs and memory, its disk (the template's writable disk, which every
 checkpoint keeps; a request may state more, never less), and an overhead (`capacity.overhead`: `memory_base_mib` 48, `memory_per_guest_gib_mib` 16,
-`memory_per_vcpu_mib` 4, `memory_remote_mib` 15 for the remote process's share of one guest, `cpu_millicores` 0; design goals, not measured),
+`memory_per_vcpu_mib` 4, `memory_remote_mib` 15 for the remote process's share of one guest, `cpu_millicores` 0; design goals, not measured; on a PVM host `pvm_shadow_charge_per_guest_gib_mib` more for each GiB, [vmm/pvm.md](../vmm/pvm.md#memory)),
 multiplied by the overcommit factor
 because it is resident whatever the guest touches. A paused sandbox is charged its disk alone. Scratch disks are
 charged beside the root, each rounded up to whole GiB: the API server asks placement for the root and the scratch disks

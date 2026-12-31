@@ -10,8 +10,9 @@ pub struct TemplateTools {
     pub release: String,
     #[serde(rename = "image")]
     pub image: models::ToolsImage,
-    #[serde(rename = "kernel", skip_serializing_if = "Option::is_none")]
-    pub kernel: Option<models::ToolsKernel>,
+    /// The kernels that a boot of the version takes one of, at most one for each kind of node; a version runs on no node of a kind it pins none for. Absent where the guest boots no kernel of the release.
+    #[serde(rename = "kernels", skip_serializing_if = "Option::is_none")]
+    pub kernels: Option<Vec<models::ToolsKernel>>,
 }
 
 impl TemplateTools {
@@ -19,7 +20,7 @@ impl TemplateTools {
         TemplateTools {
             release,
             image,
-            kernel: None,
+            kernels: None,
         }
     }
 }

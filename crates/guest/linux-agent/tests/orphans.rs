@@ -69,7 +69,7 @@ mod linux {
                 assert_eq!(state(own), Some('Z'), "the own child waits for its owner");
             };
             tokio::select! {
-                () = agentrun_linux_agent::reaper::collect_orphans() => panic!("it runs on"),
+                () = agentrun_linux_agent::reaper::collect_orphans(None) => panic!("it runs on"),
                 () = looks => {}
             }
         });

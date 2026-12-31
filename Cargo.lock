@@ -96,6 +96,7 @@ name = "agentrun-bench"
 version = "0.1.0"
 dependencies = [
  "agentrun-agent-core",
+ "agentrun-agent-link",
  "agentrun-agent-state",
  "agentrun-allocator",
  "agentrun-artifact-format",
@@ -138,6 +139,7 @@ dependencies = [
  "agentrun-ticket",
  "agentrun-tls",
  "agentrun-vmm-driver",
+ "agentrun-vmm-firecracker",
  "agentrun-vmm-ir",
  "agentrun-vmm-simulated",
  "ahash",
@@ -636,6 +638,7 @@ dependencies = [
  "agentrun-egress",
  "agentrun-error",
  "agentrun-fact-wire",
+ "agentrun-guest-wire",
  "agentrun-identity",
  "agentrun-image-builder",
  "agentrun-internal-api",

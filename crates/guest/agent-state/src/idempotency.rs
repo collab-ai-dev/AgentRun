@@ -176,6 +176,15 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
         }
     }
 
+    /// Forgets every key: the guest is another sandbox's now. A claim that still runs then ends
+    /// without changing anything, and its waiters are dropped with it.
+    pub fn clear(&mut self) {
+        // The count of claims goes on, so that no older ticket names a claim made from now on.
+        let generation = self.generation;
+        *self = IdempotencyTable::new(self.limits);
+        self.generation = generation;
+    }
+
     /// Answers remembered.
     pub fn remembered(&self) -> usize {
         self.remembered

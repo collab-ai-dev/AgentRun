@@ -4,11 +4,12 @@
 //! **An answer the guest gave disqualifies it; a guest that never answered is inconclusive,
 //! never lost.** A connection the agent accepted and did not answer in time is retried on a
 //! fresh connection with the same hello, so a restore's seed is the same on every attempt; the
-//! gap between attempts is one eighth of the time already waited, between 1 ms and 2 ms.
+//! gap between attempts is one eighth of the time already waited, between 1 ms and the link's
+//! longest. A refusal the guest itself marks retryable is no answer yet.
 
 use std::time::Duration;
 
-use agentrun_guest_wire::handshake::{ATTEMPT_TIMEOUT, retry_gap};
+use agentrun_guest_wire::handshake::{ATTEMPT_TIMEOUT, MAX_RETRY_GAP, retry_gap};
 use agentrun_guest_wire::operations::RestoreSeed;
 use agentrun_guest_wire::transport::AGENT_PORT;
 use agentrun_guest_wire::{ForwardPrelude, Hello, ReadyExpectation};
@@ -26,6 +27,8 @@ use crate::session::{GuestSession, SessionConfig};
 pub struct LinkConfig {
     /// One connect, and one exchange of the handshake, each.
     pub attempt_timeout: Duration,
+    /// The longest gap between two attempts.
+    pub longest_gap: Duration,
     /// The session's own bounds.
     pub session: SessionConfig,
 }
@@ -34,6 +37,7 @@ impl Default for LinkConfig {
     fn default() -> Self {
         LinkConfig {
             attempt_timeout: ATTEMPT_TIMEOUT,
+            longest_gap: MAX_RETRY_GAP,
             session: SessionConfig::default(),
         }
     }
@@ -81,19 +85,42 @@ impl AgentLink {
         &self.target
     }
 
-    /// One attempt: dials the agent's port and runs the handshake, each within the attempt's
-    /// bound and `deadline`.
-    pub async fn connect(&self, hello: &Hello, deadline: Instant) -> Result<Connected, Error> {
+    /// One connect or exchange's bound.
+    pub(crate) fn attempt_timeout(&self) -> Duration {
+        self.config.attempt_timeout
+    }
+
+    /// The gap before the next attempt of a wait that has lasted `waited`.
+    pub(crate) fn gap(&self, waited: Duration) -> Duration {
+        retry_gap(waited, self.config.longest_gap)
+    }
+
+    /// Dials the guest's `port` and runs the handshake, each within the attempt's bound and
+    /// `deadline`. Answers the session and how long its dial took.
+    pub(crate) async fn greet(
+        &self,
+        port: u32,
+        hello: &Hello,
+        deadline: Instant,
+    ) -> Result<(GuestSession, Duration), Error> {
         let bound = |now: Instant| {
             self.config
                 .attempt_timeout
                 .min(deadline.saturating_duration_since(now))
         };
         let start = Instant::now();
-        let stream = self.target.dial(AGENT_PORT, bound(start)).await?;
+        let stream = self.target.dial(port, bound(start)).await?;
         let dialed = Instant::now();
         let session =
             GuestSession::handshake(stream, hello, self.config.session, bound(dialed)).await?;
+        Ok((session, dialed - start))
+    }
+
+    /// One attempt: dials the agent's port and runs the handshake, each within the attempt's
+    /// bound and `deadline`.
+    pub async fn connect(&self, hello: &Hello, deadline: Instant) -> Result<Connected, Error> {
+        let start = Instant::now();
+        let (session, connect) = self.greet(AGENT_PORT, hello, deadline).await?;
         // An answer: a guest that differs from its specification is no guest to retry.
         if let Some(reason) = session.ready().refusal(&self.expected) {
             session.close();
@@ -101,8 +128,8 @@ impl AgentLink {
         }
         Ok(Connected {
             session,
-            connect: dialed - start,
-            exchange: dialed.elapsed(),
+            connect,
+            exchange: start.elapsed().saturating_sub(connect),
             attempts: 1,
         })
     }
@@ -117,7 +144,7 @@ impl AgentLink {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            match self.connect(hello, deadline).await {
+            let last = match self.connect(hello, deadline).await {
                 Ok(mut connected) => {
                     connected.attempts = attempts;
                     return Ok(connected);
@@ -125,14 +152,17 @@ impl AgentLink {
                 Err(error) if error.disqualifies() => return Err(error),
                 Err(error) => {
                     tracing::trace!(attempts, %error, "the agent has not answered yet");
+                    error
                 }
-            }
+            };
             let now = Instant::now();
             if now >= deadline {
-                return InconclusiveSnafu.fail();
+                return InconclusiveSnafu {
+                    last: last.to_string(),
+                }
+                .fail();
             }
-            let gap = retry_gap(now - start);
-            tokio::time::sleep_until((now + gap).min(deadline)).await;
+            tokio::time::sleep_until((now + self.gap(now - start)).min(deadline)).await;
         }
     }
 

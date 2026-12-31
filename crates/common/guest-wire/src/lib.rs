@@ -28,6 +28,7 @@ pub mod forward;
 mod frame;
 pub mod handshake;
 pub mod idempotency;
+pub mod link;
 pub mod nfs;
 pub mod requests;
 mod stream;
@@ -49,8 +50,9 @@ pub use forward::{ForwardPrelude, ForwardRefusal, ForwardReply};
 pub use frame::{
     FRAME_HEADER_BYTES, MAX_PAYLOAD_BYTES, frame_header, payload_length, read_frame, split_frame,
 };
-pub use handshake::{LowerExpectation, ReadyExpectation, RootExpectation};
+pub use handshake::{LowerExpectation, ReadyExpectation, RootExpectation, VolumeExpectation};
 pub use idempotency::IdempotencyKey;
+pub use link::GUEST_MAC;
 pub use operations::{
     AgentError, AgentErrorCode, AgentRequest, AgentResponse, ErrorFrame, GuestFrame, Hello,
     HelloAck, HostFrame, Keepalive, Ready, ReclaimGuestRequest, ReclaimStep, RequestFrame,

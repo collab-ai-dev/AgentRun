@@ -54,6 +54,14 @@ impl<U, R> UploadLedger<U, R> {
         }
     }
 
+    /// Forgets every upload, those that ended among them; answers the open ones, for the caller
+    /// to end.
+    pub fn clear(&mut self) -> Vec<U> {
+        self.completed.clear();
+        self.completed_order.clear();
+        self.open.drain().map(|(_, open)| open.upload).collect()
+    }
+
     /// Uploads open.
     pub fn open_count(&self) -> usize {
         self.open.len()

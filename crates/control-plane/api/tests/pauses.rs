@@ -125,6 +125,54 @@ async fn the_tenant_s_policy_and_the_request_make_the_plan() {
     assert!(cell.nodes[0].verbs.lock().is_empty());
 }
 
+/// The policy is every sandbox's, so it asks nothing of a guest that no archive can hold; a request
+/// that asks for the archive is refused.
+#[tokio::test]
+async fn a_guest_that_takes_no_archive_rests_on_its_node_whatever_the_policy() {
+    for (system, archives) in [("android", false), ("windows", true), ("macos", false)] {
+        let (cell, id) = cell_of(AT_ONCE).await;
+        let node = &cell.nodes[0];
+        let mut states = node.registration();
+        states["capabilities"] = json!(["backend.simulated", format!("guest.{system}")]);
+        let path = "/internal/v1/nodes/register";
+        let token = Some(&*node.identity_token);
+        let made = cell.call(Method::POST, path, token, Some(states)).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        cell.server.refresh_nodes().await.unwrap();
+        if archives {
+            let accepted = pause(&cell, &id, "p-1", json!({})).await;
+            assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+            let (_, body) = node.verbs.lock().last().cloned().unwrap();
+            assert_eq!(body["retention"], "archived", "{system}");
+            continue;
+        }
+
+        let refused = pause(&cell, &id, "p-1", archived()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{system}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["code"], "unsupported_combination");
+        let message = refused.body["message"].as_str().unwrap();
+        assert!(
+            message.contains("pause it with retention node_local"),
+            "{message}"
+        );
+        assert!(node.verbs.lock().is_empty());
+
+        let paused = pause(&cell, &id, "p-2", json!({})).await;
+        assert_eq!(paused.status, StatusCode::OK, "{system}: {}", paused.body);
+        let (verb, body) = node.verbs.lock().last().cloned().unwrap();
+        assert_eq!(verb, "pause");
+        assert_eq!(body["retention"], "node_local", "{system}");
+        assert_eq!(body["archive_after_secs"], Value::Null, "{system}");
+        let operations = cell.pause_operations(&id, &["p-1", "p-2"]).await;
+        assert!(operations.is_empty(), "{system}");
+    }
+}
+
 /// A node pauses an idle or an expired sandbox by itself, and asks nobody then.
 #[tokio::test]
 async fn a_create_carries_when_its_node_s_own_pauses_are_archived() {

@@ -199,14 +199,18 @@ impl Archive {
 
 /// The archive a node's own pause of `entry` owes: the node's own, after the row's delay, where
 /// the row names an archive target other than `none` and a delay, and the node has a control
-/// store to commit it to; none otherwise. A delay of 0 still leaves traffic a second to wake the
-/// sandbox, which then meets a paused one and no commit under way.
+/// store to commit it to; none otherwise. A guest that no archive can hold rests on its node all
+/// the same: its tenant's delay is every sandbox's, and it would never sleep. A delay of 0 still
+/// leaves traffic a second to wake the sandbox, which then meets a paused one and no commit under
+/// way.
 pub(crate) fn row_plan<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
 ) -> Option<ArchivePlan> {
     let target = entry.record.archive_target.as_deref()?;
-    if target.is_empty() || target == "none" || !core.archives.available() {
+    let archives =
+        || (core.guest_profile()).admits(agentrun_artifact_format::GuestOperation::Archive);
+    if target.is_empty() || target == "none" || !core.archives.available() || !archives() {
         return None;
     }
     entry

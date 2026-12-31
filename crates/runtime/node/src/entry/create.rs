@@ -47,8 +47,11 @@ use crate::error::{
 };
 use crate::guest_settings::{GuestSettings, RunStart};
 use crate::kp;
-use crate::metrics::{OperationLabel, PhaseLabel, Timeline, record_ready, record_steps};
+use crate::metrics::{
+    OperationLabel, PhaseLabel, Timeline, record_bound, record_ready, record_steps,
+};
 use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm, wait_failure};
+use crate::service_guest::BindFor;
 use crate::subsystems::{GuestTarget, MountRefusal, MountedLive, ResolvedTemplate};
 
 /// What the admitting transaction found.
@@ -184,6 +187,8 @@ impl<D: Driver + 'static> Engine<D> {
                 "restart_application: the template declares no application",
             ));
         }
+        let admitted = self.admit_create(request, warm, options)?;
+        let options = admitted.as_ref().unwrap_or(options);
         if let Some(not_after) = request.not_after_ms
             && core.now_ms() > not_after
         {
@@ -970,15 +975,15 @@ impl<D: Driver + 'static> Engine<D> {
                 .with_subject(RefusalSubject::Template(reference.to_owned())),
             )
         })?;
-        // A sentry guest boots only where the node's tools pairing serves the sentry now (a
-        // restore keeps its snapshot's guest and is not checked).
+        // A sentry guest on the node's own kernel boots only where the node's tools pairing serves
+        // the sentry now (a restore keeps its snapshot's guest and is not checked).
         if template.spec.sentry
             && let Some(kit) = &core.settings.guest
             && let Err(why) = kit
                 .for_start(template.spec.tools.envd.is_some())
                 .as_deref()
                 .unwrap_or(kit)
-                .serves_sentry()
+                .serves_sentry_on(template.kernel.as_ref())
         {
             return Err(EngineError::refused(
                 Refusal::new(RefusalCode::NodeInfeasible, why)
@@ -986,6 +991,13 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         let size = request.size.unwrap_or(template.spec.size);
+        if let Some(runtime) =
+            (core.settings.guest_base.as_ref()).and_then(|base| base.root_runtime.as_ref())
+        {
+            runtime
+                .admits_shape(size.vcpus(), size.mem_mib())
+                .map_err(EngineError::invalid)?;
+        }
         check_flows(core, request)?;
         // The class's ceilings fill the rates the create left out, and refuse one above them;
         // the row records the result, so a pause and a resume keep it.
@@ -1009,8 +1021,13 @@ impl<D: Driver + 'static> Engine<D> {
             boot.vcpus_max(),
             boot.mem_max_mib().unwrap_or(size.mem_mib()),
         )?;
-        let disk_mib = SandboxDemand::root_disk_mib(template.disk_mib, request.disk_mib)
-            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        // The disk of a firmware guest is its image's, whatever the placement charged for it: at
+        // another size the end of its partition table would not lie at the disk's end.
+        let disk_mib = match core.guest_profile().bootstrap.is_service() {
+            true => template.disk_mib,
+            false => SandboxDemand::root_disk_mib(template.disk_mib, request.disk_mib)
+                .map_err(|error| EngineError::invalid(error.to_string()))?,
+        };
         let mut spec = template.spec.clone();
         spec.boot = boot;
         spec.size = size;
@@ -1343,10 +1360,8 @@ impl<D: Driver + 'static> Engine<D> {
             vm,
         };
         let guest_at = Instant::now();
-        let expected =
-            crate::subsystems::ready_expectation(&laid, core.driver.capabilities().backend);
         let finished = self.finish_start(
-            &admitted, live, started, settings, &expected, &mounted, timeline,
+            &admitted, live, started, settings, &laid, &mounted, timeline,
         );
         let live = match finished {
             Ok(live) => live,
@@ -1998,7 +2013,7 @@ impl<D: Driver + 'static> Engine<D> {
         live: LiveVm<D::Vm>,
         started: &Started<'_>,
         settings: GuestSettings,
-        expected: &agentrun_guest_wire::ReadyExpectation,
+        laid: &VmDescription,
         mounted: &MountedLive,
         timeline: &mut Timeline<'_>,
     ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
@@ -2028,9 +2043,17 @@ impl<D: Driver + 'static> Engine<D> {
             restore: None,
             settings,
         };
-        let ready =
-            core.guest
-                .wait_ready_timed(&target, hello, expected, attempt.deadline(), &waiting);
+        let backend = core.driver.capabilities().backend;
+        let expected = crate::subsystems::ready_expectation(laid, backend);
+        let wait = core.boot_wait(laid.spec(), attempt.deadline());
+        let ready = core
+            .bind_service(laid.spec(), &target, BindFor::Boot, wait.until, &waiting)
+            .and_then(|bound| {
+                record_bound(timeline, bound.as_ref());
+                core.guest
+                    .wait_ready_timed(&target, hello, &expected, wait.until, &waiting)
+            })
+            .map_err(|error| wait.explain(error));
         let waited = timeline.lap(PhaseLabel::Readiness);
         match ready {
             Ok((_, parts)) => record_ready(timeline, waited, &parts),
@@ -2044,8 +2067,46 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.driver.guest_answered(&live.vm);
         let live = self.bind_start(admitted, live, mounted, warm, attempt.deadline(), timeline)?;
+        let live = self.android_ready(admitted, live, attempt, timeline)?;
         let live = self.warm_ready(admitted, live, warm)?;
         self.check_attempt(admitted, live, attempt)
+    }
+
+    /// The rest of an Android guest's boot, which goes on after its agent answered. It runs once the
+    /// guest has its egress, without which an Android on IPv6 alone is never ready.
+    #[allow(clippy::result_large_err)]
+    fn android_ready(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        attempt: &AttemptGuard,
+        timeline: &mut Timeline<'_>,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        let core = &self.core;
+        if !core.settings.boots_android() {
+            return Ok(live);
+        }
+        let Some(target) = target_of(core, &admitted.entry, &live) else {
+            return Err(self.end_failed(
+                admitted,
+                live,
+                EngineError::invalid("a started row names no execution"),
+            ));
+        };
+        let waiting = attempt
+            .cancel_flag()
+            .or_exit(core.driver.when_ended(&live.vm));
+        let boot = timeline.begin(PhaseLabel::CreateAndroidBoot);
+        let waited = core.await_android(&target, attempt.deadline(), &waiting);
+        timeline.end_nested(boot);
+        match waited {
+            Ok(()) => Ok(live),
+            // An attempt that ended says why itself.
+            Err(error) => {
+                let error = attempt.check().err().unwrap_or(error);
+                Err(self.end_failed(admitted, live, error))
+            }
+        }
     }
 
     /// Step 19: budget left and no cancel, under the lock.

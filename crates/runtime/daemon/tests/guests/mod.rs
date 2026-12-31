@@ -28,7 +28,7 @@ use agentrun_net::sys::{
 use agentrun_net::{
     AdmissionMark, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GenerationMark, GuestLink, HostNames,
     HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LISTENER4, LISTENER6,
-    MarkRange, SlotElements, Sysctl,
+    MarkRange, SlotElements, Sysctl, TapSettings,
 };
 use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet};
 use agentrun_node_channel::net::v1 as wire;
@@ -345,7 +345,7 @@ impl Guest {
         let name = format!("artest-{}-{}", self.tap.name(), std::process::id());
         let namespace = NetNamespace::create(&name).unwrap();
         let link = agentrun_net::IfName::new("eth0").unwrap();
-        let queue = namespace.run(|| TapQueue::create(&link, 1_500));
+        let queue = namespace.run(|| TapQueue::create(&link, TapSettings::alone(1_500)));
         let queue = queue.unwrap().unwrap();
         rustix::io::ioctl_fionbio(queue.fd(), true).unwrap();
         let mac = |mac: [u8; 6]| mac.map(|byte| format!("{byte:02x}")).join(":");
@@ -670,6 +670,7 @@ pub fn with_limits(
         ipv6: Some(ipv6),
         pools: vec![pool4, pool6],
         fragments: FragmentLimits::default(),
+        solicited: settings.guests_solicit,
     };
     let tables = HubTables::new(HubSettings {
         names: names.clone(),
@@ -678,7 +679,7 @@ pub fn with_limits(
         marks: MarkRange::DEFAULT,
         limits,
     });
-    let hub_names = names.clone();
+    let (hub_names, tap_settings) = (names.clone(), plan.tap());
     let records = tempfile::tempdir().unwrap();
     let audit = records.path().join("audit");
     let result = host.run(move || {
@@ -701,7 +702,7 @@ pub fn with_limits(
                 let generation = ipam.allocate(Instant::now()).unwrap();
                 let tap = hub_names.stock_tap(wanted.name);
                 let queue = threads
-                    .run(move || TapQueue::create(&tap, 1_500))
+                    .run(move || TapQueue::create(&tap, tap_settings))
                     .unwrap()
                     .unwrap();
                 rustix::io::ioctl_fionbio(queue.fd(), true).unwrap();

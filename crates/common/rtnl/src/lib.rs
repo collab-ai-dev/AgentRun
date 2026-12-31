@@ -16,6 +16,6 @@ mod socket;
 pub use error::Error;
 pub use message::{
     AddressRequest, Ipv6AddrGenMode, LinkQuery, LinkRequest, NeighbourRequest, Reply, Request,
-    RouteRequest, parse_reply,
+    RouteOrigin, RouteRequest, parse_reply,
 };
 pub use socket::{Datagrams, KernelSocket, NetlinkSocket};

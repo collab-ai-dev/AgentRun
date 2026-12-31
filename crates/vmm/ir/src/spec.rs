@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use agentrun_artifact_format::{AgentVersion, MAX_OVERLAY_LAYERS, check_direct};
+use agentrun_artifact_format::{
+    AgentVersion, GuestProfile, MAX_OVERLAY_LAYERS, check_direct, profile,
+};
 use agentrun_domain::{BootShape, SandboxClass, SandboxLimits, Size};
 use agentrun_identity::ObjectDigest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -433,6 +435,17 @@ impl GuestRuntime {
         }
     }
 
+    /// What the node does for a guest of this runtime and may ask of it.
+    pub const fn profile(&self) -> &'static GuestProfile {
+        match (self.os, self.boot) {
+            (GuestOs::Linux, GuestBoot::LinuxKernel) => &profile::LINUX,
+            (GuestOs::Android, GuestBoot::LinuxKernel) => &profile::ANDROID,
+            (GuestOs::Windows, GuestBoot::Uefi) => &profile::WINDOWS,
+            (GuestOs::Macos, GuestBoot::Uefi) => &profile::MACOS,
+            _ => &profile::UNIMPLEMENTED,
+        }
+    }
+
     /// Whether the guest boots a kernel (and so its tools drive is the first drive).
     pub const fn boots_kernel(&self) -> bool {
         matches!(self.boot, GuestBoot::LinuxKernel)
@@ -585,6 +598,16 @@ fn check_runtime(spec: &VmSpec) -> Result<()> {
                 format!("a {} guest boots the other way", os.as_str()),
             );
         }
+    }
+    if runtime.os != GuestOs::Linux && runtime.architecture != GuestArch::X86_64 {
+        return unsupported(
+            "the guest runtime",
+            format!(
+                "no {} guest boots on {}",
+                runtime.os.as_str(),
+                runtime.architecture.as_str()
+            ),
+        );
     }
     if spec.sentry && runtime.os != GuestOs::Linux {
         return unsupported("sentry mode", "only a Linux guest runs the sentry");

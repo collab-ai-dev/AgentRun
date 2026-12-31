@@ -27,12 +27,16 @@ pub const VMM_SUBDIR: &str = "vmm";
 pub const API_SOCKET: &str = "api.sock";
 /// The VMM's hybrid vsock socket.
 pub const VSOCK_SOCKET: &str = "vsock.sock";
+/// A desktop guest's tablet: the datagram socket that takes absolute moves, buttons and touch.
+pub const TABLET_SOCKET: &str = "tablet.sock";
+/// A desktop guest's mouse: the datagram socket that takes relative moves and the wheel.
+pub const MOUSE_SOCKET: &str = "mouse.sock";
 /// The run directory's mode.
 pub const RUN_DIR_MODE: u32 = 0o711;
 /// The `vmm/` directory's mode.
 pub const VMM_SUBDIR_MODE: u32 = 0o700;
-/// A desktop guest's framebuffer: a link to the file its VMM maps, which lies in the node's
-/// display directory.
+/// A desktop guest's framebuffer: a link to the file its VMM maps, which lies in the VM's own
+/// directory of the node's displays.
 pub const FRAMEBUFFER_LINK: &str = "framebuffer";
 
 /// One VM's run directory.

@@ -220,6 +220,8 @@ pub(crate) struct KvmModules {
     pub(crate) pvm_installed: bool,
     /// The kernel's boot arguments.
     pub(crate) cmdline: String,
+    /// The kernel's line on Meltdown, where it has one.
+    pub(crate) meltdown: Option<String>,
 }
 
 impl KvmModules {
@@ -232,15 +234,21 @@ impl KvmModules {
     }
 }
 
-/// The boot arguments `kvm_pvm` needs that `cmdline` lacks.
-pub(crate) fn pvm_missing_arguments(cmdline: &str) -> Vec<&'static str> {
-    ["nokaslr", "pti=off"]
+/// The boot arguments that a kernel booted with `cmdline`, whose Meltdown line is `meltdown`,
+/// lacks for `kvm_pvm` to load. Page-table isolation keeps it out, and only a kernel that runs it
+/// needs it turned off: a CPU that Meltdown does not reach runs none.
+pub(crate) fn pvm_missing_arguments(cmdline: &str, meltdown: Option<&str>) -> Vec<&'static str> {
+    let is_fixed = cmdline
+        .split_whitespace()
+        .any(|argument| argument == "nokaslr");
+    let isolates = meltdown.is_some_and(|line| line.trim() == "Mitigation: PTI");
+    let of = |lacks: bool, argument| lacks.then_some(argument);
+    of(!is_fixed, "nokaslr")
         .into_iter()
-        .filter(|wanted| {
-            !cmdline
-                .split_whitespace()
-                .any(|argument| argument == *wanted)
-        })
+        .chain(of(
+            isolates,
+            "pti=off (only where the tenants accept a host open to Meltdown)",
+        ))
         .collect()
 }
 
@@ -252,7 +260,7 @@ pub(crate) fn judge_kvm(opens: Result<(), String>, modules: &KvmModules) -> Prob
         if !modules.pvm_installed {
             return String::new();
         }
-        let missing = pvm_missing_arguments(&modules.cmdline);
+        let missing = pvm_missing_arguments(&modules.cmdline, modules.meltdown.as_deref());
         if missing.is_empty() {
             "; kvm_pvm is installed but not loaded".to_owned()
         } else {

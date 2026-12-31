@@ -85,7 +85,7 @@ pub use fault::{
     HALF_LIFE_MS, LEVEL_ONE, NONE_BELOW, TRIAL_SPACING_MS, TRIP_AT,
 };
 pub use grant::{AdmissionGeneration, AdmissionGrant};
-pub use node::{KindAvailability, NodeKind, PressureLevel, VirtRequirement};
+pub use node::{NodeKind, PressureLevel, VirtRequirement};
 pub use operation::{
     AttemptKnowledge, ChargeEvent, ChargePhase, FailureClass, OperationState, RetryDecision,
 };

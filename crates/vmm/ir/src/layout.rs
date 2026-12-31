@@ -151,12 +151,13 @@ impl DeviceLayout {
                     block_size,
                 );
             }
+            // The agent disk's partition table is of 512-byte sectors, whatever the root's are.
             push(
                 DriveRole::Tools,
                 &tools.path,
                 tools.size_bytes,
                 true,
-                BlockSize::B4096,
+                BlockSize::B512,
             );
         }
         let mut pmem = Vec::new();

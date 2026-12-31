@@ -27,8 +27,7 @@ fn disk(id: &str, path: &str, image_type: ImageType) -> DiskConfig {
 fn rewrite() -> ConfigRewrite {
     ConfigRewrite {
         vsock_socket: "/new/vmm/vsock.sock".into(),
-        framebuffer: None,
-        pointer_socket: None,
+        desktop: None,
         cpu_profile: None,
         pmem: Vec::new(),
         disks: vec![
@@ -140,6 +139,68 @@ fn a_disagreement_refuses_the_rewrite() {
 }
 
 const LOWER_BYTES: u64 = 10_485_760;
+
+/// The checkpoint of a macOS guest: a display, and its pointers as the VMM saves them.
+fn saved_desktop() -> Value {
+    let mut config = saved();
+    config["display"] = json!({"id": "display0", "path": "/old/a.fb", "size": 8_388_608});
+    config["input"] = json!([
+        {"id": "pointer0", "kind": "Tablet", "socket": "/old/vmm/tablet.sock"},
+        {"id": "pointer1", "kind": "Mouse", "socket": "/old/vmm/mouse.sock"},
+    ]);
+    config
+}
+
+fn with_desktop() -> ConfigRewrite {
+    ConfigRewrite {
+        desktop: Some(DesktopDevices {
+            framebuffer: "/new/b.fb".into(),
+            framebuffer_bytes: 8 << 20,
+            vmm_dir: "/new/vmm".into(),
+        }),
+        ..rewrite()
+    }
+}
+
+#[test]
+fn a_restored_desktop_has_this_vm_s_framebuffer_and_each_pointer_its_own_socket() {
+    let mut config = saved_desktop();
+    with_desktop().apply(&mut config).unwrap();
+    assert_eq!(config["display"]["path"], "/new/b.fb");
+    assert_eq!(config["display"]["size"], 8_388_608);
+    assert_eq!(config["input"][0]["kind"], "Tablet");
+    assert_eq!(config["input"][0]["socket"], "/new/vmm/tablet.sock");
+    assert_eq!(config["input"][1]["kind"], "Mouse");
+    assert_eq!(config["input"][1]["socket"], "/new/vmm/mouse.sock");
+}
+
+#[test]
+fn a_checkpoint_and_a_vm_that_disagree_on_the_desktop_refuse() {
+    // A desktop on a node that gives the VM none would open the files of the captured VM.
+    assert!(is_unsupported(
+        &rewrite().apply(&mut saved_desktop()).unwrap_err()
+    ));
+    assert!(is_unsupported(
+        &with_desktop().apply(&mut saved()).unwrap_err()
+    ));
+    let without_its_mouse = |config: &mut Value| {
+        config["input"].as_array_mut().unwrap().pop();
+    };
+    let changed_about = |config: &mut Value| config["input"].as_array_mut().unwrap().reverse();
+    let without_its_display = |config: &mut Value| config["display"] = Value::Null;
+    let changes: [&dyn Fn(&mut Value); 3] =
+        [&without_its_mouse, &changed_about, &without_its_display];
+    for change in changes {
+        let mut config = saved_desktop();
+        change(&mut config);
+        assert!(is_unsupported(
+            &with_desktop().apply(&mut config).unwrap_err()
+        ));
+    }
+    let mut pointers_alone = saved_desktop();
+    pointers_alone["display"] = Value::Null;
+    assert!(rewrite().apply(&mut pointers_alone).is_err());
+}
 
 fn with_pmem() -> ConfigRewrite {
     ConfigRewrite {

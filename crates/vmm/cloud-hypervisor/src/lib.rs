@@ -37,6 +37,7 @@ pub mod capture;
 pub mod config;
 pub mod cpu_profile;
 mod cut;
+pub mod desktop;
 mod driver;
 mod error;
 pub mod features;

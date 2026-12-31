@@ -103,6 +103,7 @@ fn modules(intel: bool, amd: bool, pvm: bool) -> KvmModules {
         vendorless: false,
         pvm_installed: false,
         cmdline: String::new(),
+        meltdown: None,
     }
 }
 
@@ -176,8 +177,16 @@ fn an_unloaded_pvm_module_names_the_boot_arguments_it_lacks() {
         "{}",
         none.found
     );
-    assert_eq!(pvm_missing_arguments("nokaslr pti=off"), Vec::<&str>::new());
-    assert_eq!(pvm_missing_arguments(""), vec!["nokaslr", "pti=off"]);
+    let missing = |cmdline, meltdown| pvm_missing_arguments(cmdline, Some(meltdown));
+    for cmdline in ["nokaslr", "nokaslr pti=off", "quiet nokaslr nopti"] {
+        assert!(missing(cmdline, "Vulnerable").is_empty(), "{cmdline}");
+    }
+    // A CPU that Meltdown does not reach needs no argument against its mitigation.
+    assert_eq!(missing("", "Not affected"), ["nokaslr"]);
+    assert_eq!(pvm_missing_arguments("", None), ["nokaslr"]);
+    let isolated = missing("nokaslr", "Mitigation: PTI\n");
+    assert_eq!(isolated.len(), 1);
+    assert!(isolated[0].starts_with("pti=off"), "{isolated:?}");
     host.cmdline = "nokaslr pti=off".to_owned();
     assert!(
         judge_kvm(Ok(()), &host)

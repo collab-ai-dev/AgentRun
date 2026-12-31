@@ -106,7 +106,8 @@ finished at once, in this order:
 
 2. Release the live mounts that the interrupted process left: their servers hold ports that it alone knew.
 
-3. With no VM adopted, restore the checkpoint again at the next generation.
+3. With no VM adopted, restore the checkpoint again at the next generation. An adopted guest whose agent is a service
+of its own system is first asked for the binding of the run ([guest/README.md](../guest/README.md)).
 
 4. Attach the live filesystems and mount the scratch disks; acquire the live mounts; open the admission; wait until
 the worker serves it; have the guest mount its live mounts and toolkits.
@@ -119,6 +120,7 @@ so in the request (`servers_replaced`), and the agent detaches such a mount and 
 | What fails | The sandbox |
 |---|---|
 | Step 4 on an adopted VM | Tried three times, 1 s then 2 s apart, where another try may pass; then `quarantined`, its row naming the reason. It does not go back to its checkpoint: its guest may have run and written for as long as the node was down |
+| The binding asked in step 3: the service answers that it never took the run | The VM is ended and the sandbox is `paused` again. Its programs may have run while the node was down, but never as this run, and nobody was told of it. A service that does not answer is asked again once the sandbox runs |
 | The restore of step 3, or step 4 after it | As for every resume: the VM is ended and the sandbox is `paused` again |
 
 **What reopens admission**: the end of the settling phase clears `recovering`. Admission also

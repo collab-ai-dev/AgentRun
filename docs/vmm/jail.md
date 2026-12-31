@@ -74,7 +74,7 @@ TCP `bind` and `connect` of a VMM is refused: a second wall behind its [empty ne
 | `/dev/kvm`; `/dev/urandom` (Cloud Hypervisor); `/dev/userfaultfd` where the node pages guests | Open |
 | The VM's run directory | Read, write, the `ioctl`s of the device nodes there; make files only in `vmm/` |
 | The VM's delta directory | Read and write its own files, the `ioctl`s of the device nodes there; make files only in its `capture/`, and only Cloud Hypervisor. `capture/` is lent to the VMM's account only while a capture's request runs |
-| A desktop guest's display directory (Cloud Hypervisor) | Read and write |
+| The VM's own display directory, `<node.run_dir>/display/<backend id>/`, on a node of desktop guests (Cloud Hypervisor) | Read and write; it makes no file there |
 
 The ruleset reaches no `/proc`: a pagemap is passed as a descriptor the node opened. A VMM opens what it
 restores (its memory base, the state it loads, a disk's base) and what a capture writes in its `vms/<id>` of
@@ -167,7 +167,7 @@ cgroup filesystem (an open by path took 3.6 to 4.5 ms of each create in a burst 
 did not open is written by path): the guest's
 memory plus the resident overhead (`capacity.overhead.memory_base_mib`,
 `memory_per_guest_gib_mib`, `memory_per_vcpu_mib`) plus `capacity.memory.vmm_page_cache_mib`
-(128). The page cache allowance is measured: a limit of the guest's memory plus 128 MiB held a guest
+(128), and on a PVM host the room of the guest's shadow page tables ([pvm.md](pvm.md#memory)). The page cache allowance is measured: a limit of the guest's memory plus 128 MiB held a guest
 that wrote 900 MiB; a limit of 256 MiB made the kernel end the VMM; a `memory.high` froze the guest for
 90 s (M-48). The node sets no `memory.high` on a VMM leaf. Under `vmm.capture_writes = buffered` a capture
 raises the limit by the guest's memory before its pause and gives it back once the capture file is

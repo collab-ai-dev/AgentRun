@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use agentrun_error::BoxError;
 use agentrun_guest_wire::operations::RootfsTransport;
 use agentrun_guest_wire::{
-    HelloAck, LowerExpectation, ReadyExpectation, RestoreSeed, RootExpectation,
+    HelloAck, LowerExpectation, ReadyExpectation, RestoreSeed, RootExpectation, VolumeExpectation,
 };
 use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
@@ -372,6 +372,21 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<(HelloAck, ReadyParts), GuestError> {
         self.wait_ready(target, hello, expected, deadline, cancel)
             .map(|ack| (ack, ReadyParts::default()))
+    }
+
+    /// Binds the guest's service to `binding`, before `deadline`, polling `cancel`: asked only of
+    /// a guest whose agent is one, before its first hello of a run.
+    fn bind_service(
+        &self,
+        target: &GuestTarget,
+        binding: &agentrun_agent_link::ServiceBinding,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<agentrun_agent_link::ServiceBound, GuestError> {
+        let _ = (target, binding, deadline, cancel);
+        Err(GuestError::Unsupported {
+            reason: "this link binds no guest's service".to_owned(),
+        })
     }
 
     /// One probe: the opening exchange of a connection, bounded by `bound`.
@@ -1013,6 +1028,23 @@ pub struct HttpAnswer {
     pub excerpt: String,
 }
 
+/// Where a guest of `os` that brings its own disk runs from: the place its agent names, and the
+/// volume there. None for a system with no such disk.
+fn system_volume(os: agentrun_vmm_ir::GuestOs) -> Option<(String, VolumeExpectation)> {
+    use agentrun_vmm_ir::GuestOs;
+
+    let (device, filesystem, source_prefix) = match os {
+        GuestOs::Windows => ("C:", "NTFS", r"\\?\Volume{"),
+        GuestOs::Macos => ("/System/Volumes/Data", "apfs", "/dev/disk"),
+        GuestOs::Linux | GuestOs::Android => return None,
+    };
+    let volume = VolumeExpectation {
+        filesystem,
+        source_prefix,
+    };
+    Some((device.to_owned(), volume))
+}
+
 /// What the `Ready` of a guest of `description` must show of it on `backend`: the root its
 /// layout gives, and a bound VM generation device where its kernel has a driver for one. The
 /// simulated backend boots no guest kernel and is held to nothing.
@@ -1033,13 +1065,17 @@ pub fn ready_expectation(
     };
     let layout = description.layout();
     let root = match spec.root.layout() {
-        RootLayout::WholeDisk => RootExpectation {
-            transport: RootfsTransport::WholeDisk,
-            device: None,
-            writable: Some(true),
-            dax: false,
-            lower: LowerExpectation::Absent,
-        },
+        RootLayout::WholeDisk => {
+            let (device, volume) = system_volume(spec.runtime.os).unzip();
+            RootExpectation {
+                transport: RootfsTransport::WholeDisk,
+                device,
+                volume,
+                writable: Some(true),
+                dax: false,
+                lower: LowerExpectation::Absent,
+            }
+        }
         RootLayout::OverlayUpper => {
             let (transport, device) = match &spec.root {
                 Root::Block { .. } => (
@@ -1079,6 +1115,7 @@ pub fn ready_expectation(
             RootExpectation {
                 transport,
                 device,
+                volume: None,
                 writable,
                 dax: false,
                 lower,
@@ -1088,6 +1125,7 @@ pub fn ready_expectation(
     ReadyExpectation {
         root: Some(root),
         generation_device,
+        restored: None,
     }
 }
 

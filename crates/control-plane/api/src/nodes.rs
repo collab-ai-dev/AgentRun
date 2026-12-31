@@ -89,6 +89,8 @@ pub struct NodeEntry {
     pub memory_bytes: u64,
     /// Whether it takes the disk of a guest that runs on, apart from its memory.
     pub captures_disks: bool,
+    /// What its guests are: which operations they take.
+    pub guests: &'static agentrun_artifact_format::GuestProfile,
     /// Whether it builds toolkit images.
     pub builds_toolkits: bool,
 }
@@ -135,6 +137,7 @@ impl NodeEntry {
                 )
                 .collect(),
             memory_bytes: record.allocatable.get("memory").copied().unwrap_or(0),
+            guests: crate::guests::profile_among(&record.capabilities),
             captures_disks: record
                 .capabilities
                 .contains(&NodeCapability::DiskCapture.to_string()),

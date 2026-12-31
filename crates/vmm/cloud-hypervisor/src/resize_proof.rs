@@ -67,19 +67,21 @@ pub struct MemoryAnswer {
     pub shrink: bool,
     /// What was found, or why the proof failed.
     pub found: String,
-    /// The guest booted and its VMM lasted the proof: the answer is the guest kernel's, which
-    /// a node keeps. Any other is proved again at the next start.
-    pub booted: bool,
+    /// The answer is the guest kernel's, and a node keeps it: both steps held, or the step plugged
+    /// and not one block of it was given back, as with a kernel that lacks the option. A guest
+    /// that plugged nothing may be one that a slow host has not booted yet: that, and what was
+    /// left half done, is proved again at the next start.
+    pub is_final: bool,
 }
 
 impl MemoryAnswer {
-    /// A proof that failed before its guest could answer.
+    /// A proof that proved nothing, and is run again at the next start.
     pub fn failed(found: impl Into<String>) -> Self {
         MemoryAnswer {
             grow: false,
             shrink: false,
             found: found.into(),
-            booted: false,
+            is_final: false,
         }
     }
 
@@ -112,7 +114,7 @@ pub fn memory_verdict(
     let mut answer = guest_verdict(after_grow, after_shrink);
     if exited && !answer.shrink {
         answer.found.push_str("; the proof's VMM exited");
-        answer.booted = false;
+        answer.is_final = false;
     }
     answer
 }
@@ -124,7 +126,7 @@ fn guest_verdict(after_grow: Option<u64>, after_shrink: Option<u64>) -> MemoryAn
             grow: true,
             shrink: true,
             found: format!("one {PROOF_STEP_MIB} MiB step plugged and unplugged"),
-            booted: true,
+            is_final: true,
         },
         (Some(grown), left) if grown >= PROOF_STEP_MIB => MemoryAnswer {
             grow: true,
@@ -135,16 +137,13 @@ fn guest_verdict(after_grow: Option<u64>, after_shrink: Option<u64>) -> MemoryAn
                 shown(left),
                 PROOF_STEP_BOUND.as_secs()
             ),
-            booted: true,
+            is_final: left == Some(grown),
         },
-        (grown, _) => MemoryAnswer {
-            booted: true,
-            ..MemoryAnswer::failed(format!(
-                "{} MiB of a {PROOF_STEP_MIB} MiB step plugged within {} s of the boot",
-                shown(grown),
-                (PROOF_BOOT_BOUND + PROOF_STEP_BOUND).as_secs()
-            ))
-        },
+        (grown, _) => MemoryAnswer::failed(format!(
+            "{} MiB of a {PROOF_STEP_MIB} MiB step plugged within {} s of the boot",
+            shown(grown),
+            (PROOF_BOOT_BOUND + PROOF_STEP_BOUND).as_secs()
+        )),
     }
 }
 

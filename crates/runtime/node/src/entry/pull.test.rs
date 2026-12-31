@@ -380,14 +380,15 @@ fn a_boot_of_a_held_template_holds_the_files_its_reference_pins() {
                 "agent_wire": "1.0",
                 "copy": tools.copy,
             },
-            "kernel": {
+            "kernels": [{
                 "architecture": "x86_64",
                 "backend": "firecracker",
+                "virt": "hardware",
                 "digest": kernel.digest.to_string(),
                 "size_bytes": kernel.size,
                 "release": "6.1.0",
                 "copy": kernel.copy,
-            },
+            }],
         }))
         .unwrap()
     };
@@ -440,7 +441,7 @@ fn files_held_ahead_of_a_start_are_not_fetched_again_by_its_pull() {
             copies: std::collections::BTreeMap::new(),
             lower_manifests: Vec::new(),
             tools: None,
-            kernel: None,
+            kernels: Vec::new(),
             start_vm: None,
         },
         root: disk.document.clone(),

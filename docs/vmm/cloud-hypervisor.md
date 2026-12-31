@@ -45,7 +45,7 @@ no thread.
 
 | Required features | Desktop features (macOS) |
 |---|---|
-| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero`, `local_cow_update`, `local_cow_settle_bound`, `no_guest_flush` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input` |
+| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero`, `local_cow_update`, `local_cow_settle_bound`, `no_guest_flush` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input`, `virtio_early_queue_enable`, `vsock_config_any_width`, `vsock_rx_chained_buffers` |
 
 ## The calls the node makes
 
@@ -88,7 +88,8 @@ restore.
 drive files. It never copies: a memory file can be gigabytes. A file that cannot be linked fails the restore.
 
 3. It rewrites `config.json` for this VM: `fs` becomes empty; `vsock.socket` becomes this VMM's own directory plus the vsock
-socket's name; a desktop guest's framebuffer and pointer sockets move the same way; `cpus.profile` becomes this node's
+socket's name; a desktop guest's framebuffer and pointer sockets move the same way, each pointer by its ID and kind, and a checkpoint and a VM that
+disagree on them refuse the restore; `cpus.profile` becomes this node's
 profile file, and a checkpoint and a node that disagree on having a profile refuse the restore (the VMM saves `"Host"`, or
 no profile, where none applied, else `{"File": <path>}`; any other shape refuses); the tools drive's path
 moves to the slot of the guest's boot; the root disk's path, `image_type`, `direct` and `backing_files` follow this node's
@@ -269,9 +270,10 @@ its drivers work:
 | Queue enable before `FEATURES_OK` | A write of 1 to `queue_enable` (common config offset `0x1c`) before `FEATURES_OK` enables the queue; activation still waits for `DRIVER_OK` and uses the features acked then. Applies to every virtio-pci device. |
 | Vsock for the macOS driver | Any read of the 8-byte config (`guest_cid`, little-endian) with `offset + len <= 8` is answered; an RX buffer chained to more descriptors is accepted, and only the first buffer after the header is used, the packet sized to it |
 | Display | `VmConfig.display {id, pci_segment, pci_device_id, path, size}`: a bochs-display compatible PCI device, vendor:device `1234:1111`, revision 2, class `0x0380`, subsystem `1af4:1100`; BAR 0 the framebuffer (32-bit, prefetchable, `size` bytes, size-aligned), BAR 2 the registers (32-bit, 0x1000 bytes), both from the 32-bit allocator. DISPI registers at BAR 2 offset 0x500: 16 registers of 16 bits, aligned 2-byte accesses; index 0 reads `0xB0C5`, index `0xA` reads `size >> 16`; other indexes keep what is written; other offsets read 0. The framebuffer is `path`, an existing regular file of exactly `size` bytes (a power of two from 1 MiB to 256 MiB), mapped shared as a KVM memory slot: guest writes cost no exit, and the host reads the pixels from the file. A BAR 0 move remaps the slot. The snapshot holds the registers, never the pixels. Feature `display_framebuffer`. |
-| Pointer input | `VmConfig.input [{id, kind: "Tablet" |
+| Pointer input | `VmConfig.input [{id, kind: "Tablet" or "Mouse", socket}]`: a virtio-input device whose events the host sends to the datagram socket `socket`, which the device binds; a path that is taken refuses the VM. A datagram is 1 to 512 whole events of 8 bytes (type, code, value). A tablet reports `ABS_X` and `ABS_Y` (0 to 32767), the three buttons, `BTN_TOOL_FINGER` and `BTN_TOUCH`; a mouse `REL_X`, `REL_Y`, `REL_WHEEL` and the three buttons. While the guest has no free buffer the device reads no datagram, so a sender that does not wait finds the socket full. Feature `virtio_input`. |
 
-The node's display and pointer use is in [guest/desktop-services.md](../guest/desktop-services.md#macos).
+A desktop guest has both, the tablet (`pointer0`) before the mouse (`pointer1`): their order fixes their PCI slots, so a checkpoint restores into the same two. The node's display and
+pointer use is in [guest/desktop-services.md](../guest/desktop-services.md#screen-and-pointer).
 
 ## Memory read advice
 

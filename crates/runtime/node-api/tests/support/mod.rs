@@ -419,6 +419,10 @@ impl Driver for FakeDriver {
                     read_bytes: 4_096,
                     write_bytes: 512,
                 }),
+                shadow_pages: Some(agentrun_vmm_driver::ShadowPages {
+                    bytes: 12 << 20,
+                    limit_bytes: Some(5 << 30),
+                }),
             })
         }))
     }

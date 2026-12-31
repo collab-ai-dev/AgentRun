@@ -246,7 +246,12 @@ fn filesystem_devices_need_a_linux_guest_unique_tags_and_sane_queues() {
     let mut android = linux_spec(DIR).unwrap();
     android.runtime.os = GuestOs::Android;
     android.filesystems = vec![fs];
-    refuses(android, "only a Linux guest");
+    refuses(android.clone(), "only a Linux guest");
+    android.filesystems = Vec::new();
+    android.runtime.architecture = GuestArch::Aarch64;
+    refuses(android.clone(), "no android guest boots on aarch64");
+    android.runtime.os = GuestOs::Linux;
+    VmDescription::new(android).unwrap();
 }
 
 #[test]

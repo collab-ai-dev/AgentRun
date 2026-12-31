@@ -234,3 +234,19 @@ fn the_shortest_replica_period_is_the_contract_s() {
         assert!(field.contains("/ReplicaPeriodSecs\""), "{field}");
     }
 }
+
+#[test]
+fn a_closure_of_another_restore_format_is_refused_before_it_is_fetched() {
+    let format = |family: &str, revision| internal::RestoreFormat::new(family.to_owned(), revision);
+    let hardware = format("fc-v1/async+linux-6.18+versioned-14", 2);
+    let pvm = format("fc-v1/async+linux-6.12-pvm+versioned-14", 2);
+    crate::facts::inventory::check_format(&hardware, &hardware).unwrap();
+    crate::facts::inventory::check_format(&hardware, &format(&hardware.family, 1)).unwrap();
+    for saved in [&pvm, &format(&hardware.family, 3)] {
+        let error = crate::facts::inventory::check_format(&hardware, saved).unwrap_err();
+        assert!(
+            error.to_string().contains("is not read by this node"),
+            "{error}"
+        );
+    }
+}

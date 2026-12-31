@@ -192,6 +192,7 @@ fn a_default_route_names_its_gateway_and_link() {
         index: 2,
         gateway: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         destination: None,
+        origin: RouteOrigin::Boot,
     };
     let got = request.encode(6).unwrap();
     let want = Bytes::default()
@@ -201,6 +202,14 @@ fn a_default_route_names_its_gateway_and_link() {
         .attribute(5, &[10, 0, 0, 1])
         .attribute(4, &2u32.to_ne_bytes());
     assert_eq!(got, want.0);
+    // An advertised route differs in its protocol alone.
+    let advertised = RouteRequest {
+        origin: RouteOrigin::RouterAdvertisement,
+        ..request
+    };
+    let mut want = want.0;
+    want[16 + 5] = 9;
+    assert_eq!(advertised.encode(6).unwrap(), want);
 }
 
 #[test]
@@ -211,6 +220,7 @@ fn a_route_to_a_prefix_carries_its_destination() {
         index: 3,
         gateway: IpAddr::V6(gateway),
         destination: Some((IpAddr::V6(destination), 48)),
+        origin: RouteOrigin::Boot,
     };
     let got = request.encode(9).unwrap();
     let want = Bytes::default()

@@ -22,12 +22,13 @@ use agentrun_vmm_driver::{
     Driver, DriverError, EndpointKind, EndpointOwner, ExitStatus, MemorySource, NetworkAttachment,
     RestoreRequest, StartRequest, StartSteps, Vm,
 };
-use agentrun_vmm_ir::VmDescription;
+use agentrun_vmm_ir::{RestoreFormatKey, VmDescription};
 
 use crate::engine::{Core, LiveVm, StartGuard, random_bytes};
 use crate::error::{EngineError, GuestNotReadySnafu};
 use crate::guest_settings::{GuestSettings, RunStart};
-use crate::metrics::{PhaseLabel, Timeline, record_ready, record_steps};
+use crate::metrics::{PhaseLabel, Timeline, record_bound, record_ready, record_steps};
+use crate::service_guest::{BindFor, is_service};
 use crate::subsystems::{
     CancelFlag, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, RestoreHello,
 };
@@ -80,12 +81,22 @@ pub(crate) fn describe<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &Path,
 ) -> Option<VmDescription> {
+    describe_with_format(core, checkpoint).map(|(description, _)| description)
+}
+
+/// [`describe`] with the format of the VM's state. A checkpoint of the disks alone holds no state,
+/// and any node boots it: the format is this node's.
+pub(crate) fn describe_with_format<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &Path,
+) -> Option<(VmDescription, RestoreFormatKey)> {
     // A checkpoint of the disks alone describes itself in the node's own manifest.
     if let Some(disks) = crate::entry::disk_pause::DiskCheckpoint::read(checkpoint) {
-        return Some(disks.description.for_next_run());
+        let format = core.driver.restore_format_key();
+        return Some((disks.description.for_next_run(), format));
     }
     match core.driver.describe_snapshot(checkpoint) {
-        Ok(Some(described)) => Some(described.description.for_next_run()),
+        Ok(Some(described)) => Some((described.description.for_next_run(), described.format_key)),
         Ok(None) => None,
         Err(error) => {
             tracing::warn!(
@@ -454,22 +465,29 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         gateway: core.network.gateway(),
     };
     let class = input.class.unwrap_or(saved.spec().priority);
+    let service = is_service(description.spec());
+    let restore = RestoreHello {
+        seed: &seed,
+        reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
+    };
     let hello = GuestHello {
-        restore: Some(RestoreHello {
-            seed: &seed,
-            reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
-        }),
+        // A service was told its new run by its binding.
+        restore: (!service).then_some(restore),
         settings,
     };
+    let backend = core.driver.capabilities().backend;
+    let mut expected = crate::subsystems::ready_expectation(&description, backend);
+    expected.restored = service.then(|| seed.machine_id.clone());
     timeline.lap(PhaseLabel::CreateResume);
     let waiting = input.cancel.or_exit(core.driver.when_ended(&live.vm));
-    let ready = core.guest.wait_ready_timed(
-        &target,
-        hello,
-        &crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend),
-        input.deadline,
-        &waiting,
-    );
+    let run = BindFor::Restore(&seed.machine_id);
+    let ready = core
+        .bind_service(description.spec(), &target, run, input.deadline, &waiting)
+        .and_then(|bound| {
+            record_bound(timeline, bound.as_ref());
+            core.guest
+                .wait_ready_timed(&target, hello, &expected, input.deadline, &waiting)
+        });
     let waited = timeline.lap(PhaseLabel::Readiness);
     match ready {
         Ok((_, parts)) => record_ready(timeline, waited, &parts),
@@ -531,8 +549,8 @@ pub(crate) fn guest_failure(sandbox: SandboxId, error: GuestError) -> EngineErro
     }
 }
 
-/// The error of a start whose wait for the guest's agent, under `waiting`, failed. A VMM that
-/// exited before the agent answered says whose fault that is: a guest that ended itself ends its
+/// The error of a start whose wait for its guest, under `waiting`, failed. A VMM that exited
+/// before the guest was ready says whose fault that is: a guest that ended itself ends its
 /// VMM in order, and a VMM that failed or was killed is the host's, for another node to try.
 pub(crate) fn wait_failure(
     sandbox: SandboxId,
@@ -548,7 +566,7 @@ pub(crate) fn wait_failure(
         None => guest_failure(sandbox, error),
         Some(ExitStatus::Exited(0)) => GuestNotReadySnafu {
             sandbox,
-            reason: "it ended itself before its agent answered",
+            reason: "it ended itself before it was ready",
         }
         .build(),
         Some(status) => EngineError::Driver {
@@ -556,7 +574,7 @@ pub(crate) fn wait_failure(
             source: DriverError::failed(
                 "the VMM",
                 Disposition::NotApplied,
-                format!("it {status} before the guest's agent answered"),
+                format!("it {status} before the guest was ready"),
             ),
             location: snafu::location!(),
         },

@@ -258,6 +258,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     let captured = Captured {
         capture: capture.clone(),
         directory: run.directory.clone(),
+        format: core.driver.restore_format_key(),
         stopped: Some(stopped),
     };
     let recorded = match owed.and_then(|()| place_and_record(core, pausing, run, &captured, room)) {
@@ -351,6 +352,7 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
+        core.admit_operation(agentrun_artifact_format::GuestOperation::Archive)?;
         let plan = crate::entry::archive::ArchivePlan {
             owner: crate::entry::archive::ArchiveOwner::Handoff,
             delay_secs: 0,

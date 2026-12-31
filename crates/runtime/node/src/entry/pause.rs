@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_artifact_format::GuestOperation;
 use agentrun_error::{Disposition, ErrorExt, InternalCode};
 use agentrun_guest_wire::operations::ReclaimStep;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
@@ -39,7 +40,7 @@ use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
 use crate::ledger::{Reserved, Writes};
 use crate::metrics::{HandoffUnstopped, METRICS};
-use crate::subsystems::{Cut, GuestTarget, HookOutcome, HookPoint};
+use crate::subsystems::{Cut, GuestError, GuestTarget, HookOutcome, HookPoint};
 
 /// The room for the VMM's state, the manifest and the other small files of a checkpoint.
 const SMALL_FILES: u64 = 64 << 20;
@@ -145,6 +146,12 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<SandboxView> {
         let core = &self.core;
         core.check_alive()?;
+        if request.filesystem_only {
+            core.admit_operation(GuestOperation::DiskSnapshot)?;
+        }
+        if plan.is_some() {
+            core.admit_operation(GuestOperation::Archive)?;
+        }
         // The guest trims its disks before the lock: the capture holds none of what it deleted.
         crate::entry::trim::trim_before_capture(core, sandbox, request.mutation.operation_id);
         let _lock = core.lock(sandbox, Access::Mutate)?;
@@ -710,8 +717,14 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // cache. A guest that does not shed its memory is captured as it is: the shed only makes
     // the capture smaller.
     let disks_alone = run.filesystem_only();
-    if prepared.is_ok() && disks_alone {
-        crate::entry::disk_pause::quiesce(core, &target, operation);
+    let prepared = match prepared {
+        Ok(_) if disks_alone => {
+            crate::entry::disk_pause::quiesce(core, &target, operation).map(drop)
+        }
+        prepared => prepared.map(drop),
+    };
+    if disks_alone {
+        // Frozen, or synced.
     } else if prepared.is_ok() && !after_rounds {
         // After rounds no reclaim runs: the rounds copied the page cache already, and a sync
         // would write it again into the stop's disk layer.
@@ -814,6 +827,7 @@ pub(crate) fn seal_and_end<D: Driver + 'static>(
     let captured = Captured {
         capture,
         directory: run.directory.clone(),
+        format: core.driver.restore_format_key(),
         stopped: None,
     };
     let recorded = match place_and_record(core, pausing, run, &captured, room) {
@@ -1211,15 +1225,15 @@ fn quarantine<D: Driver + 'static>(
 
 /// Asks the guest to do `steps`, which shed its memory, before a capture. One that does not, or not
 /// in time, is captured all the same: a memory capture keeps the page cache, and the shed only
-/// makes it smaller.
+/// makes it smaller. Answers whether the guest's agent knows such steps at all.
 pub(crate) fn shed<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
     steps: &[ReclaimStep],
-) {
+) -> bool {
     use agentrun_guest_wire::operations::ReclaimResult;
-    if steps.is_empty() {
-        return;
+    if steps.is_empty() || !core.guest_profile().reclaim {
+        return false;
     }
     let sandbox = target.sandbox_id;
     let budget = core.settings.reclaim_step_budget;
@@ -1232,10 +1246,12 @@ pub(crate) fn shed<D: Driver + 'static>(
                 METRICS.capture_steps_unfinished_total.inc();
                 tracing::info!(%sandbox, step = ?step.step, outcome = ?step.outcome, "a step of the guest before its capture did not end");
             }
+            (steps.iter()).any(|step| step.outcome != ReclaimResult::Unsupported)
         }
         Err(error) => {
             METRICS.capture_steps_unfinished_total.inc();
             tracing::info!(%sandbox, %error, "the guest did not shed memory before its capture");
+            !matches!(error, GuestError::Unsupported { .. })
         }
     }
 }

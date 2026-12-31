@@ -396,6 +396,65 @@ fn native_slots_pooled_jails_and_the_uplink_fit_the_transit_pool() {
 }
 
 #[test]
+fn the_node_file_tells_the_size_of_every_guest_but_a_plain_linux_one() {
+    let mut c = standalone();
+    c.machine.default_mem_mib = 8_192;
+    assert_eq!(c.guests_mem_mib(), None);
+    c.vmm.firecracker.runtime.platform.os = crate::vmm::GuestOs::Android;
+    assert_eq!(c.guests_mem_mib(), Some(8_192));
+    // The other VMM's section says nothing of this node.
+    c.vmm.cloud_hv.runtime.boot.kind = "uefi".to_owned();
+    c.vmm.firecracker.runtime.platform.os = crate::vmm::GuestOs::Linux;
+    assert_eq!(c.guests_mem_mib(), None);
+    c.vmm.backend = Some(Backend::CloudHv);
+    assert_eq!(c.guests_mem_mib(), Some(8_192));
+}
+
+#[test]
+fn android_without_ipv4_needs_a_global_link_and_an_ipv6_resolver() {
+    use crate::network::GuestProfile;
+    use crate::vmm::GuestOs;
+    let of = |os, profile, link: &str, resolver: &str| {
+        let mut c = standalone();
+        c.vmm.firecracker.runtime.platform.os = os;
+        c.network.native.enabled = true;
+        c.network.native.net_uid = Some(990);
+        c.network.native.control_uid = Some(0);
+        c.network.native.marks = Some("0x10000-0x1ffff".into());
+        c.network.native.claim_directory = Some("/run/agentrun-host".into());
+        c.network.native.guest_profile = profile;
+        c.network.native.guest_ipv6_cidr = link.to_owned();
+        c.network.native.dns_resolver = resolver.parse().unwrap();
+        let mut refused = violations(&c);
+        // An arm host refuses the system itself.
+        refused.retain(|key| key != "vmm.firecracker.runtime.platform.architecture");
+        (c.guests_solicit(), refused)
+    };
+    let (link, resolver) = (
+        "network.native.guest_ipv6_cidr",
+        "network.native.dns_resolver",
+    );
+    let (local, global) = ("fd42:7362:6e62:ffff::/126", "2001:db8:ffff::/126");
+    let (v4, v6) = ("1.1.1.1:53", "[2606:4700:4700::1111]:53");
+    let (android, linux) = (GuestOs::Android, GuestOs::Linux);
+    let alone = GuestProfile::Ipv6Only;
+    for (os, profile, cidr, server, solicit, refused) in [
+        (android, alone, local, v6, true, &[link][..]),
+        (android, alone, "fc00:1::/126", v6, true, &[link]),
+        (android, alone, global, v4, true, &[resolver]),
+        (android, alone, local, v4, true, &[link, resolver]),
+        (android, alone, global, v6, true, &[]),
+        (android, GuestProfile::DualStack, local, v4, false, &[]),
+        (android, GuestProfile::Ipv4Only, local, v4, false, &[]),
+        (linux, alone, local, v4, false, &[]),
+    ] {
+        let judged = of(os, profile, cidr, server);
+        assert_eq!(judged.0, solicit, "{os:?} {profile:?}");
+        assert_eq!(judged.1, refused, "{os:?} {profile:?} {cidr} {server}");
+    }
+}
+
+#[test]
 fn data_directories_are_absolute_apart_and_beside_the_system_directory() {
     let dirs = |system: &str, data: &[&str]| {
         let mut c = standalone();

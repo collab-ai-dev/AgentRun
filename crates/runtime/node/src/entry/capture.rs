@@ -24,6 +24,8 @@ use crate::restore::describe;
 pub(crate) struct Captured {
     pub capture: Capture,
     pub directory: PathBuf,
+    /// The format of the VM's state that the capture holds.
+    pub format: agentrun_vmm_ir::RestoreFormatKey,
     /// When a running move asked its VMM to stop the guest.
     pub stopped: Option<std::time::Instant>,
 }
@@ -145,6 +147,7 @@ pub(crate) fn checkpoint_record(
         after_restore: record.after_restore,
         agent_wire: record.agent_wire,
         cpu_template: record.cpu_template.clone(),
+        restore_format: captured.format.clone(),
         memory_base: record.memory_base,
         tenancy: record.tenancy.0,
         generation: record.execution_generation.0,

@@ -34,6 +34,8 @@ pub mod control;
 pub mod dev;
 pub mod egress;
 pub mod error;
+pub mod guest_firmware;
+pub mod guest_kernel;
 pub mod keepers;
 pub mod mounts;
 pub mod native;

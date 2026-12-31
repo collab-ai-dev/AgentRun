@@ -43,6 +43,26 @@ fn a_driver_s_steps_are_nested_in_its_lap() {
 }
 
 #[test]
+fn a_binding_splits_into_the_wait_for_its_port_and_its_answer() {
+    let bound = ServiceBound {
+        connects: 3,
+        connect: Duration::from_millis(900),
+        sends: 1,
+        request: Duration::from_millis(400),
+    };
+    let connect = PHASES.phase_nanos(PhaseLabel::ServiceConnect);
+    let answer = PHASES.phase_nanos(PhaseLabel::ServiceAnswer);
+    let binding = PHASES.phase_count(PhaseLabel::ServiceBind);
+    let mut timeline = timeline(OperationLabel::SandboxRestore);
+    record_bound(&mut timeline, None);
+    record_bound(&mut timeline, Some(&bound));
+    // Other tests time the same phases at once: each sum grows by at least this binding's part.
+    assert!(PHASES.phase_nanos(PhaseLabel::ServiceConnect) >= connect + 900_000_000);
+    assert!(PHASES.phase_nanos(PhaseLabel::ServiceAnswer) >= answer + 400_000_000);
+    assert!(PHASES.phase_count(PhaseLabel::ServiceBind) > binding);
+}
+
+#[test]
 fn readiness_splits_into_connect_handshake_and_marks() {
     let parts = ReadyParts {
         handshake: Duration::from_micros(300),

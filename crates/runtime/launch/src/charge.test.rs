@@ -58,6 +58,18 @@ fn the_overhead_times_a_fractional_factor_rounds_up() {
 }
 
 #[test]
+fn a_guest_of_a_pvm_host_is_charged_for_its_shadow_pages() {
+    let shape = demand(4, 8_192);
+    let charged = |policy: ChargePolicy| policy.running(&shape).unwrap().memory_mib();
+    let factor = default_policy().memory_overcommit.charge(8 * 21).unwrap();
+    assert_eq!(
+        charged(default_policy().with_shadow_pages(21)),
+        charged(default_policy()) + factor
+    );
+    assert_eq!(default_policy().with_shadow_pages(0), default_policy());
+}
+
+#[test]
 fn a_cpu_overhead_is_charged_times_the_cpu_factor() {
     let overhead = Overhead {
         cpu_millicores: 50,

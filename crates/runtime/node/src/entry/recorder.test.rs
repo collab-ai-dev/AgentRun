@@ -6,9 +6,10 @@ use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::DiskReadRecord;
 
 use super::{
-    BOUND, ImageToRecord, Settling, image_blocks, image_reads_key, image_reads_of,
-    image_reads_text, parse_image_reads,
+    BOUND, ImageToRecord, Recorded, Settling, image_blocks, image_reads_key, image_reads_of,
+    image_reads_text, parse_image_reads, short_of, unavailable,
 };
+use crate::metrics::StartupShort;
 use crate::subsystems::RecordingImage;
 
 fn ms(ms: u64) -> Duration {
@@ -154,4 +155,25 @@ fn the_node_keeps_an_image_reads_documents_name_and_size_as_text() {
     assert_eq!(parse_image_reads(&format!("{name} many")), None);
     assert_eq!(parse_image_reads("sha256:00 1"), None);
     assert_eq!(parse_image_reads(""), None);
+}
+
+#[test]
+fn a_checkpoint_without_a_settled_order_is_counted_by_what_it_lacks() {
+    let recorded = |quiet| {
+        Ok(Some(Recorded {
+            chain: ChainIdentity::from_bytes([7; 32]),
+            runs: 3,
+            pages: 900,
+            quiet,
+        }))
+    };
+    assert_eq!(short_of(&recorded(true)), None);
+    assert_eq!(
+        short_of(&recorded(false)),
+        Some(StartupShort::FirstReadsUnsettled)
+    );
+    let failed = Err(unavailable("the recorder read no page".to_owned()));
+    assert_eq!(short_of(&failed), Some(StartupShort::NoFirstReads));
+    // A node that serves no memory records nothing, and lacks nothing by it.
+    assert_eq!(short_of(&Ok(None)), None);
 }

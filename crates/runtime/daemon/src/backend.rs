@@ -15,7 +15,9 @@ use agentrun_capability::{
     ProbeSource, Prober, Process, Setting,
 };
 use agentrun_node::flat::{DiskMeter, DiskReading};
-use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
+use agentrun_node_config::{
+    Backend as Configured, Choice, GuestProfile, NodeConfiguration, ProcessPoolSettings,
+};
 use agentrun_vmm_cloud_hypervisor::features::BinaryVersion;
 use agentrun_vmm_cloud_hypervisor::{CloudHypervisorDriver, MemoryAnswer};
 use agentrun_vmm_driver::Driver;
@@ -134,7 +136,7 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
         ..read
     };
     let mut paths: Vec<PathAccess> = Vec::new();
-    // The named backend's binary and kernel; under `auto`, each backend's whose binary is there.
+    // The named backend's binary and its kernel or firmware; under `auto`, each backend's whose binary is there.
     // Another backend's files are not this node's to judge: a Firecracker node runs on a host
     // with no Cloud Hypervisor.
     let used = |backend: Configured, binary: &Option<PathBuf>| match vmm.backend {
@@ -142,7 +144,8 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
         Some(named) => named == backend,
         None => false,
     };
-    for (backend, binary, kernel) in [
+    let uefi = vmm.cloud_hv.runtime.is_uefi();
+    for (backend, binary, booted) in [
         (
             Configured::Firecracker,
             &vmm.firecracker.binary,
@@ -151,7 +154,11 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
         (
             Configured::CloudHv,
             &vmm.cloud_hv.binary,
-            &vmm.cloud_hv.kernel,
+            if uefi {
+                &vmm.cloud_hv.firmware
+            } else {
+                &vmm.cloud_hv.kernel
+            },
         ),
     ] {
         if !used(backend, binary) {
@@ -161,7 +168,7 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
             path: path.clone(),
             access: run,
         }));
-        paths.extend(kernel.iter().map(|path| PathAccess {
+        paths.extend(booted.iter().map(|path| PathAccess {
             path: path.clone(),
             access: read,
         }));
@@ -618,12 +625,7 @@ impl BackendInputs<'_> {
                     error,
                 )
             })?;
-            let node = &self.configuration.node;
-            let data_dir = node
-                .data_dirs()
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| node.system_dir.clone());
+            let data_dir = self.first_data_dir();
             let mib = crate::control::schedulable_memory_mib(self.configuration, kind, &data_dir)?;
             tree.write_vms_memory_max(mib.saturating_mul(1 << 20))
                 .map_err(|error| {
@@ -639,13 +641,40 @@ impl BackendInputs<'_> {
         Ok(())
     }
 
-    fn pool(&self) -> PoolConfig {
-        let pool = &self.configuration.pool;
+    fn first_data_dir(&self) -> PathBuf {
+        let node = &self.configuration.node;
+        (node.data_dirs().into_iter().next()).unwrap_or_else(|| node.system_dir.clone())
+    }
+
+    /// The stock of VMMs and of ready leaves: as the node file says, and where it tells how large
+    /// the node's guests are, no more than the guests that the node's memory admits. A VMM of the
+    /// stock costs a few MiB and a dozen threads, and one past the last guest is never taken.
+    fn process_stock(&self, kind: BackendKind) -> Result<ProcessPoolSettings> {
+        let wanted = self.configuration.pool.process;
+        let Some(guest_mib) = self.configuration.guests_mem_mib() else {
+            return Ok(wanted);
+        };
+        let sold = crate::control::sellable(self.configuration, kind, &self.first_data_dir())?;
+        let guests = sold.memory_mib() / guest_mib.max(1);
+        let stock = wanted.at_most(u32::try_from(guests).unwrap_or(u32::MAX));
+        if stock != wanted {
+            tracing::info!(
+                guests,
+                low_watermark = stock.low_watermark,
+                high_watermark = stock.high_watermark,
+                ready_leaves = stock.ready_leaves,
+                "the stock of VMMs is held to the guests the node has memory for"
+            );
+        }
+        Ok(stock)
+    }
+
+    fn pool(&self, stock: &ProcessPoolSettings) -> PoolConfig {
         PoolConfig {
-            low_watermark: pool.process.low_watermark as usize,
-            high_watermark: pool.process.high_watermark as usize,
-            resizable_percent: pool.process.resizable_percent as usize,
-            refill_concurrency: pool.refill_concurrency as usize,
+            low_watermark: stock.low_watermark as usize,
+            high_watermark: stock.high_watermark as usize,
+            resizable_percent: stock.resizable_percent as usize,
+            refill_concurrency: self.configuration.pool.refill_concurrency as usize,
             ..PoolConfig::default()
         }
     }
@@ -821,6 +850,8 @@ pub fn firecracker_config(
     let disk_queues = u16::try_from(settings.disk_queues)
         .map_err(|_| DaemonError::refused("vmm.firecracker.disk_queues is too large"))?;
     let node = &configuration.node;
+    let shadow_pages = matches!(host.kvm_abi, KvmAbiClass::Linux { pvm: true, .. });
+    let processes = inputs.process_stock(BackendKind::Firecracker)?;
     let host_config = NodeHostConfig {
         system_dir: node.system_dir.clone(),
         binary: binary.clone(),
@@ -840,13 +871,14 @@ pub fn firecracker_config(
         max_sandbox_connections: u64::from(configuration.network.ingress.max_sandbox_connections),
         direct_io: features.direct_io_block_devices,
         given_back_huge_pages: configuration.machine.given_back_huge_pages,
-        pool: inputs.pool(),
+        shadow_pages,
+        pool: inputs.pool(&processes),
         stock: firecracker_stock(configuration.network.native.enabled),
         spawn_threads: crate::control::spawn_threads(
             configuration,
             &crate::control::host_lanes(configuration),
         ),
-        ready_leaves: configuration.pool.process.ready_leaves as usize,
+        ready_leaves: processes.ready_leaves as usize,
         api_ready: Timeouts::FIRECRACKER.api_ready,
         change_owners: host.root,
     };
@@ -858,6 +890,7 @@ pub fn firecracker_config(
         host_cpu_identity: host.cpu_identity.clone(),
         facts,
         kvm_abi: host.kvm_abi,
+        guest_mark: guest_mark(configuration, BackendKind::Firecracker)?,
         features,
         track_dirty_pages: configuration.snapshot.mode
             == agentrun_node_config::SnapshotMode::SoftDirty,
@@ -870,19 +903,31 @@ pub fn firecracker_config(
         burst_restores_at: settings.burst_restores_at,
         netns_path,
         timeouts: Timeouts::FIRECRACKER,
-        overhead: memory_overhead(configuration),
+        overhead: memory_overhead(configuration, shadow_pages),
         runtime: inputs.runtime.clone(),
     };
     Ok((config, host_config))
 }
 
+/// What the state of this node's guests is marked with.
+fn guest_mark(configuration: &NodeConfiguration, kind: BackendKind) -> Result<Option<String>> {
+    crate::control::guest_base(configuration, kind).map(|base| base.runtime_of_roots().state_mark())
+}
+
 /// What the kernel's limit of a VMM allows beside its guest's memory: what the ledger charges
-/// for it (`capacity.overhead`), and the page cache that nobody charges.
-fn memory_overhead(configuration: &NodeConfiguration) -> MemoryOverhead {
+/// for it (`capacity.overhead`), and the page cache that nobody charges. A host that runs its
+/// guests with `shadow_pages` holds their page tables in the VMM's group too: the limit has room
+/// for all that KVM may keep, and the ledger charges what a guest is expected to use.
+fn memory_overhead(configuration: &NodeConfiguration, shadow_pages: bool) -> MemoryOverhead {
     let overhead = configuration.capacity.overhead;
+    let shadow_mib = if shadow_pages {
+        overhead.pvm_shadow_limit_per_guest_gib_mib
+    } else {
+        0
+    };
     MemoryOverhead {
         base_mib: overhead.memory_base_mib,
-        per_guest_gib_mib: overhead.memory_per_guest_gib_mib,
+        per_guest_gib_mib: overhead.memory_per_guest_gib_mib.saturating_add(shadow_mib),
         per_vcpu_mib: overhead.memory_per_vcpu_mib,
         page_cache_mib: configuration.capacity.memory.vmm_page_cache_mib,
     }
@@ -982,8 +1027,8 @@ impl Backend for FirecrackerDriver {
     }
 }
 
-/// The memory device proof's answer, kept per binary and kernel in the system directory: a
-/// kept answer for the same files is taken as found, any other runs the proof and is kept.
+/// The memory device proof's answer. One that held is kept in the system directory for the same
+/// files on the same host kernel; any other runs the proof again at the next start.
 fn memory_device_proof(
     driver: &FirecrackerDriver,
     kernel: &std::path::Path,
@@ -993,7 +1038,7 @@ fn memory_device_proof(
     let config = driver.config();
     let dir = configuration.node.system_dir.join("proofs");
     let file = dir.join("memory-device.json");
-    let key = match proofs::proof_key(&config.binary, kernel) {
+    let key = match proofs::host_answer_key(&[&config.binary, kernel]) {
         Ok(key) => key,
         Err(error) => {
             return (
@@ -1002,29 +1047,30 @@ fn memory_device_proof(
             );
         }
     };
-    if let Some(kept) = proofs::kept_answer(&file, &key) {
-        return (kept.proved, format!("kept: {}", kept.found));
+    if let Some(kept) = proofs::kept_answer(&file, &key)
+        && kept.proved
+    {
+        return (true, format!("kept: {}", kept.found));
     }
-    let (proved, found) =
-        match proofs::memory_device(&config.binary, kernel, &dir.join("memory-device")) {
-            Ok(found) => (true, found),
-            Err(why) => (false, why),
-        };
+    let answer = proofs::memory_device(&config.binary, kernel, &dir.join("memory-device"));
     let _ = std::fs::remove_dir_all(dir.join("memory-device"));
+    let found = match answer {
+        Ok(found) => found,
+        Err(why) => return (false, why),
+    };
     let kept = proofs::KeptProof {
         key,
-        proved,
+        proved: true,
         found: found.clone(),
     };
     if let Err(error) = proofs::keep_answer(&file, &kept) {
         tracing::warn!(%error, "the memory device proof's answer is not kept");
     }
-    (proved, found)
+    (true, found)
 }
 
-/// The memory hotplug proofs' answer, kept per binary, kernel and tools drive in the system
-/// directory as the memory device proof's is: whether a step plugged, whether it unplugged, and
-/// what was found.
+/// The memory hotplug proofs' answer: whether a step plugged, whether it unplugged, and what was
+/// found. It is kept as the memory device proof's is, and so is a guest kernel's refusal.
 fn memory_hotplug_proof(
     driver: &FirecrackerDriver,
     kernel: &std::path::Path,
@@ -1035,12 +1081,9 @@ fn memory_hotplug_proof(
     let config = driver.config();
     let dir = configuration.node.system_dir.join("proofs");
     let file = dir.join("memory-hotplug.json");
-    let key = match (
-        proofs::proof_key(&config.binary, kernel),
-        proofs::proof_key(tools, tools),
-    ) {
-        (Ok(key), Ok(tools)) => format!("{key}{tools}"),
-        (Err(error), _) | (_, Err(error)) => {
+    let key = match proofs::host_answer_key(&[&config.binary, kernel, tools]) {
+        Ok(key) => key,
+        Err(error) => {
             return (
                 false,
                 false,
@@ -1059,6 +1102,9 @@ fn memory_hotplug_proof(
     }
     let answer = proofs::memory_hotplug(&config.binary, kernel, tools, &dir.join("memory-hotplug"));
     let _ = std::fs::remove_dir_all(dir.join("memory-hotplug"));
+    if !answer.is_final {
+        return (answer.grow, answer.shrink, answer.found);
+    }
     let word = if answer.shrink { "shrink" } else { "grow" };
     let kept = proofs::KeptProof {
         key,
@@ -1099,6 +1145,7 @@ pub fn cloud_hypervisor_config(
     if let Some(abi) = landlock_abi(inputs.capabilities) {
         config.ruleset.landlock_abi = abi;
     }
+    config.guest_mark = guest_mark(configuration, BackendKind::CloudHypervisor)?;
     config.kernel.clone_from(&settings.kernel);
     config.ruleset.read_only_dirs = inputs.read_only_dirs(settings.kernel.as_deref());
     if settings.runtime.is_uefi() {
@@ -1122,22 +1169,26 @@ pub fn cloud_hypervisor_config(
     config.disk_queues = settings.disk_queues;
     config.guest_disk_read_ahead_kib = settings.guest_disk_read_ahead_kib;
     config.guest_flush = settings.guest_flush;
-    config.overhead = memory_overhead(configuration);
+    config.overhead = memory_overhead(configuration, false);
     config.settle_wait = std::time::Duration::from_millis(configuration.local_cow.settle_wait_ms);
     config.burst_restores_at = settings.burst_restores_at;
     config.timeouts = Timeouts::cloud_hypervisor(std::time::Duration::from_millis(
         settings.api_ready_timeout_ms,
     ));
-    config.pool = inputs.pool();
-    config.ready_leaves = configuration.pool.process.ready_leaves as usize;
-    config.balloon_free_page_reporting = configuration.machine.balloon_free_page_reporting;
+    let processes = inputs.process_stock(BackendKind::CloudHypervisor)?;
+    config.pool = inputs.pool(&processes);
+    config.ready_leaves = processes.ready_leaves as usize;
+    // Only a guest of the node's kernel has a balloon: a stocked VMM of another starts no thread for
+    // one.
+    config.balloon_free_page_reporting =
+        configuration.machine.balloon_free_page_reporting && !settings.runtime.is_uefi();
     config.given_back_huge_pages = configuration.machine.given_back_huge_pages;
     config.max_sandbox_connections =
         u64::from(configuration.network.ingress.max_sandbox_connections);
     Ok(config)
 }
 
-/// The directory of a desktop guest's display files, under the run directory (a memory
+/// The directory of the desktop guests' display directories, under the run directory (a memory
 /// filesystem).
 pub const DISPLAY_DIR: &str = "display";
 
@@ -1183,8 +1234,7 @@ fn apply_uefi_runtime(
     }
     config.max_phys_bits = profile.address_bits;
     if profile.desktop {
-        // Each VMM maps its framebuffer from here: the directory exists, and every VMM's jail
-        // grants it, before any is spawned.
+        // Each VMM maps its framebuffer from its own directory here.
         let display_dir = configuration.node.run_dir.join(DISPLAY_DIR);
         std::fs::create_dir_all(&display_dir)
             .map_err(|error| DaemonError::io("create", &display_dir, error))?;
@@ -1258,21 +1308,20 @@ const CLOUD_HYPERVISOR_VCPU_RESIZE: &str = "cloud_hypervisor_vcpu_resize";
 const CLOUD_HYPERVISOR_MEMORY_HOTPLUG: &str = "cloud_hypervisor_memory_hotplug";
 const CLOUD_HYPERVISOR_MEMORY_UNPLUG: &str = "cloud_hypervisor_memory_unplug";
 
-/// The memory resize proof's answer on Cloud Hypervisor, kept per binary and kernel in the
-/// system directory as Firecracker's memory proofs' are: a kept answer for the same files is
-/// taken as found, any other runs the proof, and an answer its guest booted for is kept.
+/// The memory resize proof's answer on Cloud Hypervisor, kept in the system directory as
+/// Firecracker's memory hotplug proofs' is.
 fn cloud_hypervisor_memory_proof(
     driver: &CloudHypervisorDriver,
     kernel: &Path,
     configuration: &NodeConfiguration,
 ) -> MemoryAnswer {
-    use agentrun_vmm_firecracker::proofs::{KeptProof, keep_answer, kept_answer, proof_key};
+    use agentrun_vmm_driver::proofs::{KeptProof, host_answer_key, keep_answer, kept_answer};
     let file = configuration
         .node
         .system_dir
         .join("proofs")
         .join("cloud-hypervisor-memory-resize.json");
-    let key = match proof_key(&driver.config().binary, kernel) {
+    let key = match host_answer_key(&[&driver.config().binary, kernel]) {
         Ok(key) => key,
         Err(error) => {
             return MemoryAnswer::failed(format!("the binary or kernel is unreadable: {error}"));
@@ -1288,11 +1337,11 @@ fn cloud_hypervisor_memory_proof(
             grow: kept.proved,
             shrink: kept.proved && kept.found.starts_with("shrink:"),
             found: format!("kept: {found}"),
-            booted: true,
+            is_final: true,
         };
     }
     let answer = driver.prove_memory_resize(kernel);
-    if answer.booted {
+    if answer.is_final {
         let word = if answer.shrink { "shrink" } else { "grow" };
         let kept = KeptProof {
             key,

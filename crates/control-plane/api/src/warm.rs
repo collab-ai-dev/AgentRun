@@ -141,8 +141,9 @@ pub(crate) struct TakePlan {
     /// Whether taking running stock runs the synchronous `after_restore` hook: it was restored
     /// from a startup checkpoint. Taking frozen stock always does, for the take restores it.
     restored: bool,
-    /// The nodes that say they have no room for its volumes: each would refuse the take.
-    full: Vec<NodeKey>,
+    /// The nodes it is not sent to: those that say they have no room for its volumes, and those
+    /// of another kind than the tenant's policy asks for, whose stock is older than the policy.
+    passed: Vec<NodeKey>,
     /// What that hook may add to a take.
     hook: Duration,
     /// Whether the take restarts the application.
@@ -829,6 +830,10 @@ impl CreateBoundary {
         let source: internal::WarmSource = same_shape("warm source", &request.source)?;
         let pin = profile_pin(&source)?;
         let record = self.catalog.template(caller.tenant, &pin).await?;
+        crate::guests::admit(
+            crate::guests::profile_of(record.runtime.as_ref()),
+            agentrun_artifact_format::GuestOperation::WarmStart,
+        )?;
         if let internal::WarmSource::BootStart(boot) = &source {
             if boot.vcpus_resize.is_some() || boot.mem_resize.is_some() {
                 return Err(invalid(
@@ -1320,17 +1325,22 @@ impl CreateBoundary {
             mounts: start.needs.mounts.clone(),
             ..Default::default()
         };
-        let full = match volumes.mounts.is_empty() {
+        let virt = crate::policy::virt_of(&caller.policy);
+        let passed = match volumes.mounts.is_empty() && virt == VirtRequirement::Any {
             true => Vec::new(),
             false => (self.placer.node_facts().iter())
-                .filter(|node| node.mount_copies(&volumes, &[]) == 0)
+                .filter(|node| {
+                    let of_kind = virt == VirtRequirement::Any
+                        || node.traits.kind.is_some_and(|kind| virt.admits(kind));
+                    !of_kind || node.mount_copies(&volumes, &[]) == 0
+                })
                 .map(|node| node.key.clone())
                 .collect(),
         };
         Some(TakePlan {
             keys,
             take,
-            full,
+            passed,
             restored,
             hook: hook_time(application_of(&start.start)),
             restart: request.restart_application == Some(true),
@@ -1365,7 +1375,7 @@ impl CreateBoundary {
             (&keys.frozen, share(plan.hook)),
         ]
         .into_iter()
-        .filter_map(|(text, deadline)| Tier::of(caller.tenant, text, deadline, plan.full.clone()))
+        .filter_map(|(text, deadline)| Tier::of(caller.tenant, text, deadline, plan.passed.clone()))
         .collect();
         let view = self.nodes.view();
         let mut asks = 0;

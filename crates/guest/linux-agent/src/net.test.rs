@@ -99,29 +99,28 @@ fn the_network_init_is_refused_off_linux() {
 }
 
 #[test]
-fn the_write_back_is_the_ipv4_half_of_the_profile() {
-    let boot = agentrun_guest_wire::BootArguments::parse(
-        "agentrun_root=block:/dev/vdb agentrun_lower=/dev/vdc agentrun_net_v1_ipv4=10.0.0.2/30,10.0.0.1 \
-         agentrun_net_v1_gateway_mac=02:00:00:00:00:01 agentrun_net_v1_mtu=1500",
-    )
-    .unwrap();
-    let network = boot.network.unwrap();
-    let steps = write_back(&network);
-    assert_eq!(
-        steps,
-        vec![
-            NetStep::Link(LINK, LinkChange::Up),
-            NetStep::Address("10.0.0.2".parse().unwrap(), 30, false),
-            NetStep::Neighbour("10.0.0.1".parse().unwrap(), [2, 0, 0, 0, 0, 1]),
-            NetStep::DefaultRoute("10.0.0.1".parse().unwrap()),
-        ]
-    );
-    let v6_only = agentrun_guest_wire::BootArguments::parse(
-        "agentrun_root=block:/dev/vdb agentrun_lower=/dev/vdc agentrun_net_v1_ipv6=fd00::2/64,fd00::1 \
-         agentrun_net_v1_gateway_mac=02:00:00:00:00:01 agentrun_net_v1_mtu=1500",
-    )
-    .unwrap();
-    assert!(write_back(&v6_only.network.unwrap()).is_empty());
+fn an_android_guest_is_given_back_its_neighbours_and_its_ipv6() {
+    let both = dual();
+    let mac = [2, 0, 0, 0, 0, 1];
+    let neighbour = NetStep::Neighbour("10.0.0.1".parse().unwrap(), mac);
+    // The address, final at once; the gateway; and a route that says it is a router's.
+    let v6 = [
+        NetStep::Address("fd00::2".parse().unwrap(), 64, true),
+        NetStep::Neighbour("fd00::1".parse().unwrap(), mac),
+        NetStep::AdvertisedDefaultRoute("fd00::1".parse().unwrap()),
+    ];
+    let mut all = vec![neighbour.clone()];
+    all.extend(v6.clone());
+    assert_eq!(restoration(&both), all);
+    let v4_only = NetworkArguments { ipv6: None, ..both };
+    assert_eq!(restoration(&v4_only), [neighbour]);
+    let v6_only = NetworkArguments { ipv4: None, ..both };
+    assert_eq!(restoration(&v6_only), v6);
+    // Android tells whose a route is by its protocol: a router's is 9.
+    let mut socket = kernel(|_| 0);
+    run_over(&mut socket, &mut FakeSystem::default(), &v6).unwrap();
+    let route = socket.transport().sent.last().unwrap();
+    assert_eq!((route[4], route[16 + 5]), (24, 9));
 }
 
 /// The kernel's rtnetlink socket stood in for: link queries answer the index of a known link
@@ -257,8 +256,8 @@ fn a_dual_stack_boot_runs_every_step_in_order_with_one_lookup_of_the_native_link
 fn the_address_steps_look_the_native_link_up_once_where_no_link_step_did() {
     let mut socket = kernel(|_| 0);
     let mut system = FakeSystem::default();
-    run_over(&mut socket, &mut system, &write_back(&dual())[1..]).unwrap();
-    assert_eq!(kinds(&mut socket), [18, 20, 28, 24]);
+    run_over(&mut socket, &mut system, &restoration(&dual())).unwrap();
+    assert_eq!(kinds(&mut socket), [18, 28, 20, 28, 24]);
 }
 
 #[test]

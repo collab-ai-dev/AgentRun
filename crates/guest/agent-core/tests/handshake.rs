@@ -133,6 +133,45 @@ async fn a_restore_seed_is_taken_before_ready_and_named_by_it() {
     assert_eq!(seeds[1].set_clock_unix_nanos, None);
 }
 
+/// A guest whose agent is a service is bound to its new run on another port. Its captured run's
+/// connections have nobody at their other end, and a copy must not answer for what its original
+/// was asked.
+#[tokio::test]
+async fn a_run_bound_on_another_port_is_named_and_ends_the_captured_one() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let run = |key: &'static str| {
+        let agent = agent.clone();
+        async move {
+            let mut client = Client::connect(&agent);
+            let ready = client.hello().await;
+            let payload = json!({"argv": ["echo", "once"]});
+            client.request(key, "execute", Some(payload)).await;
+            client.next().await.unwrap();
+            (client, ready.restored)
+        }
+    };
+    let (mut captured, restored) = run("asked").await;
+    assert_eq!(restored, None);
+    let started = || record.spawns.lock().len();
+    assert_eq!(started(), 1);
+
+    // The same sandbox again: it remembers what it was asked.
+    *agent.platform().bound_restore.lock() = Some("first".into());
+    agent.bound_to_new_run(false);
+    while captured.next().await.is_some() {}
+    let (mut resumed, restored) = run("asked").await;
+    assert_eq!(restored.as_deref(), Some("first"));
+    assert_eq!(started(), 1, "the answer is remembered");
+
+    // A copy: its own requests start from nothing.
+    *agent.platform().bound_restore.lock() = Some("second".into());
+    agent.bound_to_new_run(true);
+    while resumed.next().await.is_some() {}
+    let (_copy, restored) = run("asked").await;
+    assert_eq!(restored.as_deref(), Some("second"));
+    assert_eq!(started(), 2);
+}
+
 #[tokio::test]
 async fn a_guest_that_cannot_take_its_seed_answers_an_error_in_place_of_ready() {
     let (agent, record) = agent(AgentBounds::DEFAULT);

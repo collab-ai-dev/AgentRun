@@ -2,9 +2,11 @@
 //! default, every bound and every combination rule; the view each process reads; the tenants a
 //! standalone node serves; and the development profile.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use agentrun_identity::TenantId;
+use agentrun_network_policy::Cidr;
 use serde::Deserialize;
 use snafu::ResultExt;
 
@@ -210,6 +212,7 @@ impl NodeConfiguration {
         self.check_mode(&mut check);
         self.check_listeners(&mut check);
         self.check_combinations(&mut check);
+        self.check_soliciting_guests(&mut check);
         self.check_directories(&mut check);
         check
             .finish()
@@ -446,6 +449,31 @@ impl NodeConfiguration {
         }
     }
 
+    /// What Android needs of a network without IPv4, which it holds for up only with a global
+    /// address and a resolver. With neither rule kept, no guest of the node is ever ready.
+    fn check_soliciting_guests(&self, check: &mut Check) {
+        if !self.guests_solicit() {
+            return;
+        }
+        let native = &self.network.native;
+        if let Ok(IpAddr::V6(link)) =
+            Cidr::parse(&native.guest_ipv6_cidr).map(|cidr| cidr.network())
+            && link.is_unique_local()
+        {
+            check.fail(
+                "network.native.guest_ipv6_cidr",
+                "a unique local address, which an Android guest without IPv4 does not take as \
+                 global: give its guests a /126 of the operator's own global addresses",
+            );
+        }
+        check.rule(
+            native.dns_resolver.is_ipv6(),
+            "network.native.dns_resolver",
+            "an IPv6 address: an Android guest without IPv4 is told its resolver by a router's \
+             advertisement, which names no other",
+        );
+    }
+
     fn check_directories(&self, check: &mut Check) {
         let node = &self.node;
         check.absolute("node.system_dir", &node.system_dir);
@@ -526,6 +554,22 @@ impl NodeConfiguration {
                 Some(StandaloneTenant { id, token })
             })
             .collect()
+    }
+
+    /// Whether the node's guests solicit a router: Android's, where they have no IPv4. Over IPv6
+    /// Android learns its resolver from a router's advertisement alone.
+    pub fn guests_solicit(&self) -> bool {
+        let native = &self.network.native;
+        self.vmm.boots_android() && native.enabled && !native.guest_profile.ipv4()
+    }
+
+    /// The size of the node's guests, in MiB, where the node file tells it: a guest of another
+    /// system than plain Linux is about as large as the default. Linux guests are of any size, and
+    /// many are far below the default.
+    pub fn guests_mem_mib(&self) -> Option<u64> {
+        let uefi =
+            self.vmm.backend == Some(Backend::CloudHv) && self.vmm.cloud_hv.runtime.is_uefi();
+        (uefi || self.vmm.boots_android()).then_some(self.machine.default_mem_mib)
     }
 
     /// The artifact root: the configured one, or `artifacts` in the first data directory.

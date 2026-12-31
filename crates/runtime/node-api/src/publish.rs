@@ -398,7 +398,7 @@ fn own_parts(
     reference.start_vm = agentrun_internal_api::start_vm::start_vm(startup.start.as_ref());
     if let Some(tools) = &startup.tools {
         reference.tools = Some(tools.image.clone());
-        reference.kernel = tools.kernel.clone();
+        reference.kernels = tools.kernels.clone();
     }
 }
 

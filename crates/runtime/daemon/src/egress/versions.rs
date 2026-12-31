@@ -224,6 +224,7 @@ impl Versions {
 fn files_of(configuration: &NodeConfiguration) -> Result<Files> {
     let mut settings = WorkerSettings {
         landlock: configuration.node.landlock,
+        guests_solicit: configuration.guests_solicit(),
         ..WorkerSettings::from_network(&configuration.network)
     };
     read_denials(&settings)

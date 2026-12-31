@@ -484,22 +484,34 @@ pub fn write_owner_manifest(run_dir: &Path, manifest: &OwnerManifest) -> Result<
     write().map_err(|error| DriverError::io("the owner manifest", Disposition::NotApplied, error))
 }
 
-/// Removes the run directory of a VM whose VMM is gone, and the framebuffer its link names: the
-/// file is the run's, outside the directory, and holds its memory until it goes. A framebuffer
-/// already gone is no failure.
+/// Removes the run directory of a VM whose VMM is gone, and the framebuffer its link names with
+/// the VM's display directory: they are the run's, outside the directory, and the file holds its
+/// memory until it goes. What is already gone is no failure.
 pub fn remove_run_dir(run_dir: &Path) -> io::Result<()> {
-    let framebuffer = match fs::read_link(run_dir.join(crate::jail::run_dir::FRAMEBUFFER_LINK)) {
-        Ok(target) => match fs::remove_file(&target) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        },
+    let display = match fs::read_link(run_dir.join(crate::jail::run_dir::FRAMEBUFFER_LINK)) {
+        Ok(target) => remove_display(&target, run_dir),
         Err(_) => Ok(()),
     };
-    match fs::remove_dir_all(run_dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        other => other?,
+    gone(fs::remove_dir_all(run_dir))?;
+    display
+}
+
+/// Removes the framebuffer `file` and the directory it lies in, where that is the VM's own: the
+/// one of the run directory's name.
+fn remove_display(file: &Path, run_dir: &Path) -> io::Result<()> {
+    gone(fs::remove_file(file))?;
+    match file.parent() {
+        Some(dir) if dir.file_name() == run_dir.file_name() => gone(fs::remove_dir(dir)),
+        _ => Ok(()),
     }
-    framebuffer
+}
+
+/// The outcome of a removal, where nothing left to remove is one.
+fn gone(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 /// The start time, in clock ticks, of a `/proc/<pid>/stat` line: field 22, counted after the

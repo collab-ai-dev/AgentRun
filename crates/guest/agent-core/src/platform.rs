@@ -228,8 +228,15 @@ pub trait GuestPlatform: Send + Sync + 'static {
     /// Microseconds since the guest booted.
     fn uptime_us(&self) -> u64;
 
-    /// Takes a restore seed: system calls that wait on no device, made by the reader itself.
+    /// Takes a restore seed: system calls that wait on no device, made by the reader itself. A
+    /// guest whose node binds it by another way refuses every seed.
     fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError>;
+
+    /// The restore the guest is bound to where the node bound it by another way than a seed: a
+    /// service is bound on the management port. `Ready` names it.
+    fn bound_restore_id(&self) -> Option<String> {
+        None
+    }
 
     /// Has the resting guest give back what its CPUs' free lists hold every `secs` seconds; 0 is
     /// never. The node says it to every guest and no sandbox asks for it, so a guest that keeps no

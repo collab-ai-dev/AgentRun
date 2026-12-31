@@ -883,3 +883,49 @@ fn a_pause_of_the_disks_alone_is_archived_and_its_archived_resume_boots_it() {
         .unwrap();
     assert_eq!(boot.environment, Some(env(&[("TOKEN", "a")])));
 }
+
+/// A node's file and binaries change between a pause of the disks alone and its resume: the disks
+/// depend on none of what the boot brings anew.
+#[test]
+fn the_disks_bind_a_boot_to_their_template_and_not_to_the_node_s_kernel_or_agent() {
+    use agentrun_vmm_ir::{Backend, GuestArch, GuestRuntime, HostPath, Root};
+
+    let node = FakeNode::local();
+    let template = node
+        .engine()
+        .core
+        .assembly
+        .resolve_template(crate::testing::TEMPLATE)
+        .unwrap();
+    let of = |template: &crate::subsystems::ResolvedTemplate| {
+        super::boot_fingerprint(Backend::Firecracker, template).unwrap()
+    };
+    let own = of(&template);
+
+    let mut later = template.clone();
+    later.kernel = Some(HostPath::new("/pool/another-kernel").unwrap());
+    later.boot_args = "console=ttyS0 another=1".to_owned();
+    later.agent_wire += 1;
+    later.network_adapter_profile_version += 1;
+    later.hooks.after_restore = !later.hooks.after_restore;
+    later.spec.free_page_hinting = !later.spec.free_page_hinting;
+    later.spec.cpu_template = agentrun_identity::ObjectDigest::from_bytes([9; 32]);
+    assert_eq!(of(&later), own);
+
+    let on_another = super::boot_fingerprint(Backend::CloudHypervisor, &template).unwrap();
+    assert_ne!(on_another, own);
+    let mut content = template.clone();
+    content.identity = Some(serde_json::json!({ "root": "sha256:another" }));
+    assert_ne!(of(&content), own);
+    let mut other = template.clone();
+    other.reference.push('2');
+    assert_ne!(of(&other), own);
+    let mut arm = template.clone();
+    arm.spec.runtime = GuestRuntime::linux(GuestArch::Aarch64);
+    assert_ne!(of(&arm), own);
+    let mut sectors = template;
+    if let Root::Block { block_size, .. } = &mut sectors.spec.root {
+        *block_size = agentrun_vmm_ir::BlockSize::B512;
+    }
+    assert_ne!(of(&sectors), own);
+}

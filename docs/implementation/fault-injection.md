@@ -41,8 +41,9 @@ test drives a kill point by one of these means, never by a hook compiled into a 
 | Fault device | `dm-error`, `dm-flakey` or `dm-delay` under a delta root, the node store or a data directory |
 | Test double | A double of the far side at a crate boundary: an origin that answers `503`, a store that refuses a write |
 
-**The breakpoint harness.** sandbox-lab ran none of these tests, so this harness is AgentRun's own and is built before
-milestone M2 needs it:
+**The breakpoint harness.** Evidence (sandbox-lab): a debugger's breakpoints cut 9 steps of a launch and 6 of a recovery there, with
+Windows guests; the stopped launcher below comes from it. The table of points is AgentRun's own, and none of its points ran with
+such a guest under a drill. The harness is built before milestone M2 needs it:
 
 1. Each named boundary is one function of its own in a `kp` module of the crate, `kp_<group><n>(operation: &OperationId)`,
 marked `#[inline(never)]`, whose body does nothing with its argument but keep it observable (`std::hint::black_box`), called
@@ -179,6 +180,7 @@ was written.
 |---|---|
 | CR1, CR5, P4, T1, T2 | Crashed in the engine's tests (test `every_named_kill_point_of_the_slice_is_reached`) |
 | CR2, CR3, CR4, P1, P2, P3, P5, S1, S2, RS2, K1 | Crashed in the engine's tests, as above, and the scenarios `r1.restart.*` that carry the point's name |
+| CR3 at a create and RS2 at a resume, and the commit after each, with a guest whose agent is a service of its own system | Crashed in the engine's tests before the guest is bound to its run, after it, and with a guest that runs and was never bound (tests `a_create_killed_around_its_guest_s_binding_is_ended_by_the_next_process`, `a_resume_killed_around_its_guest_s_binding_is_finished_by_the_next_process`); the guest of the tests is a double, and no such guest ran under a drill |
 | AD1 | Crashed in the engine's tests (test `a_restart_killed_at_the_adoption_of_a_vmm_leaves_it_to_the_next_restart`), and the scenario `r1.restart.ad1-killed-at-adoption` |
 | E1, E2, E3, E4 | Crashed in the engine's tests (tests `e1_a_crash_before_select_leaves_the_row_pending_and_the_retry_installs_its_own`, `e2_a_crash_after_select_installs_the_selected_result_and_never_encodes_again`, `e3_and_e4_resume_from_the_row`), and the scenario `r2.encode-crash` |
 | A1, A2 | Crashed in the engine's tests at every point of an archived pause (test `a_crash_at_every_point_of_an_archived_pause_and_its_archive`) |

@@ -135,6 +135,8 @@ memory_per_guest_gib_mib = 16
 memory_per_vcpu_mib = 4
 memory_remote_mib = 15
 cpu_millicores = 0
+pvm_shadow_limit_per_guest_gib_mib = 41
+pvm_shadow_charge_per_guest_gib_mib = 21
 
 [capacity.components.control]
 memory_mib = 256

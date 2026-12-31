@@ -46,13 +46,6 @@ fn a_requirement_admits_its_kind() {
 }
 
 #[test]
-fn availability_tells_unsupported_from_capacity() {
-    assert_eq!(KindAvailability::of(0, 0), KindAvailability::NoNodeOfKind);
-    assert_eq!(KindAvailability::of(3, 0), KindAvailability::NoneLive);
-    assert_eq!(KindAvailability::of(3, 1), KindAvailability::Available);
-}
-
-#[test]
 fn pressure_orders_from_normal_to_critical() {
     assert!(PressureLevel::Normal < PressureLevel::Elevated);
     assert!(PressureLevel::Elevated < PressureLevel::High);

@@ -154,7 +154,11 @@ it. A local resume writes nothing to the control store.
 
 A checkpoint sealed with `resume_mode = cold_boot` (a filesystem-only pause) is booted, not
 restored: the launch is a boot whose disk is a new local writer over the checkpoint's sealed chain.
-The node checks the checkpoint's boot fingerprint against its own boot of the template, and starts
+The node checks the checkpoint's boot fingerprint against its own boot of the template. The
+fingerprint covers what the disks depend on: the backend, the template's content, the guest's system
+and architecture, how the root is attached, and the data disks. The kernel, the command line, the
+agent and the network profile are those the node boots with now, so a pause of the disks resumes
+after each of them changed, and on a node of another kind (hardware KVM or PVM). The node starts
 the application from the row's boot record. Where that chain lies over a device of the remote
 process, as it does after a move or a restore of a published checkpoint, the boot opens the device
 again as a restore does; it opens no memory device, and its run's record names none.

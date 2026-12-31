@@ -5709,6 +5709,7 @@
     "source",
     "artifact_id",
     "manifest_digest",
+    "restore_format",
     "mode",
     "expires_at_ms",
     "expiry_action",
@@ -5734,6 +5735,10 @@
     },
     "manifest_digest": {
      "$ref": "#/$defs/ManifestDigest"
+    },
+    "restore_format": {
+     "$ref": "#/$defs/RestoreFormat",
+     "description": "The format of the state that the checkpoint holds; the next attempt goes to a node that reads it."
     },
     "mode": {
      "$ref": "#/$defs/HandoffExpiryMode"
@@ -9736,6 +9741,11 @@
      "format": "int64",
      "minimum": 1
     },
+    "tenant_delay": {
+     "type": "boolean",
+     "default": false,
+     "description": "`archive_after_secs` is the tenant's delay, which the caller did not ask for: a guest that no archive can hold rests on its node without it. One that the caller asked for is refused there."
+    },
     "archive_target": {
      "$ref": "#/$defs/ArchiveTarget"
     },
@@ -13682,8 +13692,14 @@
     "tools": {
      "$ref": "#/$defs/ToolsImage"
     },
-    "kernel": {
-     "$ref": "#/$defs/ToolsKernel"
+    "kernels": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 2,
+     "description": "The kernels the version pins, at most one for each kind of node; a boot takes the one of its node's kind, and a restore none.",
+     "items": {
+      "$ref": "#/$defs/ToolsKernel"
+     }
     },
     "mount_slots": {
      "type": "array",
@@ -16802,6 +16818,7 @@
      "enum": [
       "origin_not_read",
       "backend_not_linked",
+      "kernel_not_pinned",
       "duplicate",
       "disks_not_served"
      ]
@@ -16822,8 +16839,14 @@
     "image": {
      "$ref": "#/$defs/ToolsImage"
     },
-    "kernel": {
-     "$ref": "#/$defs/ToolsKernel"
+    "kernels": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 2,
+     "description": "The kernels that a boot of the version takes one of, at most one for each kind of node; a version runs on no node of a kind it pins none for. Absent where the guest boots no kernel of the release.",
+     "items": {
+      "$ref": "#/$defs/ToolsKernel"
+     }
     }
    }
   },
@@ -17306,6 +17329,7 @@
    "required": [
     "architecture",
     "backend",
+    "virt",
     "digest",
     "size_bytes",
     "release"
@@ -17324,6 +17348,10 @@
       "firecracker",
       "cloud-hv"
      ]
+    },
+    "virt": {
+     "$ref": "#/$defs/Virt",
+     "description": "The kind of node the kernel boots on. A kernel for `pvm` nodes is of Firecracker and of x86_64."
     },
     "digest": {
      "$ref": "#/$defs/NodeImageDigest"

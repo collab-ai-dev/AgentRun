@@ -26,7 +26,7 @@ runs every probe and prints a JSON report.
 
 | Item | Qualified |
 |---|---|
-| Architecture | x86_64. aarch64 builds and runs the node, without the address space switcher; Firecracker only. On aarch64 only the Linux profile resolves; Android, Windows and macOS guests run on x86_64 only, and a guest runtime of any other pair is refused as unimplemented. |
+| Architecture | x86_64. aarch64 builds and runs the node, without the address space switcher; Firecracker only. On aarch64 only the Linux profile resolves; Android, Windows and macOS guests run on x86_64 only, and a node file or a template that names another pair is refused. |
 | Host kernel | Linux 6.7 or later: Landlock ABI 4 is required ([D-18](../decisions/register.md#deviations-from-sandbox-lab)); native networking alone would need 6.3, and `PAGEMAP_SCAN` 6.7. The functionally qualified host kernel is 6.8 on x86_64; any other kernel is qualified by the acceptance suites before it carries tenants. It preempts fully, or by request (`voluntary`): one that preempts lazily delays each wakeup beside a best-effort guest, so there `preempt=full` belongs on its command line ([jail.md](jail.md#priority)) |
 | Filesystem | ext4 for each data directory (its delta root among it) and the artifact root. XFS works; reflink is never used. |
 | Systemd | 254 or later: `Type=notify`, `WatchdogSec` and a descriptor store kept across a stop (`FileDescriptorStorePreserve`, which the remote and network units set). The functionally qualified version is 255. A unit's system-call filter names every call its process makes that the version's sets may lack ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)) |
@@ -61,12 +61,12 @@ unimplemented when a template names it.
 | `firecracker_io_uring` | control | optional (no setting) | A kernel newer than 5.10.51 | Drives run synchronously |
 | `firecracker_direct_io` | control | optional (no setting) | A loop drive opens `O_DIRECT` | Host block devices use the page cache |
 | `firecracker_discard` | control | optional (`vmm.firecracker.discard_writable_drives`, `on`) | A writable `Async` drive with discard | No drive offers discard |
-| `firecracker_memory_device` | control | optional (`vmm.firecracker.memory_device`, `auto`) | A snapshot loads with its memory file on a block device: the VMM sizes a memory file that is a block device with `BLKGETSIZE64` and seeks no hole of it ([vmm/firecracker.md](firecracker.md#block-device-size)). The proof boots a small VM, pauses and snapshots it, and loads the snapshot with its memory on a loop device; the answer is kept per binary and kernel | No restore takes remote memory on this node |
+| `firecracker_memory_device` | control | optional (`vmm.firecracker.memory_device`, `auto`) | A snapshot loads with its memory file on a block device: the VMM sizes a memory file that is a block device with `BLKGETSIZE64` and seeks no hole of it ([vmm/firecracker.md](firecracker.md#block-device-size)). The proof boots a small VM, pauses and snapshots it, and loads the snapshot with its memory on a loop device; an answer that held is kept per binary, guest kernel, host kernel and KVM module | No restore takes remote memory on this node |
 | `firecracker_pmem_device` | control | optional (no setting) | Four guests at once each run from a read-only pmem device over a loop device, mounted with DAX | No served image is a pmem device |
 | `firecracker_vcpu_resize` | control | optional (no setting) | The vCPU cgroup proof | No resizable sandbox starts |
 | `firecracker_memory_hotplug`, `firecracker_memory_unplug` | control | optional (`auto`) | One VM plugs and unplugs one 128 MiB step within 5 s | No sandbox whose memory grows, or shrinks, starts |
 | `cloud_hypervisor_vcpu_resize` | control | optional (`auto`) | No VM: the qualified binary lists `vcpu_cgroup`, the host kernel is Linux 6.0 or later (the self-move of [Other kernel interfaces](#other-kernel-interfaces)), and a scratch leaf under the node's `vms/` group takes a threaded `vcpus` child with the `cpu` controller, as a resizable VM's leaf does, and is removed. A vCPU thread whose move fails stops before its first guest instruction and fails its boot, restore or resize ([vmm/cloud-hypervisor.md](cloud-hypervisor.md#vcpu-cgroup)), so no VM proves more | No resizable sandbox starts |
-| `cloud_hypervisor_memory_hotplug`, `cloud_hypervisor_memory_unplug` | control | optional (`auto`) | One VM of one vCPU and 128 MiB with a 128 MiB virtio-mem region, no disk, booted on `vmm.cloud_hv.kernel` with movable memory, in a VMM spawned as a fixed VM's is: `vm.resize` up one step at once, `vm.info` polled until it is plugged (within the guest's boot, 10 s, and 5 s), then down again within 5 s. A plug that fails offers neither; an unplug that fails offers the grow alone; the node logs that the guest kernel needs `CONFIG_VIRTIO_MEM`, or `CONFIG_MEMORY_HOTREMOVE`. The answer of a guest that booted, in a VMM that lasted the proof, is kept per binary and kernel in the system directory's `proofs/` (any other failure is proved again at the next start); the proof runs at start so a VM whose memory would resize is refused at its create, not at its first resize's deadline | No sandbox whose memory grows, or shrinks, starts |
+| `cloud_hypervisor_memory_hotplug`, `cloud_hypervisor_memory_unplug` | control | optional (`auto`) | One VM of one vCPU and 128 MiB with a 128 MiB virtio-mem region, no disk, booted on `vmm.cloud_hv.kernel` with movable memory, in a VMM spawned as a fixed VM's is: `vm.resize` up one step at once, `vm.info` polled until it is plugged (within the guest's boot, 10 s, and 5 s), then down again within 5 s. A plug that fails offers neither; an unplug that fails offers the grow alone; the node logs that the guest kernel needs `CONFIG_VIRTIO_MEM`, or `CONFIG_MEMORY_HOTREMOVE`. An answer that held is kept in the system directory's `proofs/`, per binary, guest kernel, host kernel and KVM module, and so is a step that plugged and gave no block back; any other failure is proved again at the next start; the proof runs at start so a VM whose memory would resize is refused at its create, not at its first resize's deadline | No sandbox whose memory grows, or shrinks, starts |
 | `firecracker_rounds` | control | optional (no setting) | One harvest on a probe VM | A running migration stops its guest once, with no rounds |
 | `firecracker_pagemap` | control | optional (`vmm.firecracker.written_pages`, `auto`) | The rounds proof with pagemap, and a paused VM's start of the dirty log; Linux 6.7 | VMs restored from a file run on the dirty log |
 | `firecracker_read_advice` | control | optional (`vmm.firecracker.burst_restores_at`, 0 is off) | A VMM keeps advice for a load | Every restore reads around its faults |
@@ -99,6 +99,22 @@ needs more refuses to start and names the limit.
 | Dirty logging (`KVM_GET_DIRTY_LOG`, `KVM_MEM_LOG_DIRTY_PAGES`) | Captures and rounds | Refused under `snapshot.mode = soft-dirty` |
 | The in-kernel irqchip | Every VM; on Firecracker created with the VM as the process starts (x86_64) | Refused |
 | `KVM_CREATE_PIT2` | Never used | — |
+
+## Guests that boot firmware
+
+For a node whose guests boot UEFI firmware (`vmm.cloud_hv.runtime`), `--doctor` prints one line more for each thing they need
+(`guests` in the JSON report), each judged on its own. A refused line refuses the host, as the start would:
+
+| Line | Judged | Where it fails |
+|---|---|---|
+| `runtime` | The runtime has a launch profile | Refused |
+| `firmware` | `vmm.cloud_hv.firmware` is a file that nobody may write, of the runtime's size and SHA-256 | Refused |
+| `agent disk` | `vmm.tools_drive` against its attestation; not applicable where it names none, because each registered version pins its own | Refused |
+| `guest kernel` | Not applicable: no kernel is read, and no start-up proof boots one | — |
+| `TSC scaling` (macOS) | KVM scales a guest's TSC | Refused |
+| `machine default` (macOS) | The machine's default size is the runtime's one shape | Refused |
+| `desktop devices` (macOS) | The VMM lists every feature of a macOS guest's devices ([vmm/cloud-hypervisor.md](cloud-hypervisor.md#shape)) | Refused |
+| `display directory` (macOS) | `<node.run_dir>/display` is on a memory filesystem | Warned: guests run, and every change of a screen is written to the disk |
 
 ## Other kernel interfaces
 

@@ -56,6 +56,7 @@ use crate::entry::create::{load_checkpoint, wait_ready};
 use crate::entry::prime::{PrimeRun, StartupPrime};
 use crate::entry::{CreateRequest, StartOptions, StartSource, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::metrics::StartupShort;
 use crate::subsystems::{RecordingImage, ServedChain, ServedClosure};
 
 /// How often the node reads a recorder's record.
@@ -135,9 +136,16 @@ fn image_blocks(read: &[(usize, Option<DiskReadRecord>)]) -> u64 {
         .sum()
 }
 
-/// What a settled recording read: the memory's runs, and each recorded image's record at its
-/// place among the overlay's images.
-type Settled = (Vec<PageRun>, Vec<(usize, Option<DiskReadRecord>)>);
+/// What a recording read.
+#[derive(Debug)]
+pub(super) struct Settled {
+    /// The memory's runs.
+    pub(super) runs: Vec<PageRun>,
+    /// Each recorded image's record at its place among the overlay's images.
+    pub(super) images: Vec<(usize, Option<DiskReadRecord>)>,
+    /// Whether the guest stopped reading, and not the bound the recording.
+    pub(super) quiet: bool,
+}
 
 /// A record's growth, read by read: whether it settled.
 #[derive(Debug, Default)]
@@ -186,6 +194,17 @@ struct Recorded {
     chain: ChainIdentity,
     runs: usize,
     pages: u64,
+    quiet: bool,
+}
+
+/// What a build's checkpoint lacks after its recording ended so; nothing on a node that records
+/// none.
+fn short_of(recorded: &Result<Option<Recorded>>) -> Option<StartupShort> {
+    match recorded {
+        Err(_) => Some(StartupShort::NoFirstReads),
+        Ok(Some(recorded)) if !recorded.quiet => Some(StartupShort::FirstReadsUnsettled),
+        Ok(_) => None,
+    }
 }
 
 /// Offers `image`, the memory image of the startup checkpoint `artifact`, as the flat memory
@@ -243,13 +262,18 @@ impl<D: Driver + 'static> Engine<D> {
         first: FirstCalls<'_>,
     ) -> Result<()> {
         let started = Instant::now();
-        match self.recorded_order(artifact, operation, network, first) {
+        let recorded = self.recorded_order(artifact, operation, network, first);
+        if let Some(short) = short_of(&recorded) {
+            crate::METRICS.startup_builds_short_total.with(short).inc();
+        }
+        match recorded {
             Ok(Some(recorded)) => {
                 tracing::info!(
                     %artifact,
                     chain = %recorded.chain,
                     runs = recorded.runs,
                     pages = recorded.pages,
+                    quiet = recorded.quiet,
                     took_ms = started.elapsed().as_millis() as u64,
                     "a startup checkpoint's first reads are recorded"
                 );
@@ -365,7 +389,11 @@ impl<D: Driver + 'static> Engine<D> {
             self.run_recorder(recorder, artifact, operation, &checkpoint, network, first);
         core.assembly.record_over(recorder, None);
         core.assembly.record_images(recorder, None);
-        let (runs, read) = recorded?;
+        let Settled {
+            runs,
+            images: read,
+            quiet,
+        } = recorded?;
         // The images' records are kept whatever the memory's: a failure of either costs the
         // checkpoint that record only.
         if !images.is_empty() {
@@ -390,6 +418,7 @@ impl<D: Driver + 'static> Engine<D> {
             chain,
             runs: count,
             pages,
+            quiet,
         }))
     }
 
@@ -602,7 +631,7 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Reads the records of the ready recorder `recorder`'s memory device and recording image devices
-    /// until they settle together: the memory's runs and each image's record.
+    /// until they settle together, or the bound passed.
     fn settle_record(
         &self,
         recorder: SandboxId,
@@ -626,7 +655,8 @@ impl<D: Driver + 'static> Engine<D> {
                     Vec::new()
                 });
             let pages: u64 = record.runs.iter().map(|[_, pages]| *pages).sum();
-            if settling.sample(ready.elapsed(), pages + image_blocks(&images)) {
+            let at = ready.elapsed();
+            if settling.sample(at, pages + image_blocks(&images)) {
                 let runs = record
                     .runs
                     .iter()
@@ -639,11 +669,15 @@ impl<D: Driver + 'static> Engine<D> {
                     %recorder,
                     pages,
                     runs = record.runs.len(),
-                    took_ms = ready.elapsed().as_millis() as u64,
-                    bound = ready.elapsed() >= BOUND,
+                    took_ms = at.as_millis() as u64,
+                    bound = at >= BOUND,
                     "a recorder's reads settled"
                 );
-                return Ok((runs, images));
+                return Ok(Settled {
+                    runs,
+                    images,
+                    quiet: at < BOUND,
+                });
             }
             core.check_alive()?;
             std::thread::sleep(SAMPLE);

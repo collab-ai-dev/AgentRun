@@ -283,6 +283,7 @@ mod linux {
             start_reclaim(reclaim_hold, reclaim_age);
             start_free_lists(free_lists);
         }
+        let mut android_init = None;
         if pid1 {
             let meminfo = std::fs::read_to_string("/proc/meminfo")
                 .map_err(system("read the guest's memory"))?;
@@ -317,7 +318,7 @@ mod linux {
             start_idle_caches(idle_caches);
             // Before the orphan collector, which would reap the mode's process first.
             if boot.android {
-                start_android();
+                android_init = start_android();
             }
         }
         // After the move into the workload's cgroup and before the listeners accept, so no
@@ -363,7 +364,7 @@ mod linux {
         // This future runs on the original thread, whose children the orphans are.
         let orphans = async {
             if pid1 {
-                reaper::collect_orphans().await;
+                reaper::collect_orphans(android_init).await;
             }
         };
         tokio::join!(wire_loop, forward_loop, orphans);
@@ -443,10 +444,10 @@ mod linux {
         });
     }
 
-    /// Starts Android's init through `--android-init`, from the workload's cgroup; its PID is in
-    /// the agent's directory once the mode ends. A start that fails is logged: the readiness check
-    /// then reports a boot that never completes.
-    fn start_android() {
+    /// Starts Android's init through `--android-init`, from the workload's cgroup, and answers its
+    /// PID, which is in the agent's directory once the mode ends. A start that fails is logged: the
+    /// readiness check then reports a boot that never completes.
+    fn start_android() -> Option<u32> {
         let started = std::fs::read_link("/proc/self/exe").and_then(|exe| {
             std::process::Command::new(exe)
                 .arg("--android-init")
@@ -454,10 +455,11 @@ mod linux {
                 .status()
         });
         match started {
-            Ok(status) if status.success() => {}
+            Ok(status) if status.success() => return crate::android::recorded_pid(),
             Ok(status) => log::line(&format!("--android-init ended with {status}")),
             Err(error) => log::line(&format!("cannot run --android-init: {error}")),
         }
+        None
     }
 
     /// Runs a listener's accept loop, and starts it again (bound anew) 1 s after it panics.

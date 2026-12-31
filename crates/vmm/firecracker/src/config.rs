@@ -221,6 +221,9 @@ pub struct FirecrackerConfig {
     pub facts: BinaryFacts,
     /// The host's KVM ABI class.
     pub kvm_abi: KvmAbiClass,
+    /// What the state of the node's guests is marked with beside the VMM's format; none for
+    /// Linux guests.
+    pub guest_mark: Option<String>,
     pub features: NodeFeatures,
     /// The node's dirty-page tracking (`snapshot.mode = soft-dirty`); a layered memory always
     /// tracks.

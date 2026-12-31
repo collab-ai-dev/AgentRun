@@ -8,8 +8,9 @@
 //!   crash after the manifest finds a checkpoint that decodes, which recovery seals; one before it
 //!   finds a stopped guest, which runs again before the pause does.
 //! - **The resume** is a boot, not a restore: a new writer over each disk's sealed chain, the
-//!   template's kernel and command line, the size the resume names (or the paused one). The
-//!   checkpoint's boot fingerprint must be the node's boot of its template now. Once the guest
+//!   kernel and command line that this node boots the template with now, the size the resume names
+//!   (or the paused one). The checkpoint's boot fingerprint, which covers what the disks depend
+//!   on, must be that of the node's boot of its template now. Once the guest
 //!   answers, the boot record is applied again: its environment delivered as the new run's first
 //!   revision, then the template's application launched and its readiness waited for.
 //! - **The boot record** (the row's `boot` section) is what a boot over the disks starts again:
@@ -34,7 +35,9 @@ use agentrun_vmm_driver::{
     Capture, CaptureForm, CreateRequest as DriverCreate, Driver, MemoryForm, NetworkAttachment,
     StartRequest, Vm,
 };
-use agentrun_vmm_ir::{OwnerManifest, VmDescription};
+use agentrun_vmm_ir::{
+    Backend, DataDisk, OverlayStack, OwnerManifest, Root, VmDescription, VmSpec,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -46,8 +49,9 @@ use crate::error::{EngineError, Result};
 use crate::guest_settings::{GuestSettings, RunStart};
 use crate::kp;
 use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
+use crate::service_guest::BindFor;
 use crate::subsystems::{
-    CancelFlag, EnvironmentDelivery, GuestHello, GuestTarget, ResolvedTemplate,
+    CancelFlag, EnvironmentDelivery, GuestError, GuestHello, GuestTarget, ResolvedTemplate,
 };
 
 /// The memory form of a checkpoint of the disks alone, as the row records it.
@@ -191,17 +195,86 @@ impl DiskCheckpoint {
     }
 }
 
-/// The fingerprint of a template's boot: what a cold boot of a checkpoint of the disks alone
-/// must find unchanged (the kernel, its command line, the guest's runtime, the agent's wire and
-/// the network profile), as a SHA-256.
-pub(crate) fn boot_fingerprint(template: &ResolvedTemplate) -> Result<String> {
+/// The fingerprint of a template's boot on `backend`: what the checkpoint's disks depend on, and so
+/// what a boot over them must find unchanged, as a SHA-256. That is the guest's system and
+/// architecture, the template's content, how its root is attached, and its data disks. A boot
+/// starts a new guest, with the kernel, command line, agent, network profile and CPU template of
+/// the node it runs on: none of them is a part, and each may have changed since the pause.
+pub(crate) fn boot_fingerprint(backend: Backend, template: &ResolvedTemplate) -> Result<String> {
+    // Every field is named, so that a new one is placed on one side or the other.
+    let ResolvedTemplate {
+        reference,
+        identity,
+        spec,
+        disk_mib: _,
+        kernel: _,
+        boot_args: _,
+        hooks: _,
+        agent_wire: _,
+        network_adapter_profile_version: _,
+    } = template;
+    let VmSpec {
+        runtime,
+        root,
+        overlay,
+        data_disks,
+        root_keeps_versions,
+        boot: _,
+        size: _,
+        cpu_template: _,
+        limits: _,
+        priority: _,
+        tools: _,
+        filesystems: _,
+        nics: _,
+        metadata_service: _,
+        free_page_hinting: _,
+        disk_atime: _,
+        dev_shm_mib: _,
+        sentry: _,
+    } = spec;
+    // Where this node keeps an image, and by which device it offers it, is its own.
+    let root = match root {
+        Root::Block {
+            layout,
+            block_size,
+            backing: _,
+        } => serde_json::json!({ "layout": layout, "block_size": block_size }),
+        Root::Pmem { image } => serde_json::json!({ "pmem": image.digest }),
+    };
+    let overlay = overlay.as_ref().map(|stack| {
+        let OverlayStack {
+            images,
+            direct,
+            transport: _,
+            served: _,
+        } = stack;
+        let images: Vec<_> = images.iter().map(|image| image.digest).collect();
+        serde_json::json!({ "images": images, "direct": direct })
+    });
+    let data_disks: Vec<_> = data_disks
+        .iter()
+        .map(|disk| {
+            let DataDisk {
+                path: _,
+                size_bytes,
+                read_only,
+                scratch,
+                keeps_versions,
+                block_size,
+            } = disk;
+            serde_json::json!([size_bytes, read_only, scratch, keeps_versions, block_size])
+        })
+        .collect();
     let facts = serde_json::json!({
-        "reference": template.reference,
-        "kernel": template.kernel,
-        "boot_args": template.boot_args,
-        "runtime": template.spec.runtime,
-        "agent_wire": template.agent_wire,
-        "network_adapter_profile_version": template.network_adapter_profile_version,
+        "backend": backend.as_str(),
+        "reference": reference,
+        "identity": identity,
+        "runtime": runtime,
+        "root": root,
+        "root_keeps_versions": root_keeps_versions,
+        "overlay": overlay,
+        "data_disks": data_disks,
     });
     let bytes = serde_json::to_vec(&facts).map_err(|error| EngineError::Record {
         what: "a boot fingerprint",
@@ -271,20 +344,31 @@ pub(crate) fn is_cold(entry: &SandboxEntry) -> bool {
 
 /// Freezes the guest's filesystems before its disks are taken alone. A guest whose agent does
 /// not freeze is synced instead, as a memory pause's shed syncs it, and taken as a power cut after
-/// the sync would leave it. Answers whether the guest froze.
+/// the sync would leave it. Answers whether the guest froze. A guest whose agent knows neither
+/// refuses the pause: its disks alone would lack what its programs were told is written.
 pub(crate) fn quiesce<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
     operation: OperationId,
-) -> bool {
+) -> Result<bool> {
     let key = operation.to_string();
     match core.guest.freeze_filesystems(target, &key, FREEZE_BOUND) {
-        Ok(()) => true,
+        Ok(()) => Ok(true),
         Err(error) => {
             tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest did not freeze its filesystems; it is synced instead");
             thaw(core, target, operation);
-            crate::entry::pause::shed(core, target, &[ReclaimStep::Sync]);
-            false
+            let freezes = !matches!(error, GuestError::Unsupported { .. });
+            let syncs = crate::entry::pause::shed(core, target, &[ReclaimStep::Sync]);
+            if freezes || syncs {
+                return Ok(false);
+            }
+            Err(EngineError::Unsupported {
+                what: format!(
+                    "a pause of the disks alone: the guest neither freezes its filesystems nor \
+                     syncs them ({error})"
+                ),
+                location: snafu::location!(),
+            })
         }
     }
 }
@@ -348,7 +432,7 @@ fn manifest_of<D: Driver + 'static>(
     Ok(DiskCheckpoint {
         version: DISK_CHECKPOINT_VERSION,
         template: reference,
-        fingerprint: boot_fingerprint(&template)?,
+        fingerprint: boot_fingerprint(core.driver.capabilities().backend, &template)?,
         description: vm_description(core, vm)?,
         boot: BootRecord::of(&pausing.record)?,
     })
@@ -461,7 +545,7 @@ pub(crate) fn cold_size(
     Ok(Some((size, shape)))
 }
 
-/// Checks that this node boots the checkpoint's template as the checkpoint's VM booted it.
+/// Checks that this node's boot of the checkpoint's template takes the checkpoint's disks.
 pub(crate) fn check_boot<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &DiskCheckpoint,
@@ -473,10 +557,12 @@ pub(crate) fn check_boot<D: Driver + 'static>(
             what: format!("template {}: {error}", checkpoint.template),
             location: snafu::location!(),
         })?;
-    if boot_fingerprint(&template)? != checkpoint.fingerprint {
+    let backend = core.driver.capabilities().backend;
+    if boot_fingerprint(backend, &template)? != checkpoint.fingerprint {
         return Err(EngineError::ArtifactUnavailable {
             what: format!(
-                "this node's boot of template {} is not the one the checkpoint's disks ran",
+                "this node's boot of template {} does not take the checkpoint's disks: its backend, \
+                 architecture or content is another",
                 checkpoint.template
             ),
             location: snafu::location!(),
@@ -706,10 +792,16 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
         restore: None,
         settings,
     };
-    if let Err(error) = core
-        .guest
-        .wait_ready(&target, hello, &expected, boot.deadline, &waiting)
-    {
+    let spec = description.spec();
+    let wait = core.boot_wait(spec, boot.deadline);
+    let ready = core
+        .bind_service(spec, &target, BindFor::Boot, wait.until, &waiting)
+        .and_then(|_| {
+            core.guest
+                .wait_ready(&target, hello, &expected, wait.until, &waiting)
+        })
+        .map_err(|error| wait.explain(error));
+    if let Err(error) = ready {
         let error = wait_failure(sandbox, error, &waiting);
         return Err(end_after_failure(core, boot.operation, live, error));
     }

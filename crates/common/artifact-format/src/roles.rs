@@ -271,7 +271,48 @@ pub struct Runtime {
     pub boot: Boot,
 }
 
+/// What every name of a guest runtime among a node's capabilities begins with.
+pub const RUNTIME_CAPABILITY_PREFIX: &str = "guest-runtime/";
+
 impl Runtime {
+    /// The Linux runtime of `architecture`, which a root that names no runtime boots under.
+    pub const fn linux(architecture: Architecture) -> Runtime {
+        Runtime {
+            platform: Platform {
+                os: Os::Linux,
+                architecture,
+            },
+            boot: Boot::LinuxKernel,
+        }
+    }
+
+    /// The capability that names this runtime: a node states its own, and a start of a template
+    /// requires its template's. It is the digest of the runtime's one encoding, because two
+    /// firmware files, two sector sizes and two shapes are three runtimes of one system.
+    pub fn capability(&self) -> String {
+        let mut w = Writer::new();
+        self.write(&mut w);
+        let digest = ObjectDigest::of_bytes(w.as_bytes());
+        format!(
+            "{RUNTIME_CAPABILITY_PREFIX}{}",
+            hex::encode(digest.as_bytes())
+        )
+    }
+
+    /// What the saved state of a guest of this runtime is marked with beside its VMM's own
+    /// format; none for a Linux guest's. Only a node of the runtime restores such a state: the
+    /// memory of a firmware guest holds the services of that very firmware, and an Android
+    /// guest's node boots, binds and asks its guests as Android ones.
+    pub fn state_mark(&self) -> Option<String> {
+        if self.platform.os == Os::Linux && matches!(self.boot, Boot::LinuxKernel) {
+            return None;
+        }
+        let capability = self.capability();
+        let digest = capability.trim_start_matches(RUNTIME_CAPABILITY_PREFIX);
+        let short: String = digest.chars().take(32).collect();
+        Some(format!("{}-{short}", self.platform.os.as_str()))
+    }
+
     fn read(r: &mut Reader<'_>) -> Result<Self> {
         let mut m = r.object()?;
         r.key(&mut m, "platform")?;
@@ -334,17 +375,52 @@ impl Runtime {
         Ok(runtime)
     }
 
-    /// Checks the runtime's own fields.
+    /// Checks the runtime's own fields: only Linux runs on `aarch64`, a firmware boot's disk has
+    /// sectors of 512 or 4,096 bytes, logical and physical alike, and macOS alone names the one
+    /// shape its firmware's tables fit.
     pub fn validate(&self) -> Result<()> {
-        if let Boot::Uefi { disk, vm_shape, .. } = &self.boot {
-            check_sectors(disk.logical_sector_bytes, disk.physical_sector_bytes)?;
-            if let Some(shape) = vm_shape
-                && (shape.vcpus == 0 || shape.memory_mib == 0)
-            {
-                return invalid("a VM shape", "no vCPU or no memory");
-            }
+        let Platform { os, architecture } = self.platform;
+        if os != Os::Linux && architecture != Architecture::X86_64 {
+            return invalid(
+                "a runtime",
+                format!(
+                    "{} on {}, for which no kernel and no firmware is built",
+                    os.as_str(),
+                    architecture.as_str()
+                ),
+            );
         }
-        Ok(())
+        let Boot::Uefi { disk, vm_shape, .. } = &self.boot else {
+            return Ok(());
+        };
+        if disk.logical_sector_bytes != disk.physical_sector_bytes
+            || !matches!(disk.logical_sector_bytes, 512 | 4_096)
+        {
+            return invalid(
+                "a UEFI boot",
+                format!(
+                    "sectors of {} logical and {} physical bytes, not both 512 or both 4,096",
+                    disk.logical_sector_bytes, disk.physical_sector_bytes
+                ),
+            );
+        }
+        match (self.platform.os, vm_shape) {
+            (Os::Macos, None) => invalid(
+                "a macOS runtime",
+                "no VM shape: its firmware's tables fit one, which the runtime names",
+            ),
+            (Os::Macos, Some(shape)) if shape.vcpus == 0 || shape.memory_mib == 0 => {
+                invalid("a VM shape", "no vCPU or no memory")
+            }
+            (Os::Macos, Some(_)) | (_, None) => Ok(()),
+            (os, Some(_)) => invalid(
+                "a runtime",
+                format!(
+                    "a VM shape, which macOS alone names and {} does not",
+                    os.as_str()
+                ),
+            ),
+        }
     }
 
     fn write(&self, w: &mut Writer) {
@@ -487,7 +563,34 @@ impl RootRole {
                     ..
                 },
             ) => !inline_data && usize::from(*extra_devices) == layers.len(),
-            (RootRole::WholeDisk { .. }, FilesystemProfile::WholeDisk { .. }) => true,
+            (
+                RootRole::WholeDisk { runtime },
+                FilesystemProfile::WholeDisk {
+                    logical_sector_bytes,
+                    physical_sector_bytes,
+                },
+            ) => {
+                let of_image = SectorGeometry {
+                    logical_sector_bytes: *logical_sector_bytes,
+                    physical_sector_bytes: *physical_sector_bytes,
+                };
+                if let Boot::Uefi { disk, .. } = &runtime.boot
+                    && *disk != of_image
+                {
+                    return invalid(
+                        "a disk chain document",
+                        format!(
+                            "a whole disk partitioned in sectors of {} logical and {} physical \
+                             bytes, whose runtime presents {} and {}",
+                            of_image.logical_sector_bytes,
+                            of_image.physical_sector_bytes,
+                            disk.logical_sector_bytes,
+                            disk.physical_sector_bytes
+                        ),
+                    );
+                }
+                matches!(runtime.boot, Boot::Uefi { .. })
+            }
             _ => false,
         };
         if !fits {

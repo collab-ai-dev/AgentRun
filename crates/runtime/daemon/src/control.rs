@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agentrun_agent_link::LinkConfig;
 use agentrun_capability::{
-    CapabilityFamily, DoctorReport, HostCapabilities, HostCapability, HostProber, Process,
+    CapabilityFamily, DoctorReport, HostCapabilities, HostCapability, HostProber, Prober, Process,
 };
 use agentrun_error::BoxError;
 use agentrun_identity::{InstanceId, NodeId, Uuid};
@@ -131,11 +131,28 @@ pub fn cpu_catalog(configuration: &NodeConfiguration) -> Result<Option<CpuTempla
 pub fn doctor(configuration: Option<&NodeConfiguration>, json: bool) -> (String, bool) {
     let prober = HostProber::new(probe_context(configuration));
     let mut report = DoctorReport::run_all(&prober, |_| None);
+    let kvm = report
+        .row(HostCapability::Kvm)
+        .is_some_and(|row| row.present);
+    if let Some(release) = report.host.kernel.as_deref().filter(|_| kvm) {
+        report.host.kvm_abi = crate::backend::kvm_abi(release, crate::guest_kernel::is_pvm_host())
+            .ok()
+            .map(|class| class.to_string());
+    }
     if let Some(configuration) = configuration.filter(|_| cfg!(target_os = "linux")) {
         let host = crate::setup::HostState::of_this_host();
         report
             .warnings
             .extend(crate::setup::unmet(configuration, &host));
+        let pvm = crate::guest_kernel::is_pvm_host();
+        let qualifies = |kind: BackendKind| {
+            let capability = kind.capability();
+            capability.is_some_and(|capability| prober.probe(capability).present)
+        };
+        if let Ok(kind) = crate::backend::choose(configuration, false, qualifies) {
+            report.refuse(crate::guest_kernel::refusal(kind, configuration, pvm));
+        }
+        report.add_guests(crate::guest_firmware::lines(configuration, &prober));
     }
     let text = if json {
         report
@@ -1184,6 +1201,13 @@ fn qualify(kind: BackendKind, configuration: &NodeConfiguration) -> Result<Quali
         real => decided_capabilities(Process::Control, Some(real), configuration),
     };
     let mut prober = HostProber::new(probe_context(Some(configuration)));
+    // The proofs boot the node's guest kernel, and a host whose KVM is refused boots none.
+    if kind != BackendKind::Simulated && prober.probe(HostCapability::Kvm).present {
+        let pvm = crate::guest_kernel::is_pvm_host();
+        if let Some(refusal) = crate::guest_kernel::refusal(kind, configuration, pvm) {
+            return Err(DaemonError::refused(refusal));
+        }
+    }
     // The backend's own proofs that need no node host answer before the decision, as its
     // probes.
     prove_at_start(kind, &mut prober, &wanted, configuration);
@@ -1366,6 +1390,12 @@ impl<B: Backend> ControlProcess<B> {
             .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
         let mut settings = EngineSettings::from_control(&configuration.control(), cpus, ceiling)
             .map_err(boxed("settle the engine's settings"))?;
+        if B::KIND == BackendKind::Firecracker && crate::guest_kernel::is_pvm_host() {
+            let overhead = configuration.capacity.overhead;
+            settings.charge_policy = settings
+                .charge_policy
+                .with_shadow_pages(overhead.pvm_shadow_charge_per_guest_gib_mib);
+        }
         // A simulated guest maps nothing.
         let count = (B::KIND != BackendKind::Simulated)
             .then(map_count)
@@ -1880,10 +1910,11 @@ impl<B: Backend> ControlProcess<B> {
             ));
         }
         api_settings.object_checks = Some(Arc::new(object_checks));
-        api_settings.resolver = Some(Arc::new(
-            PublishedResolver::new(published)
-                .with_node(&api_settings.agent_wires, &api_settings.cpu_template),
-        ));
+        api_settings.resolver = Some(Arc::new(PublishedResolver::new(published).with_node(
+            &api_settings.agent_wires,
+            &api_settings.cpu_template,
+            agentrun_node::restore_format_of(&engine.driver().restore_format_key()),
+        )));
         tracing::info!(agent_wires = %api_settings.agent_wires.join(","), "the guest agent wires the node speaks");
         let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)
             .map_err(boxed("build the node's interfaces"))?;

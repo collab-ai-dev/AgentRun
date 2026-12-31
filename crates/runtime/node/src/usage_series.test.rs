@@ -20,8 +20,8 @@ fn reading(sandbox: &str, cpu_usec: u64, io: Option<VmIo>) -> SandboxUsage {
         usage: VmUsage {
             cpu_usec,
             memory_bytes: 4_096,
-            memory_peak_bytes: None,
             io,
+            ..VmUsage::default()
         },
     }
 }

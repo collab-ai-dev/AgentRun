@@ -11,7 +11,7 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_guest_wire::{ToolsAttestation, ToolsFormat};
 use agentrun_identity::ObjectDigest;
 use agentrun_internal_api::models::{
-    ToolsImage, ToolsKernel, ToolsReleaseStage, tools_image, tools_kernel,
+    ToolsImage, ToolsKernel, ToolsReleaseStage, Virt, tools_image, tools_kernel,
 };
 use agentrun_origin::{
     ClientSettings, NoPermits, Origin, OriginClient, OriginConfig, PhysicalCopy, Upload,
@@ -88,6 +88,8 @@ pub struct KernelAttestation {
     pub config_sha256: String,
     /// The switcher's interface revision, or none.
     pub switcher_revision: Option<u32>,
+    /// The kind of node the kernel boots on.
+    pub virt: Virt,
 }
 
 fn is_digest(text: &str) -> bool {
@@ -99,8 +101,8 @@ fn is_digest(text: &str) -> bool {
 
 impl KernelAttestation {
     /// Reads `schema_version=1`, `kernel_sha256`, `kernel_release`, `recipe_sha256`,
-    /// `config_sha256` and `switcher_revision` (a number or `none`), each once; another key is
-    /// refused.
+    /// `config_sha256`, `switcher_revision` (a number or `none`) and `virt` (`hardware` or
+    /// `pvm`), each once; another key is refused.
     pub fn parse(text: &str) -> Result<KernelAttestation> {
         let mut fields = std::collections::BTreeMap::new();
         for line in text.lines().filter(|line| !line.is_empty()) {
@@ -147,6 +149,13 @@ impl KernelAttestation {
                             Ok,
                         )?,
                 ),
+            },
+            virt: match take("virt")?.as_str() {
+                "hardware" => Virt::Hardware,
+                "pvm" => Virt::Pvm,
+                other => {
+                    return invalid("a kernel attestation", format!("virt `{other}`"));
+                }
             },
         };
         if let Some(key) = fields.keys().next() {
@@ -252,6 +261,7 @@ pub fn kernel_entry(
             Arch::Aarch64 => tools_kernel::Architecture::Aarch64,
         },
         input.backend,
+        attestation.virt,
         format!("sha256:{}", attestation.kernel_sha256),
         size,
         attestation.kernel_release.clone(),

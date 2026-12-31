@@ -245,6 +245,10 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
             ),
         ));
     }
+    crate::facts::inventory::check_format(
+        &crate::facts::inventory::restore_format(&shared.engine),
+        &request.held.restore_format,
+    )?;
     let now = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

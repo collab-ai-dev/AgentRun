@@ -19,10 +19,11 @@ fn round_trip_role(role: &RootRole) {
     r.finish().unwrap();
 }
 
+/// A macOS guest's runtime, over a disk of 512-byte sectors.
 fn uefi() -> Runtime {
     Runtime {
         platform: Platform {
-            os: Os::Windows,
+            os: Os::Macos,
             architecture: Architecture::X86_64,
         },
         boot: Boot::Uefi {
@@ -32,7 +33,7 @@ fn uefi() -> Runtime {
             },
             disk: SectorGeometry {
                 logical_sector_bytes: 512,
-                physical_sector_bytes: 4096,
+                physical_sector_bytes: 512,
             },
             vm_shape: Some(VmShape {
                 vcpus: 2,
@@ -54,7 +55,7 @@ fn every_role_round_trips() {
         runtime: Some(Runtime {
             platform: Platform {
                 os: Os::Android,
-                architecture: Architecture::Aarch64,
+                architecture: Architecture::X86_64,
             },
             boot: Boot::LinuxKernel,
         }),
@@ -62,6 +63,106 @@ fn every_role_round_trips() {
     round_trip_role(&RootRole::OverlayMetadata {
         layers: vec![digest(b"a"), digest(b"b")],
     });
+}
+
+/// [`uefi`] with its boot changed.
+fn changed(os: Os, change: impl FnOnce(&mut SectorGeometry, &mut Option<VmShape>)) -> Runtime {
+    let mut runtime = uefi();
+    runtime.platform.os = os;
+    if let Boot::Uefi { disk, vm_shape, .. } = &mut runtime.boot {
+        change(disk, vm_shape);
+    }
+    runtime
+}
+
+#[test]
+fn only_linux_runs_on_aarch64() {
+    let on = |os: Os, boot: Boot| {
+        let platform = Platform {
+            os,
+            architecture: Architecture::Aarch64,
+        };
+        Runtime { platform, boot }.validate()
+    };
+    on(Os::Linux, Boot::LinuxKernel).unwrap();
+    for (os, boot) in [
+        (Os::Android, Boot::LinuxKernel),
+        (Os::Macos, uefi().boot),
+        (Os::Windows, uefi().boot),
+    ] {
+        let error = on(os, boot).unwrap_err().to_string();
+        assert!(error.contains(" on aarch64, for which"), "{error}");
+    }
+}
+
+#[test]
+fn a_firmware_guest_s_runtime_names_its_sectors_and_macos_alone_a_shape() {
+    uefi().validate().unwrap();
+    changed(Os::Windows, |_, shape| *shape = None)
+        .validate()
+        .unwrap();
+    let both = |logical, physical| {
+        changed(Os::Macos, |disk, _| {
+            *disk = SectorGeometry {
+                logical_sector_bytes: logical,
+                physical_sector_bytes: physical,
+            };
+        })
+        .validate()
+    };
+    both(4_096, 4_096).unwrap();
+    for (logical, physical) in [
+        (512, 4_096),
+        (4_096, 512),
+        (1_024, 1_024),
+        (8_192, 8_192),
+        (0, 0),
+    ] {
+        let error = both(logical, physical).unwrap_err().to_string();
+        assert!(error.contains("not both 512 or both 4,096"), "{error}");
+    }
+    let shapeless = changed(Os::Macos, |_, shape| *shape = None);
+    let error = shapeless.validate().unwrap_err().to_string();
+    assert!(error.contains("no VM shape"), "{error}");
+    let shaped = changed(Os::Windows, |_, _| {});
+    let error = shaped.validate().unwrap_err().to_string();
+    assert!(error.contains("macOS alone names"), "{error}");
+    let empty = changed(Os::Macos, |_, shape| {
+        *shape = Some(VmShape {
+            vcpus: 0,
+            memory_mib: 4_096,
+        });
+    });
+    assert!(empty.validate().is_err());
+}
+
+#[test]
+fn a_whole_disk_has_the_sectors_its_runtime_presents() {
+    let role = |runtime| RootRole::WholeDisk { runtime };
+    let image = |bytes| FilesystemProfile::WholeDisk {
+        logical_sector_bytes: bytes,
+        physical_sector_bytes: bytes,
+    };
+    role(uefi()).check_filesystem(&image(512)).unwrap();
+    let error = role(uefi())
+        .check_filesystem(&image(4_096))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("4096 logical") && error.contains("presents 512"),
+        "{error}"
+    );
+    let large = changed(Os::Macos, |disk, _| {
+        *disk = SectorGeometry {
+            logical_sector_bytes: 4_096,
+            physical_sector_bytes: 4_096,
+        };
+    });
+    role(large).check_filesystem(&image(4_096)).unwrap();
+    assert!(role(large).check_filesystem(&image(512)).is_err());
+    // The node's own kernel boots no whole disk.
+    let kernel = Runtime::linux(Architecture::X86_64);
+    assert!(role(kernel).check_filesystem(&image(512)).is_err());
 }
 
 #[test]

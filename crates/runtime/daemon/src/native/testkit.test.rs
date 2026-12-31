@@ -249,7 +249,11 @@ impl FakeKernel {
 }
 
 impl HubKernel for FakeKernel {
-    fn make_tap(&self, name: &IfName, _mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError> {
+    fn make_tap(
+        &self,
+        name: &IfName,
+        _settings: agentrun_net::TapSettings,
+    ) -> Result<Box<dyn SlotQueue>, BoxError> {
         {
             let mut state = self.state.lock();
             if state.fail_taps > 0 {

@@ -330,7 +330,9 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// The steps of a startup build between its ready guest `sandbox` and its capture: the SDK's
-    /// command, the settle, the trim, and the shed with the stop of the guest's reclaim, keyed by `operation`.
+    /// command, the settle, the trim, and the shed with the stop of the guest's reclaim, keyed by
+    /// `operation`. A guest whose profile has no reclaim is asked for none of it: a refusal of a
+    /// guest whose profile has one means another agent than its template's, and fails the build.
     pub(crate) fn startup_steps(&self, sandbox: SandboxId, operation: OperationId) -> Result<()> {
         let core = &self.core;
         let plan = &core.settings.startup_build;
@@ -351,7 +353,12 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let key = format!("{operation}:sdk-programs");
         crate::envd::check_command(core, &target, &entry.record, &key)?;
-        for (index, argv) in plan.settle_commands.iter().enumerate() {
+        let profile = core.guest_profile();
+        let commands: &[Vec<String>] = match profile.settle_commands {
+            true => &plan.settle_commands,
+            false => &[],
+        };
+        for (index, argv) in commands.iter().enumerate() {
             let key = format!("{operation}:settle:{index}");
             match core
                 .guest
@@ -377,6 +384,12 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if let Some(millicores) = self.come_to_rest(&sandbox, plan.settle_wait) {
             tracing::info!(%sandbox, millicores, "what a startup guest still does at rest, every sandbox of its version does");
+        }
+        if !profile.reclaim {
+            let short = StartupShort::NoReclaim;
+            crate::METRICS.startup_builds_short_total.with(short).inc();
+            tracing::info!(%sandbox, guest = profile.name, "a startup guest whose agent gives no memory back is captured as it is: every page it touched");
+            return Ok(());
         }
         let trim = trim_request(generation.0, plan);
         match core.guest.reclaim(

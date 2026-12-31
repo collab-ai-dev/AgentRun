@@ -5,7 +5,8 @@
 //! when its fence is above the accepted one, or equal with a higher revision. The accepted push
 //! itself, sent again because its answer was lost, is answered as it was the first time; any
 //! other is a conflict and nothing changes. Each template may be refused on its own, checked in order:
-//! `duplicate`, `backend_not_linked`, `origin_not_read`; a refused entry never blocks the others.
+//! `duplicate`, `backend_not_linked`, `kernel_not_pinned` (its version pins kernels, and none for
+//! this kind of node), `origin_not_read`; a refused entry never blocks the others.
 //! A template leaving the set is not evicted for it, and a node that hears nothing keeps its last
 //! set. A start of a template the set names pulls it as any registered start does: no wait is
 //! owed to the set. The startup checkpoints of the set's `full` templates are what the node's
@@ -13,6 +14,7 @@
 
 use agentrun_error::InternalCode;
 use agentrun_internal_api::models as internal;
+use agentrun_node::boots_kernel_of;
 use sha2::{Digest, Sha256};
 
 use crate::error::{NodeApiError, Result};
@@ -44,6 +46,7 @@ impl Targets {
         &mut self,
         push: internal::TemplateTargetPush,
         backend: internal::NodeBackend,
+        virt: Option<internal::Virt>,
         origins: &[String],
     ) -> Result<internal::TemplateTargetAck> {
         if push.fence == 0 || push.revision == 0 {
@@ -82,6 +85,10 @@ impl Targets {
                 Some(internal::template_target_refusal::Reason::Duplicate)
             } else if template.backend != backend {
                 Some(internal::template_target_refusal::Reason::BackendNotLinked)
+            } else if (template.kernels.as_deref())
+                .is_some_and(|pinned| !pinned.iter().any(|k| boots_kernel_of(virt, k.virt)))
+            {
+                Some(internal::template_target_refusal::Reason::KernelNotPinned)
             } else if !origins.contains(&template.origin) {
                 Some(internal::template_target_refusal::Reason::OriginNotRead)
             } else {

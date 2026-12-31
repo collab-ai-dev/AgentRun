@@ -239,6 +239,27 @@ fn uefi(os: GuestOs) -> VmmSettings {
 }
 
 #[test]
+fn a_firmware_guest_s_boot_has_a_limit_and_another_has_none() {
+    use std::time::Duration;
+    const KEY: &str = "vmm.cloud_hv.guest_boot_timeout_secs";
+    for (os, secs) in [(GuestOs::Windows, 300), (GuestOs::Macos, 600)] {
+        let mut vmm = uefi(os);
+        let limit = |vmm: &VmmSettings| vmm.cloud_hv.guest_boot_timeout();
+        assert_eq!(limit(&vmm), Some(Duration::from_secs(secs)));
+        for (named, taken) in [(119, false), (120, true), (3_600, true), (3_601, false)] {
+            vmm.cloud_hv.guest_boot_timeout_secs = Some(named);
+            assert_eq!(!keys(&vmm).contains(&KEY.to_owned()), taken, "{named}");
+            assert_eq!(limit(&vmm), Some(Duration::from_secs(named)));
+        }
+    }
+    let mut kernel = uefi(GuestOs::Windows);
+    kernel.cloud_hv.runtime = RuntimeSettings::default();
+    assert_eq!(kernel.cloud_hv.guest_boot_timeout(), None);
+    kernel.cloud_hv.guest_boot_timeout_secs = Some(300);
+    assert!(keys(&kernel).contains(&KEY.to_owned()));
+}
+
+#[test]
 fn a_uefi_runtime_is_windows_or_macos_on_cloud_hypervisor_with_its_firmware() {
     for os in [GuestOs::Windows, GuestOs::Macos] {
         let vmm = uefi(os);
@@ -374,7 +395,7 @@ fn macos_names_its_one_shape_and_the_machine_s_default_is_it() {
 }
 
 #[test]
-fn firecracker_boots_linux_and_android_on_the_host_s_architecture_alone() {
+fn firecracker_boots_linux_on_the_host_s_architecture_and_android_on_x86_64() {
     let mut vmm = VmmSettings {
         backend: Some(Backend::Firecracker),
         ..VmmSettings::default()
@@ -384,7 +405,12 @@ fn firecracker_boots_linux_and_android_on_the_host_s_architecture_alone() {
     assert!(keys(&vmm).is_empty());
     vmm.firecracker.runtime.platform.os = GuestOs::Android;
     vmm.firecracker.runtime.boot.kind = "linux_kernel".into();
-    assert!(keys(&vmm).is_empty());
+    assert!(vmm.boots_android());
+    let architecture = "vmm.firecracker.runtime.platform.architecture";
+    match HOST_ARCHITECTURE {
+        "x86_64" => assert!(keys(&vmm).is_empty()),
+        _ => assert_eq!(keys(&vmm), [architecture]),
+    }
     let refused = |change: &dyn Fn(&mut VmmSettings), key: &str| {
         let mut changed = vmm.clone();
         change(&mut changed);

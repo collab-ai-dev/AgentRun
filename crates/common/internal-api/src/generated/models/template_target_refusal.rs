@@ -25,6 +25,8 @@ pub enum Reason {
     OriginNotRead,
     #[serde(rename = "backend_not_linked")]
     BackendNotLinked,
+    #[serde(rename = "kernel_not_pinned")]
+    KernelNotPinned,
     #[serde(rename = "duplicate")]
     Duplicate,
     #[serde(rename = "disks_not_served")]

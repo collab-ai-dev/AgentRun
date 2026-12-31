@@ -38,20 +38,6 @@ fn a_kept_memory_device_answer_is_read_back_for_its_key() {
 }
 
 #[test]
-fn the_proof_key_follows_the_binary_and_the_kernel() {
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("firecracker");
-    let kernel = dir.path().join("Image");
-    fs::write(&binary, b"one").unwrap();
-    fs::write(&kernel, b"kernel").unwrap();
-    let first = proof_key(&binary, &kernel).unwrap();
-    assert_eq!(proof_key(&binary, &kernel).unwrap(), first);
-    fs::write(&binary, b"another binary").unwrap();
-    assert_ne!(proof_key(&binary, &kernel).unwrap(), first);
-    assert!(proof_key(&dir.path().join("missing"), &kernel).is_err());
-}
-
-#[test]
 fn a_memory_device_proof_without_its_binary_fails() {
     let dir = tempfile::tempdir().unwrap();
     let why = memory_device(
@@ -85,19 +71,23 @@ fn the_hotplug_guest_keeps_a_process_alive_on_the_tools_root() {
 }
 
 #[test]
-fn a_hotplug_step_is_judged_by_the_plugged_size() {
-    assert_eq!(
-        hotplug_verdict(Some(128), Some(0)),
-        (
-            true,
-            true,
-            "one 128 MiB step plugged and unplugged".to_owned()
-        )
-    );
-    let (grow, shrink, why) = hotplug_verdict(Some(128), Some(64));
-    assert!(grow && !shrink, "{why}");
-    let (grow, shrink, why) = hotplug_verdict(Some(0), None);
-    assert!(!grow && !shrink, "{why}");
+fn a_node_keeps_what_the_guest_kernel_answered_and_no_slow_host_s_answer() {
+    let both = hotplug_verdict(Some(128), Some(0));
+    assert!(both.grow && both.shrink && both.is_final, "{both:?}");
+    assert_eq!(both.found, "one 128 MiB step plugged and unplugged");
+    // (after the plug, after the unplug), grows, and whether the answer is kept.
+    for (plugged, unplugged, grow, is_final) in [
+        (Some(128), Some(128), true, true),
+        (Some(128), Some(64), true, false),
+        (Some(128), None, true, false),
+        (Some(0), None, false, true),
+        (Some(64), None, false, false),
+        (None, None, false, false),
+    ] {
+        let answer = hotplug_verdict(plugged, unplugged);
+        assert_eq!((answer.grow, answer.shrink), (grow, false), "{answer:?}");
+        assert_eq!(answer.is_final, is_final, "{answer:?}");
+    }
 }
 
 #[test]
@@ -109,6 +99,6 @@ fn a_hotplug_proof_without_its_binary_fails() {
         &dir.path().join("no-such-tools"),
         &dir.path().join("work"),
     );
-    assert!(!answer.grow && !answer.shrink);
+    assert!(!answer.grow && !answer.shrink && !answer.is_final);
     assert!(answer.found.contains("did not start"), "{}", answer.found);
 }

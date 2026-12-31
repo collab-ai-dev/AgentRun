@@ -45,12 +45,16 @@ pub const REQUIRED_FEATURES: [&str; 23] = [
     "no_guest_flush",
 ];
 
-/// The features of the macOS devices a node with desktop guests needs.
-pub const DESKTOP_FEATURES: [&str; 4] = [
+/// The features a macOS guest needs of its devices. Without the last three the guest boots with no
+/// disk or no agent, and says so only by a boot that never ends.
+pub const DESKTOP_FEATURES: [&str; 7] = [
     "pci_bar_window_move",
     "pci_bar_window_restore",
     "display_framebuffer",
     "virtio_input",
+    "virtio_early_queue_enable",
+    "vsock_config_any_width",
+    "vsock_rx_chained_buffers",
 ];
 
 /// The features a node's host probe must find besides the build features: every required

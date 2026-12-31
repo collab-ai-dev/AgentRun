@@ -2417,7 +2417,7 @@ fn image(arch: &str, d: &str) -> Value {
 #[tokio::test]
 async fn tools_releases_are_staged_activated_and_retired() {
     let h = Harness::new();
-    let stage_body = json!({"images": [image("x86_64", "i1")], "kernels": [{"architecture": "x86_64", "backend": "firecracker", "digest": digest("k1"), "size_bytes": 10, "release": "6.1"}]});
+    let stage_body = json!({"images": [image("x86_64", "i1")], "kernels": [{"architecture": "x86_64", "backend": "firecracker", "virt": "hardware", "digest": digest("k1"), "size_bytes": 10, "release": "6.1"}]});
     let staged = h
         .put("/internal/v1/tools-releases/r1", ADMIN, stage_body.clone())
         .await;
@@ -2436,8 +2436,8 @@ async fn tools_releases_are_staged_activated_and_retired() {
     .await
     .refused(409, "lifecycle_conflict");
     let twin = json!({"images": [image("x86_64", "i3")], "kernels": [
-        {"architecture": "x86_64", "backend": "firecracker", "digest": digest("k1"), "size_bytes": 10, "release": "6.1"},
-        {"architecture": "x86_64", "backend": "firecracker", "digest": digest("k2"), "size_bytes": 10, "release": "6.2"}
+        {"architecture": "x86_64", "backend": "firecracker", "virt": "hardware", "digest": digest("k1"), "size_bytes": 10, "release": "6.1"},
+        {"architecture": "x86_64", "backend": "firecracker", "virt": "hardware", "digest": digest("k2"), "size_bytes": 10, "release": "6.2"}
     ]});
     h.put("/internal/v1/tools-releases/r2", ADMIN, twin)
         .await

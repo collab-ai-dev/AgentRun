@@ -13,7 +13,7 @@ use agentrun_error::BoxError;
 use agentrun_net::nft::model::{DumpedElement, TableRef, Transaction};
 use agentrun_net::{
     EpochProof, HubLook, IfName, LinkCounters, MarkRange, Purge, Purged, Refusal, SweepPass,
-    Trimmed,
+    TapSettings, Trimmed,
 };
 
 /// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
@@ -36,8 +36,12 @@ pub trait SlotQueue: Send + Sync + Debug {
 
 /// The kernel of the hub and the root namespace.
 pub trait HubKernel: Send + Sync + Debug {
-    /// Makes a slot's TAP in the hub with `mtu`, keeping the queue that made it.
-    fn make_tap(&self, name: &IfName, mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError>;
+    /// Makes a slot's TAP in the hub with `settings`, keeping the queue that made it.
+    fn make_tap(
+        &self,
+        name: &IfName,
+        settings: TapSettings,
+    ) -> Result<Box<dyn SlotQueue>, BoxError>;
     /// Attaches to the TAP of a slot taken over at a restart.
     fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError>;
     /// Finds the TAP of a held slot taken over at a restart by its name, attaching nothing: a
@@ -94,7 +98,7 @@ mod linux {
     use agentrun_net::sys::{HubThreads, NetNamespace, NetlinkQuery, NfSocket, TapQueue};
     use agentrun_net::{
         HubLook, HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, Purged,
-        Refusal, SweepPass, Trimmed,
+        Refusal, SweepPass, TapSettings, Trimmed,
     };
 
     use super::{HubKernel, SlotQueue};
@@ -350,11 +354,15 @@ mod linux {
             self.link_view()?.counters(name).map_err(boxed)
         }
 
-        fn make_tap(&self, name: &IfName, mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError> {
+        fn make_tap(
+            &self,
+            name: &IfName,
+            settings: TapSettings,
+        ) -> Result<Box<dyn SlotQueue>, BoxError> {
             let name = name.clone();
             let queue = self
                 .threads
-                .run(move || TapQueue::create(&name, mtu))
+                .run(move || TapQueue::create(&name, settings))
                 .map_err(boxed)?
                 .map_err(boxed)?;
             Ok(Box::new(HubTap {

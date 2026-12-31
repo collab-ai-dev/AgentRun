@@ -2,22 +2,29 @@
 //!
 //! - `--android-init` runs Android's `/init` as PID 1 of new mount, UTS, IPC, cgroup and PID
 //!   namespaces, with the guest's cgroup2 mount out of its view, under the fixed arguments and the
-//!   guest's resolvers, and writes its PID to `/run/agentrun-agent/android-init.pid`.
+//!   guest's IPv4 resolver, and records it in `/run/agentrun-agent/android-init.pid`: its PID and
+//!   when it started. The agent's collector clears the record when it ends.
 //! - `--android-exec -- PROGRAM [ARG...]` runs a program in those namespaces with the environment
-//!   Android's init gives its services: the exports of `/init.environ.rc` and of
+//!   Android's init gives its services: its own, then the exports of `/init.environ.rc` and of
 //!   `/data/system/environ/classpath`.
-//! - `--android-ready [--for-ms N]` polls every 250 ms (10 s by default): Android reports
-//!   `sys.boot_completed=1` and, with a network, its table for the link holds a default route.
-//!   The IPv4 address Android's network setup clears is written back, and without IPv4 the guest
-//!   solicits a router. It exits 0 ready, 1 not ready yet, 2 when Android's init has not been
-//!   running for a 5 s grace, 3 when the check failed.
+//! - `--android-ready [--for-ms N]` looks every 250 ms (10 s by default) whether Android has
+//!   booted: it reports `sys.boot_completed=1` and, with a network, its table for the link holds a
+//!   default route. It then gives back, once, what Android's network setup took. It exits 0 ready,
+//!   1 not ready yet, 2 when Android's init has not been running for a 5 s grace, 3 when the check
+//!   failed, with its reason on standard error.
+//!
+//! Android sets an IPv4 network up by itself, from the link's address. Without IPv4 it takes its
+//! resolver only from a router's advertisement, which the node sends to a guest that asks: the
+//! check gives the guest its IPv6 back once Android has turned it on again, asks once, and then
+//! waits for Android's route.
 
-use std::net::IpAddr;
+use std::ffi::OsString;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use agentrun_guest_wire::boot::NetworkArguments;
 
-/// Where the agent keeps the PID of Android's init.
+/// Where the agent keeps which process Android's init is.
 pub const PID_FILE: &str = "/run/agentrun-agent/android-init.pid";
 /// Android's init in the template's root.
 pub const ANDROID_INIT: &str = "/init";
@@ -25,8 +32,10 @@ pub const ANDROID_INIT: &str = "/init";
 pub const ENVIRON_FILES: [&str; 2] = ["/init.environ.rc", "/data/system/environ/classpath"];
 /// The native link.
 pub const LINK: &str = "eth0";
-/// What Android writes the address back with.
+/// What makes Android's static network from the link's IPv4 address, at Android's boot.
 pub const IPCONFIGSTORE: &str = "/vendor/bin/ipconfigstore";
+/// The search path that Android's init starts with.
+pub const INIT_PATH: &str = "/system/bin:/system/xbin";
 /// Android's property reader.
 pub const GETPROP: &str = "/system/bin/getprop";
 /// Android's route tool.
@@ -61,18 +70,62 @@ pub enum Verdict {
     Failed = 3,
 }
 
-/// Android init's arguments: the fixed ones, then the guest's resolvers.
+/// Android init's arguments: the fixed ones, then the guest's resolver. The static network that
+/// takes it is an IPv4 one and refuses an IPv6 resolver, with which Android would not boot.
 pub fn init_arguments(network: Option<&NetworkArguments>) -> Vec<String> {
     let mut args: Vec<String> = FIXED_ARGUMENTS.iter().map(|a| a.to_string()).collect();
-    let resolvers: Vec<IpAddr> = network.and_then(|n| n.dns).into_iter().collect();
-    args.push(format!("androidboot.redroid_net_ndns={}", resolvers.len()));
-    for (index, resolver) in resolvers.iter().enumerate() {
-        args.push(format!(
-            "androidboot.redroid_net_dns{}={resolver}",
-            index + 1
-        ));
+    let resolver = network
+        .filter(|network| network.ipv4.is_some())
+        .and_then(|network| network.dns)
+        .filter(IpAddr::is_ipv4);
+    if let Some(resolver) = resolver {
+        args.push("androidboot.redroid_net_ndns=1".to_string());
+        args.push(format!("androidboot.redroid_net_dns1={resolver}"));
     }
     args
+}
+
+/// Which process Android's init is: a PID alone names another process once its own has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitRecord {
+    /// Its PID in the guest.
+    pub pid: u32,
+    /// When it started, in ticks since the guest's boot.
+    pub started: u64,
+}
+
+impl InitRecord {
+    /// The record's text.
+    pub fn text(&self) -> String {
+        format!("{} {}\n", self.pid, self.started)
+    }
+
+    /// The record of `text`: none in a file that is empty, as it is before Android's init starts
+    /// and after it ended.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        let pid = words.next()?.parse().ok()?;
+        let started = words.next()?.parse().ok()?;
+        words
+            .next()
+            .is_none()
+            .then_some(InitRecord { pid, started })
+    }
+}
+
+/// When a process started, from its `/proc/<pid>/stat`: its 22nd field. The second is the
+/// program's name in brackets, which may hold blanks and brackets.
+pub fn started_at(stat: &str) -> Option<u64> {
+    let (_, after_name) = stat.rsplit_once(')')?;
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// How a process ended, of what `waitid` says: its `si_code` is `CLD_EXITED` (1) or a signal's.
+pub fn ended_text(code: i32, status: i32) -> String {
+    match code {
+        1 => format!("exit code {status}"),
+        _ => format!("signal {status}"),
+    }
 }
 
 /// The `export NAME VALUE` lines of an init script or an environ file, in order; a later
@@ -131,6 +184,51 @@ pub fn parse_exec_args(args: &[String]) -> Result<Vec<String>, String> {
     }
 }
 
+/// The environment of a command in Android: what its init runs with, as `/proc` holds it, and then
+/// the exports in their order. The last value of a name wins.
+pub fn environment(init: &[u8], exports: &[(String, String)]) -> Vec<(OsString, OsString)> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let own = init.split(|byte| *byte == 0).filter_map(|entry| {
+        let at = entry.iter().position(|byte| *byte == b'=')?;
+        let (name, value) = (entry[..at].to_vec(), entry[at + 1..].to_vec());
+        Some((OsString::from_vec(name), OsString::from_vec(value)))
+    });
+    let exports = exports
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()));
+    let mut environment: Vec<(OsString, OsString)> = Vec::new();
+    for (name, value) in own.chain(exports) {
+        match environment.iter_mut().find(|(known, _)| *known == name) {
+            Some(known) => known.1 = value,
+            None => environment.push((name, value)),
+        }
+    }
+    environment
+}
+
+/// What the guest's network asks of the readiness check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// The guest has no network.
+    None,
+    /// It has IPv4, which Android sets up by itself.
+    Ipv4,
+    /// It has IPv6 alone: Android waits for a router's advertisement.
+    Ipv6Only,
+}
+
+impl LinkKind {
+    /// The kind of `network`.
+    pub fn of(network: Option<&NetworkArguments>) -> Self {
+        match network {
+            Some(network) if network.ipv4.is_some() => LinkKind::Ipv4,
+            Some(network) if network.ipv6.is_some() => LinkKind::Ipv6Only,
+            _ => LinkKind::None,
+        }
+    }
+}
+
 /// What one look of the readiness check saw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
@@ -140,25 +238,102 @@ pub struct Look {
     pub missing_for: Duration,
     /// `sys.boot_completed` is `1`.
     pub boot_completed: bool,
-    /// The guest has a network.
-    pub networked: bool,
+    /// What the guest's network asks.
+    pub link: LinkKind,
+    /// Android has turned the link's IPv6 off and on again ([`ipv6_restarted`]).
+    pub ipv6_restarted: bool,
+    /// This check asked for a router's advertisement.
+    pub solicited: bool,
     /// Android's table for the link holds a default route.
     pub default_route: bool,
 }
 
-/// The verdict of one look: `None` to look again.
-pub fn judge(look: &Look) -> Option<Verdict> {
-    if !look.init_running {
-        return (look.missing_for >= INIT_GRACE).then_some(Verdict::NeverCompletes);
-    }
-    (look.boot_completed && (!look.networked || look.default_route)).then_some(Verdict::Ready)
+/// What follows from one look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Look again.
+    Again,
+    /// Give the network back what Android took; the guest is then ready.
+    Restore,
+    /// Give the network back what Android took, and ask for a router's advertisement.
+    Solicit,
+    /// The check ends.
+    End(Verdict),
 }
 
-/// The ICMPv6 router solicitation: type 133, code 0, the checksum the kernel fills, reserved.
-pub const ROUTER_SOLICITATION: [u8; 8] = [133, 0, 0, 0, 0, 0, 0, 0];
+/// What follows from `look`. Nothing is written before Android's own setup is over: what is written
+/// while it runs, it clears.
+pub fn next_step(look: &Look) -> Step {
+    if !look.init_running {
+        return match look.missing_for >= INIT_GRACE {
+            true => Step::End(Verdict::NeverCompletes),
+            false => Step::Again,
+        };
+    }
+    if !look.boot_completed {
+        return Step::Again;
+    }
+    match look.link {
+        LinkKind::None => Step::End(Verdict::Ready),
+        LinkKind::Ipv4 if look.default_route => Step::Restore,
+        LinkKind::Ipv6Only if look.solicited && look.default_route => Step::End(Verdict::Ready),
+        LinkKind::Ipv6Only if !look.solicited && look.ipv6_restarted => Step::Solicit,
+        LinkKind::Ipv4 | LinkKind::Ipv6Only => Step::Again,
+    }
+}
+
+/// Whether Android has turned the link's IPv6 off and on again, by the values of its `accept_ra`
+/// and `disable_ipv6`: it then takes advertisements, which the guest's network init had turned off.
+pub fn ipv6_restarted(accept_ra: &str, disable_ipv6: &str) -> bool {
+    accept_ra.trim() == "2" && disable_ipv6.trim() == "0"
+}
+
+/// The group that every router of a link is in.
+const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
+/// ICMPv6 as the next header of an IPv6 packet.
+const ICMPV6: u8 = 58;
+
+/// A router solicitation with its IPv6 header, from the unspecified address. The node's kernel
+/// notes the sender of any other as a neighbour, in a table that all its guests share, so the node
+/// admits only this one.
+pub fn router_solicitation() -> [u8; 48] {
+    let mut packet = [0; 48];
+    packet[0] = 6 << 4;
+    packet[5] = 8;
+    packet[6] = ICMPV6;
+    // The most hops there are: one that a router passed on has fewer.
+    packet[7] = 255;
+    packet[24..40].copy_from_slice(&ALL_ROUTERS.octets());
+    packet[40] = 133;
+    let sum = icmpv6_checksum(&packet[8..40], &packet[40..]);
+    packet[42..44].copy_from_slice(&sum.to_be_bytes());
+    packet
+}
+
+/// The checksum of an ICMPv6 `message` between `addresses`, the source's bytes and then the
+/// destination's: the complement of the ones' complement sum of both, the length and the protocol.
+fn icmpv6_checksum(addresses: &[u8], message: &[u8]) -> u16 {
+    let words = |bytes: &[u8]| -> u32 {
+        bytes
+            .chunks(2)
+            .map(|pair| {
+                u32::from(u16::from_be_bytes([
+                    pair[0],
+                    pair.get(1).copied().unwrap_or(0),
+                ]))
+            })
+            .sum()
+    };
+    let length = u32::try_from(message.len()).unwrap_or(u32::MAX);
+    let mut sum = words(addresses) + words(message) + length + u32::from(ICMPV6);
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
 
 #[cfg(target_os = "linux")]
-pub use linux::{exec, init, ready};
+pub use linux::{ended, exec, init, ready, recorded_pid};
 
 /// The Android modes: this system is no Linux guest.
 #[cfg(not(target_os = "linux"))]
@@ -183,12 +358,13 @@ pub fn ready(_args: &[String]) -> u8 {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::io::Write as _;
     use std::os::fd::AsFd as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
-    use rustix::mount::{MountPropagationFlags, UnmountFlags, mount_change, unmount};
+    use rustix::mount::{MountPropagationFlags, UnmountFlags, mount_bind, mount_change, unmount};
     use rustix::thread::{LinkNameSpaceType, UnshareFlags, move_into_link_name_space};
 
     use super::*;
@@ -210,61 +386,112 @@ mod linux {
         unsafe { rustix::thread::unshare_unsafe(flags) }
     }
 
-    /// `--android-init`: starts Android's init and writes its PID.
+    /// `--android-init`: starts Android's init and records it.
     pub fn init() -> u8 {
-        let network = match crate::boot_arguments() {
-            Ok(boot) => boot.network,
-            Err(error) => {
-                log("init", &format!("the command line is refused: {error}"));
-                return 1;
+        match launch() {
+            // The guest's PID 1 reaps Android's init once this process ends.
+            Ok(()) => 0,
+            Err(why) => {
+                log("init", &why);
+                1
             }
-        };
-        if let Err(error) = unshare_for_android() {
-            log(
-                "init",
-                &format!("cannot make Android's namespaces: {error}"),
-            );
-            return 1;
         }
+    }
+
+    fn launch() -> Result<(), String> {
+        let boot = crate::boot_arguments()
+            .map_err(|error| format!("the command line is refused: {error}"))?;
+        let network = boot.network;
+        // Both in the guest's own view: Android's init mounts in this process's, over either path.
+        let mut record = std::fs::File::create(PID_FILE)
+            .map_err(|error| format!("cannot make {PID_FILE}: {error}"))?;
+        let proc =
+            std::fs::File::open("/proc").map_err(|error| format!("cannot open /proc: {error}"))?;
+        unshare_for_android()
+            .map_err(|error| format!("cannot make Android's namespaces: {error}"))?;
         // Android's mounts stay its own, and the guest's cgroup2 mount leaves its view.
-        if let Err(error) = mount_change(
+        mount_change(
             "/",
             MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
-        ) {
-            log("init", &format!("cannot make the mounts private: {error}"));
-            return 1;
+        )
+        .map_err(|error| format!("cannot make the mounts private: {error}"))?;
+        // Of a guest without IPv4 it would make a static network with no address, on which
+        // Android's boot fails over and over. In its place Android takes what the link offers.
+        if network.is_none_or(|network| network.ipv4.is_none())
+            && std::path::Path::new(IPCONFIGSTORE).exists()
+        {
+            mount_bind("/dev/null", IPCONFIGSTORE)
+                .map_err(|error| format!("cannot keep {IPCONFIGSTORE} from Android: {error}"))?;
         }
-        let _ = unmount("/sys/fs/cgroup", UnmountFlags::DETACH);
+        // Left in its view, it is the whole tree, in which Android could leave the workload's
+        // cgroup and with it every limit. Nothing mounted there is no error.
+        match unmount("/sys/fs/cgroup", UnmountFlags::DETACH) {
+            Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot take the guest's cgroups out of Android's view: {error}"
+                ));
+            }
+        }
         let child = Command::new(ANDROID_INIT)
             .args(init_arguments(network.as_ref()))
             .env_clear()
+            .env("PATH", INIT_PATH)
             .current_dir("/")
             .stdin(Stdio::null())
-            .spawn();
-        let child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                log("init", &format!("cannot start {ANDROID_INIT}: {error}"));
-                return 1;
-            }
+            .spawn()
+            .map_err(|error| format!("cannot start {ANDROID_INIT}: {error}"))?;
+        let started = stat_below(&proc, child.id())
+            .ok()
+            .and_then(|stat| started_at(&stat))
+            .ok_or_else(|| format!("cannot read when {ANDROID_INIT} started"))?;
+        let entry = InitRecord {
+            pid: child.id(),
+            started,
         };
-        if let Err(error) = std::fs::write(PID_FILE, format!("{}\n", child.id())) {
-            log("init", &format!("cannot write {PID_FILE}: {error}"));
-            return 1;
-        }
-        // The guest's PID 1 reaps Android's init once this process ends.
-        0
+        record
+            .write_all(entry.text().as_bytes())
+            .map_err(|error| format!("cannot write {PID_FILE}: {error}"))
     }
 
+    /// The `stat` of the process `pid` below the open `/proc`.
+    fn stat_below(proc: &std::fs::File, pid: u32) -> std::io::Result<String> {
+        let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC;
+        let stat = rustix::fs::openat(
+            proc,
+            format!("{pid}/stat"),
+            flags,
+            rustix::fs::Mode::empty(),
+        )?;
+        std::io::read_to_string(std::fs::File::from(stat))
+    }
+
+    fn start_of(pid: u32) -> Option<u64> {
+        started_at(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    fn record() -> Option<InitRecord> {
+        InitRecord::parse(&std::fs::read_to_string(PID_FILE).ok()?)
+    }
+
+    /// The PID that the launcher recorded: what the agent's collector looks for.
+    pub fn recorded_pid() -> Option<u32> {
+        record().map(|record| record.pid)
+    }
+
+    /// Android's init ended, as the collector saw: nothing starts it again. No later process of its
+    /// PID is taken for it.
+    pub fn ended(how: &str) {
+        crate::log::line(&format!("Android's init ended with {how}"));
+        if let Err(error) = std::fs::write(PID_FILE, "") {
+            crate::log::line(&format!("cannot clear {PID_FILE}: {error}"));
+        }
+    }
+
+    /// The PID of Android's init, while it runs.
     fn android_pid() -> Option<u32> {
-        let pid: u32 = std::fs::read_to_string(PID_FILE)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        std::path::Path::new(&format!("/proc/{pid}"))
-            .exists()
-            .then_some(pid)
+        let record = record()?;
+        (start_of(record.pid) == Some(record.started)).then_some(record.pid)
     }
 
     /// Enters Android's namespaces: those of its init.
@@ -297,21 +524,31 @@ mod linux {
             log("exec", "Android's init is not running");
             return crate::env_exec::REFUSED;
         };
+        // Before its namespaces are entered: `/proc` is another there, and so is the PID.
+        let own = match std::fs::read(format!("/proc/{pid}/environ")) {
+            Ok(own) => own,
+            Err(error) => {
+                log(
+                    "exec",
+                    &format!("cannot read the environment of Android's init: {error}"),
+                );
+                return crate::env_exec::REFUSED;
+            }
+        };
         if let Err(why) = enter(pid) {
             log("exec", &why);
             return crate::env_exec::REFUSED;
         }
-        let mut env: Vec<(String, String)> = Vec::new();
-        for file in ENVIRON_FILES {
-            if let Ok(text) = std::fs::read_to_string(file) {
-                env.extend(parse_exports(&text));
-            }
-        }
+        let exports: Vec<(String, String)> = ENVIRON_FILES
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .flat_map(|text| parse_exports(&text))
+            .collect();
         // A child, so the program is in Android's PID namespace.
         match Command::new(&command[0])
             .args(&command[1..])
             .env_clear()
-            .envs(env)
+            .envs(environment(&own, &exports))
             .status()
         {
             Ok(status) => match (status.code(), status.signal()) {
@@ -353,102 +590,109 @@ mod linux {
 
     /// `--android-ready`: the readiness check's exit status.
     pub fn ready(args: &[String]) -> u8 {
-        let window = match parse_ready_args(args) {
-            Ok(window) => window,
+        match check(args) {
+            Ok(verdict) => verdict as u8,
             Err(why) => {
                 log("ready", &why);
-                return Verdict::Failed as u8;
+                Verdict::Failed as u8
             }
-        };
-        let network = match crate::boot_arguments() {
-            Ok(boot) => boot.network,
-            Err(error) => {
-                log("ready", &format!("the command line is refused: {error}"));
-                return Verdict::Failed as u8;
-            }
-        };
+        }
+    }
+
+    fn check(args: &[String]) -> Result<Verdict, String> {
+        let window = parse_ready_args(args)?;
+        let network = crate::boot_arguments()
+            .map_err(|error| format!("the command line is refused: {error}"))?
+            .network;
+        let link = LinkKind::of(network.as_ref());
         let start = Instant::now();
         let mut missing_since: Option<Instant> = None;
-        let mut stored = false;
+        let mut solicited = false;
         loop {
-            let running = android_pid().is_some();
+            let init_running = android_pid().is_some();
             let now = Instant::now();
-            let missing_for = if running {
-                missing_since = None;
-                Duration::ZERO
-            } else {
-                now - *missing_since.get_or_insert(now)
-            };
-            let boot_completed = running
-                && in_android(&[GETPROP, "sys.boot_completed"]).is_ok_and(|out| out.trim() == "1");
-            let mut default_route = false;
-            if boot_completed && let Some(network) = &network {
-                if let Err(error) = write_back(network, &mut stored) {
-                    log("ready", &format!("the address write-back failed: {error}"));
-                    return Verdict::Failed as u8;
+            let missing_for = match init_running {
+                true => {
+                    missing_since = None;
+                    Duration::ZERO
                 }
-                default_route = in_android(&[IP, "route", "show", "table", "all"])
-                    .is_ok_and(|out| table_has_default(&out, LINK))
-                    || in_android(&[IP, "-6", "route", "show", "table", "all"])
-                        .is_ok_and(|out| table_has_default(&out, LINK));
-            }
-            let look = Look {
-                init_running: running,
+                false => now - *missing_since.get_or_insert(now),
+            };
+            let boot_completed = init_running
+                && in_android(&[GETPROP, "sys.boot_completed"]).is_ok_and(|out| out.trim() == "1");
+            let step = next_step(&Look {
+                init_running,
                 missing_for,
                 boot_completed,
-                networked: network.is_some(),
-                default_route,
-            };
-            if let Some(verdict) = judge(&look) {
-                if verdict == Verdict::Ready
-                    && let Some(network) = network.as_ref().filter(|n| n.ipv4.is_none())
-                    && let Err(error) = solicit_router(network)
-                {
-                    log("ready", &format!("the router solicitation failed: {error}"));
+                link,
+                ipv6_restarted: boot_completed
+                    && link == LinkKind::Ipv6Only
+                    && !solicited
+                    && ipv6_restarted(&ipv6_setting("accept_ra"), &ipv6_setting("disable_ipv6")),
+                solicited,
+                default_route: boot_completed && has_default_route(link),
+            });
+            match step {
+                Step::Again => {}
+                Step::Restore => {
+                    restore(network.as_ref())?;
+                    return Ok(Verdict::Ready);
                 }
-                return verdict as u8;
+                Step::Solicit => {
+                    restore(network.as_ref())?;
+                    solicit_router().map_err(|error| {
+                        format!("cannot ask for a router's advertisement: {error}")
+                    })?;
+                    solicited = true;
+                }
+                Step::End(verdict) => return Ok(verdict),
             }
             if start.elapsed() + POLL > window {
-                return Verdict::NotYet as u8;
+                return Ok(Verdict::NotYet);
             }
             std::thread::sleep(POLL);
         }
     }
 
-    /// Writes back the IPv4 address Android's network setup cleared, and has Android store it once.
-    fn write_back(network: &NetworkArguments, stored: &mut bool) -> Result<(), String> {
-        let steps = crate::net::write_back(network);
-        if steps.is_empty() {
-            return Ok(());
-        }
-        // Android's guest is no sentry guest, and these steps write no resolver file.
-        crate::net::run(&steps, crate::net::ResolverFile::default()).map_err(|e| e.to_string())?;
-        if !*stored {
-            in_android(&[IPCONFIGSTORE])?;
-            *stored = true;
-        }
-        Ok(())
+    /// Whether Android's own table for the link holds the default route of the family that Android
+    /// sets its network up with.
+    fn has_default_route(link: LinkKind) -> bool {
+        let table: &[&str] = match link {
+            LinkKind::None => return false,
+            LinkKind::Ipv4 => &[IP, "route", "show", "table", "all"],
+            LinkKind::Ipv6Only => &[IP, "-6", "route", "show", "table", "all"],
+        };
+        in_android(table).is_ok_and(|out| table_has_default(&out, LINK))
     }
 
-    /// Sends one router solicitation on the link, so the node's advertisement names its resolver.
-    fn solicit_router(_network: &NetworkArguments) -> Result<(), String> {
+    /// An IPv6 setting of the link; empty where it cannot be read.
+    fn ipv6_setting(name: &str) -> String {
+        std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{LINK}/{name}"))
+            .unwrap_or_default()
+    }
+
+    /// Gives the network back what Android's setup took.
+    fn restore(network: Option<&NetworkArguments>) -> Result<(), String> {
+        let steps = network.map(crate::net::restoration).unwrap_or_default();
+        // Android's guest is no sentry guest, and these steps write no resolver file.
+        crate::net::run(&steps, crate::net::ResolverFile::default())
+            .map_err(|error| format!("cannot give the network back what Android took: {error}"))
+    }
+
+    /// Sends one router solicitation on the link. The socket takes the packet with its header: one
+    /// that makes the header picks its own source.
+    fn solicit_router() -> Result<(), String> {
         use rustix::net::{
-            AddressFamily, SendFlags, SocketAddrV6, SocketType, ipproto, sendto, socket, sockopt,
+            AddressFamily, SendFlags, SocketAddrV6, SocketType, ipproto, sendto, socket,
         };
 
         let index = agentrun_rtnl::NetlinkSocket::open()
             .and_then(|mut s| s.link_index(LINK))
             .map_err(|e| e.to_string())?;
-        let fd = socket(AddressFamily::INET6, SocketType::RAW, Some(ipproto::ICMPV6))
+        let fd = socket(AddressFamily::INET6, SocketType::RAW, Some(ipproto::RAW))
             .map_err(|e| e.to_string())?;
-        sockopt::set_ipv6_multicast_hops(&fd, 255).map_err(|e| e.to_string())?;
-        let all_routers = SocketAddrV6::new(
-            std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2),
-            0,
-            0,
-            index,
-        );
-        sendto(&fd, &ROUTER_SOLICITATION, SendFlags::empty(), &all_routers)
+        let to = SocketAddrV6::new(ALL_ROUTERS, 0, 0, index);
+        sendto(&fd, &router_solicitation(), SendFlags::empty(), &to)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }

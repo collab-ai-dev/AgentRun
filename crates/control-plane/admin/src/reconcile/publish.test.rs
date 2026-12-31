@@ -83,7 +83,7 @@ fn plan() -> TemplatePublishPlan {
                 tools: Some(TemplateTools {
                     release: "2026.11".to_owned(),
                     image: ToolsImage::default(),
-                    kernel: None,
+                    kernels: None,
                 }),
                 ..NodePublishStartup::default()
             }),

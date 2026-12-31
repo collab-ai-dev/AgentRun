@@ -1057,6 +1057,8 @@ fn a_vm_of_the_native_network_takes_the_guest_mac_and_the_fixed_guest_link() {
     let settings = settings(dir.path(), 0, 0, 0);
     let guest = settings.native_guest().unwrap();
     assert_eq!(guest.nic.mac.octets(), agentrun_net::GUEST_MAC);
+    // An agent that sets its network itself knows its NIC by it.
+    assert_eq!(agentrun_net::GUEST_MAC, agentrun_guest_wire::GUEST_MAC);
     assert_eq!(guest.nic.queue_pairs, 1);
     assert_eq!(guest.network.gateway_mac, agentrun_net::GATEWAY_MAC);
     assert_eq!(guest.network.mtu, settings.plan.mtu);

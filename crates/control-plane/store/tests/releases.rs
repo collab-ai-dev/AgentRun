@@ -25,7 +25,7 @@ fn image(architecture: &str, flavor: &str, change: Value) -> Value {
 
 fn kernel(architecture: &str, backend: &str, switcher: Option<u32>) -> Value {
     let mut kernel = json!({
-        "architecture": architecture, "backend": backend,
+        "architecture": architecture, "backend": backend, "virt": "hardware",
         "digest": digest(&format!("{architecture}-{backend}")), "size_bytes": 10,
         "release": "6.1"
     });

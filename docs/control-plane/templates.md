@@ -44,9 +44,9 @@ to or nested in another (`invalid_request`). The store checks them again: a vers
 6. Mint a root artifact ID for the owner, public when `published`.
 
 7. In the store's transaction: resolve the version's **tools pin** (the release the registration names, else the latest active
-release, its one image for the runtime's system, architecture and flavor, and, for a Linux guest of Firecracker or Cloud Hypervisor,
-its kernel for that backend and architecture: a release with no such kernel answers `409`, and so does a sentry start whose
-kernel's switcher revision is not the drive's sentry revision), register the content as the name's next
+release, its one image for the runtime's system, architecture and flavor (an Android guest takes Linux's), and, for a Linux guest of Firecracker or Cloud Hypervisor,
+its kernel for that backend and architecture for each kind of node: a release with no such kernel answers `409`, and so does a sentry start
+where no such kernel's switcher revision is the drive's sentry revision), register the content as the name's next
 version, or answer the version that already holds the same manifest, backend, origin, start, slots, audience and pin; refuse an
 audience the owner's sharing policy does not allow, and a manifest that names an object which only artifacts the owner may not read
 hold, unless the owner [showed its bytes](#an-object-another-tenant-holds). It binds the
@@ -219,7 +219,7 @@ and the guest's reads settle: the record has grown by
 no more than 1/64 in the last 2 s, read every 250 ms, and 30 s at most after those first calls. That order becomes the chain's recorded
 order ([artifacts/remote-reads.md](../artifacts/remote-reads.md)). A recording that fails costs the checkpoint its order and nothing
 else, except where the start names a `prime`: then it fails the build, because without the order each sandbox would read page by page what
-those calls touch. Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled. The
+those calls touch. Either end is counted, and so is a record that never settled (`agentrun_startup_builds_short_total`). Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled. The
 recorder restores over the checkpoint's own disks and records only its memory: **a startup checkpoint's writable disk carries no
 recorded order**, since the restored guest finds what it read of the overlay's writable disk, which holds next to nothing but the
 upper and work directories, in the captured page cache, and reads its files from the images
@@ -317,10 +317,10 @@ told it.
 ## Tools releases
 
 A **tools release** is a row of the control store: `staged` → `active` → `retired`, with one image per system, architecture and flavor (`plain`,
-`envd` for the SDK, `agent` for a guest that is not Linux), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend and architecture
+`envd` for the SDK, `agent` for Windows and macOS), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend, architecture and kind of node
 ([guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins)). Staging is idempotent only when both images and kernels are equal,
-refuses two images of one key and two kernels of one backend and architecture, and refuses a kernel whose switcher revision is not the sentry revision of each sentry drive
-of its architecture. The operator stages a release, activates it once the cell's nodes boot it, and
+refuses two images of one key and two kernels of one backend, architecture and kind of node, a kernel for PVM nodes that is not Firecracker's for x86_64, and a kernel for
+hardware nodes whose switcher revision is not the sentry revision of each sentry drive of its architecture. The operator stages a release, activates it once the cell's nodes boot it, and
 retires it once nothing runs it. A template version pins one image of a release for its life; every boot of the version takes it, and the
 collector's roots include every image and kernel of every release, retired ones too.
 
@@ -329,10 +329,15 @@ The pin follows from the root and the start, and a registration no release serve
 | Part of the pin | Taken from |
 |---|---|
 | Release | The one the registration names, staged or active; else the one last activated. A cell with no active release registers no template |
-| Image | The system and architecture of the root's runtime; `envd` where the start runs the SDK daemon, `plain` where it does not, `agent` for a guest that is not Linux. A root that names no runtime takes the release's only architecture |
-| Kernel | The release's kernel for the backend and the image's architecture, for a guest that boots one |
-| Guest sentry | A start under the sentry needs an image that holds one; a release's kernels are checked against its sentries when it is staged |
+| Image | The system and architecture of the root's runtime; `envd` where the start runs the SDK daemon, `plain` where it does not, `agent` for Windows and macOS. An Android guest runs the Linux agent and takes the `plain` drive of `linux`. A root that names no runtime takes the release's only architecture |
+| Kernels | For a Linux guest that boots one: the release's kernels for the backend and the image's architecture, one for each kind of node it serves. An Android version pins none: its guests boot their node's own `vmm.firecracker.kernel`, whose configuration the node checks at its start, and a node refuses such a version that names a kernel |
+| Guest sentry | A start under the sentry needs an image that holds one, and pins only the kernels with that sentry's switcher; a release's hardware kernels are checked against its sentries when it is staged, and no PVM kernel has a switcher |
 | A version of a running guest | The release that holds the drive the guest booted: its memory holds that drive's root. An older active release is found by the drive's digest |
+
+**A boot runs only on a node whose kind the version pins a kernel for** ([vmm/pvm.md](../vmm/pvm.md)): a node takes the kernel of its own kind, fetches no other, and refuses a
+pushed template with none for it (`kernel_not_pinned`). A tenant whose policy asks for a kind the version has no kernel for is refused with
+`unsupported_combination`, a version with a kernel of one kind is placed on nodes of that kind alone, and its coverage names no class of the other. A restore boots
+no kernel and is not held to the pin.
 
 A startup checkpoint of a guest that booted another drive than the version's is refused. Placement keeps a boot of a pinned version to nodes of its image's
 wire major; a node that does not boot the image's layout or qualify its SDK daemon refuses the start, and placement tries another node.

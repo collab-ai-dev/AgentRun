@@ -37,9 +37,6 @@ use snafu::ResultExt;
 use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result};
 use crate::record::same_shape;
 
-/// The default and the ceiling of a create's wait.
-pub(crate) const CREATE_WAIT: Duration = Duration::from_secs(60);
-
 /// The semantic digest of a request body: its canonical JSON.
 pub(crate) fn digest_of<T: serde::Serialize>(
     what: &'static str,

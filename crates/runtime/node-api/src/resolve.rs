@@ -26,11 +26,13 @@ use crate::error::NodeApiError;
 pub trait ArtifactResolver: Send + Sync + std::fmt::Debug {
     /// The checkpoint an authorized descriptor names, as the engine fetches it for the start
     /// of `sandbox`: its closure's files and the disks the publication stores as chains, read
-    /// before `deadline_unix_ms`.
+    /// before `deadline_unix_ms`. One whose memory `mode` restores is refused where the node does
+    /// not read it; a cold boot takes the disks alone, which every node reads.
     fn checkpoint(
         &self,
         descriptor: &internal::AuthorizedArtifactDescriptor,
         sandbox: SandboxId,
+        mode: internal::ResumeMode,
         deadline_unix_ms: u64,
     ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError>;
 
@@ -64,6 +66,7 @@ pub struct PublishedResolver {
     reader: Arc<PublishedReader>,
     agent_majors: Vec<u32>,
     cpu_template: Option<String>,
+    format: Option<internal::RestoreFormat>,
 }
 
 /// The memory base a descriptor names; it ranks nodes alone, so one that does not read is none.
@@ -107,18 +110,35 @@ impl PublishedResolver {
             reader,
             agent_majors: Vec::new(),
             cpu_template: None,
+            format: None,
         }
     }
 
     /// The same resolver checking a descriptor against the agent wires the node restores
-    /// (`major.minor` each) and its CPU template (none where empty).
-    pub fn with_node(mut self, agent_wires: &[String], cpu_template: &str) -> Self {
+    /// (`major.minor` each), its CPU template (none where empty) and its restore format.
+    pub fn with_node(
+        mut self,
+        agent_wires: &[String],
+        cpu_template: &str,
+        format: internal::RestoreFormat,
+    ) -> Self {
+        self.format = Some(format);
         self.agent_majors = agent_wires.iter().filter_map(|w| wire_major(w)).collect();
         self.cpu_template = (!cpu_template.is_empty()).then(|| cpu_template.to_owned());
         self
     }
 
-    fn check_local(&self, agent_wire: &str, cpu_template: &str) -> Result<(), NodeApiError> {
+    /// Refuses, before anything is read or admitted, a memory that this node does not restore, so
+    /// that placement takes another node.
+    fn check_memory(
+        &self,
+        agent_wire: &str,
+        cpu_template: &str,
+        saved: &internal::RestoreFormat,
+    ) -> Result<(), NodeApiError> {
+        if let Some(own) = &self.format {
+            crate::facts::inventory::check_format(own, saved)?;
+        }
         if !self.agent_majors.is_empty() {
             let major = wire_major(agent_wire).ok_or_else(|| {
                 NodeApiError::invalid(format!("the descriptor's agent wire {agent_wire:?}"))
@@ -151,10 +171,13 @@ impl PublishedResolver {
         &self,
         held: &internal::HeldArtifactDescriptor,
         sandbox: SandboxId,
+        mode: internal::ResumeMode,
         deadline_unix_ms: u64,
     ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError> {
-        self.check_local(&held.agent_wire, &held.cpu_template)
-            .map_err(boxed)?;
+        if mode == internal::ResumeMode::MemoryRestore {
+            self.check_memory(&held.agent_wire, &held.cpu_template, &held.restore_format)
+                .map_err(boxed)?;
+        }
         let artifact = agentrun_identity::ArtifactId::parse(&held.artifact_id)
             .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
         let manifest = ContentDigest::parse(&held.manifest_digest)
@@ -201,11 +224,12 @@ impl ArtifactResolver for PublishedResolver {
         &self,
         descriptor: &internal::AuthorizedArtifactDescriptor,
         sandbox: SandboxId,
+        mode: internal::ResumeMode,
         deadline_unix_ms: u64,
     ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError> {
         let Some(ready) = &descriptor.ready else {
             if let Some(held) = &descriptor.held {
-                return self.held(held, sandbox, deadline_unix_ms);
+                return self.held(held, sandbox, mode, deadline_unix_ms);
             }
             if descriptor.sealed.is_some() || descriptor.committed.is_some() {
                 return Err(boxed(NodeApiError::refused(
@@ -217,8 +241,14 @@ impl ArtifactResolver for PublishedResolver {
                 "the artifact descriptor names no artifact",
             )));
         };
-        self.check_local(&ready.agent_wire, &ready.cpu_template)
+        if mode == internal::ResumeMode::MemoryRestore {
+            self.check_memory(
+                &ready.agent_wire,
+                &ready.cpu_template,
+                &ready.restore_format,
+            )
             .map_err(boxed)?;
+        }
         let artifact = agentrun_identity::ArtifactId::parse(&ready.artifact_id)
             .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
         // The control plane authorized the read: the node evaluates no grant, and checks only
@@ -304,8 +334,12 @@ impl ArtifactResolver for PublishedResolver {
         sandbox: SandboxId,
         deadline_unix_ms: u64,
     ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError> {
-        self.check_local(&startup.agent_wire, &startup.cpu_template)
-            .map_err(boxed)?;
+        self.check_memory(
+            &startup.agent_wire,
+            &startup.cpu_template,
+            &startup.restore_format,
+        )
+        .map_err(boxed)?;
         let artifact = agentrun_identity::ArtifactId::parse(&startup.artifact_id)
             .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
         let manifest = ContentDigest::parse(&startup.manifest_digest)

@@ -43,7 +43,7 @@ use crate::manifest::{
 };
 use crate::restore::{self as staging, ConfigRewrite, MemoryRuns, RestoredNic, StagedMemory};
 use crate::rounds;
-use crate::spawn::{staged_pointer_socket, staged_vsock_socket};
+use crate::spawn::staged_vsock_socket;
 use crate::translate;
 use crate::vm::{ChVm, VmPhase};
 
@@ -533,9 +533,7 @@ impl Inner {
             let layout = description.layout();
             let rewrite = ConfigRewrite {
                 vsock_socket: staged_vsock_socket(&taken.run_dir),
-                framebuffer: self.framebuffer(&taken, &description),
-                pointer_socket: (description.spec().runtime.os == GuestOs::Macos)
-                    .then(|| staged_pointer_socket(&taken.run_dir)),
+                desktop: self.desktop_of(&taken, &description),
                 cpu_profile: self.cpu_profile(&description),
                 disks: layout
                     .drives()
@@ -676,6 +674,9 @@ impl Inner {
         let desktop = description.spec().runtime.os == GuestOs::Macos;
         if let Err(error) = self.take_sockets(&mut taken, desktop) {
             return Err(self.abandon(taken, "restore", error));
+        }
+        if desktop {
+            crate::desktop::redraw(&taken.run_dir);
         }
         let mut owner = prepared.owner;
         if private {

@@ -710,7 +710,8 @@ pub fn network_capability(
     }
 }
 
-/// The host's CPU as `/proc/cpuinfo` names it; `unknown` where it does not.
+/// The host's CPU as `/proc/cpuinfo` names it, `unknown` where it does not, and its kernel's line
+/// on Meltdown: a host whose KVM is PVM runs without the mitigation, and its operators see it.
 pub fn cpu_label() -> internal::NodeCpuLabel {
     let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let field = |names: &[&str]| {
@@ -726,7 +727,7 @@ pub fn cpu_label() -> internal::NodeCpuLabel {
         vendor: field(&["vendor_id", "CPU implementer"]),
         family: field(&["cpu family", "CPU architecture"]),
         model: field(&["model", "CPU part"]),
-        meltdown: None,
+        meltdown: agentrun_capability::meltdown_line(),
         current_template: String::new(),
         qualified_templates: Vec::new(),
     }

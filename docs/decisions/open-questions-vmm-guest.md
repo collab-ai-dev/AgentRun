@@ -421,10 +421,12 @@ it, as no interface name holds `:`), so a required proof never refuses a node fo
 ### How long a proof's answer is kept
 
 **Reading taken**: an answer that held is kept under `<system_dir>/proofs/`, keyed by the binary and, for a proof that boots a
-guest, the guest kernel and the tools drive (each by path, size and modification time), and by the host kernel's release and
-version. A later start takes the kept answer without running the proof. A failure is not kept: a passing failure (a loaded host,
+guest, the guest kernel and the tools drive (each by path, size and modification time), by the host kernel's release and
+version, and by the module that serves its KVM (`kvm_pvm`, `kvm_intel` or `kvm_amd`: one host kernel can hold them all). A later start takes the kept answer without running the proof. A failure is not kept: a passing failure (a loaded host,
 a VMM slow to listen) is proved again at the next start instead of keeping a feature off or the node refused. A host that fails
-for good pays its proofs' time at every start.
+for good pays its proofs' time at every start. One refusal is kept, that of a guest kernel: the guest took the request to plug
+or unplug a step of memory and not one block moved, as with a kernel that lacks the option. A step that moved in part, and a guest
+that plugged nothing on Cloud Hypervisor, which does not say whether the guest had booted, are proved again.
 
 ### The guest of the rounds proof
 

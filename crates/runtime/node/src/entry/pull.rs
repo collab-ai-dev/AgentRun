@@ -251,7 +251,7 @@ impl<D: Driver + 'static> Engine<D> {
         budget: std::time::Duration,
     ) -> Result<()> {
         self.core.check_alive()?;
-        let pins = crate::entry::registered::pinned_files(template)?;
+        let pins = crate::entry::registered::pinned_files(template, self.virt())?;
         self.hold_pins(&template.origin, &pins, budget)
     }
 
@@ -709,9 +709,10 @@ fn hold_files(
 
 /// Holds what a start of the registered template `root` names fetches, as its pull would: the
 /// root and each image decoded into the decoded store under `data_dir`, the pinned tools image
-/// and kernel in the tools pool, fetched through `remote` before `deadline_unix_ms`. A start of
-/// the template then fetches nothing; that start installs the template. A file held already is
-/// not fetched again.
+/// and the kernel of each kind of node in the tools pool, fetched through `remote` before
+/// `deadline_unix_ms`: the directory may be made on another host than the one it serves. A start
+/// of the template then fetches nothing; that start installs the template. A file held already
+/// is not fetched again.
 pub fn hold_registered_files(
     remote: &dyn crate::subsystems::RemoteStore,
     data_dir: &Path,
@@ -725,7 +726,7 @@ pub fn hold_registered_files(
         .tools
         .iter()
         .map(|tools| tools.file.clone())
-        .chain(template.kernel.iter().cloned())
+        .chain(template.kernels.iter().map(|(_, kernel)| kernel.clone()))
         .collect();
     hold_files(
         remote,

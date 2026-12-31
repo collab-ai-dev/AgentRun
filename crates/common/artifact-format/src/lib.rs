@@ -55,12 +55,12 @@ pub use names::{ChainObject, Extent, MAX_SHORT_TEXT, ObjectName, SizedObject};
 pub use node_class::{
     FAMILY_SEPARATOR, MAX_FAMILY_BYTES, MAX_REVISION, NodeClass, RestoreFormat, StateFamily, Virt,
 };
-pub use profile::{DESKTOP_FRAMEBUFFER_BYTES, LaunchProfile};
+pub use profile::{Bootstrap, DESKTOP_FRAMEBUFFER_BYTES, GuestOperation, GuestProfile};
 pub use recovery::RecoveryBinding;
 pub use roles::{
     Architecture, Boot, FilesystemProfile, Firmware, MAX_DIRECT_PATH_BYTES, MAX_DIRECT_SUBTREES,
-    MAX_OVERLAY_LAYERS, Os, Platform, RESERVED_DIRECT_PATHS, RootRole, Runtime, SectorGeometry,
-    VmShape, check_direct,
+    MAX_OVERLAY_LAYERS, Os, Platform, RESERVED_DIRECT_PATHS, RUNTIME_CAPABILITY_PREFIX, RootRole,
+    Runtime, SectorGeometry, VmShape, check_direct,
 };
 pub use root::{
     AgentVersion, ChainRef, ChainedFile, Closure, CopyEntry, DecodedRoot,

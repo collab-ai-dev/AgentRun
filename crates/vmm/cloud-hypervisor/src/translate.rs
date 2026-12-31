@@ -17,12 +17,12 @@ use agentrun_vmm_ir::{
 };
 
 use crate::api::model::{
-    BalloonConfig, ConsoleConfig, ConsoleMode, CoreScheduling, CpusConfig, DiskConfig,
-    DisplayConfig, FsConfig, HotplugMethod, ImageType, InputConfig, InputKind, MemoryConfig,
-    NetConfig, PayloadConfig, PmemConfig, RateLimiterConfig, RngConfig, TokenBucket, VmConfig,
-    VsockConfig,
+    BalloonConfig, ConsoleConfig, ConsoleMode, CoreScheduling, CpusConfig, DiskConfig, FsConfig,
+    HotplugMethod, ImageType, MemoryConfig, NetConfig, PayloadConfig, PmemConfig,
+    RateLimiterConfig, RngConfig, TokenBucket, VmConfig, VsockConfig,
 };
 use crate::config::QUEUE_SIZE;
+use crate::desktop::DesktopDevices;
 
 /// The guest's vsock CID.
 pub const GUEST_CID: u32 = 3;
@@ -30,10 +30,6 @@ pub const GUEST_CID: u32 = 3;
 pub const MAX_CMDLINE_BYTES: usize = 2048;
 /// The source of the entropy device.
 pub const RNG_SOURCE: &str = "/dev/urandom";
-/// The display's device ID.
-pub const DISPLAY_ID: &str = "display0";
-/// The pointer's device ID.
-pub const POINTER_ID: &str = "pointer0";
 
 const MIB: u64 = 1 << 20;
 
@@ -61,16 +57,8 @@ pub struct Translation<'a> {
     pub guest_flush: bool,
     /// The node turns free page reporting on (`machine.balloon_free_page_reporting`).
     pub free_page_reporting: bool,
-    /// A desktop guest's framebuffer file and size, and where its pointer socket is made.
+    /// A desktop guest's framebuffer file and size, and where its pointers' sockets are made.
     pub desktop: Option<DesktopDevices>,
-}
-
-/// A desktop guest's devices.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DesktopDevices {
-    pub framebuffer: PathBuf,
-    pub framebuffer_bytes: u64,
-    pub pointer_socket: PathBuf,
 }
 
 /// The NIC's device ID.
@@ -372,18 +360,7 @@ pub fn vm_config(description: &VmDescription, with: &Translation<'_>) -> Result<
             free_page_reporting: true,
         });
     let (display, input) = match (&with.desktop, os) {
-        (Some(desktop), GuestOs::Macos) => (
-            Some(DisplayConfig {
-                id: DISPLAY_ID.to_string(),
-                path: desktop.framebuffer.clone(),
-                size: desktop.framebuffer_bytes,
-            }),
-            vec![InputConfig {
-                id: POINTER_ID.to_string(),
-                kind: InputKind::Tablet,
-                socket: desktop.pointer_socket.clone(),
-            }],
-        ),
+        (Some(desktop), GuestOs::Macos) => (Some(desktop.display()), desktop.inputs()),
         (None, GuestOs::Macos) => {
             return Err(DriverError::unsupported(
                 "the create",

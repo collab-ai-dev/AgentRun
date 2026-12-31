@@ -107,7 +107,7 @@ mod portable {
     use super::{NetNamespace, TapQueue};
     use crate::error::{Result, UnsupportedSnafu};
     use crate::names::IfName;
-    use crate::plan::Sysctl;
+    use crate::plan::{Sysctl, TapSettings};
 
     impl NetNamespace {
         /// Opens a namespace by path: this system has no network namespaces.
@@ -129,7 +129,7 @@ mod portable {
 
     impl TapQueue {
         /// Makes a TAP: this system has no TUN driver.
-        pub fn create(_name: &IfName, _mtu: u32) -> Result<Self> {
+        pub fn create(_name: &IfName, _settings: TapSettings) -> Result<Self> {
             UnsupportedSnafu {
                 what: "TAP devices",
             }
@@ -209,10 +209,11 @@ mod linux {
     };
     use crate::hub::{GATEWAY_MAC, HubTables, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
     use crate::links::{
-        DeleteLink, FwmarkRule, LinkSetup, NewDummy, NewVeth, NoQueue, VethPeer, no_device,
+        DeleteLink, DeleteMulticastRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, NoQueue,
+        VethPeer, no_device, no_route,
     };
     use crate::names::{IfName, LOOPBACK, STEER, UPLINK_HUB};
-    use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY};
+    use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY, TapSettings};
     use crate::sweep::{Purge, Purged, Refusal, SweepPass};
     use crate::threads::HubThreads;
 
@@ -628,8 +629,9 @@ mod linux {
         /// Builds a slot's TAP, on a hub thread: asks over rtnetlink that no link has the name
         /// (a missing name resolved through the socket interface would start a module load),
         /// makes the TAP with the virtio header and keeps the descriptor that made it, gives it no
-        /// queue discipline, then sets its MTU, the gateway MAC and its up state in one request. It holds no address.
-        pub fn create(name: &IfName, mtu: u32) -> Result<Self> {
+        /// queue discipline, then sets its MTU, the gateway MAC and its up state in one request and
+        /// takes the multicast route from it where `settings` says so. It holds no address.
+        pub fn create(name: &IfName, settings: TapSettings) -> Result<Self> {
             let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
             match rtnl.link_index(name.as_str()) {
                 Err(error) if no_device(&error) => {}
@@ -649,10 +651,16 @@ mod linux {
             rtnl.execute(&LinkSetup {
                 index,
                 mac: Some(GATEWAY_MAC),
-                mtu: Some(mtu),
+                mtu: Some(settings.mtu),
                 up: true,
             })
             .context(RtnlSnafu)?;
+            if settings.without_multicast_route {
+                match rtnl.execute(&DeleteMulticastRoute { index }) {
+                    Err(error) if !no_route(&error) => return Err(error).context(RtnlSnafu),
+                    _ => {}
+                }
+            }
             Ok(TapQueue {
                 fd,
                 name: name.clone(),
@@ -668,7 +676,7 @@ mod linux {
             let name = IfName::new(SCRATCH_TAP)?;
             std::thread::spawn(move || -> Result<Self> {
                 unshare_network()?;
-                TapQueue::create(&name, mtu)
+                TapQueue::create(&name, TapSettings::alone(mtu))
             })
             .join()
             .map_err(|_| {

@@ -815,6 +815,7 @@ fn each_route_target_sends_its_request() {
                 index: 4,
                 gateway: "10.240.0.1".parse().unwrap(),
                 destination: None,
+                origin: agentrun_rtnl::RouteOrigin::Boot,
             },
             2
         )

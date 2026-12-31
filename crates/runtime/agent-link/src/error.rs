@@ -126,8 +126,17 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("the agent never answered within the boot budget"))]
+    #[snafu(display("the agent did not answer in time, and last: {last}"))]
     Inconclusive {
+        last: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the guest's service was not bound after {sends} requests: {last}"))]
+    NotBound {
+        sends: u32,
+        last: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -149,17 +158,18 @@ pub enum Error {
 
 impl Error {
     /// Whether the guest answered and its answer disqualifies it, as opposed to a guest that has
-    /// not answered yet, which a readiness wait keeps trying.
+    /// not answered yet, which a readiness wait keeps trying. A refusal that the guest marks
+    /// retryable says "not yet".
     pub fn disqualifies(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Error::Refused { refusal, .. } => !refusal.retryable,
             Error::Wire { .. }
-                | Error::Unexpected { .. }
-                | Error::WireMismatch { .. }
-                | Error::Refused { .. }
-                | Error::SeedNotTaken { .. }
-                | Error::NotAsSpecified { .. }
-        )
+            | Error::Unexpected { .. }
+            | Error::WireMismatch { .. }
+            | Error::SeedNotTaken { .. }
+            | Error::NotAsSpecified { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -177,6 +187,7 @@ impl ErrorExt for Error {
             }
             Error::SeedNotTaken { .. }
             | Error::Inconclusive { .. }
+            | Error::NotBound { .. }
             | Error::VmmRefused { .. }
             | Error::ConnectSocket { .. }
             | Error::ConnectVsock { .. }

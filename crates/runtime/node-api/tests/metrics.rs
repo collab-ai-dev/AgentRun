@@ -69,6 +69,8 @@ async fn a_scrape_states_the_rows_the_condemnations_and_the_refused_creates() {
     let mem_mib = i64::try_from(row.entry().record.size.mem_mib()).unwrap();
     assert_eq!(value(&text, &of("memory_bytes")), mem_mib << 20);
     assert_eq!(value(&text, &of("memory_peak_bytes")), 3 << 30);
+    assert_eq!(value(&text, &of("shadow_page_table_bytes")), 12 << 20);
+    assert_eq!(value(&text, &of("memory_limit_bytes")), 5 << 30);
     assert_eq!(value(&text, &of("io_read_bytes_total")), 4_096);
     assert_eq!(value(&text, &of("io_write_bytes_total")), 512);
     let series = |text: &str| text.matches("agentrun_sandbox_memory_bytes{").count();

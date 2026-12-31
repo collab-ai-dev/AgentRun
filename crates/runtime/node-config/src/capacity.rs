@@ -172,6 +172,12 @@ pub struct OverheadSettings {
     pub memory_remote_mib: u64,
     /// CPU millicores beside the guest's vCPUs.
     pub cpu_millicores: u64,
+    /// MiB for each GiB of guest memory that a VMM's limit leaves on a PVM host for the shadow
+    /// page tables of its guest: a page and its translations for each, of which KVM keeps a
+    /// fiftieth of the guest's pages.
+    pub pvm_shadow_limit_per_guest_gib_mib: u64,
+    /// MiB for each GiB of guest memory that a sandbox is charged on a PVM host for them.
+    pub pvm_shadow_charge_per_guest_gib_mib: u64,
 }
 
 impl Default for OverheadSettings {
@@ -182,6 +188,8 @@ impl Default for OverheadSettings {
             memory_per_vcpu_mib: 4,
             memory_remote_mib: 15,
             cpu_millicores: 0,
+            pvm_shadow_limit_per_guest_gib_mib: 41,
+            pvm_shadow_charge_per_guest_gib_mib: 21,
         }
     }
 }

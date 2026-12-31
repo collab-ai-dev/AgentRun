@@ -30,6 +30,7 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn rollback(&self, sandbox: SandboxId, request: RollbackRequest) -> Result<SandboxView> {
         let core = &self.core;
         core.check_alive()?;
+        core.admit_operation(agentrun_artifact_format::GuestOperation::Rollback)?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
         let mutation = request.mutation;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {

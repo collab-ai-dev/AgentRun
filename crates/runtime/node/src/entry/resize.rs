@@ -28,6 +28,7 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn resize(&self, sandbox: SandboxId, request: ResizeRequest) -> Result<ResizeOutcome> {
         let core = &self.core;
         core.check_alive()?;
+        core.admit_operation(agentrun_artifact_format::GuestOperation::Resize)?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
         let mutation = request.mutation;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {

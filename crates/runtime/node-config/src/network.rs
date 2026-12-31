@@ -829,6 +829,19 @@ pub struct ProcessPoolSettings {
     pub resizable_percent: u32,
 }
 
+impl ProcessPoolSettings {
+    /// The stock of a node that holds at most `guests`: a VMM or a leaf beyond them serves none.
+    pub fn at_most(self, guests: u32) -> Self {
+        let guests = guests.max(1);
+        ProcessPoolSettings {
+            low_watermark: self.low_watermark.min(guests),
+            high_watermark: self.high_watermark.min(guests),
+            ready_leaves: self.ready_leaves.min(guests),
+            resizable_percent: self.resizable_percent,
+        }
+    }
+}
+
 impl Default for ProcessPoolSettings {
     fn default() -> Self {
         ProcessPoolSettings {

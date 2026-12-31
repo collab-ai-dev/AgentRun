@@ -279,16 +279,17 @@ fn a_held_template_names_the_files_its_starts_open_and_the_startups_still_to_fil
         digest: "sha256:tools".to_owned(),
         ..Default::default()
     });
-    pushed.kernel = Some(internal::ToolsKernel {
-        digest: "sha256:kernel".to_owned(),
+    let kernel = |digest: &str| internal::ToolsKernel {
+        digest: digest.to_owned(),
         ..Default::default()
-    });
+    };
+    pushed.kernels = Some(vec![kernel("sha256:kernel"), kernel("sha256:pvm")]);
     pushed.startups = vec![internal::RegisteredStartupRef {
         artifact_id: "b1".to_owned(),
         ..Default::default()
     }];
     let (tools, startups) = super::opened_by_starts(&pushed);
-    assert_eq!(tools, ["sha256:tools", "sha256:kernel"]);
+    assert_eq!(tools, ["sha256:tools", "sha256:kernel", "sha256:pvm"]);
     assert_eq!(startups, ["b1"]);
     // An item with neither says nothing of them.
     let bare = serde_json::to_value(WarmUpItem::of("template", "a1".to_owned())).unwrap();
