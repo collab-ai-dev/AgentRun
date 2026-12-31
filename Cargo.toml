@@ -97,6 +97,7 @@ agentrun-bench-guest = { path = "crates/tools/bench-guest" }
 agentrun-rtnl = { path = "crates/common/rtnl" }
 agentrun-agent-state = { path = "crates/guest/agent-state" }
 agentrun-agent-core = { path = "crates/guest/agent-core" }
+agentrun-wire-scenarios = { path = "crates/guest/wire-scenarios" }
 agentrun-linux-agent = { path = "crates/guest/linux-agent" }
 agentrun-sentry-memory = { path = "crates/sentry/sentry-memory" }
 agentrun-aspace-sys = { path = "crates/sentry/aspace-sys" }

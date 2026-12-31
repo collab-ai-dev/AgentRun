@@ -566,3 +566,38 @@ fn the_build_names_the_agent() {
     assert!(uptime_us(Instant::now()) < u64::MAX);
     assert_eq!(token().len(), 32);
 }
+
+/// The list of wire scenarios that every guest agent keeps, over this platform's processes and
+/// files.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_keeps_the_wire_scenarios() {
+    use agentrun_wire_scenarios::{Commands, Retention, Stream, System, run};
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::new(Arc::new(guest(dir.path())), AgentBounds::DEFAULT);
+    let system = System {
+        commands: Commands::Unix,
+        directory: dir.path().to_str().unwrap().to_string(),
+    };
+    let retention = Retention {
+        executions: AgentBounds::DEFAULT.exited_kept,
+        uploads: AgentBounds::DEFAULT.completed_uploads,
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let kept = tokio::task::spawn_blocking(move || {
+        let mut open = || {
+            let (host, guest) = std::os::unix::net::UnixStream::pair()?;
+            host.set_read_timeout(Some(Duration::from_secs(20)))?;
+            guest.set_nonblocking(true)?;
+            let slot = agent.admit_connection().unwrap();
+            let agent = agent.clone();
+            runtime.spawn(async move {
+                let guest = tokio::net::UnixStream::from_std(guest).unwrap();
+                agent.serve(guest, slot, 1).await;
+            });
+            Ok(Box::new(host) as Box<dyn Stream>)
+        };
+        run(&mut open, &system, retention)
+    });
+    kept.await.unwrap().unwrap();
+}

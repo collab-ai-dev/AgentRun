@@ -1,0 +1,25 @@
+[package]
+name = "agentrun-wire-scenarios"
+description = "The wire scenarios: one list of frame exchanges that every guest agent answers alike, for the agents' own tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A dependency of tests alone: no agent and no program links it.
+# - guest-wire: the frames and the operation models;
+# - bytes, serde_json: a frame's bytes and a request's JSON;
+# - sha2: the digest an upload answers with;
+# - error, snafu: the error stack.
+[dependencies]
+agentrun-error.workspace = true
+agentrun-guest-wire.workspace = true
+bytes.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+
+[lints]
+workspace = true

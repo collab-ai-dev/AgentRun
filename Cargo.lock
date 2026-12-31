@@ -1065,6 +1065,7 @@ dependencies = [
  "agentrun-rtnl",
  "agentrun-sentry-control",
  "agentrun-sentry-memory",
+ "agentrun-wire-scenarios",
  "bytes",
  "libc",
  "parking_lot",
@@ -1086,6 +1087,7 @@ dependencies = [
  "agentrun-allocator",
  "agentrun-error",
  "agentrun-guest-wire",
+ "agentrun-wire-scenarios",
  "bytes",
  "libc",
  "parking_lot",
@@ -1958,12 +1960,14 @@ dependencies = [
  "agentrun-desktop-protocol",
  "agentrun-error",
  "agentrun-guest-wire",
+ "agentrun-wire-scenarios",
  "base64 0.22.1",
  "bytes",
  "parking_lot",
  "serde_json",
  "sha2 0.10.9",
  "snafu",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
@@ -1979,6 +1983,19 @@ dependencies = [
  "sha2 0.10.9",
  "snafu",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "agentrun-wire-scenarios"
+version = "0.1.0"
+dependencies = [
+ "agentrun-error",
+ "agentrun-guest-wire",
+ "bytes",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "snafu",
 ]
 
 [[package]]

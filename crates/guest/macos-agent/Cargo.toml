@@ -38,6 +38,7 @@ snafu.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+agentrun-wire-scenarios.workspace = true
 bytes.workspace = true
 tempfile.workspace = true
 

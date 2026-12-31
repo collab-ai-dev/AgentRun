@@ -168,8 +168,19 @@ never. What the agent does then is [guest/linux-agent.md](../guest/linux-agent.m
 An agent service (Windows, macOS) is first bound on the management port with `ServiceBootstrap` (the VM instance,
 the sandbox, the native network, the node's wall clock taken again at each send); until it holds a binding, the agent
 answers every other connection's handshake with an error in place of `Ready`. A repeat of the binding answers the
-same; another binding is a conflict. A restored service is bound to its new run with `ServiceResume`, which mixes the
-node's randomness into the kernel's generator, sets the clock and applies the destination's network where it changed.
+same; another binding is a conflict. A new control process adopts such a guest with `adopt` set and no network: only a
+service that holds this very binding answers, and one that started again since says so and its run is lost. A restored
+service is bound to its new run with `ServiceResume`, before anything else is asked of it, because until then it is the run
+of its capture and a fork is its parent. The call names the restore and carries 32 random bytes, drawn once for each restore
+and never logged; the agent mixes them into the kernel's generator where the guest has no VM generation device, sets the
+clock and applies the destination's network where it changed. **A service takes no restore seed**: a hello that carries one is
+refused (`unsupported`), and its `Ready` names the restore of its binding, which the node compares with its own.
+
+**A refusal marked retryable is no answer yet**, on either port: the service has no binding, its network card is not there,
+its restore is not seen. The node sends the request again on the same connection, after 1 ms and then twice as long each time
+up to 100 ms, with its clock read again. A bootstrap without an answer for 15 s is sent on a new connection; a resume is
+waited for as long as its start has, since a copy first takes the desktop access away that it was copied with. Any other
+refusal, or an answer for another binding, ends the start.
 
 ## Requests
 
@@ -213,7 +224,8 @@ answer a quiesce from before its snapshot. An upload's key names the upload itse
 4. An outcome that cannot be known stays `indeterminate` for the life of the sandbox, under a bounded reservation
 taken before the request starts.
 
-5. A remembered start is answered by attaching the retrying connection from the first byte.
+5. A remembered start is answered by attaching the retrying connection from the first byte. Its key outlives the record of its
+process: a retry after the process was forgotten hears the same answer alone, and never starts the command again.
 
 ## Versions
 
@@ -263,4 +275,5 @@ a take's with one (wire 1.7); and refusals: an unknown op, an idempotency key of
 field, an idle reclaim with no growth, a look at the free lists past an hour, an unknown field, a zero length and a length over 1 MiB. Exchanges (the handshake of each minor, an idempotent replay, a conflicting replay, a frame before
 `Hello`) are agent conformance tests, not vectors.
 The wire scenario list (idempotency and bounded retention, replay by offset, input taken once by offset, transfer
-credit and atomic commit) runs against every agent: Linux, Windows and macOS.
+credit and atomic commit) is one crate, `agentrun-wire-scenarios`. The tests of the Linux, Windows and macOS agents run it over real
+processes and files of the build host, each past its own agent's bounds; it does not yet run inside a guest.

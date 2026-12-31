@@ -69,7 +69,7 @@ only the Linux profile resolves.
 ## Agents
 
 All agents speak one wire ([contracts/guest-wire.md](../contracts/guest-wire.md)); a list of wire scenarios (idempotency and its
-bounded retention, replay by offset, input taken once, transfer credit and atomic commit) runs against each. The Linux and macOS
+bounded retention, replay by offset, input taken once, transfer credit and atomic commit) runs in the tests of each. The Linux and macOS
 agents share one agent core and one state crate; the Windows agent keeps a server of its own. **Every dependency added to an agent
 or its shared crates runs in every tenant VM and needs a justification**; language runtimes and interpreters belong in template
 images.

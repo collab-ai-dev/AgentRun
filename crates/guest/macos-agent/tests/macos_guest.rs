@@ -400,3 +400,39 @@ async fn the_agent_port_opens_once_the_management_port_binds_the_service() {
     late.execute(&["echo", "bound"]).await.unwrap();
     assert_eq!(late.until_exit().await.0, b"bound\n");
 }
+
+/// The list of wire scenarios that every guest agent keeps, over this platform's processes and
+/// files.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_keeps_the_wire_scenarios() {
+    use agentrun_wire_scenarios::{Commands, Retention, Stream, System, run};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = core();
+    let agent = guest_agent(&core);
+    let system = System {
+        commands: Commands::Unix,
+        directory: dir.path().to_str().unwrap().to_string(),
+    };
+    let retention = Retention {
+        executions: AgentBounds::DEFAULT.exited_kept,
+        uploads: AgentBounds::DEFAULT.completed_uploads,
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let kept = tokio::task::spawn_blocking(move || {
+        let mut open = || {
+            let (host, guest) = std::os::unix::net::UnixStream::pair()?;
+            host.set_read_timeout(Some(Duration::from_secs(20)))?;
+            guest.set_nonblocking(true)?;
+            let slot = agent.admit_connection().unwrap();
+            let agent = agent.clone();
+            runtime.spawn(async move {
+                let guest = tokio::net::UnixStream::from_std(guest).unwrap();
+                agent.serve(guest, slot, 0).await;
+            });
+            Ok(Box::new(host) as Box<dyn Stream>)
+        };
+        run(&mut open, &system, retention)
+    });
+    kept.await.unwrap().unwrap();
+}
