@@ -39,6 +39,7 @@ use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCK
 use agentrun_vmm_driver::pool::{
     BuildOutcome, HotPace, POOL_MARKER_FILE, PoolMarker, ProcessPool, Take,
 };
+use agentrun_vmm_driver::pool_metrics::{METRICS as POOL_METRICS, SpawnStep};
 use agentrun_vmm_driver::spawn::{SpawnDiagnostics, spawn_wait_error, wait_for_api_socket};
 use agentrun_vmm_driver::stock::{Stock, StockKeeper, StockUnit};
 use agentrun_vmm_driver::unfinished::{Unfinished, remove_own_dir};
@@ -46,9 +47,10 @@ use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
     BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
-    ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round, RoundRequest,
-    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
+    DriverError, Ended, ExitStatus, ExitWatch, GivenBack, HandleBack, MemoryForm,
+    MemoryImageLayout, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result,
+    Round, RoundRequest, ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps,
+    UsageRead, VmShape,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, MemoryState,
@@ -97,6 +99,8 @@ pub(crate) struct Taken {
     pub(crate) own_dirs: Vec<PathBuf>,
     /// A copy of the VMM's KVM VM descriptor, taken at a stock's build.
     pub(crate) kvm_vm: Option<OwnedFd>,
+    /// How long its spawn waited for its API socket to listen.
+    pub(crate) awaited: Duration,
 }
 
 impl StockUnit for Taken {
@@ -421,6 +425,7 @@ impl Inner {
                 format!("the VMM could not be spawned: {error}"),
             )
         })?;
+        let listens_from = Instant::now();
         let exit = spawned.process.exit();
         unfinished.runs({
             let (process, exit) = (Arc::clone(&spawned.process), exit.clone());
@@ -445,6 +450,8 @@ impl Inner {
             );
             return Err(spawn_wait_error(error, &diagnostics));
         }
+        let awaited = listens_from.elapsed();
+        POOL_METRICS.spawn_step(SpawnStep::Socket, awaited);
         unfinished.finish();
         Ok(Taken {
             backend_id,
@@ -455,6 +462,7 @@ impl Inner {
             oom_score_adj: SPAWNED_OOM_SCORE_ADJ,
             own_dirs,
             kvm_vm: None,
+            awaited,
         })
     }
 
@@ -479,8 +487,9 @@ impl Inner {
         Ok(Some(backend_id))
     }
 
-    /// Ends a VMM a start took and started no VM in: its directories go.
-    pub(crate) fn give_back_process(&self, backend_id: BackendId) {
+    /// Ends a VMM a start took and started no VM in: its directories go. It was given no TAP
+    /// queue yet.
+    pub(crate) fn give_back_process(&self, backend_id: BackendId) -> GivenBack {
         let taken = {
             let mut taken = self.taken.lock();
             taken
@@ -488,9 +497,11 @@ impl Inner {
                 .position(|unit| unit.backend_id == backend_id)
                 .map(|at| taken.swap_remove(at))
         };
-        if let Some(unit) = taken {
-            self.end_units(vec![unit]);
-        }
+        let Some(unit) = taken else {
+            return GivenBack::Claimed;
+        };
+        self.end_units(vec![unit]);
+        GivenBack::Ended
     }
 
     /// Takes the VMM for a VM's start: the one the start took before it laid its disks out
@@ -757,6 +768,7 @@ impl Inner {
             oom_score_adj: SPAWNED_OOM_SCORE_ADJ,
             own_dirs: Vec::new(),
             kvm_vm: vm.kvm_vm.into_inner(),
+            awaited: Duration::ZERO,
         }
     }
 
@@ -1391,6 +1403,7 @@ impl Inner {
             oom_score_adj: SPAWNED_OOM_SCORE_ADJ,
             own_dirs: Vec::new(),
             kvm_vm: None,
+            awaited: Duration::ZERO,
         };
         let vm = Self::handle(taken, found.manifest.clone(), phase, false);
         vm.record.lock().rounds = crate::rounds::MemoryRounds::of_journal(sets);
@@ -1411,7 +1424,7 @@ impl Inner {
         }
         let leaf = self.leaf(backend_id);
         end_nameless(&leaf, self.run_dir(backend_id).path(), KILLED_LEAF_EMPTY)?;
-        self.keeper.retire(leaf, true);
+        self.keeper.retire(leaf, false);
         let own: Vec<PathBuf> = self
             .config
             .ruleset
@@ -1573,10 +1586,10 @@ impl StockKeeper<Taken> for Inner {
         match self.build_unit() {
             Ok(slot) => {
                 self.failures.success();
-                BuildOutcome::Built {
-                    slot,
-                    took: started.elapsed(),
-                }
+                // The wait for the socket grows with the load of the CPUs and says nothing of the
+                // kernel's locks, which the pace is for.
+                let took = started.elapsed().saturating_sub(slot.awaited);
+                BuildOutcome::Built { slot, took }
             }
             Err(error) => {
                 self.failures.failure(&error);
@@ -2216,9 +2229,9 @@ impl Driver for CloudHypervisorDriver {
         self.inner.take_process(shape)
     }
 
-    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) -> GivenBack {
         let _ = op;
-        self.inner.give_back_process(backend_id);
+        self.inner.give_back_process(backend_id)
     }
 }
 

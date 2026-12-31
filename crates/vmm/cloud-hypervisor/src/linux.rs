@@ -17,6 +17,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use agentrun_vmm_driver::discovery::{HostView, ProcFs, parse_start_ticks};
 use agentrun_vmm_driver::exits::{ExitWatcher, WatchedProcess};
@@ -26,6 +27,7 @@ use agentrun_vmm_driver::jail::descriptors::{DescriptorPlan, SHARED_DEVNULL_FD};
 use agentrun_vmm_driver::jail::run_dir::VMM_SUBDIR;
 use agentrun_vmm_driver::jail::spawn::{self as shared, SpawnBlock, SpawnPlan};
 use agentrun_vmm_driver::jail::usage::{read_usage, stat_value};
+use agentrun_vmm_driver::pool_metrics::{METRICS as POOL_METRICS, SpawnStep};
 use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 use agentrun_vmm_driver::{ExitWatch, VmUsage};
 use rustix::process::{Pid, PidfdFlags};
@@ -79,16 +81,20 @@ impl LinuxHost {
         request: &SpawnRequest<'_>,
         plan: &SpawnPlan,
     ) -> io::Result<Spawned> {
+        let leaf_from = Instant::now();
         if !request.ready {
             request.leaf.make(request.resizable)?;
         } else if request.resizable {
             request.leaf.make_vcpus()?;
         }
+        POOL_METRICS.spawn_step(SpawnStep::Leaf, leaf_from.elapsed());
         for dir in request.make_dirs {
             fs::create_dir_all(dir)?;
         }
         let leaf = Arc::new(LinuxLeaf::open(request.leaf, request.resizable));
+        let cloned_from = Instant::now();
         let spawned = shared::execute(plan)?;
+        POOL_METRICS.spawn_step(SpawnStep::Clone, cloned_from.elapsed());
         // Read first: the watcher reaps a child that ended, and its files in `/proc` go with it.
         // A failure is told only once the watcher has the child, whose end it then sees.
         let ticks = start_ticks_of(spawned.pid);

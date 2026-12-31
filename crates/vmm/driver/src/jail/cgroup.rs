@@ -54,7 +54,7 @@ pub const VMM_PIDS_MAX: u32 = 1024;
 pub const REMOVAL_RETRY: Duration = Duration::from_millis(200);
 /// How many times a removal is tried.
 pub const REMOVAL_ATTEMPTS: u32 = 50;
-/// How long a killed leaf has to empty.
+/// How long a killed leaf has to empty where nobody saw its VMM's exit.
 pub const KILLED_LEAF_EMPTY: Duration = Duration::from_secs(5);
 /// The default `pool.process.ready_leaves`.
 pub const DEFAULT_READY_LEAVES: usize = 1024;
@@ -81,6 +81,16 @@ impl CgroupTree {
     pub fn new(mount: &Path, node_id: &str, system_dir: &Path) -> Self {
         CgroupTree {
             root: mount.join(node_group_name(node_id, system_dir)),
+        }
+    }
+
+    /// The tree of a proof: a group of this process and this proof alone.
+    #[cfg(target_os = "linux")]
+    fn of_a_proof(mount: &Path) -> Self {
+        static PROOFS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nth = PROOFS.fetch_add(1, Ordering::Relaxed);
+        CgroupTree {
+            root: mount.join(format!("agentrun-proof-{}-{nth}", std::process::id())),
         }
     }
 
@@ -415,9 +425,10 @@ impl<R, L: Clone + PartialEq> LeafPool<R, L> {
         self.ready.len()
     }
 
-    /// Retires a leaf whose VM ended; a killed leaf has 5 s to empty before the first removal.
-    pub fn retire(&mut self, leaf: L, now: Instant, killed: bool) {
-        let next_try = if killed { now + KILLED_LEAF_EMPTY } else { now };
+    /// Retires a leaf whose VM ended. One whose VMM was seen to exit is empty and goes at the next
+    /// pass; where the exit was `unseen` it has [`KILLED_LEAF_EMPTY`] before the first removal.
+    pub fn retire(&mut self, leaf: L, now: Instant, unseen: bool) {
+        let next_try = if unseen { now + KILLED_LEAF_EMPTY } else { now };
         self.retired.push_back(Retired {
             leaf,
             attempts: 0,
@@ -648,11 +659,11 @@ impl<L: Clone + Eq + Hash + Send + std::fmt::Debug + 'static> LeafKeeper<L> {
         self.kept.lock().shares.ended(leaf);
     }
 
-    /// Retires a leaf whose VM ended; a killed leaf has 5 s to empty before the first removal.
-    pub fn retire(&self, leaf: L, killed: bool) {
+    /// Retires a leaf whose VM ended, as [`LeafPool::retire`] does.
+    pub fn retire(&self, leaf: L, unseen: bool) {
         let mut kept = self.kept.lock();
         kept.shares.ended(&leaf);
-        kept.pool.retire(leaf, Instant::now(), killed);
+        kept.pool.retire(leaf, Instant::now(), unseen);
         publish(&kept.pool);
         drop(kept);
         self.wake.notify_one();
@@ -884,6 +895,25 @@ mod files {
             write(&self.root().join("cgroup.subtree_control"), DELEGATED)?;
             make_dir(&self.vms())?;
             write(&self.vms().join("cgroup.subtree_control"), DELEGATED)
+        }
+
+        /// Proves, in a tree of its own that goes with it, that this host makes a node's tree
+        /// under `mount`, and then a process in a leaf of it.
+        #[cfg(target_os = "linux")]
+        pub fn prove(mount: &std::path::Path) -> (io::Result<()>, io::Result<()>) {
+            let tree = CgroupTree::of_a_proof(mount);
+            let leaf = tree.vms().join("proof");
+            let made = tree.make();
+            let born = match &made {
+                Ok(()) => {
+                    fs::create_dir(&leaf).and_then(|()| crate::jail::spawn::prove_leaf(&leaf))
+                }
+                Err(_) => Err(io::Error::other("the cgroup tree was not made")),
+            };
+            for group in [leaf, tree.vms(), tree.root().to_path_buf()] {
+                let _ = fs::remove_dir(group);
+            }
+            (made, born)
         }
 
         /// Enables one more controller (`io`, `pids`) down to the leaves of a tree that was

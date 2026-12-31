@@ -148,7 +148,7 @@ on a 240-CPU host; the kernel makes about 1,000 leaves a second.
 retired leaf, then makes at most one leaf, so the starts behind an answered guest get its CPU first and a burst of
 teardowns never holds back the leaves a create
 waits for. It sleeps until its next work falls due; an answered guest, a best-effort claim, a take and a
-retirement wake it at once. Each write runs outside the lock a create takes, and one that panics is a failed one. A removal retries every 200 ms, up to 50 times; a killed leaf has 5 s to empty. Writing
+retirement wake it at once. Each write runs outside the lock a create takes, and one that panics is a failed one. A removal retries every 200 ms, up to 50 times; a leaf whose VMM was killed and not seen to exit has 5 s to empty first. Writing
 `cpu.weight` costs 43 to 45 us at the median and up to 171 us at p99 on 240 CPUs, which is why it is
 written off the create's path; making a leaf 428 to 446 us at the median (M-51). The pool thread gives every
 leaf it makes `cpu.weight` 1000; a leaf a create makes for itself gets it from the pool thread a moment

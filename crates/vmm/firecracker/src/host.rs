@@ -32,6 +32,7 @@ use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR};
 use agentrun_vmm_driver::jail::usage::{read_shadow_pages, read_usage, stat_value};
 use agentrun_vmm_driver::pool::{BuildOutcome, HotPace, PoolConfig, PoolMarker, ProcessPool, Take};
+use agentrun_vmm_driver::pool_metrics::{METRICS as POOL_METRICS, SpawnStep};
 use agentrun_vmm_driver::spawn::{SpawnDiagnostics, spawn_wait_error, wait_for_api_socket};
 use agentrun_vmm_driver::stock::{Stock, StockKeeper, StockUnit};
 use agentrun_vmm_driver::unfinished::{UNFINISHED_EXIT, Unfinished, remove_own_dir};
@@ -340,6 +341,7 @@ impl NodeHost {
             .map_err(|error| not_applied("make the VMM's own directories", error))?;
         // A ready leaf is plain: a resizable VM's adds its threaded `vcpus` child before the
         // VMM is in it.
+        let leaf_from = Instant::now();
         let made = if ready_leaf {
             if shape.resizable {
                 make_vcpus(&leaf)
@@ -350,6 +352,7 @@ impl NodeHost {
             make_leaf(&leaf, shape.resizable)
         };
         made.map_err(|error| not_applied("make the cgroup leaf", error))?;
+        POOL_METRICS.spawn_step(SpawnStep::Leaf, leaf_from.elapsed());
         let opened = (|| -> io::Result<(File, Option<File>)> {
             let memory_max = OpenOptions::new().write(true).open(leaf.memory_max())?;
             let vcpus = if shape.resizable {
@@ -399,7 +402,9 @@ impl NodeHost {
                 given_back_huge_pages: self.config.given_back_huge_pages,
             }
             .plan()?;
+            let cloned_from = Instant::now();
             let spawned = execute(&plan).map_err(|error| not_applied("spawn", error))?;
+            POOL_METRICS.spawn_step(SpawnStep::Clone, cloned_from.elapsed());
             drop(given);
             Ok::<_, DriverError>(spawned)
         })();
@@ -433,6 +438,8 @@ impl NodeHost {
             );
             return Err(spawn_wait_error(error, &diagnostics));
         }
+        let awaited = started.elapsed();
+        POOL_METRICS.spawn_step(SpawnStep::Socket, awaited);
         let account = if self.config.change_owners {
             Some(self.config.account.account(pid)?)
         } else {
@@ -449,6 +456,7 @@ impl NodeHost {
             pooled: false,
             oom_score_adj: SPAWNED_OOM_SCORE_ADJ,
             own_dirs,
+            awaited,
             slot: None,
         })
     }
@@ -565,10 +573,10 @@ impl StockKeeper<Launched> for NodeHost {
         match self.build_stocked(shape, taken) {
             Ok(slot) => {
                 self.failures.success();
-                BuildOutcome::Built {
-                    slot,
-                    took: started.elapsed(),
-                }
+                // The wait for the socket grows with the load of the CPUs and says nothing of the
+                // kernel's locks, which the pace is for.
+                let took = started.elapsed().saturating_sub(slot.awaited);
+                BuildOutcome::Built { slot, took }
             }
             Err(error) => {
                 self.failures.failure(&error);
@@ -784,7 +792,7 @@ impl VmmHost for NodeHost {
         let leaf = self.config.cgroups.leaf(backend_id);
         let run_dir = RunDir::new(&self.config.system_dir, backend_id);
         end_nameless(&leaf, run_dir.path(), KILLED_LEAF_EMPTY)?;
-        self.retire(leaf, true);
+        self.retire(leaf, false);
         for dir in own_delta_dirs(&self.config.delta_roots, backend_id) {
             remove_own_dir(&dir);
         }
@@ -856,8 +864,8 @@ impl VmmHost for NodeHost {
         .map(|_| ())
     }
 
-    fn retire(&self, leaf: CgroupLeaf, killed: bool) {
-        self.leaves.retire(leaf, killed);
+    fn retire(&self, leaf: CgroupLeaf, unseen: bool) {
+        self.leaves.retire(leaf, unseen);
     }
 
     fn reclaim(&self, leftovers: &[PoolLeftover]) -> Result<usize, DriverError> {

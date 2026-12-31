@@ -438,7 +438,19 @@ fn a_pool_that_shares_only_cpus_builds_with_the_cpus_hot_work_leaves() {
     for _ in 0..6 {
         pool.begin_hot_work();
     }
-    assert_eq!(pool.parallel_builds(start), 1);
+    // No burst takes the refill below two builds, and nor does a slow build.
+    assert_eq!(pool.parallel_builds(start), 2);
+    for took in [10, 200, 200] {
+        let reservation = pool.plan_build(start).unwrap();
+        let took = Duration::from_millis(took);
+        pool.settle(reservation, BuildOutcome::Built { slot: 0, took }, start);
+    }
+    assert_eq!(pool.parallel_builds(start), 2);
+    for _ in 0..14 {
+        let reservation = pool.plan_build(start).unwrap();
+        let took = Duration::from_millis(10);
+        pool.settle(reservation, BuildOutcome::Built { slot: 0, took }, start);
+    }
     for _ in 0..9 {
         pool.end_hot_work(start);
     }
@@ -460,7 +472,8 @@ fn an_all_but_empty_partition_refills_at_full_width_beside_hot_work() {
         refill_concurrency: 8,
         ..PoolConfig::default()
     };
-    for pace in [HotPace::OneBuild, HotPace::FreeCpus(4)] {
+    // Beside more starts than CPUs, a pool that shares only the CPUs keeps two builds.
+    for (pace, beside) in [(HotPace::OneBuild, 1), (HotPace::FreeCpus(4), 2)] {
         let mut pool: ProcessPool<u32> =
             ProcessPool::new(config, &[ISOLATED, JAILED], now).unwrap();
         pool.pace_hot_work(pace);
@@ -486,10 +499,11 @@ fn an_all_but_empty_partition_refills_at_full_width_beside_hot_work() {
         }
         assert_eq!(pool.ready(ISOLATED), 4);
         // The other one backs off, and what is no longer urgent keeps the pace beside the starts.
-        assert_eq!(pool.plan_builds(now).len(), 1, "{pace:?}");
+        assert_eq!(pool.plan_builds(now).len(), beside, "{pace:?}");
         assert!(!pool.wants_build(now));
         assert!(pool.wants_build(now + DEFERRED_BACKOFF));
-        assert_eq!(pool.plan_builds(now + DEFERRED_BACKOFF).len(), 7);
+        let urgent = pool.plan_builds(now + DEFERRED_BACKOFF);
+        assert_eq!(urgent.len(), 8 - beside, "{pace:?}");
     }
 }
 

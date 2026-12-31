@@ -45,8 +45,8 @@ use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, CreateRequest, Driver, DriverError,
-    Ended, ExitStatus, ExitWatch, HandleBack, MemorySource, ProbeLine, ProbeReport, ResizeRequest,
-    Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
+    Ended, ExitStatus, ExitWatch, GivenBack, HandleBack, MemorySource, ProbeLine, ProbeReport,
+    ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
     SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
 };
 use agentrun_vmm_ir::{
@@ -285,12 +285,14 @@ impl FirecrackerDriver {
         Ok(launched)
     }
 
-    /// Ends a process no VM started in: its run directory, leaf and own directories go.
-    fn end_unused(&self, unit: Launched) {
+    /// Ends a process no VM started in: its run directory, leaf and own directories go. Answers
+    /// whether its end was seen.
+    fn end_unused(&self, unit: Launched) -> bool {
         let _ = unit.process.kill();
-        let _ = unit.process.exit().wait(self.config.timeouts.kill_exit);
+        let exit = unit.process.exit();
+        let ended = exit.wait(self.config.timeouts.kill_exit).is_some();
         let _ = unit.run_dir.remove();
-        self.host.retire(unit.leaf, true);
+        self.host.retire(unit.leaf, !ended);
         for dir in &unit.own_dirs {
             remove_own_dir(dir);
         }
@@ -298,6 +300,7 @@ impl FirecrackerDriver {
         if let Some(token) = unit.slot {
             self.host.slot_returned(token);
         }
+        ended
     }
 
     /// The restores whose guest has not answered yet.
@@ -398,7 +401,7 @@ impl FirecrackerDriver {
             return backend(operation, Disposition::Indeterminate, cause);
         }
         let removed = launched.run_dir.remove();
-        self.host.retire(launched.leaf.clone(), true);
+        self.host.retire(launched.leaf.clone(), false);
         match removed {
             Ok(()) => backend(operation, Disposition::NotApplied, cause),
             Err(_) => backend(operation, Disposition::Gone, cause),
@@ -613,7 +616,7 @@ impl FirecrackerDriver {
     }
 
     /// Releases an exited VM once: its run directory goes and its leaf is retired.
-    pub(crate) fn release(&self, inner: &VmInner, killed: bool) {
+    pub(crate) fn release(&self, inner: &VmInner) {
         if !inner.release_once() {
             return;
         }
@@ -621,7 +624,7 @@ impl FirecrackerDriver {
         if let Err(error) = inner.run_dir.remove() {
             tracing::warn!(backend_id = %inner.backend_id, %error, "a run directory was not removed");
         }
-        self.host.retire(inner.leaf.clone(), killed);
+        self.host.retire(inner.leaf.clone(), false);
     }
 
     /// Forgets an ending VM in the driver's counts: its owed share, its read advice and its
@@ -1662,7 +1665,7 @@ impl Driver for FirecrackerDriver {
                     &inner.run_dir.vmm_log(),
                 );
             }
-            self.release(&inner, false);
+            self.release(&inner);
             return Ok(Ended {
                 status,
                 already_exited: true,
@@ -1678,7 +1681,7 @@ impl Driver for FirecrackerDriver {
         }
         match inner.process.exit().wait(self.config.timeouts.kill_exit) {
             Some(status) => {
-                self.release(&inner, true);
+                self.release(&inner);
                 Ok(Ended {
                     status,
                     already_exited: false,
@@ -2153,11 +2156,13 @@ impl Driver for FirecrackerDriver {
         Ok(Some(backend_id))
     }
 
-    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) -> GivenBack {
         let _ = op;
         let unit = self.taken.lock().remove(&backend_id);
-        if let Some(unit) = unit {
-            self.end_unused(unit);
+        match unit.map(|unit| self.end_unused(unit)) {
+            None => GivenBack::Claimed,
+            Some(true) => GivenBack::Ended,
+            Some(false) => GivenBack::Ending,
         }
     }
 

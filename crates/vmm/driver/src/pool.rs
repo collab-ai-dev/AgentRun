@@ -39,7 +39,7 @@ use agentrun_vmm_ir::JailShape;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DriverError, Result};
-use crate::pool_metrics::METRICS;
+use crate::pool_metrics::{BuildEnd, METRICS};
 
 /// The file that marks a pooled process's run directory.
 pub const POOL_MARKER_FILE: &str = "pool.json";
@@ -221,8 +221,9 @@ impl<S> Partition<S> {
 pub enum HotPace {
     /// One build at a time: a build takes host-wide locks hot work also takes.
     OneBuild,
-    /// The builds the CPUs hot work leaves, one at least: a build shares only the CPUs with hot
-    /// work. The number is the host's CPUs.
+    /// The builds the CPUs hot work leaves, two at least: a build shares only the CPUs with hot
+    /// work, and a start that finds nothing ready builds its own on the same CPUs and waits for it.
+    /// The number is the host's CPUs.
     FreeCpus(usize),
 }
 
@@ -301,6 +302,7 @@ impl<S> ProcessPool<S> {
 
     /// Writes every partition's ready units, target and builds to the pool's gauges.
     fn publish(&self) {
+        METRICS.parallel_builds(self.parallel);
         for partition in &self.partitions {
             METRICS.partition(
                 partition.shape,
@@ -460,7 +462,7 @@ impl<S> ProcessPool<S> {
 
     /// How many builds may run at once now, those of a partition that is all but empty aside: the
     /// parallel bound while no hot work runs and its grace is over; otherwise one
-    /// ([`HotPace::OneBuild`]) or the CPUs hot work leaves, one at least and at most the parallel
+    /// ([`HotPace::OneBuild`]) or the CPUs hot work leaves, two at least and at most the parallel
     /// bound ([`HotPace::FreeCpus`]).
     pub fn parallel_builds(&self, now: Instant) -> usize {
         if self.hot_work == 0 && self.hot_until.is_none_or(|until| now >= until) {
@@ -468,9 +470,18 @@ impl<S> ProcessPool<S> {
         }
         match self.hot_pace {
             HotPace::OneBuild => 1,
-            HotPace::FreeCpus(cpus) => cpus
-                .saturating_sub(self.hot_work)
-                .clamp(1, self.parallel.max(1)),
+            HotPace::FreeCpus(cpus) => (cpus.saturating_sub(self.hot_work))
+                .min(self.parallel)
+                .max(self.least_builds()),
+        }
+    }
+
+    /// The builds at once that neither hot work nor slow builds take from the refill: one where a
+    /// build takes a lock that hot work waits for, two where it shares only the CPUs.
+    fn least_builds(&self) -> usize {
+        match self.hot_pace {
+            HotPace::OneBuild => 1,
+            HotPace::FreeCpus(_) => self.config.refill_concurrency.clamp(1, 2),
         }
     }
 
@@ -592,6 +603,12 @@ impl<S> ProcessPool<S> {
         outcome: BuildOutcome<S>,
         now: Instant,
     ) -> Option<S> {
+        let ended = match &outcome {
+            BuildOutcome::Built { .. } => BuildEnd::Built,
+            BuildOutcome::Deferred => BuildEnd::Deferred,
+            BuildOutcome::Failed => BuildEnd::Failed,
+        };
+        METRICS.build_ended(reservation.shape, ended);
         let back = self.settle_unit(reservation, outcome, now);
         self.publish();
         back
@@ -668,7 +685,7 @@ impl<S> ProcessPool<S> {
         };
         self.fast_build = Some(fast);
         if self.is_slow(took, fast) {
-            self.parallel = self.parallel.min((beside / 2).max(1));
+            self.parallel = self.parallel.min((beside / 2).max(self.least_builds()));
         } else if self.parallel < self.config.refill_concurrency {
             self.parallel += 1;
         }

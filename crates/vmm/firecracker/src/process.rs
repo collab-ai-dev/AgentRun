@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_identity::BackendId;
 use agentrun_vmm_driver::discovery::{HostView, PoolLeftover, Presence};
@@ -74,6 +74,8 @@ pub struct Launched {
     /// where the spawn named its VM's chain directory. A start keeps the one its VM is laid out
     /// in, and the others go.
     pub own_dirs: Vec<std::path::PathBuf>,
+    /// How long its spawn waited for its API socket to listen.
+    pub awaited: Duration,
     /// The token of the network slot a jailed pooled process was born holding (its TAP queue at
     /// the spawn's first inherited number), until a start's run takes the slot.
     pub slot: Option<u64>,
@@ -173,8 +175,8 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// readable by the VMMs' group; a file with no write bit gets none.
     fn share(&self, path: &Path) -> io::Result<()>;
 
-    /// Retires the leaf of a VM that ended; a killed leaf has time to empty.
-    fn retire(&self, leaf: CgroupLeaf, killed: bool);
+    /// Retires the leaf of a VM that ended; where its exit was `unseen` the leaf has time to empty.
+    fn retire(&self, leaf: CgroupLeaf, unseen: bool);
 
     /// Ends the stock a previous process left; answers how many it ended.
     fn reclaim(&self, leftovers: &[PoolLeftover]) -> Result<usize, DriverError>;

@@ -852,6 +852,7 @@ impl VmmHost for FakeHost {
             pooled: false,
             oom_score_adj: 0,
             own_dirs: Vec::new(),
+            awaited: Duration::ZERO,
             slot: None,
         })
     }

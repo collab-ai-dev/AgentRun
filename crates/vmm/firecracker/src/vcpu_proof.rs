@@ -108,12 +108,12 @@ impl FirecrackerDriver {
             .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
         let verdict = self.vcpu_proof_on(&launched, kernel, deadline);
         let _ = launched.process.kill();
-        let _ = launched.process.exit().wait(self.config.timeouts.kill_exit);
+        let exited = (launched.process.exit().wait(self.config.timeouts.kill_exit)).is_some();
         let _ = launched.run_dir.remove();
         for dir in &launched.own_dirs {
             agentrun_vmm_driver::unfinished::remove_own_dir(dir);
         }
-        self.host.retire(launched.leaf.clone(), true);
+        self.host.retire(launched.leaf.clone(), !exited);
         verdict
     }
 

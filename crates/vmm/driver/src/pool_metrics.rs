@@ -2,7 +2,9 @@
 //! ended. The pool keeps the gauges current itself, so a scrape needs no call into a driver; the
 //! node registers [`METRICS`] with its registry.
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+use std::time::Duration;
+
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 use agentrun_vmm_ir::{JailNetwork, JailShape};
 
 /// A partition's shape, as a label.
@@ -50,6 +52,44 @@ pub struct ClaimLabels {
     pub outcome: ClaimOutcome,
 }
 
+/// How a build of a stocked process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum BuildEnd {
+    /// The process joined the stock.
+    Built,
+    /// No network slot was ready for it: it is tried again.
+    Deferred,
+    /// It failed.
+    Failed,
+}
+
+/// The labels of a build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct BuildLabels {
+    /// The shape built.
+    pub jail: JailLabel,
+    /// How the build ended.
+    pub outcome: BuildEnd,
+}
+
+/// A step of a VMM's spawn, for the stock or by a start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum SpawnStep {
+    /// Its cgroup leaf was made, or a ready one was fitted to the VM.
+    Leaf,
+    /// The process was cloned and ran the VMM's program.
+    Clone,
+    /// Its API socket came to listen.
+    Socket,
+}
+
+/// The edges of a spawn's steps: 100 µs to 2 s.
+const SPAWN_STEP_EDGES: [f64; 11] = [
+    0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.1, 0.5, 2.0,
+];
+
 /// What came of a read-ahead of a flat memory image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "result")]
@@ -76,6 +116,13 @@ pub struct PoolMetrics {
     process_pool_claims_total: Counter<ClaimLabels, { ClaimLabels::CARDINALITY }>,
     /// Stocked processes that ended before any start took them.
     process_pool_died_total: Counter<JailLabel, { JailLabel::CARDINALITY }>,
+    /// The builds of stocked processes, by shape and by how each ended.
+    process_pool_builds_total: Counter<BuildLabels, { BuildLabels::CARDINALITY }>,
+    /// The builds at once that the pool allows itself: below its workers while builds are slow.
+    process_pool_parallel_builds: Gauge,
+    /// How long the steps of each VMM's spawn took.
+    #[metric(buckets = SPAWN_STEP_EDGES)]
+    vmm_spawn_step_seconds: Histogram<11, SpawnStep, { SpawnStep::CARDINALITY }>,
     /// Builds that panicked: each counted as a failed one, and its worker went on.
     process_pool_build_panics_total: Counter<JailLabel, { JailLabel::CARDINALITY }>,
     /// CPU shares that could not be written: their VMMs keep the weight of a start.
@@ -118,6 +165,28 @@ impl PoolMetrics {
                 outcome,
             })
             .inc();
+    }
+
+    /// Counts a build of `shape` that ended as `outcome` says.
+    pub fn build_ended(&self, shape: JailShape, outcome: BuildEnd) {
+        self.process_pool_builds_total
+            .with(BuildLabels {
+                jail: JailLabel::of(shape),
+                outcome,
+            })
+            .inc();
+    }
+
+    /// Sets the builds at once that the pool allows itself.
+    pub fn parallel_builds(&self, builds: usize) {
+        self.process_pool_parallel_builds.set(saturate(builds));
+    }
+
+    /// Records how long `step` of a VMM's spawn took.
+    pub fn spawn_step(&self, step: SpawnStep, took: Duration) {
+        self.vmm_spawn_step_seconds
+            .with(step)
+            .observe_duration(took);
     }
 
     /// Counts `units` stocked processes of `shape` that ended while they waited.

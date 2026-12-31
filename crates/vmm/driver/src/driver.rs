@@ -461,6 +461,18 @@ fn unsupported<T>(operation: &'static str) -> Result<T> {
     ))
 }
 
+/// What became of a process that a start gave back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GivenBack {
+    /// It was not the driver's to take back: the start claimed it for its VM, and answers for its
+    /// end.
+    Claimed,
+    /// It ended with no VM in it: nothing holds the TAP queue it was given.
+    Ended,
+    /// It was killed, and its end was not seen in time.
+    Ending,
+}
+
 /// The driver interface.
 pub trait Driver: Send + Sync {
     /// The backend's VM handle.
@@ -870,8 +882,9 @@ pub trait Driver: Send + Sync {
 
     /// Gives back a process a start took and started no VM in: it ends, and its directories
     /// go.
-    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) -> GivenBack {
         let _ = (op, backend_id);
+        GivenBack::Claimed
     }
 
     /// Ends the process stock at the node's stop, after the network recorded its slots: a slot's
