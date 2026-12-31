@@ -6,9 +6,13 @@
 //! - **Restart.** `never`, `on_failure` (an exit other than 0, or a liveness end) or `always`,
 //!   after a pause of 10 s doubled after each start, up to 300 s; a run of at least 600 s
 //!   resets it. A kill a client asks for ends the supervision for good.
-//! - **Holds.** No check runs while the guest's filesystems are frozen, a `before_checkpoint`
-//!   hook holds the checks, or the SDK daemon it is of rests; a held check counts no failure.
-//! - **Restore.** Each check waits out its initial delay again, with no failure counted.
+//! - **Holds.** No check runs and no restart begins while the guest's filesystems are frozen or a
+//!   hook closed the application for a capture, and no check while the SDK daemon it is of rests; a
+//!   held check counts no failure. What a hook stopped starts again in a guest that is whole.
+//! - **Restore, and the end of a hook's hold.** Each check waits out its initial delay again, with
+//!   no failure counted.
+//! - **Counters.** An execution that takes over a name goes on with its counts, unless the name
+//!   ended 600 s ago or more.
 //!
 //! At most 32 names are supervised; a name whose supervision ended gives its place to a new one.
 
@@ -28,7 +32,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::agent::Shared;
 use crate::error::{exhausted, invalid};
-use crate::platform::{GuestPlatform, LaunchKind, LaunchSpec};
+use crate::platform::{ExitInfo, GuestPlatform, LaunchKind, LaunchSpec};
 use crate::process::Process;
 
 /// The names supervised at most.
@@ -78,6 +82,9 @@ pub(crate) fn check(request: &ExecRequest) -> Result<(), AgentError> {
     Ok(())
 }
 
+/// How long the counts of a name outlive its last end.
+const COUNTS_KEPT: Duration = Duration::from_secs(600);
+
 /// What the agent did with one name.
 #[derive(Clone, Debug, Default)]
 struct State {
@@ -86,8 +93,26 @@ struct State {
     restarts: u64,
     liveness_kills: u64,
     last_end: Option<SupervisedEnd>,
+    /// When it ended last.
+    ended: Option<Instant>,
     /// The supervision ended: no start follows.
     over: bool,
+}
+
+impl State {
+    /// The state of `execution`, which runs under the name from now on.
+    fn taken_over_by(&self, execution: u64) -> State {
+        let kept = match self.ended {
+            Some(ended) if ended.elapsed() >= COUNTS_KEPT => State::default(),
+            _ => self.clone(),
+        };
+        State {
+            running: true,
+            execution_id: Some(execution),
+            over: false,
+            ..kept
+        }
+    }
 }
 
 /// One supervised name: its request and what was done with it.
@@ -175,13 +200,14 @@ impl Supervisor {
             .collect()
     }
 
-    /// The guest took a new restore's seed: every check waits out its initial delay again.
+    /// The guest took a new restore's seed, or what a hook closed is open again: every check waits
+    /// out its initial delay again.
     pub(crate) fn restored(&self) {
         self.restores
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 
-    /// Moves at each restore's seed.
+    /// Moves at each restore's seed and at the end of a hook's hold.
     pub(crate) fn subscribe_restores(&self) -> watch::Receiver<u64> {
         self.restores.subscribe()
     }
@@ -203,19 +229,17 @@ pub(crate) fn adopt<P: GuestPlatform>(
     let Some(name) = request.name.clone() else {
         return;
     };
-    let entry = Arc::new(Entry {
-        request,
-        state: Mutex::new(State {
-            running: true,
-            execution_id: Some(process.reference.id),
-            ..State::default()
-        }),
-    });
-    shared
-        .supervisor
-        .names
-        .lock()
-        .insert(name.clone(), Arc::clone(&entry));
+    let entry = {
+        let mut names = shared.supervisor.names.lock();
+        let before = names.get(&name).map(|entry| entry.state.lock().clone());
+        let state = before.unwrap_or_default();
+        let entry = Arc::new(Entry {
+            request,
+            state: Mutex::new(state.taken_over_by(process.reference.id)),
+        });
+        names.insert(name.clone(), Arc::clone(&entry));
+        entry
+    };
     shared.rest.started(&name, process.pid);
     let shared = Arc::clone(shared);
     tokio::spawn(async move { supervise(shared, name, entry, process).await });
@@ -236,11 +260,13 @@ async fn supervise<P: GuestPlatform>(
         let ended_by_liveness =
             until_end(&shared, &entry, &process, supervision.liveness.as_ref()).await;
         shared.rest.ended(process.pid);
-        let info = process.finished().unwrap_or_default();
+        let info = (process.finished())
+            .unwrap_or_else(|| ExitInfo::unknown("the agent lost sight of the process"));
         let failed = ended_by_liveness || info.code != 0;
         {
             let mut state = entry.state.lock();
             state.running = false;
+            state.ended = Some(Instant::now());
             state.last_end = Some(SupervisedEnd {
                 exit_code: i32::try_from(info.code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
                     .unwrap_or(-1),
@@ -270,6 +296,7 @@ async fn supervise<P: GuestPlatform>(
         loop {
             sleep(pause).await;
             pause = pause.saturating_mul(2).min(timings.restart_most);
+            crate::unheld(|| check_holds(&shared)).await;
             if !supervisor.current(&name, &entry) {
                 return;
             }
@@ -341,7 +368,7 @@ async fn start<P: GuestPlatform>(
     }
 }
 
-/// What holds the liveness checks now. A restore counts as one that is over: a check that it cut
+/// What holds the liveness checks and the restarts now. A restore counts as one that is over: a check that it cut
 /// through asked a guest of another time.
 pub(crate) fn check_holds<P: GuestPlatform>(shared: &Shared<P>) -> crate::CheckHolds {
     let restores = crate::CheckHolds {
@@ -449,7 +476,7 @@ async fn probe(probe: &LivenessProbe, timeout: Duration) -> bool {
                 }
                 crate::hooks::status_of(&mut stream)
                     .await
-                    .is_some_and(|status| (200..300).contains(&status))
+                    .is_ok_and(|status| (200..300).contains(&status))
             }
         }
     };

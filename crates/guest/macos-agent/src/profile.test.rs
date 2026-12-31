@@ -20,7 +20,6 @@ fn exec_files_and_sessions_are_admitted() {
         "probe",
         "execute",
         "create_session",
-        "session_input",
         "close_session",
         "attach",
         "open_transfer",

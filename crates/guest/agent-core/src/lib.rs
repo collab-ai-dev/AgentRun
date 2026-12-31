@@ -33,6 +33,7 @@ mod process;
 mod rest;
 pub mod sentries;
 mod supervise;
+mod tally;
 mod transfer;
 mod writer;
 
@@ -42,7 +43,8 @@ pub use error::{
     Error, conflict, exhausted, indeterminate, internal, invalid, not_found, refusal, unsupported,
 };
 pub use forward::{ForwardTimings, Forwarder, dial, read_prelude, serve_forward};
-pub use holds::{CheckHolds, HoldCount};
+pub use holds::{CheckHolds, HoldCount, unheld};
+pub use operations::APPLICATION_NAME;
 pub use platform::{
     BoxFuture, DownloadSource, ExitInfo, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation,
     ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence, Signal, SpawnError, SpawnedProcess,
@@ -50,3 +52,4 @@ pub use platform::{
 };
 pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
 pub use supervise::{SUPERVISED_MOST, SupervisionTimings};
+pub use tally::Tally;

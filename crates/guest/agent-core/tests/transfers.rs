@@ -8,7 +8,8 @@ mod support;
 use agentrun_agent_state::AgentBounds;
 use agentrun_guest_wire::AgentErrorCode;
 use agentrun_guest_wire::operations::{
-    DownloadOpened, FileKind, FileStatResponse, GuestFrame, TransferResult, UploadOpened,
+    DownloadOpened, EndTransferFrame, FileKind, FileStatResponse, GuestFrame, HostFrame,
+    TransferResult, UploadOpened,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -65,7 +66,7 @@ async fn an_atomic_upload_commits_after_its_last_byte_with_its_digest() {
         .await;
     let open = opened(&client.answer(id).await);
     assert_eq!(open.offset, 0);
-    assert_eq!(open.credit, 4 << 20);
+    assert_eq!(open.credit, 2 << 20);
     let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
     client
         .file_input(open.transfer_id, 0, &body[..60_000], false)
@@ -466,4 +467,184 @@ async fn a_stat_answers_a_paths_metadata() {
         )
         .await;
     assert_eq!(client.refusal(id).await.code, AgentErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn an_upload_goes_to_the_connection_that_asks_last_and_the_one_before_hears_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("f");
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut first = Client::connect(&agent);
+    first.hello().await;
+    let mut second = Client::connect(&agent);
+    second.hello().await;
+    let open = upload(target.to_str().unwrap(), "atomic");
+    let id = first.request("k", "open_transfer", open.clone()).await;
+    let transfer = opened(&first.answer(id).await).transfer_id;
+    let id = second.request("k", "open_transfer", open).await;
+    assert_eq!(opened(&second.answer(id).await).transfer_id, transfer);
+    match first.next().await {
+        Some(Event::Control(GuestFrame::TransferFailed(failed))) => {
+            assert_eq!(failed.transfer_id, transfer);
+            assert_eq!(failed.error.code, AgentErrorCode::Conflict);
+        }
+        other => panic!("{other:?}"),
+    }
+    // What the first had on its way touches nothing and is answered no more.
+    first.file_input(transfer, 0, b"late", true).await;
+    let id = first.request("p", "probe", None).await;
+    assert_eq!(first.answer(id).await.operation, "alive");
+    second.file_input(transfer, 0, b"good", true).await;
+    until_ended(&mut second, transfer).await;
+    assert_eq!(std::fs::read(&target).unwrap(), b"good");
+    // One that never was is refused.
+    first.file_input(1000, 0, b"x", false).await;
+    match first.next().await {
+        Some(Event::Control(GuestFrame::TransferFailed(failed))) => {
+            assert_eq!(failed.error.code, AgentErrorCode::NotFound);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The peer ended its side: a download goes to its end without more credit, and an upload whose
+/// last byte came is committed and answered.
+#[tokio::test]
+async fn a_client_that_ended_its_side_gets_its_file_and_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("big");
+    std::fs::write(&source, vec![5u8; 300_000]).unwrap();
+    let target = dir.path().join("f");
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request(
+            "u",
+            "open_transfer",
+            upload(target.to_str().unwrap(), "atomic"),
+        )
+        .await;
+    let up = opened(&client.answer(id).await).transfer_id;
+    let id = client
+        .request(
+            "d",
+            "open_transfer",
+            Some(json!({
+                "path": source.to_str().unwrap(),
+                "direction": {"kind": "download", "window": 1},
+            })),
+        )
+        .await;
+    let down: DownloadOpened =
+        serde_json::from_value(client.answer(id).await.payload.unwrap()).unwrap();
+    client.file_input(up, 0, b"whole", true).await;
+    client.close().await;
+    let (mut read, mut ended) = (0, Vec::new());
+    while let Some(event) = client.next().await {
+        match event {
+            Event::FileOutput { data, .. } => read += data.len(),
+            Event::FileCredit { .. } => {}
+            Event::Control(GuestFrame::TransferEnded(end)) => ended.push(end.transfer_id),
+            other => panic!("{other:?}"),
+        }
+    }
+    ended.sort_unstable();
+    assert_eq!(ended, [up, down.transfer_id]);
+    assert_eq!(read, 300_000);
+    assert_eq!(std::fs::read(&target).unwrap(), b"whole");
+}
+
+/// An upload without its last byte waits for a connection that has more, although the one it had
+/// still gets other work.
+#[tokio::test]
+async fn an_unfinished_upload_of_a_client_that_ended_its_side_is_for_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("f");
+    let bounds = AgentBounds {
+        open_transfers: 1,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request(
+            "u",
+            "open_transfer",
+            upload(target.to_str().unwrap(), "atomic"),
+        )
+        .await;
+    client.answer(id).await;
+    let held = client.request("a", "get_application", None).await;
+    client.close().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let mut other = Client::connect(&agent);
+    other.hello().await;
+    let next = dir.path().join("next");
+    let id = other
+        .request(
+            "n",
+            "open_transfer",
+            upload(next.to_str().unwrap(), "atomic"),
+        )
+        .await;
+    assert_eq!(other.answer(id).await.operation, "upload_opened");
+    agent.platform().gate.notify_one();
+    assert_eq!(client.answer(held).await.operation, "application");
+}
+
+/// A client gives up a transfer: an atomic upload leaves its target as it was and its key is free, a
+/// download sends no more, and neither has an answer.
+#[tokio::test]
+async fn a_client_gives_its_transfers_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("big");
+    std::fs::write(&source, vec![5u8; 300_000]).unwrap();
+    let target = dir.path().join("f");
+    std::fs::write(&target, b"before").unwrap();
+    let bounds = AgentBounds {
+        open_transfers: 2,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let to = || upload(target.to_str().unwrap(), "atomic");
+    let id = client.request("u", "open_transfer", to()).await;
+    let up = opened(&client.answer(id).await).transfer_id;
+    client.file_input(up, 0, b"half", false).await;
+    let download = json!({
+        "path": source.to_str().unwrap(),
+        "direction": {"kind": "download", "window": 1},
+    });
+    let id = client.request("d", "open_transfer", Some(download)).await;
+    // The upload's credit may rise before the answer comes.
+    let answer = client.outcome(id, &mut Vec::new()).await.unwrap();
+    let down: DownloadOpened = serde_json::from_value(answer.payload.unwrap()).unwrap();
+    for transfer_id in [up, down.transfer_id, 99] {
+        client
+            .send(&HostFrame::EndTransfer(EndTransferFrame { transfer_id }))
+            .await;
+    }
+    client.file_credit(down.transfer_id, u64::MAX).await;
+    client.file_input(up, 4, b"more", true).await;
+    let heard = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        let mut bytes = 0;
+        loop {
+            match client.next().await {
+                Some(Event::FileOutput { data, .. }) => bytes += data.len(),
+                Some(Event::FileCredit { .. }) => {}
+                other => panic!("{other:?}"),
+            }
+            assert!(bytes <= 1, "a download that was given up went on");
+        }
+    });
+    assert!(heard.await.is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"before");
+    // Both places are free, and the upload's key starts anew.
+    let id = client.request("u", "open_transfer", to()).await;
+    let again = opened(&client.answer(id).await);
+    assert_eq!(again.offset, 0);
+    assert_ne!(again.transfer_id, up);
 }

@@ -5,30 +5,35 @@
 //! and grants credit as it writes, so a frozen or slow filesystem stalls that upload alone. A
 //! download belongs to its connection: it reads one chunk at a time, only as far as the host's
 //! credit allows, and ends behind its last bytes. No transfer calls `fsync`.
+//!
+//! An open file keeps its transfer's place among those that may be open, whoever holds it: a place
+//! comes free when the file is closed, not when somebody stopped waiting for it.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use agentrun_agent_state::{ByteBudget, CreditError, DownloadCredit, UploadCredit};
+use agentrun_agent_state::{CreditError, DownloadCredit, UploadCredit};
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
     GuestFrame, TransferEndedFrame, TransferFailedFrame, TransferResult,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use crate::error::{internal, invalid};
 use crate::frames::file_output;
 use crate::platform::{DownloadSource, UploadSink};
-use crate::writer::{Frame, Outbox};
+use crate::writer::{Credit, CreditOf, Frame, Outbox};
 
 /// A download reads this much at a time.
 pub(crate) const DOWNLOAD_CHUNK: u64 = 256 * 1024;
 /// Upload frames below this are gathered into one buffer before a write.
 const GATHER_BELOW: usize = 16 * 1024;
+/// The most bytes gathered into one buffer.
+const GATHERED: usize = 256 * 1024;
 
 /// Lowercase hex of a digest.
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -41,24 +46,61 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// How an upload ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum UploadEnd {
+/// An upload's open file, and its place among the open transfers.
+pub(crate) struct OpenSink {
+    pub(crate) sink: Box<dyn UploadSink>,
+    pub(crate) place: OwnedSemaphorePermit,
+}
+
+impl OpenSink {
+    /// Gives the file up, on the blocking pool, and its place with it.
+    pub(crate) fn abort(self) {
+        tokio::task::spawn_blocking(move || {
+            self.sink.abort();
+            drop(self.place);
+        });
+    }
+
+    /// Gives the file up and answers its place, for the next transfer.
+    pub(crate) fn give_up(self) -> OwnedSemaphorePermit {
+        let sink = self.sink;
+        tokio::task::spawn_blocking(move || sink.abort());
+        self.place
+    }
+}
+
+/// A download's open file, and its place among the open transfers.
+pub(crate) struct OpenSource {
+    pub(crate) source: Box<dyn DownloadSource>,
+    pub(crate) place: OwnedSemaphorePermit,
+}
+
+/// How an upload's writer ended it.
+pub(crate) enum TransferEnd {
     /// Its last byte was written and committed.
     Done(TransferResult),
     /// It failed; nothing is remembered.
     Failed(AgentError),
 }
 
-/// An upload: its credit, its queue, its file and the connection it is attached to.
-pub(crate) struct Upload {
-    pub(crate) transfer_id: u64,
-    pub(crate) key: String,
-    state: Mutex<UploadState>,
-    credit_mark: Arc<AtomicU64>,
+/// The connection an upload is attached to.
+pub(crate) struct Client<G> {
+    pub(crate) connection: u64,
+    pub(crate) outbox: Outbox,
+    credit: Arc<Credit>,
+    /// Holds the connection open for the upload's end, once its last byte came.
+    _last: Option<G>,
 }
 
-impl std::fmt::Debug for Upload {
+/// An upload: its credit, its queue, its file and the connection it is attached to. `G` holds that
+/// connection open.
+pub(crate) struct Upload<G> {
+    pub(crate) transfer_id: u64,
+    pub(crate) key: String,
+    state: Mutex<UploadState<G>>,
+}
+
+impl<G> std::fmt::Debug for Upload<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Upload")
             .field("transfer_id", &self.transfer_id)
@@ -67,18 +109,20 @@ impl std::fmt::Debug for Upload {
     }
 }
 
-struct UploadState {
+struct UploadState<G> {
     credit: UploadCredit,
     queue: VecDeque<(u64, Bytes)>,
     eof: bool,
-    sink: Option<Box<dyn UploadSink>>,
+    /// The file, while no job writes it.
+    sink: Option<OpenSink>,
     hasher: Option<Sha256>,
     job_running: bool,
     ended: bool,
-    attached: Option<(u64, Outbox)>,
+    client: Option<Client<G>>,
 }
 
 /// What the reader does after a file frame.
+#[derive(Debug)]
 pub(crate) enum InputStep {
     /// Nothing more.
     Queued,
@@ -86,77 +130,106 @@ pub(crate) enum InputStep {
     StartJob,
     /// The frame broke the upload.
     Broken(AgentError),
+    /// The upload is not this connection's any more, which was told so: another one has it, or
+    /// it ended.
+    Gone,
 }
 
-impl Upload {
+/// What an upload answers the connection that opens it.
+#[derive(Clone, Debug)]
+pub(crate) struct Opened {
+    /// The offset of the next byte it takes.
+    pub(crate) offset: u64,
+    /// The offset the host may send up to.
+    pub(crate) up_to: u64,
+    pub(crate) credit: Arc<Credit>,
+}
+
+impl<G> Upload<G> {
     pub(crate) fn new(
         transfer_id: u64,
         key: &str,
-        sink: Box<dyn UploadSink>,
+        sink: OpenSink,
         window: u64,
         digest: bool,
-    ) -> Upload {
+    ) -> Upload<G> {
         Upload {
             transfer_id,
             key: key.to_string(),
             state: Mutex::new(UploadState {
-                credit: UploadCredit::new(0, window),
+                credit: UploadCredit::new(window),
                 queue: VecDeque::new(),
                 eof: false,
                 sink: Some(sink),
                 hasher: digest.then(Sha256::new),
                 job_running: false,
                 ended: false,
-                attached: None,
+                client: None,
             }),
-            credit_mark: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Attaches the upload to a connection; answers the offset of the next byte it takes and
-    /// its credit.
+    /// Attaches the upload to a connection. One whose last byte came holds it open with what
+    /// `hold` gives. Answers too the other connection that it was taken from.
     pub(crate) fn attach(
         &self,
         connection: u64,
         outbox: Outbox,
-        budget: &ByteBudget,
-    ) -> (u64, u64) {
+        hold: impl FnOnce() -> G,
+    ) -> (Opened, Option<Client<G>>) {
         let mut state = self.state.lock();
-        state.credit.grant(budget);
-        state.attached = Some((connection, outbox));
-        let granted = state.credit.granted();
-        self.credit_mark.store(granted, Ordering::Release);
-        (state.credit.received(), granted)
+        let up_to = state.credit.granted();
+        let credit = Credit::new(CreditOf::Upload(self.transfer_id), up_to);
+        let before = state.client.take();
+        state.client = Some(Client {
+            connection,
+            outbox,
+            credit: Arc::clone(&credit),
+            _last: state.eof.then(hold),
+        });
+        let opened = Opened {
+            offset: state.credit.received(),
+            up_to,
+            credit,
+        };
+        (
+            opened,
+            before.filter(|client| client.connection != connection),
+        )
     }
 
-    /// Detaches the upload from `connection`, if it is attached there.
-    pub(crate) fn detach(&self, connection: u64) -> bool {
+    /// Detaches the upload from `connection`, if it is attached there; with `unfinished`, only one
+    /// whose last byte did not come.
+    pub(crate) fn detach(&self, connection: u64, unfinished: bool) -> bool {
         let mut state = self.state.lock();
-        if state
-            .attached
-            .as_ref()
-            .is_some_and(|(id, _)| *id == connection)
-        {
-            state.attached = None;
-            return true;
+        let is_there = (state.client.as_ref()).is_some_and(|at| at.connection == connection);
+        if !is_there || (unfinished && state.eof) {
+            return false;
         }
-        false
+        state.client = None;
+        true
     }
 
     /// Whether the upload is attached to `connection`.
-    pub(crate) fn attached_to(&self, connection: u64) -> bool {
-        self.state
-            .lock()
-            .attached
-            .as_ref()
-            .is_some_and(|(id, _)| *id == connection)
+    pub(crate) fn held_by(&self, connection: u64) -> bool {
+        let state = self.state.lock();
+        (state.client.as_ref()).is_some_and(|at| at.connection == connection)
     }
 
-    /// Takes a frame of bytes at `offset` (the reader's step, which never waits).
-    pub(crate) fn receive(&self, offset: u64, data: Bytes, eof: bool) -> InputStep {
+    /// Takes a frame of bytes at `offset` from `connection` (the reader's step, which never
+    /// waits).
+    pub(crate) fn receive(
+        &self,
+        connection: u64,
+        offset: u64,
+        data: Bytes,
+        eof: bool,
+        hold: impl FnOnce() -> G,
+    ) -> InputStep {
         let mut state = self.state.lock();
-        if state.ended {
-            return InputStep::Broken(invalid("the upload ended"));
+        let is_there = (state.client.as_ref()).is_some_and(|at| at.connection == connection);
+        if state.ended || !is_there {
+            return InputStep::Gone;
         }
         let skip = match state.credit.receive(offset, data.len() as u64) {
             Ok(skip) => skip,
@@ -173,12 +246,18 @@ impl Upload {
         };
         let skip = usize::try_from(skip).unwrap_or(data.len()).min(data.len());
         if skip < data.len() {
+            if state.eof {
+                return InputStep::Broken(invalid("bytes past the upload's end"));
+            }
             state
                 .queue
                 .push_back((offset + skip as u64, data.slice(skip..)));
         }
-        if eof && offset + data.len() as u64 >= state.credit.received() {
+        if eof && !state.eof && offset + data.len() as u64 >= state.credit.received() {
             state.eof = true;
+            if let Some(client) = &mut state.client {
+                client._last = Some(hold());
+            }
         }
         if !state.job_running && (!state.queue.is_empty() || state.eof) {
             state.job_running = true;
@@ -188,202 +267,184 @@ impl Upload {
         }
     }
 
-    /// Marks the upload ended and takes its file back, giving its credit back.
-    pub(crate) fn end(&self, budget: &ByteBudget) -> Option<Box<dyn UploadSink>> {
+    /// Ends the upload: no byte is taken or written any more. Answers its file, unless a job
+    /// writes it and gives it up itself, and the connection to tell. None where it ended before.
+    pub(crate) fn end(&self) -> Option<(Option<OpenSink>, Option<Client<G>>)> {
         let mut state = self.state.lock();
+        if std::mem::replace(&mut state.ended, true) {
+            return None;
+        }
+        state.queue.clear();
+        Some((state.sink.take(), state.client.take()))
+    }
+
+    /// Ends an upload that no connection has and no job writes, for its place.
+    pub(crate) fn reclaim(&self) -> Option<OpenSink> {
+        let mut state = self.state.lock();
+        if state.ended || state.client.is_some() || state.job_running {
+            return None;
+        }
+        let sink = state.sink.take()?;
         state.ended = true;
         state.queue.clear();
-        state.credit.release(budget);
-        state.sink.take()
+        Some(sink)
     }
 
-    fn outbox(&self) -> Option<Outbox> {
-        self.state
-            .lock()
-            .attached
-            .as_ref()
-            .map(|(_, outbox)| outbox.clone())
+    /// What the writer job does next: the queued bytes, as few writes as they allow.
+    fn next_batch(&self) -> Option<Batch> {
+        let mut state = self.state.lock();
+        let commits = state.eof && state.queue.is_empty();
+        let sink = match state.ended || (state.queue.is_empty() && !commits) {
+            true => None,
+            false => state.sink.take(),
+        };
+        let Some(sink) = sink else {
+            state.job_running = false;
+            return None;
+        };
+        Some(Batch {
+            writes: gather(&mut state.queue),
+            sink,
+            hasher: state.hasher.take(),
+            commits,
+        })
     }
 
-    /// Tries to raise the upload's credit; marks the credit lane where it rose.
-    pub(crate) fn regrant(&self, budget: &ByteBudget) {
+    /// `bytes` more were written into the file, which a later batch goes on with. Gives the file
+    /// back where the upload ended meanwhile.
+    fn wrote(&self, bytes: u64, sink: OpenSink, hasher: Option<Sha256>) -> Option<OpenSink> {
         let mut state = self.state.lock();
         if state.ended {
-            return;
+            state.job_running = false;
+            return Some(sink);
         }
-        if state.credit.grant(budget) {
-            self.credit_mark
-                .store(state.credit.granted(), Ordering::Release);
-            if let Some((_, outbox)) = &state.attached {
-                outbox.mark_credit(self.transfer_id, &self.credit_mark);
-            }
+        state.sink = Some(sink);
+        state.hasher = hasher;
+        state.credit.wrote(bytes);
+        let up_to = state.credit.granted();
+        if let Some(client) = &state.client {
+            client.outbox.raise(&client.credit, up_to);
         }
+        None
     }
 
-    /// Whether the upload waits for budget: no bytes to write and no credit beyond them.
-    pub(crate) fn starved(&self) -> bool {
-        let state = self.state.lock();
-        !state.ended && state.credit.granted() <= state.credit.received()
+    fn received(&self) -> u64 {
+        self.state.lock().credit.received()
     }
+}
+
+/// What the writer job does at once.
+struct Batch {
+    writes: Vec<(u64, Bytes)>,
+    sink: OpenSink,
+    hasher: Option<Sha256>,
+    /// Every byte is written: the file is committed.
+    commits: bool,
+}
+
+/// Takes the queue, short frames that follow each other in one buffer.
+fn gather(queue: &mut VecDeque<(u64, Bytes)>) -> Vec<(u64, Bytes)> {
+    let mut writes = Vec::with_capacity(queue.len().min(64));
+    let mut short: Option<(u64, Vec<u8>)> = None;
+    for (offset, data) in queue.drain(..) {
+        if let Some((start, gathered)) = &mut short
+            && data.len() < GATHER_BELOW
+            && *start + gathered.len() as u64 == offset
+            && gathered.len() + data.len() <= GATHERED
+        {
+            gathered.extend_from_slice(&data);
+            continue;
+        }
+        writes.extend(short.take().map(|(at, bytes)| (at, Bytes::from(bytes))));
+        if data.len() < GATHER_BELOW {
+            short = Some((offset, data.to_vec()));
+        } else {
+            writes.push((offset, data));
+        }
+    }
+    writes.extend(short.map(|(at, bytes)| (at, Bytes::from(bytes))));
+    writes
 }
 
 /// Runs an upload's writer job: writes its queue in batches on the blocking pool, grants credit
 /// as it writes, and commits after the last byte. Answers how the upload ended, or `None` while
-/// it waits for more bytes.
-pub(crate) async fn write_job(upload: Arc<Upload>, budget: Arc<ByteBudget>) -> Option<UploadEnd> {
+/// it waits for more bytes and where it was ended meanwhile.
+pub(crate) async fn write_job<G: Send + 'static>(upload: Arc<Upload<G>>) -> Option<TransferEnd> {
     loop {
-        let (batch, sink, hasher, eof) = {
-            let mut state = upload.state.lock();
-            if state.ended {
-                state.job_running = false;
-                return None;
-            }
-            let mut batch: Vec<(u64, Bytes)> = Vec::new();
-            while let Some((offset, data)) = state.queue.pop_front() {
-                match batch.last_mut() {
-                    Some((last_offset, last))
-                        if last.len() < GATHER_BELOW
-                            && data.len() < GATHER_BELOW
-                            && *last_offset + last.len() as u64 == offset =>
-                    {
-                        let mut gathered = Vec::with_capacity(last.len() + data.len());
-                        gathered.extend_from_slice(last);
-                        gathered.extend_from_slice(&data);
-                        *last = Bytes::from(gathered);
-                    }
-                    _ => batch.push((offset, data)),
-                }
-            }
-            if batch.is_empty() && !state.eof {
-                state.job_running = false;
-                return None;
-            }
-            let eof = state.eof && batch.is_empty();
-            let Some(sink) = state.sink.take() else {
-                state.job_running = false;
-                return None;
-            };
-            (batch, sink, state.hasher.take(), eof)
-        };
-        if eof {
-            return Some(commit(&upload, sink, hasher, &budget).await);
+        let batch = upload.next_batch()?;
+        if batch.commits {
+            return Some(commit(&upload, batch).await);
         }
-        let written: u64 = batch.iter().map(|(_, data)| data.len() as u64).sum();
+        let written: u64 = (batch.writes.iter())
+            .map(|(_, data)| data.len() as u64)
+            .sum();
         let outcome = tokio::task::spawn_blocking(move || {
-            let mut sink = sink;
-            let mut hasher = hasher;
-            for (offset, data) in &batch {
-                if let Err(error) = sink.write_at(*offset, data) {
-                    return (sink, hasher, Err(error));
+            let Batch {
+                writes,
+                mut sink,
+                mut hasher,
+                ..
+            } = batch;
+            for (offset, data) in &writes {
+                if let Err(error) = sink.sink.write_at(*offset, data) {
+                    sink.sink.abort();
+                    return Err(error);
                 }
                 if let Some(hasher) = &mut hasher {
                     hasher.update(data);
                 }
             }
-            (sink, hasher, Ok(()))
+            Ok((sink, hasher))
         })
         .await;
-        let (sink, hasher, result) = match outcome {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                return Some(fail(
-                    &upload,
-                    None,
-                    internal("the upload's writer stopped"),
-                    &budget,
-                ));
+        match outcome {
+            Ok(Ok((sink, hasher))) => {
+                if let Some(sink) = upload.wrote(written, sink, hasher) {
+                    sink.abort();
+                    return None;
+                }
             }
-        };
-        if let Err(error) = result {
-            return Some(fail(
-                &upload,
-                Some(sink),
-                internal(format!("cannot write the upload: {error}")),
-                &budget,
-            ));
-        }
-        let mut state = upload.state.lock();
-        state.sink = Some(sink);
-        state.hasher = hasher;
-        state.credit.wrote(written, &budget);
-        if state.credit.grant(&budget) {
-            upload
-                .credit_mark
-                .store(state.credit.granted(), Ordering::Release);
-            if let Some((_, outbox)) = &state.attached {
-                outbox.mark_credit(upload.transfer_id, &upload.credit_mark);
+            Ok(Err(error)) => {
+                return Some(TransferEnd::Failed(internal(format!(
+                    "cannot write the upload: {error}"
+                ))));
             }
+            Err(_) => return Some(TransferEnd::Failed(internal("the upload's writer stopped"))),
         }
     }
 }
 
-async fn commit(
-    upload: &Arc<Upload>,
-    sink: Box<dyn UploadSink>,
-    hasher: Option<Sha256>,
-    budget: &ByteBudget,
-) -> UploadEnd {
-    let committed = tokio::task::spawn_blocking(move || sink.commit()).await;
+async fn commit<G>(upload: &Upload<G>, batch: Batch) -> TransferEnd {
+    let Batch { sink, hasher, .. } = batch;
+    let committed = tokio::task::spawn_blocking(move || {
+        let result = sink.sink.commit();
+        drop(sink.place);
+        result
+    })
+    .await;
     match committed {
-        Ok(Ok(())) => {
-            let bytes = {
-                let mut state = upload.state.lock();
-                let bytes = state.credit.received();
-                state.ended = true;
-                state.job_running = false;
-                state.credit.release(budget);
-                bytes
-            };
-            let result = TransferResult {
-                bytes,
-                sha256: hasher.map(|hasher| hex(&hasher.finalize())),
-            };
-            if let Some(outbox) = upload.outbox() {
-                let _ = outbox
-                    .send_control(&GuestFrame::TransferEnded(TransferEndedFrame {
-                        transfer_id: upload.transfer_id,
-                        result: result.clone(),
-                    }))
-                    .await;
-            }
-            UploadEnd::Done(result)
+        Ok(Ok(())) => TransferEnd::Done(TransferResult {
+            bytes: upload.received(),
+            sha256: hasher.map(|hasher| hex(&hasher.finalize())),
+        }),
+        Ok(Err(error)) => {
+            TransferEnd::Failed(internal(format!("cannot commit the upload: {error}")))
         }
-        Ok(Err(error)) => fail(
-            upload,
-            None,
-            internal(format!("cannot commit the upload: {error}")),
-            budget,
-        ),
-        Err(_) => fail(
-            upload,
-            None,
-            internal("the upload's writer stopped"),
-            budget,
-        ),
+        Err(_) => TransferEnd::Failed(internal("the upload's writer stopped")),
     }
 }
 
-fn fail(
-    upload: &Arc<Upload>,
-    sink: Option<Box<dyn UploadSink>>,
-    error: AgentError,
-    budget: &ByteBudget,
-) -> UploadEnd {
-    let leftover = upload.end(budget);
-    upload.state.lock().job_running = false;
-    for sink in [sink, leftover].into_iter().flatten() {
-        tokio::task::spawn_blocking(move || sink.abort());
+/// The frame that tells an upload's client how it ended.
+pub(crate) fn end_frame(transfer_id: u64, end: TransferEnd) -> GuestFrame {
+    match end {
+        TransferEnd::Done(result) => GuestFrame::TransferEnded(TransferEndedFrame {
+            transfer_id,
+            result,
+        }),
+        TransferEnd::Failed(error) => {
+            GuestFrame::TransferFailed(TransferFailedFrame { transfer_id, error })
+        }
     }
-    if let Some(outbox) = upload.outbox() {
-        let frame = GuestFrame::TransferFailed(TransferFailedFrame {
-            transfer_id: upload.transfer_id,
-            error: error.clone(),
-        });
-        tokio::spawn(async move {
-            let _ = outbox.send_control(&frame).await;
-        });
-    }
-    UploadEnd::Failed(error)
 }
 
 /// A download: the host's credit for it, which the reader raises.
@@ -391,6 +452,8 @@ fn fail(
 pub(crate) struct Download {
     pub(crate) transfer_id: u64,
     credit: Mutex<DownloadCredit>,
+    /// The host gave it up: it sends no more, and no end.
+    stopped: AtomicBool,
     changed: watch::Sender<u64>,
 }
 
@@ -399,6 +462,7 @@ impl Download {
         Download {
             transfer_id,
             credit: Mutex::new(DownloadCredit::new(offset, end, window)),
+            stopped: AtomicBool::new(false),
             changed: watch::channel(0).0,
         }
     }
@@ -406,6 +470,16 @@ impl Download {
     /// The host raised its credit.
     pub(crate) fn grant(&self, up_to: u64) {
         self.credit.lock().grant(up_to);
+        self.wake();
+    }
+
+    /// The host gave the download up.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    fn wake(&self) {
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));
     }
@@ -414,13 +488,30 @@ impl Download {
 /// Sends a download's bytes within the host's credit, then its end behind the last bytes.
 pub(crate) async fn send_download(
     download: Arc<Download>,
-    source: Box<dyn DownloadSource>,
+    source: OpenSource,
     digest: bool,
     outbox: Outbox,
 ) {
+    let OpenSource { source, place } = source;
+    let end = download_end(&download, source, digest, &outbox).await;
+    // The file is closed.
+    drop(place);
+    if let Some(end) = end
+        && let Ok(bytes) = crate::frames::encode_guest(&end_frame(download.transfer_id, end))
+    {
+        let _ = outbox.send_file(Frame::Whole(bytes)).await;
+    }
+}
+
+/// How a download ended; `None` where its connection did first, or the host gave it up.
+async fn download_end(
+    download: &Download,
+    source: Box<dyn DownloadSource>,
+    digest: bool,
+    outbox: &Outbox,
+) -> Option<TransferEnd> {
     let mut changes = download.changed.subscribe();
-    let mut source = Some(source);
-    let mut hasher = digest.then(Sha256::new);
+    let mut reading = Reading::new(source, digest);
     let mut moved = 0u64;
     loop {
         let (offset, want, done) = {
@@ -431,94 +522,111 @@ pub(crate) async fn send_download(
                 credit.done(),
             )
         };
+        if download.stopped.load(Ordering::Acquire) {
+            return None;
+        }
         if done {
             break;
         }
         if want == 0 {
-            let changed = tokio::select! {
-                changed = changes.changed() => changed.is_ok(),
-                () = outbox.closed() => false,
-            };
-            if !changed {
-                return;
+            tokio::select! {
+                changed = changes.changed() => changed.ok()?,
+                () = outbox.closed() => return None,
             }
             continue;
         }
-        let Some(reader) = source.take() else {
-            return;
-        };
         let read = tokio::task::spawn_blocking(move || {
-            let mut reader = reader;
-            let mut buffer = vec![0u8; want as usize];
-            let mut filled = 0;
-            let result = loop {
-                if filled == buffer.len() {
-                    break Ok(filled);
-                }
-                match reader.read_at(offset + filled as u64, &mut buffer[filled..]) {
-                    Ok(0) => break Ok(filled),
-                    Ok(n) => filled += n,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(error) => break Err(error),
-                }
-            };
-            buffer.truncate(filled);
-            (reader, buffer, result)
-        })
-        .await;
-        let Ok((reader, buffer, result)) = read else {
-            return;
+            let chunk = reading.chunk(offset, want);
+            (reading, chunk)
+        });
+        let Ok((reader, read)) = read.await else {
+            return Some(TransferEnd::Failed(internal(
+                "the download's reader stopped",
+            )));
         };
-        source = Some(reader);
-        let read = match result {
-            Ok(read) => read,
+        reading = reader;
+        let data = match read {
+            Ok(data) => data,
             Err(error) => {
-                let _ = outbox
-                    .send_file(failed_frame(
-                        download.transfer_id,
-                        internal(format!("cannot read the file: {error}")),
-                    ))
-                    .await;
-                return;
+                return Some(TransferEnd::Failed(internal(format!(
+                    "cannot read the file: {error}"
+                ))));
             }
         };
-        if read == 0 {
-            download.credit.lock().truncate(offset);
-            break;
+        let read = data.len() as u64;
+        if read > 0 {
+            let frame = file_output(download.transfer_id, offset, data).ok()?;
+            outbox.send_file(Frame::Split(frame)).await.ok()?;
         }
-        let data = Bytes::from(buffer);
-        if let Some(hasher) = &mut hasher {
-            hasher.update(&data);
-        }
-        let Ok(frame) = file_output(download.transfer_id, offset, data) else {
-            return;
-        };
-        if outbox.send_file(Frame::Split(frame)).await.is_err() {
-            return;
-        }
-        moved += read as u64;
+        moved += read;
         let mut credit = download.credit.lock();
-        credit.sent_bytes(read as u64);
-        if (read as u64) < want {
+        credit.sent_bytes(read);
+        if read < want {
             let sent = credit.sent();
             credit.truncate(sent);
         }
     }
-    let ended = GuestFrame::TransferEnded(TransferEndedFrame {
-        transfer_id: download.transfer_id,
-        result: TransferResult {
-            bytes: moved,
-            sha256: hasher.map(|hasher| hex(&hasher.finalize())),
-        },
-    });
-    if let Ok(bytes) = crate::frames::encode_guest(&ended) {
-        let _ = outbox.send_file(Frame::Whole(bytes)).await;
-    }
+    Some(TransferEnd::Done(TransferResult {
+        bytes: moved,
+        sha256: reading.hasher.map(|hasher| hex(&hasher.finalize())),
+    }))
 }
 
-fn failed_frame(transfer_id: u64, error: AgentError) -> Frame {
-    let frame = GuestFrame::TransferFailed(TransferFailedFrame { transfer_id, error });
-    Frame::Whole(crate::frames::encode_guest(&frame).unwrap_or_default())
+/// The buffers a download uses in turn: one is read into while the other is on its way.
+const BUFFERS: usize = 2;
+
+/// What reads a download, on the blocking pool: its file, and the digest of what was read.
+struct Reading {
+    source: Box<dyn DownloadSource>,
+    hasher: Option<Sha256>,
+    /// The chunks sent last. One that is written is read into again: a new buffer of a chunk's
+    /// size costs a mapping, and a fault for each of its pages.
+    sent: VecDeque<Bytes>,
+}
+
+impl Reading {
+    fn new(source: Box<dyn DownloadSource>, digest: bool) -> Reading {
+        Reading {
+            source,
+            hasher: digest.then(Sha256::new),
+            sent: VecDeque::with_capacity(BUFFERS),
+        }
+    }
+
+    fn buffer(&mut self) -> BytesMut {
+        let written = self.sent.iter().position(Bytes::is_unique);
+        written
+            .and_then(|at| self.sent.remove(at))
+            .and_then(|chunk| chunk.try_into_mut().ok())
+            .unwrap_or_default()
+    }
+
+    /// Reads up to `want` bytes at `offset`; fewer at the file's end alone.
+    fn chunk(&mut self, offset: u64, want: u64) -> std::io::Result<Bytes> {
+        let mut buffer = self.buffer();
+        buffer.resize(usize::try_from(want).unwrap_or(0), 0);
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let read = self
+                .source
+                .read_at(offset + filled as u64, &mut buffer[filled..]);
+            match read {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        buffer.truncate(filled);
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(&buffer);
+        }
+        let chunk = buffer.freeze();
+        if self.sent.len() < BUFFERS {
+            self.sent.push_back(chunk.clone());
+        }
+        Ok(chunk)
+    }
 }
 
 #[cfg(test)]

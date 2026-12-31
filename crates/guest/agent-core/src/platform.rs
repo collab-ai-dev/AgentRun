@@ -98,13 +98,33 @@ pub enum Signal {
     Kill,
 }
 
-/// How a process's leader ended.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// How a process's leader ended. It has no default: 0 says that it did well, which nobody may make
+/// up.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitInfo {
-    /// Its exit status, or 128 plus the signal that ended it; -1 when it never ran.
+    /// Its exit status, or 128 plus the signal that ended it; -1 when it never ran, or when how it
+    /// ended is not known.
     pub code: i64,
-    /// Why it never ran.
+    /// Why it never ran, or why its end is not known.
     pub setup_error: Option<String>,
+}
+
+impl ExitInfo {
+    /// The end by `code`.
+    pub fn ended(code: i64) -> ExitInfo {
+        ExitInfo {
+            code,
+            setup_error: None,
+        }
+    }
+
+    /// An end that nobody saw, or a process that never ran.
+    pub fn unknown(why: impl Into<String>) -> ExitInfo {
+        ExitInfo {
+            code: -1,
+            setup_error: Some(why.into()),
+        }
+    }
 }
 
 /// The handle of a started process.
@@ -206,7 +226,8 @@ pub struct UploadOpen {
 }
 
 /// An upload's file. Its calls block; the core makes them on the blocking pool, one job of an
-/// upload at a time, and never calls `fsync`.
+/// upload at a time, and never calls `fsync`. One that is dropped without a commit leaves no more
+/// behind than one that was aborted.
 pub trait UploadSink: Send + 'static {
     /// Writes `data` at `offset`.
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;

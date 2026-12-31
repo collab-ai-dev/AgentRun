@@ -58,7 +58,7 @@ fn an_output_frame_is_the_frame_prost_writes() {
 
 #[test]
 fn a_credit_frame_decodes() {
-    let frame = file_credit(3, 4096).unwrap();
+    let frame = credit_frame(CreditOf::Upload(3), 4096).unwrap();
     assert_eq!(
         frame,
         prost_frame(guest_envelope::Payload::FileCredit(FileCredit {

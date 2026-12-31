@@ -96,7 +96,7 @@ impl BindingState {
     /// What `request` does, or its refusal.
     pub fn bootstrap(&self, request: &ServiceBootstrap) -> Result<BootstrapStep, AgentError> {
         match &self.binding {
-            None if request.adopt => Err(agentrun_agent_core::not_found(
+            None if request.adopt => Err(agentrun_agent_core::conflict(
                 "the service holds no binding to adopt: the agent started again",
             )),
             None => Ok(BootstrapStep::Bind),

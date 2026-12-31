@@ -4,6 +4,7 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use agentrun_guest_wire::operations::{ErrorFrame, GuestFrame, HelloAck, HostFrame};
 use agentrun_guest_wire::{AgentError, GuestWireVersion, decode_control, encode_control};
@@ -92,6 +93,27 @@ pub fn unbound() -> AgentError {
     }
 }
 
+/// How long an unbound service waits for a connection's first frame: as long as the agent waits
+/// for a hello.
+const FIRST_FRAME: Duration = Duration::from_secs(10);
+
+/// The first frame of `stream`, its header in front, and whether its length is one the wire has;
+/// `None` where the peer ended or fell silent before. Its bytes take room as they come.
+async fn first_frame<T: AsyncRead + Unpin>(stream: &mut T) -> Option<(Vec<u8>, bool)> {
+    let read = async {
+        let mut header = [0u8; agentrun_guest_wire::FRAME_HEADER_BYTES];
+        stream.read_exact(&mut header).await.ok()?;
+        let mut frame = header.to_vec();
+        let Ok(length) = agentrun_guest_wire::payload_length(header) else {
+            return Some((frame, false));
+        };
+        let mut payload = stream.take(length as u64);
+        let read = payload.read_to_end(&mut frame).await.ok()?;
+        (read == length).then_some((frame, true))
+    };
+    tokio::time::timeout(FIRST_FRAME, read).await.ok()?
+}
+
 /// Passes a bound service's connection on; reads an unbound one's first frame and passes it on
 /// where the service was bound meanwhile, else answers it with the error and closes it.
 pub async fn admit<T>(mut stream: T, service: &Service, build: &str) -> Option<Prefixed<T>>
@@ -101,20 +123,13 @@ where
     if service.bound() {
         return Some(Prefixed::new(Vec::new(), stream));
     }
-    let mut header = [0u8; agentrun_guest_wire::FRAME_HEADER_BYTES];
-    stream.read_exact(&mut header).await.ok()?;
-    let length = agentrun_guest_wire::payload_length(header).ok();
-    let mut frame = header.to_vec();
-    if let Some(length) = length {
-        frame.resize(header.len() + length, 0);
-        stream.read_exact(&mut frame[header.len()..]).await.ok()?;
-    }
+    let (frame, whole) = first_frame(&mut stream).await?;
     if service.bound() {
         return Some(Prefixed::new(frame, stream));
     }
-    let hello = length.is_some()
+    let hello = whole
         && matches!(
-            decode_control::<HostFrame>(&frame[header.len()..]),
+            decode_control::<HostFrame>(&frame[agentrun_guest_wire::FRAME_HEADER_BYTES..]),
             Ok(HostFrame::Hello(_))
         );
     let mut answer = Vec::new();

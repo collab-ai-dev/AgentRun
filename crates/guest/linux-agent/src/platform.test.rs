@@ -25,13 +25,19 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         privileged: false,
         oom: Arc::default(),
     };
-    let application = Arc::new(crate::application::Application::new(Arc::new(
-        crate::application::LinuxAppHost {
+    let environment = Arc::new(crate::application::HeldEnvironment::new(
+        crate::application::Environment::new(EPOCH.to_owned()),
+        dir.join("environment.env"),
+    ));
+    let held = Arc::clone(&environment);
+    let application = Arc::new(crate::application::Application::new(
+        Arc::new(crate::application::LinuxAppHost {
             births: births.clone(),
             launcher: launcher.clone(),
             sentry: None,
-        },
-    )));
+        }),
+        Arc::new(move || held.get()),
+    ));
     LinuxGuest {
         rootfs: RootfsState {
             transport: RootfsTransport::Block,
@@ -90,10 +96,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         oom: Arc::new(OomRecord::default()),
         metadata: Arc::new(Metadata::default()),
         started: Instant::now(),
-        environment: Arc::new(crate::application::HeldEnvironment::new(
-            crate::application::Environment::new(EPOCH.to_owned()),
-            dir.join("environment.env"),
-        )),
+        environment,
         application,
         places: crate::within::Places::root(),
         storage: crate::storage::Storage::new(crate::within::Places::root(), None),
@@ -600,4 +603,30 @@ async fn the_agent_keeps_the_wire_scenarios() {
         run(&mut open, &system, retention)
     });
     kept.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_metadata_redirect_that_does_not_attach_is_tried_again_beside_one_server() {
+    let metadata = Metadata {
+        cgroup: Some("/sys/fs/cgroup".to_owned()),
+        ..Metadata::default()
+    };
+    let ports = Mutex::new(Vec::new());
+    let attach = |_: &str, port| {
+        let mut ports = ports.lock();
+        ports.push(port);
+        if ports.len() < 4 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(std::fs::File::open("/dev/null")?.into())
+    };
+    for turn in 1..=5 {
+        let served = metadata
+            .serve_with(format!("document {turn}"), attach)
+            .await;
+        assert_eq!(served.is_ok(), turn >= 4, "{turn}");
+    }
+    let ports = ports.lock();
+    assert_eq!(ports.len(), 4, "an attached redirect is left alone");
+    assert!(ports.iter().all(|port| *port == ports[0]), "{ports:?}");
 }

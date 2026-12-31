@@ -64,7 +64,7 @@ pub fn refusal_of(operation: &str) -> Option<&'static str> {
             "a Windows template starts no application"
         }
         "serve_metadata" => "a Windows guest runs no SDK daemon",
-        "create_session" | "session_input" | "resize_pty" | "close_session" => {
+        "create_session" | "resize_pty" | "close_session" => {
             "a Windows guest has no sessions or PTYs; executions carry commands"
         }
         "watch_files" => "a Windows guest watches no files",

@@ -25,28 +25,30 @@
 //! - **Liveness.** Where the declaration's supervision names a liveness, it is checked like a
 //!   named execution's: every `period_ms` from `initial_delay_ms` after each start, and
 //!   `failure_threshold` failures in a row end the process (SIGTERM to its group, SIGKILL after
-//!   10 s), which the restart policy counts as a failure. No check runs while the agent's
-//!   checks are held (a freeze or a `before_checkpoint` hook), and after a restore's seed each
-//!   check waits out its initial delay again.
+//!   10 s), which the restart policy counts as a failure. No check runs and no restart begins while
+//!   the agent holds them (a freeze, or a hook that closed the application for a capture), and
+//!   after a restore's seed and the end of such a hold each check waits out its initial delay
+//!   again. The metrics report it under its reserved name beside the named executions.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agentrun_agent_core::{BoxFuture, conflict, refusal};
 use agentrun_guest_wire::AgentError;
+use agentrun_guest_wire::handshake::READINESS_CHECK_BOUND;
 use agentrun_guest_wire::operations::{
     AgentErrorCode, ApplicationPhase, ApplicationProbe, ApplicationStatus, EnvironmentApplyMode,
     EnvironmentSnapshot, ExecRequest, LivenessProbe, RestartApplicationRequest, RestartPolicy,
-    SetEnvironmentRequest, StartApplicationRequest,
+    SetEnvironmentRequest, StartApplicationRequest, SupervisedCommand, SupervisedEnd,
 };
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::env_file::{EnvFile, RESERVED_PREFIX, valid_name};
 
-/// The reserved name of the template's application.
-pub const APPLICATION_NAME: &str = "template-start";
+pub use agentrun_agent_core::APPLICATION_NAME;
 
 /// The grace between SIGTERM and SIGKILL of a replaced application.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -269,6 +271,8 @@ pub struct Launched {
     pub exit: watch::Receiver<Option<i64>>,
     /// The last of its standard error.
     pub said: Arc<LastOutput>,
+    /// Whether it ended for the guest's memory: known once its exit is.
+    pub for_memory: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Launched {
@@ -300,6 +304,19 @@ pub trait AppHost: Send + Sync + 'static {
     ) -> BoxFuture<bool>;
 }
 
+/// The code of a launched process once it ended, unless what it launched runs on by itself.
+async fn failed_exit(
+    exit: &mut watch::Receiver<Option<i64>>,
+    declaration: &StartApplicationRequest,
+) -> i64 {
+    let ended =
+        |code: &Option<i64>| code.is_some_and(|code| !launched_what_runs(declaration, code));
+    match exit.wait_for(ended).await.map(|code| *code) {
+        Ok(Some(code)) => code,
+        _ => std::future::pending().await,
+    }
+}
+
 /// Waits for a launched process's exit, at most `wait`; the code where it ended.
 pub async fn wait_exit(exit: &mut watch::Receiver<Option<i64>>, wait: Duration) -> Option<i64> {
     let ended = tokio::time::timeout(wait, exit.wait_for(Option::is_some)).await;
@@ -325,11 +342,12 @@ async fn run_to_end<H: AppHost>(
     Ok(code)
 }
 
-/// What holds the application's liveness checks, as it holds a named execution's.
+/// What holds the application's liveness checks and restarts, as it holds a named execution's.
 pub trait CheckGate: Send + Sync + 'static {
-    /// What holds every liveness check.
+    /// What holds every liveness check and restart.
     fn holds(&self) -> agentrun_agent_core::CheckHolds;
-    /// Moves at each restore's seed: a check then waits out its initial delay again.
+    /// Moves at each restore's seed and at the end of a hook's hold: a check then waits out its
+    /// initial delay again.
     fn restores(&self) -> watch::Receiver<u64>;
 }
 
@@ -436,30 +454,48 @@ async fn restored(restores: &mut Option<watch::Receiver<u64>>) {
     }
 }
 
+/// What the supervision did, as the metrics report it beside the named executions'.
+#[derive(Clone, Copy, Debug, Default)]
+struct Counts {
+    restarts: u64,
+    liveness_kills: u64,
+    last_end: Option<SupervisedEnd>,
+}
+
 /// The application's state.
 #[derive(Default)]
 struct State {
+    counts: Counts,
     declaration: Option<StartApplicationRequest>,
     generation: u64,
     phase: Option<ApplicationPhase>,
+    /// The epoch and the revision of the environment its last launch took.
     environment: (String, u64),
-    /// The environment the application's launches take.
-    env: BTreeMap<String, String>,
     running: Option<Running>,
     failure: Option<Failure>,
     /// The last replacement.
     last: Option<Replacement>,
 }
 
-/// A replacement that was answered: what it asked, and its outcome.
+/// A replacement: what it asked, and its outcome once it has one.
 struct Replacement {
     key: String,
     /// The epoch and the revision of the environment it was asked under.
     environment: (String, u64),
-    outcome: ApplicationStatus,
+    outcome: Option<ApplicationStatus>,
 }
 
 impl State {
+    /// The replacement `key` under `environment` begins: the status names it from now on.
+    fn begins(&mut self, key: &str, environment: &Environment) {
+        self.phase = Some(ApplicationPhase::Stopping);
+        self.last = Some(Replacement {
+            key: key.to_owned(),
+            environment: (environment.epoch.clone(), environment.revision),
+            outcome: None,
+        });
+    }
+
     /// Keeps `outcome` as what the replacement `key` under `environment` answers from now on.
     fn answered(
         &mut self,
@@ -471,7 +507,7 @@ impl State {
         self.last = Some(Replacement {
             key: key.to_owned(),
             environment: (environment.epoch.clone(), environment.revision),
-            outcome: outcome.clone(),
+            outcome: Some(outcome.clone()),
         });
         outcome
     }
@@ -502,6 +538,9 @@ impl From<String> for Failure {
     }
 }
 
+/// The environment the agent holds now.
+type Now = Arc<dyn Fn() -> Environment + Send + Sync>;
+
 /// Ends a launch's process group: `true` for SIGKILL, `false` for SIGTERM.
 type Stopper = Arc<dyn Fn(bool) + Send + Sync>;
 
@@ -514,6 +553,8 @@ struct Running {
 /// The template's application.
 pub struct Application<H: AppHost> {
     host: Arc<H>,
+    /// Asked at each launch: what was held at an earlier one may be another run's, or taken back.
+    environment: Now,
     state: Arc<Mutex<State>>,
     gate: Gate,
     /// Serializes starts, replacements and what a supervision does with an end.
@@ -531,10 +572,11 @@ impl<H: AppHost> std::fmt::Debug for Application<H> {
 }
 
 impl<H: AppHost> Application<H> {
-    /// No application yet, over `host`.
-    pub fn new(host: Arc<H>) -> Application<H> {
+    /// No application yet, over `host`, whose launches take what `environment` answers then.
+    pub fn new(host: Arc<H>, environment: Now) -> Application<H> {
         Application {
             host,
+            environment,
             state: Arc::new(Mutex::new(State::default())),
             gate: Arc::new(Mutex::new(None)),
             turn: Arc::default(),
@@ -546,20 +588,36 @@ impl<H: AppHost> Application<H> {
         *self.gate.lock() = Some(gate);
     }
 
-    /// The application as it stands under `environment`.
-    pub fn status(&self, environment: &Environment) -> ApplicationStatus {
+    /// What the agent did with the application that it supervises; none where it supervises none.
+    pub fn supervised(&self) -> Option<SupervisedCommand> {
         let state = self.state.lock();
-        status_of(&state, environment)
+        state.declaration.as_ref()?.command.supervision.as_ref()?;
+        let running = state.running.as_ref();
+        Some(SupervisedCommand {
+            name: APPLICATION_NAME.to_owned(),
+            running: running.is_some_and(|running| running.exit.borrow().is_none()),
+            execution_id: running.map(|running| running.id),
+            restarts: state.counts.restarts,
+            liveness_kills: state.counts.liveness_kills,
+            last_end: state.counts.last_end,
+        })
+    }
+
+    /// The application as it stands.
+    pub fn status(&self) -> ApplicationStatus {
+        let environment = (self.environment)();
+        let state = self.state.lock();
+        status_of(&state, &environment)
     }
 
     /// Launches the declared application once; the node owns its readiness.
     pub async fn start(
         &self,
         request: StartApplicationRequest,
-        environment: &Environment,
     ) -> Result<ApplicationStatus, AgentError> {
         check_declaration(&request)?;
         let _turn = self.turn.lock().await;
+        let environment = &(self.environment)();
         {
             let state = self.state.lock();
             if let Some(held) = &state.declaration {
@@ -570,10 +628,9 @@ impl<H: AppHost> Application<H> {
             }
         }
         let env = launch_env(&request, environment);
-        let launched = self.host.launch(request.command.clone(), env.clone()).await;
+        let launched = self.host.launch(request.command.clone(), env).await;
         let mut state = self.state.lock();
         state.declaration = Some(request);
-        state.env = env;
         state.generation = 1;
         state.environment = (environment.epoch.clone(), environment.revision);
         match launched {
@@ -597,17 +654,18 @@ impl<H: AppHost> Application<H> {
         &self,
         key: &str,
         request: &RestartApplicationRequest,
-        environment: &Environment,
     ) -> Result<ApplicationStatus, AgentError> {
         let _turn = self.turn.lock().await;
+        let environment = &(self.environment)();
         let (declaration, generation, running, before) = {
             let state = self.state.lock();
             if let Some(last) = &state.last
                 && last.key == key
                 && last.environment.0 == environment.epoch
                 && last.environment.1 == environment.revision
+                && let Some(outcome) = &last.outcome
             {
-                return Ok(last.outcome.clone());
+                return Ok(outcome.clone());
             }
             let Some(declaration) = state.declaration.clone() else {
                 return Err(refusal(
@@ -642,7 +700,7 @@ impl<H: AppHost> Application<H> {
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(u64::from(request.wait_ms));
         let env = launch_env(&declaration, environment);
-        self.state.lock().phase = Some(ApplicationPhase::Stopping);
+        self.state.lock().begins(key, environment);
         if let Err(reason) = self.end_run(&declaration, running, &env, deadline).await {
             // The run before is the application still: its supervision, which waits for this turn,
             // judges it as if nothing had been asked.
@@ -659,7 +717,6 @@ impl<H: AppHost> Application<H> {
             state.generation = next;
             state.phase = Some(ApplicationPhase::Starting);
             state.environment = (environment.epoch.clone(), environment.revision);
-            state.env = env.clone();
             // The supervision of the run before ends here: another generation runs.
             state.running = None;
         }
@@ -751,35 +808,47 @@ impl<H: AppHost> Application<H> {
             .map_err(|error| format!("the application did not start: {}", error.message))?;
         let readiness = &declaration.readiness;
         let period = Duration::from_millis(u64::from(readiness.period_ms.max(1)));
-        let timeout = Duration::from_millis(u64::from(readiness.timeout_ms.max(1)));
+        let within = Duration::from_millis(u64::from(readiness.timeout_ms.max(1)));
+        // The limit of the whole readiness, as at the first start, and not of one check.
+        let began = tokio::time::Instant::now();
+        let until = deadline.min(began + within);
+        let mut exit = launched.exit.clone();
         let ready = loop {
-            let left = left_until(deadline);
+            let left = left_until(until);
             if left.is_zero() {
                 break false;
             }
-            let ended = *launched.exit.borrow();
-            if let Some(code) = ended
-                && !launched_what_runs(declaration, code)
-            {
-                return Err(Failure {
-                    reason: format!("the application exited {code}"),
-                    exit_code: Some(code),
-                    last_output: launched.said.of_ended().await,
-                });
-            }
-            if self
-                .host
-                .check(
-                    readiness.probe.clone(),
-                    beside(&declaration.command),
-                    env.clone(),
-                    timeout.min(left),
-                )
-                .await
-            {
+            let checked = async {
+                let passed = self
+                    .host
+                    .check(
+                        readiness.probe.clone(),
+                        beside(&declaration.command),
+                        env.clone(),
+                        left.min(READINESS_CHECK_BOUND),
+                    )
+                    .await;
+                if !passed {
+                    tokio::time::sleep(period.min(left_until(until))).await;
+                }
+                passed
+            };
+            // An application that ended is not waited for, whatever a check of it does.
+            let passed = tokio::select! {
+                biased;
+                code = failed_exit(&mut exit, declaration) => {
+                    let how = exit_text(code, launched.for_memory.load(Ordering::SeqCst));
+                    return Err(Failure {
+                        reason: format!("the application exited {how}"),
+                        exit_code: Some(code),
+                        last_output: launched.said.of_ended().await,
+                    });
+                }
+                passed = checked => passed,
+            };
+            if passed {
                 break true;
             }
-            tokio::time::sleep(period.min(left_until(deadline))).await;
         };
         if !ready {
             // What a launcher left running ends by the stop command alone.
@@ -787,7 +856,10 @@ impl<H: AppHost> Application<H> {
             let stopped = self.stop(declaration, &env, FAILED_STOP, after).await;
             let mut exit = launched.exit.clone();
             let ended = end_process(&*launched.signal, &mut exit, STOP_GRACE).await;
-            let mut reason = "the readiness check did not pass".to_owned();
+            let mut reason = format!(
+                "the readiness check did not pass within {} ms",
+                until.saturating_duration_since(began).as_millis()
+            );
             if let Err(stop) = stopped {
                 reason = format!("{reason}; {stop}");
             }
@@ -817,6 +889,7 @@ impl<H: AppHost> Application<H> {
             signal,
             exit,
             said,
+            for_memory,
         } = launched;
         let signal: Stopper = Arc::from(signal);
         let running = Running {
@@ -826,6 +899,7 @@ impl<H: AppHost> Application<H> {
         };
         let state = Arc::clone(&self.state);
         let host = Arc::clone(&self.host);
+        let now = Arc::clone(&self.environment);
         let gate = Arc::clone(&self.gate);
         let turn = Arc::clone(&self.turn);
         let mut signal = Arc::clone(&running.signal);
@@ -833,6 +907,7 @@ impl<H: AppHost> Application<H> {
             let mut id = id;
             let mut exit = exit;
             let mut said = said;
+            let mut for_memory = for_memory;
             let mut pause = RESTART_FIRST;
             loop {
                 let started = tokio::time::Instant::now();
@@ -846,12 +921,20 @@ impl<H: AppHost> Application<H> {
                     return;
                 };
                 let last_output = said.of_ended().await;
+                let for_memory_now = for_memory.load(Ordering::SeqCst);
                 {
                     let _turn = turn.lock().await;
                     let mut held = state.lock();
                     if !held.is_run(generation, id) {
                         return;
                     }
+                    held.counts.liveness_kills += u64::from(by_liveness);
+                    held.counts.last_end = Some(SupervisedEnd {
+                        exit_code: i32::try_from(code).unwrap_or(-1),
+                        oom_killed: for_memory_now,
+                        liveness: by_liveness,
+                        at_unix_ms: unix_ms(),
+                    });
                     let Some(declaration) = held.declaration.clone() else {
                         return;
                     };
@@ -875,8 +958,9 @@ impl<H: AppHost> Application<H> {
                             } else {
                                 "exited"
                             };
+                            let code_text = exit_text(code, for_memory_now);
                             held.failure = Some(Failure {
-                                reason: format!("the application {how} {code}"),
+                                reason: format!("the application {how} {code_text}"),
                                 exit_code: Some(code),
                                 last_output,
                             });
@@ -890,8 +974,16 @@ impl<H: AppHost> Application<H> {
                 let next = loop {
                     tokio::time::sleep(pause).await;
                     pause = (pause * 2).min(RESTART_MOST);
-                    // Held until the new run is the application's: a replacement ends it then.
-                    let _turn = turn.lock().await;
+                    // Held until the new run is the application's: a replacement ends it then. What
+                    // a hook closed for a capture does not start again before it is over.
+                    let _turn = loop {
+                        agentrun_agent_core::unheld(|| holds_of(&gate)).await;
+                        let turn = turn.lock().await;
+                        if !holds_of(&gate).held {
+                            break turn;
+                        }
+                    };
+                    let environment = now();
                     let (command, env) = {
                         let held = state.lock();
                         if !held.is_run(generation, id) {
@@ -900,7 +992,8 @@ impl<H: AppHost> Application<H> {
                         let Some(declaration) = &held.declaration else {
                             return;
                         };
-                        (declaration.command.clone(), held.env.clone())
+                        let env = launch_env(declaration, &environment);
+                        (declaration.command.clone(), env)
                     };
                     let launched = host.launch(command, env).await;
                     let mut held = state.lock();
@@ -910,13 +1003,15 @@ impl<H: AppHost> Application<H> {
                                 held.phase = Some(ApplicationPhase::Running);
                                 held.failure = None;
                             }
+                            held.counts.restarts += 1;
+                            held.environment = (environment.epoch, environment.revision);
                             signal = Arc::from(next.signal);
                             held.running = Some(Running {
                                 id: next.id,
                                 signal: Arc::clone(&signal),
                                 exit: next.exit.clone(),
                             });
-                            break (next.id, next.exit, next.said);
+                            break (next.id, next.exit, next.said, next.for_memory);
                         }
                         Err(error) => {
                             let reason = &error.message;
@@ -926,7 +1021,7 @@ impl<H: AppHost> Application<H> {
                         }
                     }
                 };
-                (id, exit, said) = next;
+                (id, exit, said, for_memory) = next;
             }
         });
         running
@@ -937,6 +1032,22 @@ impl<H: AppHost> Application<H> {
 /// declares how that is stopped.
 fn launched_what_runs(declaration: &StartApplicationRequest, code: i64) -> bool {
     code == 0 && declaration.stop.is_some()
+}
+
+/// An exit code as a failure tells it.
+fn exit_text(code: i64, for_memory: bool) -> String {
+    match for_memory {
+        true => format!("{code}: the guest ran out of memory"),
+        false => code.to_string(),
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// The time left until `deadline`.
@@ -974,6 +1085,7 @@ fn beside(command: &ExecRequest) -> ExecRequest {
         name: None,
         supervision: None,
         oom_score_adj: None,
+        output_window: None,
     }
 }
 
@@ -1078,23 +1190,26 @@ impl AppHost for LinuxAppHost {
             let control: Arc<dyn agentrun_agent_core::ProcessControl> = Arc::from(spawned.control);
             let (ended, exit) = watch::channel(None);
             let waited = Arc::clone(&control);
-            let ends = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ends = Arc::new(AtomicBool::new(false));
             let is_ended = Arc::clone(&ends);
+            let for_memory = Arc::new(AtomicBool::new(false));
+            let was_for_memory = Arc::clone(&for_memory);
             tokio::spawn(async move {
                 let info = waited.exited().await;
+                was_for_memory.store(waited.oom_killed(&info), Ordering::SeqCst);
                 // What is left of a group that was told to end goes with its leader: the next run
                 // needs its port. Before the reap, while the group's ID is still its own.
-                if is_ended.load(std::sync::atomic::Ordering::SeqCst) {
+                if is_ended.load(Ordering::SeqCst) {
                     let _ = waited.signal(Signal::Kill);
                 }
                 waited.reap();
                 let _ = ended.send(Some(info.code));
             });
-            let id = LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = LAUNCHES.fetch_add(1, Ordering::Relaxed);
             Ok(Launched {
                 id,
                 signal: Box::new(move |kill| {
-                    ends.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ends.store(true, Ordering::SeqCst);
                     let _ = control.signal(if kill {
                         Signal::Kill
                     } else {
@@ -1103,6 +1218,7 @@ impl AppHost for LinuxAppHost {
                 }),
                 exit,
                 said,
+                for_memory,
             })
         })
     }

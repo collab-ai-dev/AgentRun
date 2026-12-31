@@ -27,7 +27,9 @@ mod linux {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use agentrun_agent_core::{Agent, ForwardTimings, Forwarder, GuestPlatform};
+    use agentrun_agent_core::{
+        Agent, ConnectionSlot, ForwardTimings, Forwarder, GuestPlatform, Tally,
+    };
     use agentrun_agent_state::AgentBounds;
     use parking_lot::Mutex;
 
@@ -42,7 +44,7 @@ mod linux {
     use crate::platform::{LinuxGuest, Metadata, uptime_us, vm_generation_device};
     use crate::seed::{MACHINE_ID_FILE, SeedTaker, machine_id_of_uuid, write_machine_id};
     use crate::spawn::{Births, FdStream, Launcher};
-    use crate::vsock::{AGENT_PORT, FORWARD_PORT, VsockListener, accept_loop};
+    use crate::vsock::{AGENT_PORT, FORWARD_PORT, MANAGEMENT_PORT, VsockListener, accept_loop};
     use crate::{cgroup, log, reaper};
 
     /// The program the kernel runs for each device, queue and mount that it announces. The
@@ -91,7 +93,9 @@ mod linux {
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
             .map_err(system("read the mount table"))?;
         let rootfs = rootfs(&parse_mountinfo(&mountinfo), &boot, held_by_kernel);
-        raise_descriptor_limit(AgentBounds::DEFAULT.descriptor_need())?;
+        let bounds = AgentBounds::DEFAULT;
+        let threads = bounds.threads(super::BLOCKING_THREADS, crate::spawn::BIRTH_THREADS);
+        raise_descriptor_limit(bounds.descriptor_need(threads))?;
         let pidfd = rustix::process::pidfd_open(
             rustix::process::getpid(),
             rustix::process::PidfdFlags::empty(),
@@ -179,13 +183,19 @@ mod linux {
                     }),
                 )
             });
-        let application = Arc::new(crate::application::Application::new(Arc::new(
-            crate::application::LinuxAppHost {
+        let environment = Arc::new(crate::application::HeldEnvironment::new(
+            crate::application::Environment::new(epoch),
+            crate::env_file::ENVIRONMENT_FILE.into(),
+        ));
+        let held = Arc::clone(&environment);
+        let application = Arc::new(crate::application::Application::new(
+            Arc::new(crate::application::LinuxAppHost {
                 births: births.clone(),
                 launcher: launcher.clone(),
                 sentry: sentry.clone(),
-            },
-        )));
+            }),
+            Arc::new(move || held.get()),
+        ));
         let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold::default());
         let reclaim_age = Arc::new(Mutex::new(boot.reclaim_min_age_ms));
         // In a sentry guest every path a request names is the tenant's.
@@ -216,10 +226,7 @@ mod linux {
             ready_uptime_us: AtomicU64::new(0),
             births: births.clone(),
             launcher,
-            environment: Arc::new(crate::application::HeldEnvironment::new(
-                crate::application::Environment::new(epoch),
-                crate::env_file::ENVIRONMENT_FILE.into(),
-            )),
+            environment,
             storage: crate::storage::Storage::new(
                 places.clone(),
                 sentry
@@ -273,6 +280,7 @@ mod linux {
         if let Some(log) = log_ready {
             tokio::spawn(read_kernel_log(log, Arc::clone(&oom)));
         }
+        let node = VsockListener::bind(MANAGEMENT_PORT).map_err(system("bind the node's port"))?;
         let wire = VsockListener::bind(AGENT_PORT).map_err(system("bind the agent's port"))?;
         let forwards =
             VsockListener::bind(FORWARD_PORT).map_err(system("bind the forward port"))?;
@@ -329,7 +337,7 @@ mod linux {
             log::line(&format!("the sentry's boot start did not run: {reason:?}"));
         }
         log::line(&format!(
-            "ready: {} listening on vsock {AGENT_PORT} and {FORWARD_PORT}",
+            "ready: {} listening on vsock {AGENT_PORT}, {FORWARD_PORT} and {MANAGEMENT_PORT}",
             crate::platform::BUILD
         ));
         // Else the first request of each kind compiles its own, in each guest that a checkpoint
@@ -341,16 +349,32 @@ mod linux {
                 log::line("a pattern of the agent's wire does not compile");
             }
         });
-        let serving = agent.clone();
-        let wire_loop = supervise(AGENT_PORT, wire, move |stream: FdStream| {
-            let agent = serving.clone();
-            async move {
-                let accepted = agent.platform().uptime_us();
-                if let Some(slot) = agent.admit_connection() {
-                    agent.serve(stream, slot, accepted).await;
+        let serving = |port: u32, admit: fn(&Agent<LinuxGuest>) -> Option<ConnectionSlot>| {
+            let (agent, full) = (agent.clone(), Arc::new(Tally::default()));
+            move |stream: FdStream| {
+                let (agent, full) = (agent.clone(), Arc::clone(&full));
+                async move {
+                    let accepted = agent.platform().uptime_us();
+                    if let Some(slot) = admit(&agent) {
+                        agent.serve(stream, slot, accepted).await;
+                    } else if let Some(count) = full.count() {
+                        log::line(&format!(
+                            "vsock port {port}: closed a connection past the bound ({count} so far)"
+                        ));
+                    }
                 }
             }
-        });
+        };
+        let wire_loop = supervise(
+            AGENT_PORT,
+            wire,
+            serving(AGENT_PORT, Agent::admit_connection),
+        );
+        let node_loop = supervise(
+            MANAGEMENT_PORT,
+            node,
+            serving(MANAGEMENT_PORT, Agent::admit_node_connection),
+        );
         let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default())
             .waking(Arc::clone(agent.rest()));
         tokio::spawn({
@@ -367,7 +391,7 @@ mod linux {
                 reaper::collect_orphans(android_init).await;
             }
         };
-        tokio::join!(wire_loop, forward_loop, orphans);
+        tokio::join!(wire_loop, node_loop, forward_loop, orphans);
         Ok(())
     }
 
@@ -481,7 +505,7 @@ mod linux {
                     }
                 },
             };
-            match tokio::spawn(accept_loop(listener, serve.clone())).await {
+            match tokio::spawn(accept_loop(port, listener, serve.clone())).await {
                 Ok(()) => return,
                 Err(_) => {
                     log::line(&format!(

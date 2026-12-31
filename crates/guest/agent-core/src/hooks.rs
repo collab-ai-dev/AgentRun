@@ -6,34 +6,44 @@
 //!   the points' rules is refused: an async hook that aborts, an async `before_checkpoint`, an
 //!   `after_restore` over 60 s, `on_expiry_abort` on anything but an aborting
 //!   `before_checkpoint`.
-//! - **Run.** `RunHook` names the point, the reason and the caller's wait; the hook runs for the
-//!   smaller of the wait and its own timeout, as the start's user, in its directory, with its
-//!   environment over the sandbox's and `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON`. An exec hook
-//!   passes on exit 0; past its time its group gets SIGTERM, then SIGKILL after 2 s, and the run
-//!   answers `timed_out` with the end of its standard error. An HTTP hook is a `POST` with no
-//!   body on the loopback, with the point and reason in headers, and passes on a 2xx status. A
-//!   sync run answers its outcome; an async run answers `started`, and its outcome goes to the
-//!   record. The last 8 runs of each point are kept.
-//! - **Hold.** A `before_checkpoint` run stops every supervised liveness check from its start
-//!   until an `after_restore` request, a restore's seed, or the run's wait plus 600 s.
-//! - **Keys.** A run is remembered under its key within the restore it ran in: a new restore
-//!   forgets the keys of the runs before it, so the same key runs the hook again.
+//! - **Run.** `RunHook` names the point, the reason and the caller's wait. One hook of the guest
+//!   runs at a time, the first asked for first; one whose turn does not come within the wait
+//!   answers `timed_out`. The hook runs for the smaller of what is left of the wait and its own
+//!   timeout, its start included, as the start's user, in its directory, with its environment over
+//!   the sandbox's and `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON`. An exec hook passes on exit 0;
+//!   past its time its group gets SIGTERM, and SIGKILL once its leader ended or after 2 s. An HTTP
+//!   hook is a `POST` with no body on the loopback, with the point and reason in headers, and
+//!   passes on a 2xx status. A run that did not pass says why: the end of its standard error, or
+//!   what became of the request. A sync run answers its outcome; an async run answers `started`,
+//!   and its outcome goes to the record. The last 8 runs of each point are kept.
+//! - **Hold.** From the start of `before_checkpoint` until the end of the `after_restore` that
+//!   follows, no supervised liveness is checked and nothing supervised is started again: the
+//!   application is closed on purpose. A restore keeps the hold until its `after_restore` ended;
+//!   without such a hook the hold ends with the request, or with the restore. Where neither comes,
+//!   it ends 600 s after the hook's time. The hook that runs last decides: an older `after_restore`
+//!   that ends does not end the hold of a newer capture. When the hold ends, each check waits out
+//!   its initial delay again.
+//! - **Keys.** A run is remembered under its key within the restore it was asked in: after a new
+//!   one the same key runs the hook again.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
     Hook, HookAction, HookFailure, HookMode, HookOutcome, HookPoint, HookPoints, HookReason,
     HookRun, OutputStream, RunHookRequest, RunHookResponse, SetHooksRequest,
 };
+use agentrun_guest_wire::{AgentError, IdempotencyKey};
 use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
-use crate::error::invalid;
-use crate::platform::{GuestPlatform, LaunchKind, LaunchSpec, Signal};
+use crate::agent::Shared;
+use crate::error::{internal, invalid};
+use crate::platform::{GuestPlatform, LaunchKind, LaunchSpec, Signal, SpawnedProcess};
 
 /// The runs kept of each point.
 pub const KEPT_RUNS: usize = 8;
@@ -43,12 +53,11 @@ pub const AFTER_RESTORE_MOST: Duration = Duration::from_secs(60);
 pub const EXEC_GRACE: Duration = Duration::from_secs(2);
 /// The bytes of an exec hook's standard error an answer carries.
 pub const STDERR_TAIL: usize = 2048;
-/// How long the checks stay held past a `before_checkpoint` run's wait.
-pub const HOLD_PAST_WAIT: Duration = Duration::from_secs(600);
+/// How long the checks stay held past a `before_checkpoint` hook that no `after_restore` follows:
+/// longer than any capture takes.
+pub const HOLD_PAST_RUN: Duration = Duration::from_secs(600);
 /// The time a hook's streams get to end after it.
 const STREAM_GRACE: Duration = Duration::from_secs(2);
-/// The keys of hook runs remembered for the restore, at most.
-const KEYS_KEPT: usize = 64;
 
 /// One kept run, by its sequence.
 #[derive(Clone, Copy, Debug)]
@@ -57,15 +66,36 @@ struct Kept {
     run: HookRun,
 }
 
-/// The hooks the agent holds, their runs and the checks' hold.
+/// The hooks the agent holds, their runs and what they hold.
 #[derive(Debug, Default)]
 pub(crate) struct Hooks {
     held: Mutex<Option<Arc<SetHooksRequest>>>,
     runs: Mutex<(u64, [VecDeque<Kept>; 2])>,
-    hold_until: Mutex<Option<Instant>>,
+    hold: Mutex<Option<Hold>>,
     /// The runs that held the checks so far.
-    holds_begun: std::sync::atomic::AtomicU64,
-    keys: Mutex<VecDeque<String>>,
+    holds_begun: AtomicU64,
+    /// The runs asked for so far.
+    asked: AtomicU64,
+    /// Held by the hook that runs: there is one at most.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The restores of this guest.
+    restores: AtomicU64,
+}
+
+/// What holds the checks and the restarts.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    /// Its end, where no counterpart ends it before; none after a restore, whose node asks for
+    /// the counterpart however long the guest waited in stock.
+    until: Option<Instant>,
+    /// The run that took it.
+    by: u64,
+}
+
+impl Hold {
+    fn stands(self) -> bool {
+        self.until.is_none_or(|until| Instant::now() < until)
+    }
 }
 
 fn index(point: HookPoint) -> usize {
@@ -145,7 +175,8 @@ pub(crate) struct Ran {
     pub(crate) outcome: Option<HookOutcome>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) http_status: Option<u32>,
-    pub(crate) stderr_tail: Option<String>,
+    /// The end of its standard error, or why it did not run or had no answer.
+    pub(crate) said: Option<String>,
 }
 
 impl Ran {
@@ -153,6 +184,13 @@ impl Ran {
         Ran {
             outcome: Some(outcome),
             ..Ran::default()
+        }
+    }
+
+    fn said(outcome: HookOutcome, why: &str) -> Ran {
+        Ran {
+            said: tail_text(why.as_bytes()),
+            ..Ran::outcome(outcome)
         }
     }
 }
@@ -193,32 +231,28 @@ impl Hooks {
             .collect()
     }
 
-    /// What `before_checkpoint` runs hold of the supervised checks.
+    /// What the hooks' runs hold of the supervised checks and restarts.
     pub(crate) fn check_holds(&self) -> crate::CheckHolds {
-        let until = *self.hold_until.lock();
+        let hold = *self.hold.lock();
         crate::CheckHolds {
-            held: until.is_some_and(|until| Instant::now() < until),
-            begun: self.holds_begun.load(std::sync::atomic::Ordering::SeqCst),
+            held: hold.is_some_and(Hold::stands),
+            begun: self.holds_begun.load(Ordering::SeqCst),
         }
     }
 
-    /// A run answered under `key`: the key is forgotten at the next restore.
-    pub(crate) fn answered(&self, key: &str) {
-        let mut keys = self.keys.lock();
-        if keys.iter().any(|held| held == key) {
-            return;
-        }
-        if keys.len() >= KEYS_KEPT {
-            keys.pop_front();
-        }
-        keys.push_back(key.to_string());
-    }
-
-    /// The guest took a new restore's seed: the hold ends, and the keys of the runs before it
-    /// are given back to be forgotten.
-    pub(crate) fn restored(&self) -> Vec<String> {
-        *self.hold_until.lock() = None;
-        self.keys.lock().drain(..).collect()
+    /// The guest took a new restore's seed. What held the checks over the capture holds them until
+    /// the run of the counterpart is over, where the agent has one: until then the application is
+    /// closed, and its mounts and its environment may not be there yet.
+    pub(crate) fn restored(&self) {
+        self.restores.fetch_add(1, Ordering::SeqCst);
+        let is_reopened = self.points().after_restore == Some(true);
+        let mut hold = self.hold.lock();
+        *hold = hold
+            .filter(|held| is_reopened && held.stands())
+            .map(|held| Hold {
+                until: None,
+                ..held
+            });
     }
 
     fn record(&self, run: HookRun) -> u64 {
@@ -241,91 +275,170 @@ impl Hooks {
         }
     }
 
-    /// Runs the hook of the request's point, if the agent holds one.
-    pub(crate) async fn run<P: GuestPlatform>(
-        self: &Arc<Self>,
-        platform: &Arc<P>,
-        request: RunHookRequest,
-    ) -> RunHookResponse {
-        if request.point == HookPoint::AfterRestore {
-            *self.hold_until.lock() = None;
+    /// What the key of a run stands for: a run of the restore the guest is in now. The same key
+    /// runs the hook again after the next one, whatever became of the run before it, one that the
+    /// capture cut through included.
+    pub(crate) fn key_of(&self, key: &IdempotencyKey) -> Result<IdempotencyKey, AgentError> {
+        let restore = self.restores.load(Ordering::SeqCst);
+        let named = Sha256::new()
+            .chain_update(restore.to_le_bytes())
+            .chain_update(key.as_str())
+            .finalize();
+        let named: String = named.iter().map(|byte| format!("{byte:02x}")).collect();
+        IdempotencyKey::try_from(named)
+            .map_err(|error| internal(format!("a hook's run has no key: {error}")))
+    }
+
+    /// The run `by` holds the checks and the restarts until `until`; a later run's hold stays.
+    fn hold(&self, by: u64, until: Instant) {
+        let mut hold = self.hold.lock();
+        if hold.is_none_or(|held| held.by <= by) {
+            let until = Some(until);
+            *hold = Some(Hold { until, by });
         }
-        let set = self.held.lock().clone();
-        let hook = set.as_ref().and_then(|set| match request.point {
-            HookPoint::BeforeCheckpoint => set.before_checkpoint.clone(),
-            HookPoint::AfterRestore => set.after_restore.clone(),
-        });
-        let (Some(set), Some(hook)) = (set, hook) else {
-            return RunHookResponse {
-                point: request.point,
-                outcome: HookOutcome::None,
-                mode: None,
-                on_failure: None,
-                on_expiry_abort: None,
-                exit_code: None,
-                http_status: None,
-                stderr_tail: None,
-                duration_ms: 0,
-            };
+    }
+
+    /// The run `by` keeps what holds already, and holds until `until` at least.
+    fn hold_on(&self, by: u64, until: Instant) {
+        let mut hold = self.hold.lock();
+        let until = match *hold {
+            Some(held) if held.by > by => return,
+            Some(Hold { until: None, .. }) => None,
+            Some(Hold {
+                until: Some(held), ..
+            }) => Some(held.max(until)),
+            None => Some(until),
         };
-        let wait = Duration::from_millis(u64::from(request.wait_ms));
-        if request.point == HookPoint::BeforeCheckpoint {
-            *self.hold_until.lock() = Some(Instant::now() + wait + HOLD_PAST_WAIT);
-            self.holds_begun
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *hold = Some(Hold { until, by });
+    }
+
+    /// The run `by` is over: what it held, and what every run before it held, is let go. Answers
+    /// whether something was.
+    fn release(&self, by: u64) -> bool {
+        let mut hold = self.hold.lock();
+        if hold.is_none_or(|held| held.by > by) {
+            return false;
         }
-        let mut time = wait.min(Duration::from_millis(u64::from(hook.timeout_ms)));
-        if request.point == HookPoint::AfterRestore {
-            time = time.min(AFTER_RESTORE_MOST);
+        *hold = None;
+        true
+    }
+}
+
+/// Lets the checks and the restarts go on with the end of the run `by`, whatever becomes of it.
+struct EndsHold<P> {
+    shared: Arc<Shared<P>>,
+    by: u64,
+}
+
+impl<P> Drop for EndsHold<P> {
+    fn drop(&mut self) {
+        if self.shared.hooks.release(self.by) {
+            self.shared.supervisor.restored();
         }
-        let started = Instant::now();
-        let answer = |ran: Ran, duration_ms: u64| RunHookResponse {
-            point: request.point,
+    }
+}
+
+/// Runs the hook of the request's point, if the agent holds one.
+pub(crate) async fn run<P: GuestPlatform>(
+    shared: &Arc<Shared<P>>,
+    request: RunHookRequest,
+) -> RunHookResponse {
+    let arrived = Instant::now();
+    let (hooks, point) = (&shared.hooks, request.point);
+    let by = hooks.asked.fetch_add(1, Ordering::SeqCst) + 1;
+    let ends_hold = (point == HookPoint::AfterRestore).then(|| EndsHold {
+        shared: Arc::clone(shared),
+        by,
+    });
+    let set = hooks.held.lock().clone();
+    let hook = set.as_ref().and_then(|set| match point {
+        HookPoint::BeforeCheckpoint => set.before_checkpoint.clone(),
+        HookPoint::AfterRestore => set.after_restore.clone(),
+    });
+    let (Some(set), Some(hook)) = (set, hook) else {
+        return RunHookResponse {
+            point,
+            outcome: HookOutcome::None,
+            mode: None,
+            on_failure: None,
+            on_expiry_abort: None,
+            exit_code: None,
+            http_status: None,
+            stderr_tail: None,
+            duration_ms: 0,
+        };
+    };
+    let deadline = arrived + Duration::from_millis(u64::from(request.wait_ms));
+    match point {
+        HookPoint::BeforeCheckpoint => {
+            hooks.hold(by, deadline + EXEC_GRACE + HOLD_PAST_RUN);
+            hooks.holds_begun.fetch_add(1, Ordering::SeqCst);
+        }
+        HookPoint::AfterRestore => hooks.hold_on(by, deadline + EXEC_GRACE + STREAM_GRACE),
+    }
+    let answer = {
+        let hook = hook.clone();
+        move |ran: Ran, duration_ms: u64| RunHookResponse {
+            point,
             outcome: ran.outcome.unwrap_or(HookOutcome::Failed),
             mode: Some(hook.mode),
             on_failure: Some(hook.on_failure),
             on_expiry_abort: hook.on_expiry_abort,
             exit_code: ran.exit_code,
             http_status: ran.http_status,
-            stderr_tail: ran.stderr_tail,
+            stderr_tail: ran.said,
             duration_ms,
-        };
-        let at_unix_ms = unix_ms();
-        match hook.mode {
-            HookMode::Sync => {
-                let ran = run_action(platform, &set, &hook.action, &request, time).await;
-                let duration_ms = millis(started.elapsed());
-                self.record(HookRun {
-                    point: request.point,
-                    reason: request.reason,
-                    outcome: ran.outcome.unwrap_or(HookOutcome::Failed),
-                    at_unix_ms,
-                    duration_ms,
-                });
-                answer(ran, duration_ms)
-            }
-            HookMode::Async => {
-                let seq = self.record(HookRun {
-                    point: request.point,
-                    reason: request.reason,
-                    outcome: HookOutcome::Started,
-                    at_unix_ms,
-                    duration_ms: 0,
-                });
-                let hooks = Arc::clone(self);
-                let platform = Arc::clone(platform);
-                let action = hook.action.clone();
-                tokio::spawn(async move {
-                    let ran = run_action(&platform, &set, &action, &request, time).await;
-                    hooks.update(
-                        request.point,
-                        seq,
-                        ran.outcome.unwrap_or(HookOutcome::Failed),
-                        millis(started.elapsed()),
-                    );
-                });
-                answer(Ran::outcome(HookOutcome::Started), 0)
-            }
+        }
+    };
+    let at_unix_ms = unix_ms();
+    let record = |outcome, duration_ms| {
+        hooks.record(HookRun {
+            point,
+            reason: request.reason,
+            outcome,
+            at_unix_ms,
+            duration_ms,
+        })
+    };
+    // One hook at a time, the first to come first: one that closes the application and one that
+    // opens it leave nobody knows what where they run beside each other.
+    let turn = Arc::clone(&hooks.turn).lock_owned();
+    let Ok(turn) = tokio::time::timeout_at(deadline, turn).await else {
+        let ran = Ran::said(HookOutcome::TimedOut, "another hook still runs");
+        let duration_ms = millis(arrived.elapsed());
+        record(HookOutcome::TimedOut, duration_ms);
+        return answer(ran, duration_ms);
+    };
+    let mut time = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(u64::from(hook.timeout_ms)));
+    match point {
+        HookPoint::BeforeCheckpoint => {
+            hooks.hold(by, Instant::now() + time + EXEC_GRACE + HOLD_PAST_RUN);
+        }
+        HookPoint::AfterRestore => time = time.min(AFTER_RESTORE_MOST),
+    }
+    match hook.mode {
+        HookMode::Sync => {
+            let ran = run_action(&shared.platform, &set, &hook.action, &request, time).await;
+            let duration_ms = millis(arrived.elapsed());
+            record(ran.outcome.unwrap_or(HookOutcome::Failed), duration_ms);
+            answer(ran, duration_ms)
+        }
+        HookMode::Async => {
+            let seq = record(HookOutcome::Started, 0);
+            let shared = Arc::clone(shared);
+            tokio::spawn(async move {
+                let ran = run_action(&shared.platform, &set, &hook.action, &request, time).await;
+                shared.hooks.update(
+                    point,
+                    seq,
+                    ran.outcome.unwrap_or(HookOutcome::Failed),
+                    millis(arrived.elapsed()),
+                );
+                drop((ends_hold, turn));
+            });
+            answer(Ran::outcome(HookOutcome::Started), 0)
         }
     }
 }
@@ -367,9 +480,12 @@ async fn run_action<P: GuestPlatform>(
             match tokio::time::timeout(time, post(port, &http.path, request.point, request.reason))
                 .await
             {
-                Err(_) => Ran::outcome(HookOutcome::TimedOut),
-                Ok(None) => Ran::outcome(HookOutcome::Failed),
-                Ok(Some(status)) => Ran {
+                Err(_) => Ran::said(
+                    HookOutcome::TimedOut,
+                    &format!("no answer within {} ms", millis(time)),
+                ),
+                Ok(Err(why)) => Ran::said(HookOutcome::Failed, &why),
+                Ok(Ok(status)) => Ran {
                     outcome: Some(if (200..300).contains(&status) {
                         HookOutcome::Passed
                     } else {
@@ -383,22 +499,22 @@ async fn run_action<P: GuestPlatform>(
     }
 }
 
-/// Keeps the last [`STDERR_TAIL`] bytes of a stream.
-async fn tail(mut output: crate::platform::ProcessOutput, keep: bool) -> Vec<u8> {
-    let mut kept: VecDeque<u8> = VecDeque::new();
+/// The last [`STDERR_TAIL`] bytes of a stream, as its reader and the hook's runner share them.
+type Tail = Arc<Mutex<VecDeque<u8>>>;
+
+/// Reads a stream to its end, and keeps the last of it in `tail`, where there is one.
+async fn read_out(mut output: crate::platform::ProcessOutput, tail: Option<Tail>) {
     let mut buffer = vec![0u8; 8 << 10];
-    loop {
-        match output.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) if keep => {
-                kept.extend(&buffer[..read]);
-                let past = kept.len().saturating_sub(STDERR_TAIL);
-                kept.drain(..past);
-            }
-            Ok(_) => {}
+    while let Ok(read) = output.read(&mut buffer).await
+        && read > 0
+    {
+        if let Some(tail) = &tail {
+            let mut kept = tail.lock();
+            kept.extend(&buffer[..read]);
+            let past = kept.len().saturating_sub(STDERR_TAIL);
+            kept.drain(..past);
         }
     }
-    kept.into_iter().collect()
 }
 
 /// The end of a hook's standard error as text: whole characters only.
@@ -414,55 +530,82 @@ fn tail_text(bytes: &[u8]) -> Option<String> {
     Some(text[start..].to_string())
 }
 
-/// Runs an exec hook for at most `time`, then ends its group.
+/// Ends a process that nobody waits for any more, and all of its group.
+async fn end_unwanted(process: SpawnedProcess) {
+    let exited = process.control.exited();
+    let _ = process.control.signal(Signal::Kill);
+    exited.await;
+    process.control.reap();
+}
+
+/// Starts `spec` until `deadline`. One that is born later is ended.
+async fn born_by<P: GuestPlatform + ?Sized>(
+    platform: &P,
+    spec: LaunchSpec,
+    deadline: Instant,
+) -> Result<SpawnedProcess, Ran> {
+    let mut birth = tokio::spawn(platform.spawn(spec));
+    match tokio::time::timeout_at(deadline, &mut birth).await {
+        Ok(Ok(Ok(process))) => Ok(process),
+        Ok(Ok(Err(refused))) => Err(Ran {
+            exit_code: Some(-1),
+            ..Ran::said(HookOutcome::Failed, &refused.error.message)
+        }),
+        Ok(Err(_)) => Err(Ran::said(HookOutcome::Failed, "the hook's start broke off")),
+        Err(_) => {
+            tokio::spawn(async move {
+                if let Ok(Ok(process)) = birth.await {
+                    end_unwanted(process).await;
+                }
+            });
+            let why = "the hook's process did not start in its time";
+            Err(Ran::said(HookOutcome::TimedOut, why))
+        }
+    }
+}
+
+/// Runs an exec hook for at most `time`, its start included. Past it nothing of its group is left;
+/// what a hook that ended in time started stays, as a service it started on purpose does.
 pub(crate) async fn run_exec<P: GuestPlatform + ?Sized>(
     platform: &P,
     spec: LaunchSpec,
     time: Duration,
 ) -> Ran {
-    let spawned = match platform.spawn(spec).await {
+    let deadline = Instant::now() + time;
+    let spawned = match born_by(platform, spec, deadline).await {
         Ok(spawned) => spawned,
-        Err(error) => {
-            return Ran {
-                outcome: Some(HookOutcome::Failed),
-                exit_code: Some(-1),
-                stderr_tail: tail_text(error.error.message.as_bytes()),
-                ..Ran::default()
-            };
-        }
+        Err(ran) => return ran,
     };
     drop(spawned.input);
+    let stderr = Tail::default();
     let mut readers = Vec::new();
     for (stream, output) in spawned.outputs {
-        readers.push(tokio::spawn(tail(output, stream == OutputStream::Stderr)));
+        let tail = (stream == OutputStream::Stderr).then(|| Arc::clone(&stderr));
+        readers.push(tokio::spawn(read_out(output, tail)));
     }
     let control = spawned.control;
     let mut exited = control.exited();
-    let (info, timed_out) = match tokio::time::timeout(time, &mut exited).await {
+    let (info, timed_out) = match tokio::time::timeout_at(deadline, &mut exited).await {
         Ok(info) => (info, false),
         Err(_) => {
             let _ = control.signal(Signal::Terminate);
-            match tokio::time::timeout(EXEC_GRACE, &mut exited).await {
-                Ok(info) => (info, true),
-                Err(_) => {
-                    let _ = control.signal(Signal::Kill);
-                    (exited.await, true)
-                }
-            }
+            let ended = tokio::time::timeout(EXEC_GRACE, &mut exited).await;
+            // Also where the leader ended: what it started may take no notice of the first one,
+            // and the group is the leader's own only until it is reaped.
+            let _ = control.signal(Signal::Kill);
+            let info = match ended {
+                Ok(info) => info,
+                Err(_) => exited.await,
+            };
+            (info, true)
         }
     };
-    let deadline = Instant::now() + STREAM_GRACE;
-    let mut stderr = Vec::new();
-    for reader in readers {
-        let abort = reader.abort_handle();
-        match tokio::time::timeout_at(deadline, reader).await {
-            Ok(Ok(bytes)) => {
-                if !bytes.is_empty() {
-                    stderr = bytes;
-                }
-            }
-            Ok(Err(_)) => {}
-            Err(_) => abort.abort(),
+    let for_memory = !timed_out && control.oom_killed(&info);
+    let read_by = Instant::now() + STREAM_GRACE;
+    for mut reader in readers {
+        // What the hook left running may hold its streams open for good.
+        if tokio::time::timeout_at(read_by, &mut reader).await.is_err() {
+            reader.abort();
         }
     }
     control.reap();
@@ -473,47 +616,59 @@ pub(crate) async fn run_exec<P: GuestPlatform + ?Sized>(
     } else {
         HookOutcome::Failed
     };
+    let said: Vec<u8> = stderr.lock().iter().copied().collect();
+    let said = match outcome {
+        HookOutcome::Passed => None,
+        _ if for_memory => Some("the guest ran out of memory and ended the hook".to_owned()),
+        _ => tail_text(&said).or_else(|| tail_text(info.setup_error?.as_bytes())),
+    };
     Ran {
         outcome: Some(outcome),
         exit_code: Some(i32::try_from(info.code.clamp(-1, 255)).unwrap_or(-1)),
         http_status: None,
-        stderr_tail: if outcome == HookOutcome::Passed {
-            None
-        } else {
-            tail_text(&stderr).or_else(|| {
-                info.setup_error
-                    .as_deref()
-                    .and_then(|e| tail_text(e.as_bytes()))
-            })
-        },
+        said,
     }
 }
 
-/// A `POST` of `path` with no body on the loopback's `port`: the status it answers.
-async fn post(port: u16, path: &str, point: HookPoint, reason: HookReason) -> Option<u32> {
+/// A `POST` of `path` with no body on the loopback's `port`: the status it answers, or why there
+/// is none.
+async fn post(port: u16, path: &str, point: HookPoint, reason: HookReason) -> Result<u32, String> {
     use tokio::io::AsyncWriteExt as _;
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
-        .ok()?;
+        .map_err(|error| format!("connect 127.0.0.1:{port}: {error}"))?;
     let request = format!(
-        "POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAgentRun-Hook: {point}\r\n\
-         AgentRun-Hook-Reason: {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: agentrun-agent\r\n\
+         AgentRun-Hook: {point}\r\nAgentRun-Hook-Reason: {reason}\r\nContent-Length: 0\r\n\
+         Connection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).await.ok()?;
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| format!("send to 127.0.0.1:{port}: {error}"))?;
     status_of(&mut stream).await
 }
 
-/// Reads an HTTP status line's code.
-pub(crate) async fn status_of<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> Option<u32> {
+/// Reads an HTTP status line's code, or says why there is none.
+pub(crate) async fn status_of<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<u32, String> {
     let mut head = [0u8; 12];
     let mut read = 0;
     while read < head.len() {
         match stream.read(&mut head[read..]).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) if read == 0 => return Err("the connection closed before an answer".to_owned()),
+            Ok(0) => break,
             Ok(n) => read += n,
+            Err(error) => return Err(format!("read the answer: {error}")),
         }
     }
-    let text = std::str::from_utf8(&head[..read]).ok()?;
+    code_of(&head[..read]).ok_or_else(|| "no HTTP status line in the answer".to_owned())
+}
+
+/// The code in the first bytes of an HTTP status line.
+fn code_of(head: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(head).ok()?;
     let mut words = text.split(' ');
     if !words.next()?.starts_with("HTTP/") {
         return None;

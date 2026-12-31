@@ -5,6 +5,7 @@ use agentrun_guest_wire::agent::v1::{self as pb, guest_envelope};
 
 use super::*;
 use crate::outbox::Frame;
+use crate::slots::Slots;
 
 #[derive(Default)]
 struct Memory {
@@ -55,8 +56,9 @@ fn an_upload_writes_by_offset_grants_credit_and_commits() {
     let bytes = Arc::clone(&sink.bytes);
     let committed = Arc::clone(&sink.committed);
     let upload = Upload::new(4, "key", Box::new(sink), 8, 2, true);
-    let outbox = Outbox::new(4, 16);
+    let outbox = Outbox::new(4, 16, 1 << 20);
     assert_eq!(upload.attach(1, Arc::clone(&outbox)), (0, 8));
+    upload.announce(1, 8);
     assert_eq!(
         upload.receive(0, Bytes::from_static(b"abcd"), false),
         UploadStep::StartWriter
@@ -91,6 +93,10 @@ fn an_upload_writes_by_offset_grants_credit_and_commits() {
         Some("9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab")
     );
     assert!(*committed.lock());
+    // Its connection hears of it once the ledger holds it, once.
+    assert_eq!(outbox.queued(), 0);
+    upload.tell();
+    upload.tell();
     let ended = outbox
         .drain()
         .into_iter()
@@ -123,20 +129,76 @@ fn a_gap_or_bytes_past_the_credit_break_the_upload() {
 #[test]
 fn a_takeover_answers_from_the_offset_held() {
     let upload = Upload::new(1, "key", Box::new(Memory::default()), 16, 4, false);
-    let first = Outbox::new(4, 4);
-    upload.attach(1, first);
+    let first = Outbox::new(4, 4, 1 << 20);
+    upload.attach(1, Arc::clone(&first));
     upload.receive(0, Bytes::from_static(b"abc"), false);
     upload.detach(1);
     assert!(upload.detached_at().is_some());
-    let (offset, credit) = upload.attach(2, Outbox::new(4, 4));
+    upload.attach(1, Arc::clone(&first));
+    let (offset, credit) = upload.attach(2, Outbox::new(4, 4, 1 << 20));
     assert_eq!((offset, credit), (3, 16));
     assert!(upload.attached_to(2));
     assert!(!upload.attached_to(1));
+    // The connection before hears that it lost it.
+    let told: Vec<_> = first.drain().into_iter().map(decode).map(control).collect();
+    let [GuestFrame::TransferFailed(lost)] = &told[..] else {
+        panic!("not told: {told:?}");
+    };
+    assert_eq!(lost.error.code, AgentErrorCode::Conflict);
+}
+
+/// A credit or an end that a connection hears before the answer that names the upload means nothing
+/// to it, and it would wait for one for good.
+#[test]
+fn what_happens_before_the_answer_is_told_after_it() {
+    let upload = Upload::new(1, "key", Box::new(Memory::default()), 4, 1, false);
+    let outbox = Outbox::new(4, 4, 1 << 20);
+    let (_, credit) = upload.attach(1, Arc::clone(&outbox));
+    upload.receive(0, Bytes::from_static(b"abcd"), false);
+    assert_eq!(upload.write(), UploadEnd::Idle);
+    upload.tell();
+    assert_eq!(outbox.queued(), 0);
+    upload.announce(1, credit);
+    let told: Vec<_> = outbox.drain().into_iter().map(decode).collect();
+    let [guest_envelope::Payload::FileCredit(told)] = &told[..] else {
+        panic!("no credit: {told:?}");
+    };
+    assert_eq!(told.up_to, 8);
+    // Another connection takes it over while its last bytes are written.
+    let second = Outbox::new(4, 4, 1 << 20);
+    upload.receive(4, Bytes::from_static(b"e"), true);
+    let (_, credit) = upload.attach(2, Arc::clone(&second));
+    assert!(matches!(upload.write(), UploadEnd::Done(_)));
+    upload.tell();
+    assert_eq!(second.queued(), 0);
+    upload.announce(2, credit);
+    let told: Vec<_> = second
+        .drain()
+        .into_iter()
+        .map(decode)
+        .map(control)
+        .collect();
+    assert!(
+        matches!(told[..], [GuestFrame::TransferEnded(_)]),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn the_last_bytes_of_an_upload_bring_no_credit() {
+    let upload = Upload::new(1, "key", Box::new(Memory::default()), 4, 1, false);
+    let outbox = Outbox::new(4, 4, 1 << 20);
+    let (_, credit) = upload.attach(1, Arc::clone(&outbox));
+    upload.announce(1, credit);
+    upload.receive(0, Bytes::from_static(b"abcd"), true);
+    assert!(matches!(upload.write(), UploadEnd::Done(_)));
+    assert_eq!(outbox.queued(), 0);
 }
 
 #[test]
 fn the_ledger_forgets_the_oldest_ended_upload_past_its_records() {
     let mut ledger = UploadLedger::new(2);
+    let places = Slots::new(3);
     let upload = |key: &str| {
         Arc::new(Upload::new(
             1,
@@ -152,8 +214,9 @@ fn the_ledger_forgets_the_oldest_ended_upload_past_its_records() {
         sha256: None,
     };
     let (a, b) = (upload("a"), upload("b"));
-    ledger.insert(Arc::clone(&a));
-    ledger.insert(Arc::clone(&b));
+    ledger.insert(Arc::clone(&a), places.take().unwrap());
+    ledger.insert(Arc::clone(&b), places.take().unwrap());
+    assert_eq!(places.used(), 2);
     // Another upload under the same key, as after a clone, is not the one that ended.
     assert!(!ledger.complete(&upload("a"), result(9)));
     assert!(!ledger.remove(&upload("a")));
@@ -161,11 +224,13 @@ fn the_ledger_forgets_the_oldest_ended_upload_past_its_records() {
     assert!(ledger.complete(&b, result(2)));
     assert!(!ledger.remove(&a));
     assert!(matches!(ledger.lookup("a"), UploadLookup::Ended(r) if r.bytes == 1));
-    ledger.insert(upload("c"));
+    assert_eq!(places.used(), 0, "an upload that ended has no place");
+    ledger.insert(upload("c"), places.take().unwrap());
     assert!(matches!(ledger.lookup("a"), UploadLookup::Absent));
     assert!(matches!(ledger.lookup("b"), UploadLookup::Ended(_)));
     assert!(matches!(ledger.lookup("c"), UploadLookup::Open(_)));
     assert_eq!(ledger.clear().len(), 1);
+    assert_eq!(places.used(), 0);
     assert!(matches!(ledger.lookup("b"), UploadLookup::Absent));
 }
 
@@ -183,7 +248,7 @@ impl DownloadSource for Source {
 #[test]
 fn a_download_sends_within_credit_then_ends() {
     let download = Arc::new(Download::new(9, 3));
-    let outbox = Outbox::new(4, 64);
+    let outbox = Outbox::new(4, 64, 1 << 20);
     let sender = {
         let download = Arc::clone(&download);
         let outbox = Arc::clone(&outbox);
@@ -217,7 +282,7 @@ fn a_download_sends_within_credit_then_ends() {
 fn a_closed_download_stops() {
     let download = Download::new(1, 0);
     download.close();
-    let outbox = Outbox::new(4, 4);
+    let outbox = Outbox::new(4, 4, 1 << 20);
     let span = DownloadSpan::of(0, None, 3).unwrap();
     download.send(&mut Source(vec![1, 2, 3]), span, false, &outbox, 4);
     assert_eq!(outbox.queued(), 0);
@@ -226,7 +291,7 @@ fn a_closed_download_stops() {
 #[test]
 fn a_download_of_a_file_that_shrank_fails() {
     let download = Download::new(1, 100);
-    let outbox = Outbox::new(4, 4);
+    let outbox = Outbox::new(4, 4, 1 << 20);
     let span = DownloadSpan::of(0, None, 10).unwrap();
     download.send(&mut Source(vec![1, 2, 3]), span, true, &outbox, 64);
     let frames: Vec<_> = outbox.drain().into_iter().map(decode).collect();

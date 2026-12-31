@@ -36,6 +36,7 @@ mod remember;
 pub mod send;
 mod server;
 pub mod service;
+mod slots;
 pub mod sockaddr;
 pub mod system;
 mod transfer;
@@ -55,7 +56,7 @@ pub const AGENT_NAME: &str = "agentrun-agent-windows";
 
 /// The wire version line the binary's bytes carry; a build reads it from the bytes, so it works
 /// for an agent of another architecture.
-pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.7;";
+pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.8;";
 
 /// The agent's build, for `HelloAck`.
 pub fn build() -> String {

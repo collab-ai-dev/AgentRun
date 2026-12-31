@@ -19,10 +19,13 @@ the Windows agent keeps a server of its own that implements the same wire.
 
 ## Vsock ports
 
-The agent listens on vsock port 1024 (the wire) and 1025 (forwards), and serves only peer CID 2
-([contracts/guest-wire.md](../contracts/guest-wire.md#transport)). It accepts only when a poll of the listener shows a
+The agent listens on vsock port 1024 (the wire), 1025 (forwards) and 1026 (the wire again, for what the node itself asks), and serves only peer CID 2
+([contracts/guest-wire.md](../contracts/guest-wire.md#transport)). Port 1026 has 6 places of its own and 2 more for recovery work, so a sandbox whose
+clients hold every connection of port 1024 is still probed, captured and paused. No client reaches it: the network process dials the other two alone. The agent accepts only when a poll of the listener shows a
 connection waiting (a non-blocking accept on an empty vsock listener sleeps until the next timer tick). A failed accept is
-retried after a pause from 10 ms to 1 s. A listener task that panics is started again after 1 s.
+retried after a pause from 10 ms to 1 s. A listener task that panics is started again after 1 s. What the agent turns away (a stranger's
+connection, one past the bound, a failed accept) is counted, and a line is written at the 1st, 2nd, 4th, 8th and so on, so a flood does not fill the
+console.
 
 ## Start
 
@@ -33,7 +36,7 @@ The order is fixed, and each step's place has a reason.
 device, queue and mount it announces, several for one NFS mount (about 7 of the 59 ms that a live mount takes in a guest just
 restored, M-383). A root that wants such a program names it itself.
 
-2. Raise its descriptor limit to the sum the caps need when full (9,044 by default) before it binds a listener; refuse to
+2. Raise its descriptor limit to the sum the caps need when full (9,328 by default) before it binds a listener; refuse to
 start where it cannot. An agent whose kernel has no pidfd refuses to start.
 
 3. Build the runtime and the reaper; open `/dev/kmsg` and read it for OOM kills.
@@ -126,15 +129,16 @@ executions.
 
 | Cap (design goals, not measured) | Default |
 |---|---|
-| Connections, plus recovery connections | 64, plus 4 that take only lifecycle and control work |
+| Connections, plus recovery connections | 64, plus 4 that take only hooks and lifecycle, control and recovery work; the node's own port 6, plus 2 |
 | Forwarded TCP connections | 256 |
 | Ordinary jobs; requests in flight per connection | 256; 32 |
-| Control, lifecycle, recovery jobs | 16, 2, 2 |
+| Hook, control, lifecycle, recovery, write-back jobs | 2, 16, 2, 2, 4 |
 | Live processes; file watches | 1,024; 64 |
 | Duplicate waiters; uncertain keys | 256; 256 |
 | Bytes queued to one connection; reader control frames | 4 MiB; 64 |
-| Input queued to one process; to all | 1 MiB; 32 MiB |
-| Open transfers; an upload's window; upload bytes credited and unwritten in all | 16; 4 MiB; 32 MiB |
+| Input granted to one process and not yet read by it; to all past 16 KiB of each | 1 MiB; 16 MiB |
+| Open transfers; an upload's window | 16; 2 MiB, so 32 MiB wait for a disk that stands still |
+| Records of exited processes that a client still reads, past the 64 kept | 64 |
 | Download bytes queued to one connection | 1 MiB |
 | Output over every stream past each stream's 64 KiB floor | 16 MiB |
 
@@ -157,13 +161,19 @@ that exited first. A stream is read whether or not a client is attached, so a de
 Short reads share the 32 KiB blocks they are read into, so a process that writes short lines makes the agent hold little more than
 its rings count.
 
-3. An attached client that has not read what its ring can hold stops the stream's reader: a slow client slows its process as
+3. A client says how much it takes: an execute, a session or an attach may name an `output_window`, and each stream then comes only as far as the
+client granted, the streams in turn. A client with one stream that it does not read still gets the others and every answer. A client that names
+none gets what there is as fast as its connection takes it. An attached client that has not read what its ring can hold stops the stream's reader: a slow client slows its process as
 a pipe would, and loses no byte. What a ring can hold is its floor, what it holds of the shared budget and what is left of that,
 up to 256 KiB: **with the budget empty, a client 64 KiB behind stops its stream, and no unread byte is dropped for room.**
 
-4. Input carries its offset; the agent skips bytes it already accepted and refuses a gap. The room of a frame is held before
-its bytes are accepted, so an accepted byte is always queued. Past the input bounds, an
-execution answers `InputRefused` with the offset where room ended; a session a retryable `resource_exhausted` naming it.
+4. Input carries its offset; the agent skips bytes it already accepted and refuses a gap. **Input comes under credit**: the answer of a start or an
+attach names the offset that the client may send up to, and the agent raises it as the process reads, so a program that does not read holds up nobody
+but who feeds it. Bytes past the credit get `InputRefused` with the offset where it ended. A process that closed its input, or that is gone, answers
+once `InputRefused` with `ended`, and everything sent to it later goes nowhere.
+
+4a. One connection has a process's output at a time. Another that attaches takes it over, and the first is told (`Detached`) and stays a
+connection. An attach that asks for the exit alone takes nobody's place and holds back no output.
 
 5. `KillExecution` signals the whole process group. `CloseSession` ends every process of a PTY's session, also the background jobs
 to which an interactive shell gave groups of their own; a program that began a session of its own runs on. **Both also end what a
@@ -185,7 +195,9 @@ bytes. A process that has not exited is never evicted.
 Names live in the process registry, which a snapshot carries.
 
 8. A process's environment is the agent's own, the sandbox's defaults over it, the request's over them, and its user's home as `HOME`
-where none names one. That holds for executions, sessions, supervised restarts (with the defaults of that moment) and hooks. The
+where none names one. That holds for executions, sessions, supervised restarts and hooks. A start of the application, a replacement and a
+supervised restart take their turn first and read the defaults then, so what waited behind another start does not start with a map
+that a delivery replaced meanwhile; the application's state records the epoch and revision it was started with. The
 SDK daemon takes no defaults: its initialization carries the whole map, and a later map takes its place. A request that
 names an empty name, a name with `=` or a zero byte, or an `AGENTRUN_INTERNAL_*` name is refused before anything starts.
 
@@ -270,7 +282,7 @@ replacement's one deadline. **The old process is the application until it has en
 outlives SIGKILL, leaves the replacement failed and starts nothing, and the old process keeps its supervision, its generation and
 its environment, so the next replacement ends it. A readiness failure attempts the declared stop for at most 3 s and ends the new
 execution and its supervision. A readiness command runs as the application's user and in its directory, for the node's check of
-a first start too. The last
+a first start too, and one check takes 5 s at most, so a command that hangs is asked again and not waited for. The last
 operation is kept: an identical retry within the same environment epoch and revision returns its outcome; an older generation
 cannot ask another replacement. Changing the environment alone never replaces the application.
 
@@ -289,13 +301,15 @@ An execute with a name may carry a supervision (at most 32 names):
 | Liveness | Every `period_ms` from `initial_delay_ms` after each start: a TCP connect to 127.0.0.1 or an HTTP `GET` that answers 2xx, within `timeout_ms` |
 | A failed liveness | `failure_threshold` failures in a row end the execution: SIGTERM to its group, SIGKILL after a 10 s grace |
 | Restart | `never`, `on_failure` (an exit other than 0, or a liveness end), `always`; a pause of 10 s, doubled after each start, up to 300 s; a run of at least 600 s resets it |
-| Freeze, workload hold | No check runs from a quiesce until the thaw, nor while a hold stops the workload |
-| Hook hold | No check runs from the start of a `before_checkpoint` hook until an `after_restore` request, a restore's seed, or the hook's wait plus a hold of 600 s passes |
+| Freeze, workload hold | No check runs and no restart begins from a quiesce until the thaw, nor while a hold stops the workload |
+| Hook hold | No check runs and no restart begins from the start of a `before_checkpoint` hook until the `after_restore` that follows has ended ([Hooks](#hooks)) |
+| Counters | An execution that takes over a name goes on with its counts, unless the name ended 600 s ago or more. A report lists 32 names at most |
 | Restore | Each check waits out its initial delay again, with no failure counted |
 | A hold within a check | A check that failed counts only where no freeze, workload hold, hook or restore began or stood between its begin and its end: each is counted as it begins, since a short one may come and go inside one check |
 | What a run leaves | Once a leader that was told to end has exited, what is left of its group is killed before the leader is reaped, so the next run finds its port free |
 
-A supervision needs a name, and a liveness a process on the guest's network: a sandbox with a private network is refused. A client
+A supervision needs a name, and a liveness a process on the guest's network: a sandbox with a private network is refused. The SDK's execute carries one, and
+`agentrun sandbox exec --name NAME` with `--restart` and `--liveness tcp:PORT` or `http:PORT/PATH` asks for it; that command answers the first end. A client
 stops a supervised name by killing it. The application owns `template-start`, supervised only where it declares liveness or a
 restart; the SDK daemon is always supervised.
 
@@ -418,14 +432,16 @@ A template's start may declare a `before_checkpoint` and an `after_restore` hook
 | Part | Behavior |
 |---|---|
 | Hand-over | `SetHooks` replaces the hooks, with the start's user, directory and environment, on a boot before the start; a snapshot carries them |
-| Run | `RunHook` names the point, the reason and `wait_ms`; the hook runs for the smaller of `wait_ms` and its `timeout_ms`, as the start's user, with `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON` |
-| Exec | Passes on exit 0; past its time SIGTERM, then SIGKILL after a 2 s grace, answering `timed_out` with the last 2,048 bytes of its stderr; the agent keeps the last 8 runs of each hook; an `after_restore` waits at most 60 s |
-| HTTP | A `POST` with no body to a path on 127.0.0.1 with `AgentRun-Hook` and `AgentRun-Hook-Reason` headers; passes on 2xx |
+| Run | `RunHook` names the point, the reason and `wait_ms`; the hook runs for the smaller of what is left of `wait_ms` and its `timeout_ms`, its own start included, as the start's user, with `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON`. A guest runs one hook at a time, the first asked for first; one whose turn does not come within its wait answers `timed_out` |
+| Exec | Passes on exit 0; past its time its group gets SIGTERM, then SIGKILL once its leader ended or after 2 s, answering `timed_out` with the last 2,048 bytes of its stderr; the agent keeps the last 8 runs of each hook; an `after_restore` waits at most 60 s |
+| HTTP | A `POST` with no body to a path on 127.0.0.1 with `AgentRun-Hook` and `AgentRun-Hook-Reason` headers; passes on 2xx. One that did not pass says what became of it: nobody listens, no answer in time, the status |
+| Hold | From the start of `before_checkpoint` the application is closed on purpose, so no liveness check runs and nothing supervised starts again until the `after_restore` that follows has ended. A restore keeps the hold until then; a guest with no `after_restore` is let go by the request, or by the restore. Where neither comes, the hold ends 600 s after the hook's time. An older `after_restore` that ends does not end the hold of a newer capture |
 | Sync and async | A sync run answers its outcome; an async run answers `started` and its outcome goes to the report |
 | Keys | A run is kept by its key with the restore it ran in: a request under the key of a run in the same restore takes its answer; a key from before the restore runs the hook again |
 
 The agent refuses a set that breaks the points' rules (an async hook that aborts, an async `before_checkpoint`, an `after_restore` over
-60 s, `on_expiry_abort` on anything but an aborting `before_checkpoint`). A hook takes no lifecycle thread.
+60 s, `on_expiry_abort` on anything but an aborting `before_checkpoint`). A hook takes no lifecycle thread and no ordinary job: it has two places of
+its own, on every connection.
 
 ## Files, watches and forwards
 
@@ -447,19 +463,21 @@ The agent refuses a set that breaks the points' rules (an async hook that aborts
 The reader applies `FileInput` and `FileCredit` in frame order and never waits for a disk; one blocking job at a time writes an upload's
 queue and grants credit as it writes, so a frozen or slow filesystem stalls that upload alone. `in_place` writes as bytes arrive;
 `atomic` writes `.<name>.agentrun-upload.<id>` beside the target and renames it over the target after the last byte, keeping the
-replaced file's owner and mode. At the cap of open transfers, an open reclaims the upload without a connection longest. **No transfer
+replaced file's owner, and its mode unless the open names one. The target is what a link names, not the link. An upload that ends in any other way leaves no
+file. A client that gives an upload up says so (`EndTransfer`), and its place and its file go at once. At the cap of open transfers, an open reclaims the upload without a connection longest. **No transfer
 calls `fsync`.**
 
 **A connection's writer.** One writer task owns a connection's write side and serves four bounded lanes in this order:
 
 | Lane | Carries | Bound and rule |
 |---|---|---|
-| Control | What the connection's reader answers itself: the handshake, input acknowledgements, refusals | The reader never waits on a lane, so a full control lane means the peer stopped reading, and the connection is dropped |
-| Credit | Uploads' grants of credit | At most one mark per open upload; the writer turns a mark into a frame of the upload's latest credit when it writes it, so many grants cost one frame |
+| Control | What the connection's reader answers itself: the handshake, refusals | The reader reads on only with room for its answers; without any for 5 s the peer has stopped reading, and the connection is dropped |
+| Credit | Grants of credit, of uploads and of processes' input | At most one mark for each; the writer turns a mark into a frame of the latest credit when it writes it, so many grants cost one frame. None goes before the answer that names its upload or process |
 | Data | Answers, process output, watch events | 256 slots and a byte budget; a producer reserves both before it builds a frame and waits for them, so a slow peer slows its producers |
 | File | Downloads' bytes | 16 slots and a byte budget of its own, so a download moves only when nothing else waits and never takes the room answers need |
 
-The writer keeps the connection from going silent with a keepalive. Upload frames below 16 KiB are gathered into one
+The writer keeps the connection from going silent with a keepalive. A peer that ended its side still gets its answers, its processes' output and its downloads: it
+can grant no more, so they come as fast as it reads, each frame within 15 s. Upload frames below 16 KiB are gathered into one
 buffer before a write; a download reads one 256 KiB chunk at a time, and only as far as the host's credit allows. The
 reader's frame buffer is reused and never zeroed. Evidence (sandbox-lab): a file moves 660 MiB/s up and 929 MiB/s down at about 2.1 vCPU seconds a GiB on a shared host
 ([provenance.md](../provenance.md#measurements), M-11).
@@ -525,12 +543,13 @@ passes ([Android mode](#android-mode)).
 
 | Timeout | Default |
 |---|---|
-| The whole wait | Its start's deadline; a firmware guest's boot also `vmm.cloud_hv.guest_boot_timeout_secs` |
+| The whole wait, after a boot and after a restore | `lifecycle.guest_answer_timeout_secs` (30); a firmware guest's is `vmm.cloud_hv.guest_boot_timeout_secs`; never past its start's deadline |
 | One connect and exchange | 5 s |
 | Longest gap between attempts | 2 ms; 100 ms for the management port of a firmware guest, whose system boots for tens of seconds |
 
 A caller's deadline and cancellation bound the wait. **An answer the guest gave disqualifies it; a guest that never answered is
-inconclusive, never lost**, and the error says its last reason. A refusal the guest marks retryable is no answer yet. The node's perf log records the connect and the handshake apart, the connects tried and the agent's own
+inconclusive, never lost**, and the error says its last reason. A refusal the guest marks retryable is no answer yet, and so is one frame that breaks the wire: the
+next connection may be answered. Every other refusal is final, and the start ends at once. The node's perf log records the connect and the handshake apart, the connects tried and the agent's own
 marks.
 
 ## The SDK daemon

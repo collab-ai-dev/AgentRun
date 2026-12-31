@@ -532,3 +532,93 @@ async fn connections_past_the_bound_take_only_lifecycle_and_control_work() {
         .await;
     assert_eq!(recovery.refusal(id).await.code, AgentErrorCode::NotFound);
 }
+
+#[tokio::test]
+async fn a_connection_of_the_reserve_takes_ordinary_work_once_there_is_room() {
+    let bounds = AgentBounds {
+        connections: 1,
+        recovery_connections: 1,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut first = Client::connect(&agent);
+    first.hello().await;
+    let mut second = Client::connect(&agent);
+    second.hello().await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id = second.request("p", "probe", None).await;
+    assert_eq!(second.answer(id).await.operation, "alive");
+    // It left its place in the reserve, which another takes.
+    let mut third = Client::connect(&agent);
+    third.hello().await;
+    let id = third.request("p", "probe", None).await;
+    assert_eq!(
+        third.refusal(id).await.code,
+        AgentErrorCode::ResourceExhausted
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_says_no_hello_is_left_and_one_that_did_is_not() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut silent = Client::connect(&agent);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let began = tokio::time::Instant::now();
+    assert_eq!(silent.next().await, None);
+    assert_eq!(began.elapsed(), Duration::from_secs(10));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let id = client.request("p", "probe", None).await;
+    let mut keepalives = Vec::new();
+    let answer = client.outcome(id, &mut keepalives).await.unwrap();
+    assert_eq!(answer.operation, "alive");
+}
+
+/// A request that waits for another of its key holds no place that new work could take.
+#[tokio::test]
+async fn a_request_that_waits_for_its_key_holds_no_job() {
+    let bounds = AgentBounds {
+        jobs: 2,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let start = Some(serde_json::json!({"argv": ["gated", "exit", "0"]}));
+    let a = client.request("k", "execute", start.clone()).await;
+    let b = client.request("k", "execute", start).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id = client.request("p", "probe", None).await;
+    assert_eq!(client.answer(id).await.operation, "alive");
+    agent.platform().gate.notify_one();
+    let mut others = Vec::new();
+    client.outcome(a, &mut others).await.unwrap();
+    client.outcome(b, &mut others).await.unwrap();
+}
+
+/// Clients that take every place of theirs leave the node's own port as it is.
+#[tokio::test]
+async fn the_node_s_places_are_no_client_s() {
+    let bounds = AgentBounds {
+        connections: 1,
+        recovery_connections: 1,
+        node_connections: 1,
+        node_recovery_connections: 1,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let _clients = (agent.admit_connection(), agent.admit_connection());
+    assert!(agent.admit_connection().is_none());
+    let slot = agent.admit_node_connection().unwrap();
+    assert!(!slot.recovery_only());
+    let mut node = Client::served(&agent, slot);
+    node.hello().await;
+    let id = node.request("p", "probe", None).await;
+    assert_eq!(node.answer(id).await.operation, "alive");
+    let id = node
+        .request("t", "thaw_guest", Some(json!({"generation": 1})))
+        .await;
+    assert_eq!(node.answer(id).await.operation, "guest_thawed");
+    assert!(agent.admit_node_connection().unwrap().recovery_only());
+}

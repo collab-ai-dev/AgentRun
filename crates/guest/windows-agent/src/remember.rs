@@ -6,7 +6,7 @@
 //! wire's bounds (entries, bytes, the largest answer); a failure that changed nothing is not; an
 //! outcome that cannot be known stays `indeterminate`. A remembered start names its execution, so
 //! a retry attaches from the first byte. The key outlives that execution's record: a retry past
-//! it hears the same answer and never runs the command again.
+//! it is refused and never runs the command again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};

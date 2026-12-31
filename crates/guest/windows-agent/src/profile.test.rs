@@ -19,6 +19,7 @@ fn exec(argv: &[&str]) -> ExecRequest {
         name: None,
         supervision: None,
         oom_score_adj: None,
+        output_window: None,
     }
 }
 
@@ -120,6 +121,8 @@ fn sessions_and_modes_are_refused() {
         kind: ProcessKind::Session,
         id: 1,
         output: None,
+        output_window: None,
+        exit_only: None,
     });
     assert_eq!(
         code(admit(&attach, Port::Agent)),

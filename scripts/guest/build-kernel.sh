@@ -377,8 +377,13 @@ check_config() {
                 ;;
         esac
     done < <(cat ${fragment_files[@]+"${fragment_files[@]}"})
-    for option in CONFIG_VMGENID CONFIG_CGROUP_BPF CONFIG_PTP_1588_CLOCK CONFIG_NET_PTP_CLASSIFY; do
+    for option in CONFIG_VMGENID CONFIG_CGROUP_BPF CONFIG_PTP_1588_CLOCK CONFIG_NET_PTP_CLASSIFY \
+        CONFIG_VSOCKETS CONFIG_VIRTIO_VSOCKETS; do
         grep -qx "$option=y" "$config" || check_failures+=("$option is not built in")
+    done
+    # With either, a process of the guest reaches the agent's port without the host.
+    for option in CONFIG_VSOCKETS_LOOPBACK CONFIG_VHOST_VSOCK; do
+        ! grep -q "^$option=" "$config" || check_failures+=("$option is not off")
     done
     # A PVM guest relocates itself as it boots, by a table that the uncompressed kernel holds only
     # with this option, where its tree has it.

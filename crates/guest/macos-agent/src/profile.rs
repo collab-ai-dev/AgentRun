@@ -88,7 +88,6 @@ const TABLE: [(&str, Admission); AgentRequest::OPERATIONS.len()] = [
     ),
     ("execute", Admission::Core),
     ("create_session", Admission::Core),
-    ("session_input", Admission::Core),
     ("resize_pty", Admission::Core),
     ("close_session", Admission::Core),
     ("attach", Admission::Core),

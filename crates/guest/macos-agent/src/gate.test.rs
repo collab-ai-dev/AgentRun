@@ -142,3 +142,17 @@ async fn the_bytes_the_gate_read_are_put_back_in_front() {
     host.read_exact(&mut out).await.unwrap();
     assert_eq!(&out, b"out");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_connection_of_an_unbound_service_is_left_after_10_s() {
+    let service = Service::new(Arc::new(Quiet));
+    let started = tokio::time::Instant::now();
+    let (_silent, guest) = tokio::io::duplex(1 << 16);
+    assert!(admit(guest, &service, "agent").await.is_none());
+    assert_eq!(started.elapsed(), FIRST_FRAME);
+    // One that stops within its frame as well.
+    let (mut host, guest) = tokio::io::duplex(1 << 16);
+    host.write_all(&hello()[..9]).await.unwrap();
+    assert!(admit(guest, &service, "agent").await.is_none());
+    assert_eq!(started.elapsed(), FIRST_FRAME * 2);
+}

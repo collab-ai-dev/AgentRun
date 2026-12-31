@@ -75,7 +75,8 @@ fn another_binding_or_another_network_is_a_conflict() {
 fn an_adoption_needs_the_binding_the_agent_holds() {
     let state = BindingState::new();
     let error = state.bootstrap(&bootstrap("vm-1", true)).unwrap_err();
-    assert_eq!(error.code, AgentErrorCode::NotFound);
+    assert_eq!(error.code, AgentErrorCode::Conflict);
+    assert!(!error.retryable, "its run is lost");
 }
 
 /// The node's new process does not say again what the guest's network is: it only asks whether

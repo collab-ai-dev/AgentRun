@@ -34,7 +34,7 @@ use crate::oom::OomRecord;
 use crate::users::{Identity, environment, resolve};
 
 /// The birth threads.
-const BIRTH_THREADS: usize = 4;
+pub(crate) const BIRTH_THREADS: usize = 4;
 /// The births that wait for a thread at most.
 pub const BIRTHS_QUEUED: usize = 256;
 
@@ -420,6 +420,7 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             )));
         }
     }
+    // Two looks at the files' versions: their text is read again only once it changed.
     let (passwd, group) = launcher.users.read();
     let identity: Identity =
         resolve(spec.run_as.as_ref(), &passwd, &group).map_err(SpawnError::refused)?;
@@ -482,8 +483,11 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             command.process_group(0);
         }
         LaunchKind::Pty { rows, columns } => {
+            // Root's terminal is root's already.
+            let owner = (launcher.privileged && !identity.is_root())
+                .then(|| rustix::process::Uid::from_raw(identity.uid));
             let (pty_master, slave) =
-                open_pty(rows, columns).map_err(|error| spawn_refusal(&error, &program))?;
+                open_pty(rows, columns, owner).map_err(|error| spawn_refusal(&error, &program))?;
             let clone = |fd: &OwnedFd| {
                 fd.try_clone()
                     .map_err(|error| spawn_refusal(&error, &program))
@@ -504,6 +508,7 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         .spawn()
         .map_err(|error| spawn_refusal(&error, &program))?;
     let pid = child.id();
+    let watch = ExitWatch::new(pid);
     let streams = match master {
         None => Streams::Pipes {
             stdin: child.stdin.take().map(OwnedFd::from),
@@ -515,11 +520,44 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
     Ok(Started {
         pid,
         streams,
-        child,
-        watch: ExitWatch::new(pid),
+        child: Newborn(Some(child)),
+        watch: watch.map_err(undriven)?,
         born,
         oom: Arc::clone(&launcher.oom),
     })
+}
+
+/// A child that nobody drives yet. One that nobody comes to drive is ended with its group and
+/// reaped: it would run unseen, and nobody else waits for a child of the agent's own.
+struct Newborn(Option<std::process::Child>);
+
+impl Newborn {
+    /// The child, which is watched from now on.
+    fn taken(mut self) -> Option<std::process::Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for Newborn {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = child.kill();
+        let reaped = std::thread::Builder::new()
+            .name("agentrun-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        if let Err(error) = reaped {
+            crate::log::line(&format!(
+                "nobody reaps a child that was not driven: {error}"
+            ));
+        }
+    }
 }
 
 /// A child's descriptors, as the birth thread hands them over.
@@ -538,7 +576,7 @@ enum Streams {
 pub struct Started {
     pid: u32,
     streams: Streams,
-    child: std::process::Child,
+    child: Newborn,
     watch: ExitWatch,
     born: Instant,
     oom: Arc<OomRecord>,
@@ -557,7 +595,8 @@ fn undriven(error: std::io::Error) -> SpawnError {
     }
 }
 
-/// Drives a started child on the runtime: its descriptors become streams.
+/// Drives a started child on the runtime: its descriptors become streams, and its end is watched. One
+/// that cannot be driven is ended, and how far it came is not known.
 pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
     let Started {
         pid,
@@ -567,6 +606,7 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
         born,
         oom,
     } = started;
+    let watched = watch.on_runtime().map_err(undriven)?;
     let mut pty = None;
     let (input, outputs): (Option<ProcessInput>, Vec<(OutputStream, ProcessOutput)>) = match streams
     {
@@ -610,8 +650,8 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
         outputs,
         control: Box::new(LinuxProcess {
             pid,
-            child: Mutex::new(Some(child)),
-            watch: Mutex::new(Some(watch)),
+            child: Mutex::new(child.taken()),
+            watch: Mutex::new(Some(watched)),
             pty,
             leader: Mutex::new(Leader::Held),
             born,
@@ -631,9 +671,14 @@ fn install_hook(command: &mut Command, hook: Hook) {
     }
 }
 
-/// Opens a PTY of `rows` by `columns`: its master and its slave.
-fn open_pty(rows: u16, columns: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+/// Opens a PTY of `rows` by `columns`: its master and its slave, which is `owner`'s where one is
+/// named. A program that opens its terminal by its name needs it to be its user's own.
+fn open_pty(
+    rows: u16,
+    columns: u16,
+    owner: Option<rustix::process::Uid>,
+) -> std::io::Result<(OwnedFd, OwnedFd)> {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, unlockpt};
     #[cfg(target_os = "linux")]
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -641,14 +686,31 @@ fn open_pty(rows: u16, columns: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
     let master = openpt(flags)?;
     grantpt(&master)?;
     unlockpt(&master)?;
-    let name = ptsname(&master, Vec::new())?;
-    let slave = rustix::fs::open(
+    let slave = slave_of(&master)?;
+    if let Some(owner) = owner {
+        rustix::fs::fchown(&slave, Some(owner), None)?;
+    }
+    resize(&master, rows, columns)?;
+    Ok((master, slave))
+}
+
+/// The slave of `master`, from the master itself: what lies at its name in `/dev/pts` is whatever
+/// the guest mounted there.
+#[cfg(target_os = "linux")]
+fn slave_of(master: &OwnedFd) -> std::io::Result<OwnedFd> {
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    Ok(ioctl_tiocgptpeer(master, flags)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn slave_of(master: &OwnedFd) -> std::io::Result<OwnedFd> {
+    let name = rustix::pty::ptsname(master, Vec::new())?;
+    Ok(rustix::fs::open(
         name.as_c_str(),
         rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
-    )?;
-    resize(&master, rows, columns)?;
-    Ok((master, slave))
+    )?)
 }
 
 fn resize(fd: &OwnedFd, rows: u16, columns: u16) -> std::io::Result<()> {
@@ -677,18 +739,39 @@ pub fn exit_code(exited: Option<i32>, signal: Option<i32>) -> i64 {
 #[derive(Debug)]
 struct ExitWatch {
     #[cfg(target_os = "linux")]
-    pidfd: Option<OwnedFd>,
+    pidfd: OwnedFd,
 }
 
+/// A watch the runtime wakes: a start is answered only once its end is sure to be seen.
+#[cfg(target_os = "linux")]
+type Watched = AsyncFd<OwnedFd>;
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct Watched;
+
+#[cfg(target_os = "linux")]
 impl ExitWatch {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    fn new(pid: u32) -> ExitWatch {
-        ExitWatch {
-            #[cfg(target_os = "linux")]
-            pidfd: rustix::process::Pid::from_raw(pid as i32).and_then(|pid| {
-                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
-            }),
-        }
+    fn new(pid: u32) -> std::io::Result<ExitWatch> {
+        let pid = rustix::process::Pid::from_raw(pid as i32)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())?;
+        Ok(ExitWatch { pidfd })
+    }
+
+    /// Must run on the runtime.
+    fn on_runtime(self) -> std::io::Result<Watched> {
+        register(self.pidfd, tokio::io::Interest::READABLE)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ExitWatch {
+    fn new(_pid: u32) -> std::io::Result<ExitWatch> {
+        Ok(ExitWatch {})
+    }
+
+    fn on_runtime(self) -> std::io::Result<Watched> {
+        Ok(Watched)
     }
 }
 
@@ -709,7 +792,7 @@ enum Leader {
 struct LinuxProcess {
     pid: u32,
     child: Mutex<Option<std::process::Child>>,
-    watch: Mutex<Option<ExitWatch>>,
+    watch: Mutex<Option<Watched>>,
     pty: Option<OwnedFd>,
     /// Held over each signal: once the leader is reaped, its PID may be another process's.
     leader: Mutex<Leader>,
@@ -804,23 +887,15 @@ impl ProcessControl for LinuxProcess {
 }
 
 #[cfg(target_os = "linux")]
-async fn wait_leader(watch: ExitWatch, child: std::process::Child) -> ExitInfo {
+async fn wait_leader(readable: Watched, child: std::process::Child) -> ExitInfo {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
 
     // The child's status is ours: std never reaps a child it is not asked to wait for.
     drop(child);
-    let Some(pidfd) = watch.pidfd else {
-        return ExitInfo {
-            code: -1,
-            setup_error: Some("the agent cannot watch the process".to_string()),
-        };
-    };
-    let Ok(readable) = register(pidfd, tokio::io::Interest::READABLE) else {
-        return ExitInfo::default();
-    };
     loop {
         let Ok(mut guard) = readable.readable().await else {
-            return ExitInfo::default();
+            // The runtime ends, and the agent with it: the process may still run.
+            return std::future::pending().await;
         };
         let looked = waitid(
             WaitId::PidFd(rustix::fd::AsFd::as_fd(readable.get_ref())),
@@ -828,19 +903,20 @@ async fn wait_leader(watch: ExitWatch, child: std::process::Child) -> ExitInfo {
         );
         match looked {
             Ok(Some(status)) => {
-                return ExitInfo {
-                    code: exit_code(status.exit_status(), status.terminating_signal()),
-                    setup_error: None,
-                };
+                let code = exit_code(status.exit_status(), status.terminating_signal());
+                return ExitInfo::ended(code);
             }
             Ok(None) => guard.clear_ready(),
-            Err(_) => return ExitInfo::default(),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => {
+                return ExitInfo::unknown(format!("the exit status is lost: {error}"));
+            }
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn wait_leader(_watch: ExitWatch, mut child: std::process::Child) -> ExitInfo {
+async fn wait_leader(_watch: Watched, mut child: std::process::Child) -> ExitInfo {
     // Without pidfds a thread waits for the child, which consumes its status at once.
     let (done, result) = oneshot::channel();
     let spawned = std::thread::Builder::new()
@@ -849,18 +925,15 @@ async fn wait_leader(_watch: ExitWatch, mut child: std::process::Child) -> ExitI
             let status = child.wait();
             let _ = done.send(status);
         });
-    if spawned.is_err() {
-        return ExitInfo::default();
+    if let Err(error) = spawned {
+        return ExitInfo::unknown(format!("nobody waits for the process: {error}"));
     }
     match result.await {
         Ok(Ok(status)) => {
             use std::os::unix::process::ExitStatusExt;
-            ExitInfo {
-                code: exit_code(status.code(), status.signal()),
-                setup_error: None,
-            }
+            ExitInfo::ended(exit_code(status.code(), status.signal()))
         }
-        _ => ExitInfo::default(),
+        _ => ExitInfo::unknown("the exit status is lost"),
     }
 }
 

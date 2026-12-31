@@ -10,7 +10,7 @@ fn the_daemon_runs_the_agent_while_its_path_exists() {
     ));
     assert!(plist.contains("<key>ProcessType</key>\n\t<string>Interactive</string>"));
     assert!(plist.contains("<string>/var/log/agentrun-agent-macos.log</string>"));
-    let files = AgentBounds::DEFAULT.descriptor_need();
+    let files = crate::start::descriptor_need();
     assert_eq!(
         plist
             .matches(&format!("<integer>{files}</integer>"))

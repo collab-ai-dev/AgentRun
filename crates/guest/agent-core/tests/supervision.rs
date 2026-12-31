@@ -225,3 +225,99 @@ async fn a_plain_execution_under_the_name_ends_its_supervision() {
     execute(&mut client, "e2", json!({"argv": ["sleep"], "name": "app"})).await;
     assert!(supervised(&mut client).await.is_empty());
 }
+
+async fn hook(client: &mut Client, key: &str, point: &str) {
+    let body = json!({"point": point, "reason": "checkpoint", "wait_ms": 5000});
+    let id = client.request(key, "run_hook", Some(body)).await;
+    client.answer(id).await;
+}
+
+fn quick_hook(argv: &[&str], mode: &str) -> Value {
+    json!({
+        "action": {"kind": "exec", "argv": argv},
+        "mode": mode, "on_failure": "ignore", "timeout_ms": 5000,
+    })
+}
+
+#[tokio::test]
+async fn what_a_hook_closed_starts_again_only_after_its_counterpart() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    agent.set_supervision_timings(quick());
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let hooks = json!({
+        "env": {},
+        "before_checkpoint": quick_hook(&["exit", "0"], "sync"),
+        "after_restore": quick_hook(&["last", "500"], "async"),
+    });
+    let id = client.request("hooks", "set_hooks", Some(hooks)).await;
+    client.answer(id).await;
+    hook(&mut client, "closes", "before_checkpoint").await;
+    execute(
+        &mut client,
+        "e1",
+        json!({"argv": ["exit", "3"], "name": "app", "supervision": {"restart": "always"}}),
+    )
+    .await;
+    until(&mut client, "app", |command| command.last_end.is_some()).await;
+    // The restored guest: its mounts and its environment come before the counterpart.
+    let mut restored = Client::connect(&agent);
+    restored
+        .seeded_hello("0123456789abcdef0123456789abcdef", 1)
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(supervised(&mut restored).await[0].restarts, 0);
+    // Nor while the counterpart runs.
+    hook(&mut restored, "opens", "after_restore").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(supervised(&mut restored).await[0].restarts, 0);
+    until(&mut restored, "app", |command| command.restarts >= 1).await;
+}
+
+#[tokio::test]
+async fn the_name_of_the_template_s_application_is_not_a_client_s() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let named = json!({"argv": ["sleep"], "name": agentrun_agent_core::APPLICATION_NAME});
+    let id = client.request("e1", "execute", Some(named)).await;
+    assert_eq!(
+        client.refusal(id).await.code,
+        agentrun_guest_wire::AgentErrorCode::InvalidRequest
+    );
+    assert!(record.spawns.lock().is_empty());
+}
+
+#[tokio::test]
+async fn an_execution_that_takes_over_a_name_goes_on_with_its_counts() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    agent.set_supervision_timings(quick());
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let failing =
+        json!({"argv": ["exit", "3"], "name": "app", "supervision": {"restart": "always"}});
+    let id = execute(&mut client, "e1", failing).await;
+    let before = until(&mut client, "app", |command| command.restarts >= 2).await;
+    assert!(before.execution_id >= Some(id));
+    let next = json!({"argv": ["sleep"], "name": "app", "supervision": {"restart": "on_failure"}});
+    // Its restarts come and go: the name is free between two of them.
+    let deadline = tokio::time::Instant::now() + support::WAIT;
+    let mut key = 0;
+    let taken = loop {
+        key += 1;
+        let id = client
+            .request(&format!("n{key}"), "execute", Some(next.clone()))
+            .await;
+        if let Ok(answer) = client.outcome(id, &mut Vec::new()).await
+            && let payload = answer.payload.unwrap()
+            && payload["started"] != json!(false)
+        {
+            break payload["execution_id"].as_u64().unwrap();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+    };
+    let after = supervised(&mut client).await.remove(0);
+    assert_eq!(after.execution_id, Some(taken));
+    assert!(after.running && after.restarts >= before.restarts);
+    assert_eq!(after.last_end.unwrap().exit_code, 3);
+}

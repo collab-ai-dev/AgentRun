@@ -195,28 +195,44 @@ pub struct Metadata {
 impl Metadata {
     /// Serves `document`; the first document starts the server and its redirect.
     pub async fn serve(&self, document: String) -> Result<AgentResponse, AgentError> {
+        #[cfg(target_os = "linux")]
+        let attach = |cgroup: &str, port| crate::metadata::attach_redirect(cgroup, port);
+        #[cfg(not(target_os = "linux"))]
+        let attach = |_: &str, _| Err(std::io::ErrorKind::Unsupported.into());
+        self.serve_with(document, attach).await
+    }
+
+    /// [`Metadata::serve`], its redirect attached by `attach`. A redirect that does not attach
+    /// fails the call and keeps the server: the next call tries it again beside the same listener.
+    async fn serve_with(
+        &self,
+        document: String,
+        attach: impl Fn(&str, u16) -> std::io::Result<std::os::fd::OwnedFd>,
+    ) -> Result<AgentResponse, AgentError> {
         let mut server = self.server.lock().await;
-        match server.as_ref() {
-            Some(server) => server.replace(document),
+        let port = match server.as_ref() {
+            Some(server) => {
+                server.replace(document);
+                server.port()
+            }
             None => {
                 let started = MetadataServer::start(document, token())
                     .await
                     .map_err(|error| {
                         agentrun_agent_core::internal(format!("cannot serve the metadata: {error}"))
                     })?;
-                #[cfg(target_os = "linux")]
-                if let Some(cgroup) = &self.cgroup {
-                    match crate::metadata::attach_redirect(cgroup, started.port()) {
-                        Ok(program) => *self.redirect.lock() = Some(program),
-                        Err(error) => {
-                            return Err(agentrun_agent_core::internal(format!(
-                                "cannot redirect the metadata address: {error}"
-                            )));
-                        }
-                    }
-                }
-                *server = Some(started);
+                server.insert(started).port()
             }
+        };
+        if let Some(cgroup) = &self.cgroup
+            && self.redirect.lock().is_none()
+        {
+            let program = attach(cgroup, port).map_err(|error| {
+                agentrun_agent_core::internal(format!(
+                    "cannot redirect the metadata address: {error}"
+                ))
+            })?;
+            *self.redirect.lock() = Some(program);
         }
         Ok(AgentResponse::MetadataServed)
     }
@@ -299,7 +315,9 @@ impl GuestPlatform for LinuxGuest {
                 Ok(AgentResponse::MemoryGuardSet)
             }
             AgentRequest::GetMetrics => {
-                Ok(AgentResponse::Metrics(collect(self.uptime_us(), &self.oom)))
+                let mut metrics = collect(self.uptime_us(), &self.oom);
+                metrics.supervised.extend(self.application.supervised());
+                Ok(AgentResponse::Metrics(metrics))
             }
             AgentRequest::SetEnvironment(request) => {
                 // Its file is written, on a thread that may wait for the disk; an update that was
@@ -317,28 +335,23 @@ impl GuestPlatform for LinuxGuest {
                 });
             }
             AgentRequest::GetApplication => {
-                let environment = self.environment.get();
-                Ok(AgentResponse::Application(
-                    self.application.status(&environment),
-                ))
+                Ok(AgentResponse::Application(self.application.status()))
             }
             AgentRequest::StartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.get();
                 return Box::pin(async move {
                     application
-                        .start(request, &environment)
+                        .start(request)
                         .await
                         .map(AgentResponse::Application)
                 });
             }
             AgentRequest::RestartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.get();
                 let key = operation.idempotency_key.to_string();
                 return Box::pin(async move {
                     application
-                        .restart(&key, &request, &environment)
+                        .restart(&key, &request)
                         .await
                         .map(AgentResponse::Application)
                 });

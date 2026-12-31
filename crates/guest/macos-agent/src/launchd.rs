@@ -3,8 +3,6 @@
 //! a log file and a descriptor limit the agent's bounds need. Image preparation installs the
 //! property list this module writes (`--launchd-plist`).
 
-use agentrun_agent_state::AgentBounds;
-
 /// The daemon's label, the agent's signing identifier.
 pub const LABEL: &str = "run.agent.agentrun-agent-macos";
 
@@ -70,7 +68,7 @@ pub fn plist(agent_path: &str, log_path: &str, files: u64) -> String {
 
 /// The installed daemon's property list.
 pub fn daemon_plist() -> String {
-    plist(AGENT_PATH, LOG_PATH, AgentBounds::DEFAULT.descriptor_need())
+    plist(AGENT_PATH, LOG_PATH, crate::start::descriptor_need())
 }
 
 #[cfg(test)]

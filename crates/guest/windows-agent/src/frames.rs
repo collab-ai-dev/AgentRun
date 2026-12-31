@@ -8,7 +8,8 @@
 //! written around its borrowed bytes.
 
 use agentrun_guest_wire::agent::v1::{
-    self as pb, FileCredit, FileInput, GuestEnvelope, guest_envelope, host_envelope,
+    self as pb, ExecutionCredit, FileCredit, FileInput, GuestEnvelope, OutputCredit,
+    guest_envelope, host_envelope,
 };
 use agentrun_guest_wire::operations::{
     AgentError, AgentResponse, ErrorFrame, GuestFrame, HostFrame, OutputStream, Response,
@@ -53,6 +54,8 @@ pub enum HostMessage {
         /// The request's ID.
         request_id: u64,
     },
+    /// How far a client takes an output stream of a process.
+    OutputCredit(OutputCredit),
     /// An upload's bytes.
     FileInput(FileInput),
     /// A download's credit.
@@ -81,6 +84,7 @@ pub fn decode_host(payload: Bytes) -> Result<HostMessage, Malformed> {
         host_envelope::Payload::SessionInput(input) => HostMessage::SessionInput {
             request_id: input.request_id,
         },
+        host_envelope::Payload::OutputCredit(credit) => HostMessage::OutputCredit(credit),
         host_envelope::Payload::FileInput(input) => HostMessage::FileInput(input),
         host_envelope::Payload::FileCredit(credit) => HostMessage::FileCredit(credit),
     })
@@ -164,16 +168,27 @@ pub fn file_output(transfer_id: u64, offset: u64, data: Bytes) -> Option<Frame> 
     .map(Frame::Split)
 }
 
+fn credit(payload: guest_envelope::Payload) -> Option<Frame> {
+    let envelope = GuestEnvelope {
+        payload: Some(payload),
+    };
+    (agentrun_guest_wire::encode_guest(&envelope).ok()).map(Frame::Whole)
+}
+
 /// An upload's credit: the host may send up to `up_to`.
 pub fn file_credit(transfer_id: u64, up_to: u64) -> Option<Frame> {
-    agentrun_guest_wire::encode_guest(&GuestEnvelope {
-        payload: Some(guest_envelope::Payload::FileCredit(FileCredit {
-            transfer_id,
-            up_to,
-        })),
-    })
-    .ok()
-    .map(Frame::Whole)
+    credit(guest_envelope::Payload::FileCredit(FileCredit {
+        transfer_id,
+        up_to,
+    }))
+}
+
+/// The credit of an execution's input: the host may send up to `up_to`.
+pub fn execution_credit(execution_id: u64, up_to: u64) -> Option<Frame> {
+    credit(guest_envelope::Payload::ExecutionCredit(ExecutionCredit {
+        execution_id,
+        up_to,
+    }))
 }
 
 #[cfg(test)]

@@ -154,3 +154,33 @@ fn a_link_the_tenant_made_resolves_within_the_tree() {
     assert!(resolve::without_links(tree.to_str().unwrap(), "/escape").is_err());
     assert!(resolve::without_links(tree.to_str().unwrap(), "/inside").is_ok());
 }
+
+// Elsewhere the system follows a link by its own root.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_atomic_upload_lands_where_a_link_leads_within_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("etc")).unwrap();
+    std::fs::create_dir_all(tree.join("home")).unwrap();
+    std::fs::write(tree.join("etc/config"), b"before").unwrap();
+    for (name, to) in [("absolute", "/etc/config"), ("climbs", "../../../etc/new")] {
+        std::os::unix::fs::symlink(to, tree.join("home").join(name)).unwrap();
+    }
+    let places = Places::tree(tree.to_str().unwrap(), false);
+    for (path, lands) in [("/home/absolute", "config"), ("/home/climbs", "new")] {
+        let mut sink = open_upload(&places, &upload(path, TransferCommit::Atomic)).unwrap();
+        sink.write_at(0, b"after").unwrap();
+        sink.commit().unwrap();
+        assert_eq!(
+            std::fs::read(tree.join("etc").join(lands)).unwrap(),
+            b"after"
+        );
+        let link = std::fs::symlink_metadata(tree.join(&path[1..])).unwrap();
+        assert!(link.is_symlink(), "{path}");
+    }
+    // One that is dropped leaves nothing.
+    drop(open_upload(&places, &upload("/home/absolute", TransferCommit::Atomic)).unwrap());
+    assert_eq!(std::fs::read_dir(tree.join("etc")).unwrap().count(), 2);
+    assert!(!dir.path().join("etc").exists());
+}

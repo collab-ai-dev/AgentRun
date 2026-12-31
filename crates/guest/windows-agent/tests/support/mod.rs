@@ -234,6 +234,10 @@ pub enum Received {
         transfer_id: u64,
         up_to: u64,
     },
+    InputCredit {
+        execution_id: u64,
+        up_to: u64,
+    },
 }
 
 /// A client of the service's wire.
@@ -305,6 +309,10 @@ impl Client {
             },
             guest_envelope::Payload::FileCredit(credit) => Received::FileCredit {
                 transfer_id: credit.transfer_id,
+                up_to: credit.up_to,
+            },
+            guest_envelope::Payload::ExecutionCredit(credit) => Received::InputCredit {
+                execution_id: credit.execution_id,
                 up_to: credit.up_to,
             },
             other => panic!("unexpected frame {other:?}"),

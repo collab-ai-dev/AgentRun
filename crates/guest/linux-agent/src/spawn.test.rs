@@ -456,3 +456,42 @@ async fn a_leader_that_left_nothing_has_nothing_to_end() {
     process.control.reap();
     assert!(!process.control.end_left());
 }
+
+/// Only Linux makes a terminal that the kernel knows by its owner.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_belongs_to_the_user_of_its_session() {
+    let own = rustix::process::getuid();
+    let (master, slave) = open_pty(24, 80, None).unwrap();
+    assert_eq!(rustix::termios::tcgetwinsize(&master).unwrap().ws_col, 80);
+    assert_eq!(rustix::fs::fstat(&slave).unwrap().st_uid, own.as_raw());
+    if own.is_root() {
+        let user = rustix::process::Uid::from_raw(1000);
+        let (_master, slave) = open_pty(24, 80, Some(user)).unwrap();
+        assert_eq!(rustix::fs::fstat(&slave).unwrap().st_uid, 1000);
+    }
+    for fd in [&master, &slave] {
+        let flags = rustix::io::fcntl_getfd(fd).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+}
+
+#[tokio::test]
+async fn a_child_that_nobody_comes_to_drive_is_ended_and_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = launcher(dir.path());
+    let started = start_blocking(&launcher, spec(&["/bin/sleep", "300"], LaunchKind::Pipes));
+    let started = started.unwrap();
+    let pid = rustix::process::Pid::from_raw(started.pid as i32).unwrap();
+    assert!(rustix::process::test_kill_process(pid).is_ok());
+    drop(started);
+    let gone = async {
+        // A zombie still takes a signal: the end of this says that it was reaped.
+        while rustix::process::test_kill_process(pid).is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), gone)
+        .await
+        .unwrap();
+}

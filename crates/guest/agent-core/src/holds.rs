@@ -1,12 +1,14 @@
 //! What holds the guest's liveness checks: a freeze, a hold of the workload, a hook before a
 //! checkpoint, a restore. A process that is stopped, or whose filesystem is, answers no check, and
-//! that says nothing of its health.
+//! that says nothing of its health. What ended meanwhile is not started again before the hold is
+//! over ([`unheld`]).
 //!
 //! A hold may begin and end inside one check, so it is not enough to ask whether one stands: each
 //! one is counted as it begins, and a check that failed counts only where nothing held it from its
 //! begin to its end ([`CheckHolds::tells`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// The holds of the checks at one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +61,17 @@ impl HoldCount {
             held: self.stands.load(Ordering::SeqCst),
             begun: self.begun.load(Ordering::SeqCst),
         }
+    }
+}
+
+/// How often a start that a hold keeps back asks whether it still does.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// Waits until nothing `holds`. Only what is about to start again waits here, so this asks and is
+/// not told.
+pub async fn unheld(holds: impl Fn() -> CheckHolds) {
+    while holds().held {
+        tokio::time::sleep(LOOK).await;
     }
 }
 
