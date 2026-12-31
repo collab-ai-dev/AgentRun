@@ -482,7 +482,7 @@ impl PeerImports {
                 held.push(*object);
                 continue;
             }
-            let Some(dir) = store.place(object.size) else {
+            let Some(dir) = store.place(&ObjectName::Content(object.digest), object.size) else {
                 return Err(RemoteError::refused("the store has no directory", false));
             };
             missing.push((*object, Placed::Store(Place::in_store(&dir, object))));
@@ -581,12 +581,13 @@ impl PeerImports {
         let beside = |dir: &PathBuf| std::fs::metadata(dir).is_ok_and(|held| held.dev() == here);
         let mut to_fetch = Vec::new();
         for object in wanted {
-            let target = objects_dir.join(ObjectName::Content(object.digest).to_string());
+            let name = ObjectName::Content(object.digest);
+            let target = objects_dir.join(name.to_string());
             if link_held(&self.object_dirs, object, &target) {
                 continue;
             }
             let store = (self.store.as_ref())
-                .and_then(|store| store.place(object.size))
+                .and_then(|store| store.place(&name, object.size))
                 .filter(beside);
             to_fetch.push((
                 *object,

@@ -13,15 +13,24 @@
 //!
 //! A device of a whole chain keeps one read record. The kernel's page cache answers a member's
 //! read of a page another member read before, so the record is the founder's: its flush
-//! publishes it, as `pager.reads` for a memory device and as `worker.reads` for a disk base, and
-//! another member's publishes nothing.
+//! publishes it, as `pager.reads` for a memory device and as `worker.reads` for a disk base.
+//! Another member's own reads are not known. Its flush publishes the recorded order that its
+//! memory device plays back, where it plays one, which is what its own chain began with; else
+//! nothing.
+//!
+//! A flush keeps what the member's directory has: a process that took a device back knows none of
+//! the reads before it, and adds its own to them. A process that leaves its devices to the next
+//! one flushes first.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument};
+use agentrun_artifact_format::{
+    ChainObject, GenerationData, MAX_DISK_PREFETCH, MAX_MEMORY_PREFETCH, MemoryChainDocument,
+    PageRun,
+};
 use agentrun_node_channel::remote::v1::DeviceProgress;
 use agentrun_pager::PrefaultStop;
 use agentrun_pager::ReadRecord;
@@ -32,12 +41,12 @@ use tokio::sync::watch;
 use super::instances::{Gone, Member, Presented, SharedDevices};
 use crate::backing::{ExpectedVmm, Liveness, PresentedDevice, ServedBacking};
 use crate::error::{RemoteError, Result};
-use crate::records::RecordDir;
 use crate::records::RecordVersion;
 use crate::records::backing::{
     BackingDevices, DevicePart, DeviceRecord, DiskReadRecord, MEMORY_READS, MemoryReadRecord,
     ROOT_READS,
 };
+use crate::records::{RecordDir, load};
 
 /// How long a close waits for the devices that go with it: within the wait that its caller gives
 /// it. A device that something else has open goes later.
@@ -142,11 +151,17 @@ fn key_of(
         .collect()
 }
 
-/// The one read record a shared device keeps, and what its founder's flush publishes it as.
+/// The one read record a shared device keeps, and what a flush publishes it as: a memory device's
+/// its founder's alone, a disk base's any member's.
 #[derive(Clone, Debug)]
 pub enum DeviceReads {
     /// A memory device's guests' first reads, in pages, published as `pager.reads`.
-    Memory(Arc<ReadRecord>),
+    Memory {
+        /// The record.
+        record: Arc<ReadRecord>,
+        /// What the device plays back is what an earlier guest was recorded with.
+        plays_recorded: bool,
+    },
     /// A disk base's first reads, in units of `block_bytes`, published as `worker.reads`, at
     /// most a disk chain's prefetch bound of runs.
     Disk {
@@ -158,19 +173,19 @@ pub enum DeviceReads {
 }
 
 impl DeviceReads {
-    /// Publishes the record into `records`.
-    fn publish(&self, records: &RecordDir) -> Result<()> {
+    /// Publishes the record into `records`, behind what stands there.
+    pub(super) fn publish(&self, records: &RecordDir) -> Result<()> {
         match self {
-            DeviceReads::Memory(reads) => {
+            DeviceReads::Memory { record: reads, .. } => {
+                let earlier = load::<MemoryReadRecord>(&records.path(MEMORY_READS)).record();
+                let (known, runs) = earlier.map_or((0, Vec::new()), |record| {
+                    (record.reads, page_runs(&record.runs))
+                });
                 let record = MemoryReadRecord {
                     version: RecordVersion::CURRENT,
-                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
+                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX).max(known),
                     full: reads.full(),
-                    runs: reads
-                        .runs()
-                        .iter()
-                        .map(|run| [run.first_page, run.pages])
-                        .collect(),
+                    runs: pairs(&reads.runs_after(&runs, MAX_MEMORY_PREFETCH)),
                 };
                 records.publish(MEMORY_READS, &record)
             }
@@ -178,21 +193,61 @@ impl DeviceReads {
                 record: reads,
                 block_bytes,
             } => {
+                let earlier = load::<DiskReadRecord>(&records.path(ROOT_READS)).record();
+                let (known, runs) = earlier
+                    .filter(|record| record.block_bytes == *block_bytes)
+                    .map_or((0, Vec::new()), |record| {
+                        (record.reads, page_runs(&record.runs))
+                    });
                 let record = DiskReadRecord {
                     version: RecordVersion::CURRENT,
-                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
+                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX).max(known),
                     full: reads.full(),
                     block_bytes: *block_bytes,
-                    runs: reads
-                        .runs_at_most(agentrun_artifact_format::MAX_DISK_PREFETCH)
-                        .iter()
-                        .map(|run| [run.first_page, run.pages])
-                        .collect(),
+                    runs: pairs(&reads.runs_after(&runs, MAX_DISK_PREFETCH)),
                 };
                 records.publish(ROOT_READS, &record)
             }
         }
     }
+
+    /// Publishes into `records`, for a member that did not found the device: of a disk base, the
+    /// record; of a memory device, the recorded order that it plays back, and nothing where it
+    /// plays none.
+    fn publish_joined(&self, records: &RecordDir) -> Result<()> {
+        if matches!(self, DeviceReads::Disk { .. }) {
+            return self.publish(records);
+        }
+        let DeviceReads::Memory {
+            record: reads,
+            plays_recorded: true,
+        } = self
+        else {
+            return Ok(());
+        };
+        if reads.plan().is_empty() {
+            return Ok(());
+        }
+        let played = MemoryReadRecord {
+            version: RecordVersion::CURRENT,
+            reads: 0,
+            full: false,
+            runs: pairs(reads.plan()),
+        };
+        records.publish(MEMORY_READS, &played)
+    }
+}
+
+fn page_runs(pairs: &[[u64; 2]]) -> Vec<PageRun> {
+    let run = |[first_page, pages]: &[u64; 2]| PageRun {
+        first_page: *first_page,
+        pages: *pages,
+    };
+    pairs.iter().map(run).collect()
+}
+
+fn pairs(runs: &[PageRun]) -> Vec<[u64; 2]> {
+    runs.iter().map(|run| [run.first_page, run.pages]).collect()
 }
 
 /// The longest an open told another founds its device waits for that founding's end.
@@ -297,6 +352,13 @@ impl Membership {
         }
     }
 
+    /// Publishes what the next process, which takes the device back, cannot know.
+    fn keep_reads(&self) {
+        if let Err(error) = self.flush_reads() {
+            tracing::warn!(name = self.name, %error, "a device's first reads are not kept for the next process");
+        }
+    }
+
     /// Leaves; answers the device's end where it goes with this member.
     fn part(&self) -> Option<Arc<Gone>> {
         if self.has_left.swap(true, Ordering::AcqRel) {
@@ -342,11 +404,12 @@ impl ServedBacking for Membership {
         Ok(())
     }
 
-    /// Publishes the device's read record as the founder's; a member that did not found the
-    /// device, or a device that keeps none, publishes nothing.
+    /// Publishes the device's read record as the founder's. A member that did not found the device
+    /// publishes the recorded order that it plays back; a device that keeps no record, nothing.
     fn flush_reads(&self) -> Result<()> {
-        match self.devices.founders_reads(&self.name, self.member) {
-            Some(reads) => reads.publish(&self.records),
+        match self.devices.reads_of(&self.name, self.member) {
+            Some((reads, true)) => reads.publish(&self.records),
+            Some((reads, false)) => reads.publish_joined(&self.records),
             None => Ok(()),
         }
     }
@@ -368,6 +431,7 @@ impl ServedBacking for Membership {
     }
 
     fn leave(self: Box<Self>) {
+        self.keep_reads();
         self.liveness.end();
         self.part();
     }
@@ -424,6 +488,7 @@ impl ServedBacking for Paired {
     }
 
     fn leave(self: Box<Self>) {
+        self.base.keep_reads();
         self.part.liveness.end();
         self.part.part();
         self.base.part();

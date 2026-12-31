@@ -80,7 +80,7 @@ pub(crate) fn nowait_tempdir() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
-fn chain_object(bytes: &[u8]) -> ChainObject {
+pub(crate) fn chain_object(bytes: &[u8]) -> ChainObject {
     ChainObject {
         media_type: "application/octet-stream".to_owned(),
         name: content(bytes),
@@ -154,16 +154,21 @@ pub(crate) fn memory_chain(pages: u64) -> BuiltChain {
         let generation = Generation {
             owned: chain_object(&owned),
             zero: chain_object(&zero),
-            data: GenerationData::Raw {
-                object: chain_object(&data),
+            data: match data.is_empty() {
+                true => GenerationData::Empty,
+                false => GenerationData::Raw {
+                    object: chain_object(&data),
+                },
             },
             owned_pages,
             zero_pages,
         };
-        data_names.push(content(&data));
         objects.push((content(&owned), owned));
         objects.push((content(&zero), zero));
-        objects.push((content(&data), data));
+        if !data.is_empty() {
+            data_names.push(content(&data));
+            objects.push((content(&data), data));
+        }
         generations.push(generation);
     }
     let state = b"vmm state".to_vec();
@@ -295,6 +300,10 @@ pub(crate) struct MemorySource {
     pub delay_ms: std::sync::atomic::AtomicU64,
     /// The fetches that wait for their first byte now, and the most at once.
     pub waiting: Mutex<(usize, usize)>,
+    /// The bytes that each fetch asked for, in order.
+    pub asked: Mutex<Vec<std::ops::Range<u64>>>,
+    /// The offset whose fetch is refused at once, and how many times still.
+    pub refuses: Mutex<(u64, usize)>,
 }
 
 impl MemorySource {
@@ -359,6 +368,15 @@ impl RemoteSource for MemorySource {
         Box::pin(async move {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             self.copies.lock().push(request.object.copy);
+            let asked = request.offset..request.offset + request.length;
+            self.asked.lock().push(asked.clone());
+            {
+                let mut refuses = self.refuses.lock();
+                if refuses.1 > 0 && asked.contains(&refuses.0) {
+                    refuses.1 -= 1;
+                    return Err(SourceFailure::new(SourceFault::NotHere, "refused"));
+                }
+            }
             if self.stalled.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -1422,4 +1440,17 @@ pub(crate) mod stock {
             cachestat: false,
         }
     }
+}
+
+/// The memory chain `text` with `prefetch`, `(first page, pages)` runs, as its recorded order.
+pub fn with_prefetch(text: &str, prefetch: &[(u64, u64)]) -> String {
+    let frozen = MemoryChainDocument::decode(text.as_bytes()).unwrap();
+    let mut document = frozen.document().clone();
+    document.prefetch = (prefetch.iter())
+        .map(|(first_page, pages)| PageRun {
+            first_page: *first_page,
+            pages: *pages,
+        })
+        .collect();
+    String::from_utf8(document.freeze().unwrap().bytes().to_vec()).unwrap()
 }

@@ -16,6 +16,9 @@ pub const INVENTORY_RECORD: &str = "remote.provider-inventory.json";
 /// The file of the interests.
 pub const INTERESTS_RECORD: &str = "remote.range-interests.json";
 
+/// The policy record's name under the run directory.
+pub const POLICY_RECORD: &str = "remote.range-policy.json";
+
 /// The most digests an inventory lists.
 pub const MAX_INVENTORY_MANIFESTS: usize = 1_024;
 
@@ -81,4 +84,15 @@ pub struct Interest {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterestsRecord {
     pub interests: Vec<Interest>,
+}
+
+/// What the control process says of the node as a provider to its peers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    /// The node empties: no reader is sent to it, and those that name it are served.
+    #[serde(default)]
+    pub leaving: bool,
+    /// Nothing is left on the node that a peer reads from it: it serves no one.
+    #[serde(default)]
+    pub draining: bool,
 }

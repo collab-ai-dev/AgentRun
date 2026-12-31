@@ -270,10 +270,11 @@ pub(super) async fn fetch_object(
         let resumed = staging.whole > 0;
         let staging = transfer(reads, object, staging, &mut fetched).await?;
         let target = place.target.clone();
-        let published =
-            tokio::task::spawn_blocking(move || staging.publish(&target, object.digest))
-                .await
-                .map_err(|error| RemoteError::refused(error.to_string(), true))?;
+        let published = tokio::task::spawn_blocking(move || {
+            staging.publish(&target, &ObjectName::Content(object.digest))
+        })
+        .await
+        .map_err(|error| RemoteError::refused(error.to_string(), true))?;
         match published {
             Ok(()) => return Ok(Fetched::Whole(fetched)),
             Err(PublishError::Io(error)) => {

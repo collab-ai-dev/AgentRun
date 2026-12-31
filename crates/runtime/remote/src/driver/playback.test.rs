@@ -41,7 +41,10 @@ fn a_recorded_order_is_played_back_in_its_order() {
     let mut spec = memory_spec(dir.path(), 1, "i");
     for playback in [SpecPlayback::Recorded, SpecPlayback::RecordedOrNewest] {
         spec.playback = playback;
-        assert_eq!(plan(&spec, &document, &chain, true), vec![9..11, 1..4]);
+        assert_eq!(
+            plan(&spec, &document, &chain, None, true),
+            vec![9..11, 1..4]
+        );
         assert_eq!(order(&spec, &document), "recorded");
     }
 }
@@ -52,13 +55,13 @@ fn without_a_recorded_order_the_newest_generation_s_data_is_played_back() {
     let (document, chain) = opened(dir.path(), Vec::new());
     let mut spec = memory_spec(dir.path(), 1, "i");
     spec.playback = SpecPlayback::RecordedOrNewest;
-    let newest = plan(&spec, &document, &chain, true);
+    let newest = plan(&spec, &document, &chain, None, true);
     assert!(!newest.is_empty());
     assert_eq!(order(&spec, &document), "newest_generation");
     spec.playback = SpecPlayback::NewestGeneration;
-    assert_eq!(plan(&spec, &document, &chain, true), newest);
+    assert_eq!(plan(&spec, &document, &chain, None, true), newest);
     spec.playback = SpecPlayback::Recorded;
-    assert!(plan(&spec, &document, &chain, true).is_empty());
+    assert!(plan(&spec, &document, &chain, None, true).is_empty());
 }
 
 #[test]
@@ -67,10 +70,10 @@ fn a_recorder_a_take_back_and_an_unknown_choice_play_nothing_back() {
     let (document, chain) = opened(dir.path(), vec![run(9, 2)]);
     let mut spec = memory_spec(dir.path(), 1, "i");
     spec.playback = SpecPlayback::RecordedOrNewest;
-    assert!(plan(&spec, &document, &chain, false).is_empty());
+    assert!(plan(&spec, &document, &chain, None, false).is_empty());
     for playback in [SpecPlayback::Off, SpecPlayback::Unknown] {
         spec.playback = playback;
-        assert!(plan(&spec, &document, &chain, true).is_empty());
+        assert!(plan(&spec, &document, &chain, None, true).is_empty());
     }
 }
 
@@ -82,7 +85,7 @@ fn the_plan_is_cut_at_the_spec_s_budget() {
     spec.playback = SpecPlayback::Recorded;
     // One page of budget rounds up to a MiB: 256 pages, more than the chain holds.
     spec.playback_budget_pages = 1;
-    let planned: u64 = plan(&spec, &document, &chain, true)
+    let planned: u64 = plan(&spec, &document, &chain, None, true)
         .iter()
         .map(|r| r.end - r.start)
         .sum();
@@ -229,6 +232,7 @@ async fn a_playback_warm_fetches_under_the_granted_copy() {
         std::thread::spawn(move || {
             crate::chains::open_memory_with(
                 &text,
+                None,
                 |objects| {
                     let wanted: Vec<_> = objects
                         .iter()

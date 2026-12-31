@@ -2,10 +2,11 @@
 //! flight, into one directory of the hydration store (or the publication store).
 //!
 //! - **Placement**: the directory that holds the object already; in a store of one directory,
-//!   that directory; otherwise the first by name whose filesystem, as the last measurement says,
-//!   stays at or below `capacity.disk.refuse_above` with it, and where none has room the first
-//!   anyway (whether to fill is the control process's call). Only a store of no directory
-//!   refuses.
+//!   that directory; otherwise the first the object's name ranks whose filesystem, as the last
+//!   measurement says, stays at or below `capacity.disk.evict_above` with it, else at or below
+//!   `capacity.disk.refuse_above`, and where none has room the first it ranks anyway (whether to
+//!   fill is the control process's call). Only a store of no directory refuses.
+//! - **What the node holds** whole in any of its stores is read there and fetched from nowhere.
 //! - **A pass**: the staging name is held under an exclusive lock, which is the cross-process
 //!   "busy" answer, and a busy pass fetches nothing. An interrupted assembly resumes from its
 //!   whole chunks (in digest mode its prefix is hashed again). A digest mismatch discards the
@@ -14,7 +15,8 @@
 //!   still settling the object (a memory device's prefault, an image device's playback), at
 //!   most 60 s or until the job is cancelled, so the fill finds their bytes in the sparse cache.
 //! - **The whole entry**: a pass first gathers into the object's sparse-cache entry the chunks
-//!   it lacks (8 extents in flight, in the Fill class), then copies the entry whole in the kernel
+//!   it lacks (8 extents in flight, in the Fill class; those that failed are asked for again, 3
+//!   rounds in all), then copies the entry whole in the kernel
 //!   on a blocking thread, each chunk of the copy checked against its record unless the object's
 //!   format checks itself. A chunk that fails is cleared and the object read extent by extent
 //!   from its start, fetching it again; an entry that cannot be made whole (a cache with no
@@ -28,19 +30,22 @@
 //! - A fill into the publication store refuses memory jobs, hot ranges and partial objects, and
 //!   cancels when its last caller leaves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_artifact_format::ObjectName;
+use agentrun_chains::shards::score;
 use agentrun_identity::ObjectDigest;
 use agentrun_remote_reads::{
-    BrokerConfig, BrokerKind, BrokerSettings, CHUNK, ChunkStore, Engine, ObjectRef, PeerSources,
-    RangeBroker, ReadKind, ReadTerms, RemoteSource, RequestClass, SETTLE_WAIT_LIMIT, WholeCopy,
+    BrokerConfig, BrokerKind, BrokerSettings, CHUNK, ChunkStore, CompleteDirectory,
+    CompleteObjects, Engine, ObjectRef, PeerSources, RangeBroker, ReadKind, ReadTerms,
+    RemoteSource, RequestClass, SETTLE_WAIT_LIMIT, WholeCopy,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -63,6 +68,20 @@ use crate::staging::{PublishError, Staging};
 pub const EXTENTS_IN_FLIGHT: usize = 8;
 /// The bytes of one extent.
 pub const EXTENT_BYTES: u64 = 4 << 20;
+/// How often a pass asks for the extents that the sparse entry lacks before it reads the object
+/// extent by extent.
+const GATHER_ROUNDS: usize = 3;
+/// How long one object may hold its job's place, beside a second for each [`OBJECT_PACE`] bytes of
+/// it: a pass that ends there keeps what it assembled, and a later one goes on from it.
+const OBJECT_TIME: Duration = Duration::from_secs(30 * 60);
+/// The bytes a second of the slowest origin that a fill waits for.
+const OBJECT_PACE: u64 = 8 << 20;
+
+/// How long the fill of an object of `size` bytes may take.
+fn object_time(size: u64) -> Duration {
+    OBJECT_TIME + Duration::from_secs(size / OBJECT_PACE)
+}
+
 /// Waits, before a fill fetches anything, for the restores still settling `object` (a memory
 /// device's prefault, an image device's playback) to let it go, at most
 /// [`SETTLE_WAIT_LIMIT`]: what they fetched the fill then finds in the sparse cache. Answers
@@ -94,11 +113,12 @@ pub enum FillTarget {
     Publication,
 }
 
-/// The directories of one store, ranked by name, and the last measurement of each one's
-/// filesystem.
+/// The directories of one store, and the last measurement of each one's filesystem.
 #[derive(Debug)]
 pub struct StoreDirs {
     dirs: Vec<PathBuf>,
+    /// What gives objects up once it is fuller than this is chosen only where all are.
+    prefer_below_percent: u64,
     refuse_above_percent: u64,
     measured: Mutex<HashMap<PathBuf, (u64, u64)>>,
 }
@@ -110,12 +130,21 @@ impl StoreDirs {
         dirs.dedup();
         StoreDirs {
             dirs,
+            prefer_below_percent: refuse_above_percent,
             refuse_above_percent,
             measured: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The directories, ranked.
+    /// The same store, which takes a filesystem fuller than `percent` only where every one is:
+    /// from there on the node's disk guard takes objects away again.
+    #[must_use]
+    pub fn preferring_below(mut self, percent: u64) -> Self {
+        self.prefer_below_percent = percent.min(self.refuse_above_percent);
+        self
+    }
+
+    /// The directories.
     pub fn dirs(&self) -> &[PathBuf] {
         &self.dirs
     }
@@ -149,25 +178,29 @@ impl StoreDirs {
         })
     }
 
-    /// The directory a new object of `size` bytes goes to: in a store of one directory, that
-    /// one, measuring nothing; otherwise the first whose filesystem stays at or below the bound
-    /// with it (one not measured has no room), and the first anyway where none has room.
-    pub fn place(&self, size: u64) -> Option<PathBuf> {
-        match self.dirs.as_slice() {
-            [] => None,
-            [only] => Some(only.clone()),
-            [first, ..] => {
-                let measured = self.measured.lock();
-                let fits = self.dirs.iter().find(|dir| {
-                    measured.get(*dir).is_some_and(|(used, total)| {
-                        *total > 0
-                            && used.saturating_add(size).saturating_mul(100)
-                                <= total.saturating_mul(self.refuse_above_percent)
-                    })
-                });
-                Some(fits.unwrap_or(first).clone())
-            }
+    /// The directory the new object `name` of `size` bytes goes to: in a store of one directory,
+    /// that one, measuring nothing; otherwise the first its name ranks whose filesystem stays at
+    /// or below the bound with it (one not measured has no room), and the first it ranks anyway
+    /// where none has room. The rank is the same in every process and every build.
+    pub fn place(&self, name: &ObjectName, size: u64) -> Option<PathBuf> {
+        if let [] | [_] = self.dirs.as_slice() {
+            return self.dirs.first().cloned();
         }
+        let key = name.to_string();
+        let mut ranked: Vec<&PathBuf> = self.dirs.iter().collect();
+        ranked.sort_by_key(|dir| std::cmp::Reverse(score(dir, key.as_bytes())));
+        let measured = self.measured.lock();
+        let below = |percent: u64| {
+            ranked.iter().find(|dir| {
+                measured.get(**dir).is_some_and(|(used, total)| {
+                    *total > 0
+                        && used.saturating_add(size).saturating_mul(100)
+                            <= total.saturating_mul(percent)
+                })
+            })
+        };
+        let dir = below(self.prefer_below_percent).or_else(|| below(self.refuse_above_percent));
+        dir.or(ranked.first()).map(|dir| (*dir).clone())
     }
 }
 
@@ -182,15 +215,26 @@ pub struct FillSources {
     pub sources: Vec<Arc<dyn RemoteSource>>,
     /// The peers, if dynamic peers are on.
     pub peers: Option<Arc<dyn PeerSources>>,
+    /// Where the node holds complete objects: what is there is read there.
+    pub complete: Vec<Arc<CompleteDirectory>>,
+}
+
+impl FillSources {
+    /// The complete stores for one broker, which lets go of the files it read with itself.
+    fn complete(&self) -> Vec<Arc<dyn CompleteObjects>> {
+        (self.complete.iter())
+            .map(|dir| Arc::new(dir.beside()) as Arc<dyn CompleteObjects>)
+            .collect()
+    }
 }
 
 /// The waits before each try to remove the sparse copy of a filled object. The first is longer
 /// than a backing remembers that the store lacks an object ([`agentrun_remote_reads::ABSENT_MEMORY`]):
 /// a guest's read in between would find neither copy and ask the origin.
-const SUPERSEDED_AFTER: [std::time::Duration; 3] = [
-    std::time::Duration::from_secs(2),
-    std::time::Duration::from_secs(10),
-    std::time::Duration::from_secs(60),
+const SUPERSEDED_AFTER: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(60),
 ];
 
 /// How fills behave.
@@ -314,7 +358,7 @@ impl Fills {
             Arc::clone(&self.sources.engine),
             BrokerConfig {
                 settings,
-                complete: Vec::new(),
+                complete: self.sources.complete(),
                 cache: self.sources.cache.clone(),
                 sources: self.sources.sources.clone(),
                 peers,
@@ -344,7 +388,7 @@ impl Fills {
             Arc::clone(&self.sources.engine),
             BrokerConfig {
                 settings,
-                complete: Vec::new(),
+                complete: self.sources.complete(),
                 cache: self.sources.cache.clone(),
                 sources: self.sources.sources.clone(),
                 peers: self.sources.peers.clone(),
@@ -390,6 +434,15 @@ impl Fills {
             }
         }
         let key = (target, job.key.clone());
+        // A run that was cancelled answers its own callers alone: what is asked for now runs anew
+        // once it ended.
+        loop {
+            let ending = (self.running.lock().get(&key))
+                .filter(|run| run.cancel.is_cancelled())
+                .map(|run| run.done.clone());
+            let Some(mut ending) = ending else { break };
+            let _ = ending.wait_for(Option::is_some).await;
+        }
         let (mut done, caller) = {
             let mut running = self.running.lock();
             match running.get(&key) {
@@ -417,15 +470,16 @@ impl Fills {
                             callers: Arc::clone(&callers),
                         },
                     );
-                    let this = Arc::clone(self);
                     let stop = cancel.clone();
-                    let run_key = key.clone();
+                    let ending = Ending {
+                        fills: Arc::clone(self),
+                        key: key.clone(),
+                        sender,
+                        outcome: None,
+                    };
                     tokio::spawn(async move {
-                        let outcome = this.run(&job, target, &stop).await;
-                        // The run is over before its outcome is out: a request of its key from
-                        // here on runs again, and every caller that joined it gets this outcome.
-                        this.running.lock().remove(&run_key);
-                        sender.send_replace(Some(outcome));
+                        let outcome = ending.fills.run(&job, target, &stop).await;
+                        ending.with(outcome);
                     });
                     (
                         receiver,
@@ -505,7 +559,16 @@ impl Fills {
                     }
                 };
                 match &brokers[at].1 {
-                    Ok(broker) => self.fill_object(broker, &store, object, stop).await,
+                    Ok(broker) => {
+                        let limit = object_time(object.size);
+                        let filled = self.fill_object(broker, &store, object, stop);
+                        match tokio::time::timeout(limit, filled).await {
+                            Ok(fate) => fate,
+                            Err(_) => Fate::Failed {
+                                reason: format!("it was not whole after {} s", limit.as_secs()),
+                            },
+                        }
+                    }
                     Err(error) => Fate::Failed {
                         reason: error.to_string(),
                     },
@@ -517,7 +580,7 @@ impl Fills {
                 _ => {}
             }
             fates.push(ObjectFate {
-                digest: object.digest,
+                name: object.name,
                 fate,
             });
         }
@@ -554,7 +617,7 @@ impl Fills {
         object: &crate::records::jobs::JobObject,
         stop: &CancellationToken,
     ) -> Fate {
-        let name = ObjectName::Content(object.digest);
+        let name = object.name;
         let reference = ObjectRef::new(name, object.size).with_copy(object.copy);
         if !object.extents.is_empty() {
             return self.warm(broker, &reference, object, stop).await;
@@ -562,12 +625,13 @@ impl Fills {
         if store.holder(&name, object.size).is_some() {
             return Fate::Held;
         }
-        let Some(dir) = store.place(object.size) else {
+        let Some(dir) = store.place(&name, object.size) else {
             return Fate::Failed {
                 reason: "the store has no directory".into(),
             };
         };
-        let verify = self.settings.verify_digest;
+        // Nothing compares with a name its writer gave: its size and its format's checks stand alone.
+        let verify = self.settings.verify_digest && name.content().is_some();
         let staging_dir = dir.join(STAGING_DIR);
         let staging = staging_dir.join(name.to_string());
         let size = object.size;
@@ -665,8 +729,7 @@ impl Fills {
             .fill_bytes_total
             .add(broker.stats().fetched_bytes.saturating_sub(before));
         let target = dir.join(name.to_string());
-        let digest = object.digest;
-        let published = tokio::task::spawn_blocking(move || staging.publish(&target, digest)).await;
+        let published = tokio::task::spawn_blocking(move || staging.publish(&target, &name)).await;
         match published {
             Ok(Ok(())) => {
                 if Arc::ptr_eq(store, &self.hydration) {
@@ -754,7 +817,7 @@ impl Fills {
         let task = move || {
             let (mut chunks, mut bytes) = (0, 0);
             for range in ranges {
-                let reference = ObjectRef::new(ObjectName::Content(range.digest), range.size);
+                let reference = ObjectRef::new(range.name, range.size);
                 let spans: Vec<_> = (range.extents.iter())
                     .map(|extent| reference.chunk_span(extent.offset, extent.length))
                     .collect();
@@ -771,6 +834,33 @@ impl Fills {
     }
 }
 
+/// The end of one run, however it ends: a run that panicked leaves its key as free as one that
+/// answered, and its callers without an outcome.
+struct Ending {
+    fills: Arc<Fills>,
+    key: (FillTarget, String),
+    sender: watch::Sender<Option<HydratorOutcome>>,
+    outcome: Option<HydratorOutcome>,
+}
+
+impl Ending {
+    fn with(mut self, outcome: HydratorOutcome) {
+        self.outcome = Some(outcome);
+        drop(self);
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        // The run is over before its outcome is out: a request of its key from here on runs again,
+        // and every caller that joined it gets this outcome.
+        self.fills.running.lock().remove(&self.key);
+        if let Some(outcome) = self.outcome.take() {
+            self.sender.send_replace(Some(outcome));
+        }
+    }
+}
+
 /// The class of a job's requests: a guest on a memory device waits for its memory chain, so its
 /// fills go before those of disks and images.
 fn class_of(kind: JobKind) -> RequestClass {
@@ -782,7 +872,8 @@ fn class_of(kind: JobKind) -> RequestClass {
 
 /// Reads `object` from byte `from` to its end through `broker`, 8 extents in flight, each as
 /// `kind` says when it is asked for, writing each into `file` in order (and into `hasher` where
-/// given); answers the bytes whole.
+/// given); answers the bytes whole. An extent that fails ends the pass: no other is asked for, and
+/// those in flight that follow what is whole are written still, for a later pass to go on from.
 pub(crate) async fn assemble(
     broker: &RangeBroker,
     object: &ObjectRef,
@@ -802,8 +893,9 @@ pub(crate) async fn assemble(
     let mut landed: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
     // Each extent's buffer is taken again for a later one: none is zeroed afresh.
     let mut spare: Vec<Vec<u8>> = Vec::with_capacity(EXTENTS_IN_FLIGHT);
+    let mut failed: Option<String> = None;
     loop {
-        while reads.len() < EXTENTS_IN_FLIGHT && next < size {
+        while failed.is_none() && reads.len() < EXTENTS_IN_FLIGHT && next < size {
             let offset = next;
             let len = (size - offset).min(EXTENT_BYTES);
             next += len;
@@ -828,8 +920,13 @@ pub(crate) async fn assemble(
         }) else {
             break;
         };
-        let (offset, buf) = joined.map_err(|e| e.to_string())??;
-        landed.insert(offset, buf);
+        match joined.map_err(|e| e.to_string()).and_then(|read| read) {
+            Ok((offset, buf)) => landed.insert(offset, buf),
+            Err(error) => {
+                failed.get_or_insert(error);
+                continue;
+            }
+        };
         while let Some(buf) = landed.remove(&whole) {
             let at = whole;
             let target = Arc::clone(&target);
@@ -855,6 +952,9 @@ pub(crate) async fn assemble(
             whole += buf.len() as u64;
             spare.push(buf);
         }
+    }
+    if let Some(failed) = failed {
+        return Err(failed);
     }
     if whole != size {
         return Err(format!(
@@ -901,8 +1001,10 @@ enum Copied {
     Spoiled,
 }
 
-/// Gathers the chunks `object`'s cache entry lacks into it, then copies the entry whole into
-/// `file` in the kernel, on a blocking thread, each chunk of the copy checked against its record
+/// Gathers the chunks `object`'s cache entry lacks into it, in at most [`GATHER_ROUNDS`] rounds:
+/// a round that an extent fails in starts no other one, and the next asks for what is left. Then
+/// copies the entry whole into `file` in the kernel, on a blocking thread, each chunk of the copy
+/// checked against its record
 /// unless the object's format checks itself. A chunk that fails is cleared, so the reading
 /// extent by extent that follows fetches it again; an entry that cannot be made whole (a cache
 /// with no room) is read extent by extent too.
@@ -917,29 +1019,18 @@ async fn copy_whole(
     let Some(cache) = cache else {
         return Copied::Not;
     };
-    let mut warms = tokio::task::JoinSet::new();
-    let mut next = 0u64;
-    loop {
-        while warms.len() < EXTENTS_IN_FLIGHT && next < object.size {
-            let (broker, object, offset) = (broker.clone(), *object, next);
-            let len = (object.size - offset).min(EXTENT_BYTES);
-            next += len;
-            warms.spawn(async move {
-                broker
-                    .warm_as(&object, offset, len, ReadKind::Fill)
-                    .await
-                    .is_ok()
-            });
+    let extents = object.size.div_ceil(EXTENT_BYTES);
+    let mut lacks: VecDeque<u64> = (0..extents).map(|at| at * EXTENT_BYTES).collect();
+    for _ in 0..GATHER_ROUNDS {
+        if !gather(broker, object, &mut lacks, stop).await {
+            return Copied::Not;
         }
-        let joined = tokio::select! {
-            joined = warms.join_next() => joined,
-            () = stop.cancelled() => return Copied::Not,
-        };
-        match joined {
-            None => break,
-            Some(Ok(true)) => {}
-            Some(_) => return Copied::Not,
+        if lacks.is_empty() {
+            break;
         }
+    }
+    if !lacks.is_empty() {
+        return Copied::Not;
     }
     let (cache, reference) = (Arc::clone(cache), *object);
     let Ok(target) = file.try_clone() else {
@@ -978,6 +1069,50 @@ async fn copy_whole(
         Ok(Ok((WholeCopy::NotWhole, _))) => Copied::Not,
         Ok(Err(_)) | Err(_) => Copied::Spoiled,
     }
+}
+
+/// One round over the extents of `object` that `lacks` names by their offsets, each warmed into
+/// the sparse cache; those that failed, and those that none was started for after it, stay named.
+/// False where the fill was cancelled.
+async fn gather(
+    broker: &RangeBroker,
+    object: &ObjectRef,
+    lacks: &mut VecDeque<u64>,
+    stop: &CancellationToken,
+) -> bool {
+    let mut warms = tokio::task::JoinSet::new();
+    let mut failed = Vec::new();
+    loop {
+        while failed.is_empty() && warms.len() < EXTENTS_IN_FLIGHT {
+            let Some(offset) = lacks.pop_front() else {
+                break;
+            };
+            let (broker, object) = (broker.clone(), *object);
+            let len = (object.size - offset).min(EXTENT_BYTES);
+            warms.spawn(async move {
+                let warmed = broker.warm_as(&object, offset, len, ReadKind::Fill).await;
+                (offset, warmed)
+            });
+        }
+        let joined = tokio::select! {
+            joined = warms.join_next() => joined,
+            () = stop.cancelled() => return false,
+        };
+        match joined {
+            None => break,
+            Some(Ok((_, Ok(())))) => {}
+            Some(Ok((offset, Err(error)))) => {
+                tracing::debug!(object = %object.name, offset, %error, "an extent was not gathered");
+                failed.push(offset);
+            }
+            // A warm that panicked names no extent: the object is read extent by extent.
+            Some(Err(_)) => return false,
+        }
+    }
+    for offset in failed {
+        lacks.push_front(offset);
+    }
+    true
 }
 
 /// Sorted chunk indexes joined into runs of neighbours.

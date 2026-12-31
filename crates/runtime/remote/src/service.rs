@@ -161,6 +161,8 @@ pub struct ServiceParts {
     pub origin: Option<Arc<DurableOrigin>>,
     pub imports: Option<Arc<PeerImports>>,
     pub stock: Option<Arc<dyn StockRelease>>,
+    /// The sparse cache, which a flatten may read.
+    pub chunks: Option<Arc<dyn agentrun_remote_reads::ChunkStore>>,
 }
 
 fn record<T: Serialize>(value: &T) -> wire::Record {
@@ -204,7 +206,7 @@ impl RemoteService {
             backings: parts.backings,
             engine: parts.engine,
             fills: parts.fills,
-            flattens: Flattens::new(),
+            flattens: Flattens::over(parts.chunks),
             publications: parts.publications,
             origin: parts.origin,
             imports: parts.imports,

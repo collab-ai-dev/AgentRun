@@ -42,6 +42,7 @@ fn durable_from(
             cache: None,
             sources: vec![source],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: false,

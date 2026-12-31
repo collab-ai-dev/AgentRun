@@ -168,6 +168,7 @@ async fn an_image_whose_layer_is_lost_or_whose_device_stops_leaves_the_others_to
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: false,

@@ -343,6 +343,7 @@ fn driver_over(
             cache: None,
             sources,
             peers: None,
+            complete: Vec::new(),
         },
         (Handle::current(), Handle::current()),
     )
@@ -686,6 +687,7 @@ fn a_memory_device_s_playback_fetch_runs_on_the_serving_runtime() {
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         (serving.handle().clone(), device_reads.handle().clone()),
     );
@@ -747,14 +749,91 @@ async fn a_memory_device_records_its_first_reads_and_a_flush_publishes_them() {
     assert_eq!(record.reads, 3);
     assert!(!record.full);
     assert_eq!(record.runs, vec![[5, 2], [2, 1], [7, 3]]);
-    // A later flush publishes the record as it grew.
+    // A later flush publishes the record as it grew. A read of zeros alone (page 0) is none of it.
     let mut buf = vec![0u8; 4096];
     served.read_at(0, &mut buf).unwrap();
+    served.read_at(4096, &mut buf).unwrap();
     backing.flush_reads().unwrap();
     let record: crate::records::backing::MemoryReadRecord =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(record.reads, 4);
-    assert_eq!(record.runs, vec![[5, 2], [2, 1], [7, 3], [0, 1]]);
+    assert_eq!(record.runs, vec![[5, 2], [2, 1], [7, 3], [1, 1]]);
+}
+
+/// A device that plays an earlier guest's reads back hands them on: its founder's record begins
+/// with all of them, and a guest that joined it, whose own reads nobody sees, passes them on alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_device_plays_back_is_what_its_record_begins_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let text = crate::testkit::with_prefetch(&chain.text, &[(9, 2), (1, 2)]);
+    let (driver, served) = driver(dir.path(), Arc::new(Kernel::default()));
+    let driver = Arc::new(driver);
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = text;
+    spec.playback = crate::records::backing::Playback::Recorded;
+    let open = |backing: u64| {
+        let records = dir.path().join(format!("member-{backing}"));
+        std::fs::create_dir_all(&records).unwrap();
+        let driver = Arc::clone(&driver);
+        let mut spec = spec.clone();
+        spec.execution = backing;
+        let ctx = member(&records, None, backing);
+        let opened = off_runtime(move || driver.open_memory(&spec, ctx)).unwrap();
+        (opened, records.join(crate::records::backing::MEMORY_READS))
+    };
+    let (founder, founders) = open(1);
+    let (joined, joins) = open(2);
+    let device = joined.device().unwrap().record.device_id;
+    let device = served.lock().get(&device).cloned().unwrap();
+    let mut buf = vec![0u8; 4096];
+    device.read_at(9 * 4096, &mut buf).unwrap();
+    device.read_at(7 * 4096, &mut buf).unwrap();
+    joined.flush_reads().unwrap();
+    // The process goes: what the founder's guest read is kept for the next one.
+    founder.leave();
+    let runs = |path: &std::path::Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let record: crate::records::backing::MemoryReadRecord =
+            serde_json::from_slice(&bytes).unwrap();
+        (record.reads, record.runs)
+    };
+    assert_eq!(runs(&founders), (1, vec![[9, 2], [1, 2], [7, 1]]));
+    assert_eq!(runs(&joins), (0, vec![[9, 2], [1, 2]]));
+}
+
+/// The process that takes a device back knows none of the reads before it: its flush adds to them.
+#[test]
+fn a_flush_adds_to_what_an_earlier_process_published() {
+    use super::shared::DeviceReads;
+    let dir = tempfile::tempdir().unwrap();
+    let (waker, _wakes) = crate::records::RecordWaker::new();
+    let records = crate::records::RecordDir::new(dir.path().to_owned(), waker);
+    let path = dir.path().join(crate::records::backing::MEMORY_READS);
+    let published = || {
+        let bytes = std::fs::read(&path).unwrap();
+        serde_json::from_slice::<crate::records::backing::MemoryReadRecord>(&bytes).unwrap()
+    };
+    let process = |reads: &[(u64, u64)]| {
+        let record = agentrun_pager::ReadRecord::new(64);
+        reads
+            .iter()
+            .for_each(|(first, n)| record.record(*first, *n));
+        DeviceReads::Memory {
+            record: Arc::new(record),
+            plays_recorded: false,
+        }
+    };
+    let first = process(&[(8, 4), (2, 1)]);
+    first.publish(&records).unwrap();
+    first.publish(&records).unwrap();
+    assert_eq!(published().runs, [[8, 4], [2, 1]]);
+    process(&[]).publish(&records).unwrap();
+    assert_eq!(published().runs, [[8, 4], [2, 1]]);
+    process(&[(10, 4)]).publish(&records).unwrap();
+    assert_eq!(published().runs, [[8, 4], [2, 1], [12, 2]]);
+    assert_eq!(published().reads, 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1551,6 +1630,7 @@ async fn the_images_of_a_start_are_played_back_together_and_once() {
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         (Handle::current(), Handle::current()),
     );
@@ -1637,6 +1717,7 @@ async fn a_disk_whose_base_is_founded_plays_back_its_chain_s_first_reads_once() 
                 cache: Some(cache),
                 sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
                 peers: None,
+                complete: Vec::new(),
             },
             (Handle::current(), Handle::current()),
         );
@@ -1901,7 +1982,7 @@ async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
     );
     assert!(driver.image_devices().names().is_empty(), "no image device");
     assert!(second.descriptor().unwrap().is_some());
-    // A read through the one device; only the founder's flush publishes the record.
+    // A read through the one device; every member's flush publishes the record.
     let backing = served
         .lock()
         .get(&device.record.device_id)
@@ -1909,21 +1990,22 @@ async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
         .unwrap();
     let mut buf = vec![0u8; 4096];
     backing.read_at(1 << 20, &mut buf).unwrap();
+    let runs = |records: &std::path::Path| {
+        let path = records.join(crate::records::backing::ROOT_READS);
+        let record: crate::records::backing::DiskReadRecord =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        record.runs
+    };
     first.flush_reads().unwrap();
     second.flush_reads().unwrap();
-    let record: crate::records::backing::DiskReadRecord = serde_json::from_slice(
-        &std::fs::read(first_records.join(crate::records::backing::ROOT_READS)).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(record.runs, vec![[256, 1]]);
-    assert!(
-        !second_records
-            .join(crate::records::backing::ROOT_READS)
-            .exists(),
-        "a member that joined publishes no record"
-    );
+    assert_eq!(runs(&first_records), vec![[256, 1]]);
+    assert_eq!(runs(&second_records), vec![[256, 1]]);
     first.close().unwrap();
     assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
+    // The founder is gone, and what is read from now on is published all the same.
+    backing.read_at(3 << 20, &mut buf).unwrap();
+    second.flush_reads().unwrap();
+    assert_eq!(runs(&second_records), vec![[256, 1], [768, 1]]);
     second.close().unwrap();
     assert!(
         kernel.devices.lock().is_empty(),
@@ -2073,6 +2155,11 @@ async fn a_new_process_gives_every_backing_its_devices_again() {
     assert_eq!(devices[0], devices[1], "one device for both");
     // The device below the part is one of its own: the whole chain has a generation more.
     assert!(devices[2].base.is_some() && devices[2].base != devices[0].device);
+    assert_eq!(
+        driver.generations.len(),
+        2,
+        "three devices of one chain hold it once"
+    );
     let standing = kernel.devices.lock().len();
     driver.stopping();
     opened.into_iter().for_each(|backing| backing.leave());
@@ -2307,6 +2394,53 @@ fn hand_as_a_ring_thread(backing: &dyn BlockBacking, offset: u64, length: usize)
     }
     let answer = answered.lock().take();
     answer.unwrap_or(false)
+}
+
+/// Fails every read, on the reader's thread or as a task.
+struct Lost {
+    detaches: bool,
+}
+
+impl BlockBacking for Lost {
+    fn size(&self) -> u64 {
+        1 << 20
+    }
+    fn read_at(&self, _: u64, _: &mut [u8]) -> std::result::Result<(), agentrun_error::BoxError> {
+        Err(agentrun_error::BoxError::new(RemoteError::refused(
+            "the origin is away",
+            true,
+        )))
+    }
+    fn read_detached(
+        &self,
+        offset: u64,
+        _: usize,
+        done: agentrun_ublk::Detached,
+    ) -> agentrun_ublk::Handed {
+        if !self.detaches {
+            return agentrun_ublk::Handed::NotStarted(done);
+        }
+        done.finish(Vec::new(), self.read_at(offset, &mut []));
+        agentrun_ublk::Handed::Started
+    }
+}
+
+#[test]
+fn a_disk_read_that_failed_is_not_recorded() {
+    for detaches in [false, true] {
+        let record = Arc::new(agentrun_pager::ReadRecord::new(256));
+        let disk = super::RecordedDisk {
+            inner: Box::new(Lost { detaches }),
+            reads: Arc::clone(&record),
+            block_bytes: 4096,
+        };
+        let done = agentrun_ublk::Detached::new(|_, read| assert!(read.is_err()));
+        if let agentrun_ublk::Handed::NotStarted(done) = disk.read_detached(8192, 4096, done) {
+            let read = disk.read_at(8192, &mut [0; 4096]);
+            done.uninspected().finish(Vec::new(), read);
+        }
+        assert_eq!(record.reads(), 0, "detached: {detaches}");
+    }
 }
 
 #[test]

@@ -17,17 +17,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agentrun_artifact_format::{
-    DiskChainDocument, GenerationBitmap, GenerationData, MemoryChainDocument, ObjectName,
+    DiskChainDocument, Generation, GenerationData, MemoryChainDocument, ObjectName,
 };
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
-use agentrun_pager::{GenerationChain, GenerationPages, PageFetch};
+use agentrun_pager::{DecodedGeneration, GenerationChain, PageFetch};
 use agentrun_remote_reads::{Delivered, ObjectRef, RangeBroker};
 use agentrun_ublk::{Detached, Handed};
 use snafu::ResultExt;
 use tokio::runtime::Handle;
 
 use crate::error::{BackingSnafu, FormatSnafu, LayerSnafu, PagerSnafu, RemoteError, Result};
+use crate::generations::Generations;
 use crate::metrics::{METRICS, WaitingKind};
 use crate::rooms::ReadRooms;
 
@@ -41,6 +42,8 @@ pub struct OpenedMemory<S> {
     pub document: MemoryChainDocument,
     pub chain: GenerationChain,
     pub readers: Vec<(PageFetch, Option<S>)>,
+    /// Every generation decoded: who opens another part of the chain next keeps them until then.
+    pub decoded: Vec<DecodedGeneration>,
 }
 
 /// Reads `source` whole.
@@ -68,6 +71,7 @@ pub fn open_memory<S: ByteSource>(
 ) -> Result<OpenedMemory<S>> {
     open_memory_with(
         text,
+        None,
         |objects| {
             objects
                 .iter()
@@ -79,22 +83,49 @@ pub fn open_memory<S: ByteSource>(
     )
 }
 
-/// Opens the memory chain whose canonical document is `text`: every generation's owned bitmap,
-/// zero bitmap and frame index read in one ask of `fetch`, which answers each object's bytes
-/// whole in the order asked; its data objects named as `bind` names them (under the copy a grant
+/// Opens the memory chain whose canonical document is `text`: the owned bitmap, zero bitmap and
+/// frame index of every generation that `shared` does not hold read in one ask of `fetch`, which
+/// answers each object's bytes whole in the order asked; its data objects named as `bind` names them (under the copy a grant
 /// binds each to), and read through the sources `source` makes of the named objects. Every read
 /// and warm of a generation's data names its object as `bind` did, whatever reads it.
 pub fn open_memory_with<S: ByteSource>(
     text: &str,
-    fetch: impl FnOnce(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
+    shared: Option<&Generations>,
+    fetch: impl Fn(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
     bind: impl Fn(ObjectRef) -> ObjectRef,
     source: impl Fn(ObjectRef) -> S,
 ) -> Result<OpenedMemory<S>> {
     let frozen = MemoryChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
     let document = frozen.document().clone();
-    let pages = document.total_pages();
-    let mut asked = Vec::with_capacity(document.generations.len() * 3);
-    for generation in &document.generations {
+    let decode = |generations: &[&Generation]| decode(document.total_pages(), generations, &fetch);
+    let decoded = match shared {
+        Some(shared) => shared.of(&document, decode)?,
+        None => decode(&document.generations.iter().collect::<Vec<_>>())?,
+    };
+    let bitmaps = decoded.iter().map(|one| Arc::clone(&one.pages)).collect();
+    let chain = GenerationChain::new(&document, bitmaps).context(PagerSnafu)?;
+    let readers = decoded.iter().map(|one| {
+        let fetch = one.fetch.clone().bind(&bind);
+        let data = fetch.object().map(|object| source(*object));
+        (fetch, data)
+    });
+    Ok(OpenedMemory {
+        readers: readers.collect(),
+        document,
+        chain,
+        decoded,
+    })
+}
+
+/// Decodes `generations` of an image of `pages` pages from their objects, read in one ask of
+/// `fetch`.
+fn decode(
+    pages: u64,
+    generations: &[&Generation],
+    fetch: impl Fn(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
+) -> Result<Vec<DecodedGeneration>> {
+    let mut asked = Vec::with_capacity(generations.len() * 3);
+    for generation in generations {
         asked.push(ObjectRef::new(generation.owned.name, generation.owned.size));
         asked.push(ObjectRef::new(generation.zero.name, generation.zero.size));
         if let GenerationData::Zfile { index, .. } = &generation.data {
@@ -121,31 +152,17 @@ pub fn open_memory_with<S: ByteSource>(
     }
     let mut answered = answered.into_iter();
     let mut next = || answered.next().unwrap_or_default();
-    let mut bitmaps = Vec::with_capacity(document.generations.len());
-    let mut readers = Vec::with_capacity(document.generations.len());
-    for generation in &document.generations {
+    let decoded = generations.iter().map(|generation| {
         let owned = next();
         let zero = next();
-        bitmaps.push(GenerationPages {
-            owned: GenerationBitmap::decode(&owned, pages).context(FormatSnafu)?,
-            zero: GenerationBitmap::decode(&zero, pages).context(FormatSnafu)?,
-        });
         let index = match &generation.data {
             GenerationData::Zfile { .. } => Some(next()),
             GenerationData::Empty | GenerationData::Raw { .. } => None,
         };
-        let fetch = PageFetch::open(generation, index.as_deref())
-            .context(PagerSnafu)?
-            .bind(&bind);
-        let data = fetch.object().map(|object| source(*object));
-        readers.push((fetch, data));
-    }
-    let chain = GenerationChain::new(&document, bitmaps).context(PagerSnafu)?;
-    Ok(OpenedMemory {
-        document,
-        chain,
-        readers,
-    })
+        DecodedGeneration::decode(generation, pages, &owned, &zero, index.as_deref())
+            .context(PagerSnafu)
+    });
+    decoded.collect()
 }
 
 /// Opens the disk chain whose canonical document is `text`, reading each layer's object
@@ -211,7 +228,7 @@ pub fn open_disk_kept_with<S: ByteSource>(
     let mut held: HeldExtents = HashMap::new();
     let mut asked: Vec<Wanted> = Vec::new();
     for extent in &document.bootstrap {
-        // An extent of an object no layer names opens nothing.
+        // The document names extents of its own layers alone.
         let Some(size) = sizes.get(&extent.object) else {
             continue;
         };
@@ -493,12 +510,32 @@ async fn warm_one(
 pub struct ChainBacking<S> {
     reader: Arc<ChainReader<S>>,
     waiting: Option<Arc<WaitingReads>>,
+    _index: IndexBytes,
+}
+
+/// The bytes of an open chain's index in their gauge, taken away as its backing goes.
+#[derive(Debug)]
+struct IndexBytes(i64);
+
+impl IndexBytes {
+    fn of<S: ByteSource>(reader: &ChainReader<S>) -> Self {
+        let bytes = i64::try_from(reader.index_bytes()).unwrap_or(i64::MAX);
+        METRICS.disk_chain_index_bytes.add(bytes);
+        IndexBytes(bytes)
+    }
+}
+
+impl Drop for IndexBytes {
+    fn drop(&mut self) {
+        METRICS.disk_chain_index_bytes.add(-self.0);
+    }
 }
 
 impl<S: ByteSource> ChainBacking<S> {
     /// The backing of `reader`: a read that waits on a fetch blocks the thread that reads it.
     pub fn new(reader: ChainReader<S>) -> Self {
         ChainBacking {
+            _index: IndexBytes::of(&reader),
             reader: Arc::new(reader),
             waiting: None,
         }
@@ -508,6 +545,7 @@ impl<S: ByteSource> ChainBacking<S> {
     /// runtime, holding no thread.
     pub fn waiting(reader: ChainReader<S>, waiting: WaitingReads) -> Self {
         ChainBacking {
+            _index: IndexBytes::of(&reader),
             reader: Arc::new(reader),
             waiting: Some(Arc::new(waiting)),
         }
@@ -526,6 +564,7 @@ impl Waiting {
     /// Marks a read of a device of `kind` handed off.
     pub(crate) fn new(kind: WaitingKind) -> Self {
         METRICS.device_reads_waiting.with(kind).inc();
+        METRICS.device_reads_waited_total.with(kind).inc();
         Waiting(kind)
     }
 }

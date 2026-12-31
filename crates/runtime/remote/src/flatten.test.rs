@@ -1,7 +1,9 @@
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_artifact_format::PAGE_SIZE;
+use agentrun_artifact_format::{GenerationData, MemoryChainDocument, PAGE_SIZE};
+use agentrun_remote_reads::{ChunkStore, ObjectRef, SparseCache};
 
 use super::{CANCEL_WAIT, Flattens};
 use crate::records::RecordVersion;
@@ -17,6 +19,7 @@ fn job(text: &str, roots: &std::path::Path, output: &std::path::Path) -> Flatten
         tenant_id: tenant(),
         grants: Vec::new(),
         roots: vec![roots.to_path_buf()],
+        chunks: false,
         output: output.to_path_buf(),
         onto: None,
         keep_writable: false,
@@ -63,6 +66,55 @@ async fn a_chain_held_whole_flattens_into_its_image() {
         mode, 0o444,
         "a flattened file is sealed unless kept writable"
     );
+}
+
+#[tokio::test]
+async fn a_part_is_filled_from_the_sparse_cache_where_no_root_holds_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    let store = dir.path().join("store");
+    chain.write_to(&store);
+    // The base's data is nowhere, and the part's own in chunks alone.
+    let cache = SparseCache::new(&dir.path().join("sparse"));
+    let document = MemoryChainDocument::decode(chain.text.as_bytes()).unwrap();
+    let data = |generation: usize| match &document.document().generations[generation].data {
+        GenerationData::Raw { object } | GenerationData::Zfile { object, .. } => object.clone(),
+        GenerationData::Empty => panic!("no data"),
+    };
+    std::fs::remove_file(store.join(data(0).name.to_string())).unwrap();
+    let own = store.join(data(1).name.to_string());
+    let bytes = std::fs::read(&own).unwrap();
+    std::fs::remove_file(own).unwrap();
+    let output = dir.path().join("memory.img");
+    std::fs::write(&output, vec![0xeeu8; chain.image.len()]).unwrap();
+    let ask = |chunks: bool| FlattenJob {
+        chunks,
+        onto: Some(Onto {
+            generations: vec![1],
+        }),
+        ..job(&chain.text, &store, &output)
+    };
+    let cache: Arc<dyn ChunkStore> = Arc::new(cache);
+    let flattens = Flattens::over(Some(Arc::clone(&cache)));
+    let not_here = |end: &FlattenEnd| matches!(end, FlattenEnd::Failed { reason, retryable: true, .. } if reason.contains("not held whole"));
+    let outcome = flattens.flatten(ask(true)).await.unwrap();
+    assert!(not_here(&outcome.end), "no chunk is here: {outcome:?}");
+    let object = ObjectRef::new(data(1).name, bytes.len() as u64);
+    cache.write_run(&object, 0, &[bytes.into()]).unwrap();
+    let outcome = flattens.flatten(ask(false)).await.unwrap();
+    assert!(
+        not_here(&outcome.end),
+        "the job reads its roots alone: {outcome:?}"
+    );
+    let outcome = flattens.flatten(ask(true)).await.unwrap();
+    let FlattenEnd::Flattened { data_pages, .. } = outcome.end else {
+        panic!("{outcome:?}");
+    };
+    // The newest generation holds pages 1 and 2.
+    assert_eq!(data_pages, 2);
+    let filled = std::fs::read(&output).unwrap();
+    let pages = PAGE_SIZE as usize..3 * PAGE_SIZE as usize;
+    assert_eq!(filled[pages.clone()], chain.image[pages]);
 }
 
 #[tokio::test]

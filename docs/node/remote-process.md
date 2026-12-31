@@ -275,11 +275,14 @@ backing reads before any origin. A guest whose objects are filled depends on no 
 held template target at its distribution level; and one for the whole images of each startup build that waits for
 them. A job a build waits on goes ahead of every other waiting job, keeps its objects while the build decodes them,
 and is answered with the end of its fill; a pass answers it failed at once where the job misses more than the
-store's budget ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)).
+store's budget ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)). No build waits so today: the
+pull of its template decodes every image before its VM boots, so the jobs of builds here and below are designed and not written
+([decisions/open-questions-node.md](../decisions/open-questions-node.md#the-parts-of-a-startup-build-the-node-does-not-run-yet)).
 
 2. It pins the objects running guests read, so the store's sweep leaves them.
 
-3. It starts a waiting job when disk pressure is normal, fewer than `hydration.max_fills` (8) of its kind
+3. It starts a waiting job when one of the store's filesystems is at or below `capacity.disk.evict_above` (for a job that
+only warms the sparse cache: the cache's own filesystem is), fewer than `hydration.max_fills` (8) of its kind
 run (memory chains are one kind, disks and images the other), the job's last failure is older than 30 s, and
 the store has room for the job's missing bytes. **The disk of a running guest waits**
 `hydration.disk_delay_secs` (30) from the pass that first saw it run: a burst's link goes to the guests' memory
@@ -291,8 +294,8 @@ template's next start. It takes none of the origin's pull places, so a boot alwa
 4. The remote process reads a job's objects one at a time, in the class of its kind (memory fill or disk fill), with 8 extents of 4 MiB
 in flight (one object filled at 38.6, 143.7, 259.7 and 431.4 MiB/s with 1, 4, 8 and 16 in flight against a simulated origin; eight holds most of that for a 32 MiB buffer, M-34), into one directory of the store: the one that holds it already; in a store of one directory, that
 directory, measuring nothing; otherwise the first its name ranks whose filesystem, as the process's last measurement of it
-says, stays at or below `capacity.disk.refuse_above` with it (a filesystem the process has not measured has no room), and
-**where none has room, the first it ranks anyway**: whether to fill at all is the control process's call, by the node's disk
+says, stays at or below `capacity.disk.evict_above` with it, else the first that stays at or below `capacity.disk.refuse_above`
+(a filesystem the process has not measured has no room), and **where none has room, the first it ranks anyway**: whether to fill at all is the control process's call, by the node's disk
 pressure, and the disk guard then judges. Only a store of no directory refuses. One thread of the
 process measures every hydration directory and every device-base directory each
 `capacity.disk.usage_refresh_secs` (5 s); no fill and no start measures a disk. A peer import places each object
@@ -303,8 +306,10 @@ object against its digest only where `hydration.verify_digest` is set. The cache
 checks itself, and after a power loss a record can stand over a chunk of zeros. So a copy of such an object is checked before
 it goes in place, each frame once against its own checksum and decoding none; what fails is withdrawn, fetched again and
 written over, at most 3 times. A copy that stays damaged is cut and the pass fails. A restore's fetch of whole files does the same.
-**A pass's protocol**: it gathers the object's missing chunks into its sparse entry (at most 3 rounds) and copies the
-entry's data file to staging. The staging name is held under an exclusive lock, which is the cross-process "busy"
+**A pass's protocol**: it gathers the object's missing chunks into its sparse entry (at most 3 rounds, each over what the one
+before did not get) and copies the
+entry's data file to staging. An object may take 30 minutes and a second more for each 8 MiB; a pass that ends there, or at an
+extent that failed, keeps what it assembled. A request for a job whose run was cancelled waits for the run's end and runs anew. The staging name is held under an exclusive lock, which is the cross-process "busy"
 answer, and a busy pass fetches nothing. The root is claimed for the host's incarnation, so a file of the right size
 is adopted unread. An interrupted assembly resumes: the staging file is cut back to whole chunks and, in digest mode,
 its prefix hashed again. Only what the assembly wrote is resumed, each byte of it fetched or checked: a copy of the entry
@@ -317,7 +322,22 @@ prefault reads anything holds its chain's data objects from its founding until t
 images their layers until it ends; a pass that holds its staging name, and a warm, first wait for the object to
 settle or for the job's cancel before they fetch anything, and then find in the sparse cache what the restores fetched.
 
-6. It reports each object filled, warmed, held, busy (another job's fill holds it) or failed.
+6. It reports each object filled, warmed, held, busy (another job's fill holds it) or failed. A run that ends with no
+report, as one that panicked does, leaves its key free and its callers with a retryable failure.
+
+**What the node holds whole is fetched from nowhere.** A fill, a warm, a template's pull and a document's read all look into
+every store of complete objects first (hydration, publication, the closures imported from a peer), as a guest's read does.
+
+**An object is named by its content or by its writer.** What a guest wrote carries an assigned name; it is filled, counted, kept and
+evicted as any other. Only `hydration.verify_digest` leaves it out, since nothing says what its bytes hash to: its size, the
+chunk checksums and its format's own checks stand alone.
+
+**The sweep and the disk guard** take objects no job and no running guest keeps, the longest unused first. A reader stamps an
+object's access time when it first uses it, at most once a minute, since a data disk's own access times are up to a day old. A
+reader also holds a shared lock on each file it has open: the eviction passes over such a file, whose blocks removing it would
+not free, and counts it as in use. The peer provider closes what it served every minute. **What an ended fill left staged**
+counts against the budget and goes before any object, and after a day whatever the room; a file whose writer lives is locked and
+stays. Nothing staged goes before the first pass after a start, which finds the jobs that resume it.
 
 ### The hydration pass
 
@@ -367,7 +387,7 @@ guest reads. A job's own holds are counted references and survive a replacement.
 
 5. Answers build jobs: held where complete, failed where the missing bytes exceed the store's budget.
 
-6. Starts nothing while disk pressure is not normal, and tells waiting builds why.
+6. Starts nothing while every filesystem of the store is above `capacity.disk.evict_above`, and tells waiting builds why.
 
 7. Counts as committed the bytes already whole in the store of every whole-object job's objects, each once, plus the
 missing bytes of the fills that run.
@@ -414,7 +434,9 @@ longer names. The node reports a template held at its head from that record
 under its own manifest digest), every layer's bootstrap extents the document does not carry inline; an `overlay_metadata` image
 is held **whole**, since every lookup of a layered root reads it. A running chain's hydration job holds the chain's layers in
 chain order, skipping those a held flat base stands for, then each underlying image's layers under its own content address. A
-hot disk job reads the chain's own prefetch list, cut at `hydration.hot_disk_cap_bytes`.
+running guest's memory job (`memory-<chain>`) holds every generation's bitmaps and frame indexes and the data of each generation
+its device reads; a guest that maps a decoded base under a part of the chain's generations from N on reads none of the data below
+N, so its job (`memory-<chain>-from-<N>`) names none and nothing keeps those objects for it. A hot disk job reads the chain's own prefetch list, cut at `hydration.hot_disk_cap_bytes`.
 
 ### Pushed startup checkpoints
 
@@ -456,7 +478,9 @@ digest by digest, and it names a record that differs from the image's own hint
 boot the image's own hint.
 
 Jobs are not stored: a restart of either process derives them again, and each object resumes from what
-the last pass left. A publication can also ask a fill into the publication store (complete disk
+the last pass left. **When the remote process serves again** after a pass of the keepers found none, or another process, the fills, the
+pulls of pushed templates and the lay-outs of disks that failed meanwhile are due at once: their waits were for a process that was
+away. A failed pull keeps its failure count, so an origin that is still away is asked no more often than before. A publication can also ask a fill into the publication store (complete disk
 objects for a tail rewrite), under a reservation the control process makes; such a fill refuses memory
 jobs, hot ranges and partial objects, and cancels when its last caller leaves.
 
@@ -480,8 +504,12 @@ object's sparse entry lacks, also where no broker holds the entry open; the plan
 they touch, up to 4 MiB a request, in the order of their earliest read. Measured (M-302): a burst of creates of a
 snapshot held hot fetched 9 to 11 ranges, about 7.8 MB, against 4 ranges covering the whole chain's 15.0 MB. The control process keeps a
 ledger of hot entries (one chain of one checkpoint) within `hydration.hot_budget_bytes` (10 GiB), counted from
-what the sparse cache holds, each chunk once. An entry that holds less than half of what it brought in
-is lost, leaves the ledger, and is not filled again for an hour. An entry goes when no pass derives it
+what the sparse cache holds, each chunk once. It looks at most every 10 s, reading the cache's own chunk records with no
+lock and asking the remote process for nothing; an object the store of complete objects holds counts as there and costs the budget
+nothing. An entry that holds less than half of what it brought in
+is lost, leaves the ledger, is reported warm no more, and is not filled again for an hour. The ledger is kept in a file
+(`hot-entries.json` in the first data directory, renamed into place, not synced), so a restarted control process still lets go of
+what the last one brought in; a file that does not read is an empty ledger. An entry goes when no pass derives it
 for ten minutes, when its template has not started for `hydration.hot_idle_days` (10, counted from its first fill at the earliest), or when the held
 chunks pass the budget (longest unused first); its chunks that no kept entry names
 are then let go: their records are cleared, and the disk has their space back at once where no backing reads the object, else with
@@ -747,7 +775,7 @@ full at once.
 | Devices kept started | Host kernel memory, not the process's: about 1.5 MiB each (M-297), at most `pool.ublk.disk.started_high_watermark` (1,024) devices of disks and as many of images that nobody uses, and `pool.ublk.memory.low_watermark` (128) memory devices |
 | Block device slots | 16,384 reserved descriptors; two for each presented memory device (its read-ahead open and its prefault open) and one for each image device (its read-ahead open) |
 | Prefault buffers | 1 MiB per prefault thread, at most 32 + 8 |
-| Decoded memory frames | 8 frames of 64 KiB per open compressed generation, at most one for each of `node.max_sandboxes` |
+| Decoded memory frames | 8 frames of 64 KiB per open compressed generation, which every device over it shares, at most one for each of `node.max_sandboxes`; a frame that several readers miss at once is decoded by one of them |
 | Frame pool for a handoff | 4 steps × `snapshot.encode_threads` × 64 KiB × 2 |
 | Thread stacks | The thread bound × the stack size (2 MiB, and 512 KiB for a memory device's playback) |
 

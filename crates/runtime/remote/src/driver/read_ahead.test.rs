@@ -15,22 +15,23 @@ struct Device {
     sets: Mutex<Vec<Duration>>,
     /// Whether an open is refused.
     refuse_hold: bool,
-    /// The repeats refused before one lands.
-    refuse_again: AtomicUsize,
+    /// The first `.0` sets land, the next `.1` are refused.
+    refuse: Mutex<(usize, usize)>,
     opens: AtomicUsize,
 }
 
 impl Device {
     fn new() -> Arc<Self> {
-        Device::refusing(false, 0)
+        Device::refusing(false, 0, 0)
     }
 
-    fn refusing(hold: bool, again: usize) -> Arc<Self> {
+    /// One that refuses its open, or `refused` sets once `landed` landed.
+    fn refusing(hold: bool, landed: usize, refused: usize) -> Arc<Self> {
         Arc::new(Device {
             started: tokio::time::Instant::now(),
             sets: Mutex::new(Vec::new()),
             refuse_hold: hold,
-            refuse_again: AtomicUsize::new(again),
+            refuse: Mutex::new((landed, refused)),
             opens: AtomicUsize::new(0),
         })
     }
@@ -57,13 +58,14 @@ struct Open(Arc<Device>);
 
 impl KeptReadAhead for Open {
     fn set(&self) -> Result<(), BoxError> {
-        let refused_now = self
-            .0
-            .refuse_again
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
-        if refused_now {
-            return Err(refused());
+        let mut refuse = self.0.refuse.lock();
+        match &mut *refuse {
+            (0, 0) => {}
+            (0, left) => {
+                *left -= 1;
+                return Err(refused());
+            }
+            (landing, _) => *landing -= 1,
         }
         self.0.set_now();
         Ok(())
@@ -81,7 +83,6 @@ impl ReadAheadSetter for Arc<Device> {
         if self.refuse_hold {
             return Err(refused());
         }
-        self.set_now();
         self.opens.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(Open(Arc::clone(self))))
     }
@@ -156,7 +157,7 @@ async fn a_device_that_stops_is_set_no_more_and_its_open_closes() {
 
 #[tokio::test(start_paused = true)]
 async fn a_repeat_the_device_refuses_is_tried_again_at_the_next_time() {
-    let device = Device::refusing(false, 2);
+    let device = Device::refusing(false, 1, 2);
     let _given = give_with(
         &device,
         7,
@@ -171,8 +172,24 @@ async fn a_repeat_the_device_refuses_is_tried_again_at_the_next_time() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_set_leaves_the_host_s_read_ahead_and_holds_nothing() {
-    let device = Device::refusing(true, 0);
+async fn a_device_that_refuses_its_read_ahead_stays_open_until_it_stops() {
+    let device = Device::refusing(false, 0, usize::MAX);
+    let again = &agentrun_ublk::READ_AHEAD_AGAIN;
+    let given = give_with(&device, 7, 256, again, &Handle::current()).unwrap();
+    run_for(ms(5000)).await;
+    assert!(device.sets().is_empty());
+    assert_eq!(
+        device.opens.load(Ordering::SeqCst),
+        1,
+        "what was read ahead stays"
+    );
+    drop(given);
+    assert_eq!(device.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_that_does_not_open_is_not_held() {
+    let device = Device::refusing(true, 0, 0);
     assert!(
         give_with(
             &device,

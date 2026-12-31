@@ -87,6 +87,7 @@ fn fills(root: &std::path::Path, source: Arc<MemorySource>) -> Arc<Fills> {
             cache: Some(cache),
             sources: vec![source as Arc<dyn RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: false,
@@ -163,7 +164,7 @@ async fn a_memory_chain_s_playback_plan_is_warmed_within_its_cap() {
     let named: Vec<_> = first
         .ranges
         .iter()
-        .map(|range| range.blob.clone())
+        .map(|range| range.name.to_string())
         .collect();
     assert_eq!(named, vec![top.to_string(), base.to_string()], "plan order");
     assert!(
@@ -185,7 +186,11 @@ async fn a_memory_chain_s_playback_plan_is_warmed_within_its_cap() {
     // Cut at one page, only the top's page 1 is warmed, and the outcome says what was left out.
     let cut = fill_hot(&fills, JobKind::Memory, hot(PAGE_SIZE)).await;
     assert_eq!(cut.cut_bytes, 2 * PAGE_SIZE);
-    let named: Vec<_> = cut.ranges.iter().map(|range| range.blob.clone()).collect();
+    let named: Vec<_> = cut
+        .ranges
+        .iter()
+        .map(|range| range.name.to_string())
+        .collect();
     assert_eq!(named, vec![top.to_string()]);
 }
 
@@ -209,7 +214,7 @@ async fn a_disk_chain_s_record_or_hint_is_warmed_within_its_cap() {
     let named: Vec<_> = first
         .ranges
         .iter()
-        .map(|range| range.blob.clone())
+        .map(|range| range.name.to_string())
         .collect();
     assert_eq!(named, vec![lower.to_string(), upper.to_string()]);
     assert!(first.fetched_bytes > 0);
@@ -240,7 +245,7 @@ async fn a_disk_chain_s_record_or_hint_is_warmed_within_its_cap() {
     let named: Vec<_> = hinted
         .ranges
         .iter()
-        .map(|range| range.blob.clone())
+        .map(|range| range.name.to_string())
         .collect();
     assert_eq!(named, vec![lower.to_string()]);
     assert_eq!(hinted.cut_bytes, 60 << 10);

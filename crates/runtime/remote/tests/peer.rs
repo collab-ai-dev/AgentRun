@@ -944,6 +944,7 @@ async fn a_chain_document_is_asked_of_the_origin_and_of_a_hinted_holder_at_once(
             cache: None,
             sources: Vec::new(),
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: true,
@@ -1174,6 +1175,7 @@ async fn a_restore_s_file_is_read_from_a_holder_that_its_source_finds() {
             cache: None,
             sources: vec![Arc::new(OriginSource::new(origin.clone())) as Arc<dyn RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: true,

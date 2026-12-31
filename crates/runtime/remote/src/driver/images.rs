@@ -44,6 +44,7 @@ use tokio::task::JoinSet;
 use super::shared::Membership;
 use crate::error::{RemoteError, Result};
 use crate::hot::{DiskMap, Piece, pieces_of, requests};
+use crate::metrics::METRICS;
 use crate::records::backing::{DiskReadRecord, Grant, ImageReadsRef, lower_reads};
 use crate::records::{RecordDir, RecordVersion};
 
@@ -424,9 +425,12 @@ async fn play(backing: u64, broker: &RangeBroker, mut playing: Vec<Playing>) {
             Ok(()) => {
                 image.ended += 1;
                 image.bytes += length;
+                METRICS.disk_playback_requests_total.inc();
+                METRICS.disk_playback_bytes_total.add(length);
             }
             Err(reason) => {
                 image.failed.get_or_insert(reason);
+                METRICS.disk_playback_failures_total.inc();
             }
         }
         if image.ended == image.requests.len() {

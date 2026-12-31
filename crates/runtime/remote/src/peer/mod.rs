@@ -17,5 +17,5 @@ pub use authorize::{Authorization, Member, MemberView, Verdict};
 pub use client::{ClientSettings, PeerClient, PeerFailure, PeerSet, PeerSource, ReadContext};
 pub use identity::RangeIdentity;
 pub use import::{PeerImports, peer_of};
-pub use provider::{HeldBytes, LocalHeld};
+pub use provider::{HeldBytes, LocalHeld, OPEN_FOR};
 pub use server::{PeerServer, ProviderSettings};

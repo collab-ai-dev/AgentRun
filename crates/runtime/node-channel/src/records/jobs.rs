@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use agentrun_identity::{ArtifactId, CopyId, ObjectDigest, TenantId};
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::{ArtifactId, CopyId, TenantId};
 use serde::{Deserialize, Serialize};
 
 use super::RecordVersion;
@@ -36,9 +37,10 @@ pub enum JobKind {
 pub struct JobObject {
     /// The digest a holder of the object is found by.
     pub source: String,
-    pub blob: String,
+    /// Its content's digest, or the name its writer gave it.
+    #[serde(with = "super::object_name")]
+    pub name: ObjectName,
     pub copy: CopyId,
-    pub digest: ObjectDigest,
     pub size: u64,
     /// Empty: the whole object.
     #[serde(default)]
@@ -105,7 +107,8 @@ pub enum Fate {
 /// One object's fate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectFate {
-    pub digest: ObjectDigest,
+    #[serde(with = "super::object_name")]
+    pub name: ObjectName,
     #[serde(flatten)]
     pub fate: Fate,
 }
@@ -115,8 +118,8 @@ pub struct ObjectFate {
 pub struct HotRange {
     pub kind: JobKind,
     pub source: String,
-    pub blob: String,
-    pub digest: ObjectDigest,
+    #[serde(with = "super::object_name")]
+    pub name: ObjectName,
     pub size: u64,
     pub extents: Vec<LogicalExtent>,
 }
@@ -194,6 +197,9 @@ pub struct FlattenJob {
     pub grants: Vec<Grant>,
     /// The only directories read.
     pub roots: Vec<PathBuf>,
+    /// The node's sparse cache is read too, for the objects that no root holds whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chunks: bool,
     pub output: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onto: Option<Onto>,

@@ -8,18 +8,17 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agentrun_identity::ObjectDigest;
-use agentrun_remote_reads::CHUNK;
+use agentrun_artifact_format::ObjectName;
+pub use agentrun_remote_reads::STAGING_DIR;
+use agentrun_remote_reads::{CHUNK, copying_mark, is_at};
 use sha2::{Digest, Sha256};
 
 use crate::metrics::METRICS;
 
-/// The staging directory inside a store directory.
-pub const STAGING_DIR: &str = ".staging";
 /// Times a publish is tried.
 pub const PUBLISH_ATTEMPTS: u32 = 4;
 /// Times a claim opens the file again whose last writer published it in between.
@@ -41,13 +40,6 @@ pub(crate) enum PublishError {
     Io(io::Error),
 }
 
-/// The mark beside a staged file that a whole copy into it began and was not checked.
-fn copying_mark(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".copying");
-    PathBuf::from(name)
-}
-
 /// Opens and locks the file at `path`; `None` where another writer holds it.
 fn lock(path: &Path) -> io::Result<Option<File>> {
     for _ in 0..CLAIM_ATTEMPTS {
@@ -64,14 +56,8 @@ fn lock(path: &Path) -> io::Result<Option<File>> {
         }
         // Between the open and the lock the last writer may have given the file its name in the
         // store: it is no staged file any more, and nobody writes to it.
-        let held = file.metadata()?;
-        match std::fs::metadata(path) {
-            Ok(named) if (named.dev(), named.ino()) == (held.dev(), held.ino()) => {
-                return Ok(Some(file));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        if is_at(&file, path)? {
+            return Ok(Some(file));
         }
     }
     Ok(None)
@@ -172,14 +158,16 @@ impl Staging {
         Ok(())
     }
 
-    pub(crate) fn publish(self, target: &Path, digest: ObjectDigest) -> Result<(), PublishError> {
+    /// Gives the whole staged file its place `target` in the store. Bytes that were hashed are the
+    /// object's: `name` is their digest, unless its writer gave it one, which nothing compares with.
+    pub(crate) fn publish(self, target: &Path, name: &ObjectName) -> Result<(), PublishError> {
         if self.whole != self.size {
             return Err(PublishError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the staged object is not whole",
             )));
         }
-        if let Some(hasher) = self.hasher {
+        if let (Some(hasher), ObjectName::Content(digest)) = (self.hasher, name) {
             let hashed: [u8; 32] = hasher.finalize().into();
             if hashed != *digest.as_bytes() {
                 let _ = std::fs::remove_file(&self.path);

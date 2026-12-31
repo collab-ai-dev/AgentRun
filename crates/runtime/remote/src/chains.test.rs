@@ -218,6 +218,7 @@ fn a_memory_chain_reads_its_bitmaps_and_indexes_in_one_ask() {
     let asks = parking_lot::Mutex::new(Vec::new());
     let opened = super::open_memory_with(
         &chain.text,
+        None,
         |objects| {
             asks.lock().push(objects.len());
             objects
@@ -235,6 +236,7 @@ fn a_memory_chain_reads_its_bitmaps_and_indexes_in_one_ask() {
     // An answer short of an object is refused.
     let short = super::open_memory_with(
         &chain.text,
+        None,
         |objects| Ok(objects.iter().map(|_| Vec::new()).collect()),
         |object| object,
         |object| LocalObject::over(Arc::clone(&dirs), object),
@@ -253,6 +255,7 @@ fn a_chain_s_data_objects_are_named_under_their_granted_copy() {
     let made = parking_lot::Mutex::new(Vec::new());
     let opened = super::open_memory_with(
         &chain.text,
+        None,
         |objects| {
             objects
                 .iter()

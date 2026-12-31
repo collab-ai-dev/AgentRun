@@ -161,6 +161,12 @@ pub struct RemoteMetrics {
     pub device_reads_waiting: Gauge<WaitingKind, { WaitingKind::CARDINALITY }>,
     /// Device reads whose bytes are here and that wait for room among the waiting reads' buffers.
     pub device_reads_waiting_for_room: Gauge,
+    /// Generations of memory chains that open chains share now, each decoded once.
+    pub memory_generations: Gauge,
+    /// The bytes of their bitmaps with the ranks.
+    pub memory_generation_bitmap_bytes: Gauge,
+    /// Generations decoded for a memory device.
+    pub memory_generations_decoded_total: Counter,
     /// The decoded block cache's bound, in bytes.
     pub decoded_cache_capacity_bytes: Gauge,
     /// The bytes it holds.
@@ -173,6 +179,24 @@ pub struct RemoteMetrics {
     pub decoded_cache_idle_released_blocks_total: Counter,
     /// Their bytes.
     pub decoded_cache_idle_released_bytes_total: Counter,
+    /// Blocks a read found decoded.
+    pub decoded_cache_hits_total: Counter,
+    /// Blocks a read did not find, each decoded then.
+    pub decoded_cache_misses_total: Counter,
+    /// Those that another read had decoded and kept by then.
+    pub decoded_cache_duplicate_decodes_total: Counter,
+    /// The bytes of the merged indexes and the jump tables of the disk chains open now.
+    pub disk_chain_index_bytes: Gauge,
+    /// Requests that the shared devices answered.
+    pub device_requests_total: Counter<WaitingKind, { WaitingKind::CARDINALITY }>,
+    /// Those of them that waited on a fetch.
+    pub device_reads_waited_total: Counter<WaitingKind, { WaitingKind::CARDINALITY }>,
+    /// Requests that brought recorded first reads of disks and images in.
+    pub disk_playback_requests_total: Counter,
+    /// Their bytes.
+    pub disk_playback_bytes_total: Counter,
+    /// Those that failed, each the last of its disk or image.
+    pub disk_playback_failures_total: Counter,
 }
 
 impl std::fmt::Debug for RemoteMetrics {

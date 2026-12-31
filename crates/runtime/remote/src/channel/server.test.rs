@@ -54,6 +54,7 @@ fn server_with(
         origin,
         imports: None,
         stock: None,
+        chunks: None,
     });
     service.set_serving();
     ChannelServer::new(service, ChannelSettings::new(check))
@@ -137,6 +138,7 @@ fn stalling(
             cache: None,
             sources: vec![Arc::clone(stalled) as Arc<dyn RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: false,
@@ -269,9 +271,8 @@ async fn a_fill_nobody_waits_for_ends_where_it_was_for_its_callers_alone() {
             "tenant_id": "t0a1b2c3",
             "objects": [{
                 "source": "manifest",
-                "blob": "disk",
+                "name": object.to_string(),
                 "copy": copy(),
-                "digest": object.to_string(),
                 "size": 6,
             }],
         });

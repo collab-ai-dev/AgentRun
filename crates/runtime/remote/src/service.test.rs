@@ -28,6 +28,7 @@ fn service(system: &std::path::Path) -> Arc<RemoteService> {
         origin: None,
         imports: None,
         stock: None,
+        chunks: None,
     })
 }
 

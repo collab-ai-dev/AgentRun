@@ -21,8 +21,10 @@ use agentrun_origin::{Origin, OriginClient, OriginConfig};
 use agentrun_publication::journal::StepJournal;
 use agentrun_publication::runner::{Publisher, StepLanes};
 use agentrun_publication::store::PublicationStore;
-use agentrun_publication::target::OriginTarget;
-use agentrun_remote_reads::{Engine, MissingReport, OriginSource, RemoteSource};
+use agentrun_publication::target::{NoOrigin, OriginTarget};
+use agentrun_remote_reads::{
+    CompleteDirectory, Engine, MissingReport, Naming, OriginSource, RemoteSource,
+};
 use snafu::ResultExt;
 use tokio::runtime::Handle;
 
@@ -38,8 +40,8 @@ use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
 use crate::held_dirs::HeldDirs;
 use crate::missing::MissingCopies;
 use crate::peer::{
-    Authorization, ClientSettings, LocalHeld, MemberView, PeerClient, PeerImports, PeerServer,
-    ProviderAdmission, RangeIdentity,
+    Authorization, ClientSettings, LocalHeld, MemberView, OPEN_FOR, PeerClient, PeerImports,
+    PeerServer, ProviderAdmission, RangeIdentity,
 };
 use crate::process::{DiscoveryRecords, PeerProvider, ProcessParts};
 use crate::publication::PublicationSteps;
@@ -86,8 +88,8 @@ pub struct Composition {
 }
 
 /// Loads the range identity at `path`, or mints it where no file exists: 32 random bytes, mode
-/// 0600, created without replacing, so two processes that race to mint it both load the one
-/// that won.
+/// 0600, written whole beside its name and then given it without replacing, so two processes that
+/// race to mint it both load the one that won, and neither reads a part of it.
 pub fn load_or_mint_identity(path: &Path) -> Result<RangeIdentity> {
     if std::fs::symlink_metadata(path).is_err() {
         if let Some(dir) = path.parent() {
@@ -103,16 +105,8 @@ pub fn load_or_mint_identity(path: &Path) -> Result<RangeIdentity> {
                 what: "read random bytes for",
                 path,
             })?;
-        let created = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path);
-        match created {
-            Ok(mut file) => file.write_all(&secret).context(IoSnafu {
-                what: "write the range identity",
-                path,
-            })?,
+        match place_secret(path, &secret) {
+            Ok(()) => {}
             // Another process minted it first: its file is the identity.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
@@ -124,6 +118,27 @@ pub fn load_or_mint_identity(path: &Path) -> Result<RangeIdentity> {
         }
     }
     RangeIdentity::load(path)
+}
+
+/// Gives `path` the file of `secret`; one that stands there stays.
+fn place_secret(path: &Path, secret: &[u8]) -> std::io::Result<()> {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    let staged = PathBuf::from(staged);
+    // A process of this ID that ended here left it.
+    let _ = std::fs::remove_file(&staged);
+    let placed = (OpenOptions::new().write(true).create_new(true))
+        .mode(0o600)
+        .open(&staged)
+        .and_then(|mut file| {
+            file.write_all(secret)?;
+            // Once in a node's life: a name whose bytes a power cut took would refuse every start.
+            #[allow(clippy::disallowed_methods)]
+            file.sync_all()?;
+            std::fs::hard_link(&staged, path)
+        });
+    let _ = std::fs::remove_file(&staged);
+    placed
 }
 
 /// Opens the durable origin `config` names, a body that stays silent for `body_stall_percent` of
@@ -154,6 +169,23 @@ pub struct Composed {
     pub serves_devices: bool,
 }
 
+/// What the provider serves, its files closed every [`OPEN_FOR`] for as long as it serves.
+fn serving(held: LocalHeld, runtime: &Handle) -> Arc<LocalHeld> {
+    let held = Arc::new(held);
+    let serves = Arc::downgrade(&held);
+    runtime.spawn(async move {
+        let mut tick = tokio::time::interval(OPEN_FOR);
+        loop {
+            tick.tick().await;
+            let Some(held) = serves.upgrade() else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || held.close_files()).await;
+        }
+    });
+    held
+}
+
 /// Composes the remote process over `plane` (none: every backing open is refused as
 /// unsupported). What the process offers and does not need for a guest's device (the peer endpoint,
 /// the range identity, the origin, the publication store) keeps it from no start: what does not
@@ -165,10 +197,11 @@ pub async fn compose<P: DevicePlane + 'static>(
 ) -> Result<Composed> {
     let runtime = Handle::current();
     let engine = Engine::new(settings.engine);
-    let hydration = Arc::new(StoreDirs::new(
+    let hydration = StoreDirs::new(
         composition.hydration_dirs.clone(),
         settings.refuse_above_percent,
-    ));
+    );
+    let hydration = Arc::new(hydration.preferring_below(settings.evict_above_percent));
     let origin = composition
         .origin
         .as_ref()
@@ -205,13 +238,25 @@ pub async fn compose<P: DevicePlane + 'static>(
         });
     let published = composition.artifact_root.join(PUBLISHED_DIR);
     let store = PublicationStore::at(&published);
+    let imports_root = composition
+        .hydration_dirs
+        .first()
+        .and_then(|dir| dir.parent())
+        .map_or_else(
+            || settings.unit.system_dir.join(IMPORTS_DIR),
+            |dir| dir.join(IMPORTS_DIR),
+        );
+    let held = HeldDirs::new(&composition.hydration_dirs, store.root(), &imports_root);
+    let cache = agentrun_remote_reads::SparseCache::new(&composition.sparse_cache_dir);
+    let cache: Option<Arc<dyn agentrun_remote_reads::ChunkStore>> = Some(Arc::new(cache));
     let fill_sources = FillSources {
         engine: Arc::clone(&engine),
-        cache: Some(Arc::new(agentrun_remote_reads::SparseCache::new(
-            &composition.sparse_cache_dir,
-        ))),
+        cache: cache.clone(),
         sources,
         peers: None,
+        complete: (held.objects.iter())
+            .map(|dir| Arc::new(CompleteDirectory::new(dir, Naming::Name)))
+            .collect(),
     };
     let fills = Fills::new(
         Arc::clone(&hydration),
@@ -235,34 +280,34 @@ pub async fn compose<P: DevicePlane + 'static>(
         );
         Arc::new(durable.reporting(report.clone()))
     });
-    let publications: Option<Arc<dyn PublicationSteps>> = match &origin {
+    let journal = StepJournal::at(&settings.unit.system_dir);
+    // Each step makes them again where they are missing.
+    if let Err(error) = store.make_dirs().and_then(|()| journal.make_dir()) {
+        tracing::error!(%error, "the publication store does not open yet: steps are refused, retryable");
+    }
+    let encode_threads = usize::try_from(settings.bounds.encode_threads).unwrap_or(1);
+    let lanes = StepLanes {
+        background: composition.background.clone(),
+        frames: Some(FramePool::new(encode_threads).context(LayerSnafu)?),
+    };
+    let copies = (composition.cell.clone()).map_or_else(CellCopies::none, CellCopies::over);
+    let producer = &composition.producer;
+    let publications: Arc<dyn PublicationSteps> = match &origin {
         Some(origin) => {
-            let journal = StepJournal::at(&settings.unit.system_dir);
-            // Each step makes them again where they are missing.
-            if let Err(error) = store.make_dirs().and_then(|()| journal.make_dir()) {
-                tracing::error!(%error, "the publication store does not open yet: steps are refused, retryable");
-            }
-            let encode_threads = usize::try_from(settings.bounds.encode_threads).unwrap_or(1);
-            let target = OriginTarget::with_permits(
-                origin.clone(),
-                Arc::new(PublishPermits::new(engine.scheduler().clone())),
-            );
-            Some(Arc::new(Publisher::new(
-                store.clone(),
-                journal,
-                Arc::new(target),
-                composition
-                    .cell
-                    .clone()
-                    .map_or_else(CellCopies::none, CellCopies::over),
-                &composition.producer,
-                StepLanes {
-                    background: composition.background.clone(),
-                    frames: Some(FramePool::new(encode_threads).context(LayerSnafu)?),
-                },
-            )))
+            let permits = Arc::new(PublishPermits::new(engine.scheduler().clone()));
+            let target = Arc::new(OriginTarget::with_permits(origin.clone(), permits));
+            let store = store.clone();
+            Arc::new(Publisher::new(
+                store, journal, target, copies, producer, lanes,
+            ))
         }
-        None => None,
+        // The node hands guests over to its peers all the same.
+        None => {
+            let (store, target) = (store.clone(), Arc::new(NoOrigin));
+            Arc::new(Publisher::new(
+                store, journal, target, copies, producer, lanes,
+            ))
+        }
     };
 
     let identity = match load_or_mint_identity(&settings.range_identity) {
@@ -287,14 +332,6 @@ pub async fn compose<P: DevicePlane + 'static>(
             },
         )
     });
-    let imports_root = composition
-        .hydration_dirs
-        .first()
-        .and_then(|dir| dir.parent())
-        .map_or_else(
-            || settings.unit.system_dir.join(IMPORTS_DIR),
-            |dir| dir.join(IMPORTS_DIR),
-        );
     let peer_client = client.clone();
     // A fill reads the holders discovery names, as a backing does, and so do the reads of roots
     // and chain documents.
@@ -307,7 +344,6 @@ pub async fn compose<P: DevicePlane + 'static>(
             ));
         }
     }
-    let held = HeldDirs::new(&composition.hydration_dirs, store.root(), &imports_root);
     let imports = client.map(|client| {
         PeerImports::new(
             client,
@@ -337,7 +373,7 @@ pub async fn compose<P: DevicePlane + 'static>(
             composition.node_instance.clone(),
             authorization,
             admission.clone(),
-            Arc::new(LocalHeld::new(held.clone())),
+            serving(LocalHeld::new(held.clone()), &runtime),
             settings.provider,
         )?;
         let provider = PeerProvider {
@@ -394,10 +430,11 @@ pub async fn compose<P: DevicePlane + 'static>(
             backings,
             engine: Some(engine),
             fills: Some(fills),
-            publications,
+            publications: Some(publications),
             origin: durable,
             imports,
             stock,
+            chunks: cache,
         },
         channel: ChannelSettings::new(composition.channel),
         provider,

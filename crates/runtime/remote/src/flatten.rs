@@ -1,6 +1,7 @@
 //! Flattens: one memory chain this node holds whole, decoded into a new file, or the pages of
 //! later generations placed onto a file (`onto`), or into an empty layer the node made (`into`).
-//! Only the job's `roots` are read; nothing is fetched.
+//! Only the job's `roots` are read, and the node's sparse cache where the job says so (`chunks`), an
+//! entry of which is kept while it is read; nothing is fetched.
 //!
 //! A flatten into a layer fills a sealed layer that copies a part of the chain: the generations
 //! `onto` names (every generation where it names none), which must be consecutive. The layer is an
@@ -32,7 +33,9 @@ use agentrun_cow::{DeltaHeader, Ownership, OwnershipMap, PositionalIo};
 use agentrun_error::{ErrorExt, InternalCode, StatusCode, stack_trace_debug};
 use agentrun_layer_codec::{ByteSource, LayerError, ReadScratch};
 use agentrun_pager::{PageSource, PagerError};
-use agentrun_remote_reads::{CompleteDirectory, CompleteObjects, Naming, ObjectRef};
+use agentrun_remote_reads::{
+    CHUNK, ChunkStore, CompleteDirectory, CompleteObjects, Naming, ObjectRef,
+};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use snafu::{Location, ResultExt, Snafu};
@@ -85,17 +88,41 @@ impl ErrorExt for LocalReadError {
     }
 }
 
-/// One object read from complete local directories alone.
+/// One object read from what the node holds alone: complete local directories, and the sparse cache
+/// where one is given.
 #[derive(Clone, Debug)]
 pub struct LocalObject {
     dirs: Arc<Vec<CompleteDirectory>>,
+    chunks: Option<Arc<dyn ChunkStore>>,
     object: ObjectRef,
 }
 
 impl LocalObject {
     /// `object` read from `dirs` alone.
     pub fn over(dirs: Arc<Vec<CompleteDirectory>>, object: ObjectRef) -> Self {
-        LocalObject { dirs, object }
+        LocalObject {
+            dirs,
+            chunks: None,
+            object,
+        }
+    }
+
+    /// Fills `buf` from the sparse cache; `false` where it lacks a chunk of the range.
+    fn read_chunks(&self, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let Some(chunks) = &self.chunks else {
+            return Ok(false);
+        };
+        let range = offset / CHUNK..(offset + buf.len() as u64).div_ceil(CHUNK);
+        let is_held = || {
+            let records = chunks.records(&self.object, range.clone())?;
+            io::Result::Ok(records.iter().all(|record| record.is_present()))
+        };
+        if !is_held()? {
+            return Ok(false);
+        }
+        chunks.read(&self.object, offset, buf)?;
+        // A chunk that the cache let go meanwhile may have read as zeros: its record went first.
+        is_held()
     }
 }
 
@@ -118,10 +145,12 @@ impl ByteSource for LocalObject {
                 }
             }
         }
-        NotHeldSnafu {
-            object: self.object.name.to_string(),
+        let object = || self.object.name.to_string();
+        match self.read_chunks(offset, buf) {
+            Ok(true) => Ok(()),
+            Ok(false) => NotHeldSnafu { object: object() }.fail(),
+            Err(error) => Err(error).context(ReadSnafu { object: object() }),
         }
-        .fail()
     }
 }
 
@@ -136,6 +165,8 @@ struct Running {
 #[derive(Default)]
 pub struct Flattens {
     running: Mutex<HashMap<String, Running>>,
+    /// The node's sparse cache, for the jobs that read it.
+    chunks: Option<Arc<dyn ChunkStore>>,
 }
 
 impl std::fmt::Debug for Flattens {
@@ -150,6 +181,14 @@ impl Flattens {
     /// No flatten running.
     pub fn new() -> Arc<Self> {
         Arc::new(Flattens::default())
+    }
+
+    /// No flatten running; a job may read the sparse cache `chunks`.
+    pub fn over(chunks: Option<Arc<dyn ChunkStore>>) -> Arc<Self> {
+        Arc::new(Flattens {
+            chunks,
+            ..Flattens::default()
+        })
     }
 
     /// Runs `job`, or waits for the flatten of its key already running.
@@ -182,9 +221,11 @@ impl Flattens {
                         },
                     );
                     let this = Arc::clone(self);
+                    let chunks = self.chunks.clone();
                     tokio::spawn(async move {
                         let key = job.key.clone();
-                        let ran = tokio::task::spawn_blocking(move || run(&job, &stop)).await;
+                        let ran =
+                            tokio::task::spawn_blocking(move || run(&job, chunks, &stop)).await;
                         let end = ran.unwrap_or_else(|error| FlattenEnd::Failed {
                             reason: format!("the flatten panicked: {error}"),
                             retryable: true,
@@ -273,15 +314,17 @@ fn is_damage(error: &PagerError) -> bool {
 }
 
 /// Runs one flatten to its end. Blocking.
-fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
+fn run(job: &FlattenJob, chunks: Option<Arc<dyn ChunkStore>>, stop: &AtomicBool) -> FlattenEnd {
     let dirs: Arc<Vec<CompleteDirectory>> = Arc::new(
         job.roots
             .iter()
             .map(|root| CompleteDirectory::new(root, Naming::Name))
             .collect(),
     );
+    let chunks = chunks.filter(|_| job.chunks);
     let source = |object: ObjectRef| LocalObject {
         dirs: Arc::clone(&dirs),
+        chunks: chunks.clone(),
         object,
     };
     let opened = match open_memory(&job.manifest, source) {
@@ -317,7 +360,7 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
         if !checked.insert(object.name) {
             continue;
         }
-        match verify(&dirs, ObjectRef::new(object.name, object.size), stop) {
+        match verify(&source(ObjectRef::new(object.name, object.size)), stop) {
             Ok(bytes) => verified += bytes,
             Err(end) => return end,
         }
@@ -588,18 +631,11 @@ impl Layer {
     }
 }
 
-/// Hashes `object` whole from `dirs` against its content name; answers its bytes.
-fn verify(
-    dirs: &Arc<Vec<CompleteDirectory>>,
-    object: ObjectRef,
-    stop: &AtomicBool,
-) -> std::result::Result<u64, FlattenEnd> {
+/// Hashes the object of `source` whole against its content name; answers its bytes.
+fn verify(source: &LocalObject, stop: &AtomicBool) -> std::result::Result<u64, FlattenEnd> {
+    let object = source.object;
     let ObjectName::Content(digest) = object.name else {
         return Ok(0);
-    };
-    let source = LocalObject {
-        dirs: Arc::clone(dirs),
-        object,
     };
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

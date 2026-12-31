@@ -39,6 +39,8 @@ pub struct ProcessSettings {
     pub hydration_dirs: Vec<PathBuf>,
     /// Whether a fill checks a whole object against its digest (`hydration.verify_digest`).
     pub verify_digest: bool,
+    /// `capacity.disk.evict_above`, in percent.
+    pub evict_above_percent: u64,
     /// `capacity.disk.refuse_above`, in percent.
     pub refuse_above_percent: u64,
     /// `capacity.disk.usage_refresh_secs`.
@@ -140,7 +142,7 @@ impl ProcessSettings {
             run_dir: section.node.run_dir.clone(),
             system_dir: section.node.system_dir.clone(),
         };
-        let refuse_above = section.capacity.disk.refuse_above.clamp(0.0, 1.0);
+        let percent = |share: f64| (share.clamp(0.0, 1.0) * 100.0).round() as u64;
         ProcessSettings {
             range_identity: block
                 .range_identity_path
@@ -208,7 +210,8 @@ impl ProcessSettings {
             floor_follows: remote.startup_floor_follows,
             verify_digest: section.hydration.verify_digest,
             metrics_listen: remote.metrics_listen,
-            refuse_above_percent: (refuse_above * 100.0).round() as u64,
+            evict_above_percent: percent(section.capacity.disk.evict_above),
+            refuse_above_percent: percent(section.capacity.disk.refuse_above),
             measure_every: Duration::from_secs(section.capacity.disk.usage_refresh_secs.max(1)),
         }
     }

@@ -7,7 +7,8 @@
 //!   A device a recorder founds, and one a replacement takes back, play back nothing.
 //! - **The fetch** starts as the device's source opens, before the device is up: the prefault's
 //!   reads named in object space (a generation's data runs lie end to end there, where zero
-//!   pages part them on the device), joined where they touch up to 4 MiB, and warmed into the
+//!   pages part them on the device), joined where they touch, in whatever order the plan names
+//!   them, into whole chunks up to 4 MiB, the plan's first read first, and warmed into the
 //!   sparse cache in the Startup class as many at once as the scheduler's background budget
 //!   allows, copying nothing out. Each read is marked landed as its warms end, failed or not,
 //!   and every read as the fetch ends or is dropped; a device that does not come up drops it.
@@ -32,7 +33,7 @@ pub use agentrun_pager::Prefaulted;
 use agentrun_pager::{
     DataReader, DeviceSource, GenerationChain, LARGEST_WARM, Landed, PackedRanges, Playback,
     PlaybackFetch, PrefaultDevice, PrefaultLimit, PrefaultPool, PrefaultStop, join_warms,
-    playback_plan, prefault_device, prefault_reads,
+    playback_plan, playback_plan_below, prefault_device, prefault_reads,
 };
 use agentrun_remote_reads::SettlingHold;
 use agentrun_ublk::BlockFile;
@@ -58,21 +59,25 @@ fn mode(playback: SpecPlayback) -> Playback {
 }
 
 /// The image pages a device founded over `chain` (the chain, or a part's window of it) plays
-/// back, in plan order. `plays_back` is false for a device a replacement takes back.
+/// back, in plan order; `part` is what a part above it presents, for the device below one.
+/// `plays_back` is false for a device a replacement takes back.
 pub fn plan(
     spec: &MemoryBackingSpec,
     document: &MemoryChainDocument,
     chain: &GenerationChain,
+    part: Option<&GenerationChain>,
     plays_back: bool,
 ) -> Vec<Range<u64>> {
-    playback_plan(
-        mode(spec.playback),
-        chain,
-        &document.prefetch,
-        spec.playback_budget_pages.div_ceil(PAGES_PER_MIB),
-        plays_back,
-    )
+    let (mode, prefetch) = (mode(spec.playback), &document.prefetch);
+    let budget_mib = spec.playback_budget_pages.div_ceil(PAGES_PER_MIB);
+    match part {
+        Some(part) if plays_back => playback_plan_below(mode, chain, part, prefetch, budget_mib),
+        _ => playback_plan(mode, chain, prefetch, budget_mib, plays_back),
+    }
 }
+
+/// The name of a plan that is the reads that an earlier guest was recorded with.
+pub const RECORDED: &str = "recorded";
 
 /// What the plan of a device founded over `document` plays back, as its log names it: the
 /// recorded order where the spec takes it and the document holds one, else the newest
@@ -81,7 +86,7 @@ pub fn order(spec: &MemoryBackingSpec, document: &MemoryChainDocument) -> &'stat
     match (mode(spec.playback), document.prefetch.is_empty()) {
         (Playback::Off, _) => "off",
         (Playback::NewestGeneration, _) | (Playback::RecordedOrNewest, true) => "newest_generation",
-        (Playback::Recorded, _) | (Playback::RecordedOrNewest, false) => "recorded",
+        (Playback::Recorded, _) | (Playback::RecordedOrNewest, false) => RECORDED,
     }
 }
 
@@ -109,7 +114,11 @@ where
         .iter()
         .map(|read| source.object_ranges(read.start, read.end - read.start))
         .collect();
-    let warms = join_warms(&named, LARGEST_WARM);
+    let warms = join_warms(
+        &named,
+        |generation| source.object_size(generation),
+        LARGEST_WARM,
+    );
     Some(PlaybackFetch::start(
         Arc::clone(source),
         reader,
@@ -239,7 +248,7 @@ pub fn start(
 /// Logs how a device's fetch ended; a failed warm's log carries its whole error chain.
 fn log_fetch(backing: u64, fetched: &agentrun_pager::Fetched) {
     match &fetched.first_failure {
-        None => tracing::debug!(
+        None => tracing::info!(
             backing,
             warms = fetched.warms,
             bytes = fetched.bytes,

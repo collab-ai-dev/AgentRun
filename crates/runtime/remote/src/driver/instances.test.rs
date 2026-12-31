@@ -215,7 +215,10 @@ impl Bed {
             device,
             shape: DeviceShape::DEFAULT,
             size: 4096,
-            reads: Some(DeviceReads::Memory(Arc::new(ReadRecord::new(1)))),
+            reads: Some(DeviceReads::Memory {
+                record: Arc::new(ReadRecord::new(1)),
+                plays_recorded: false,
+            }),
             part_map: None,
         })
     }
@@ -469,7 +472,8 @@ fn the_reads_move_the_count_of_one_member_and_then_of_the_next() {
     let second = bed.open("k", 2, 11);
     served.add(5);
     assert_eq!((first.liveness.count(), second.liveness.count()), (5, 0));
-    // The founder's record is its own: a member that joined publishes none.
+    // The founder's record is its own: a member that joined publishes none of a device that plays
+    // no recorded order back.
     second.membership.flush_reads().unwrap();
     first.membership.flush_reads().unwrap();
     assert!(!second.records.join(MEMORY_READS).exists());
@@ -477,6 +481,8 @@ fn the_reads_move_the_count_of_one_member_and_then_of_the_next() {
     // The device's own count is what every member names to a keeper, the founder gone or not.
     assert_eq!(first.membership.progress(), second.membership.progress());
     assert_eq!(second.membership.progress()[0].answered, 5);
+    let told = || bed.devices.answered_since();
+    assert_eq!((told(), told()), (5, 0), "each request is told once");
     drop(first.membership);
     served.add(2);
     assert_eq!((first.liveness.count(), second.liveness.count()), (5, 2));
@@ -485,6 +491,11 @@ fn the_reads_move_the_count_of_one_member_and_then_of_the_next() {
     drop(second.membership);
     served.add(1);
     assert_eq!(second.liveness.count(), 2);
+    // What a device answered last is told though it is gone.
+    until("it goes", || bed.devices.names().is_empty());
+    let last = told();
+    assert!((2..=3).contains(&last), "{last}");
+    assert_eq!(told(), 0);
 }
 
 #[test]

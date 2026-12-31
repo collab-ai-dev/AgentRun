@@ -76,6 +76,17 @@ fn serves_buffers_and_background_are_bounded() {
 }
 
 #[test]
+fn a_leaving_provider_serves_and_asks_for_no_reader() {
+    let admission = ProviderAdmission::new(limits());
+    assert!(!admission.room().2);
+    admission.set_leaving(true);
+    assert!(admission.room().2, "no hint is to name it");
+    drop(place(admission.admit("a", false, 1)));
+    admission.set_leaving(false);
+    assert!(!admission.room().2);
+}
+
+#[test]
 fn a_draining_provider_grants_nothing() {
     let admission = ProviderAdmission::new(limits());
     admission.set_draining(true);

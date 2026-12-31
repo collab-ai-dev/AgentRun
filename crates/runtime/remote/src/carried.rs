@@ -36,7 +36,7 @@ pub(crate) fn keep(store: &StoreDirs, root: &[u8]) -> usize {
         if !named.contains(&object.name) || store.holder(&object.name, object.size).is_some() {
             continue;
         }
-        let Some(dir) = store.place(object.size) else {
+        let Some(dir) = store.place(&object.name, object.size) else {
             break;
         };
         match write(&dir, digest, bytes) {
@@ -60,8 +60,8 @@ pub(crate) fn keep(store: &StoreDirs, root: &[u8]) -> usize {
 
 /// Writes `bytes` as the object `digest` of the store directory `dir`; answers whether it did.
 fn write(dir: &Path, digest: ObjectDigest, bytes: &[u8]) -> Result<bool, PublishError> {
-    let name = ObjectName::Content(digest).to_string();
-    let staged = dir.join(STAGING_DIR).join(&name);
+    let name = ObjectName::Content(digest);
+    let staged = dir.join(STAGING_DIR).join(name.to_string());
     let claimed = Staging::claim(&staged, bytes.len() as u64, true).map_err(PublishError::Io)?;
     let Some(mut staging) = claimed else {
         return Ok(false);
@@ -72,7 +72,7 @@ fn write(dir: &Path, digest: ObjectDigest, bytes: &[u8]) -> Result<bool, Publish
         .and_then(|whole| bytes.get(whole..))
         .ok_or_else(|| PublishError::Io(io::ErrorKind::InvalidData.into()))?;
     staging.append(left).map_err(PublishError::Io)?;
-    staging.publish(&dir.join(name), digest)?;
+    staging.publish(&dir.join(name.to_string()), &name)?;
     Ok(true)
 }
 

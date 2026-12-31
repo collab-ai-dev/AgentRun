@@ -95,7 +95,7 @@ fn chain_documents_and_roots_are_told_from_the_objects_beside_them_and_each_root
         std::fs::write(dir.join(digest.to_string()), bytes).unwrap();
         digest
     };
-    let chain = crate::testkit::memory_chain(1);
+    let chain = crate::testkit::memory_chain(2);
     let document = named(documents.path(), chain.text.as_bytes());
     // An object beside it, and a file that does not hash to its name.
     named(documents.path(), b"not a document");
@@ -139,7 +139,7 @@ fn a_look_for_documents_reads_the_first_bytes_of_every_other_object_and_only_onc
         let digest = ObjectDigest::of_bytes(&bytes);
         std::fs::write(store.path().join(digest.to_string()), bytes).unwrap();
     }
-    let chain = crate::testkit::memory_chain(1);
+    let chain = crate::testkit::memory_chain(2);
     let document = ObjectDigest::of_bytes(chain.text.as_bytes());
     std::fs::write(store.path().join(document.to_string()), &chain.text).unwrap();
     let dirs = [store.path().to_path_buf()];
@@ -153,7 +153,7 @@ fn a_look_for_documents_reads_the_first_bytes_of_every_other_object_and_only_onc
 
 #[test]
 fn both_kinds_of_chain_document_start_as_the_look_expects() {
-    let memory = crate::testkit::memory_chain(1).text;
+    let memory = crate::testkit::memory_chain(2).text;
     let (disk, _) = crate::testkit::disk_chain(2 << 20, &[]);
     for document in [memory, disk] {
         assert!(

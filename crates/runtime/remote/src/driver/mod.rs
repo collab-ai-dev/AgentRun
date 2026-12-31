@@ -15,8 +15,8 @@
 //!
 //! A root backing's disk is served by the node's shared base of its chain ([`disks`]): one device
 //! for each chain and shape, which every execution over the chain joins. The base keeps a record
-//! of its disk's blocks, in units of the disk's logical block and at least 4 KiB, which its
-//! founder's flush publishes as `worker.reads`, at most a disk chain's prefetch bound of runs.
+//! of its disk's blocks, in units of the disk's logical block and at least 4 KiB, which any
+//! member's flush publishes as `worker.reads`, at most a disk chain's prefetch bound of runs.
 //!
 //! A root backing serves each of its lower images as a read-only device of its own beside the
 //! root device ([`images`]): the node's shared device of the image, or one that nobody else joins
@@ -50,7 +50,7 @@ use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument, ObjectNam
 use agentrun_error::BoxError;
 use agentrun_identity::CopyId;
 use agentrun_layer_codec::ByteSource;
-use agentrun_pager::{DeviceKind, DeviceSource, PlaybackFetch, ReadRecord};
+use agentrun_pager::{DecodedGeneration, DeviceKind, DeviceSource, PlaybackFetch, ReadRecord};
 use agentrun_remote_reads::{
     BrokerConfig, BrokerKind, BrokerObject, BrokerSettings, CompleteDirectory, CompleteObjects,
     Naming, ObjectRef, RangeBroker, ReadKind, ReadTerms, RequestClass, SettlingHold,
@@ -68,7 +68,8 @@ use crate::chains::{
 };
 use crate::error::{ReadSnafu, RemoteError, Result};
 use crate::fill::FillSources;
-use crate::metrics::METRICS;
+use crate::generations::Generations;
+use crate::metrics::{METRICS, WaitingKind};
 use crate::records::backing::{
     BackingDevices, DevicePart, Grant, LowerSpec, MemoryBackingSpec, Playback, RootfsBackingSpec,
 };
@@ -194,19 +195,27 @@ fn failed_read(
     }
 }
 
-/// A memory device's backing that records the image pages each read names: as it is read, or
-/// as it is handed off; a read its backing gives back is recorded where it is read.
+/// A memory device's backing that records the image pages each read brought, as it is answered: a
+/// read that failed brought none, and an outage would fill the record with them. A read of
+/// zeros alone needs no object, so the next restore gains nothing by its pages.
 struct Recorded {
     inner: Box<dyn BlockBacking>,
+    source: Arc<DeviceSource<BrokerObject>>,
     reads: Arc<ReadRecord>,
 }
 
 impl Recorded {
     fn record(&self, offset: u64, length: usize) {
+        Self::add(&self.reads, &self.source, offset, length);
+    }
+
+    fn add(reads: &ReadRecord, source: &DeviceSource<BrokerObject>, offset: u64, length: usize) {
+        if reads.full() || !source.has_data(offset, length as u64) {
+            return;
+        }
         let page = agentrun_artifact_format::PAGE_SIZE;
         let end = offset.saturating_add(length as u64);
-        self.reads
-            .record(offset / page, end.div_ceil(page) - offset / page);
+        reads.record(offset / page, end.div_ceil(page) - offset / page);
     }
 }
 
@@ -216,8 +225,9 @@ impl BlockBacking for Recorded {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        self.inner.read_at(offset, buf)?;
         self.record(offset, buf.len());
-        self.inner.read_at(offset, buf)
+        Ok(())
     }
 
     fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
@@ -234,16 +244,17 @@ impl BlockBacking for Recorded {
         length: usize,
         done: agentrun_ublk::Detached,
     ) -> agentrun_ublk::Handed {
-        let handed = self.inner.read_detached(offset, length, done);
-        if matches!(handed, agentrun_ublk::Handed::Started) {
-            self.record(offset, length);
-        }
-        handed
+        let (reads, source) = (Arc::clone(&self.reads), Arc::clone(&self.source));
+        let done = done.inspect(move |read| {
+            if read.is_ok() {
+                Self::add(&reads, &source, offset, length);
+            }
+        });
+        self.inner.read_detached(offset, length, done)
     }
 }
 
-/// A root device's backing that records the disk blocks each read names: as it is read, or as
-/// it is handed off; a read its backing gives back is recorded where it is read.
+/// A root device's backing that records the disk blocks each read brought, as it is answered.
 struct RecordedDisk {
     inner: Box<dyn BlockBacking>,
     reads: Arc<ReadRecord>,
@@ -252,10 +263,13 @@ struct RecordedDisk {
 
 impl RecordedDisk {
     fn record(&self, offset: u64, length: usize) {
+        Self::add(&self.reads, self.block_bytes, offset, length);
+    }
+
+    fn add(reads: &ReadRecord, block_bytes: u64, offset: u64, length: usize) {
         let end = offset.saturating_add(length as u64);
-        let first = offset / self.block_bytes;
-        self.reads
-            .record(first, end.div_ceil(self.block_bytes) - first);
+        let first = offset / block_bytes;
+        reads.record(first, end.div_ceil(block_bytes) - first);
     }
 }
 
@@ -265,8 +279,9 @@ impl BlockBacking for RecordedDisk {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        self.inner.read_at(offset, buf)?;
         self.record(offset, buf.len());
-        self.inner.read_at(offset, buf)
+        Ok(())
     }
 
     fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
@@ -283,11 +298,13 @@ impl BlockBacking for RecordedDisk {
         length: usize,
         done: agentrun_ublk::Detached,
     ) -> agentrun_ublk::Handed {
-        let handed = self.inner.read_detached(offset, length, done);
-        if matches!(handed, agentrun_ublk::Handed::Started) {
-            self.record(offset, length);
-        }
-        handed
+        let (reads, unit) = (Arc::clone(&self.reads), self.block_bytes);
+        let done = done.inspect(move |read| {
+            if read.is_ok() {
+                Self::add(&reads, unit, offset, length);
+            }
+        });
+        self.inner.read_detached(offset, length, done)
     }
 }
 
@@ -369,6 +386,8 @@ pub struct DeviceDriver<P> {
     image_threads: tokio::sync::Semaphore,
     /// The process's decoded block cache, where it keeps one.
     decoded: Option<Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
+    /// The generations of the chains its memory devices serve, each decoded once.
+    generations: Generations,
 }
 
 impl<P: fmt::Debug> fmt::Debug for DeviceDriver<P> {
@@ -479,6 +498,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             rooms: crate::rooms::ReadRooms::default(),
             image_threads: tokio::sync::Semaphore::new(IMAGE_THREADS),
             decoded: None,
+            generations: Generations::default(),
         }
     }
 
@@ -663,7 +683,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         spec: &RootfsBackingSpec,
         broker: &RangeBroker,
     ) -> Result<(images::FoundedImage, Box<dyn BlockBacking>, DeviceReads)> {
-        let kind = crate::metrics::WaitingKind::Disk;
+        let kind = WaitingKind::Disk;
         let (document, backing) = self.open_chain(&spec.manifest, &spec.grants, broker, kind)?;
         let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
         let block_bytes = read_block_bytes(document.logical_block_size);
@@ -827,7 +847,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         broker: &RangeBroker,
     ) -> Result<(images::FoundedImage, Box<dyn BlockBacking>)> {
         let Some(path) = &lower.decoded else {
-            let kind = crate::metrics::WaitingKind::Image;
+            let kind = WaitingKind::Image;
             let (document, backing) =
                 self.open_chain(&lower.manifest, &lower.grants, broker, kind)?;
             let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
@@ -964,6 +984,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         (key, presents): (String, Presents<'_>),
         shape: DeviceShape,
         ctx: &OpenContext,
+        kept: &mut Vec<DecodedGeneration>,
     ) -> Result<Membership> {
         let asked = Asked {
             key,
@@ -983,6 +1004,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let member = Self::member(ctx);
         self.memory.found_or_join(asked, member, |served| {
             let opened = self.open_generations(spec, presents)?;
+            kept.extend(opened.decoded);
             let opened_in = began.elapsed();
             let founded = self.start(opened.backing, shape, served, ctx.backing)?;
             log_founded("memory", ctx, &founded, opened_in, began.elapsed());
@@ -1086,6 +1108,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let copies = copies(&spec.grants);
         let opened = open_memory_with(
             &spec.manifest,
+            Some(&self.generations),
             |objects| {
                 let wanted: Vec<Wanted> = objects
                     .iter()
@@ -1107,9 +1130,14 @@ impl<P: DevicePlane> DeviceDriver<P> {
             let window = opened.chain.window(first as usize, last as usize);
             window.map_err(pager)
         };
+        let mut above = None;
         let (kind, chain) = match presents {
             Presents::Part(part) => (DeviceKind::Part, window(part.first, part.last)?),
-            Presents::Below(first) => (DeviceKind::Whole, window(0, first.saturating_sub(1))?),
+            Presents::Below(first) => {
+                let newest = opened.chain.generations().end.saturating_sub(1);
+                above = opened.chain.window(first as usize, newest).ok();
+                (DeviceKind::Whole, window(0, first.saturating_sub(1))?)
+            }
             Presents::Whole => (DeviceKind::Whole, opened.chain),
         };
         let part_map = match kind {
@@ -1118,7 +1146,8 @@ impl<P: DevicePlane> DeviceDriver<P> {
         };
         // A pager's take-over plays nothing back, and neither does a device taken back, whose
         // specification says so.
-        let plan = playback::plan(spec, &opened.document, &chain, spec.take_over.is_none());
+        let plays_back = spec.take_over.is_none();
+        let plan = playback::plan(spec, &opened.document, &chain, above.as_ref(), plays_back);
         let order = playback::order(spec, &opened.document);
         let source: Arc<DeviceSource<BrokerObject>> =
             Arc::new(DeviceSource::new(kind, chain, opened.readers).map_err(pager)?);
@@ -1141,7 +1170,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         );
         let reads = (kind == DeviceKind::Whole).then(|| {
             let pages = source.len() / agentrun_artifact_format::PAGE_SIZE;
-            Arc::new(ReadRecord::new(pages))
+            Arc::new(ReadRecord::behind(pages, &plan))
         });
         // A read the node holds is answered on the ring thread; one that must fetch runs as a
         // task of the device reads' runtime, holding no thread while it waits.
@@ -1159,14 +1188,19 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let backing: Box<dyn BlockBacking> = match &reads {
             Some(reads) => Box::new(Recorded {
                 inner: Box::new(served),
+                source: Arc::clone(&source),
                 reads: Arc::clone(reads),
             }),
             None => Box::new(served),
         };
         Ok(OpenedGenerations {
             backing,
-            reads: reads.map(DeviceReads::Memory),
+            reads: reads.map(|record| DeviceReads::Memory {
+                record,
+                plays_recorded: order == playback::RECORDED,
+            }),
             part_map,
+            decoded: opened.decoded,
             playback: MemoryPlayback {
                 order,
                 reads: prefault,
@@ -1207,6 +1241,8 @@ struct OpenedGenerations {
     backing: Box<dyn BlockBacking>,
     reads: Option<DeviceReads>,
     part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
+    /// Every generation of its chain, those the device does not present among them.
+    decoded: Vec<DecodedGeneration>,
     playback: MemoryPlayback,
 }
 
@@ -1287,10 +1323,12 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
         if let Some((below, _)) = &below {
             self.memory.not_founding(below)?;
         }
+        // What the base's opening decoded of the part is there for the part's.
+        let mut kept = Vec::new();
         let base = below
-            .map(|below| self.join_memory(spec, below, shape, &ctx))
+            .map(|below| self.join_memory(spec, below, shape, &ctx, &mut kept))
             .transpose()?;
-        let part = self.join_memory(spec, (key, presents), shape, &ctx)?;
+        let part = self.join_memory(spec, (key, presents), shape, &ctx, &mut kept)?;
         Ok(match base {
             Some(base) => Box::new(shared::Paired { part, base }),
             None => Box::new(part),
@@ -1369,6 +1407,7 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
     }
 
     fn check_devices(&self) {
+        self.generations.sweep();
         let is_full = self.plane.room_low();
         let mut idle = 0;
         for devices in self.kinds() {
@@ -1381,6 +1420,14 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
         METRICS
             .idle_devices
             .set(i64::try_from(idle).unwrap_or(i64::MAX));
+        for (kind, devices) in [
+            (WaitingKind::Memory, &self.memory),
+            (WaitingKind::Disk, &self.disks),
+            (WaitingKind::Image, &self.images),
+        ] {
+            let answered = devices.answered_since();
+            METRICS.device_requests_total.with(kind).add(answered);
+        }
     }
 
     fn release_idle(&self) -> u64 {

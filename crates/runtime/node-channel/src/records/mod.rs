@@ -10,6 +10,7 @@
 pub mod backing;
 pub mod discovery;
 pub mod jobs;
+mod object_name;
 pub mod peer;
 
 use serde::{Deserialize, Serialize};

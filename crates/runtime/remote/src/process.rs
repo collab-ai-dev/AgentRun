@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::ObjectDigest;
+use agentrun_node_channel::records::discovery::{POLICY_RECORD, Policy};
 use agentrun_remote_reads::{Engine, Holder, PeerEndpoint};
 use serde::Deserialize;
 use snafu::ResultExt;
@@ -400,16 +401,10 @@ impl DiscoveryRecords {
         DiscoveryRecords {
             run_dir: run_dir.to_owned(),
             members: run_dir.join("remote.range-members.json"),
-            policy: run_dir.join("remote.range-policy.json"),
+            policy: run_dir.join(POLICY_RECORD),
             hints: run_dir.join("remote.range-hints.json"),
         }
     }
-}
-
-#[derive(Deserialize)]
-struct Policy {
-    #[serde(default)]
-    draining: bool,
 }
 
 #[derive(Deserialize)]
@@ -837,6 +832,7 @@ async fn reload(
                     if let (Some(admission), Ok(policy)) =
                         (&admission, serde_json::from_slice::<Policy>(&bytes))
                     {
+                        admission.set_leaving(policy.leaving);
                         admission.set_draining(policy.draining);
                     }
                 }

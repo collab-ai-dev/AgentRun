@@ -56,7 +56,7 @@ pub fn endpoint_id(public: &[u8; 32]) -> String {
 
 /// The public key an endpoint ID names.
 pub fn parse_endpoint_id(id: &str) -> Option<[u8; 32]> {
-    if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !agentrun_node_channel::records::peer::is_endpoint_id(id) {
         return None;
     }
     let mut key = [0u8; 32];

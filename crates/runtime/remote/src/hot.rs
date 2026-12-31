@@ -23,7 +23,7 @@ use std::ops::Range;
 use agentrun_artifact_format::{ObjectName, PAGE_SIZE};
 use agentrun_layer_codec::{ByteSource, ChainReader};
 use agentrun_pager::{Playback, plan_extents, playback_plan};
-use agentrun_remote_reads::{CHUNK, ObjectRef, RangeBroker, ReadKind};
+use agentrun_remote_reads::{ObjectRef, RangeBroker, ReadKind, Want, join_wants};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -38,9 +38,6 @@ pub const MAX_REQUEST_BYTES: u64 = 4 << 20;
 
 /// A piece of a plan: the object that holds it and the bytes of the object.
 pub type Piece = (ObjectRef, Range<u64>);
-
-/// A range of an object and the plan position of its earliest piece.
-type Placed = (Range<u64>, usize);
 
 /// The requests of one warm that wait or run at once. None holds bytes; the bound is on tasks.
 pub const WARMS_AT_ONCE: usize = 64;
@@ -181,74 +178,36 @@ pub(crate) fn pieces_of(
 /// of one object sorted by offset and joined only where they touch or overlap, up to
 /// [`MAX_REQUEST_BYTES`], with no gap joined; each request placed where its earliest piece stood.
 pub fn requests(pieces: &[Piece]) -> Vec<Piece> {
-    let mut by_object: HashMap<ObjectName, (ObjectRef, Vec<Placed>)> = HashMap::new();
-    for (at, (object, range)) in pieces.iter().enumerate() {
-        let end = range.end.min(object.size);
-        if range.start >= end {
-            continue;
+    let mut objects: HashMap<ObjectName, ObjectRef> = HashMap::new();
+    let wants = pieces.iter().enumerate().map(|(place, (object, range))| {
+        objects.entry(object.name).or_insert(*object);
+        Want {
+            of: object.name,
+            size: object.size,
+            range: range.clone(),
+            place,
         }
-        let widened = (range.start / CHUNK) * CHUNK
-            ..end.div_ceil(CHUNK).saturating_mul(CHUNK).min(object.size);
-        by_object
-            .entry(object.name)
-            .or_insert_with(|| (*object, Vec::new()))
-            .1
-            .push((widened, at));
-    }
-    let mut out: Vec<(usize, ObjectRef, Range<u64>)> = Vec::new();
-    for (object, mut ranges) in by_object.into_values() {
-        ranges.sort_by_key(|(range, at)| (range.start, *at));
-        let mut joined: Vec<Placed> = Vec::new();
-        for (range, at) in ranges {
-            match joined.last_mut() {
-                Some((last, earliest)) if range.start <= last.end => {
-                    if range.end <= last.end {
-                        *earliest = (*earliest).min(at);
-                    } else if range.end - last.start <= MAX_REQUEST_BYTES {
-                        last.end = range.end;
-                        *earliest = (*earliest).min(at);
-                    } else {
-                        let start = last.end;
-                        joined.push((start..range.end, at));
-                    }
-                }
-                _ => joined.push((range, at)),
-            }
-        }
-        for (range, earliest) in joined {
-            let mut start = range.start;
-            while start < range.end {
-                let end = range.end.min(start + MAX_REQUEST_BYTES);
-                out.push((earliest, object, start..end));
-                start = end;
-            }
-        }
-    }
-    out.sort_by_key(|(earliest, object, range)| (*earliest, object.name, range.start));
-    out.into_iter()
-        .map(|(_, object, range)| (object, range))
+    });
+    let joined = join_wants(wants, MAX_REQUEST_BYTES);
+    (joined.into_iter())
+        .filter_map(|request| Some((*objects.get(&request.of)?, request.range)))
         .collect()
 }
 
-/// The ranges of `warmed`, one per object in the order each was first warmed; an object not
-/// named by its content is left out.
+/// The ranges of `warmed`, one per object in the order each was first warmed.
 fn ranges_of(kind: JobKind, source: &str, warmed: &[Piece]) -> Vec<HotRange> {
     let mut out: Vec<HotRange> = Vec::new();
     for (object, range) in warmed {
-        let ObjectName::Content(digest) = object.name else {
-            continue;
-        };
         let extent = LogicalExtent {
             offset: range.start,
             length: range.end - range.start,
         };
-        match out.iter_mut().find(|hot| hot.digest == digest) {
+        match out.iter_mut().find(|hot| hot.name == object.name) {
             Some(hot) => hot.extents.push(extent),
             None => out.push(HotRange {
                 kind,
                 source: source.to_owned(),
-                blob: object.name.to_string(),
-                digest,
+                name: object.name,
                 size: object.size,
                 extents: vec![extent],
             }),

@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
+use agentrun_error::ErrorExt;
 use agentrun_remote_reads::{ChunkStore, Engine, EngineSettings, RemoteSource, SparseCache};
 use tokio::runtime::Handle;
 
 use super::{
-    CHUNK, Copied, FillSettings, FillSources, FillTarget, Fills, ObjectRef, RequestClass,
-    STAGING_DIR, StoreDirs, copy_whole,
+    CHUNK, CancellationToken, Copied, Ending, FillSettings, FillSources, FillTarget, Fills,
+    ObjectName, ObjectRef, RequestClass, Running, STAGING_DIR, StoreDirs, copy_whole, watch,
 };
 use crate::METRICS;
 use crate::records::RecordVersion;
@@ -14,14 +15,10 @@ use crate::records::jobs::{Fate, HydrationJob, JobKind, JobObject};
 use crate::testkit::{MemorySource, content, copy, tenant};
 
 fn object_of(bytes: &[u8], extents: Vec<LogicalExtent>) -> JobObject {
-    let agentrun_artifact_format::ObjectName::Content(digest) = content(bytes) else {
-        unreachable!()
-    };
     JobObject {
         source: "manifest".into(),
-        blob: "memory".into(),
+        name: content(bytes),
         copy: copy(),
-        digest,
         size: bytes.len() as u64,
         extents,
     }
@@ -49,6 +46,7 @@ fn fills(root: &std::path::Path, source: Arc<MemorySource>, verify_digest: bool)
             cache: Some(cache),
             sources: vec![source as Arc<dyn RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest,
@@ -267,37 +265,115 @@ async fn the_publication_store_takes_complete_disk_objects_only() {
 }
 
 #[test]
-fn an_object_goes_where_it_is_held_or_where_there_is_room() {
+fn an_object_goes_where_it_is_held_or_where_its_name_ranks_first_with_room() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-    let store = StoreDirs::new(vec![b.clone(), a.clone()], 90);
+    let store = StoreDirs::new(vec![b.clone(), a.clone()], 90).preferring_below(80);
     assert_eq!(store.dirs(), &[a.clone(), b.clone()]);
+    let name = content(b"held");
+    let first = store.place(&name, 10).unwrap();
+    let other = if first == a { b.clone() } else { a.clone() };
+    // The order the directories are given in changes nothing.
+    let again = StoreDirs::new(vec![a.clone(), b.clone()], 90);
+    assert_eq!(again.place(&name, 10), Some(first.clone()));
+    store.note(&first, 75, 100);
+    store.note(&other, 10, 100);
+    assert_eq!(store.place(&name, 5), Some(first.clone()));
+    // One that gives objects up again is taken only where none is better.
+    assert_eq!(store.place(&name, 6), Some(other.clone()));
+    store.note(&other, 85, 100);
+    assert_eq!(store.place(&name, 6), Some(first.clone()));
+    store.note(&first, 90, 100);
+    assert_eq!(store.place(&name, 1), Some(other.clone()));
     assert_eq!(
-        store.place(10),
-        Some(a.clone()),
-        "with nothing measured, the first anyway"
-    );
-    store.note(&a, 95, 100);
-    store.note(&b, 10, 100);
-    assert_eq!(store.place(10), Some(b.clone()));
-    assert_eq!(
-        store.place(90),
-        Some(a.clone()),
-        "none has room: the first anyway"
+        store.place(&name, 90),
+        Some(first.clone()),
+        "none has room: the first it ranks anyway"
     );
     let one = StoreDirs::new(vec![a.clone()], 90);
     one.note(&a, 100, 100);
     assert_eq!(
-        one.place(10),
+        one.place(&name, 10),
         Some(a.clone()),
         "a store of one directory measures nothing"
     );
-    assert_eq!(StoreDirs::new(Vec::new(), 90).place(1), None);
+    assert_eq!(StoreDirs::new(Vec::new(), 90).place(&name, 1), None);
     std::fs::create_dir_all(&b).unwrap();
-    let name = content(b"held");
     std::fs::write(b.join(name.to_string()), b"held").unwrap();
     assert_eq!(store.holder(&name, 4), Some(b.clone()));
     assert_eq!(store.holder(&name, 5), None);
+}
+
+#[test]
+fn the_objects_of_a_store_spread_over_its_directories() {
+    let dirs = |count: u8| -> Vec<std::path::PathBuf> {
+        (0..count)
+            .map(|n| format!("/data{n}/hydrated").into())
+            .collect()
+    };
+    let measured = |count| {
+        let store = StoreDirs::new(dirs(count), 95);
+        for dir in dirs(count) {
+            store.note(&dir, 0, 1 << 40);
+        }
+        store
+    };
+    let (four, five) = (measured(4), measured(5));
+    let (mut each, mut moved) = (std::collections::BTreeMap::new(), 0);
+    for n in 0..1000u32 {
+        let name = content(&n.to_le_bytes());
+        let place = four.place(&name, 1).unwrap();
+        moved += usize::from(five.place(&name, 1).unwrap() != place);
+        *each.entry(place).or_insert(0) += 1;
+    }
+    assert_eq!(each.len(), 4);
+    assert!(
+        each.values().all(|held| (200..=300).contains(held)),
+        "{each:?}"
+    );
+    assert!((120..=280).contains(&moved), "{moved} moved to a fifth");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_node_holds_whole_is_fetched_from_nowhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((5 << 20) + 9, 6);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let published = dir.path().join("published");
+    std::fs::create_dir(&published).unwrap();
+    std::fs::write(published.join(content(&bytes).to_string()), &bytes).unwrap();
+    let mut sources = fills(dir.path(), Arc::clone(&source), true).sources.clone();
+    sources.complete = vec![Arc::new(agentrun_remote_reads::CompleteDirectory::new(
+        &published,
+        agentrun_remote_reads::Naming::Name,
+    ))];
+    let fills = Fills::new(
+        Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
+        None,
+        sources,
+        FillSettings {
+            verify_digest: true,
+            reads: agentrun_remote_reads::ReadTerms::default(),
+        },
+        Handle::current(),
+    );
+    let head = vec![LogicalExtent {
+        offset: 0,
+        length: 100_000,
+    }];
+    let asked = job("head", JobKind::Rootfs, vec![object_of(&bytes, head)]);
+    let warmed = fills.fill(asked, FillTarget::Hydration).await.unwrap();
+    assert_eq!(warmed.objects[0].fate, Fate::Warmed { fetched_bytes: 0 });
+    let asked = job(
+        "whole",
+        JobKind::Rootfs,
+        vec![object_of(&bytes, Vec::new())],
+    );
+    let filled = fills.fill(asked, FillTarget::Hydration).await.unwrap();
+    assert_eq!(filled.objects[0].fate, Fate::Filled);
+    let stored = (dir.path().join("hydrated")).join(content(&bytes).to_string());
+    assert_eq!(std::fs::read(stored).unwrap(), bytes);
+    assert_eq!(source.fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -315,6 +391,7 @@ async fn a_fill_s_first_read_of_a_manifest_no_peer_holds_is_an_interest() {
             cache: None,
             sources: vec![source as Arc<dyn RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: true,
@@ -363,6 +440,7 @@ async fn a_fill_waits_for_the_restores_settling_its_object_before_it_fetches() {
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn RemoteSource>],
             peers: None,
+            complete: Vec::new(),
         },
         FillSettings {
             verify_digest: true,
@@ -782,4 +860,197 @@ async fn a_fill_finds_the_lost_chunks_that_only_the_object_s_format_can_tell() {
     assert!(matches!(outcome.objects[0].fate, Fate::Failed { .. }));
     let staged = (dir.path().join("hydrated").join(STAGING_DIR)).join(content(&bytes).to_string());
     assert_eq!(std::fs::metadata(staged).unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_its_writer_named_is_filled_by_its_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((2 << 20) + 5, 3);
+    let name = ObjectName::Assigned(
+        agentrun_identity::AssignedName::new(tenant(), agentrun_identity::Uuid::now_v7()).unwrap(),
+    );
+    let source = MemorySource::with([(name, bytes.clone())]);
+    // Digest mode has nothing to compare it with.
+    let fills = fills(dir.path(), Arc::clone(&source), true);
+    let object = JobObject {
+        name,
+        ..object_of(&bytes, Vec::new())
+    };
+    let stored = dir.path().join("hydrated").join(name.to_string());
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, &bytes[..1 << 20]).unwrap();
+    for fate in [Fate::Filled, Fate::Held] {
+        let asked = job("rootfs-named", JobKind::Rootfs, vec![object.clone()]);
+        let outcome = fills.fill(asked, FillTarget::Hydration).await.unwrap();
+        assert_eq!(
+            (outcome.objects[0].name, &outcome.objects[0].fate),
+            (name, &fate)
+        );
+        assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_panics_leaves_its_key_free_and_its_callers_with_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(100_000, 4);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), true);
+    let asked = job(
+        "rootfs-p",
+        JobKind::Rootfs,
+        vec![object_of(&bytes, Vec::new())],
+    );
+    let key = (FillTarget::Hydration, asked.key.clone());
+    let (sender, done) = watch::channel(None);
+    let run = Running {
+        cancel: CancellationToken::new(),
+        done,
+        callers: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+    };
+    fills.running.lock().insert(key.clone(), run);
+    let ending = Ending {
+        fills: Arc::clone(&fills),
+        key,
+        sender,
+        outcome: None,
+    };
+    let joined = {
+        let (fills, asked) = (Arc::clone(&fills), asked.clone());
+        tokio::spawn(async move { fills.fill(asked, FillTarget::Hydration).await })
+    };
+    while fills
+        .running
+        .lock()
+        .values()
+        .all(|run| run.callers.load(std::sync::atomic::Ordering::SeqCst) < 2)
+    {
+        tokio::task::yield_now().await;
+    }
+    let run = tokio::spawn(async move {
+        let _ending = ending;
+        panic!("a run that a test ends");
+    });
+    assert!(run.await.is_err());
+    let error = joined.await.unwrap().unwrap_err();
+    assert!(error.is_retryable(), "{error}");
+    assert_eq!(fills.running(), 0);
+    let outcome = fills.fill(asked, FillTarget::Hydration).await.unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Filled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_asks_again_for_the_extents_that_failed_before_it_copies_the_entry() {
+    let bytes = payload((9 << 20) + 5, 3);
+    let object = ObjectRef::new(content(&bytes), bytes.len() as u64);
+    for (refusals, whole) in [(2, true), (3, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+        *source.refuses.lock() = (5 << 20, refusals);
+        let fills = fills(dir.path(), Arc::clone(&source), false);
+        let (cache, broker) = cache_and_broker(&fills);
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("copy"))
+            .unwrap();
+        let stop = CancellationToken::new();
+        let copied = copy_whole(&broker, Some(&cache), &object, &file, false, &stop).await;
+        assert_eq!(matches!(copied, Copied::Whole(_)), whole, "{refusals}");
+        assert_eq!(source.refuses.lock().1, 0);
+        if whole {
+            assert_eq!(read_all(&file, bytes.len()), bytes);
+        }
+        // What came is asked for once, whatever failed beside it.
+        let asked = source.asked.lock();
+        assert_eq!(asked.iter().filter(|asked| asked.contains(&0)).count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_fails_keeps_the_extents_that_came_before_the_one_that_did_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((9 << 20) + 5, 8);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let mut sources = fills(dir.path(), Arc::clone(&source), true).sources.clone();
+    // With no sparse cache what a pass fetched is in its staged file or nowhere.
+    sources.cache = None;
+    let fills = Fills::new(
+        Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
+        None,
+        sources,
+        FillSettings {
+            verify_digest: true,
+            reads: agentrun_remote_reads::ReadTerms::default(),
+        },
+        Handle::current(),
+    );
+    // The third extent is refused at once, while the first two are on their way.
+    *source.refuses.lock() = (8 << 20, 1);
+    source
+        .delay_ms
+        .store(100, std::sync::atomic::Ordering::SeqCst);
+    let asked = || {
+        job(
+            "rootfs-k",
+            JobKind::Rootfs,
+            vec![object_of(&bytes, Vec::new())],
+        )
+    };
+    let failed = fills.fill(asked(), FillTarget::Hydration).await.unwrap();
+    assert!(matches!(failed.objects[0].fate, Fate::Failed { .. }));
+    source.asked.lock().clear();
+    let filled = fills.fill(asked(), FillTarget::Hydration).await.unwrap();
+    assert_eq!(filled.objects[0].fate, Fate::Filled);
+    let again = source.asked.lock().clone();
+    assert!(!again.is_empty());
+    assert!(
+        again.iter().all(|asked| asked.start >= 8 << 20),
+        "{again:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_asked_for_after_a_cancel_runs_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(100_000, 5);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    source
+        .stalled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let fills = fills(dir.path(), Arc::clone(&source), true);
+    let asked = job(
+        "rootfs-c",
+        JobKind::Rootfs,
+        vec![object_of(&bytes, Vec::new())],
+    );
+    let ask = || {
+        let (fills, asked) = (Arc::clone(&fills), asked.clone());
+        tokio::spawn(async move { fills.fill(asked, FillTarget::Hydration).await })
+    };
+    let first = ask();
+    while source.asked.lock().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    source
+        .stalled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(fills.cancel(FillTarget::Hydration, "rootfs-c"));
+    let second = ask();
+    let first = first.await.unwrap().unwrap();
+    assert!(matches!(first.objects[0].fate, Fate::Failed { .. }));
+    let second = second.await.unwrap().unwrap();
+    assert_eq!(second.objects[0].fate, Fate::Filled);
+}
+
+#[test]
+fn an_object_s_time_grows_with_its_size() {
+    use std::time::Duration;
+    assert_eq!(super::object_time(1 << 20), Duration::from_secs(1800));
+    // 64 GiB at the slowest pace waited for.
+    assert_eq!(
+        super::object_time(64 << 30),
+        Duration::from_secs(1800 + 8192)
+    );
 }

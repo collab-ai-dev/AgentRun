@@ -227,9 +227,17 @@ struct Instance {
     ends_idle: bool,
     /// The copies its founder read under.
     grants: Vec<Grant>,
+    /// The answered requests of `served` that were told of.
+    told: u64,
 }
 
 impl Instance {
+    /// The requests that its device answered since this was last asked.
+    fn answered_since(&mut self) -> u64 {
+        let now = self.served.answered();
+        now.saturating_sub(std::mem::replace(&mut self.told, now))
+    }
+
     fn starting(key: &str, founder: u64) -> Self {
         Instance {
             key: key.to_owned(),
@@ -251,6 +259,7 @@ impl Instance {
             idle_since: None,
             ends_idle: false,
             grants: Vec::new(),
+            told: 0,
         }
     }
 
@@ -307,9 +316,18 @@ struct Table {
     /// The devices whose stop no thread has begun, and the threads that stop devices.
     stops: VecDeque<(String, Arc<dyn PlaneDevice>)>,
     stoppers: usize,
+    /// The requests that devices now gone answered since they were last asked for.
+    answered: u64,
 }
 
 impl Table {
+    /// Takes the instance `name` out.
+    fn remove(&mut self, name: &str) -> Option<Instance> {
+        let mut instance = self.instances.remove(name)?;
+        self.answered += instance.answered_since();
+        Some(instance)
+    }
+
     /// Whether an open of its key joins the instance `name`.
     fn is_joinable(&self, name: &str) -> bool {
         let instance = self.instances.get(name);
@@ -448,6 +466,15 @@ impl SharedDevices {
     pub fn standing(&self, name: &str) -> Option<Standing> {
         let table = self.table.lock();
         table.instances.get(name).map(|instance| instance.standing)
+    }
+
+    /// The requests that the devices answered since this was last asked: each device's queues count
+    /// for themselves, and nothing that all of them share is written for a request.
+    pub(super) fn answered_since(&self) -> u64 {
+        let mut table = self.table.lock();
+        let gone = std::mem::take(&mut table.answered);
+        let standing = table.instances.values_mut().map(Instance::answered_since);
+        gone + standing.sum::<u64>()
     }
 
     /// The instances, by name.
@@ -727,7 +754,7 @@ impl SharedDevices {
                 }
             }
             None => {
-                table.instances.remove(name);
+                table.remove(name);
                 self.remove_dir(name);
                 gone.tell(Ok(()));
             }
@@ -822,7 +849,7 @@ impl SharedDevices {
             );
             reason
         });
-        let instance = self.table.lock().instances.remove(name);
+        let instance = self.table.lock().remove(name);
         if let Some(instance) = instance {
             instance.gone.tell(ended);
         }
@@ -902,13 +929,11 @@ impl SharedDevices {
         instance.device.clone().filter(|_| serves)
     }
 
-    /// The record of the instance's first reads, where `member` founded it.
-    pub(super) fn founders_reads(&self, name: &str, member: u64) -> Option<DeviceReads> {
+    /// The record of the instance's first reads, and whether `member` founded it.
+    pub(super) fn reads_of(&self, name: &str, member: u64) -> Option<(DeviceReads, bool)> {
         let table = self.table.lock();
         let instance = table.instances.get(name)?;
-        (instance.founder == member)
-            .then(|| instance.reads.clone())
-            .flatten()
+        Some((instance.reads.clone()?, instance.founder == member))
     }
 
     /// Ends the instance `name` where its device failed.

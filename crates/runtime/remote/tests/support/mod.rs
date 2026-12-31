@@ -242,6 +242,7 @@ pub async fn start(
                 origin: None,
                 imports: None,
                 stock: None,
+                chunks: None,
             },
             channel,
             provider: None,

@@ -1,18 +1,9 @@
 use std::path::Path;
 
-use agentrun_artifact_format::ObjectName;
-use agentrun_identity::ObjectDigest;
 use agentrun_remote_reads::CHUNK;
 
 use super::{PublishError, STAGING_DIR, Staging, copying_mark};
 use crate::testkit::content;
-
-fn digest_of(bytes: &[u8]) -> ObjectDigest {
-    let ObjectName::Content(digest) = content(bytes) else {
-        unreachable!()
-    };
-    digest
-}
 
 fn claim(path: &Path, size: usize) -> Option<Staging> {
     Staging::claim(path, size as u64, true).unwrap()
@@ -34,14 +25,14 @@ fn a_staged_file_has_one_writer_and_the_next_resumes_from_its_whole_chunks() {
     let mut second = claim(&path, bytes.len()).unwrap();
     assert_eq!(second.whole, CHUNK, "the half chunk is not taken up");
     second.append(&bytes[CHUNK as usize..]).unwrap();
-    assert!(second.publish(&target, digest_of(&bytes)).is_ok());
+    assert!(second.publish(&target, &content(&bytes)).is_ok());
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
     assert!(!path.exists());
 
     // Bytes that do not hash to the digest leave no file to resume from.
     let mut bad = claim(&path, 4).unwrap();
     bad.append(b"evil").unwrap();
-    let ended = bad.publish(&target, digest_of(b"good"));
+    let ended = bad.publish(&target, &content(b"good"));
     assert!(matches!(ended, Err(PublishError::Digest)));
     assert!(!path.exists());
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
@@ -66,7 +57,7 @@ fn writers_that_meet_never_write_into_a_published_object() {
     let path = dir.path().join(STAGING_DIR).join("object");
     let target = dir.path().join("object");
     let bytes: Vec<u8> = (0..2 * CHUNK as usize).map(|i| (i % 249) as u8).collect();
-    let digest = digest_of(&bytes);
+    let name = content(&bytes);
     let published = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -82,7 +73,7 @@ fn writers_that_meet_never_write_into_a_published_object() {
                     for piece in bytes[from..].chunks(CHUNK as usize) {
                         staging.append(piece).unwrap();
                     }
-                    assert!(staging.publish(&target, digest).is_ok());
+                    assert!(staging.publish(&target, &name).is_ok());
                     published.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // The name in the store stands for the whole object at every moment.
                     assert!(std::fs::read(&target).unwrap() == bytes);

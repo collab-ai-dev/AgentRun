@@ -45,7 +45,22 @@ pub struct LocalHeld {
     roots: Vec<PathBuf>,
 }
 
+/// How long the provider keeps the files it served open: what the store's eviction takes is freed
+/// once nobody has it open.
+pub const OPEN_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The files of one directory the provider knows at most, open or absent, between two closes.
+const MOST_KNOWN: usize = 1024;
+
 impl LocalHeld {
+    /// Closes every file it has open; a read after that opens its own again. May wait on the disk,
+    /// where a file was removed meanwhile.
+    pub fn close_files(&self) {
+        for dir in &self.objects {
+            dir.close_all();
+        }
+    }
+
     /// What `held` names, each file named by its digest's text.
     pub fn new(held: HeldDirs) -> Self {
         LocalHeld {
@@ -90,6 +105,9 @@ impl HeldBytes for LocalHeld {
     ) -> io::Result<bool> {
         let object = ObjectRef::new(*name, size);
         for dir in &self.objects {
+            if dir.known_files() >= MOST_KNOWN {
+                dir.close_all();
+            }
             if dir.read(&object, offset, buf)? {
                 return Ok(true);
             }

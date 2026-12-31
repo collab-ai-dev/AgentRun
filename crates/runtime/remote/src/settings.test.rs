@@ -26,6 +26,7 @@ fn the_defaults_of_the_node_file_give_the_design_defaults() {
     assert_eq!(settings.admission.concurrency_limit, 8);
     assert_eq!(settings.admission.background_percent, 50);
     assert_eq!(settings.provider.max_read_bytes, 4 << 20);
+    assert_eq!(settings.evict_above_percent, 85);
     assert_eq!(settings.refuse_above_percent, 95);
     assert_eq!(settings.measure_every, Duration::from_secs(5));
     assert!(ThreadBound::of(&settings.bounds).unwrap().total() > 0);

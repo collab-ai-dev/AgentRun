@@ -268,7 +268,10 @@ async fn without_a_plane_or_an_origin_a_backing_open_is_refused_and_nothing_is_s
     assert!(!composed.serves_devices);
     let parts = &composed.parts;
     assert!(parts.provider.is_none() && parts.members.is_none());
-    assert!(parts.service.origin.is_none() && parts.service.publications.is_none());
+    assert!(parts.service.origin.is_none());
+    // The publisher stands all the same: what a handoff encodes for the node's peers needs no
+    // origin.
+    assert!(parts.service.publications.is_some());
     let spec = memory_spec(&settings.unit.system_dir, 1, "inc-1");
     let refused = parts
         .service

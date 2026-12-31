@@ -46,6 +46,7 @@ struct State {
     background: u32,
     buffered: u64,
     consumers: HashMap<String, u32>,
+    leaving: bool,
     draining: bool,
 }
 
@@ -97,7 +98,7 @@ impl ProviderAdmission {
     }
 
     /// The room to serve now: the reads it admits, the buffer bytes they may take, and whether
-    /// it drains.
+    /// no reader is to be sent here: it leaves or drains.
     pub fn room(&self) -> (u32, u64, bool) {
         let state = self.state.lock();
         (
@@ -105,8 +106,14 @@ impl ProviderAdmission {
             self.limits
                 .max_buffered_bytes
                 .saturating_sub(state.buffered),
-            state.draining,
+            state.leaving || state.draining,
         )
+    }
+
+    /// Starts or stops leaving: a leaving provider says in its statements that it drains, so no
+    /// hint names it, and serves whoever is sent to it by name: the target of a move of its own.
+    pub fn set_leaving(&self, leaving: bool) {
+        self.state.lock().leaving = leaving;
     }
 
     /// Starts or stops draining: a draining provider admits nothing and grants 0.

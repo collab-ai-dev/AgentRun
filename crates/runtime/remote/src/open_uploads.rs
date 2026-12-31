@@ -55,6 +55,7 @@ impl OpenUploads {
             copy,
             size,
             resume,
+            minted: false,
         };
         let part_bytes = part_size(origin.upload_settings().part_bytes, size);
         if size <= part_bytes {

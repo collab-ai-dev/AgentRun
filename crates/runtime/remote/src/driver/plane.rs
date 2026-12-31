@@ -51,8 +51,8 @@ pub trait PlaneDevice: Send + Sync + fmt::Debug {
     }
 
     /// Gives the device the read-ahead of `sectors` 512-byte sectors on an open it keeps until
-    /// it stops, set again at each of `again` on a task of `runtime`; answers whether it was
-    /// set. A plane that serves no block device sets none.
+    /// it stops, set again at each of `again` on a task of `runtime`; answers whether the device
+    /// keeps such an open. A plane that serves no block device keeps none.
     fn give_read_ahead(
         &self,
         sectors: u64,
