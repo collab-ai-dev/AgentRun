@@ -105,6 +105,7 @@ impl Class {
                     NodeKind::Hardware => internal::Virt::Hardware,
                     NodeKind::Pvm => internal::Virt::Pvm,
                 }),
+                guest_link: None,
             },
             cpu_template: self.cpu_template.clone(),
         }

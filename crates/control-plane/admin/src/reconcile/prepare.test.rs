@@ -17,6 +17,7 @@ fn sealed() -> SealedArtifactDescriptor {
             family: "fc".to_owned(),
             revision: 1,
             virt: None,
+            guest_link: None,
         },
         ..SealedArtifactDescriptor::default()
     }

@@ -75,6 +75,7 @@ pub fn networked_spec(dir: &str) -> Result<VmSpec> {
     spec.nics = vec![Nic {
         mac: MacAddress::new([0x02, 0, 0, 0, 0, 1])?,
         queue_pairs: 1,
+        link: None,
     }];
     Ok(spec)
 }

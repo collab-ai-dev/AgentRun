@@ -15,9 +15,14 @@ fn a_capability_has_one_name() {
         (NodeCapability::DiskCapture, "capture.disk"),
         (NodeCapability::DiskVersions, "disk.versions"),
         (NodeCapability::ToolkitBuild, "build.toolkit"),
+        (NodeCapability::GuestLink("0a1b"), "guest-link.0a1b"),
     ];
     for (capability, name) in names {
         assert_eq!(capability.to_string(), name);
+        assert_eq!(
+            NodeCapability::is_guest_link(name),
+            matches!(capability, NodeCapability::GuestLink(_))
+        );
     }
 }
 

@@ -106,9 +106,9 @@ pub use entry::{
     PinnedTools, PoolPin, PublishTools, RegisteredRoot, RegisteredTemplate, ResumeRequest,
     SnapshotView, StartupBuildSettings, StartupCheckpoint, TemplateOrder, ToolkitImageRef,
     ToolkitMode, ToolkitMount, ToolkitStart, UsageView, boots_kernel_of, check_environment,
-    check_firmware, daemon_of, kernel_switcher, node_runtime, node_tenant, read_reference,
-    read_registered, read_tools_drive, restore_format_of, resume_size, sentry_boot_line, sentry_of,
-    toolkits,
+    check_firmware, checkpoint_format_of, daemon_of, kernel_switcher, node_runtime, node_tenant,
+    read_reference, read_registered, read_tools_drive, restore_format_of, resume_size,
+    sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, StartupPrime, build_lifecycle, build_work};
 pub use entry::{CUSTODY_PAGE, CustodyPhase, CustodyReport, STALE_IMPORT, Settlement, UNADOPTED};

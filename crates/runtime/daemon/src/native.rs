@@ -352,10 +352,23 @@ impl NativeSettings {
         let ipv4 = self.plan.ipv4.as_ref().map(|link| family(link, 30));
         let ipv6 = self.plan.ipv6.as_ref().map(|link| family(link, 126));
         let dns = ipv4.or(ipv6).map(|family| family.gateway);
+        let kept = |family: agentrun_vmm_driver::GuestFamily| agentrun_vmm_ir::NicAddress {
+            address: family.address,
+            prefix: family.prefix,
+            gateway: family.gateway,
+        };
+        let link = agentrun_vmm_ir::NicLink {
+            mtu: self.plan.mtu,
+            gateway_mac: agentrun_vmm_ir::MacAddress::new(GATEWAY_MAC)
+                .map_err(|error| invalid("network.native", error))?,
+            ipv4: ipv4.map(kept),
+            ipv6: ipv6.map(kept),
+        };
         Ok(NativeGuest {
             nic: agentrun_vmm_ir::Nic {
                 mac,
                 queue_pairs: 1,
+                link: Some(link),
             },
             network: agentrun_vmm_driver::GuestNetwork {
                 mtu: self.plan.mtu,

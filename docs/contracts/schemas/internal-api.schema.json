@@ -13971,6 +13971,11 @@
     },
     "virt": {
      "$ref": "#/$defs/Virt"
+    },
+    "guest_link": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{16}$",
+     "description": "The name of the network link the node gives its guests, or that a saved guest holds in its memory. A saved guest that holds one is restored only on a node of the same one."
     }
    }
   },

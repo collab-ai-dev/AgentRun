@@ -187,6 +187,9 @@ family. A key projects to a family that must match and a revision the reader mus
 and the driver use the same projection. The layout tag a Firecracker node advertises includes its I/O
 engine, because Firecracker restores each drive under the engine its state saved.
 
+A saved guest also holds its network link. The restore format carries its name beside the key (`guest_link`), and no node class
+has one ([node/network/topology.md](../node/network/topology.md#the-guest-link-of-a-snapshot)).
+
 A **node class** is a restore format key and a CPU template: a startup checkpoint is built per node
 class ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)). Its wire form is
 `{restore_format: {family, revision, virt?}, cpu_template}`. `family` is the layout tag, the KVM ABI class and the state family

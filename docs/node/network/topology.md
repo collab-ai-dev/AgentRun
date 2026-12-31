@@ -22,7 +22,7 @@ or a route there, and the host's udev hears no uevent of a TAP in the hub.
 | Steer device | `steer0`, a dummy device with no ARP. The hub routes every packet for a guest to it; its `netdev` egress chain writes the gateway and guest MACs and forwards the frame to the TAP of the packet's generation mark (map `steer`) |
 | Guest link | Fixed per node and snapshot ABI: an IPv4 /30 and an IPv6 /126; the guest has the first usable address, the gateway the second. **Every guest of the node has the same addresses** |
 | Gateway MAC | `02:53:42:00:00:01`; every TAP presents it, so a restored guest's neighbour cache stays valid; the guest holds its gateway under it as a permanent neighbour |
-| Guest MAC | `02:53:42:00:00:02`, given to the NIC on a cold boot and recorded in a snapshot's specification; a restore whose snapshot recorded another is refused as a different shape |
+| Guest MAC | `02:53:42:00:00:02`, given to the NIC on a cold boot and recorded with the guest link in a snapshot's description ([below](#the-guest-link-of-a-snapshot)) |
 | TAP | `at<tag><10 hex>` in the hub, made with the virtio header, its MTU, the gateway MAC and its up state in one request, no queueing discipline of the kernel's, and **no address** (an address is an `rtnl` change that costs more with each link of the hub). Of a hub with IPv6 it loses the route of every multicast address that the kernel gives it as it comes up: the kernel inserts each beside those of all other TAPs, so each build would cost more with every TAP that keeps its own, and only a router's solicitation and its answer go by one. A node whose guests solicit a router (Android's, without IPv4) keeps it |
 | Listener addresses | The hub's loopback holds `192.0.0.8` and `100::1` (a discard-only prefix). Every generation's listeners are on them, on the port of its zone; no packet with either address leaves the hub, so every node uses the same two; a transit pool or guest link that holds either is refused |
 | Guest protocols | After defragmentation, TCP, UDP and ICMP for IPv4 and TCP, UDP and ICMPv6 for IPv6; every other transport is dropped |
@@ -30,6 +30,25 @@ or a route there, and the host's udev hears no uevent of a TAP in the hub.
 | Neighbours | The hub resolves no guest: the steer device keeps one entry per guest address, shared by every slot, and the uplink's two entries are permanent. A slot counts no entry against the host's neighbour limits |
 | Guest configuration | `agentrun_net_v1_*` kernel arguments on a fresh boot only, applied by the guest agent's network init ([contracts/guest-wire.md](../../contracts/guest-wire.md#boot-arguments)) |
 | Settings | Written before anything in the hub is addressed or up; every link takes them from `default`. IPv4: forwarding, `arp_ignore` 2, `arp_accept` 0, no redirects or source routes, `rp_filter` 0 (the slot chain checks the source instead), the kernel's ICMP limits off and `fwmark_reflect` on (the hub limits each generation itself). IPv4 also `send_redirects=0` and `icmp_ratemask=0`; IPv6 `accept_ra`, `accept_redirects`, `accept_source_route` and `accept_dad` 0, `router_solicitations` 0, `addr_gen_mode=1` (no link-local address on any link of the hub: without it each TAP would take an automatic address and run duplicate address detection, an `rtnl` change per TAP) and `icmp.ratemask=0`. A hub whose profile carries no IPv6 has `disable_ipv6` on `all` and `default` before any link is made |
+
+### The guest link of a snapshot
+
+A guest configures its NIC once, at its boot: its addresses, its MTU and its gateway, as a permanent neighbour, then stay in its
+memory. On a node of another link it would run with no network, and nothing would say why. So the link is part of what a
+snapshot is restored by:
+
+- The VM's description names it with the NIC: the guest's MAC, the MTU, the gateway's MAC, and for each family the address, its
+  prefix and the gateway. A guest that its node tells the link at every start (Windows, macOS) keeps none, and only its MAC is
+  compared. The resolver is not compared: the hub answers a guest's port 53 whatever address it asks.
+- A restore compares it with the node's before it takes a slot or a VMM process, and refuses a difference (`unsupported`) with the
+  part named. A resume from the disks alone boots a new guest, which takes the node's link.
+- Its **name** is 16 hex digits of a SHA-256 over those parts. A node states the capability `guest-link.<name>`, and a snapshot's
+  restore format carries the name (`guest_link`), so placement chooses no node that would refuse. Where no live node gives the
+  link, the start is refused at once (`snapshot_not_restorable`).
+
+A cell whose nodes have two MTUs or two guest subnets is therefore two groups for its snapshots, and a change of either strands
+the snapshots taken before it: they resume again on a node with the old value. A move of a running sandbox asks for a node of its
+own node's link, whether or not it has a NIC.
 
 ## Slots
 

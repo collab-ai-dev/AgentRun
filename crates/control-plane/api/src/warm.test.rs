@@ -896,6 +896,7 @@ mod restore {
                     family: "fc".to_owned(),
                     revision: 1,
                     virt: None,
+                    guest_link: None,
                 });
                 node
             })
@@ -1000,6 +1001,7 @@ mod restore {
                 family: "fc".to_owned(),
                 revision: 1,
                 virt: None,
+                guest_link: None,
             },
             cpu_template: cpu_template.to_owned(),
         }

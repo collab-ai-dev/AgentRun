@@ -1932,7 +1932,7 @@ impl<B: Backend> ControlProcess<B> {
         api_settings.resolver = Some(Arc::new(PublishedResolver::new(published).with_node(
             &api_settings.agent_wires,
             &api_settings.cpu_template,
-            agentrun_node::restore_format_of(&engine.driver().restore_format_key()),
+            engine.restore_format(),
         )));
         tracing::info!(agent_wires = %api_settings.agent_wires.join(","), "the guest agent wires the node speaks");
         let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)

@@ -560,6 +560,7 @@ pub(crate) fn node(
         fact_address: None,
         peer: None,
         restore_format: format.map(|(f, r)| (f.to_owned(), r)),
+        guest_link: None,
         cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
         kind: None,
         memory_bytes: memory_mib * MIB,
@@ -575,6 +576,7 @@ pub(crate) fn class(family: &str, revision: u64, template: &str) -> internal::No
             family: family.to_owned(),
             revision,
             virt: None,
+            guest_link: None,
         },
         cpu_template: template.to_owned(),
     }

@@ -1055,8 +1055,11 @@ impl<D: Driver + 'static> Engine<D> {
         spec.priority = request.class;
         // A start that binds a network on a node with a native one boots with its NIC; warm
         // stock built under its network with egress withheld takes it too.
-        spec.nics =
-            crate::entry::admit::guest_nics(core.network.as_ref(), options.network.as_ref());
+        spec.nics = crate::entry::admit::guest_nics(
+            core.network.as_ref(),
+            options.network.as_ref(),
+            crate::service_guest::is_service(&spec),
+        );
         let preflight = VmDescription::new(spec.clone())
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         check_description(&preflight, core.driver.capabilities(), &HostProofs::ALL).map_err(

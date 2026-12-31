@@ -719,7 +719,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
             error,
         ))
     })?;
-    let laid = core
+    let mut laid = core
         .assembly
         .lay_out_cold_boot(sandbox, generation, boot.directory, &saved, process.id())
         .map_err(|error| {
@@ -735,6 +735,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
         }
         RestoreFailure::NotStarted(error)
     };
+    crate::entry::admit::renew_nic(core.network.as_ref(), &mut laid);
     let description = VmDescription::new(laid)
         .map_err(|error| unwind(EngineError::invalid(error.to_string())))?;
     let claim = core

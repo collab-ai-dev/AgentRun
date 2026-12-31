@@ -149,6 +149,10 @@ pub(crate) fn checkpoint_record(
         agent_wire: record.agent_wire,
         cpu_template: record.cpu_template.clone(),
         restore_format: captured.format.clone(),
+        guest_link: crate::restore::saved_link(
+            &captured.directory,
+            captured.capture.description.spec(),
+        ),
         memory_base: record.memory_base,
         tenancy: record.tenancy.0,
         generation: record.execution_generation.0,

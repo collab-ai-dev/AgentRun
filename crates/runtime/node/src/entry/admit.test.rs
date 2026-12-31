@@ -10,7 +10,7 @@ use crate::subsystems::TemplateHooks;
 use crate::testing::{
     FakeFault, FakeNode, live_mount, live_mounts, mounted, mutation, networked, sandbox,
 };
-use crate::{PauseRequest, TakeRequest};
+use crate::{EngineError, PauseRequest, TakeRequest};
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
@@ -537,6 +537,7 @@ fn a_start_with_a_nic_claims_a_pooled_process_and_its_slot_before_it_lends() {
     spec.nics = vec![Nic {
         mac: MacAddress::new([0x02, 0, 0, 0, 0, 7]).unwrap(),
         queue_pairs: 1,
+        link: None,
     }];
     // The run takes the process's slot: the start holds the process.
     let claimed = super::claim_pooled(core, &operation, id, 3, &spec).unwrap();
@@ -853,4 +854,48 @@ fn a_kill_cut_short_after_its_cut_closes_the_admission_at_the_restart() {
     );
     node.engine().kill(id, mutation()).unwrap();
     assert_eq!(stored(&node), None);
+}
+
+#[test]
+fn a_restore_of_another_guest_link_is_refused_with_the_part_named() {
+    use agentrun_vmm_ir::{MacAddress, Nic, NicAddress, NicLink};
+    let link = NicLink {
+        mtu: 1500,
+        gateway_mac: MacAddress::new([2, 0, 0, 0, 0, 1]).unwrap(),
+        ipv4: Some(NicAddress {
+            address: "169.254.0.21".parse().unwrap(),
+            prefix: 30,
+            gateway: "169.254.0.22".parse().unwrap(),
+        }),
+        ipv6: None,
+    };
+    let nic = |link| Nic {
+        mac: MacAddress::new([2, 0, 0, 0, 0, 2]).unwrap(),
+        queue_pairs: 1,
+        link,
+    };
+    let node = FakeNode::new();
+    let mut spec = agentrun_vmm_ir::test_support::linux_spec("/tmp/link").unwrap();
+    // A node with no native network, and a guest with no NIC, compare nothing.
+    let plane: &dyn crate::subsystems::NetworkPlane = &*node.network;
+    super::check_link(plane, &spec).unwrap();
+    *node.network.guest.lock() = Some(nic(Some(link)));
+    super::check_link(plane, &spec).unwrap();
+    assert_eq!(super::guest_nics(plane, None, false), []);
+
+    spec.nics = vec![nic(Some(link))];
+    super::check_link(plane, &spec).unwrap();
+    // A guest that is told its link at every start fits a node of any.
+    spec.nics = vec![nic(None)];
+    super::check_link(plane, &spec).unwrap();
+    spec.nics = vec![nic(Some(NicLink { mtu: 1450, ..link }))];
+    let refused = super::check_link(plane, &spec).unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::Unsupported { what, .. } if what.contains("the MTU")),
+        "{refused:?}"
+    );
+    // Its saved disks boot with the node's own.
+    super::renew_nic(plane, &mut spec);
+    assert_eq!(spec.nics, [nic(Some(link))]);
+    assert_eq!(node.engine().guest_link(), nic(Some(link)).link_key());
 }

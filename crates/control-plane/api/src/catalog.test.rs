@@ -245,6 +245,7 @@ fn snapshot(ready: bool) -> Value {
             family: "fc".to_owned(),
             revision: 1,
             virt: None,
+            guest_link: None,
         });
         record.agent_wire = Some("1.0".to_owned());
         record.boot_fingerprint = Some(format!("sha256:{}", "b".repeat(64)));

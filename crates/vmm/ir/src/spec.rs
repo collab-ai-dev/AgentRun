@@ -18,6 +18,7 @@ use snafu::ResultExt;
 
 use crate::error::{DomainSnafu, FormatSnafu, Result, VmmIrError, invalid, unsupported};
 use crate::layout::DeviceLayout;
+use crate::nic::NicLink;
 use crate::path::HostPath;
 
 /// The most images an overlay stack attaches: the mounted image and its layers.
@@ -251,6 +252,10 @@ pub struct FsAttachment {
 pub struct Nic {
     pub mac: MacAddress,
     pub queue_pairs: u16,
+    /// What the guest configured the NIC with at its boot, which stays in its memory. None for a
+    /// guest that its node tells the link at every start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<NicLink>,
 }
 
 /// A unicast MAC address, written as six pairs of lower-case hex digits joined by `:`.

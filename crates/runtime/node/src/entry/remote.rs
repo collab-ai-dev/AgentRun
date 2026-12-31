@@ -808,6 +808,7 @@ impl<D: Driver + 'static> Engine<D> {
             agent_wire: remote.agent_wire,
             cpu_template: remote.cpu_template.clone(),
             restore_format,
+            guest_link: crate::restore::saved_link(&directory, described.spec()),
             memory_base: remote.memory_base,
             tenancy: 0,
             generation: 0,

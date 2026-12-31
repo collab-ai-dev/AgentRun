@@ -1070,4 +1070,14 @@ fn a_vm_of_the_native_network_takes_the_guest_mac_and_the_fixed_guest_link() {
     if let Some(v6) = guest.network.ipv6 {
         assert_eq!(v6.prefix, 126);
     }
+    // What the boot line tells the guest is what its NIC is saved with.
+    let link = guest.nic.link.unwrap();
+    assert_eq!(link.mtu, guest.network.mtu);
+    assert_eq!(link.gateway_mac.octets(), guest.network.gateway_mac);
+    let kept = link.ipv4.unwrap();
+    assert_eq!(
+        (kept.address, kept.prefix, kept.gateway),
+        (v4.address, v4.prefix, v4.gateway)
+    );
+    assert_eq!(link.ipv6.is_some(), guest.network.ipv6.is_some());
 }

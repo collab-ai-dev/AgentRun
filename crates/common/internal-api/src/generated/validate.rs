@@ -6250,9 +6250,9 @@ static RE_20: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})$").ok()
 });
 static RE_21: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[1-9][0-9]{0,19}$").ok());
-static RE_22: LazyLock<Option<Regex>> =
+static RE_22: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{16}$").ok());
+static RE_23: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$").ok());
-static RE_23: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{16}$").ok());
 static RE_24: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]+$").ok());
 static RE_25: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,127}$").ok());
@@ -22047,6 +22047,14 @@ fn check_restore_format(v: &Value, at: &At<'_>) -> R {
             "virt" => {
                 check_virt(x1306, at1307)?;
             }
+            "guest_link" => {
+                refuse(!(x1306.is_string()), at1307, "not string")?;
+                refuse(
+                    !fits(&RE_22, x1306),
+                    at1307,
+                    "does not match ^[0-9a-f]{16}$",
+                )?;
+            }
             _ => {
                 return at1307.fail("unknown field");
             }
@@ -22686,7 +22694,7 @@ fn check_sandbox_host_usage(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_id(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_string()), at, "not string")?;
     refuse(
-        !fits(&RE_22, v),
+        !fits(&RE_23, v),
         at,
         "does not match ^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$",
     )?;
@@ -23486,7 +23494,7 @@ fn check_sealed_toolkit_source(v: &Value, at: &At<'_>) -> R {
             "key_id" => {
                 refuse(!(x1438.is_string()), at1439, "not string")?;
                 refuse(
-                    !fits(&RE_23, x1438),
+                    !fits(&RE_22, x1438),
                     at1439,
                     "does not match ^[0-9a-f]{16}$",
                 )?;

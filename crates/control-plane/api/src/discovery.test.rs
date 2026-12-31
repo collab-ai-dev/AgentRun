@@ -32,6 +32,7 @@ fn entry_of(n: u16, incarnation: u8) -> Arc<NodeEntry> {
             direct_addresses: vec![format!("10.0.0.{n}:7000")],
         }),
         restore_format: None,
+        guest_link: None,
         cpu_templates: Vec::new(),
         kind: None,
         memory_bytes: 0,

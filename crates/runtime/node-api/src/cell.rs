@@ -135,7 +135,7 @@ pub(crate) fn sealed_descriptor<D: Driver + 'static>(
             &agent_wire,
         )?,
         cpu_template: checkpoint.cpu_template.clone(),
-        restore_format: agentrun_node::restore_format_of(&checkpoint.restore_format),
+        restore_format: agentrun_node::checkpoint_format_of(&checkpoint),
         agent_wire,
         memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
@@ -198,7 +198,7 @@ fn archive_artifact<D: Driver + 'static>(
         cpu_template: checkpoint.cpu_template.clone(),
         // The format of the capture, so a restore of the archive is placed on a node that reads
         // it: this node may write another one since.
-        restore_format: agentrun_node::restore_format_of(&checkpoint.restore_format),
+        restore_format: agentrun_node::checkpoint_format_of(&checkpoint),
         agent_wire,
         memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),

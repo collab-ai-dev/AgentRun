@@ -3603,6 +3603,8 @@ pub struct FakeNetwork {
     pub lost_slots: std::sync::atomic::AtomicBool,
     /// The starts told of: begun and ended.
     pub starts: Mutex<(u64, u64)>,
+    /// The NIC the node gives its guests; none for a node with no native network.
+    pub guest: Mutex<Option<agentrun_vmm_ir::Nic>>,
 }
 
 impl FakeNetwork {
@@ -3638,6 +3640,18 @@ pub fn fake_slot(generation: u64) -> crate::subsystems::HeldSlot {
 }
 
 impl crate::subsystems::NetworkPlane for FakeNetwork {
+    fn native_guest(&self) -> Option<crate::subsystems::NativeGuest> {
+        let nic = self.guest.lock().clone()?;
+        let network = agentrun_vmm_driver::GuestNetwork {
+            mtu: nic.link.map_or(1500, |link| link.mtu),
+            gateway_mac: [2, 0, 0, 0, 0, 1],
+            ipv4: None,
+            ipv6: None,
+            dns: None,
+        };
+        Some(crate::subsystems::NativeGuest { nic, network })
+    }
+
     fn held_slot(
         &self,
         _sandbox: SandboxId,

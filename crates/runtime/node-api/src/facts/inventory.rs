@@ -70,6 +70,9 @@ pub(crate) fn capabilities<D: Driver + 'static>(
     if let Some(base) = &engine.settings().guest_base {
         capabilities.push(base.runtime_of_roots().capability());
     }
+    if let Some(link) = engine.guest_link() {
+        capabilities.push(NodeCapability::GuestLink(&link).to_string());
+    }
     if let Some(virt) = engine.driver().restore_format_key().projected().virt() {
         capabilities.push(format!("virt.{}", virt.as_str()));
     }
@@ -107,12 +110,18 @@ pub(crate) fn cpu_templates<D: Driver + 'static>(
 /// The restore format the node writes and reads now, as its family and revision. A checkpoint it
 /// wrote earlier has its own, which its record keeps.
 pub(crate) fn restore_format<D: Driver + 'static>(engine: &Engine<D>) -> internal::RestoreFormat {
-    agentrun_node::restore_format_of(&engine.driver().restore_format_key())
+    engine.restore_format()
 }
 
 /// Whether a node whose format is `own` reads what was saved as `saved`.
 pub(crate) fn reads_format(own: &internal::RestoreFormat, saved: &internal::RestoreFormat) -> bool {
-    own.family == saved.family && own.revision >= saved.revision
+    own.family == saved.family && own.revision >= saved.revision && gives_link(own, saved)
+}
+
+/// Whether a node of the format `own` gives its guests the link that what was saved as `saved`
+/// holds, where it holds one.
+fn gives_link(own: &internal::RestoreFormat, saved: &internal::RestoreFormat) -> bool {
+    saved.guest_link.is_none() || saved.guest_link == own.guest_link
 }
 
 /// Refuses what was saved as `saved` on a node whose format is `own` and does not read it.
@@ -122,6 +131,12 @@ pub(crate) fn check_format(
 ) -> crate::error::Result<()> {
     if reads_format(own, saved) {
         return Ok(());
+    }
+    if !gives_link(own, saved) {
+        return Err(NodeApiError::refused(
+            agentrun_error::InternalCode::Infeasible,
+            "the saved guest holds another network link than this node gives its guests",
+        ));
     }
     Err(NodeApiError::refused(
         agentrun_error::InternalCode::Infeasible,

@@ -939,6 +939,19 @@ impl<D: Driver + 'static> Engine<D> {
         &self.core.driver
     }
 
+    /// The name of the link the node gives its guests; none on a node with no native network.
+    pub fn guest_link(&self) -> Option<String> {
+        self.core.network.native_guest()?.nic.link_key()
+    }
+
+    /// The restore format the node writes and reads now, with the link its guests hold.
+    pub fn restore_format(&self) -> agentrun_internal_api::models::RestoreFormat {
+        agentrun_internal_api::models::RestoreFormat {
+            guest_link: self.guest_link(),
+            ..crate::entry::restore_format_of(&self.core.driver.restore_format_key())
+        }
+    }
+
     /// The CPU templates the node runs under: the one a create pins and every one it qualified.
     pub fn cpu_templates(&self) -> &CpuTemplateSet {
         &self.core.cpu_templates

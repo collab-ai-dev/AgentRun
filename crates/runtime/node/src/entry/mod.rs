@@ -153,8 +153,8 @@ pub use register::{
     read_tools_drive, sentry_boot_line, sentry_of,
 };
 pub use registered::{
-    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, boots_kernel_of, daemon_of,
-    read_reference, read_registered, restore_format_of,
+    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, boots_kernel_of,
+    checkpoint_format_of, daemon_of, read_reference, read_registered, restore_format_of,
 };
 pub use relief::{FreeDisk, ReliefReport};
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};

@@ -673,14 +673,54 @@ pub(crate) fn await_served<D: Driver + 'static>(
 }
 
 /// The NICs of a VM a start boots: the plane's guest NIC where the start binds a network and
-/// the node runs a native one, else none. A restore keeps the NICs its checkpoint names.
+/// the node runs a native one, else none. A restore keeps the NICs its checkpoint names. A guest
+/// that is `told` its link at every start keeps none of it.
 pub(crate) fn guest_nics(
     plane: &dyn crate::subsystems::NetworkPlane,
     binding: Option<&NetworkBinding>,
+    told: bool,
 ) -> Vec<agentrun_vmm_ir::Nic> {
     match (binding, plane.native_guest()) {
-        (Some(_), Some(guest)) => vec![guest.nic],
+        (Some(_), Some(guest)) => vec![own_nic(guest.nic, told)],
         _ => Vec::new(),
+    }
+}
+
+/// The NIC this node gives, as a guest that is `told` its link at every start keeps it, or one
+/// that is not.
+fn own_nic(mut nic: agentrun_vmm_ir::Nic, told: bool) -> agentrun_vmm_ir::Nic {
+    nic.link = nic.link.filter(|_| !told);
+    nic
+}
+
+/// Gives the VM of saved disks the NIC of this node: it boots anew, and takes the link its boot
+/// line names.
+pub(crate) fn renew_nic(
+    plane: &dyn crate::subsystems::NetworkPlane,
+    spec: &mut agentrun_vmm_ir::VmSpec,
+) {
+    let told = crate::service_guest::is_service(spec);
+    if let (Some(nic), Some(guest)) = (spec.nics.first_mut(), plane.native_guest()) {
+        *nic = own_nic(guest.nic, told);
+    }
+}
+
+/// Refuses a restore of a guest that holds another link than this node gives its guests.
+pub(crate) fn check_link(
+    plane: &dyn crate::subsystems::NetworkPlane,
+    spec: &agentrun_vmm_ir::VmSpec,
+) -> Result<()> {
+    let (Some(nic), Some(guest)) = (spec.nics.first(), plane.native_guest()) else {
+        return Ok(());
+    };
+    match nic.first_difference(&guest.nic) {
+        None => Ok(()),
+        Some(part) => Err(EngineError::Unsupported {
+            what: format!(
+                "the checkpoint's guest holds another link than this node gives: {part} differs"
+            ),
+            location: snafu::location!(),
+        }),
     }
 }
 

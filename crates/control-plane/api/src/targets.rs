@@ -77,6 +77,8 @@ pub struct Memory {
     pub image: Option<ArtifactId>,
     /// The checkpoint its memory is based on.
     pub base: Option<ArtifactId>,
+    /// The name of the network link its guest holds, where it holds one.
+    pub guest_link: Option<String>,
 }
 
 impl Memory {
@@ -90,6 +92,7 @@ impl Memory {
             restore_format: format.map(|(family, revision)| RestoreFormat { family, revision }),
             kind: node.kind,
             base: base.and_then(|base| ArtifactId::parse(base).ok()),
+            guest_link: node.guest_link.clone(),
             ..Memory::default()
         }
     }
@@ -99,11 +102,18 @@ impl Memory {
     pub(crate) fn asks(self, virt: VirtRequirement) -> PlacementConstraints {
         PlacementConstraints {
             virt,
+            required_capabilities: self.link_capability().into_iter().collect(),
             cpu_template: Some(self.cpu_template).filter(|template| !template.is_empty()),
             restore_format: self.restore_format,
             agent_wire_major: self.agent_wire_major,
             ..PlacementConstraints::default()
         }
+    }
+
+    /// The capability of the nodes that give the link its guest holds.
+    fn link_capability(&self) -> Option<String> {
+        let link = self.guest_link.as_deref()?;
+        Some(NodeCapability::GuestLink(link).to_string())
     }
 
     /// The memory saved as `format`, of a guest under `cpu_template`.
@@ -115,6 +125,7 @@ impl Memory {
                 revision: format.revision,
             }),
             kind: kind_of(format.virt),
+            guest_link: format.guest_link.clone(),
             ..Memory::default()
         }
     }
@@ -142,6 +153,7 @@ impl Memory {
                 revision: format.revision,
             }),
             kind: format.and_then(|format| kind_of(format.virt)),
+            guest_link: format.and_then(|format| format.guest_link.clone()),
             agent_wire_major: record.agent_wire.as_deref().and_then(wire_major),
             image: ArtifactId::parse(&record.artifact_id).ok(),
             base: record
@@ -251,6 +263,7 @@ impl Needs {
                 .chain(self.guest)
                 .chain(self.network)
                 .chain((self.versions).then(|| NodeCapability::DiskVersions.to_string()))
+                .chain(memory.link_capability())
                 .collect(),
             pinned_node: self.node,
             cpu_template: Some(memory.cpu_template).filter(|template| !template.is_empty()),
@@ -554,6 +567,10 @@ pub(crate) fn check_nodes(
         ..PlacementConstraints::default()
     };
     let restores = PlacementConstraints {
+        required_capabilities: (constraints.required_capabilities.iter())
+            .filter(|name| NodeCapability::is_guest_link(name))
+            .cloned()
+            .collect(),
         cpu_template: constraints.cpu_template.clone(),
         restore_format: constraints.restore_format.clone(),
         // A boot's agent is refused by the nodes that do not speak its wire, with the wire named.

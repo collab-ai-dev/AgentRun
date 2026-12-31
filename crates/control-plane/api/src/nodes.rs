@@ -81,6 +81,8 @@ pub struct NodeEntry {
     pub peer: Option<StatedPeer>,
     /// The restore format it reads, where it stated one: its family and revision.
     pub restore_format: Option<(String, u64)>,
+    /// The name of the network link it gives its guests, where it gives one.
+    pub guest_link: Option<String>,
     /// The kind of virtualization its restore format names, where it names one.
     pub kind: Option<NodeKind>,
     /// The CPU templates it presents: its current one first, then the others it qualifies for.
@@ -122,6 +124,7 @@ impl NodeEntry {
                 .restore_format
                 .as_ref()
                 .map(|f| (f.family.clone(), f.revision)),
+            guest_link: (record.restore_format.as_ref()).and_then(|f| f.guest_link.clone()),
             kind: record
                 .restore_format
                 .as_ref()

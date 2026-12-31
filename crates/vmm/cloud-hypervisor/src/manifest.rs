@@ -15,8 +15,8 @@ use agentrun_error::Disposition;
 use agentrun_identity::ObjectDigest;
 use agentrun_vmm_driver::{DriverError, MemoryForm, Result};
 use agentrun_vmm_ir::{
-    BlockSize, DiskAtime, GuestRuntime, OverlayTransport, RestoreFormatKey, Root, RootBacking,
-    RootLayout, VmDescription,
+    BlockSize, DiskAtime, GuestRuntime, NicLink, OverlayTransport, RestoreFormatKey, Root,
+    RootBacking, RootLayout, VmDescription,
 };
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +85,9 @@ pub struct DiskShape {
 pub struct NicShape {
     pub mac: String,
     pub queue_pairs: u16,
+    /// What the guest configured it with, where it keeps that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<NicLink>,
 }
 
 /// A filesystem device, without its socket.
@@ -207,6 +210,7 @@ impl CompatibilityShape {
                 .map(|nic| NicShape {
                     mac: nic.mac.to_string(),
                     queue_pairs: nic.queue_pairs,
+                    link: nic.link,
                 })
                 .collect(),
             filesystems: spec

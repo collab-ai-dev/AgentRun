@@ -169,6 +169,15 @@ pub fn restore_format_of(key: &agentrun_vmm_ir::RestoreFormatKey) -> internal::R
         family: projected.family().to_owned(),
         revision: projected.revision(),
         virt: virt_of(key),
+        guest_link: None,
+    }
+}
+
+/// The restore format of `checkpoint`, with the guest link its memory holds.
+pub fn checkpoint_format_of(checkpoint: &crate::CheckpointRecord) -> internal::RestoreFormat {
+    internal::RestoreFormat {
+        guest_link: checkpoint.guest_link.clone(),
+        ..restore_format_of(&checkpoint.restore_format)
     }
 }
 

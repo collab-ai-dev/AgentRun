@@ -193,6 +193,10 @@ pub struct CheckpointRecord {
     pub cpu_template: String,
     /// The format of the VM's state, as its capture wrote it: a node may write another one since.
     pub restore_format: agentrun_vmm_ir::RestoreFormatKey,
+    /// The name of the link the guest configured and holds in its memory: a node of another one
+    /// does not restore it. None where its memory holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_link: Option<String>,
     /// The startup checkpoint whose memory lies under this one's; a startup checkpoint is its
     /// own. None where the guest booted, and for a checkpoint of the disks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]

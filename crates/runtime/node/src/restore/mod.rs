@@ -110,6 +110,16 @@ pub(crate) fn describe_with_format<D: Driver + 'static>(
     }
 }
 
+/// The name of the guest link that the memory of a checkpoint in `directory`, of the VM `spec`,
+/// holds. A checkpoint of the disks alone holds none, and its guest takes that of the node it
+/// boots on.
+pub(crate) fn saved_link(directory: &Path, spec: &agentrun_vmm_ir::VmSpec) -> Option<String> {
+    let key = spec.nics.first()?.link_key()?;
+    crate::entry::disk_pause::DiskCheckpoint::read(directory)
+        .is_none()
+        .then_some(key)
+}
+
 /// A fresh restore seed: a new machine ID, which also names the restore, and the wall clock.
 fn seed<D: Driver + 'static>(core: &Core<D>) -> Result<RestoreSeed, EngineError> {
     let bytes: [u8; 16] = random_bytes().map_err(|error| {
@@ -146,6 +156,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             location: snafu::location!(),
         })
     })?;
+    crate::entry::admit::check_link(core.network.as_ref(), saved.spec()).map_err(not_started)?;
     let settings = GuestSettings::of_start(
         RunStart::Restore,
         saved.spec(),

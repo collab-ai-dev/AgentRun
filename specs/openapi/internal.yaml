@@ -7216,7 +7216,7 @@ components:
         capabilities:
           type: array
           uniqueItems: true
-          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `guest-link.<name>` for the network link that it gives its guests, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -7264,7 +7264,7 @@ components:
         capabilities:
           type: array
           uniqueItems: true
-          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `guest-link.<name>` for the network link that it gives its guests, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -8608,6 +8608,10 @@ components:
         family: {type: string, minLength: 1, maxLength: 512}
         revision: {type: integer, format: int64, minimum: 0}
         virt: {$ref: "#/components/schemas/Virt"}
+        guest_link:
+          type: string
+          pattern: "^[0-9a-f]{16}$"
+          description: "The name of the network link the node gives its guests, or that a saved guest holds in its memory. A saved guest that holds one is restored only on a node of the same one."
     ResumeAnchorCommand:
       type: object
       additionalProperties: false
