@@ -2701,6 +2701,8 @@ fn on_two_data_directories_a_full_tied_shard_refuses_root_full_with_nothing_laid
 #[test]
 fn a_guest_with_a_live_filesystem_restores_its_image_by_a_copy_with_no_layer() {
     const PAGES: u64 = 16;
+    // The first one has room: a directory that cannot be measured has none.
+    node.disk.set_at(&node.settings.data_dir, 100_000);
     let fixture = layered_fixture();
     let sandbox = sandbox();
     let spec = fixture.boot(sandbox, 1);
