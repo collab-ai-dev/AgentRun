@@ -78,6 +78,45 @@ fn a_failure_cools_down_doubling_to_thirty_seconds() {
     let read = record.start(1, at).unwrap();
     record.finish(read, ProviderOutcome::Failed, at);
     assert!(record.available(false, at + Duration::from_secs(1)));
+    // What fails together is one failure.
+    let at = at + Duration::from_secs(1);
+    let burst: Vec<_> = (0..8).map(|_| record.start(1, at).unwrap()).collect();
+    for read in burst {
+        record.finish(read, ProviderOutcome::Failed, at);
+    }
+    assert!(!record.available(false, at + Duration::from_millis(1_999)));
+    assert!(record.available(false, at + Duration::from_secs(2)));
+}
+
+/// A provider that never answers first loses its place in guests' races, for longer each time, and
+/// keeps its place in every other read; any answer of it ends that.
+#[test]
+fn a_provider_that_is_always_outrun_is_asked_behind_the_others() {
+    let mut at = Instant::now();
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    for _ in 1..OUTRUN_AFTER {
+        record.outran(at);
+        assert!(!record.is_outrun(at));
+    }
+    for expected in [1u64, 2, 4, 8, 16, 30, 30] {
+        // Those that were under way together count once.
+        for _ in 0..5 {
+            record.outran(at);
+        }
+        let end = at + Duration::from_secs(expected);
+        assert!(record.is_outrun(end - Duration::from_millis(1)));
+        assert!(!record.is_outrun(end));
+        assert!(record.available(true, at) && record.available(false, at));
+        assert!(!record.cooled(at));
+        at = end;
+    }
+    record.outran(at);
+    assert!(record.is_outrun(at));
+    let read = record.start(1, at).unwrap();
+    record.finish(read, ProviderOutcome::Served { granted: Some(8) }, at);
+    assert!(!record.is_outrun(at));
+    record.outran(at);
+    assert!(!record.is_outrun(at));
 }
 
 #[test]

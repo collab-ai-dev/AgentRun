@@ -6,13 +6,15 @@
 
 use std::sync::Arc;
 
-use agentrun_artifact_format::{FrameCodec, Generation, GenerationData, PAGE_SIZE};
+use agentrun_artifact_format::{FRAME_BYTES, FrameCodec, Generation, GenerationData, PAGE_SIZE};
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{
     BlockKey, ByteSource, CODEC_LZ4, CODEC_ZSTD, Decoded, DecodedBlocks, Encoded, ReadScratch,
     Refusal, ZFile,
 };
-use agentrun_remote_reads::{BoxFuture, Delivered, ObjectRef, RangeBroker, ReadKind};
+use agentrun_remote_reads::{
+    BoxFuture, Delivered, ObjectRef, RangeBroker, ReadKind, Want, join_wants,
+};
 use snafu::ResultExt;
 
 use crate::error::{PagerError, ReadSnafu, Result};
@@ -168,7 +170,7 @@ pub enum PageFetch {
     /// frames the generation keeps.
     Zfile {
         object: ObjectRef,
-        zfile: ZFile,
+        zfile: Arc<ZFile>,
         frames: Arc<GenerationFrames>,
     },
 }
@@ -203,15 +205,28 @@ impl PageFetch {
                         "another codec than its document names",
                     ));
                 }
-                // Frames that carry their own CRC32C check themselves: their cached chunks carry
-                // none.
+                if u64::from(zfile.block_size()) != FRAME_BYTES {
+                    return Err(PagerError::refused(
+                        "a frame index",
+                        "frames of another size than its document names",
+                    ));
+                }
+                // A frame's own checksum is all that tells a guest's page from a damaged one: its
+                // object is read by ranges, which nothing hashes.
+                if !zfile.checks_itself() {
+                    return Err(PagerError::refused(
+                        "a frame index",
+                        "an object with bytes that no checksum covers",
+                    ));
+                }
+                // Its frames check themselves: their cached chunks carry no checksum more.
                 let reference = ObjectRef {
-                    self_checked: zfile.record().block_checksums,
+                    self_checked: true,
                     ..ObjectRef::new(object.name, object.size)
                 };
                 Ok(PageFetch::Zfile {
                     object: reference,
-                    zfile,
+                    zfile: Arc::new(zfile),
                     frames: Arc::new(GenerationFrames::new()),
                 })
             }
@@ -313,30 +328,29 @@ impl PageFetch {
                         .read(object, from, &mut bytes, kind)
                         .await
                         .context(ReadSnafu { generation })?;
-                    let decoded =
-                        match decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b]) {
-                            Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
-                                // The run a damaged frame came in is let go and fetched again.
-                                let (low, high) = (first + a as u64, first + b as u64);
-                                let hold = |bytes: &[u8]| zfile.frames_hold(bytes, from, low, high);
-                                reader
-                                    .read_again(object, from, &mut bytes, kind, &hold)
-                                    .await
-                                    .context(ReadSnafu { generation })?;
-                                decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b])
-                            }
-                            other => other,
-                        }
-                        .map_err(BoxError::new)
-                        .context(ReadSnafu { generation })?;
-                    keep(
+                    let place = Lacking {
                         object,
                         zfile,
                         frames,
-                        first + a as u64,
-                        decoded,
-                        &mut have[a..],
-                    )?;
+                        from,
+                        first: first + a as u64,
+                        waits: true,
+                    };
+                    match place.decode(&bytes, &mut have[a..=b]) {
+                        Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
+                            // The run a damaged frame came in is let go and fetched again.
+                            let (low, high) = (first + a as u64, first + b as u64);
+                            let hold = |bytes: &[u8]| zfile.frames_hold(bytes, from, low, high);
+                            reader
+                                .read_again(object, from, &mut bytes, kind, &hold)
+                                .await
+                                .context(ReadSnafu { generation })?;
+                            place.decode(&bytes, &mut have[a..=b])
+                        }
+                        other => other,
+                    }
+                    .map_err(BoxError::new)
+                    .context(ReadSnafu { generation })?;
                 }
                 let mut done = 0u64;
                 for (i, frame) in have.iter().enumerate() {
@@ -446,25 +460,25 @@ impl PageFetch {
                     if !held {
                         return Ok(false);
                     }
-                    let decoded =
-                        match decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b]) {
-                            Ok(decoded) => decoded,
-                            // The read that may wait withdraws it.
-                            Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
-                                return Ok(false);
-                            }
-                            Err(error) => {
-                                return Err(BoxError::new(error)).context(ReadSnafu { generation });
-                            }
-                        };
-                    keep(
+                    let place = Lacking {
                         object,
                         zfile,
                         frames,
-                        first + a as u64,
-                        decoded,
-                        &mut have[a..],
-                    )?;
+                        from,
+                        first: first + a as u64,
+                        // This may be a device's ring thread, which every queue's requests wait on.
+                        waits: false,
+                    };
+                    match place.decode(&bytes, &mut have[a..=b]) {
+                        Ok(()) => {}
+                        // The read that may wait withdraws it.
+                        Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
+                            return Ok(false);
+                        }
+                        Err(error) => {
+                            return Err(BoxError::new(error)).context(ReadSnafu { generation });
+                        }
+                    }
                 }
                 copy_frames(zfile, &have, first, start, out)?;
                 Ok(true)
@@ -549,25 +563,46 @@ fn run_extent(zfile: &ZFile, first: u64, last: u64) -> Result<(u64, u64)> {
     Ok((from, at + u64::from(len) - from))
 }
 
-/// Decodes, from the encoded run `bytes` that starts at the object's byte `from`, the frame of
-/// each block from `first` that `have` lacks. A frame kept inside the run is fetched with it,
-/// rather than split into two fetches, but not decoded again.
-fn decode_lacking(
-    zfile: &ZFile,
-    bytes: &[u8],
+/// The frames of a run that a reader lacks: those of blocks from `first`, whose encoded run starts
+/// at the object's byte `from`.
+struct Lacking<'a> {
+    object: &'a ObjectRef,
+    zfile: &'a ZFile,
+    frames: &'a GenerationFrames,
     from: u64,
     first: u64,
-    have: &[Option<Arc<Decoded>>],
-) -> agentrun_layer_codec::Result<Vec<(usize, Decoded)>> {
-    let mut decoded = Vec::with_capacity(have.iter().filter(|f| f.is_none()).count());
-    for (i, _) in have.iter().enumerate().filter(|(_, f)| f.is_none()) {
-        let block = first + i as u64;
-        // A run of one block: its frame sliced out of the run and checked.
-        if let Some(frame) = zfile.decode_run(bytes, from, block, block)?.pop() {
-            decoded.push((i, frame));
+    /// The reader waits for a frame that another one decodes now.
+    waits: bool,
+}
+
+impl Lacking<'_> {
+    /// Fills each place of `have` that is empty with its block's frame, decoded from the encoded
+    /// run `bytes` where no other reader of the generation has decoded it by now. A frame kept
+    /// inside the run was fetched with it, rather than split into two fetches, but is not decoded
+    /// again.
+    fn decode(
+        &self,
+        bytes: &[u8],
+        have: &mut [Option<Arc<Decoded>>],
+    ) -> agentrun_layer_codec::Result<()> {
+        let (mut decoded, mut shared) = (0, 0);
+        for (i, place) in have.iter_mut().enumerate().filter(|(_, f)| f.is_none()) {
+            let block = self.first + i as u64;
+            let decode = || {
+                let frame = self.zfile.decode_in_run(bytes, self.from, block);
+                frame.map(Arc::new)
+            };
+            let (frame, is_own) = match frame_key(self.object, self.zfile, block) {
+                Some(key) => self.frames.decoded_once(&key, self.waits, decode)?,
+                None => (decode()?, true),
+            };
+            *(if is_own { &mut decoded } else { &mut shared }) += 1;
+            *place = Some(frame);
         }
+        METRICS.decoded_frames(decoded);
+        METRICS.shared_decodes(shared);
+        Ok(())
     }
-    Ok(decoded)
 }
 
 /// Keeps the frames decoded from block `first` (each at its place counted from it), and places
@@ -628,39 +663,34 @@ pub struct Warm {
     pub reads: Vec<usize>,
 }
 
-/// The warms of a playback: `ranges[i]` names read `i`'s object bytes by generation, in device
-/// order; each is joined to its generation's last warm where the two touch (or overlap, as two
-/// reads' ZFile frames may), up to `largest` bytes, else starts a warm of its own. In object
-/// space a generation's data runs lie end to end, so joined warms are few and large where
-/// zero pages would part the same runs on the device.
-pub fn join_warms(ranges: &[Vec<(usize, std::ops::Range<u64>)>], largest: u64) -> Vec<Warm> {
-    let mut warms: Vec<Warm> = Vec::new();
-    let mut last: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for (read, named) in ranges.iter().enumerate() {
-        for (generation, range) in named {
-            let joined = last.get(generation).and_then(|&at| {
-                let warm = warms.get_mut(at)?;
-                let touches = range.start <= warm.range.end && range.end >= warm.range.start;
-                let start = warm.range.start.min(range.start);
-                let end = warm.range.end.max(range.end);
-                (touches && end - start <= largest).then(|| {
-                    warm.range = start..end;
-                    if warm.reads.last() != Some(&read) {
-                        warm.reads.push(read);
-                    }
-                })
-            });
-            if joined.is_none() {
-                last.insert(*generation, warms.len());
-                warms.push(Warm {
-                    generation: *generation,
-                    range: range.clone(),
-                    reads: vec![read],
-                });
-            }
-        }
-    }
-    warms
+/// The warms of a playback: `ranges[i]` names read `i`'s object bytes by generation, of whose data
+/// object `size_of` answers the size. In object space a generation's data runs lie end to end, so
+/// what touches there is one warm of whole chunks, up to `largest` bytes, however far apart the
+/// plan names it: few and large where zero pages would part the same runs on the device. The warm
+/// with the plan's earliest read goes first.
+pub fn join_warms(
+    ranges: &[Vec<(usize, std::ops::Range<u64>)>],
+    size_of: impl Fn(usize) -> u64,
+    largest: u64,
+) -> Vec<Warm> {
+    let wants = ranges.iter().enumerate().flat_map(|(place, named)| {
+        named
+            .iter()
+            .map(move |(generation, range)| (place, *generation, range.clone()))
+    });
+    let wants = wants.map(|(place, generation, range)| Want {
+        of: generation,
+        size: size_of(generation),
+        range,
+        place,
+    });
+    (join_wants(wants, largest).into_iter())
+        .map(|request| Warm {
+            generation: request.of,
+            range: request.range,
+            reads: request.places,
+        })
+        .collect()
 }
 
 #[derive(Debug)]

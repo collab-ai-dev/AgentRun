@@ -42,10 +42,10 @@ use tokio::time::Instant;
 use crate::broker::{BrokerInner, BrokerSettings, SourceSlot};
 use crate::contents::ObjectEntry;
 use crate::flight::{Flight, FlightEnd};
-use crate::metrics::Read;
+use crate::metrics::{AskedSource, METRICS, Read};
 use crate::object::{ObjectRef, ReadKind};
 use crate::plan::{SourcePlan, built_in};
-use crate::provider::ProviderOutcome;
+use crate::provider::{ProviderOutcome, ProviderRecord};
 use crate::scheduler::{Permit, RequestClass};
 use crate::source::{FetchRequest, Priority, SourceFailure, SourceFault, SourceKind};
 
@@ -282,9 +282,15 @@ fn let_losers_go(
     if place.is_none() {
         cut.append(&mut few_left);
     }
+    // Asked for as each goes: one that began to answer meanwhile was not outrun.
+    let provider_of = |one: &Attempt| slots[one.index].provider.clone();
     for one in &cut {
+        outrun(one, provider_of(one));
         one.task.abort();
     }
+    let few_left: Vec<_> = (few_left.into_iter())
+        .map(|one| (provider_of(&one), one))
+        .collect();
     broker.stats.count(Read::LosersCut, cut.len() as u64);
     if let Some(overtaken) = &overtaken
         && overtaken.hedge.told.kept.load(Ordering::Relaxed) > 0
@@ -312,10 +318,11 @@ fn let_losers_go(
     runtime.spawn(async move {
         let all = async { while set.join_next().await.is_some() {} };
         let _ = tokio::time::timeout(LOSER_TIME, all).await;
-        for one in few_left {
+        for (provider, one) in few_left {
             let read = if one.told.left.load(Ordering::Relaxed) == 0 {
                 Read::LosersDrained
             } else {
+                outrun(&one, provider);
                 Read::LosersCut
             };
             broker.stats.count(read, 1);
@@ -325,6 +332,15 @@ fn let_losers_go(
         drop(set);
         drop(place);
     });
+}
+
+/// Tells the provider that `one` asked, where it did not begin to answer.
+fn outrun(one: &Attempt, provider: Option<Arc<ProviderRecord>>) {
+    if let Some(provider) = provider
+        && one.is_silent()
+    {
+        provider.outran(Instant::now());
+    }
 }
 
 /// What the attempts at each source of a fetch came to: a failure names every source with its last
@@ -501,7 +517,10 @@ async fn fetch(job: &FetchJob) -> Result<Option<Permit>, FlightEnd> {
                     if second_at.is_some() {
                         break;
                     }
-                    race = Arc::clone(races).try_acquire_owned().ok();
+                    // One that never answers first is asked where the other source is silent.
+                    if !is_outrun(&slots[order[next]], Instant::now()) {
+                        race = Arc::clone(races).try_acquire_owned().ok();
+                    }
                     if race.is_none() {
                         broker.stats.count(Read::RacesHeldBack, 1);
                         second_at = Some(Instant::now() + silence_of(job, &slots));
@@ -708,10 +727,19 @@ fn pass_order(
             p.available(!demand, now) || (!demand && i == plan.primary && !p.cooled(now))
         })
     };
-    (plan.order().into_iter())
+    let mut order: Vec<usize> = (plan.order().into_iter())
         .filter(|&i| !excluded[i] && may_ask(i))
         .filter(|&i| with_down || outage(&slots[i]).is_none())
-        .collect()
+        .collect();
+    if demand {
+        order.sort_by_key(|&i| is_outrun(&slots[i], now));
+    }
+    order
+}
+
+/// Whether `slot`'s source is a peer that other sources have outrun of late.
+fn is_outrun(slot: &SourceSlot, now: Instant) -> bool {
+    (slot.provider.as_ref()).is_some_and(|provider| provider.is_outrun(now))
 }
 
 /// A guest came to wait on a background read: adds the providers it left alone and a guest may ask.
@@ -745,7 +773,11 @@ fn quicker_first(order: &mut [usize], slots: &[SourceSlot]) {
     let Some(origin) = origin else {
         return;
     };
+    let now = Instant::now();
     let quicker = order.iter().position(|&i| {
+        if is_outrun(&slots[i], now) {
+            return false;
+        }
         let latency = slots[i].provider.as_ref().and_then(|p| p.latency_us());
         latency.is_some_and(|us| Duration::from_micros(us) < origin)
     });
@@ -893,7 +925,7 @@ async fn attempt(
                 // Past what the provider granted: this node sent it nothing, and spends no
                 // attempt on it.
                 None => {
-                    crate::metrics::METRICS.peer_read_failed(true);
+                    METRICS.peer_read_failed(true);
                     let reason = "no read of the peer left";
                     return Err(SourceFailure::new(SourceFault::NotReady, reason));
                 }
@@ -920,13 +952,20 @@ async fn attempt(
     };
     broker.stats.count(Read::SourceAttempts, 1);
     if slot.seeded {
-        crate::metrics::METRICS.seeded_read();
+        METRICS.seeded_read();
     }
     let mut granted = None;
     let id = slot.id();
+    let asked = Instant::now();
     let outcome = tokio::time::timeout_at(attempt_end, async {
         let mut body = slot.source.fetch(request).await?;
         told.answered.store(true, Ordering::Relaxed);
+        let source = match slot.provider {
+            Some(_) => AskedSource::Peer,
+            None => AskedSource::Origin,
+        };
+        let first_byte = METRICS.source_first_byte_seconds.with(source);
+        first_byte.observe_duration(asked.elapsed());
         granted = body.granted();
         let mut offset = from;
         while offset < end {
@@ -941,7 +980,7 @@ async fn attempt(
                 told.kept.fetch_add(kept, Ordering::Relaxed);
                 broker.stats.count(Read::FetchedBytes, kept);
                 if slot.provider.is_some() {
-                    crate::metrics::METRICS.peer_fetched(kept);
+                    METRICS.peer_fetched(kept);
                 }
             });
             if kept < len {
@@ -980,7 +1019,7 @@ pub(crate) fn answered<T>(
     object: ObjectName,
     demand: bool,
 ) -> ProviderOutcome {
-    let metrics = &crate::metrics::METRICS;
+    let metrics = &METRICS;
     let Err(failure) = outcome else {
         return ProviderOutcome::Served { granted };
     };

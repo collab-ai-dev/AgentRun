@@ -7,11 +7,15 @@
 //! taken as absent for 500 ms, so a fetch of an object the node does not hold costs no `open`. A
 //! file of another size than its object's is not that object. A file whose read failed is let go
 //! and taken as absent for [`FAILED_MEMORY`]: its reads go to the cache and the sources.
+//!
+//! An open file is under a shared lock, by which the store's eviction in another process sees that
+//! it is in use; and each reader's first use of it stamps its access time, at most once in
+//! [`STAMP_EVERY`], since a data disk's own access times are a day old at best.
 
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -27,6 +31,9 @@ use crate::object::ObjectRef;
 
 /// How long a file whose read failed is taken as absent before it is opened again.
 pub const FAILED_MEMORY: Duration = Duration::from_secs(600);
+
+/// How often at most the use of an open file is stamped on it.
+pub const STAMP_EVERY: Duration = Duration::from_secs(60);
 
 /// A store of complete objects.
 pub trait CompleteObjects: Send + Sync + fmt::Debug {
@@ -124,14 +131,15 @@ struct LookTable {
 /// What a look for one file found.
 #[derive(Debug)]
 enum Look {
-    Open(Weak<File>),
+    /// A file some reader has open, and when its use was last stamped on it.
+    Open(Weak<File>, Instant),
     Absent(Instant),
 }
 
 impl Look {
     fn slot(&self) -> Option<Slot> {
         let slot = match self {
-            Look::Open(file) => return file.upgrade().map(Slot::Open),
+            Look::Open(file, _) => return file.upgrade().map(Slot::Open),
             Look::Absent(at) => Slot::Absent(*at),
         };
         slot.absent().then_some(slot)
@@ -156,7 +164,10 @@ impl SharedLooks {
 
     fn found(&self, key: FileKey, slot: &Slot) {
         let look = match slot {
-            Slot::Open(file) => Look::Open(Arc::downgrade(file)),
+            Slot::Open(file) => {
+                stamp_use(file);
+                Look::Open(Arc::downgrade(file), Instant::now())
+            }
             Slot::Absent(at) => Look::Absent(*at),
             // Its reader alone passes it over: another may find a good file in its place.
             Slot::Failed(_) => return,
@@ -166,6 +177,20 @@ impl SharedLooks {
         if table.looks.len() >= table.purge_at {
             table.looks.retain(|_, look| look.slot().is_some());
             table.purge_at = (table.looks.len() * 2).max(LOOKS_KEPT);
+        }
+    }
+
+    /// Another reader begins to use the open file `key`.
+    fn used(&self, key: &FileKey) {
+        let due = match self.looks.lock().looks.get_mut(key) {
+            Some(Look::Open(file, stamped)) if stamped.elapsed() >= STAMP_EVERY => {
+                *stamped = Instant::now();
+                file.upgrade()
+            }
+            _ => None,
+        };
+        if let Some(file) = due {
+            stamp_use(&file);
         }
     }
 
@@ -222,9 +247,19 @@ impl CompleteDirectory {
         }
     }
 
-    /// Lets every descriptor go (a broker retired).
+    /// Lets every descriptor go (a broker retired); a read after that opens its file again.
     pub fn close_all(&self) {
-        self.write_open().clear();
+        let closed = std::mem::take(&mut *self.write_open());
+        // The last descriptor of a removed file frees its blocks: not under the lock.
+        drop(closed);
+    }
+
+    /// The files the reader holds open or remembers as absent.
+    pub fn known_files(&self) -> usize {
+        self.open
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     fn write_open(&self) -> std::sync::RwLockWriteGuard<'_, AHashMap<FileKey, Slot>> {
@@ -256,7 +291,10 @@ impl CompleteDirectory {
             Ok(slot)
         };
         let slot = match self.shared.known(&key) {
-            Some(slot) => slot,
+            Some(slot) => {
+                self.shared.used(&key);
+                slot
+            }
             None => self.shared.opening.run_blocking(key, looked)?,
         };
         self.write_open().insert(key, slot.clone());
@@ -267,7 +305,22 @@ impl CompleteDirectory {
     }
 }
 
-/// Opens the file at `path`, which is absent where it is no file of `size` bytes.
+/// Stamps `file` as used now, for the eviction that takes the longest unused first. A file whose
+/// times cannot be set keeps its old ones.
+fn stamp_use(file: &File) {
+    use rustix::fs::{Timespec, Timestamps, UTIME_NOW, UTIME_OMIT, futimens};
+    let at = |tv_nsec| Timespec { tv_sec: 0, tv_nsec };
+    let times = Timestamps {
+        last_access: at(UTIME_NOW),
+        last_modification: at(UTIME_OMIT),
+    };
+    if let Err(error) = futimens(file, &times) {
+        tracing::debug!(%error, "the use of a stored object is not stamped");
+    }
+}
+
+/// Opens the file at `path`, under a shared lock, which is absent where it is no file of `size`
+/// bytes.
 fn look_for(path: &Path, size: u64) -> io::Result<Slot> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -276,8 +329,11 @@ fn look_for(path: &Path, size: u64) -> io::Result<Slot> {
         }
         Err(error) => return Err(error),
     };
+    // One that is not locked is read all the same: its writer publishes it now, or its eviction
+    // began, and then its blocks are free once it is closed.
+    let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared);
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() != size {
+    if !meta.is_file() || meta.len() != size || meta.nlink() == 0 {
         return Ok(Slot::Absent(Instant::now()));
     }
     Ok(Slot::Open(Arc::new(file)))

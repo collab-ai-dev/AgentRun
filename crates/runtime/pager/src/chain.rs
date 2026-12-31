@@ -2,6 +2,7 @@
 //! reads as zero, and where a data page lies in its generation's packed data.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use agentrun_artifact_format::{GenerationBitmap, MemoryChainDocument, PAGE_SIZE};
 
@@ -34,18 +35,20 @@ pub enum PageSource {
     Data { generation: usize, data_page: u64 },
 }
 
-/// The generations of a chain, base first, or a window of them (a part's).
+/// The generations of a chain, base first, or a window of them (a part's). Chains that have a
+/// generation in common share its bitmaps, and a window holds its own generations alone.
 #[derive(Clone, Debug)]
 pub struct GenerationChain {
     pages: u64,
-    generations: Vec<GenerationPages>,
+    /// Those of the window.
+    generations: Vec<Arc<GenerationPages>>,
     window: Range<usize>,
 }
 
 impl GenerationChain {
     /// The chain of `document` with each generation's decoded bitmaps, base first. The counts
     /// the document records must match the bitmaps.
-    pub fn new(document: &MemoryChainDocument, bitmaps: Vec<GenerationPages>) -> Result<Self> {
+    pub fn new(document: &MemoryChainDocument, bitmaps: Vec<Arc<GenerationPages>>) -> Result<Self> {
         let pages = document.total_pages();
         if bitmaps.len() != document.generations.len() {
             return Err(PagerError::refused(
@@ -75,7 +78,12 @@ impl GenerationChain {
     /// A chain of `pages` pages from bitmaps alone, base first. A page that reads as zero is one
     /// its generation owns: a data page's place is counted by both bitmaps, so one zero page
     /// outside the owned would give the guest another page's bytes, and every checksum would pass.
-    pub fn from_bitmaps(pages: u64, generations: Vec<GenerationPages>) -> Result<Self> {
+    pub fn from_bitmaps(
+        pages: u64,
+        generations: Vec<impl Into<Arc<GenerationPages>>>,
+    ) -> Result<Self> {
+        let generations: Vec<Arc<GenerationPages>> =
+            generations.into_iter().map(Into::into).collect();
         if generations.is_empty()
             || generations
                 .iter()
@@ -102,18 +110,20 @@ impl GenerationChain {
 
     /// The same chain, seen through generations `first..=last` alone (a part).
     pub fn window(&self, first: usize, last: usize) -> Result<Self> {
-        if first > last || last >= self.generations.len() {
+        let seen = first
+            .checked_sub(self.window.start)
+            .filter(|_| first <= last && last < self.window.end)
+            .and_then(|from| self.generations.get(from..=last - self.window.start));
+        let Some(seen) = seen else {
             return Err(PagerError::refused(
                 "a part",
-                format!(
-                    "generations {first} to {last} of {}",
-                    self.generations.len()
-                ),
+                format!("generations {first} to {last} of {:?}", self.window),
             ));
-        }
+        };
         Ok(GenerationChain {
+            pages: self.pages,
+            generations: seen.to_vec(),
             window: first..last + 1,
-            ..self.clone()
         })
     }
 
@@ -132,17 +142,16 @@ impl GenerationChain {
         self.window.clone()
     }
 
-    /// Generation `generation`'s bitmaps.
-    pub fn generation(&self, generation: usize) -> Option<&GenerationPages> {
-        self.generations.get(generation)
+    /// The bitmaps of `generation`, one of the window.
+    pub fn generation(&self, generation: usize) -> Option<&Arc<GenerationPages>> {
+        self.generations
+            .get(generation.checked_sub(self.window.start)?)
     }
 
     /// The newest generation of the window that owns `page`.
     pub fn owner(&self, page: u64) -> Option<usize> {
-        self.window
-            .clone()
-            .rev()
-            .find(|&g| self.generations.get(g).is_some_and(|b| b.owned.get(page)))
+        let seen = self.generations.iter().rposition(|g| g.owned.get(page))?;
+        Some(self.window.start + seen)
     }
 
     /// What `page` reads.
@@ -150,7 +159,7 @@ impl GenerationChain {
         let Some(generation) = self.owner(page) else {
             return PageSource::Unowned;
         };
-        let Some(pages) = self.generations.get(generation) else {
+        let Some(pages) = self.generation(generation) else {
             return PageSource::Unowned;
         };
         if pages.zero.get(page) {
@@ -169,29 +178,44 @@ impl GenerationChain {
     pub fn run_from(&self, first: u64, limit: u64) -> (PageSource, u64) {
         let source = self.resolve(first);
         let end = first.saturating_add(limit.max(1)).min(self.pages);
-        let mut page = first + 1;
+        let mut page = first;
         while page < end {
-            let same = match (source, self.resolve(page)) {
-                (PageSource::Unowned, PageSource::Unowned) => true,
-                (PageSource::Zero { generation: a }, PageSource::Zero { generation: b }) => a == b,
-                (
-                    PageSource::Data {
-                        generation: a,
-                        data_page: d,
-                    },
-                    PageSource::Data {
-                        generation: b,
-                        data_page: e,
-                    },
-                ) => a == b && e == d + (page - first),
-                _ => false,
-            };
-            if !same {
+            let bit = page % 64;
+            let alike = u64::from((self.alike(source, page / 64) >> bit).trailing_ones());
+            page += alike;
+            if bit + alike < 64 {
                 break;
             }
-            page += 1;
         }
-        (source, (page - first).max(1))
+        (source, page.min(end).saturating_sub(first).max(1))
+    }
+
+    /// Which pages of the 64 from `64 * word` read from where `source` does, a bit each. A data
+    /// page of the generation that a newer one owns has a place in its data, and none here: the
+    /// packed pages of a run of bits follow one another.
+    fn alike(&self, source: PageSource, word: u64) -> u64 {
+        let Ok(word) = usize::try_from(word) else {
+            return 0;
+        };
+        let (from, own) = match source {
+            PageSource::Unowned => (0, u64::MAX),
+            PageSource::Zero { generation } => match self.generation(generation) {
+                Some(pages) => (
+                    generation + 1 - self.window.start,
+                    pages.owned.word(word) & pages.zero.word(word),
+                ),
+                None => return 0,
+            },
+            PageSource::Data { generation, .. } => match self.generation(generation) {
+                Some(pages) => (
+                    generation + 1 - self.window.start,
+                    pages.owned.word(word) & !pages.zero.word(word),
+                ),
+                None => return 0,
+            },
+        };
+        let newer = self.generations.iter().skip(from);
+        own & !newer.fold(0, |taken, pages| taken | pages.owned.word(word))
     }
 
     /// The pages the window owns that hold data in its newest generation, as runs in page order
@@ -199,17 +223,16 @@ impl GenerationChain {
     pub fn newest_data_runs(&self) -> Vec<Range<u64>> {
         let newest = self.window.end - 1;
         let mut runs: Vec<Range<u64>> = Vec::new();
-        let Some(pages) = self.generations.get(newest) else {
+        let Ok(newest) = self.window(newest, newest) else {
             return runs;
         };
-        for page in pages.owned.iter_ones() {
-            if pages.zero.get(page) {
-                continue;
+        let mut page = 0;
+        while page < self.pages {
+            let (source, pages) = newest.run_from(page, u64::MAX);
+            if matches!(source, PageSource::Data { .. }) {
+                runs.push(page..page + pages);
             }
-            match runs.last_mut() {
-                Some(run) if run.end == page => run.end += 1,
-                _ => runs.push(page..page + 1),
-            }
+            page += pages;
         }
         runs
     }

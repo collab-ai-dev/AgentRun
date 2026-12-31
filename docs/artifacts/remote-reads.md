@@ -368,9 +368,9 @@ them at once.
 
 **A race takes one of 32 places of the process.** In a burst of restores every read would else be sent twice, just when the
 origin and the peers are the busiest. A read that finds no place asks one source alone: the first peer whose measured latency is
-under the origin's median time to a first byte, else the origin. The second source is asked once the first was silent for as long
+under the origin's median time to a first byte and that was not outrun lately ([provider choice](#provider-choice)), else the origin. The second source is asked once the first was silent for as long
 as a hedge waits (100 ms where the origin has no times yet), and takes over at once where the first fails. `races_held_back`
-counts such reads. The 32 places are a design goal, not measured.
+counts such reads, and those that asked an outrun peer behind the origin. The 32 places are a design goal, not measured.
 
 No setting routes a read: its sources are those of its backing, and their order is the built-in plan's.
 
@@ -431,7 +431,7 @@ that never answered). The receive buffer is 4 MiB, set explicitly (unbounded, a 
 setting it cost nothing measurable in 100-restore cells). It is set only where `net.core.rmem_max` grants all of it, which the host setup
 raises it to: the kernel cuts a larger request without an error, and a buffer that was set does not grow, so a cut one would be smaller
 than the kernel's own. Elsewhere, or where the limit cannot be read, the kernel sizes the buffer and the process logs a warning once. A response is at most 64 MiB. Only a `206` answers a ranged GET: a `200` is
-refused before its body is read, `Content-Range` must name exactly the interval asked (absent is accepted), and a clean body of the wrong
+refused before its body is read, `Content-Range` must be there and name exactly the interval asked, and a clean body of the wrong
 length is a refusal. At most 5 redirects; the credential is dropped on a redirect to another origin.
 
 ## Losing requests
@@ -490,7 +490,8 @@ them on an inotify wake and every 2 s.
 A hint excludes the caller, a draining node, a node with no read permits or buffer, and a node whose
 artifact binding for the digest differs. A draining node stops being hinted at once but stays a member
 until it holds no live sandbox and keeps no checkpoint, so it can hand its checkpoints to their
-targets. A control process that restarts states no membership before its first discovery answer, so
+targets: until then its provider serves whoever names it, and from then on it answers busy. The control
+process tells it which of the two holds, every 2 s. A control process that restarts states no membership before its first discovery answer, so
 the remote process keeps the members it trusts until they expire. **No read waits for discovery**:
 when discovery fails, admitted origins and unexpired hints stay usable. A standalone node has no
 dynamic discovery: it uses an endpoint allow list and configured `peer` sources, which receive bounded
@@ -511,7 +512,11 @@ own and takes the one of lower cost, the first on a tie. A provider's cost is
 `(1 + active_bytes / 64 KiB) × max(latency_µs, 1,000) / weight`, where `active_bytes` are this node's bytes in flight to it,
 `latency_µs` is an average updated as `old − old / 8 + new / 8`, and `weight` is the provider's stated headroom. Unknown
 latency starts neutral at 1 ms, and the bytes in flight keep two readers of one node from stampeding one provider. The remote process keeps one record per provider (endpoint and incarnation) that
-every pool shares. A failed read cools the provider down for 1 s, doubling to 30 s. A provider that
+every pool shares. A failed read cools the provider down for 1 s, doubling to 30 s; reads that were under way together and fail
+count once. A process that is stopped takes a request and never answers, and no read of it fails while the origin is quick: the
+origin's bytes end the race. So a provider that began to answer none of 8 guests' reads in a row before the origin had brought them
+whole is *outrun* for the same times: a guest's read asks it once the origin was silent for as long as a hedge waits, or fails, and any
+answer of it ends that. The 8 is a design goal. A provider that
 answers busy is passed over for 100 ms and counts as no failure; a busy answer to a background read
 passes it over for background reads only. One that does not hold the object (`not_held`) is not asked for that object
 for 10 s, serves its others meanwhile, and counts as no failure. A holder of a chain is asked for each of the chain's objects by
@@ -609,8 +614,8 @@ served devices, its images' blocks, so that a later start or a hot fill fetches 
 | Chain | Recorded by | Format and bound | A start (playback) | A hot fill |
 |---|---|---|---|---|
 | A startup checkpoint's memory chain | The build's one recording restore over its memory device, until the guest's reads settle (growth of at most 1/64 over 2 s; at most 30 s) | The pages in first-read order in the manifest's prefetch list, at most 16,384 extents | The memory device's playback warms the plan, cut at `remote_memory.playback_budget_mib` (1 GiB) | Cut at `hydration.hot_memory_cap_bytes` (128 MiB) |
-| A startup checkpoint's disk chain | Nothing: its writable disk carries no recorded order | No prefetch list, except over a build whose boot stood on a served root: the blocks that boot read, as any cut over a served disk ([node/disks/chains.md](../node/disks/chains.md)) | That list, where there is one | That list, where there is one |
-| Any other disk chain cut over a served disk | The device of the disk the guest ran on: the blocks it served, in order, until the cut | The chain's prefetch list; a cut with no record keeps its base's | That list, by the start that founds the disk's device | That list |
+| A startup checkpoint's disk chain | Nothing: its writable disk carries no recorded order | What a first mount reads of the filesystem (the superblock, the group descriptors, each group's bitmaps and the used part of its inode table, at most 64 MiB) where the disk stands on a plain image, else the list of the chain it stands on; except over a build whose boot stood on a served root: the blocks that boot read, as any cut over a served disk ([node/disks/chains.md](../node/disks/chains.md)) | That list, where there is one | That list, where there is one |
+| Any other disk chain cut over a served disk | The device of the disk the guest ran on: the blocks it served to all the guests over it, in order, until the cut; a read that failed is not one | The chain's prefetch list; a cut with no record keeps its base's | That list, by the start that founds the disk's device | That list |
 | An overlay root's images | The build's recording restore, where the build node's VMM maps a served device as a pmem device: each image mapped from a recording device of the remote process, read until the memory's reads settle | The image's blocks in first-read order in the build's image-reads document, at most 16,384 runs an image ([artifacts/formats.md](formats.md#image-reads-document)); elsewhere none, and the image's own hint (its filesystem metadata) stands | A start over a served image device plays back that image's record, else the image's own hint | A `hot` node that does not hold the image decoded warms its record, cut at `hydration.hot_image_cap_bytes` (256 MiB) |
 
 Both readers resolve a page to its rank in its generation's packed pages, in frames of 64 KiB, and a block to its
@@ -666,7 +671,8 @@ A restore of memory fetches a **plan** behind its guest. `remote_memory.playback
 
 The plan is cut, in order, at `remote_memory.playback_budget_mib` (0 means 1 GiB), the last extent truncated. A restore
 whose first reads are being recorded plays back nothing (it would record its own playback), and neither does a pager that
-replaces another. A part device's plan is clipped to the part. The device and the fault loop play back the same plan.
+replaces another. A part device's plan is clipped to the part. The plan of the device below a part leaves out the pages that
+the part owns, and is cut at what the part's plan leaves of the budget. The device and the fault loop play back the same plan.
 
 Playback has two halves. **Fetching** starts when the backing opens, before the VMM restores, while the link is idle.
 **Installing** puts what was fetched in the guest: a memory device's prefault follows the fetch read by read

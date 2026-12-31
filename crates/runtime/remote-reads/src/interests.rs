@@ -35,6 +35,7 @@ const READ_AGAIN_EVERY: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 struct Noted {
     interest: Interest,
+    first_read: Instant,
     last_read: Instant,
     /// Its place in [`Interests::by_read`].
     place: u64,
@@ -116,6 +117,7 @@ impl Interests {
             digest,
             Noted {
                 interest,
+                first_read: now,
                 last_read: now,
                 place: self.next_place,
                 posted: None,
@@ -126,11 +128,17 @@ impl Interests {
         self.noticed.notify_one();
     }
 
-    /// The cell named holders of `digest` until `until`.
-    pub(crate) fn answered(&mut self, digest: &ObjectDigest, until: Instant) {
-        if let Some(noted) = self.noted.get_mut(digest) {
-            noted.answered_until = Some(until);
-        }
+    /// The cell named holders of `digest` until `until`. Answers how long the digest had waited
+    /// for its first holder, if this is one.
+    pub(crate) fn answered(
+        &mut self,
+        digest: &ObjectDigest,
+        until: Instant,
+        now: Instant,
+    ) -> Option<Duration> {
+        let noted = self.noted.get_mut(digest)?;
+        let first = noted.answered_until.replace(until).is_none();
+        first.then(|| now.saturating_duration_since(noted.first_read))
     }
 
     /// The interests of the post that stands at `now`, which is made anew once it stood its time.

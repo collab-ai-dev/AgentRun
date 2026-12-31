@@ -117,7 +117,7 @@ fn bitmaps_of_another_image_are_refused() {
         zero: GenerationBitmap::new(9),
     };
     assert!(GenerationChain::from_bitmaps(8, vec![good, bad]).is_err());
-    assert!(GenerationChain::from_bitmaps(8, Vec::new()).is_err());
+    assert!(GenerationChain::from_bitmaps(8, Vec::<GenerationPages>::new()).is_err());
 }
 
 #[test]

@@ -302,6 +302,7 @@ fn the_durable_origin_is_read_by_the_copy_its_root_names() {
                 copy,
                 size: data.len() as u64,
                 resume: None,
+                minted: true,
             }
             .send(Arc::new(data.clone()), Arc::new(NoPermits)),
         )

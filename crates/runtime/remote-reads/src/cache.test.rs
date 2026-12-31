@@ -660,3 +660,23 @@ fn chunks_let_go_give_their_space_back_unless_a_reader_holds_the_entry() {
         Forgotten::default()
     );
 }
+
+#[test]
+fn what_an_entry_holds_is_read_from_its_records_beside_the_readers_that_hold_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path());
+    let object = object(40 * CHUNK + 100);
+    let spans = [0..8, 20..41];
+    assert_eq!(present_runs(dir.path(), &object, &spans).unwrap(), []);
+    let run = |chunks: u64| vec![Bytes::from(vec![3u8; CHUNK as usize]); chunks as usize];
+    cache.write_run(&object, 2, &run(4)).unwrap();
+    cache.write_run(&object, 19, &run(3)).unwrap();
+    let short = [Bytes::from(vec![3u8; 100])];
+    cache.write_run(&object, 40, &short).unwrap();
+    // The cache has the entry open.
+    let held = present_runs(dir.path(), &object, &spans).unwrap();
+    assert_eq!(held, [2..6, 20..22, 40..41]);
+    cache.clear(&object, 3..5).unwrap();
+    let held = present_runs(dir.path(), &object, &spans).unwrap();
+    assert_eq!(held, [2..3, 5..6, 20..22, 40..41]);
+}

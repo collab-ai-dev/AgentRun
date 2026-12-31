@@ -147,15 +147,24 @@ impl Drop for HandshakeSocket {
     }
 }
 
-/// A replacement takes the VMM's descriptor: the one `userfaultfd` among its descriptors, by
-/// `pidfd_getfd`, made non-blocking.
-pub fn take_over(pid: i32) -> Result<Userfaultfd> {
+/// A replacement takes the descriptor of the VMM that is `pid` and started at `start_time`: the one
+/// `userfaultfd` among its descriptors, by `pidfd_getfd`, made non-blocking.
+pub fn take_over(pid: i32, start_time: u64) -> Result<Userfaultfd> {
     let number = agentrun_uffd_sys::find_userfaultfd(pid).context(IoSnafu {
         op: format!("find the userfaultfd of {pid}"),
     })?;
     let fd = agentrun_uffd_sys::take_descriptor(pid, number).context(IoSnafu {
         op: format!("take descriptor {number} of {pid}"),
     })?;
+    // Read after the descriptor is here: a process that took the number of one that ended, before
+    // or meanwhile, started later.
+    let started = read_start_time(pid)?;
+    if started != start_time {
+        return Err(PagerError::refused(
+            "a takeover",
+            format!("process {pid} started at {started}, not at {start_time}"),
+        ));
+    }
     let uffd = Userfaultfd::from_fd(fd);
     uffd.set_nonblocking().context(IoSnafu {
         op: "make the userfaultfd non-blocking",

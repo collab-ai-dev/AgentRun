@@ -55,7 +55,15 @@ fn a_digest_with_a_holder_is_asked_about_again_before_its_hints_end() {
     let mut pool = Interests::default();
     pool.note(interest(1), t0);
     assert_eq!(pool.post(t0).len(), 1);
-    pool.answered(&digest(1), t0 + Duration::from_secs(120));
+    let until = t0 + Duration::from_secs(120);
+    let later = t0 + Duration::from_millis(300);
+    assert_eq!(
+        pool.answered(&digest(1), until, later),
+        Some(Duration::from_millis(300)),
+        "its first holder"
+    );
+    assert_eq!(pool.answered(&digest(1), until, later), None);
+    assert_eq!(pool.answered(&digest(99), until, later), None);
     assert!(
         pool.post(t0).is_empty(),
         "an answered digest leaves at once"

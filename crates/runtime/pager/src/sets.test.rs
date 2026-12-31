@@ -39,3 +39,14 @@ fn a_set_round_trips_through_a_bitmap() {
     assert_eq!(other.count(), 4);
     assert!(other.insert_bitmap(&GenerationBitmap::new(64)).is_err());
 }
+
+#[test]
+fn a_page_of_the_other_set_is_not_added() {
+    let (set, removed) = (PageSet::new(200), PageSet::new(200));
+    removed.insert(60..70);
+    removed.insert(127..128);
+    set.insert_unless(50..150, &removed);
+    assert_eq!(set.count(), 100 - 11);
+    assert!(set.contains(59) && set.contains(70) && set.contains(149));
+    assert!(!set.any_in(60..70) && !set.contains(127) && !set.contains(150));
+}

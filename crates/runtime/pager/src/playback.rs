@@ -40,6 +40,37 @@ pub fn playback_plan(
     if !plays_back {
         return Vec::new();
     }
+    cut(
+        chosen(mode, chain, prefetch)
+            .into_iter()
+            .flat_map(|run| clip(chain, run, true)),
+        budget_pages(budget_mib),
+    )
+}
+
+/// The plan of the device below the part `part`, over `chain`, the generations below it: without
+/// the pages that the part owns, which its guests take from the part's own device, and cut at what
+/// the part's plan leaves of the budget.
+pub fn playback_plan_below(
+    mode: Playback,
+    chain: &GenerationChain,
+    part: &GenerationChain,
+    prefetch: &[PageRun],
+    budget_mib: u64,
+) -> Vec<Range<u64>> {
+    let above = playback_plan(mode, part, prefetch, budget_mib, true);
+    let above: u64 = above.iter().map(|run| run.end - run.start).sum();
+    cut(
+        chosen(mode, chain, prefetch)
+            .into_iter()
+            .flat_map(|run| clip(part, run, false))
+            .flat_map(|run| clip(chain, run, true)),
+        budget_pages(budget_mib).saturating_sub(above),
+    )
+}
+
+/// The runs that `mode` names of `chain`, in plan order.
+fn chosen(mode: Playback, chain: &GenerationChain, prefetch: &[PageRun]) -> Vec<Range<u64>> {
     let recorded = || -> Vec<Range<u64>> {
         prefetch
             .iter()
@@ -47,8 +78,8 @@ pub fn playback_plan(
             .filter(|r| !r.is_empty())
             .collect()
     };
-    let runs = match mode {
-        Playback::Off => return Vec::new(),
+    match mode {
+        Playback::Off => Vec::new(),
         Playback::NewestGeneration => chain.newest_data_runs(),
         Playback::Recorded => recorded(),
         Playback::RecordedOrNewest => {
@@ -59,23 +90,25 @@ pub fn playback_plan(
                 runs
             }
         }
-    };
-    let budget_mib = if budget_mib == 0 {
-        DEFAULT_PLAYBACK_MIB
-    } else {
-        budget_mib
-    };
-    let mut left = budget_mib.saturating_mul(1 << 20) / PAGE_SIZE;
+    }
+}
+
+/// The pages of a budget of `mib` (0 means the default).
+fn budget_pages(mib: u64) -> u64 {
+    let mib = if mib == 0 { DEFAULT_PLAYBACK_MIB } else { mib };
+    mib.saturating_mul(1 << 20) / PAGE_SIZE
+}
+
+/// The first `left` pages of `runs`, the last run truncated.
+fn cut(runs: impl Iterator<Item = Range<u64>>, mut left: u64) -> Vec<Range<u64>> {
     let mut plan = Vec::new();
     for run in runs {
-        for owned in clip(chain, run) {
-            if left == 0 {
-                return plan;
-            }
-            let take = (owned.end - owned.start).min(left);
-            plan.push(owned.start..owned.start + take);
-            left -= take;
+        if left == 0 {
+            break;
         }
+        let take = (run.end - run.start).min(left);
+        plan.push(run.start..run.start + take);
+        left -= take;
     }
     plan
 }
@@ -119,13 +152,13 @@ pub fn plan_extents<'a>(
     out
 }
 
-/// The pages of `run` the chain's generations own.
-fn clip(chain: &GenerationChain, run: Range<u64>) -> Vec<Range<u64>> {
+/// The pages of `run` that the chain's generations own, or those that they do not.
+fn clip(chain: &GenerationChain, run: Range<u64>, owned: bool) -> Vec<Range<u64>> {
     let mut out: Vec<Range<u64>> = Vec::new();
     let mut page = run.start;
     while page < run.end {
         let (source, n) = chain.run_from(page, run.end - page);
-        if source != PageSource::Unowned {
+        if (source != PageSource::Unowned) == owned {
             match out.last_mut() {
                 Some(last) if last.end == page => last.end = page + n,
                 _ => out.push(page..page + n),

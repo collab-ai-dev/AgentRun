@@ -23,6 +23,7 @@ use tokio::time::Instant;
 
 use crate::error::{DiscoverySnafu, Result};
 use crate::interests::{InterestCounts, Interests};
+use crate::metrics::METRICS;
 use crate::source::ProviderKey;
 
 pub const MAX_INVENTORY_DIGESTS: usize = 1024;
@@ -191,7 +192,9 @@ impl Discovery {
         }
         holders.retain(|h| h.expires > now);
         if let Some(until) = holders.iter().map(|h| h.expires).max() {
-            self.interests.answered(&digest, until);
+            if let Some(waited) = self.interests.answered(&digest, until, now) {
+                METRICS.peer_hint_seconds.observe_duration(waited);
+            }
             self.hints.insert(digest, holders);
         }
     }

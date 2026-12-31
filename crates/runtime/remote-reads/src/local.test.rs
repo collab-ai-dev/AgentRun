@@ -161,3 +161,44 @@ fn a_table_of_looks_drops_those_that_say_nothing_any_more() {
     assert!(!store.holds(&named(u32::MAX)));
     assert_eq!(store.shared.looks.lock().looks.len(), 1);
 }
+
+#[test]
+fn an_open_object_is_locked_against_its_eviction_until_its_reader_lets_go() {
+    use rustix::fs::{FlockOperation, flock};
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(3);
+    let path = dir.path().join(o.name.to_string());
+    std::fs::write(&path, b"abc").unwrap();
+    let store = CompleteDirectory::new(dir.path(), Naming::Name);
+    let evictor = File::open(&path).unwrap();
+    let evicts = || flock(&evictor, FlockOperation::NonBlockingLockExclusive).is_ok();
+    assert!(store.holds(&o));
+    assert!(!evicts(), "a reader has it open");
+    assert_eq!(store.known_files(), 1);
+    store.close_all();
+    assert_eq!(store.known_files(), 0);
+    assert!(evicts());
+    // One under eviction is read while it stands, and is absent once it is gone.
+    assert!(store.beside().holds(&o));
+    std::fs::remove_file(&path).unwrap();
+    assert!(!store.beside().holds(&o));
+}
+
+#[test]
+fn a_readers_first_use_stamps_an_old_object() {
+    use std::fs::FileTimes;
+    use std::time::SystemTime;
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(3);
+    let path = dir.path().join(o.name.to_string());
+    std::fs::write(&path, b"abc").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(100_000);
+    let times = FileTimes::new().set_accessed(old).set_modified(old);
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_times(times).unwrap();
+    drop(file);
+    assert!(CompleteDirectory::new(dir.path(), Naming::Name).holds(&o));
+    let meta = std::fs::metadata(&path).unwrap();
+    assert!(meta.accessed().unwrap() > old + Duration::from_secs(90_000));
+    assert_eq!(meta.modified().unwrap(), old, "nothing was written");
+}

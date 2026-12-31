@@ -56,20 +56,14 @@ impl PrefaultLimit {
 /// reads. A page the device does not hold is skipped.
 pub fn prefault_reads(plan: &[Range<u64>], packed: Option<&PackedRanges>) -> Vec<Range<u64>> {
     let mut pages: Vec<Range<u64>> = Vec::new();
-    let mut push = |page: u64| match pages.last_mut() {
-        Some(last) if last.end == page => last.end += 1,
-        _ => pages.push(page..page + 1),
+    let mut push = |run: Range<u64>| match pages.last_mut() {
+        Some(last) if last.end == run.start => last.end = run.end,
+        _ => pages.push(run),
     };
-    for run in plan {
-        for page in run.clone() {
-            match packed {
-                Some(packed) => {
-                    if let Some(device_page) = packed.device_page(page) {
-                        push(device_page);
-                    }
-                }
-                None => push(page),
-            }
+    for run in plan.iter().filter(|run| !run.is_empty()) {
+        match packed {
+            Some(packed) => packed.device_runs(run).for_each(&mut push),
+            None => push(run.clone()),
         }
     }
     let mut reads = Vec::new();

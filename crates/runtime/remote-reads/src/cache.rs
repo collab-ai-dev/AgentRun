@@ -845,6 +845,56 @@ fn remove_entry(root: &Path, name: &str) -> io::Result<Evicted> {
     }
 }
 
+/// Reads what `file` has from `offset` on into `buf`; the rest of `buf` stays as it is.
+fn read_up_to(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read_at(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The chunks of `spans` that the sparse cache at `root` holds of `object`, as runs, by the entry's
+/// records alone. Callable from any process: it takes no lock and counts nothing, so what it
+/// answers may be gone by the time it is read.
+pub fn present_runs(
+    root: &Path,
+    object: &ObjectRef,
+    spans: &[Range<u64>],
+) -> io::Result<Vec<Range<u64>>> {
+    let records = match File::open(root.join(object.name.to_string()).join("records")) {
+        Ok(records) => records,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut present: Vec<Range<u64>> = Vec::new();
+    for span in spans {
+        let count = usize::try_from(span.end.saturating_sub(span.start)).unwrap_or(0);
+        let mut raw = vec![0u8; count.saturating_mul(CHUNK_RECORD_BYTES)];
+        let offset = span.start.saturating_mul(CHUNK_RECORD_BYTES as u64);
+        read_up_to(&records, offset, &mut raw)?;
+        for (chunk, bytes) in (span.start..).zip(raw.chunks_exact(CHUNK_RECORD_BYTES)) {
+            let mut record = [0u8; CHUNK_RECORD_BYTES];
+            record.copy_from_slice(bytes);
+            // One of an unknown kind is not a valid record: the chunk is absent, as those past the
+            // file's end are.
+            if !ChunkRecord::decode(&record).is_ok_and(|record| record.is_present()) {
+                continue;
+            }
+            match present.last_mut() {
+                Some(last) if last.end == chunk => last.end += 1,
+                _ => present.push(chunk..chunk + 1),
+            }
+        }
+    }
+    Ok(present)
+}
+
 /// What a pass of [`evict_oldest`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvictionReport {
@@ -854,6 +904,8 @@ pub struct EvictionReport {
     pub evicted_bytes: u64,
     /// The entries a reader held, or a writer was making, which the pass left.
     pub in_use: u64,
+    /// The bytes on disk those occupy: no pass frees them until their readers end.
+    pub in_use_bytes: u64,
     /// The entries that could not be removed; the pass went on with the next ones.
     pub failed: u64,
 }
@@ -900,7 +952,10 @@ pub fn evict_oldest(root: &Path, wanted: u64) -> io::Result<EvictionReport> {
                 report.evicted += 1;
                 report.evicted_bytes = report.evicted_bytes.saturating_add(bytes);
             }
-            Ok(Evicted::InUse) => report.in_use += 1,
+            Ok(Evicted::InUse) => {
+                report.in_use += 1;
+                report.in_use_bytes += allocated_bytes(&root.join(&name));
+            }
             Ok(Evicted::Gone) => {}
             Err(error) => {
                 if report.failed == 0 {

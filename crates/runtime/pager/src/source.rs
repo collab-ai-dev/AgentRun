@@ -179,6 +179,22 @@ impl PackedRanges {
         (within < len).then(|| (range.start + within, len - within))
     }
 
+    /// The device pages of the image pages `pages`, those that the part holds, a run for each of
+    /// its ranges.
+    pub fn device_runs<'a>(
+        &'a self,
+        pages: &'a Range<u64>,
+    ) -> impl Iterator<Item = Range<u64>> + 'a {
+        let from = self.ranges.partition_point(|r| r.end <= pages.start);
+        (self.ranges.iter().zip(&self.starts).skip(from))
+            .take_while(|(range, _)| range.start < pages.end)
+            .map(|(range, start)| {
+                let first = range.start.max(pages.start) - range.start;
+                let end = range.end.min(pages.end) - range.start;
+                start + first..start + end
+            })
+    }
+
     /// The device page of image page `page`, where the part holds it.
     pub fn device_page(&self, page: u64) -> Option<u64> {
         let i = self
@@ -207,11 +223,12 @@ pub struct DeviceSource<S> {
 
 impl<S: ByteSource> DeviceSource<S> {
     /// The source of a device of `kind` over `chain` (for a part, seen through the part's
-    /// generations); `readers[g]` reads generation `g`'s data from its object's source.
+    /// generations); `readers[g]` reads generation `g`'s data from its object's source. The readers
+    /// of generations outside the part are let go.
     pub fn new(
         kind: DeviceKind,
         chain: GenerationChain,
-        readers: Vec<(PageFetch, Option<S>)>,
+        mut readers: Vec<(PageFetch, Option<S>)>,
     ) -> Result<Self> {
         let needed = chain.generations().end;
         if readers.len() < needed {
@@ -219,6 +236,10 @@ impl<S: ByteSource> DeviceSource<S> {
                 "a memory device",
                 format!("{} readers for {needed} generations", readers.len()),
             ));
+        }
+        readers.truncate(needed);
+        for below in readers.iter_mut().take(chain.generations().start) {
+            *below = (PageFetch::Empty, None);
         }
         let packed = match kind {
             DeviceKind::Part => Some(PackedRanges::of(&chain)),
@@ -239,6 +260,14 @@ impl<S: ByteSource> DeviceSource<S> {
             .iter()
             .filter_map(|(fetch, _)| fetch.object().map(|object| object.name))
             .collect()
+    }
+
+    /// The size of generation `generation`'s data object; 0 for one with none.
+    pub fn object_size(&self, generation: usize) -> u64 {
+        let reader = self.readers.get(generation);
+        reader
+            .and_then(|(fetch, _)| fetch.object())
+            .map_or(0, |object| object.size)
     }
 
     /// The device's packed ranges (a part's).
@@ -453,6 +482,25 @@ impl<S: ByteSource> DeviceSource<S> {
     /// Consecutive runs of one generation whose bytes touch (or share a frame) are one range.
     pub fn object_ranges(&self, offset: u64, length: u64) -> Vec<(usize, Range<u64>)> {
         self.ranges_of(offset, length, |_, _, _| true)
+    }
+
+    /// Whether some page of `length` device bytes at `offset` holds data; a page past the device
+    /// holds none.
+    pub fn has_data(&self, offset: u64, length: u64) -> bool {
+        let last = offset.saturating_add(length).min(self.len());
+        let mut device_page = offset / PAGE_SIZE;
+        while device_page < last.div_ceil(PAGE_SIZE) {
+            let Ok((page, left)) = self.place(device_page) else {
+                return false;
+            };
+            let limit = (last.div_ceil(PAGE_SIZE) - device_page).min(left);
+            match self.chain.run_from(page, limit) {
+                (PageSource::Data { .. }, _) => return true,
+                (_, 0) => return false,
+                (_, n) => device_page += n,
+            }
+        }
+        false
     }
 
     /// [`DeviceSource::object_ranges`] of the runs that `counts` counts, of a generation's reader,

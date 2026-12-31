@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use agentrun_artifact_format::PageRun;
 
 use super::*;
@@ -53,6 +55,38 @@ fn a_part_clips_the_plan() {
 }
 
 #[test]
+fn the_device_below_a_part_plays_back_what_the_part_does_not_replace() {
+    let c = layered();
+    let (below, part) = (c.window(0, 0).unwrap(), c.window(1, 1).unwrap());
+    let prefetch = runs(&[(0, 8)]);
+    let plan = |mode, prefetch: &[PageRun]| playback_plan_below(mode, &below, &part, prefetch, 0);
+    // The part owns pages 2, 3 and 5.
+    assert_eq!(plan(Playback::Recorded, &prefetch), vec![0..2, 4..5, 6..8]);
+    assert_eq!(
+        plan(Playback::RecordedOrNewest, &[]),
+        vec![0..2, 4..5, 6..8]
+    );
+    assert!(plan(Playback::Off, &prefetch).is_empty());
+}
+
+#[test]
+fn a_part_and_the_device_below_it_share_one_budget() {
+    let pages = 1024u64;
+    let base: Vec<(u64, bool)> = (0..pages).map(|p| (p, false)).collect();
+    let layer: Vec<(u64, bool)> = (100..200).map(|p| (p, false)).collect();
+    let c = chain(pages, &[&base, &layer]);
+    let (below, part) = (c.window(0, 0).unwrap(), c.window(1, 1).unwrap());
+    let prefetch = runs(&[(0, 1000)]);
+    // 1 MiB: 256 pages, of which the part plays back 100.
+    let above = playback_plan(Playback::Recorded, &part, &prefetch, 1, true);
+    assert_eq!(above, vec![100..200]);
+    assert_eq!(
+        playback_plan_below(Playback::Recorded, &below, &part, &prefetch, 1),
+        vec![0..100, 200..256]
+    );
+}
+
+#[test]
 fn the_budget_cuts_the_last_run() {
     let pages = 1024u64;
     let base: Vec<(u64, bool)> = (0..pages).map(|p| (p, false)).collect();
@@ -78,7 +112,7 @@ fn a_plan_lies_in_its_generations_data_objects() {
     let (file, _) = zfile(&data(2));
     let layer = PageFetch::Zfile {
         object: ObjectRef::new(crate::fetch::tests::name(2), file.len() as u64),
-        zfile: ZFile::open(file.as_slice()).unwrap(),
+        zfile: Arc::new(ZFile::open(file.as_slice()).unwrap()),
         frames: Default::default(),
     };
     let fetches = [base, layer];

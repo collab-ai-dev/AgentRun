@@ -42,7 +42,13 @@ struct Kernel {
     calls: Vec<Call>,
     /// Answers for the next installs: pages installed, then the errno that stops it.
     answers: VecDeque<(u64, i32)>,
+    /// Runs once, after the next fill with zeros and before its caller goes on.
+    after_zero: Option<Hook>,
+    /// Runs once, as the next events are handed over.
+    at_read: Option<Hook>,
 }
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 /// A VMM's `userfaultfd` and guest memory stood in for: events wait in a queue behind a
 /// doorbell socket the runtime's reactor watches, and installs fill a map of present pages,
@@ -140,6 +146,9 @@ impl FaultSource for FakeUffd {
             };
         }
         out.extend(kernel.queue.drain(..take));
+        if let Some(hook) = kernel.at_read.take() {
+            hook();
+        }
         // Readable stays readable: events left, or an address space that is gone.
         if !kernel.queue.is_empty() || kernel.gone.is_some() {
             drop(kernel);
@@ -159,7 +168,12 @@ impl FaultSource for FakeUffd {
 
     fn zeropage(&self, start: u64, len: u64, _mode: u64) -> Install {
         self.kernel.lock().calls.push(Call::Zero { at: start, len });
-        self.install(start, len, None)
+        let filled = self.install(start, len, None);
+        let hook = self.kernel.lock().after_zero.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        filled
     }
 
     fn wake(&self, start: u64, len: u64) -> std::io::Result<()> {
@@ -456,7 +470,7 @@ async fn a_discarded_page_joins_the_removal_set_and_faults_back_as_zero() {
     }
     assert!(pager.removed().contains(51) && pager.removed().contains(52));
     assert!(!pager.removed().contains(50), "a part page is not removed");
-    let records = journal_records(&std::fs::read(&journal_path).unwrap());
+    let records = journal_records(&std::fs::read(&journal_path).unwrap()).unwrap();
     assert!(records.contains(&(page..page + 1)), "{records:?}");
     assert!(records.contains(&(51..53)), "{records:?}");
     serving.abort();
@@ -671,4 +685,79 @@ fn a_pager_whose_regions_do_not_hold_the_chain_is_refused() {
         metrics: &METRICS,
     };
     assert!(Pager::new(parts).is_err());
+}
+
+#[tokio::test]
+async fn a_page_removed_right_after_its_zero_fill_is_not_counted_served() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
+    let zero = 4;
+    assert!(!image.is_data(zero));
+    // The guest discards the page between the fill and its count, and the loop records it.
+    let (seen, kernel) = (Arc::clone(&pager), Arc::clone(&uffd));
+    uffd.kernel.lock().after_zero = Some(Box::new(move || {
+        kernel.kernel.lock().pages.remove(&host(zero));
+        let _write = seen.install.write().unwrap();
+        seen.remove(host(zero), host(zero + 1));
+    }));
+    let serving = tokio::spawn({
+        let pager = Arc::clone(&pager);
+        async move { pager.serve(None, false).await }
+    });
+    uffd.push(&[fault(zero)]);
+    for _ in 0..5_000 {
+        if pager.removed().contains(zero) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(pager.removed().contains(zero));
+    // The next touch is answered with a page, not with a wake alone.
+    uffd.push(&[fault(zero)]);
+    assert!(present(&uffd, zero).await.iter().all(|b| *b == 0));
+    assert!(!pager.served().contains(zero));
+    serving.abort();
+}
+
+#[tokio::test]
+async fn no_install_runs_between_a_removals_read_and_its_record() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
+    let (seen, told) = (Arc::clone(&pager), Arc::new(Mutex::new(None)));
+    let tell = Arc::clone(&told);
+    uffd.kernel.lock().at_read = Some(Box::new(move || {
+        *tell.lock() = Some(seen.install.try_read().is_err());
+    }));
+    let serving = tokio::spawn({
+        let pager = Arc::clone(&pager);
+        async move { pager.serve(None, false).await }
+    });
+    uffd.discard(3);
+    for _ in 0..5_000 {
+        if pager.removed().contains(3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(pager.removed().contains(3));
+    assert_eq!(*told.lock(), Some(true), "installs wait for the record");
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_zero_fill_the_kernel_refuses_ends_the_pager() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
+    assert!(!image.is_data(4));
+    // The loop tries it first and then its task.
+    uffd.kernel.lock().answers.extend([(0, 14), (0, 14)]);
+    uffd.push(&[fault(4)]);
+    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("ZEROPAGE"), "{error}");
 }

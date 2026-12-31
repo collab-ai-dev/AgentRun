@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, ShardedCounter};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet, ShardedCounter};
 
 use crate::broker::ReadStatsSnapshot;
 use crate::object::BrokerKind;
@@ -61,6 +61,16 @@ pub(crate) enum FloorWhy {
     Raise,
     /// Requests queued at the origin.
     Cut,
+}
+
+/// The source that a request asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "source")]
+pub(crate) enum AskedSource {
+    /// An origin: an object store, a directory or a registry.
+    Origin,
+    /// Another node.
+    Peer,
 }
 
 /// A quantile of the busiest origin's recent times to a first byte.
@@ -254,7 +264,26 @@ pub struct EngineMetrics {
     peer_busy_reads_total: Counter,
     /// Requests of peers that answered that they do not hold the object.
     peer_lacked_reads_total: Counter,
+    /// Times a peer was left out of reads for a while because its requests failed.
+    pub(crate) peer_cooldowns_total: Counter,
+    /// Times a peer was asked only behind another source for a while, because it began to answer none
+    /// of several reads in a row before that source had brought them whole.
+    pub(crate) peer_outrun_total: Counter,
+    /// From a request of a range to the head of its answer, by the source asked.
+    #[metric(buckets = FIRST_BYTE_EDGES)]
+    pub(crate) source_first_byte_seconds: Histogram<12, AskedSource, { AskedSource::CARDINALITY }>,
+    /// From the first read of a digest with no holder for long to the first hint of one.
+    #[metric(buckets = PEER_HINT_EDGES)]
+    pub(crate) peer_hint_seconds: Histogram<10>,
 }
+
+/// 12 edges from 250 µs to 5 s.
+const FIRST_BYTE_EDGES: [f64; 12] = [
+    0.00025, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+];
+
+/// 10 edges from 50 ms to 120 s.
+const PEER_HINT_EDGES: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 15.0, 60.0, 120.0];
 
 impl std::fmt::Debug for EngineMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

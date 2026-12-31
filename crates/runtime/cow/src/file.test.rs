@@ -420,3 +420,53 @@ fn a_descriptor_holds_its_map_and_part_and_no_payload() {
     // The name stands: a second write is refused.
     assert!(write_descriptor(&path, &descriptor, &map).is_err());
 }
+
+/// A file's reads, counted.
+#[derive(Debug)]
+struct CountedReads(PositionalIo, std::sync::atomic::AtomicUsize);
+
+impl FileIo for CountedReads {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+        self.0.write_at(buf, offset)
+    }
+
+    fn punch_hole(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        self.0.punch_hole(offset, len)
+    }
+
+    fn allocate(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        self.0.allocate(offset, len)
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.0.sync_data()
+    }
+}
+
+#[test]
+fn a_sealed_map_of_many_short_runs_is_read_sixteen_pages_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let pages = 128;
+    let header = header(pages * MAP_PAGE * BLOCK);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    // Every second map page has one block that is owned.
+    for page in (0..pages).step_by(2) {
+        write_block(&file, &header, page * MAP_PAGE + 7, 1);
+    }
+    let sealed = seal_file(&file, &io).unwrap();
+    let counted = CountedReads(io, Default::default());
+    let map = load_sealed_map(&file, &counted, &sealed).unwrap();
+    for page in 0..pages {
+        let owned = map.get(page * MAP_PAGE + 7) == Some(Ownership::Data);
+        assert_eq!(owned, page % 2 == 0, "page {page}");
+    }
+    let reads = counted.1.into_inner();
+    assert!(reads <= 1 + 8, "the CRC table and eight reads: {reads}");
+}

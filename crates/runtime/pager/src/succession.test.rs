@@ -11,9 +11,10 @@ fn the_journal_keeps_whole_records() {
     journal.append(100..101).unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
     assert_eq!(bytes.len(), 32);
-    assert_eq!(journal_records(&bytes), vec![3..7, 100..101]);
+    assert_eq!(journal_records(&bytes).unwrap(), vec![3..7, 100..101]);
     bytes.extend_from_slice(&[1, 2, 3]);
-    assert_eq!(journal_records(&bytes).len(), 2);
+    let torn = journal_records(&bytes).unwrap_err();
+    assert!(torn.to_string().contains("torn"), "{torn}");
 }
 
 #[test]
@@ -30,6 +31,7 @@ fn removals_load_from_the_bitmap_and_the_journal() {
     bad.extend_from_slice(&10u64.to_le_bytes());
     bad.extend_from_slice(&200u64.to_le_bytes());
     assert!(load_removals(&set, None, &bad).is_err());
+    assert!(load_removals(&set, None, &journal[..15]).is_err());
     assert!(load_removals(&set, Some(&GenerationBitmap::new(64)), &[]).is_err());
 }
 

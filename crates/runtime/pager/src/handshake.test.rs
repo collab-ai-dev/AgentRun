@@ -2,6 +2,7 @@ use std::io::IoSlice;
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
 
+use agentrun_uffd_sys::UFFD_USER_MODE_ONLY;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
 use super::*;
@@ -72,7 +73,31 @@ async fn another_peer_is_refused() {
     assert!(socket.accept(8192).await.is_err());
 }
 
+/// A process of its own: another test of this one may hold a `userfaultfd` meanwhile.
 #[test]
 fn a_process_without_a_userfaultfd_is_not_taken_over() {
-    assert!(take_over(std::process::id() as i32).is_err());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let taken = take_over(pid, read_start_time(pid).unwrap());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(taken.unwrap_err().to_string().contains("userfaultfd"));
+}
+
+/// A process with a `userfaultfd` that took the number of the VMM asked for is not that VMM. A host
+/// that gives this user no `userfaultfd` says so.
+#[test]
+fn a_process_that_started_later_is_not_taken_over() {
+    let _own = match Userfaultfd::open(UFFD_USER_MODE_ONLY) {
+        Ok(own) => own,
+        Err(error) => {
+            eprintln!("skipped: the kernel gives this process no userfaultfd: {error}");
+            return;
+        }
+    };
+    let error = take_over(me().pid, me().start_time + 1).unwrap_err();
+    assert!(error.to_string().contains("started at"), "{error}");
 }

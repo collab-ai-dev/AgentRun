@@ -43,9 +43,11 @@ mod object;
 mod plan;
 mod provider;
 mod recover;
+mod requests;
 mod scheduler;
 mod settling;
 mod source;
+mod staged;
 mod stream;
 
 pub use broker::{
@@ -55,7 +57,7 @@ pub use budget::{ByteRoom, RoomGuard};
 pub use byte_source::BrokerObject;
 pub use cache::{
     ABSENT_MEMORY, CacheCounters, ChunkStore, EvictionReport, Forgotten, SparseCache, WRITE_PIECE,
-    WholeCopy, evict_oldest, run_records,
+    WholeCopy, evict_oldest, present_runs, run_records,
 };
 pub use delivered::Delivered;
 pub use discovery::{
@@ -82,6 +84,7 @@ pub use plan::{PlanMode, SourcePlan, built_in};
 pub use provider::{
     InFlight, ProviderChoice, ProviderOutcome, ProviderRecord, Providers, SplitMix64,
 };
+pub use requests::{Joined, Want, join_wants};
 pub use scheduler::{
     BACKGROUND_BUDGET, BACKGROUND_CLASSES, DEMAND_CEILING, DemandCeiling, FLOOR_INTERVAL,
     FloorChange, FloorRules, FloorTimes, GuestWait, MEMORY_FILL_FLOOR, Permit, RequestClass,
@@ -93,4 +96,5 @@ pub use source::{
     BoxFuture, FetchRequest, MissingReport, ObjectStorageAuth, ObjectStorageSource, OriginSource,
     Priority, ProviderKey, RemoteSource, SourceBody, SourceFailure, SourceFault, SourceKind,
 };
+pub use staged::{STAGING_DIR, StagedFile, copying_mark, is_at, remove_staged, staged_in};
 pub use stream::{Streams, Widening, WindowRules};

@@ -5,9 +5,14 @@
 //! come in segments of 512, each allocated by the first read that reaches it, up to 16,384 slots;
 //! a read past them is not recorded. A full record costs one load.
 //!
+//! A device that plays a plan back records behind it: the plan's pages come first, in the plan's
+//! order, whether or not the playback ends, and a read of them takes no slot. So what one restore
+//! played back is not lost to the next.
+//!
 //! [`ReadRecord::runs`] normalizes what was recorded: first-read order, each page once, clipped to
 //! the image, a run joined to the one before it where they touch, at most 16,384 runs.
 
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -32,6 +37,10 @@ type Segment = Box<[AtomicU64]>;
 #[derive(Debug)]
 pub struct ReadRecord {
     pages: u64,
+    /// What the device plays back, in that order.
+    plan: Vec<PageRun>,
+    /// The same pages in the image's order, runs that touch joined.
+    planned: Vec<Range<u64>>,
     next: AtomicUsize,
     segments: [OnceLock<Segment>; SEGMENTS],
 }
@@ -39,20 +48,55 @@ pub struct ReadRecord {
 impl ReadRecord {
     /// An empty record of an image of `pages` pages.
     pub fn new(pages: u64) -> Self {
+        ReadRecord::behind(pages, &[])
+    }
+
+    /// A record of an image of `pages` pages whose device plays back `plan`, no read yet.
+    pub fn behind(pages: u64, plan: &[Range<u64>]) -> Self {
+        let mut sorted = plan.to_vec();
+        sorted.retain(|run| !run.is_empty());
+        sorted.sort_unstable_by_key(|run| run.start);
+        let mut planned: Vec<Range<u64>> = Vec::with_capacity(sorted.len());
+        for run in sorted {
+            match planned.last_mut() {
+                Some(last) if run.start <= last.end => last.end = last.end.max(run.end),
+                _ => planned.push(run),
+            }
+        }
         ReadRecord {
             pages,
+            plan: (plan.iter())
+                .map(|run| PageRun {
+                    first_page: run.start,
+                    pages: run.end.saturating_sub(run.start),
+                })
+                .collect(),
+            planned,
             next: AtomicUsize::new(0),
             segments: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 
+    /// What the device plays back, in that order.
+    pub fn plan(&self) -> &[PageRun] {
+        &self.plan
+    }
+
+    /// Whether the plan has every page of a read of `count` pages from `first`.
+    fn is_planned(&self, first: u64, count: u64) -> bool {
+        let end = first.saturating_add(count).min(self.pages);
+        let at = self.planned.partition_point(|run| run.start <= first);
+        (at.checked_sub(1).and_then(|at| self.planned.get(at))).is_some_and(|run| run.end >= end)
+    }
+
     /// Records a read of `count` pages from `first`; a read of no page, one that starts past the
-    /// image, and one past the record's last slot are not recorded.
+    /// image, one of pages that are all the plan's, and one past the record's last slot are not
+    /// recorded.
     pub fn record(&self, first: u64, count: u64) {
         if count == 0 || first >= self.pages || first > MAX_FIRST {
             return;
         }
-        if self.next.load(Ordering::Relaxed) >= RECORD_SLOTS {
+        if self.full() || self.is_planned(first, count) {
             return;
         }
         let slot = self.next.fetch_add(1, Ordering::Relaxed);
@@ -67,7 +111,8 @@ impl ReadRecord {
         );
     }
 
-    /// The reads recorded so far, the full record's included; the measure of its growth.
+    /// The reads recorded so far, the full record's included and the plan's not; the measure of
+    /// its growth.
     pub fn reads(&self) -> usize {
         self.next.load(Ordering::Relaxed).min(RECORD_SLOTS)
     }
@@ -89,8 +134,9 @@ impl ReadRecord {
         })
     }
 
-    /// The record normalized: first-read order, each page once, clipped to the image, a run joined
-    /// to the one before it where they touch, at most [`MAX_MEMORY_PREFETCH`] runs.
+    /// The record normalized: the plan, then first-read order, each page once, clipped to the
+    /// image, a run joined to the one before it where they touch, at most [`MAX_MEMORY_PREFETCH`]
+    /// runs.
     pub fn runs(&self) -> Vec<PageRun> {
         self.runs_at_most(MAX_MEMORY_PREFETCH)
     }
@@ -98,9 +144,20 @@ impl ReadRecord {
     /// The record normalized as [`ReadRecord::runs`] normalizes it, at most `most` runs: a
     /// record of a disk's blocks is bound by its chain's prefetch list.
     pub fn runs_at_most(&self, most: usize) -> Vec<PageRun> {
+        self.runs_after(&[], most)
+    }
+
+    /// The runs of `earlier`, a record of the same image, and then what this one has beside them,
+    /// normalized as [`ReadRecord::runs_at_most`] normalizes them.
+    pub fn runs_after(&self, earlier: &[PageRun], most: usize) -> Vec<PageRun> {
+        let known = (earlier.iter().chain(&self.plan)).map(|run| (run.first_page, run.pages));
+        self.normalized(known.chain(self.slots()), most)
+    }
+
+    fn normalized(&self, reads: impl Iterator<Item = (u64, u64)>, most: usize) -> Vec<PageRun> {
         let mut seen = PageBits::new(self.pages);
         let mut runs: Vec<PageRun> = Vec::new();
-        for (first, count) in self.slots() {
+        for (first, count) in reads {
             let end = first.saturating_add(count).min(self.pages);
             let mut page = first;
             while page < end {

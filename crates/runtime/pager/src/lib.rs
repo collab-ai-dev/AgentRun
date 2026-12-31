@@ -3,6 +3,8 @@
 //!
 //! - [`GenerationChain`]: which generation owns each page, zero or data, and where a data page
 //!   lies in its generation's packed data; a window of it is a part.
+//! - [`DecodedGeneration`]: one generation out of its objects' bytes, which every reader of it can
+//!   share.
 //! - [`PageFetch`]: a generation's data pages read from its raw object or its ZFile frames,
 //!   through a [`DataReader`] (the range broker), piece by piece.
 //! - [`plan_span`]: a fault's span; [`InFlight`]: coalescing of spans in flight; [`PageSet`]:
@@ -23,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod chain;
+mod decoded;
 mod error;
 mod fault;
 mod fetch;
@@ -35,6 +38,9 @@ mod metrics;
 mod peer;
 mod playback;
 mod prefault;
+#[cfg(test)]
+#[path = "properties.test.rs"]
+mod properties;
 mod reads;
 mod sets;
 mod source;
@@ -42,6 +48,7 @@ mod span;
 mod succession;
 
 pub use chain::{GenerationChain, GenerationPages, PageSource};
+pub use decoded::{DecodedGeneration, WeakGeneration};
 pub use error::{PagerError, Result};
 pub use fault::{
     DEFER_WAIT, EVENTS_PER_READ, FaultEnd, FaultSource, HANDSHAKE_WAIT, INLINE_ZERO_FAULTS, Pager,
@@ -59,7 +66,8 @@ pub use inflight::{Claim, InFlight, Released, SpanGuard};
 pub use metrics::{METRICS, PagerMetrics};
 pub use peer::{PeerIdentity, read_start_time, staging_name, start_time_of};
 pub use playback::{
-    DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, plan_extents, playback_plan, windows,
+    DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, plan_extents, playback_plan, playback_plan_below,
+    windows,
 };
 pub use prefault::{
     FairPermits, NODE_PREFAULT_READS, POOL_IDLE, PREFAULT_READ, Permit, PrefaultDevice,

@@ -214,6 +214,18 @@ impl OriginSource {
     }
 }
 
+/// Refuses an answer whose store holds an object of another size than `size` under the name: its
+/// bytes are another object's, whatever a block's check would say of them.
+fn of_size(total: Option<u64>, size: u64) -> Result<(), SourceFailure> {
+    match total.filter(|total| *total != size) {
+        None => Ok(()),
+        Some(total) => Err(SourceFailure::new(
+            SourceFault::NotHere,
+            format!("the store holds {total} bytes under the name of an object of {size}"),
+        )),
+    }
+}
+
 impl RemoteSource for OriginSource {
     fn kind(&self) -> SourceKind {
         SourceKind::ObjectStorage
@@ -246,6 +258,7 @@ impl RemoteSource for OriginSource {
                         report.missing(&key);
                     }
                 })?;
+            of_size(stream.total(), request.object.size)?;
             Ok(Box::new(StreamBody(stream)) as Box<dyn SourceBody>)
         })
     }
@@ -358,6 +371,7 @@ impl RemoteSource for ObjectStorageSource {
                 .client
                 .get_range(http, request.offset, request.length, auth)
                 .await?;
+            of_size(body.total(), request.object.size)?;
             Ok(Box::new(HttpBody(body)) as Box<dyn SourceBody>)
         })
     }

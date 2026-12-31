@@ -5,13 +5,14 @@
 //! `(1 + active_bytes / 64 KiB) × max(latency_µs, 1,000) / weight`, where `active_bytes` are this
 //! node's bytes in flight to it and `latency_µs` an average updated as `old − old / 8 + new / 8`
 //! (unknown latency starts neutral at 1 ms). A failed read cools the provider down for 1 s,
-//! doubling to 30 s. A provider that answers busy is passed over for 100 ms and counts as no
-//! failure; a busy answer to a background read passes it over for background reads only. One that
-//! lacks an object is not asked for that object for 10 s and serves its others meanwhile. One
-//! whose bytes of an object failed their format's check, where another source's passed, is not
-//! asked for that object for 60 s, and with a second object in 10 minutes for none for 10 minutes.
-//! A node
-//! has at most the reads in flight to one provider that the provider last granted it, and 8 before
+//! doubling to 30 s; reads that fail together count once. One that began to answer none of 8 reads
+//! in a row before another source had brought them whole is *outrun*: for as long, a guest's read asks
+//! it only once the other source is silent or fails. A provider that answers busy is passed over for
+//! 100 ms and counts as no failure; a busy answer to a background read passes it over for background
+//! reads only. One that lacks an object is not asked for that object for 10 s and serves its others
+//! meanwhile. One whose bytes of an object failed their format's check, where another source's
+//! passed, is not asked for that object for 60 s, and with a second object in 10 minutes for none for
+//! 10 minutes. A node has at most the reads in flight to one provider that the provider last granted it, and 8 before
 //! the first answer; a read past it is answered busy by the node itself, with no round trip. A
 //! background read that leads with a provider waits for its place there: 250 ms from the last read
 //! the provider served, and 1 s in all.
@@ -27,6 +28,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::metrics::METRICS;
 use crate::source::ProviderKey;
 
 /// Reads in flight to a provider before its first answer.
@@ -35,6 +37,9 @@ pub const INITIAL_CONCURRENCY: u32 = 8;
 pub const FIRST_COOLDOWN: Duration = Duration::from_secs(1);
 /// The longest cool-down.
 pub const MAX_COOLDOWN: Duration = Duration::from_secs(30);
+/// The reads in a row that a provider did not begin to answer before another source had brought them
+/// whole, after which no guest's read asks it at once.
+pub const OUTRUN_AFTER: u32 = 8;
 /// How long a busy provider is passed over.
 pub const BUSY_PASS: Duration = Duration::from_millis(100);
 /// How long a background read waits for a place at the provider it leads with while that serves no
@@ -92,6 +97,9 @@ struct RecordState {
     latency_us: Option<u64>,
     failures: u32,
     cooled_until: Option<Instant>,
+    /// The reads since its last answer that another source brought whole before it answered.
+    outrun: u32,
+    outrun_until: Option<Instant>,
     busy_until: Option<Instant>,
     busy_background_until: Option<Instant>,
     served_at: Option<Instant>,
@@ -173,6 +181,8 @@ impl ProviderRecord {
                 latency_us: None,
                 failures: 0,
                 cooled_until: None,
+                outrun: 0,
+                outrun_until: None,
                 busy_until: None,
                 busy_background_until: None,
                 served_at: None,
@@ -232,6 +242,29 @@ impl ProviderRecord {
     /// Whether it is passed over at `now` for a failure, and not only for being busy.
     pub fn cooled(&self, now: Instant) -> bool {
         self.state.lock().passed_until().is_some_and(|t| now < t)
+    }
+
+    /// Another source brought a read whole before this one began to answer it. A process that is
+    /// stopped takes a request and never answers: no read of it fails while the other source is
+    /// quick, and every read would ask it for nothing.
+    pub fn outran(&self, now: Instant) {
+        let mut state = self.state.lock();
+        // Reads that were under way together say it once.
+        if state.outrun_until.is_some_and(|until| now < until) {
+            return;
+        }
+        state.outrun = state.outrun.saturating_add(1);
+        let Some(passes) = state.outrun.checked_sub(OUTRUN_AFTER) else {
+            return;
+        };
+        state.outrun_until = Some(now + cooldown(passes));
+        drop(state);
+        METRICS.peer_outrun_total.inc();
+    }
+
+    /// Whether guests' reads ask another source first at `now`.
+    pub fn is_outrun(&self, now: Instant) -> bool {
+        (self.state.lock().outrun_until).is_some_and(|until| now < until)
     }
 
     /// Its bytes of `object` failed their format's check, where those of another source passed.
@@ -314,6 +347,20 @@ impl ProviderRecord {
         })
     }
 
+    /// The provider answered: what failed before is held against it no more.
+    fn answers_again(&self, state: &mut RecordState) {
+        if state.cooled_until.take().is_some() {
+            tracing::info!(
+                peer = ?self.key,
+                failures = state.failures,
+                "a peer that was left out of reads answers again"
+            );
+        }
+        state.failures = 0;
+        state.outrun = 0;
+        state.outrun_until = None;
+    }
+
     /// Ends a read.
     pub fn finish(&self, mut read: InFlight, outcome: ProviderOutcome, now: Instant) {
         read.open = false;
@@ -323,8 +370,7 @@ impl ProviderRecord {
         state.used_at = now;
         match outcome {
             ProviderOutcome::Lacks(object) => {
-                state.failures = 0;
-                state.cooled_until = None;
+                self.answers_again(&mut state);
                 state.pass_over(object, now, LACKS_FOR);
             }
             ProviderOutcome::Served { granted } => {
@@ -334,9 +380,8 @@ impl ProviderRecord {
                     None => sample,
                     Some(old) => old - old / 8 + sample / 8,
                 });
-                state.failures = 0;
+                self.answers_again(&mut state);
                 state.served_at = Some(now);
-                state.cooled_until = None;
                 state.granted = granted.or(state.granted);
                 let most = state.granted.unwrap_or(INITIAL_CONCURRENCY);
                 state.background_room =
@@ -355,17 +400,32 @@ impl ProviderRecord {
                 }
             }
             ProviderOutcome::Failed => {
-                state.failures = state.failures.saturating_add(1);
-                let doublings = state.failures.saturating_sub(1).min(16);
-                let cooldown = FIRST_COOLDOWN
-                    .saturating_mul(1u32 << doublings)
-                    .min(MAX_COOLDOWN);
-                state.cooled_until = Some(now + cooldown);
+                // A read that was under way as the cooldown began says nothing more: what fails
+                // together counts once.
+                if state.cooled_until.is_none_or(|until| until <= now) {
+                    let cooldown = cooldown(state.failures);
+                    state.failures = state.failures.saturating_add(1);
+                    METRICS.peer_cooldowns_total.inc();
+                    tracing::info!(
+                        peer = ?self.key,
+                        failures = state.failures,
+                        cooldown_ms = u64::try_from(cooldown.as_millis()).unwrap_or(u64::MAX),
+                        "a peer is left out of reads: its requests fail"
+                    );
+                    state.cooled_until = Some(now + cooldown);
+                }
             }
         }
         drop(state);
         self.ended.notify_waiters();
     }
+}
+
+/// The cooldown after `before` others with no answer between them.
+fn cooldown(before: u32) -> Duration {
+    FIRST_COOLDOWN
+        .saturating_mul(1u32 << before.min(16))
+        .min(MAX_COOLDOWN)
 }
 
 impl Drop for InFlight {

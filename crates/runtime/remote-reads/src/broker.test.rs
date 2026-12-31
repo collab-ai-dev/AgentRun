@@ -1377,6 +1377,108 @@ async fn a_busy_or_failing_peer_is_passed_over() {
     );
 }
 
+/// What a peer does to the reads that ask it, how often a second's reads may ask it, and whether it
+/// is passed over for its failures.
+struct Trouble {
+    what: &'static str,
+    step: Step,
+    asked_at_most: usize,
+    cooled: bool,
+}
+
+/// Guests read from the origin while their peer is in trouble: each has its bytes about as soon as
+/// from the origin alone, the peer is soon asked no more, and it is asked again once it is well.
+#[tokio::test(start_paused = true)]
+async fn a_peer_in_trouble_costs_the_guests_no_time() {
+    const ROUNDS: u64 = 12;
+    const GUESTS: u64 = 8;
+    const APART: u64 = 16;
+    let origins = Duration::from_millis(30);
+    let hour = Duration::from_secs(3600);
+    let first_reads = crate::provider::INITIAL_CONCURRENCY as usize;
+    let troubles = [
+        Trouble {
+            what: "killed",
+            step: Step::Fail(SourceFault::NotNow),
+            asked_at_most: first_reads,
+            cooled: true,
+        },
+        Trouble {
+            what: "stopped",
+            step: Step::Slow(hour),
+            asked_at_most: 2 * first_reads,
+            cooled: false,
+        },
+        Trouble {
+            what: "behind a slow link",
+            step: Step::Slow(Duration::from_millis(200)),
+            asked_at_most: 2 * first_reads,
+            cooled: false,
+        },
+        Trouble {
+            what: "stopped amid its answers",
+            step: Step::StallAfter(100),
+            asked_at_most: (ROUNDS * GUESTS) as usize,
+            cooled: false,
+        },
+        Trouble {
+            what: "full",
+            step: Step::Fail(SourceFault::Busy),
+            asked_at_most: (ROUNDS * GUESTS) as usize,
+            cooled: false,
+        },
+    ];
+    for (n, trouble) in (0u8..).zip(troubles) {
+        let what = trouble.what;
+        let size = (ROUNDS + 2) * GUESTS * APART * K;
+        let o = object(140 + n, size);
+        let data = pattern(size as usize, n);
+        let origin = Arc::new(Fake::new(&[(o, &data)]));
+        origin.behavior.lock().latency = origins;
+        let (endpoint, peer) = peer_fake(o, &data, 1);
+        peer.behavior.lock().then = trouble.step;
+        let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+        let record = rig.engine.providers().record(&endpoint.provider(), 1);
+        // Guests that read far apart: no read finds what another one brought.
+        let round = async |round: u64| {
+            let reads: Vec<_> = (0..GUESTS)
+                .map(|guest| {
+                    let broker = rig.broker.clone();
+                    let at = (round * GUESTS + guest) * APART * K;
+                    tokio::spawn(async move {
+                        let asked = Instant::now();
+                        let got = read(&broker, &o, at, 4096, ReadKind::Guest).await;
+                        (at as usize, got, asked.elapsed())
+                    })
+                })
+                .collect();
+            for one in reads {
+                let (at, got, took) = one.await.unwrap();
+                assert_eq!(got.unwrap(), &data[at..at + 4096], "{what}");
+                assert!(took < origins * 2, "{what}: {took:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        for n in 0..ROUNDS {
+            round(n).await;
+        }
+        let asked = peer.requests().len();
+        assert!(
+            asked >= 1 && asked <= trouble.asked_at_most,
+            "{what}: {asked}"
+        );
+        assert_eq!(record.cooled(Instant::now()), trouble.cooled, "{what}");
+        // Well again: once the time it is left out for is over, it answers before the origin does.
+        peer.behavior.lock().then = Step::Serve;
+        tokio::time::sleep(crate::provider::MAX_COOLDOWN).await;
+        round(ROUNDS).await;
+        round(ROUNDS + 1).await;
+        assert!(peer.requests().len() > asked, "{what}");
+        let now = Instant::now();
+        assert!(!record.cooled(now) && !record.is_outrun(now), "{what}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_withdrawn_span_is_fetched_again() {
     let o = object(15, 32 * K);
@@ -2015,7 +2117,9 @@ async fn a_guest_does_not_wait_on_a_silent_source_of_another_backing() {
         Arc::new(Fake::new(&[(o, &data)])),
         Arc::new(Fake::new(&[(o, &data)])),
     );
-    silent.behavior.lock().then = Step::StallAfter(1);
+    // One byte came, and none with the attempts after it: a byte of theirs would be progress.
+    silent.script(&[Step::StallAfter(1)]);
+    silent.behavior.lock().then = Step::StallAfter(0);
     let rig = single(BrokerKind::Disk, &silent);
     let other = beside(&rig, BrokerKind::Disk, &good);
     let first = {

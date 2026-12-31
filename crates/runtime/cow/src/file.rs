@@ -8,7 +8,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use agentrun_block_sys::{DataExtents, FileMapping};
+use agentrun_block_sys::{DataExtents, FileMapping, data_from};
 use snafu::{ResultExt, ensure};
 
 use crate::delta::{
@@ -236,9 +236,10 @@ pub(crate) fn holds_only_its_header(file: &File, header: &DeltaHeader) -> Result
         .map(|run| run.is_none())
 }
 
-/// Loads a sealed delta's complete map, after its exact length: one seek for data to the next
-/// map page that holds data, one read of that page and up to 15 after it, each page's CRC checked as it loads; a
-/// page passed over is a hole, whose CRC must be the CRC of a page of zeros.
+/// Loads a sealed delta's complete map, after its exact length: one seek to the next map page
+/// that holds data and one read of it and of up to 15 after it, whatever holes are among them, each
+/// page's CRC checked as it loads. A page passed over is a hole, whose CRC must be the CRC of a page
+/// of zeros. The restores of one checkpoint seek in one file at once, under its inode's lock.
 pub fn load_sealed_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Result<OwnershipMap> {
     ensure!(
         header.sealed,
@@ -254,27 +255,27 @@ pub fn load_sealed_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Re
     let pages = layout.map_pages();
     let mut loaded = vec![false; pages as usize];
     let start = layout.map_offset();
+    let end = start + layout.map_len;
     let mut batch = vec![0u8; (MAP_READ_PAGES * MAP_PAGE) as usize];
     let mut next = 0u64;
-    for run in DataExtents::new(file, start..start + layout.map_len) {
-        let run = run.context(BlockSnafu)?;
-        let mut page = ((run.start - start) / MAP_PAGE).max(next);
-        let last = (run.end - start).div_ceil(MAP_PAGE).min(pages);
-        while page < last {
-            let count = MAP_READ_PAGES.min(pages - page);
-            let bytes = &mut batch[..(count * MAP_PAGE) as usize];
-            read_full(io, bytes, start + page * MAP_PAGE, "read the sealed map")?;
-            for (i, chunk) in bytes.chunks_exact(PAGE).enumerate() {
-                let p = page + i as u64;
-                if chunk.iter().any(|b| *b != 0) {
-                    map.load_sealed_page(p, chunk, &crcs).context(FormatSnafu)?;
-                }
-                // A page of zeros is checked with the pages passed over.
-                loaded[p as usize] = chunk.iter().any(|b| *b != 0);
-            }
-            page += count;
-            next = page;
+    while let Some(data) = data_from(file, start + next * MAP_PAGE, end).context(BlockSnafu)? {
+        let page = (data - start) / MAP_PAGE;
+        let count = MAP_READ_PAGES.min(pages.saturating_sub(page));
+        if count == 0 {
+            break;
         }
+        let bytes = &mut batch[..(count * MAP_PAGE) as usize];
+        read_full(io, bytes, start + page * MAP_PAGE, "read the sealed map")?;
+        for (i, chunk) in bytes.chunks_exact(PAGE).enumerate() {
+            // A page of zeros is checked with the pages passed over.
+            if chunk.iter().all(|b| *b == 0) {
+                continue;
+            }
+            let p = page + i as u64;
+            map.load_sealed_page(p, chunk, &crcs).context(FormatSnafu)?;
+            loaded[p as usize] = true;
+        }
+        next = page + count;
     }
     for (page, loaded) in loaded.iter().enumerate() {
         if *loaded {
