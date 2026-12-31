@@ -183,25 +183,32 @@ fn members_expire_and_are_bounded() {
 }
 
 #[test]
-fn interests_are_noted_once_and_posted_sixty_four_at_a_time() {
+fn a_read_without_a_holder_for_long_is_an_interest_and_an_empty_answer_ends_no_hint() {
+    let t0 = Instant::now();
     let mut discovery = Discovery::new();
-    let interest = |n: u8, blob: &str| Interest {
-        digest: digest(n),
-        kind: InterestKind::Manifest,
-        blob: blob.to_owned(),
+    let interest = || Interest {
+        digest: digest(1),
+        kind: InterestKind::Document,
+        blob: "first".to_owned(),
         tenant: None,
         artifact: None,
     };
-    for n in 0..100u8 {
-        discovery.note_interest(interest(n, "first"));
-        discovery.note_interest(interest(n, "second"));
-    }
-    let first = discovery.interests();
-    assert_eq!(first.len(), MAX_INTERESTS);
-    // A digest noted again keeps its first read.
-    assert_eq!(first[0], interest(0, "first"));
-    discovery.forget_interest(&digest(0));
-    assert_eq!(discovery.interests()[0].digest, digest(1));
+    assert!(discovery.look(&digest(1), t0, interest).is_empty());
+    assert_eq!(discovery.interests(t0), vec![interest()]);
+
+    let until = t0 + Duration::from_secs(120);
+    discovery.apply_hints(digest(1), vec![holder(1, until)], t0);
+    assert_eq!(discovery.look(&digest(1), t0, interest).len(), 1);
+    assert!(discovery.interests(t0).is_empty());
+
+    // The hints end soon: the cell is asked again while the holder still serves, and a cell that
+    // knows none at that moment takes nothing away.
+    let late = t0 + Duration::from_secs(80);
+    assert_eq!(discovery.look(&digest(1), late, interest).len(), 1);
+    assert_eq!(discovery.interests(late), vec![interest()]);
+    discovery.apply_hints(digest(1), Vec::new(), late);
+    assert_eq!(discovery.holders(&digest(1), late).len(), 1);
+    assert!(discovery.holders(&digest(1), until).is_empty());
 }
 
 #[test]

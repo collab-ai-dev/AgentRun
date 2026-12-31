@@ -10,7 +10,8 @@ use crate::source::SourceKind;
 
 /// The most peers a plan names.
 pub const MAX_SECONDARIES: usize = 31;
-/// Lifetime attempt starts of the built-in plan.
+/// The attempts a background fetch of the built-in plan starts at most, and those after which a guest's
+/// fetch starts no optional one: a guest's failovers end at its deadline alone.
 pub const BUILT_IN_TOTAL_ATTEMPTS: u16 = 8;
 
 /// How a plan runs its sources.
@@ -51,7 +52,7 @@ impl SourcePlan {
                 .saturating_sub(self.reserved_failover_attempts)
     }
 
-    /// Whether a failover may start after `started`.
+    /// Whether background work may start a failover after `started`.
     pub fn failover_allowed(&self, started: u16) -> bool {
         started < self.max_total_attempts
     }

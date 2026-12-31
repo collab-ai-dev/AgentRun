@@ -1,7 +1,10 @@
 use agentrun_identity::ObjectDigest;
 
+use bytes::Bytes;
+
 use super::*;
 use crate::object::CHUNK;
+use crate::source::SourceKind;
 
 fn object(n: u8, size: u64) -> ObjectRef {
     ObjectRef::new(ObjectName::Content(ObjectDigest::from_bytes([n; 32])), size)
@@ -89,19 +92,23 @@ fn each_slow_reader_keeps_its_own_trigger() {
         from: at + 16,
         window: 16,
     };
-    assert_eq!(entry.fire(0), None);
+    assert_eq!(entry.fire(&(0..1)), None);
     entry.arm(trigger(0), 2);
     entry.arm(trigger(100), 2);
-    assert_eq!(entry.fire(16), None);
-    assert_eq!(entry.fire(115), Some(trigger(100)));
-    assert_eq!(entry.fire(115), None, "it fires once");
-    assert_eq!(entry.fire(0), Some(trigger(0)));
+    assert_eq!(entry.fire(&(16..17)), None);
+    // A read that begins before the window and ends in it reached it.
+    entry.arm(trigger(40), 3);
+    assert_eq!(entry.fire(&(38..40)), None);
+    assert_eq!(entry.fire(&(38..41)), Some(trigger(40)));
+    assert_eq!(entry.fire(&(115..116)), Some(trigger(100)));
+    assert_eq!(entry.fire(&(115..116)), None, "it fires once");
+    assert_eq!(entry.fire(&(0..1)), Some(trigger(0)));
     // Past the most that is kept the oldest goes.
     for at in [0, 100, 200] {
         entry.arm(trigger(at), 2);
     }
-    assert_eq!(entry.fire(0), None);
-    assert_eq!(entry.fire(200), Some(trigger(200)));
+    assert_eq!(entry.fire(&(0..1)), None);
+    assert_eq!(entry.fire(&(200..201)), Some(trigger(200)));
 }
 
 #[test]
@@ -119,4 +126,44 @@ fn an_entry_keeps_as_many_streams_as_its_readers_need() {
     assert_eq!(entry.rules(rules).streams, 16);
     entry.leave();
     assert_eq!(entry.rules(rules), rules);
+}
+
+/// Only the source that brought every byte of a span is held to have, and only for a flight that left
+/// lately.
+#[tokio::test(start_paused = true)]
+async fn an_entry_tells_who_alone_brought_a_span() {
+    let entry = ObjectEntry::default();
+    let admitted = |bucket: bool| {
+        SourceId::Admitted(if bucket {
+            SourceKind::ObjectStorage
+        } else {
+            SourceKind::Registry
+        })
+    };
+    let one = flight(1, 4..8);
+    entry.lock().insert(&one);
+    let start = 4 * CHUNK;
+    let bytes = Bytes::from(vec![1u8; CHUNK as usize]);
+    for chunk in 0..4 {
+        let source = admitted(chunk < 3);
+        let at = start + chunk * CHUNK;
+        assert_eq!(
+            one.deliver_counted(at, bytes.clone(), &source, |_| {}),
+            CHUNK
+        );
+    }
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        entry.brought(&(start..start + 10), now),
+        None,
+        "still fetched"
+    );
+    assert!(entry.release(&one));
+    let brought = |from: u64, to: u64, now| entry.brought(&(start + from..start + to), now);
+    assert_eq!(brought(100, 3 * CHUNK, now), Some(admitted(true)));
+    assert_eq!(brought(3 * CHUNK, 4 * CHUNK, now), Some(admitted(false)));
+    assert_eq!(brought(2 * CHUNK, 4 * CHUNK, now), None);
+    assert_eq!(brought(3 * CHUNK, 5 * CHUNK, now), None);
+    let later = now + BLAMED_FOR + std::time::Duration::from_millis(1);
+    assert_eq!(brought(0, 10, later), None);
 }

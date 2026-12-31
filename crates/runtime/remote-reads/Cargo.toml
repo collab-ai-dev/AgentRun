@@ -19,13 +19,12 @@ ahash.workspace = true
 bytes.workspace = true
 http.workspace = true
 parking_lot.workspace = true
+# `pwritev`: a run's frames go to the sparse cache together. On Linux also `preadv2` with
+# `RWF_NOWAIT`: a ring thread's local reads that never wait on the disk.
+rustix.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# `preadv2` with `RWF_NOWAIT`: a ring thread's local reads that never wait on the disk.
-rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

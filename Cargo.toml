@@ -122,7 +122,8 @@ agentrun-macos-sys = { path = "crates/guest/macos-sys" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time", "sync"] }
 tokio-util = "0.7"
 tokio-stream = "0.1"
-# The desktop gateway splits a browser's WebSocket into its two directions (StreamExt::split).
+# The desktop gateway splits a browser's WebSocket into its two directions (StreamExt::split); the
+# pager reads the runs of one request together.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 
 # ---- HTTP: the node control API, the public API, the facade

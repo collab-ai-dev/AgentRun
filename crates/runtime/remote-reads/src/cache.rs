@@ -14,7 +14,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, IoSlice, Seek, SeekFrom};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -32,10 +32,14 @@ use crate::object::{CHUNK, ObjectRef};
 
 /// The largest piece one cache write writes.
 pub const WRITE_PIECE: usize = 256 << 10;
+/// The most pieces one write gathers.
+const MOST_SLICES: usize = 256;
 /// How long an absent entry is remembered.
 pub const ABSENT_MEMORY: Duration = Duration::from_millis(500);
 /// Opens tried before a miss.
 const OPEN_TRIES: usize = 3;
+/// How old an entry with no lock is before it counts as left: a younger one may be in the making.
+const UNLOCKED_AGE: Duration = Duration::from_secs(600);
 /// The prefix of an entry being evicted.
 const TOMBSTONE: &str = ".evicting-";
 
@@ -50,6 +54,12 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
 
     /// Writes a run from chunk `first`: its data, then its records.
     fn write_run(&self, object: &ObjectRef, first: u64, run: &[Bytes]) -> io::Result<()>;
+
+    /// Lets go of chunks `spans` of `object`, which nobody asked to keep: their records are
+    /// cleared, and the disk has their space back where no reader holds the entry.
+    fn forget(&self, _object: &ObjectRef, _spans: &[Range<u64>]) -> io::Result<Forgotten> {
+        Ok(Forgotten::default())
+    }
 
     /// Clears the records of chunks `range`.
     fn clear(&self, object: &ObjectRef, range: Range<u64>) -> io::Result<()>;
@@ -117,6 +127,15 @@ pub trait ChunkStore: Send + Sync + fmt::Debug {
     fn supersede(&self, _name: &ObjectName) -> io::Result<bool> {
         Ok(true)
     }
+}
+
+/// What [`ChunkStore::forget`] let go of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    /// The chunks that were there.
+    pub chunks: u64,
+    /// The bytes that the disk has back.
+    pub bytes: u64,
 }
 
 /// What a whole entry's copy did.
@@ -219,15 +238,27 @@ struct Entry {
 
 /// The chunks of one open entry this process knows are present, a bit a chunk (8 KiB per GiB
 /// of the object), sized once: checked, set and cleared a word at a time with no lock.
-struct Presence(Box<[AtomicU64]>);
+struct Presence {
+    words: Box<[AtomicU64]>,
+    /// The times chunks were cleared. Held by who sets bits and who clears them: what someone read
+    /// from the records before a clear is no news after it.
+    clears: Mutex<u64>,
+}
 
 impl Presence {
     fn new(chunks: u64) -> Self {
-        Presence(
-            (0..chunks.div_ceil(64))
+        Presence {
+            words: (0..chunks.div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
-        )
+            clears: Mutex::new(0),
+        }
+    }
+
+    /// The clears until now: taken before the records are read or written, and told to
+    /// [`Presence::set`].
+    fn clears(&self) -> u64 {
+        *self.clears.lock()
     }
 
     /// Each word `range` touches, and the bits of it the range covers; nothing past the bits.
@@ -242,13 +273,18 @@ impl Presence {
                 ((1u64 << (high - low)) - 1) << low
             };
             (
-                usize::try_from(word).ok().and_then(|at| self.0.get(at)),
+                usize::try_from(word).ok().and_then(|at| self.words.get(at)),
                 mask,
             )
         })
     }
 
-    fn set(&self, range: &Range<u64>) {
+    /// Notes `range` present, unless chunks were cleared since `seen`.
+    fn set(&self, range: &Range<u64>, seen: u64) {
+        let clears = self.clears.lock();
+        if *clears != seen {
+            return;
+        }
         for (bits, mask) in self.masks(range) {
             if let Some(bits) = bits {
                 bits.fetch_or(mask, Ordering::Release);
@@ -257,6 +293,8 @@ impl Presence {
     }
 
     fn clear(&self, range: &Range<u64>) {
+        let mut clears = self.clears.lock();
+        *clears += 1;
         for (bits, mask) in self.masks(range) {
             if let Some(bits) = bits {
                 bits.fetch_and(!mask, Ordering::Release);
@@ -290,6 +328,8 @@ impl Entry {
         let count = (range.end.saturating_sub(range.start)) as usize;
         let mut raw = vec![0u8; count * CHUNK_RECORD_BYTES];
         let offset = range.start * CHUNK_RECORD_BYTES as u64;
+        let known = object.self_checked.then(|| self.known(object));
+        let seen = known.map_or(0, Presence::clears);
         if now {
             // Past the records file's end: absent.
             if pread_up_to_now(&self.records, offset, &mut raw)?.is_none() {
@@ -317,12 +357,12 @@ impl Entry {
                 ChunkRecord::decode(&record).unwrap_or(ChunkRecord::Absent)
             })
             .collect();
-        if object.self_checked {
+        if let Some(known) = known {
             let mut chunk = range.start;
             for present in records.chunk_by(|a, b| a.is_present() == b.is_present()) {
                 let end = chunk + present.len() as u64;
                 if present.first().is_some_and(ChunkRecord::is_present) {
-                    self.known(object).set(&(chunk..end));
+                    known.set(&(chunk..end), seen);
                 }
                 chunk = end;
             }
@@ -432,9 +472,18 @@ fn would_block(error: TryLockError) -> io::Error {
 }
 
 impl SparseCache {
-    /// A cache over `root`, made if absent; tombstones an earlier process left are removed.
-    pub fn new(root: &Path) -> io::Result<Self> {
-        fs::create_dir_all(root)?;
+    /// A cache over `root`, made if absent; tombstones an earlier process left are removed. Neither
+    /// is a condition: every write tries again to make what is not there, and until one can, every
+    /// chunk is absent. A process without its cache for good would ask the origin for each byte
+    /// again and again.
+    pub fn new(root: &Path) -> Self {
+        if let Err(error) = fs::create_dir_all(root) {
+            tracing::warn!(
+                dir = %root.display(),
+                %error,
+                "the sparse chunk cache has no directory yet: every read that misses fetches"
+            );
+        }
         let cache = SparseCache {
             root: root.to_path_buf(),
             entries: RwLock::new(AHashMap::new()),
@@ -442,8 +491,8 @@ impl SparseCache {
             holders: Mutex::new(AHashMap::new()),
             counters: CacheCounters::default(),
         };
-        cache.sweep_tombstones()?;
-        Ok(cache)
+        cache.sweep_tombstones();
+        cache
     }
 
     /// The cache's counts.
@@ -549,10 +598,8 @@ impl SparseCache {
         };
         lock.try_lock_shared().map_err(would_block)?;
         // The evictor may have renamed the entry between our open and our lock.
-        let locked = lock.metadata()?;
-        match fs::metadata(&lock_path) {
-            Ok(current) if current.ino() == locked.ino() && current.dev() == locked.dev() => {}
-            Ok(_) | Err(_) => return Err(io::Error::other("the entry moved while it was locked")),
+        if !is_same_file(&lock, &lock_path)? {
+            return Err(io::Error::other("the entry moved while it was locked"));
         }
         let open = |name: &str| {
             OpenOptions::new()
@@ -600,17 +647,28 @@ impl SparseCache {
         Ok(evicted)
     }
 
-    /// Removes tombstones an interrupted eviction left.
-    pub fn sweep_tombstones(&self) -> io::Result<usize> {
+    /// Removes tombstones an interrupted eviction left; answers how many it removed. One that
+    /// stays is an evictor's of another process at work, or a later pass's.
+    pub fn sweep_tombstones(&self) -> usize {
+        let Ok(listing) = fs::read_dir(&self.root) else {
+            return 0;
+        };
         let mut removed = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(TOMBSTONE) {
-                fs::remove_dir_all(entry.path())?;
-                removed += 1;
+        for entry in listing.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(TOMBSTONE) {
+                continue;
+            }
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => tracing::debug!(
+                    entry = %entry.path().display(),
+                    %error,
+                    "an evicted entry's remains stay for a later pass"
+                ),
             }
         }
-        Ok(removed)
+        removed
     }
 }
 
@@ -640,30 +698,151 @@ fn allocated_bytes(dir: &Path) -> u64 {
 }
 
 /// Evicts the entry `name` under `root` unless a reader holds it: its lock taken exclusively
-/// without waiting, the entry renamed to a tombstone, then removed.
+/// without waiting, the entry renamed to a tombstone, then removed. One with no lock, left by a
+/// process that ended as it made it, goes once it is older than [`UNLOCKED_AGE`].
 fn evict_entry(root: &Path, name: &str) -> io::Result<Evicted> {
+    evict_entry_after(root, name, || {})
+}
+
+/// [`evict_entry`], which calls `opened` between its open of the lock and its try to take it.
+fn evict_entry_after(root: &Path, name: &str, opened: impl FnOnce()) -> io::Result<Evicted> {
     let dir = root.join(name);
-    let lock = match File::open(dir.join("lock")) {
+    let lock_path = dir.join("lock");
+    let lock = match File::open(&lock_path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Evicted::Gone),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match fs::metadata(&dir).and_then(|meta| meta.modified()) {
+                Ok(made) if made.elapsed().is_ok_and(|age| age >= UNLOCKED_AGE) => {
+                    remove_entry(root, name)
+                }
+                Ok(_) => Ok(Evicted::InUse),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Evicted::Gone),
+                Err(error) => Err(error),
+            };
+        }
         Err(error) => return Err(error),
     };
+    opened();
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(Evicted::InUse),
         Err(TryLockError::Error(error)) => return Err(error),
     }
+    // Another evictor may have taken the entry since the open, and a writer have made it anew: the
+    // lock is then that of the entry that is gone, and says nothing of the one that is there.
+    if !is_same_file(&lock, &lock_path)? {
+        return Ok(Evicted::Gone);
+    }
+    remove_entry(root, name)
+}
+
+/// Frees what chunks `spans` of the entry `name` occupy, or the whole entry where no chunk is left
+/// in it; answers the bytes freed. None where a reader holds the entry: one that read a chunk's
+/// record before it was cleared would find zeros.
+fn free_chunks(root: &Path, name: &str, spans: &[Range<u64>]) -> io::Result<u64> {
+    let dir = root.join(name);
+    let lock_path = dir.join("lock");
+    let lock = match File::open(&lock_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(0),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    if !is_same_file(&lock, &lock_path)? {
+        return Ok(0);
+    }
+    if fs::read(dir.join("records"))?.iter().all(|byte| *byte == 0) {
+        return Ok(match remove_entry(root, name)? {
+            Evicted::Removed(bytes) => bytes,
+            Evicted::InUse | Evicted::Gone => 0,
+        });
+    }
+    punch_holes(&dir.join("data"), spans)
+}
+
+/// Makes holes of chunks `spans` in the file at `path`; answers the bytes its blocks shrank by.
+#[cfg(target_os = "linux")]
+fn punch_holes(path: &Path, spans: &[Range<u64>]) -> io::Result<u64> {
+    use rustix::fs::{FallocateFlags, fallocate};
+    let data = File::options().write(true).open(path)?;
+    let occupied = || {
+        data.metadata()
+            .map(|meta| meta.blocks().saturating_mul(512))
+    };
+    let before = occupied()?;
+    let flags = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+    for span in spans {
+        let (start, length) = (span.start * CHUNK, (span.end - span.start) * CHUNK);
+        match fallocate(&data, flags, start, length) {
+            Ok(()) => {}
+            // The space goes with the entry.
+            Err(rustix::io::Errno::OPNOTSUPP) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(before.saturating_sub(occupied()?))
+}
+
+/// No hole is made where no node runs: the space goes with the entry.
+#[cfg(not(target_os = "linux"))]
+fn punch_holes(_path: &Path, _spans: &[Range<u64>]) -> io::Result<u64> {
+    Ok(0)
+}
+
+/// Writes `slices` to `file` at `offset`, one after another.
+fn write_slices_at(file: &File, slices: &mut [IoSlice<'_>], mut offset: u64) -> io::Result<()> {
+    let mut left = slices;
+    while !left.is_empty() {
+        match rustix::io::pwritev(file, left, offset) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => {
+                offset += written as u64;
+                IoSlice::advance_slices(&mut left, written);
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` names the file that `open` has open.
+fn is_same_file(open: &File, path: &Path) -> io::Result<bool> {
+    let opened = open.metadata()?;
+    match fs::metadata(path) {
+        Ok(current) => Ok(current.ino() == opened.ino() && current.dev() == opened.dev()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Renames the entry `name` under `root` to a tombstone of a name of its own, and removes it.
+fn remove_entry(root: &Path, name: &str) -> io::Result<Evicted> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = root.join(name);
     let bytes = allocated_bytes(&dir);
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let tombstone = root.join(format!(
-        "{TOMBSTONE}{name}-{}",
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
+        "{TOMBSTONE}{name}-{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        since.map_or(0, |time| time.as_nanos())
     ));
-    fs::rename(&dir, &tombstone)?;
-    drop(lock);
-    fs::remove_dir_all(&tombstone)?;
-    Ok(Evicted::Removed(bytes))
+    match fs::rename(&dir, &tombstone) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Evicted::Gone),
+        Err(error) => return Err(error),
+    }
+    match fs::remove_dir_all(&tombstone) {
+        Ok(()) => Ok(Evicted::Removed(bytes)),
+        // Another process swept it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Evicted::Removed(bytes)),
+        Err(error) => Err(error),
+    }
 }
 
 /// What a pass of [`evict_oldest`] did.
@@ -673,13 +852,16 @@ pub struct EvictionReport {
     pub evicted: u64,
     /// The bytes on disk they freed.
     pub evicted_bytes: u64,
-    /// The entries a reader held, which the pass left.
+    /// The entries a reader held, or a writer was making, which the pass left.
     pub in_use: u64,
+    /// The entries that could not be removed; the pass went on with the next ones.
+    pub failed: u64,
 }
 
 /// Evicts the entries of the sparse cache at `root` least recently used first (by the time an
 /// open or a close stamped on each entry's lock) until `wanted` bytes on disk are freed. An entry
-/// a reader holds is left however old it is; tombstones an interrupted eviction left go first.
+/// a reader holds is left however old it is; tombstones an interrupted eviction left go first. One
+/// that cannot be removed is counted, and the pass goes on: a bad directory fills no disk.
 /// Callable from any process: it reads only the directory and coordinates through the locks.
 pub fn evict_oldest(root: &Path, wanted: u64) -> io::Result<EvictionReport> {
     let mut report = EvictionReport::default();
@@ -713,13 +895,19 @@ pub fn evict_oldest(root: &Path, wanted: u64) -> io::Result<EvictionReport> {
         if report.evicted_bytes >= wanted {
             break;
         }
-        match evict_entry(root, &name)? {
-            Evicted::Removed(bytes) => {
+        match evict_entry(root, &name) {
+            Ok(Evicted::Removed(bytes)) => {
                 report.evicted += 1;
                 report.evicted_bytes = report.evicted_bytes.saturating_add(bytes);
             }
-            Evicted::InUse => report.in_use += 1,
-            Evicted::Gone => {}
+            Ok(Evicted::InUse) => report.in_use += 1,
+            Ok(Evicted::Gone) => {}
+            Err(error) => {
+                if report.failed == 0 {
+                    tracing::warn!(name, %error, "a sparse chunk entry cannot be evicted");
+                }
+                report.failed += 1;
+            }
         }
     }
     Ok(report)
@@ -785,15 +973,28 @@ impl ChunkStore for SparseCache {
         let Some(entry) = self.entry(&object.name, true)? else {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         };
+        let seen = (object.self_checked).then(|| entry.known(object).clears());
         let mut offset = first * CHUNK;
-        for segment in run {
-            for piece in segment.chunks(WRITE_PIECE) {
-                let turn = entry.turn.lock();
-                entry.data.write_all_at(piece, offset)?;
-                drop(turn);
-                offset += piece.len() as u64;
+        let mut pieces: Vec<IoSlice<'_>> = Vec::new();
+        let mut held = 0;
+        let mut write = |pieces: &mut Vec<IoSlice<'_>>, held: &mut usize| {
+            let turn = entry.turn.lock();
+            write_slices_at(&entry.data, pieces, offset)?;
+            drop(turn);
+            offset += std::mem::take(held) as u64;
+            pieces.clear();
+            io::Result::Ok(())
+        };
+        // The frames that a run came in are written together: a write for each would cost a turn
+        // and a call for some KiB.
+        for piece in run.iter().flat_map(|segment| segment.chunks(WRITE_PIECE)) {
+            if held + piece.len() > WRITE_PIECE || pieces.len() == MOST_SLICES {
+                write(&mut pieces, &mut held)?;
             }
+            held += piece.len();
+            pieces.push(IoSlice::new(piece));
         }
+        write(&mut pieces, &mut held)?;
         let records = run_records(object, run);
         let mut at = first * CHUNK_RECORD_BYTES as u64;
         for piece in records.chunks(WRITE_PIECE) {
@@ -802,13 +1003,48 @@ impl ChunkStore for SparseCache {
             drop(turn);
             at += piece.len() as u64;
         }
-        if object.self_checked {
+        if let Some(seen) = seen {
             // Known present only once its records are written.
-            entry
-                .known(object)
-                .set(&(first..first + (records.len() / CHUNK_RECORD_BYTES) as u64));
+            let run = first..first + (records.len() / CHUNK_RECORD_BYTES) as u64;
+            entry.known(object).set(&run, seen);
         }
         Ok(())
+    }
+
+    fn forget(&self, object: &ObjectRef, spans: &[Range<u64>]) -> io::Result<Forgotten> {
+        let mut gone = Forgotten::default();
+        let Some(entry) = self.entry(&object.name, false)? else {
+            return Ok(gone);
+        };
+        let mut spans: Vec<Range<u64>> = (spans.iter())
+            .map(|span| span.start..span.end.min(object.chunks()))
+            .filter(|span| span.start < span.end)
+            .collect();
+        spans.sort_unstable_by_key(|span| span.start);
+        spans.dedup_by(|next, last| {
+            let meets = next.start <= last.end;
+            if meets {
+                last.end = last.end.max(next.end);
+            }
+            meets
+        });
+        for span in &spans {
+            let records = entry.records(object, span.clone(), false)?;
+            let there = records.unwrap_or_default();
+            gone.chunks += there.iter().filter(|record| record.is_present()).count() as u64;
+            self.clear(object, span.clone())?;
+        }
+        drop(entry);
+        {
+            // Closed under the holders' lock, as in `let_go`.
+            let holders = self.holders.lock();
+            if holders.contains_key(&object.name) {
+                return Ok(gone);
+            }
+            self.close(&object.name);
+        }
+        gone.bytes = free_chunks(&self.root, &object.name.to_string(), &spans)?;
+        Ok(gone)
     }
 
     fn clear(&self, object: &ObjectRef, range: Range<u64>) -> io::Result<()> {

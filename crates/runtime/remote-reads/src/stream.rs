@@ -139,6 +139,15 @@ impl Streams {
         }
     }
 
+    /// The last window of the stream that ends at `end` was cut to `window` chunks and ends at
+    /// `cut`.
+    pub fn shorten(&mut self, end: u64, cut: u64, window: u64) {
+        if let Some(stream) = self.slots.iter_mut().find(|s| s.end == end) {
+            stream.end = cut;
+            stream.window = window;
+        }
+    }
+
     /// The streams kept.
     pub fn len(&self) -> usize {
         self.slots.len()

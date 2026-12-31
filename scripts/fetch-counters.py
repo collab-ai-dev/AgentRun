@@ -46,6 +46,7 @@ COUNTS = (
     ("peer_probe_timeouts", "peer_probe_timeouts"),
     ("peer_serve_requests", "peer_serve_requests"), ("peer_serve_busy", "peer_serve_busy"),
     ("peer_serve_busy_background", "peer_serve_busy_background"),
+    ("peer_serve_stalled", "peer_serve_stalled"),
     ("peer_serve_unauthorized", "peer_serve_unauthorized"),
     ("peer_serve_not_held", "peer_serve_not_held"),
     ("peer_serve_read_failures", "peer_serve_read_failures"),

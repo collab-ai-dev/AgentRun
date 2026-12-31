@@ -6,12 +6,13 @@
 
 use std::sync::Arc;
 
-use agentrun_artifact_format::{Generation, GenerationData, PAGE_SIZE};
+use agentrun_artifact_format::{FrameCodec, Generation, GenerationData, PAGE_SIZE};
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{
-    BlockKey, ByteSource, Decoded, DecodedBlocks, Encoded, ReadScratch, Refusal, ZFile,
+    BlockKey, ByteSource, CODEC_LZ4, CODEC_ZSTD, Decoded, DecodedBlocks, Encoded, ReadScratch,
+    Refusal, ZFile,
 };
-use agentrun_remote_reads::{BoxFuture, ObjectRef, RangeBroker, ReadKind};
+use agentrun_remote_reads::{BoxFuture, Delivered, ObjectRef, RangeBroker, ReadKind};
 use snafu::ResultExt;
 
 use crate::error::{PagerError, ReadSnafu, Result};
@@ -41,6 +42,19 @@ pub trait DataReader: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Fetches what the node lacks of `length` bytes at `offset` of `object` as a guest's read,
+    /// copying nothing out, and hands back the runs it waited for: a held read inside
+    /// [`Delivered::serve`] takes their bytes. A reader with no cache fetches nothing.
+    fn warm_guest<'a>(
+        &'a self,
+        object: &'a ObjectRef,
+        offset: u64,
+        length: u64,
+    ) -> BoxFuture<'a, std::result::Result<Delivered, BoxError>> {
+        let _ = (object, offset, length);
+        Box::pin(async { Ok(Delivered::default()) })
+    }
+
     /// Lets go of `length` bytes at `offset` of `object` whose bytes failed their format's own
     /// check, so the next read fetches them again.
     fn withdraw<'a>(
@@ -51,6 +65,25 @@ pub trait DataReader: Send + Sync {
     ) -> BoxFuture<'a, std::result::Result<(), BoxError>> {
         let _ = (object, offset, length);
         Box::pin(async { Ok(()) })
+    }
+
+    /// Reads `buf` at `offset` of `object` again, whose bytes failed the format's `check`; answers
+    /// whether the reader had bytes that pass. One with several sources asks each alone; the default
+    /// lets go of the bytes and reads once.
+    fn read_again<'a>(
+        &'a self,
+        object: &'a ObjectRef,
+        offset: u64,
+        buf: &'a mut [u8],
+        kind: ReadKind,
+        check: &'a (dyn Fn(&[u8]) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, std::result::Result<bool, BoxError>> {
+        let withdrawn = self.withdraw(object, offset, buf.len() as u64);
+        Box::pin(async move {
+            withdrawn.await?;
+            self.read(object, offset, buf, kind).await?;
+            Ok(check(buf))
+        })
     }
 }
 
@@ -82,6 +115,19 @@ impl DataReader for RangeBroker {
         })
     }
 
+    fn warm_guest<'a>(
+        &'a self,
+        object: &'a ObjectRef,
+        offset: u64,
+        length: u64,
+    ) -> BoxFuture<'a, std::result::Result<Delivered, BoxError>> {
+        Box::pin(async move {
+            RangeBroker::warm_guest(self, object, offset, length)
+                .await
+                .map_err(BoxError::new)
+        })
+    }
+
     fn withdraw<'a>(
         &'a self,
         object: &'a ObjectRef,
@@ -90,6 +136,21 @@ impl DataReader for RangeBroker {
     ) -> BoxFuture<'a, std::result::Result<(), BoxError>> {
         Box::pin(async move {
             RangeBroker::withdraw(self, object, offset, length)
+                .await
+                .map_err(BoxError::new)
+        })
+    }
+
+    fn read_again<'a>(
+        &'a self,
+        object: &'a ObjectRef,
+        offset: u64,
+        buf: &'a mut [u8],
+        kind: ReadKind,
+        check: &'a (dyn Fn(&[u8]) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, std::result::Result<bool, BoxError>> {
+        Box::pin(async move {
+            RangeBroker::read_again(self, object, offset, buf, kind, check)
                 .await
                 .map_err(BoxError::new)
         })
@@ -120,7 +181,7 @@ impl PageFetch {
             GenerationData::Raw { object } => Ok(PageFetch::Raw {
                 object: ObjectRef::new(object.name, object.size),
             }),
-            GenerationData::Zfile { object, .. } => {
+            GenerationData::Zfile { object, codec, .. } => {
                 let index = frame_index.ok_or_else(|| {
                     PagerError::refused("a compressed generation", "no frame index")
                 })?;
@@ -130,6 +191,16 @@ impl PageFetch {
                     return Err(PagerError::refused(
                         "a frame index",
                         "a decoded size other than the generation's data pages",
+                    ));
+                }
+                let named = match codec {
+                    FrameCodec::Lz4 => CODEC_LZ4,
+                    FrameCodec::Zstd => CODEC_ZSTD,
+                };
+                if zfile.record().codec != named {
+                    return Err(PagerError::refused(
+                        "a frame index",
+                        "another codec than its document names",
                     ));
                 }
                 // Frames that carry their own CRC32C check themselves: their cached chunks carry
@@ -245,13 +316,11 @@ impl PageFetch {
                     let decoded =
                         match decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b]) {
                             Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
-                                // The run a damaged frame came in is let go and fetched again, once.
+                                // The run a damaged frame came in is let go and fetched again.
+                                let (low, high) = (first + a as u64, first + b as u64);
+                                let hold = |bytes: &[u8]| zfile.frames_hold(bytes, from, low, high);
                                 reader
-                                    .withdraw(object, from, span)
-                                    .await
-                                    .context(ReadSnafu { generation })?;
-                                reader
-                                    .read(object, from, &mut bytes, kind)
+                                    .read_again(object, from, &mut bytes, kind, &hold)
                                     .await
                                     .context(ReadSnafu { generation })?;
                                 decode_lacking(zfile, &bytes, from, first + a as u64, &have[a..=b])

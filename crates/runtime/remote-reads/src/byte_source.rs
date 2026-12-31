@@ -62,6 +62,15 @@ impl ByteSource for BrokerObject {
         self.broker.withdraw_blocking(&self.object, offset, length)
     }
 
+    fn read_again(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool, ReadError> {
+        (self.broker).read_again_blocking(&self.object, offset, buf, self.kind, check)
+    }
+
     fn format_checked(&self) {
         self.broker.mark_format_checked(&self.object);
     }

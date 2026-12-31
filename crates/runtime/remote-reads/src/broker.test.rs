@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::ObjectDigest;
-use agentrun_origin::FirstByteTimes;
+use agentrun_origin::{FirstByteTimes, Outage};
 use ahash::AHashMap;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -14,7 +14,10 @@ use super::*;
 use crate::cache::SparseCache;
 use crate::discovery::{Holder, PeerEndpoint};
 use crate::engine::{Engine, EngineSettings};
+use crate::error::ReadError;
+use crate::lane::BlockingLane;
 use crate::local::{CompleteDirectory, Naming};
+use crate::provider::ProviderOutcome;
 use crate::source::{BoxFuture, FetchRequest, SourceBody, SourceFailure, SourceFault, SourceKind};
 
 /// What the fake does with one request.
@@ -47,6 +50,12 @@ struct Fake {
     behavior: Mutex<Behavior>,
     log: Mutex<Vec<(ObjectName, u64, u64)>>,
     times: Option<FirstByteTimes>,
+    /// Fed by its answers, as an HTTP origin's is by its client.
+    outage: Option<Outage>,
+    /// Refuses every request until then.
+    down_until: Option<Instant>,
+    /// The times its kind may still be asked before it panics.
+    panics_after: Mutex<Option<u32>>,
 }
 
 impl Fake {
@@ -66,7 +75,17 @@ impl Fake {
             }),
             log: Mutex::new(Vec::new()),
             times: None,
+            outage: None,
+            down_until: None,
+            panics_after: Mutex::new(None),
         }
+    }
+
+    /// An origin that refuses every request for `long`, and knows it.
+    fn down_for(mut self, long: Duration) -> Self {
+        self.outage = Some(Outage::default());
+        self.down_until = Some(Instant::now() + long);
+        self
     }
 
     fn script(&self, steps: &[Step]) {
@@ -122,7 +141,20 @@ impl SourceBody for FakeBody {
 
 impl RemoteSource for Fake {
     fn kind(&self) -> SourceKind {
+        let mut panics_after = self.panics_after.lock();
+        if let Some(left) = panics_after.as_mut() {
+            if *left == 0 {
+                *panics_after = None;
+                drop(panics_after);
+                panic!("injected");
+            }
+            *left -= 1;
+        }
         self.kind.clone()
+    }
+
+    fn outage(&self) -> Option<&Outage> {
+        self.outage.as_ref()
     }
 
     fn fetch(
@@ -133,6 +165,17 @@ impl RemoteSource for Fake {
             self.log
                 .lock()
                 .push((request.object.name, request.offset, request.length));
+            let is_down = self.down_until.is_some_and(|until| Instant::now() < until);
+            if let Some(outage) = &self.outage {
+                if is_down {
+                    outage.failed();
+                } else {
+                    outage.answered();
+                }
+            }
+            if is_down {
+                return Err(SourceFailure::new(SourceFault::NotNow, "refused"));
+            }
             let (step, latency, frame, delay) = {
                 let mut behavior = self.behavior.lock();
                 let step = behavior.script.pop_front().unwrap_or(behavior.then);
@@ -200,7 +243,7 @@ fn rig_with(
     // On a file system that can refuse to wait for a read, as a node's sparse cache is: a miss's
     // widening and the readahead see only the records they can read without waiting.
     let dir = crate::nowait::nowait_tempdir();
-    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap());
+    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")));
     let engine = Engine::new(engine);
     let broker = RangeBroker::new(
         Arc::clone(&engine),
@@ -607,29 +650,153 @@ async fn every_source_failing_is_unavailable_and_retryable() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_guest_read_that_never_succeeds_fails_at_its_attempt_limit_or_deadline() {
+async fn a_guest_read_that_never_succeeds_fails_at_its_deadline_and_says_what_was_answered() {
     let o = object(8, 16 * K);
     let data = pattern(16 * K as usize, 8);
+    for fault in [SourceFault::NotNow, SourceFault::NotReady] {
+        let fake = Arc::new(Fake::new(&[(o, &data)]));
+        fake.behavior.lock().then = Step::Fail(fault);
+        let rig = single(BrokerKind::Memory, &fake);
+        let started = Instant::now();
+        let error = read(&rig.broker, &o, 0, 10, ReadKind::Guest)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(30), "{elapsed:?} {error}");
+        assert!(elapsed <= Duration::from_secs(31), "{elapsed:?} {error}");
+        assert!(error.to_string().contains("injected"), "{error}");
+        // Six steps to the backoff's second, and then one or two in each.
+        let asked = fake.requests().len();
+        assert!((20..=70).contains(&asked), "{asked} requests");
+    }
+    // Silence after an answer does not hide the answer.
     let fake = Arc::new(Fake::new(&[(o, &data)]));
-    fake.behavior.lock().then = Step::Fail(SourceFault::NotNow);
+    fake.script(&[Step::Fail(SourceFault::NotNow)]);
+    fake.behavior.lock().then = Step::StallAfter(0);
     let rig = single(BrokerKind::Memory, &fake);
     let error = read(&rig.broker, &o, 0, 10, ReadKind::Guest)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("attempts failed"), "{error}");
-    assert_eq!(fake.requests().len(), 8);
-    // A source whose credential is pending spends no attempt: the deadline ends it.
-    let pending = Arc::new(Fake::new(&[(o, &data)]));
-    pending.behavior.lock().then = Step::Fail(SourceFault::NotReady);
-    let second = single(BrokerKind::Memory, &pending);
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the origin: "), "{error}");
+    assert!(
+        error.contains("injected, and then no answer in time"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guest_read_outlasts_a_bad_minute_of_the_origin_and_background_work_gives_up() {
+    let o = object(8, 16 * K);
+    let data = pattern(16 * K as usize, 8);
+    let mut down = Fake::new(&[(o, &data)]);
+    down.down_until = Some(Instant::now() + Duration::from_secs(20));
+    let fake = Arc::new(down);
+    let rig = single(BrokerKind::Disk, &fake);
     let started = Instant::now();
-    let error = read(&second.broker, &o, 0, 10, ReadKind::Guest)
+    let failed = read(&rig.broker, &o, 0, 10, ReadKind::Fill)
         .await
         .unwrap_err();
+    assert!(failed.to_string().contains("8 attempts failed"), "{failed}");
+    assert_eq!(fake.requests().len(), 8);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let got = read(&rig.broker, &o, 0, 10, ReadKind::Guest).await.unwrap();
+    assert_eq!(got, &data[..10]);
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_secs(30), "{elapsed:?} {error}");
-    assert!(elapsed <= Duration::from_secs(32), "{elapsed:?} {error}");
-    assert!(pending.requests().len() > 8);
+    assert!(elapsed >= Duration::from_secs(20), "{elapsed:?}");
+    assert!(elapsed <= Duration::from_millis(21_500), "{elapsed:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_readers_of_an_origin_that_is_down_share_one_request_a_second() {
+    let objects: Vec<_> = (0..100u8)
+        .map(|n| (object(n, 4 * K), pattern(4 * K as usize, n)))
+        .collect();
+    let held: Vec<_> = objects.iter().map(|(o, data)| (*o, data)).collect();
+    let down = Duration::from_secs(10);
+    let fake = Arc::new(Fake::new(&held).down_for(down));
+    let rig = Arc::new(single(BrokerKind::Memory, &fake));
+    let started = Instant::now();
+    let readers: Vec<_> = objects
+        .iter()
+        .map(|(o, data)| {
+            let (rig, o, data) = (Arc::clone(&rig), *o, data.clone());
+            tokio::spawn(async move {
+                let got = read(&rig.broker, &o, 0, (4 * K) as usize, ReadKind::Guest)
+                    .await
+                    .unwrap();
+                assert_eq!(got, data);
+            })
+        })
+        .collect();
+    for reader in readers {
+        reader.await.unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= down && elapsed <= down + Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    // About seven of each reader before the state opens, one a second then, and each one's own.
+    let asked = fake.requests().len();
+    assert!(asked <= 1_010, "{asked} requests");
+    // A place is held by none of those that wait: another guest's read was not behind them.
+    assert!(!fake.outage.as_ref().unwrap().is_down());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_joined_a_flight_does_not_fail_with_the_one_who_fetched() {
+    let o = object(9, 16 * K);
+    let data = pattern(16 * K as usize, 9);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.script(&[Step::Fail(SourceFault::NotNow); 8]);
+    let rig = Arc::new(single(BrokerKind::Disk, &fake));
+    let first = {
+        let (rig, o) = (Arc::clone(&rig), o);
+        tokio::spawn(async move { read(&rig.broker, &o, 0, 10, ReadKind::Fill).await })
+    };
+    while fake.requests().len() < 5 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let joined = read(&rig.broker, &o, 0, 10, ReadKind::Fill).await.unwrap();
+    assert_eq!(joined, &data[..10]);
+    assert!(first.await.unwrap().is_err());
+    assert_eq!(fake.requests().len(), 9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fifty_readers_of_an_object_that_is_not_there_make_one_request() {
+    let o = object(9, 16 * K);
+    let fake = Arc::new(Fake::new(&[]));
+    let rig = Arc::new(single(BrokerKind::Memory, &fake));
+    let readers: Vec<_> = (0..50)
+        .map(|_| {
+            let rig = Arc::clone(&rig);
+            tokio::spawn(async move { read(&rig.broker, &o, 0, 10, ReadKind::Guest).await })
+        })
+        .collect();
+    for reader in readers {
+        let error = reader.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("no such object"), "{error}");
+    }
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_readers_of_a_fetch_whose_task_died_look_again() {
+    let o = object(9, 16 * K);
+    let data = pattern(16 * K as usize, 9);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let rig = Arc::new(single(BrokerKind::Memory, &fake));
+    *fake.panics_after.lock() = Some(0);
+    let (one, other) = tokio::join!(
+        read(&rig.broker, &o, 0, 10, ReadKind::Guest),
+        read(&rig.broker, &o, 0, 10, ReadKind::Guest),
+    );
+    assert_eq!(one.unwrap(), &data[..10]);
+    assert_eq!(other.unwrap(), &data[..10]);
+    assert_eq!(fake.requests().len(), 1);
+    settle(&rig.broker, &o).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -691,7 +858,7 @@ async fn a_silent_origin_is_hedged_at_its_p95() {
         (1, 1, 0)
     );
     // With no hedge held, the read waits for its silent request.
-    assert!(rig.engine.hedges().held() < 100);
+    assert!(rig.engine.hedges().held() < 1_000_000);
     let other = object(11, 16 * K);
     let data2 = pattern(16 * K as usize, 11);
     let mut slow = Fake::new(&[(other, &data2)]);
@@ -864,6 +1031,60 @@ fn peer_rig(o: ObjectRef, origin: &Arc<Fake>, peers: &[(PeerEndpoint, Arc<Fake>)
         .lock()
         .apply_hints(digest, holders, Instant::now());
     rig
+}
+
+/// A chain's holder is asked for both kinds of its objects by their names, and serves both.
+#[tokio::test(start_paused = true)]
+async fn a_holder_of_a_chain_serves_what_its_writer_named_as_well() {
+    let o = object(17, 16 * K);
+    let assigned = ObjectRef::new(
+        ObjectName::parse("uuid7:t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3").unwrap(),
+        16 * K,
+    );
+    let data = pattern(16 * K as usize, 17);
+    // The origin has neither.
+    let origin = Arc::new(Fake::new(&[]));
+    let endpoint = peer_fake(o, &data, 1).0;
+    let mut peer = Fake::new(&[(o, &data), (assigned, &data)]);
+    peer.kind = SourceKind::Peer(endpoint.provider());
+    let peer = Arc::new(peer);
+    let ObjectName::Content(source) = o.name else {
+        unreachable!()
+    };
+    let engine_settings = EngineSettings::default();
+    let rig = rig_with(
+        BrokerSettings {
+            kind: BrokerKind::Disk,
+            holder_source: Some(source),
+            ..BrokerSettings::default()
+        },
+        engine_settings,
+        vec![Arc::clone(&origin) as Arc<dyn RemoteSource>],
+        Some(Arc::new(Peers(
+            [(
+                endpoint.endpoint_id().to_owned(),
+                Arc::clone(&peer) as Arc<dyn RemoteSource>,
+            )]
+            .into_iter()
+            .collect(),
+        ))),
+        Vec::new(),
+    );
+    let holder = Holder {
+        endpoint: endpoint.clone(),
+        weight: 1,
+        expires: Instant::now() + Duration::from_secs(60),
+    };
+    (rig.engine.discovery().lock()).apply_hints(source, vec![holder], Instant::now());
+    for object in [&assigned, &o] {
+        let got = read(&rig.broker, object, 0, 100, ReadKind::Guest)
+            .await
+            .unwrap();
+        assert_eq!(got, &data[..100]);
+    }
+    assert_eq!(peer.requests().len(), 2);
+    let record = rig.engine.providers().record(&endpoint.provider(), 1);
+    assert!(!record.cooled(Instant::now()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1130,14 +1351,23 @@ async fn a_busy_or_failing_peer_is_passed_over() {
     let other = object(14, 16 * K);
     let data2 = pattern(16 * K as usize, 14);
     let origin2 = Arc::new(Fake::new(&[(other, &data2)]));
-    let rig2 = peer_rig(o, &origin2, &[]);
+    let rig2 = rig_with(
+        BrokerSettings {
+            tenant: Some(agentrun_identity::TenantId::parse("t0a1b2c3").unwrap()),
+            ..BrokerSettings::default()
+        },
+        EngineSettings::default(),
+        vec![Arc::clone(&origin2) as Arc<dyn RemoteSource>],
+        Some(Arc::new(Peers(AHashMap::new()))),
+        Vec::new(),
+    );
     read(&rig2.broker, &other, 0, 10, ReadKind::Guest)
         .await
         .unwrap();
     let ObjectName::Content(digest) = other.name else {
         unreachable!()
     };
-    let interests = rig2.engine.discovery().lock().interests();
+    let interests = rig2.engine.discovery().lock().interests(Instant::now());
     assert_eq!(
         interests
             .iter()
@@ -1180,6 +1410,155 @@ async fn a_withdrawn_span_is_fetched_again() {
     let got = reader.await.unwrap().unwrap();
     assert_eq!(got, &data[8 * K as usize..8 * K as usize + 10]);
     assert_eq!(fake.requests().len(), 4);
+}
+
+/// `data` with one byte turned.
+fn turned(data: &Bytes) -> Bytes {
+    let mut bad = data.to_vec();
+    bad[1000] ^= 0xff;
+    Bytes::from(bad)
+}
+
+/// A reader whose format's check takes `data` alone, reading `[0, 8 KiB)` of `o` again.
+async fn again(broker: &RangeBroker, o: &ObjectRef, data: &Bytes) -> crate::Result<Option<Bytes>> {
+    let want = data.slice(..(8 * K) as usize);
+    let mut buf = vec![0u8; want.len()];
+    let check = |bytes: &[u8]| bytes == &want[..];
+    let passed = broker.read_again(o, 0, &mut buf, ReadKind::Guest, &check);
+    Ok(passed.await?.then(|| Bytes::from(buf)))
+}
+
+/// A peer that serves damaged bytes is near and fast and wins each race. What it brought is not
+/// asked of it again, for this read and for the ones after it.
+#[tokio::test(start_paused = true)]
+async fn bytes_that_fail_their_check_are_read_again_from_another_source_than_brought_them() {
+    let o = object(40, 64 * K);
+    let data = pattern(64 * K as usize, 40);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    origin.behavior.lock().latency = Duration::from_millis(50);
+    let (endpoint, peer) = peer_fake(o, &turned(&data), 1);
+    let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+    let got = read(&rig.broker, &o, 0, (8 * K) as usize, ReadKind::Guest);
+    assert_ne!(got.await.unwrap(), &data[..(8 * K) as usize]);
+    assert_eq!((origin.requests().len(), peer.requests().len()), (1, 1));
+
+    let good = again(&rig.broker, &o, &data).await.unwrap().unwrap();
+    assert_eq!(good, data[..(8 * K) as usize]);
+    assert_eq!((origin.requests().len(), peer.requests().len()), (2, 1));
+    let stats = rig.broker.stats();
+    assert_eq!((stats.format_failures, stats.format_unrecovered), (1, 0));
+    // What passed is in the cache, and the rest of the object is not asked of the peer.
+    for _ in 0..100 {
+        if rig.broker.holds(&o, 0, 8 * K) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let got = read(&rig.broker, &o, 0, (16 * K) as usize, ReadKind::Guest);
+    assert_eq!(got.await.unwrap(), &data[..(16 * K) as usize]);
+    assert_eq!(origin.requests()[2], (8 * K, 8 * K));
+    assert_eq!(peer.requests().len(), 1);
+    let record = rig.engine.providers().record(&endpoint.provider(), 1);
+    assert!(record.lacks(&o.name, Instant::now()));
+    assert!(record.available(false, Instant::now()), "its other objects");
+}
+
+/// The origin's own bytes are the damaged ones. With nothing known of who brought them each source is
+/// asked once, the origin first, until bytes pass.
+#[tokio::test(start_paused = true)]
+async fn each_source_is_asked_alone_until_its_bytes_pass() {
+    let o = object(41, 64 * K);
+    let data = pattern(64 * K as usize, 41);
+    let origin = Arc::new(Fake::new(&[(o, &turned(&data))]));
+    let (endpoint, peer) = peer_fake(o, &data, 1);
+    let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+    let good = again(&rig.broker, &o, &data).await.unwrap().unwrap();
+    assert_eq!(good, data[..(8 * K) as usize]);
+    assert_eq!((origin.requests().len(), peer.requests().len()), (1, 1));
+    let record = rig.engine.providers().record(&endpoint.provider(), 1);
+    assert!(!record.lacks(&o.name, Instant::now()));
+}
+
+/// Where every source's bytes are refused nothing says which of them is wrong, or whether the check
+/// is: the reader is told, as of no outage, and no peer is passed over.
+#[tokio::test(start_paused = true)]
+async fn bytes_that_no_source_has_right_are_no_outage() {
+    let o = object(42, 64 * K);
+    let data = pattern(64 * K as usize, 42);
+    let origin = Arc::new(Fake::new(&[(o, &turned(&data))]));
+    let (endpoint, peer) = peer_fake(o, &turned(&data), 1);
+    let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+    assert_eq!(again(&rig.broker, &o, &data).await.unwrap(), None);
+    assert_eq!((origin.requests().len(), peer.requests().len()), (1, 1));
+    let stats = rig.broker.stats();
+    assert_eq!((stats.format_failures, stats.format_unrecovered), (1, 1));
+    let record = rig.engine.providers().record(&endpoint.provider(), 1);
+    assert!(!record.lacks(&o.name, Instant::now()));
+}
+
+/// A source that cannot answer now is asked again until the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_read_again_outlasts_a_source_that_cannot_answer_now() {
+    let o = object(43, 64 * K);
+    let data = pattern(64 * K as usize, 43);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    origin.script(&[
+        Step::Fail(SourceFault::NotNow),
+        Step::Fail(SourceFault::NotNow),
+    ]);
+    let rig = single(BrokerKind::Memory, &origin);
+    let good = again(&rig.broker, &o, &data).await.unwrap().unwrap();
+    assert_eq!(good, data[..(8 * K) as usize]);
+    assert_eq!(origin.requests().len(), 3);
+    origin.behavior.lock().then = Step::Fail(SourceFault::NotHere);
+    let error = again(&rig.broker, &o, &data).await.unwrap_err();
+    assert!(error.to_string().contains("failed their check"), "{error}");
+}
+
+/// One damaged frame of a template is met by all its guests at the same moment.
+#[tokio::test(start_paused = true)]
+async fn the_readers_of_one_damaged_span_share_one_read_again() {
+    const GUESTS: usize = 20;
+    let o = object(44, 64 * K);
+    let data = pattern(64 * K as usize, 44);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    origin.behavior.lock().latency = Duration::from_millis(20);
+    let (endpoint, peer) = peer_fake(o, &turned(&data), 1);
+    let rig = peer_rig(o, &origin, &[(endpoint, Arc::clone(&peer))]);
+    let mut guests = tokio::task::JoinSet::new();
+    for _ in 0..GUESTS {
+        let (broker, data) = (rig.broker.clone(), data.clone());
+        guests.spawn(async move {
+            let got = read(&broker, &o, 0, (8 * K) as usize, ReadKind::Guest).await;
+            assert_ne!(got.unwrap(), &data[..(8 * K) as usize]);
+            again(&broker, &o, &data).await.unwrap().unwrap()
+        });
+    }
+    while let Some(good) = guests.join_next().await {
+        assert_eq!(good.unwrap(), data[..(8 * K) as usize]);
+    }
+    assert_eq!((origin.requests().len(), peer.requests().len()), (2, 1));
+    assert_eq!(rig.broker.stats().format_failures, 1);
+}
+
+/// The same from a thread that blocks, as the readers of layers do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layer_reader_gets_the_bytes_that_pass() {
+    let o = object(45, 64 * K);
+    let data = pattern(64 * K as usize, 45);
+    let origin = Arc::new(Fake::new(&[(o, &turned(&data))]));
+    let (endpoint, peer) = peer_fake(o, &data, 1);
+    let rig = peer_rig(o, &origin, &[(endpoint, Arc::clone(&peer))]);
+    let source = rig.broker.byte_source(o, ReadKind::Guest);
+    let want = data.clone();
+    let good = tokio::task::spawn_blocking(move || {
+        use agentrun_layer_codec::ByteSource as _;
+        let mut buf = vec![0u8; 5000];
+        let mut check = |bytes: &[u8]| bytes == &want[100..5100];
+        source.read_again(100, &mut buf, &mut check).unwrap()
+    });
+    assert!(good.await.unwrap());
+    assert_eq!((origin.requests().len(), peer.requests().len()), (1, 1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1558,7 +1937,7 @@ async fn a_guest_joins_and_promotes_a_fetch_of_a_fill_of_the_process() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fetch_outlives_the_backing_that_began_it() {
+async fn a_fetch_another_backing_joined_outlives_the_one_that_began_it() {
     let o = object(72, 16 * K);
     let data = pattern(16 * K as usize, 72);
     let fake = Arc::new(Fake::new(&[(o, &data)]));
@@ -1567,12 +1946,14 @@ async fn a_fetch_outlives_the_backing_that_began_it() {
     let owner = beside(&rig, BrokerKind::Disk, &fake);
     let begun = tokio::spawn(async move { read(&owner, &o, 0, 4096, ReadKind::Guest).await });
     tokio::time::sleep(Duration::from_millis(5)).await;
+    let joined = {
+        let broker = rig.broker.clone();
+        tokio::spawn(async move { read(&broker, &o, 0, 16 * K as usize, ReadKind::Guest).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1)).await;
     begun.abort();
     assert!(begun.await.unwrap_err().is_cancelled());
-    let got = read(&rig.broker, &o, 0, 16 * K as usize, ReadKind::Guest)
-        .await
-        .unwrap();
-    assert_eq!(got, &data[..]);
+    assert_eq!(joined.await.unwrap().unwrap(), &data[..]);
     assert_eq!(fake.requests().len(), 1);
     settle(&rig.broker, &o).await;
     assert!(rig.broker.holds(&o, 0, 16 * K), "its run was written");
@@ -1937,7 +2318,7 @@ fn counting_broker(
     fake: &Arc<Fake>,
     complete: Vec<Arc<dyn CompleteObjects>>,
 ) -> (RangeBroker, Arc<Counting>) {
-    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap());
+    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")));
     let counting = Arc::new(Counting::new(cache));
     let broker = RangeBroker::new(
         Engine::new(EngineSettings::default()),
@@ -2494,7 +2875,7 @@ fn lagging_broker(
     engine: EngineSettings,
 ) -> (RangeBroker, Arc<Lagging>) {
     let cache = Arc::new(Lagging {
-        inner: Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap()),
+        inner: Arc::new(SparseCache::new(&dir.path().join("cache"))),
         shut: Mutex::new(false),
         opened: parking_lot::Condvar::new(),
     });
@@ -2615,7 +2996,12 @@ async fn a_withdrawn_run_a_guests_warm_handed_back_serves_nothing() {
         let broker = broker.clone();
         tokio::spawn(async move { broker.withdraw(&o, K, 10).await })
     };
-    while !broker.flights_of(&o).is_empty() {
+    // It stays in the table until its write is over.
+    while !broker
+        .flights_of(&o)
+        .iter()
+        .all(|flight| flight.is_withdrawn())
+    {
         tokio::task::yield_now().await;
     }
     assert!(held(&broker, &o, K, 10, Some(&mut delivered)).is_none());
@@ -2762,7 +3148,12 @@ async fn a_held_read_takes_the_bytes_of_a_run_whose_write_is_behind_it_from_the_
         let broker = broker.clone();
         tokio::spawn(async move { broker.withdraw(&o, 2 * K, 10).await })
     };
-    while !broker.flights_of(&o).is_empty() {
+    // It stays in the table until its write is over.
+    while !broker
+        .flights_of(&o)
+        .iter()
+        .all(|flight| flight.is_withdrawn())
+    {
         tokio::task::yield_now().await;
     }
     let withdrawn = held(&broker, &o, 2 * K + 10, 100, None);
@@ -3000,7 +3391,7 @@ fn gated_broker(
     records: Gate,
     writes: Gate,
 ) -> (RangeBroker, Arc<Gated>) {
-    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap());
+    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")));
     let gated = Arc::new(Gated::new(cache, records, writes));
     let broker = RangeBroker::new(
         Engine::new(engine),
@@ -3138,11 +3529,51 @@ async fn a_held_read_answers_where_it_runs_while_every_waiting_permit_is_held() 
         Duration::from_secs(5),
         read(&broker, &o, K, K as usize, ReadKind::Guest),
     )
-    .await
-    .expect("a held read takes no permit")
-    .unwrap();
-    assert_eq!(got, &data[K as usize..2 * K as usize]);
+    .await;
+    // Before anything may fail: the runtime ends with the thread that waits at the gate.
     gate.open();
+    let got = got.expect("a held read takes no permit").unwrap();
+    assert_eq!(got, &data[K as usize..2 * K as usize]);
+    holder.await.unwrap().unwrap();
+}
+
+/// The process has looked at the object and knows that it lacks the bytes: asking the disk again
+/// says nothing new, so the read goes to its source past the reads that wait for a disk.
+#[tokio::test]
+async fn a_read_of_bytes_known_absent_is_fetched_while_every_waiting_permit_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = object(114, 4 * K);
+    let data = pattern(4 * K as usize, 114);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (broker, _) = gated_broker(
+        &dir,
+        &fake,
+        EngineSettings {
+            waiting_read_threads: 1,
+            ..EngineSettings::default()
+        },
+        Gate::opened(),
+        Gate::opened(),
+    );
+    read(&broker, &o, 0, K as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    settle(&broker, &o).await;
+    let gate = Arc::new(Gate::default());
+    let holder = {
+        let (lane, gate) = (broker.engine().waiting_reads().clone(), Arc::clone(&gate));
+        tokio::spawn(async move { lane.run(&Handle::current(), move || gate.pass()).await })
+    };
+    until(|| gate.came() == 1).await;
+    let got = tokio::time::timeout(
+        Duration::from_secs(5),
+        read(&broker, &o, 2 * K, K as usize, ReadKind::Guest),
+    )
+    .await;
+    // Before anything may fail: the runtime ends with the thread that waits at the gate.
+    gate.open();
+    let got = got.expect("a cold read takes no permit").unwrap();
+    assert_eq!(got, &data[2 * K as usize..3 * K as usize]);
     holder.await.unwrap().unwrap();
 }
 
@@ -3252,7 +3683,7 @@ async fn a_warm_of_an_object_a_complete_store_holds_fetches_nothing_and_reads_no
     let data = pattern(4 * K as usize, 126);
     std::fs::write(dir.path().join(o.name.to_string()), &data).unwrap();
     let fake = Arc::new(Fake::new(&[(o, &data)]));
-    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")).unwrap());
+    let cache = Arc::new(SparseCache::new(&dir.path().join("cache")));
     let gated = Arc::new(Gated::new(cache, Gate::opened(), Gate::opened()));
     let broker = RangeBroker::new(
         Engine::new(EngineSettings::default()),
@@ -3364,4 +3795,340 @@ async fn a_withdrawal_clears_the_cache_off_the_async_worker() {
     assert!(!gated.ran_on(here), "no clear ran on the async worker");
     assert!(!broker.holds(&o, K, K));
     assert!(broker.holds(&o, 0, K));
+}
+
+/// A fetch whose reads left without a byte ends, with its place, and not at its attempts' end.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_nobody_waits_for_ends_and_gives_its_place_back() {
+    let o = object(120, 16 * K);
+    let data = pattern(16 * K as usize, 120);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.script(&[Step::StallAfter(1)]);
+    let rig = single(BrokerKind::Memory, &fake);
+    let begun = {
+        let broker = rig.broker.clone();
+        tokio::spawn(async move { read(&broker, &o, K, 4096, ReadKind::Guest).await })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(rig.broker.flights_of(&o).len(), 1);
+    begun.abort();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(rig.broker.flights_of(&o).is_empty());
+    assert_eq!(rig.engine.scheduler().snapshot().demand_in_flight, 0);
+    let stats = rig.broker.stats();
+    assert_eq!((stats.fetches_left, stats.source_failures), (1, 0));
+    // The next read asks again.
+    let got = read(&rig.broker, &o, K, 4096, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[K as usize..K as usize + 4096]);
+    assert_eq!(fake.requests().len(), 2);
+}
+
+/// What a backing asked ahead of its guest ends with the backing.
+#[tokio::test(start_paused = true)]
+async fn the_fetches_of_a_backing_that_is_gone_end() {
+    let o = object(121, 16 * K);
+    let data = pattern(16 * K as usize, 121);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.script(&[Step::StallAfter(5000)]);
+    let rig = single(BrokerKind::Disk, &fake);
+    let owner = beside(&rig, BrokerKind::Disk, &fake);
+    let held = owner.clone();
+    // The read has its bytes, and the rest of its run stays behind.
+    let got = read(&owner, &o, 0, 4096, ReadKind::Guest).await.unwrap();
+    assert_eq!(got, &data[..4096]);
+    drop(owner);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(rig.broker.flights_of(&o).len(), 1, "it is held still");
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(rig.broker.flights_of(&o).is_empty());
+}
+
+/// A window that waits for its place keeps nothing of the budget from the windows that move bytes.
+#[tokio::test(start_paused = true)]
+async fn a_window_ahead_takes_its_budget_with_its_place() {
+    let o = object(122, 8 << 20);
+    let data = pattern(8 << 20, 122);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let mut engine = EngineSettings::default();
+    engine.scheduler.background_budget = 1;
+    engine.scheduler.startup_floor = 1;
+    engine.scheduler.memory_fill_floor = 0;
+    engine.scheduler.disk_fill_floor = 0;
+    engine.scheduler.publish_floor = 0;
+    let rig = rig_with(
+        BrokerSettings {
+            kind: BrokerKind::Disk,
+            ..BrokerSettings::default()
+        },
+        engine,
+        vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+        None,
+        Vec::new(),
+    );
+    let scheduler = rig.engine.scheduler().clone();
+    let held = scheduler
+        .acquire(RequestClass::Startup, u64::MAX, false, false)
+        .await;
+    read_in_order(&rig, &o, &data, 0, 1 << 20).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(scheduler.snapshot().waiting[1], 1, "the window waits");
+    let room = rig.engine.window_budget();
+    assert_eq!(room.free(), room.capacity());
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.requests().last(), Some(&(1 << 20, 64 * K)));
+    assert_eq!(room.free(), room.capacity());
+}
+
+/// A reader served from a window that is still on its way keeps the windows coming, though it never
+/// waits on one.
+#[tokio::test(start_paused = true)]
+async fn a_held_read_of_a_window_ahead_asks_the_next() {
+    let o = object(123, 8 << 20);
+    let data = pattern(8 << 20, 123);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.behavior.lock().frame_delay = Duration::from_millis(1);
+    let rig = single(BrokerKind::Disk, &fake);
+    read_in_order(&rig, &o, &data, 0, 1 << 20).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let before = rig.broker.stats();
+    assert_eq!(fake.requests().last(), Some(&(1 << 20, 64 * K)));
+    let mut buf = vec![0; 4096];
+    for _ in 0..2 {
+        let held = rig.broker.read_held(&o, 1 << 20, &mut buf, ReadKind::Guest);
+        assert!(held.unwrap());
+        assert_eq!(buf, &data[1 << 20..(1 << 20) + 4096]);
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let after = rig.broker.stats();
+    assert_eq!(after.readaheads_reached, before.readaheads_reached + 1);
+    assert_eq!(after.readaheads, before.readaheads + 1);
+    assert_eq!(fake.requests().last(), Some(&(2 << 20, 128 * K)));
+}
+
+/// A guest that joins a background run lends it no room of the guests' runs, and the run waits for
+/// no other: it is not written.
+#[tokio::test(start_paused = true)]
+async fn a_background_run_a_guest_joined_takes_no_room_of_the_guests() {
+    let o = object(124, 16 * K);
+    let data = pattern(16 * K as usize, 124);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.behavior.lock().frame_delay = Duration::from_millis(1);
+    let rig = rig_with(
+        BrokerSettings {
+            kind: BrokerKind::Memory,
+            ..BrokerSettings::default()
+        },
+        EngineSettings {
+            background_write_behind: K,
+            ..EngineSettings::default()
+        },
+        vec![Arc::clone(&fake) as Arc<dyn RemoteSource>],
+        None,
+        Vec::new(),
+    );
+    let background = {
+        let broker = rig.broker.clone();
+        let kind = ReadKind::Startup { urgent: false };
+        tokio::spawn(async move { read(&broker, &o, 0, 16 * K as usize, kind).await })
+    };
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let got = read(&rig.broker, &o, K, 100, ReadKind::Guest)
+        .await
+        .unwrap();
+    assert_eq!(got, &data[K as usize..K as usize + 100]);
+    assert_eq!(background.await.unwrap().unwrap(), &data[..]);
+    settle(&rig.broker, &o).await;
+    let stats = rig.broker.stats();
+    assert_eq!((stats.flights, stats.cache_writes_skipped), (1, 1));
+    assert!(!rig.broker.holds(&o, 0, 16 * K));
+}
+
+/// The times of an origin that answers after 100 ms, and hedges after 200 ms of silence.
+fn slow_times() -> FirstByteTimes {
+    let times = FirstByteTimes::new();
+    for n in 0..100 {
+        times.record(Duration::from_millis(if n % 10 == 9 { 200 } else { 100 }));
+    }
+    times
+}
+
+/// With no place for a race the quicker source is asked alone, and the other once that one was
+/// silent for as long as a hedge waits.
+#[tokio::test(start_paused = true)]
+async fn a_read_with_no_place_for_a_race_asks_the_quicker_source_first() {
+    let o = object(125, 64 * K);
+    let data = pattern(64 * K as usize, 125);
+    let mut origin = Fake::new(&[(o, &data)]);
+    origin.times = Some(slow_times());
+    let origin = Arc::new(origin);
+    let (endpoint, peer) = peer_fake(o, &data, 1);
+    let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
+    let record = rig.engine.providers().record(&endpoint.provider(), 1);
+    let now = Instant::now();
+    let served = record.start(K, now).unwrap();
+    record.finish(served, ProviderOutcome::Served { granted: None }, now);
+    let races = Arc::clone(&rig.engine.races);
+    let all = u32::try_from(races.available_permits()).unwrap();
+    let held = Arc::clone(&races).acquire_many_owned(all).await.unwrap();
+    let ask = async |at: u64| {
+        read(&rig.broker, &o, at * K, 100, ReadKind::Guest)
+            .await
+            .unwrap();
+        settle(&rig.broker, &o).await;
+        (origin.requests().len(), peer.requests().len())
+    };
+    assert_eq!(ask(0).await, (0, 1));
+    assert_eq!(rig.broker.stats().races_held_back, 1);
+    // A peer that stays silent is not waited for any longer than an origin would be.
+    peer.script(&[Step::StallAfter(0)]);
+    let asked = Instant::now();
+    assert_eq!(ask(8).await, (1, 2));
+    assert!(
+        asked.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        asked.elapsed()
+    );
+    // With a place again both are asked at once, and the place is given back.
+    drop(held);
+    assert_eq!(ask(16).await, (2, 3));
+    assert_eq!(rig.broker.stats().races_held_back, 2);
+    assert_eq!(races.available_permits(), all as usize);
+}
+
+/// A guest that needs two runs which wait in the background's queue lifts both at once.
+#[tokio::test(start_paused = true)]
+async fn a_guest_promotes_every_flight_it_waits_for_at_once() {
+    let o = object(126, 32 * K);
+    let data = pattern(32 * K as usize, 126);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    fake.behavior.lock().latency = Duration::from_millis(100);
+    let rig = single(BrokerKind::Memory, &fake);
+    let scheduler = rig.engine.scheduler().clone();
+    let _held = scheduler
+        .acquire(RequestClass::DiskFill, u64::MAX, false, false)
+        .await;
+    let _blocked = scheduler.guest_blocked();
+    let fills: Vec<_> = [0, 8]
+        .map(|at| {
+            let broker = rig.broker.clone();
+            tokio::spawn(
+                async move { read(&broker, &o, at * K, 8 * K as usize, ReadKind::Fill).await },
+            )
+        })
+        .into();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(scheduler.snapshot().waiting[3], 2);
+    let asked = Instant::now();
+    let got = read(&rig.broker, &o, 4 * K, 8 * K as usize, ReadKind::Guest);
+    assert_eq!(got.await.unwrap(), &data[4 * K as usize..12 * K as usize]);
+    assert!(
+        asked.elapsed() < Duration::from_millis(150),
+        "{:?}",
+        asked.elapsed()
+    );
+    for fill in fills {
+        fill.await.unwrap().unwrap();
+    }
+}
+
+/// Takes every place of `lane`, so that what it is given waits; the places go back with the
+/// answer.
+async fn occupy(lane: &BlockingLane) -> Vec<std::sync::mpsc::Sender<()>> {
+    let held = (0..lane.permits())
+        .map(|_| {
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            let lane = lane.clone();
+            tokio::spawn(async move {
+                let wait = move || {
+                    let _ = held.recv();
+                };
+                lane.run(&Handle::current(), wait).await
+            });
+            hold
+        })
+        .collect();
+    until(|| lane.free() == 0).await;
+    held
+}
+
+/// A broker that read the first chunks of an object, whose run waits for the disk.
+async fn being_written(o: ObjectRef, fake: &Arc<Fake>) -> (Rig, Vec<std::sync::mpsc::Sender<()>>) {
+    let engine = EngineSettings {
+        guest_cache_writes: 2,
+        ..EngineSettings::default()
+    };
+    let rig = rig_with(
+        BrokerSettings::default(),
+        engine,
+        vec![Arc::clone(fake) as Arc<dyn RemoteSource>],
+        None,
+        Vec::new(),
+    );
+    let held = occupy(&rig.engine.guest_writes).await;
+    read(&rig.broker, &o, 0, 4 * K as usize, ReadKind::Guest)
+        .await
+        .unwrap();
+    until(|| {
+        let flights = rig.broker.flights_of(&o);
+        flights.iter().any(|flight| flight.is_being_written())
+    })
+    .await;
+    (rig, held)
+}
+
+/// While the write of a withdrawn run goes on nobody fetches its chunks beside it, a second
+/// withdrawal waits for it too, and what it wrote is cleared.
+#[tokio::test]
+async fn a_withdrawn_run_stays_until_its_write_is_over_and_leaves_nothing() {
+    let o = object(127, 16 * K);
+    let data = pattern(16 * K as usize, 127);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (rig, held) = being_written(o, &fake).await;
+    let asked = fake.requests().len();
+    let withdrawals: Vec<_> = (0..2)
+        .map(|_| {
+            let broker = rig.broker.clone();
+            tokio::spawn(async move { broker.withdraw(&o, 0, K).await })
+        })
+        .collect();
+    let is_withdrawn = |broker: &RangeBroker| {
+        let flights = broker.flights_of(&o);
+        !flights.is_empty() && flights.iter().all(|flight| flight.is_withdrawn())
+    };
+    until(|| is_withdrawn(&rig.broker)).await;
+    let reader = {
+        let broker = rig.broker.clone();
+        tokio::spawn(async move { read(&broker, &o, 0, 4 * K as usize, ReadKind::Guest).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let is_over = withdrawals.iter().any(|one| one.is_finished()) || reader.is_finished();
+    let asked_meanwhile = fake.requests().len() - asked;
+    drop(held);
+    assert!(!is_over, "the write goes on");
+    assert_eq!(asked_meanwhile, 0);
+    for one in withdrawals {
+        one.await.unwrap().unwrap();
+    }
+    assert_eq!(reader.await.unwrap().unwrap(), &data[..4 * K as usize]);
+    assert_eq!(fake.requests().len(), asked + 1);
+}
+
+/// A disk that takes no write holds a withdrawal back no longer than its deadline, and the write
+/// clears what it wrote when it ends.
+#[tokio::test]
+async fn a_withdrawal_ends_at_its_deadline_and_its_run_is_cleared_all_the_same() {
+    let o = object(128, 16 * K);
+    let data = pattern(16 * K as usize, 128);
+    let fake = Arc::new(Fake::new(&[(o, &data)]));
+    let (rig, held) = being_written(o, &fake).await;
+    let by = Instant::now() + Duration::from_millis(50);
+    let withdrawn = rig.broker.let_go(&o, 0, K, by).await;
+    drop(held);
+    assert!(matches!(withdrawn, Err(ReadError::DeadlineExceeded { .. })));
+    until(|| rig.broker.flights_of(&o).is_empty()).await;
+    assert!(!rig.broker.holds(&o, 0, K));
 }

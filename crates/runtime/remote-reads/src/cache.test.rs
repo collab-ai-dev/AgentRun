@@ -24,7 +24,7 @@ fn pattern(len: usize) -> Vec<u8> {
 #[test]
 fn a_run_is_written_data_then_records_and_read_back() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(10 * CHUNK + 100);
     assert!(
         cache
@@ -65,7 +65,7 @@ fn a_run_is_written_data_then_records_and_read_back() {
 #[test]
 fn a_self_checked_object_writes_format_checked_records() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let mut o = object(4 * CHUNK);
     o.self_checked = true;
     cache
@@ -78,7 +78,7 @@ fn a_self_checked_object_writes_format_checked_records() {
 #[test]
 fn clearing_records_makes_chunks_absent() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(4 * CHUNK);
     cache
         .write_run(&o, 0, &[Bytes::from(pattern(4 * CHUNK as usize))])
@@ -96,7 +96,7 @@ fn clearing_records_makes_chunks_absent() {
 #[test]
 fn corrupt_data_fails_its_record() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(2 * CHUNK);
     let bytes = pattern(2 * CHUNK as usize);
     cache
@@ -119,7 +119,7 @@ fn corrupt_data_fails_its_record() {
 #[test]
 fn an_absent_entry_is_remembered_and_a_write_makes_it() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(CHUNK);
     assert!(!cache.records(&o, 0..1).unwrap()[0].is_present());
     assert!(!cache.entry_dir(&o.name).exists(), "a read makes no entry");
@@ -134,7 +134,7 @@ fn an_absent_entry_is_remembered_and_a_write_makes_it() {
 #[test]
 fn records_read_now_answer_an_entry_found_absent_and_decline_one_never_looked_at() {
     let dir = crate::nowait::nowait_tempdir();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(4 * CHUNK);
     assert_eq!(
         cache.records_now(&o, 0..4).unwrap(),
@@ -163,7 +163,7 @@ fn records_read_now_answer_an_entry_found_absent_and_decline_one_never_looked_at
 #[test]
 fn eviction_takes_only_entries_no_one_holds_and_leaves_no_half_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(CHUNK);
     cache
         .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
@@ -171,7 +171,7 @@ fn eviction_takes_only_entries_no_one_holds_and_leaves_no_half_entry() {
     // This process holds it open: no eviction.
     assert!(!cache.evict(&o.name).unwrap());
     // Another process (another cache over the same directory) holds a shared lock.
-    let other = SparseCache::new(dir.path()).unwrap();
+    let other = SparseCache::new(dir.path());
     assert!(other.records(&o, 0..1).unwrap()[0].is_present());
     cache.close(&o.name);
     assert!(
@@ -197,7 +197,7 @@ fn eviction_takes_only_entries_no_one_holds_and_leaves_no_half_entry() {
 #[test]
 fn an_entry_held_exclusively_is_a_miss_not_a_wait() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(CHUNK);
     cache
         .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
@@ -222,7 +222,7 @@ fn leftover_tombstones_are_swept_at_start() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(".evicting-x-1/inner")).unwrap();
     std::fs::create_dir_all(dir.path().join("sha256:keep")).unwrap();
-    SparseCache::new(dir.path()).unwrap();
+    SparseCache::new(dir.path());
     assert!(!dir.path().join(".evicting-x-1").exists());
     assert!(dir.path().join("sha256:keep").exists());
 }
@@ -249,7 +249,7 @@ fn records_of_a_run_split_at_chunk_bounds_match_whole_chunks() {
 #[test]
 fn the_last_holder_to_let_an_entry_go_closes_it() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object(CHUNK);
     cache.hold(&o.name);
     cache.hold(&o.name);
@@ -269,12 +269,12 @@ fn the_last_holder_to_let_an_entry_go_closes_it() {
 #[test]
 fn a_superseded_entry_goes_though_readers_hold_it() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = object_of(9, 2 * CHUNK);
     cache.hold(&o.name);
     let run = [Bytes::from(pattern(2 * CHUNK as usize))];
     cache.write_run(&o, 0, &run).unwrap();
-    let other = SparseCache::new(dir.path()).unwrap();
+    let other = SparseCache::new(dir.path());
     assert!(other.records(&o, 0..1).unwrap()[0].is_present());
     assert!(!cache.supersede(&o.name).unwrap());
     // Held elsewhere, it reads on here too.
@@ -297,7 +297,7 @@ fn a_superseded_entry_goes_though_readers_hold_it() {
 #[test]
 fn the_oldest_entries_no_reader_holds_are_evicted_until_enough_is_freed() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let objects: Vec<ObjectRef> = (1..=4).map(|seed| object_of(seed, CHUNK)).collect();
     for (age, o) in objects.iter().enumerate() {
         cache
@@ -311,7 +311,7 @@ fn the_oldest_entries_no_reader_holds_are_evicted_until_enough_is_freed() {
             .unwrap();
     }
     // The oldest is held by a reader of another process (its open stamped it: stamp it oldest).
-    let other = SparseCache::new(dir.path()).unwrap();
+    let other = SparseCache::new(dir.path());
     assert!(other.records(&objects[0], 0..1).unwrap()[0].is_present());
     std::fs::File::open(cache.entry_dir(&objects[0].name).join("lock"))
         .unwrap()
@@ -345,7 +345,7 @@ fn self_checked(seed: u8, size: u64) -> ObjectRef {
 #[test]
 fn a_self_checked_run_written_is_known_present_and_a_checked_one_is_not() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = self_checked(40, 8 * CHUNK);
     assert!(!cache.known_present(&o, 0..1));
     let run = [Bytes::from(pattern(3 * CHUNK as usize))];
@@ -364,13 +364,13 @@ fn records_read_mark_a_self_checked_entrys_chunks_present() {
     let dir = tempfile::tempdir().unwrap();
     let o = self_checked(42, 8 * CHUNK);
     {
-        let cache = SparseCache::new(dir.path()).unwrap();
+        let cache = SparseCache::new(dir.path());
         cache
             .write_run(&o, 2, &[Bytes::from(pattern(2 * CHUNK as usize))])
             .unwrap();
     }
     // A new process: nothing is known until the records are read.
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     assert!(!cache.known_present(&o, 2..4));
     let records = cache.records(&o, 0..8).unwrap();
     assert!(records[2].is_present() && records[3].is_present());
@@ -381,7 +381,7 @@ fn records_read_mark_a_self_checked_entrys_chunks_present() {
 #[test]
 fn a_cleared_span_is_no_longer_known_present_before_its_records_clear() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let o = self_checked(43, 8 * CHUNK);
     cache
         .write_run(&o, 0, &[Bytes::from(pattern(4 * CHUNK as usize))])
@@ -400,7 +400,7 @@ fn a_cleared_span_is_no_longer_known_present_before_its_records_clear() {
 #[test]
 fn a_whole_entry_is_copied_and_each_chunk_of_the_copy_checked() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = SparseCache::new(dir.path()).unwrap();
+    let cache = SparseCache::new(dir.path());
     let size = 5 * CHUNK + 777;
     let o = object(size);
     let bytes = pattern(size as usize);
@@ -451,7 +451,7 @@ fn a_whole_entry_is_copied_and_each_chunk_of_the_copy_checked() {
 #[test]
 fn writers_of_one_entry_take_turns_and_every_byte_lands() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = Arc::new(SparseCache::new(dir.path()).unwrap());
+    let cache = Arc::new(SparseCache::new(dir.path()));
     let chunks_each = (2 * WRITE_PIECE as u64).div_ceil(CHUNK) + 3;
     let o = object(4 * chunks_each * CHUNK);
     let bytes = pattern(o.size as usize);
@@ -477,18 +477,18 @@ fn writers_of_one_entry_take_turns_and_every_byte_lands() {
 #[test]
 fn presence_spans_words() {
     let known = Presence::new(200);
-    assert_eq!(known.0.len(), 4);
+    assert_eq!(known.words.len(), 4);
     // An empty range is never all present.
     assert!(!known.all(&(10..10)));
     // A range that crosses two word boundaries is set exactly.
-    known.set(&(60..130));
+    known.set(&(60..130), known.clears());
     assert!(known.all(&(60..130)));
     assert!(known.all(&(64..128)));
     assert!(!known.all(&(59..130)));
     assert!(!known.all(&(60..131)));
-    assert_eq!(known.0[0].load(Ordering::Relaxed), 0xf << 60);
-    assert_eq!(known.0[1].load(Ordering::Relaxed), u64::MAX);
-    assert_eq!(known.0[2].load(Ordering::Relaxed), 0b11);
+    assert_eq!(known.words[0].load(Ordering::Relaxed), 0xf << 60);
+    assert_eq!(known.words[1].load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(known.words[2].load(Ordering::Relaxed), 0b11);
     // And cleared exactly: a middle span, then its edges stay.
     known.clear(&(63..65));
     assert!(!known.all(&(60..130)));
@@ -496,12 +496,167 @@ fn presence_spans_words() {
     assert!(known.all(&(65..130)));
     assert!(!known.all(&(63..64)));
     // Bits past what was set stay unknown, and a word past the object is never present.
-    known.set(&(190..200));
+    known.set(&(190..200), known.clears());
     assert!(known.all(&(190..200)));
     assert!(!known.all(&(190..201)));
-    known.set(&(256..300));
+    known.set(&(256..300), known.clears());
     assert!(!known.all(&(256..257)));
     // A whole word at once.
     known.clear(&(64..128));
-    assert_eq!(known.0[1].load(Ordering::Relaxed), 0);
+    assert_eq!(known.words[1].load(Ordering::Relaxed), 0);
+}
+
+/// Two evictors of one entry: the second had opened the lock of the entry that the first took, and
+/// a writer has made it anew by the time the second takes that lock. The new entry stays.
+#[test]
+fn an_evictor_that_was_overtaken_leaves_the_entry_made_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path());
+    let o = object(CHUNK);
+    let run = [Bytes::from(pattern(CHUNK as usize))];
+    cache.write_run(&o, 0, &run).unwrap();
+    cache.close(&o.name);
+    let evicted = evict_entry_after(dir.path(), &o.name.to_string(), || {
+        assert!(cache.evict(&o.name).unwrap());
+        cache.write_run(&o, 0, &run).unwrap();
+    });
+    assert_eq!(evicted.unwrap(), Evicted::Gone);
+    cache.close(&o.name);
+    assert!(cache.records(&o, 0..1).unwrap()[0].is_present());
+}
+
+/// A process that ended between an entry's directory and its lock leaves space that nobody holds.
+#[test]
+fn an_entry_without_a_lock_goes_once_it_is_old() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["sha256:old", "sha256:new"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let stamp = SystemTime::now() - UNLOCKED_AGE - Duration::from_secs(60);
+    std::fs::File::open(dir.path().join("sha256:old"))
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let report = evict_oldest(dir.path(), u64::MAX).unwrap();
+    assert_eq!((report.evicted, report.in_use, report.failed), (1, 1, 0));
+    assert!(!dir.path().join("sha256:old").exists());
+    assert!(dir.path().join("sha256:new").exists());
+}
+
+/// An entry that cannot be evicted is counted, and the pass frees the next ones.
+#[test]
+fn an_entry_that_cannot_be_evicted_stops_no_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path());
+    let o = object(CHUNK);
+    cache
+        .write_run(&o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+        .unwrap();
+    cache.close(&o.name);
+    // Its lock leads to itself: no open of it ever succeeds, and it is the oldest.
+    let bad = dir.path().join("sha256:bad");
+    std::fs::create_dir(&bad).unwrap();
+    std::os::unix::fs::symlink("lock", bad.join("lock")).unwrap();
+    let report = evict_oldest(dir.path(), u64::MAX).unwrap();
+    assert_eq!((report.evicted, report.failed), (1, 1));
+    assert!(bad.exists() && !cache.entry_dir(&o.name).exists());
+}
+
+/// A cache whose directory cannot be made yet holds nothing, and works once it can be.
+#[test]
+fn a_cache_without_its_directory_works_once_that_can_be_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sparse");
+    // A file stands where the directory belongs.
+    std::fs::write(&root, b"").unwrap();
+    let cache = SparseCache::new(&root);
+    let o = object(CHUNK);
+    let run = [Bytes::from(pattern(CHUNK as usize))];
+    assert!(!cache.records(&o, 0..1).unwrap()[0].is_present());
+    assert!(cache.write_run(&o, 0, &run).is_err());
+    std::fs::remove_file(&root).unwrap();
+    cache.write_run(&o, 0, &run).unwrap();
+    assert!(cache.records(&o, 0..1).unwrap()[0].is_present());
+}
+
+/// A run that came in many frames, some longer than one write, is written whole.
+#[test]
+fn a_run_of_many_frames_is_written_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path());
+    let o = object(40 * CHUNK);
+    let bytes = pattern(40 * CHUNK as usize);
+    let mut rest = Bytes::from(bytes.clone());
+    let mut run = Vec::new();
+    for length in [1, 700, WRITE_PIECE + 5].into_iter().chain([97; 600]) {
+        run.push(rest.split_to(length));
+    }
+    run.push(rest);
+    cache.write_run(&o, 0, &run).unwrap();
+    assert!(
+        cache
+            .records(&o, 0..40)
+            .unwrap()
+            .iter()
+            .all(ChunkRecord::is_present)
+    );
+    let mut read = vec![0; bytes.len()];
+    cache.read(&o, 0, &mut read).unwrap();
+    assert_eq!(read, bytes);
+}
+
+/// What a reader saw in the records before they were cleared makes no chunk known after it.
+#[test]
+fn a_chunk_cleared_since_its_record_was_read_is_not_known() {
+    let known = Presence::new(64);
+    let seen = known.clears();
+    known.clear(&(3..4));
+    known.set(&(0..8), seen);
+    assert!(!known.all(&(3..4)));
+    known.set(&(0..8), known.clears());
+    assert!(known.all(&(0..8)));
+}
+
+/// A chunk let go is gone, and the disk has its space back once nobody reads the entry; an entry
+/// without a chunk goes whole.
+#[test]
+fn chunks_let_go_give_their_space_back_unless_a_reader_holds_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path());
+    let o = object(64 * CHUNK);
+    let run = [Bytes::from(pattern(64 * CHUNK as usize))];
+    cache.write_run(&o, 0, &run).unwrap();
+    cache.hold(&o.name);
+    let gone = cache.forget(&o, &[8..16, 0..4, 2..10]).unwrap();
+    assert_eq!(
+        gone,
+        Forgotten {
+            chunks: 16,
+            bytes: 0
+        }
+    );
+    let records = cache.records(&o, 0..64).unwrap();
+    let there: Vec<bool> = records.iter().map(ChunkRecord::is_present).collect();
+    assert_eq!(there, (0..64).map(|chunk| chunk >= 16).collect::<Vec<_>>());
+    cache.let_go(&o.name);
+
+    // What was let go before is no news, and its space comes back with the next.
+    let gone = cache.forget(&o, std::slice::from_ref(&(0..32))).unwrap();
+    assert_eq!(gone.chunks, 16);
+    if cfg!(target_os = "linux") {
+        assert_eq!(gone.bytes, 32 * CHUNK);
+    }
+    let mut kept = vec![0; 32 * CHUNK as usize];
+    cache.read(&o, 32 * CHUNK, &mut kept).unwrap();
+    assert_eq!(kept, run[0][32 * CHUNK as usize..]);
+    cache.close(&o.name);
+
+    let gone = cache.forget(&o, std::slice::from_ref(&(0..64))).unwrap();
+    assert_eq!(gone.chunks, 32);
+    assert!(gone.bytes >= 32 * CHUNK, "{gone:?}");
+    assert!(!cache.entry_dir(&o.name).exists());
+    assert_eq!(
+        cache.forget(&o, std::slice::from_ref(&(0..64))).unwrap(),
+        Forgotten::default()
+    );
 }

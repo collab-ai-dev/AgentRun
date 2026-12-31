@@ -18,14 +18,22 @@ use tokio::sync::Notify;
 use crate::budget::RoomGuard;
 use crate::metrics::{EngineMetrics, METRICS};
 use crate::object::CHUNK;
+use crate::recover::SourceId;
 
 /// How a flight ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlightEnd {
     /// Every byte of the run arrived.
     Complete,
-    /// Every source failed; the reason is shared by every reader.
+    /// Its fetch gave up: its deadline passed, its attempts were spent, or it was lost. A read that
+    /// joined it has its own deadline and fetches what it still lacks.
     Failed(Arc<str>),
+    /// Every source refused the object for good. A read with the same sources would hear the same,
+    /// so every reader of the flight takes this end as its own.
+    Refused(Arc<str>),
+    /// The task of its fetch died. It says nothing of the object: whoever lacks its bytes looks
+    /// again.
+    Lost,
     /// A reader withdrew the run after a format check failed.
     Withdrawn,
 }
@@ -39,6 +47,60 @@ pub(crate) enum WriteState {
     Writing,
     /// Over, or never to happen.
     Done,
+}
+
+/// Who brought the bytes of a run: each source with where its bytes end, counted from the run's
+/// start, neighbours of one source as one.
+#[derive(Debug, Default)]
+pub(crate) struct Brought(Vec<(u64, SourceId)>);
+
+impl Brought {
+    fn add(&mut self, end: u64, source: &SourceId) {
+        match self.0.last_mut() {
+            Some((last, by)) if by == source => *last = end,
+            _ => self.0.push((end, source.clone())),
+        }
+    }
+
+    /// The one source that brought every byte of `extent`.
+    pub(crate) fn alone(&self, extent: Range<u64>) -> Option<&SourceId> {
+        let (end, source) = self.0.iter().find(|(end, _)| extent.start < *end)?;
+        (extent.end <= *end).then_some(source)
+    }
+}
+
+/// A read that waits on a flight, from its join or claim until it is dropped.
+#[derive(Debug)]
+pub(crate) struct Reading {
+    flight: Arc<Flight>,
+    is_late: bool,
+}
+
+impl Reading {
+    pub(crate) fn flight(&self) -> &Arc<Flight> {
+        &self.flight
+    }
+
+    /// Whether the run was withdrawn before this read came to it: its bytes, though all of them are
+    /// here, are none of this read's, which waits for the run's write and looks again. A read that
+    /// waited already when the run was withdrawn takes what came: it began before.
+    pub(crate) fn is_late(&self) -> bool {
+        self.is_late
+    }
+
+    /// The read has its bytes of the run: what is left of the run goes on into the cache.
+    pub(crate) fn served(&self) {
+        self.flight.is_used.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        if self.flight.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.flight.left.notify_waiters();
+            self.flight.left.notify_one();
+        }
+    }
 }
 
 /// A reader that waits for the run's first `until` bytes, or for its end.
@@ -66,9 +128,13 @@ impl Drop for Leaves<'_> {
 #[derive(Debug)]
 struct State {
     segments: Vec<Bytes>,
+    /// The segments before this one are not gathered any more.
+    gathered: usize,
     waiters: Vec<Waiter>,
     buffers: Buffers,
     delivered: u64,
+    /// Who brought the delivered bytes: each source with the end of what it brought, in order.
+    brought: Brought,
     end: Option<FlightEnd>,
     write: WriteState,
     /// The run's cache write wrote every chunk of it.
@@ -76,7 +142,34 @@ struct State {
     withdrawn: bool,
 }
 
+/// A frame below these bytes is small: it is a slice of a receive buffer that may be much larger,
+/// and holds all of it until the run is written.
+const SMALL_FRAME: usize = 4 << 10;
+/// So many small frames in a row are copied into one buffer.
+const SMALL_FRAMES: usize = 32;
+
 impl State {
+    /// Keeps `frame` as the run's next bytes. A sender of small frames costs a few copies of them,
+    /// and neither an entry of the list for each nor the receive buffers they lie in.
+    fn keep(&mut self, frame: Bytes) {
+        let is_small = frame.len() < SMALL_FRAME;
+        self.segments.push(frame);
+        if !is_small {
+            self.gathered = self.segments.len();
+            return;
+        }
+        if self.segments.len() - self.gathered < SMALL_FRAMES {
+            return;
+        }
+        let small = self.segments.split_off(self.gathered);
+        let one = small.concat();
+        let is_small = one.len() < SMALL_FRAME;
+        self.segments.push(Bytes::from(one));
+        if !is_small {
+            self.gathered = self.segments.len();
+        }
+    }
+
     /// Takes the waiters whose bytes are there, every one of them once the fetch ended: they are
     /// told once the state's lock is let go.
     fn take_reached(&mut self) -> Vec<Arc<Notify>> {
@@ -149,7 +242,16 @@ pub struct Flight {
     /// How soon a start that joined it waits: 0 none did, 1 in the startup class's turns, 2 in
     /// its urgent lane.
     start_waits: AtomicU8,
-    guests: AtomicUsize,
+    /// The reads that wait on it now.
+    readers: AtomicUsize,
+    /// A read ever waited on it.
+    is_joined: AtomicBool,
+    /// A read had bytes of it.
+    is_used: AtomicBool,
+    /// For a window asked ahead: the one after it is asked by whoever set this, or by its trigger.
+    asked_next: AtomicBool,
+    /// Told when the last read that waited on it left.
+    left: Notify,
     /// When its fetch got its first place on the wire: its deadline counts from here.
     granted: OnceLock<tokio::time::Instant>,
     /// A window asked ahead of a stream, by the stream's window size in chunks.
@@ -177,6 +279,7 @@ impl Flight {
             len,
             state: Mutex::new(State {
                 segments: Vec::new(),
+                gathered: 0,
                 waiters: Vec::new(),
                 buffers: Buffers {
                     count: 0,
@@ -185,6 +288,7 @@ impl Flight {
                     metrics: &METRICS,
                 },
                 delivered: 0,
+                brought: Brought::default(),
                 end: None,
                 write: WriteState::NotBegun,
                 stored: false,
@@ -195,7 +299,11 @@ impl Flight {
             promoted: Notify::new(),
             demand: AtomicBool::new(demand),
             start_waits: AtomicU8::new(0),
-            guests: AtomicUsize::new(0),
+            readers: AtomicUsize::new(0),
+            is_joined: AtomicBool::new(false),
+            is_used: AtomicBool::new(false),
+            asked_next: AtomicBool::new(false),
+            left: Notify::new(),
             granted: OnceLock::new(),
             ahead,
             owner: 0,
@@ -282,20 +390,47 @@ impl Flight {
         self.ahead
     }
 
-    /// Guests that joined it.
-    pub fn guests(&self) -> usize {
-        self.guests.load(Ordering::Acquire)
+    /// A read comes to wait on it, as long as it keeps what this answers.
+    pub(crate) fn read_by(self: &Arc<Self>) -> Reading {
+        self.readers.fetch_add(1, Ordering::AcqRel);
+        self.is_joined.store(true, Ordering::Release);
+        Reading {
+            flight: Arc::clone(self),
+            is_late: self.is_withdrawn(),
+        }
     }
 
-    /// A guest comes to wait on it: it is promoted to demand. Answers whether this was the first
-    /// guest to join.
-    pub(crate) fn join_guest(&self) -> bool {
-        let first = self.guests.fetch_add(1, Ordering::AcqRel) == 0;
+    /// Whether what is on the wire is for nobody, `is_retired` where the broker that fetches it has
+    /// no holder any more: no read waits on it, and the ones that did went without a byte (or its
+    /// broker's guests are gone). One of which half is here is not: it warms the cache.
+    pub(crate) fn is_for_nobody(&self, is_retired: bool) -> bool {
+        let went = self.is_joined.load(Ordering::Acquire) && !self.is_used.load(Ordering::Acquire);
+        if self.readers.load(Ordering::Acquire) > 0 || !(is_retired || went) {
+            return false;
+        }
+        let state = self.state.lock();
+        state.end.is_none() && state.delivered * 2 < self.len
+    }
+
+    /// Told when the last read that waited on it left.
+    pub(crate) fn left(&self) -> &Notify {
+        &self.left
+    }
+
+    /// A guest comes to wait on it: it is promoted to demand.
+    pub(crate) fn join_guest(&self) {
         if !self.demand.swap(true, Ordering::AcqRel) {
             self.promoted.notify_waiters();
             self.promoted.notify_one();
         }
-        first
+    }
+
+    /// A guest reaches it, waiting on it or taking bytes that are here, or it ends and nobody did.
+    /// Answers the size of the window where it is one asked ahead, to the first that calls this: the
+    /// guest asks the next window, the end leaves a trigger for the guest that comes later.
+    pub(crate) fn reach(&self) -> Option<u64> {
+        let window = self.ahead?;
+        (!self.asked_next.swap(true, Ordering::AcqRel)).then_some(window)
     }
 
     /// A start comes to wait on it, `urgent` where it can do nothing before: a flight of a fill
@@ -341,16 +476,19 @@ impl Flight {
     /// [`Flight::deliver_counted`] with no count.
     #[cfg(test)]
     pub(crate) fn deliver(&self, offset: u64, bytes: Bytes) -> u64 {
-        self.deliver_counted(offset, bytes, |_| {})
+        let source = SourceId::Admitted(crate::source::SourceKind::ObjectStorage);
+        self.deliver_counted(offset, bytes, &source, |_| {})
     }
 
     /// Takes `bytes` that start at object offset `offset`: the part that extends the delivered
     /// prefix is kept, the rest discarded. `counted` is told the bytes kept before any reader
-    /// can take them, so a reader that has its bytes sees them counted. Answers the bytes kept.
+    /// can take them, so a reader that has its bytes sees them counted. What is kept is noted as
+    /// brought by `source`. Answers the bytes kept.
     pub(crate) fn deliver_counted(
         &self,
         offset: u64,
         bytes: Bytes,
+        source: &SourceId,
         counted: impl FnOnce(u64),
     ) -> u64 {
         let mut state = self.state.lock();
@@ -372,9 +510,11 @@ impl Flight {
         let take = (available - skip).min(self.len - state.delivered);
         let (from, to) = (skip as usize, (skip + take) as usize);
         counted(take);
-        state.segments.push(bytes.slice(from..to));
+        state.keep(bytes.slice(from..to));
         state.buffers.keep(take);
         state.delivered += take;
+        let delivered = state.delivered;
+        state.brought.add(delivered, source);
         let complete = state.delivered == self.len;
         if complete {
             state.set_end(FlightEnd::Complete, false);
@@ -448,6 +588,11 @@ impl Flight {
             segment_start = segment_end;
         }
         parts
+    }
+
+    /// Takes the note of who brought its bytes, once it leaves its object's table.
+    pub(crate) fn take_brought(&self) -> Brought {
+        std::mem::take(&mut self.state.lock().brought)
     }
 
     /// The run's bytes in order, once complete.
@@ -530,6 +675,12 @@ impl Flight {
         }
         state.write = WriteState::Writing;
         true
+    }
+
+    /// Whether the cache write has begun and is not over.
+    #[cfg(test)]
+    pub(crate) fn is_being_written(&self) -> bool {
+        self.state.lock().write == WriteState::Writing
     }
 
     /// Marks the cache write over (or never to happen); `stored` where it wrote the whole run.

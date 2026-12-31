@@ -119,3 +119,26 @@ fn bitmaps_of_another_image_are_refused() {
     assert!(GenerationChain::from_bitmaps(8, vec![good, bad]).is_err());
     assert!(GenerationChain::from_bitmaps(8, Vec::new()).is_err());
 }
+
+#[test]
+fn a_zero_page_outside_the_owned_is_refused_though_the_counts_agree() {
+    let of = |pages: &[u64]| {
+        let mut bitmap = GenerationBitmap::new(128);
+        pages.iter().for_each(|&page| bitmap.set(page));
+        bitmap
+    };
+    // Page 5 would read where page 0 lies, and the first of the others before the data's start.
+    for (owned, zero) in [(of(&[0, 5, 6]), of(&[3])), (of(&[5, 6, 7]), of(&[0]))] {
+        let base = GenerationPages {
+            owned: GenerationBitmap::every_page(128),
+            zero: GenerationBitmap::new(128),
+        };
+        let refused =
+            GenerationChain::from_bitmaps(128, vec![base, GenerationPages { owned, zero }]);
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("generation 1 has a zero page"),
+            "{refused}"
+        );
+    }
+}

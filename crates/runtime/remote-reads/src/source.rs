@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_origin::{
-    Authorize, Fault, FirstByteTimes, Origin, OriginClient, OriginError, OriginRequest, RangeBody,
-    RangeStream, ReadBounds, StaticAuthorization,
+    Authorize, Fault, FirstByteTimes, Origin, OriginClient, OriginError, OriginRequest, Outage,
+    RangeBody, RangeStream, ReadBounds, StaticAuthorization,
 };
 use bytes::Bytes;
 use http::Method;
@@ -77,6 +77,9 @@ pub enum SourceFault {
     /// `404`, `416`, a wrong interval or length, a bad redirect: the source leaves the plan for
     /// the rest of the fetch.
     NotHere,
+    /// A peer answered that it does not hold the object: it leaves the plan as `NotHere` does, and
+    /// nothing is held against it.
+    Lacks,
     /// A credential still being fetched, or a peer whose granted reads are all taken: nothing
     /// was sent, and no attempt is spent.
     NotReady,
@@ -156,6 +159,12 @@ pub trait RemoteSource: Send + Sync + fmt::Debug {
 
     /// The source's recent times to a first byte, for an HTTP origin.
     fn first_byte_times(&self) -> Option<&FirstByteTimes> {
+        None
+    }
+
+    /// Whether the source answers at all, as every reader of the process saw it, for an HTTP
+    /// origin.
+    fn outage(&self) -> Option<&Outage> {
         None
     }
 }
@@ -246,6 +255,10 @@ impl RemoteSource for OriginSource {
             Origin::S3(s3) => Some(s3.client().first_byte_times()),
             Origin::Directory(_) => None,
         }
+    }
+
+    fn outage(&self) -> Option<&Outage> {
+        self.origin.outage()
     }
 }
 
@@ -351,6 +364,10 @@ impl RemoteSource for ObjectStorageSource {
 
     fn first_byte_times(&self) -> Option<&FirstByteTimes> {
         Some(self.client.first_byte_times())
+    }
+
+    fn outage(&self) -> Option<&Outage> {
+        Some(self.client.outage())
     }
 }
 

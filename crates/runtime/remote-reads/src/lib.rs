@@ -34,6 +34,7 @@ mod engine;
 mod error;
 mod fetch;
 mod flight;
+mod interests;
 mod lane;
 mod local;
 mod metrics;
@@ -41,6 +42,7 @@ mod nowait;
 mod object;
 mod plan;
 mod provider;
+mod recover;
 mod scheduler;
 mod settling;
 mod source;
@@ -52,8 +54,8 @@ pub use broker::{
 pub use budget::{ByteRoom, RoomGuard};
 pub use byte_source::BrokerObject;
 pub use cache::{
-    ABSENT_MEMORY, CacheCounters, ChunkStore, EvictionReport, SparseCache, WRITE_PIECE, WholeCopy,
-    evict_oldest, run_records,
+    ABSENT_MEMORY, CacheCounters, ChunkStore, EvictionReport, Forgotten, SparseCache, WRITE_PIECE,
+    WholeCopy, evict_oldest, run_records,
 };
 pub use delivered::Delivered;
 pub use discovery::{
@@ -63,10 +65,12 @@ pub use discovery::{
     SEED_TTL, Seed,
 };
 pub use engine::{
-    BACKGROUND_WRITE_BEHIND, Engine, EngineSettings, GUEST_WRITE_BEHIND, HedgeTokens, WINDOW_BUDGET,
+    BACKGROUND_WRITE_BEHIND, Engine, EngineSettings, GUEST_WRITE_BEHIND, HedgeTokens, RACES,
+    WINDOW_BUDGET,
 };
 pub use error::{ReadError, Result};
 pub use flight::{Flight, FlightEnd};
+pub use interests::{IDLE, InterestCounts, POST_EVERY, RENEW_AHEAD, TRACKED};
 pub use lane::{
     BACKGROUND_CACHE_WRITES, BlockingLane, CACHE_LOOKS, GUEST_CACHE_WRITES, WAITING_READ_THREADS,
 };

@@ -19,9 +19,11 @@ use std::sync::{Arc, Weak};
 use agentrun_artifact_format::ObjectName;
 use ahash::AHashMap;
 use parking_lot::{Mutex, MutexGuard};
+use tokio::time::Instant;
 
-use crate::flight::Flight;
+use crate::flight::{Brought, Flight};
 use crate::object::ObjectRef;
+use crate::recover::{BLAMED_FOR, SourceId};
 use crate::stream::{Streams, WindowRules};
 
 /// The runs of released flights an entry remembers: a read that looked in the cache before more
@@ -98,10 +100,20 @@ pub(crate) struct ObjectEntry {
 #[derive(Debug, Default)]
 pub(crate) struct Flights {
     table: BTreeMap<u64, Arc<Flight>>,
-    /// The runs of the last flights that left the table, the newest last.
-    left: VecDeque<Range<u64>>,
+    /// The last flights that left the table, the newest last.
+    left: VecDeque<Left>,
     /// The flights that ever left it.
     count: u64,
+}
+
+/// A flight that left the table.
+#[derive(Debug)]
+struct Left {
+    /// Its chunks, and its bytes of the object.
+    run: Range<u64>,
+    bytes: Range<u64>,
+    brought: Brought,
+    at: Instant,
 }
 
 impl Flights {
@@ -134,7 +146,7 @@ impl Flights {
         let since = usize::try_from(self.count.saturating_sub(seen)).unwrap_or(usize::MAX);
         since > self.left.len()
             || (self.left.iter().rev().take(since))
-                .any(|run| run.start < span.end && span.start < run.end)
+                .any(|Left { run, .. }| run.start < span.end && span.start < run.end)
     }
 }
 
@@ -168,31 +180,69 @@ impl ObjectEntry {
         let there = (flights.table.get(&start)).is_some_and(|held| Arc::ptr_eq(held, flight));
         if there {
             flights.table.remove(&start);
-            self.left(&mut flights, flight.run());
+            self.left(&mut flights, flight);
         }
         there
     }
 
-    /// Takes every flight whose run meets chunks `span` out of the table, each withdrawn so its
-    /// run is never written; answers those whose write already runs.
+    /// Puts `next`, a window of `window` chunks that begins where `flight` does and ends earlier, in
+    /// `flight`'s place; the stream that went on after `flight` goes on after `next`. Answers
+    /// whether it did: not where `flight` left the table before.
+    pub(crate) fn narrow(&self, flight: &Arc<Flight>, next: &Arc<Flight>, window: u64) -> bool {
+        let mut flights = self.flights.lock();
+        let start = flight.run().start;
+        let there = (flights.table.get(&start)).is_some_and(|held| Arc::ptr_eq(held, flight));
+        if there {
+            self.left(&mut flights, flight);
+            // Locked after the flights, as a claim does.
+            (self.streams.lock()).shorten(flight.run().end, next.run().end, window);
+            flights.insert(next);
+        }
+        there
+    }
+
+    /// Withdraws every flight whose run meets chunks `span`: its bytes answer nobody any more, and
+    /// it leaves the table, its run never written. One whose write already runs stays until the
+    /// write is over, so that nobody fetches and writes the same chunks beside it; those are
+    /// answered.
     pub(crate) fn withdraw(&self, span: &Range<u64>) -> Vec<Arc<Flight>> {
         let mut flights = self.flights.lock();
         let mut writing = Vec::new();
         for flight in flights.meeting(span) {
-            flights.table.remove(&flight.run().start);
             if flight.withdraw() {
-                writing.push(Arc::clone(&flight));
+                writing.push(flight);
+                continue;
             }
-            self.left(&mut flights, flight.run());
+            flights.table.remove(&flight.run().start);
+            self.left(&mut flights, &flight);
         }
         writing
     }
 
-    fn left(&self, flights: &mut Flights, run: Range<u64>) {
+    /// The one source that brought all the bytes `extent` of the object in the last flight that
+    /// fetched them, where that one left the table lately.
+    pub(crate) fn brought(&self, extent: &Range<u64>, now: Instant) -> Option<SourceId> {
+        let flights = self.flights.lock();
+        let left = (flights.left.iter().rev())
+            .find(|left| left.bytes.start <= extent.start && extent.end <= left.bytes.end)?;
+        if now.saturating_duration_since(left.at) > BLAMED_FOR {
+            return None;
+        }
+        let from = left.bytes.start;
+        let source = (left.brought).alone(extent.start - from..extent.end - from);
+        source.cloned()
+    }
+
+    fn left(&self, flights: &mut Flights, flight: &Flight) {
         if flights.left.len() == RELEASED_KEPT {
             flights.left.pop_front();
         }
-        flights.left.push_back(run);
+        flights.left.push_back(Left {
+            run: flight.run(),
+            bytes: flight.start()..flight.start() + flight.len(),
+            brought: flight.take_brought(),
+            at: Instant::now(),
+        });
         flights.count += 1;
         self.released.store(flights.count, Ordering::Release);
     }
@@ -226,13 +276,14 @@ impl ObjectEntry {
         self.armed.store(true, Ordering::Relaxed);
     }
 
-    /// Takes the trigger whose window holds `chunk`. One atomic load where none is armed.
-    pub(crate) fn fire(&self, chunk: u64) -> Option<Trigger> {
+    /// Takes the trigger whose window a read of chunks `span` meets. One atomic load where none is
+    /// armed.
+    pub(crate) fn fire(&self, span: &Range<u64>) -> Option<Trigger> {
         if !self.armed.load(Ordering::Relaxed) {
             return None;
         }
         let mut triggers = self.triggers.lock();
-        let at = (triggers.iter()).position(|t| (t.at..t.from).contains(&chunk))?;
+        let at = (triggers.iter()).position(|t| t.at < span.end && span.start < t.from)?;
         let fired = triggers.remove(at);
         self.armed.store(!triggers.is_empty(), Ordering::Relaxed);
         Some(fired)

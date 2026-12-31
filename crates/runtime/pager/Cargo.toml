@@ -14,6 +14,7 @@ agentrun-layer-codec.workspace = true
 agentrun-metrics.workspace = true
 agentrun-remote-reads.workspace = true
 agentrun-uffd-sys.workspace = true
+futures-util.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

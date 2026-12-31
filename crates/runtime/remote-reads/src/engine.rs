@@ -19,6 +19,7 @@ use crate::lane::{
 };
 use crate::metrics::WriteBehindClass;
 use crate::provider::Providers;
+use crate::recover::Recoveries;
 use crate::scheduler::{RequestScheduler, SchedulerSettings};
 use crate::settling::Settling;
 
@@ -28,8 +29,14 @@ pub const WINDOW_BUDGET: u64 = 512 << 20;
 pub const GUEST_WRITE_BEHIND: u64 = 256 << 20;
 /// The default write-behind room of background runs.
 pub const BACKGROUND_WRITE_BEHIND: u64 = 128 << 20;
-/// Hedges the engine holds at most, in hundredths.
-const HEDGES_MAX: u32 = 800;
+/// One hedge, in the units its shares are counted in: a share as small as one in ten thousand
+/// counts.
+const HEDGE: u32 = 1_000_000;
+/// The hedges the engine holds at most.
+const HEDGES_MAX: u32 = 8 * HEDGE;
+/// The reads that ask two sources at once, at a time: in a burst of restores every read would
+/// else be sent twice, just when the origin and the peers are the busiest. A design goal.
+pub const RACES: usize = 32;
 
 /// The engine's settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,6 +47,8 @@ pub struct EngineSettings {
     pub background_write_behind: u64,
     /// The quantile of an origin's first-byte times a silent guest read hedges at.
     pub hedge_quantile: f64,
+    /// The reads that ask two sources at once, at a time.
+    pub races: usize,
     /// Reads the kernel would make wait that run at once (`remote.waiting_read_threads`).
     pub waiting_read_threads: usize,
     /// A warm's looks into sparse cache entries that run at once.
@@ -57,6 +66,7 @@ impl Default for EngineSettings {
             guest_write_behind: GUEST_WRITE_BEHIND,
             background_write_behind: BACKGROUND_WRITE_BEHIND,
             hedge_quantile: 0.95,
+            races: RACES,
             waiting_read_threads: WAITING_READ_THREADS,
             cache_looks: CACHE_LOOKS,
             guest_cache_writes: GUEST_CACHE_WRITES,
@@ -65,20 +75,21 @@ impl Default for EngineSettings {
     }
 }
 
-/// Hedges: each guest-blocking read with one source earns `1 − quantile` of one; at most eight
-/// are held.
+/// Hedges: each pass of a read that a guest waits for earns `1 − quantile` of one where it asks
+/// the origin, so the hedges are that share of the requests they guard; at most eight are held.
 #[derive(Debug)]
 pub struct HedgeTokens {
-    hundredths: AtomicU32,
+    millionths: AtomicU32,
     earned: u32,
 }
 
 impl HedgeTokens {
     /// No hedge held; each read earns `1 − quantile`.
     pub fn new(quantile: f64) -> Self {
-        let earned = ((1.0 - quantile.clamp(0.0, 1.0)) * 100.0).round() as u32;
+        let share = (1.0 - quantile.clamp(0.0, 1.0)) * f64::from(HEDGE);
+        let earned = (share.round() as u32).max(1);
         HedgeTokens {
-            hundredths: AtomicU32::new(0),
+            millionths: AtomicU32::new(0),
             earned,
         }
     }
@@ -87,7 +98,7 @@ impl HedgeTokens {
     pub fn earn(&self) {
         let earned = self.earned;
         let _ = self
-            .hundredths
+            .millionths
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 (held < HEDGES_MAX).then(|| (held + earned).min(HEDGES_MAX))
             });
@@ -95,16 +106,16 @@ impl HedgeTokens {
 
     /// Spends one hedge if one is held.
     pub fn try_spend(&self) -> bool {
-        self.hundredths
+        self.millionths
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                held.checked_sub(100)
+                held.checked_sub(HEDGE)
             })
             .is_ok()
     }
 
-    /// Hedges held, in hundredths.
+    /// Hedges held, in millionths.
     pub fn held(&self) -> u32 {
-        self.hundredths.load(Ordering::Relaxed)
+        self.millionths.load(Ordering::Relaxed)
     }
 }
 
@@ -116,6 +127,8 @@ pub struct Engine {
     pub(crate) guest_room: ByteRoom,
     pub(crate) background_room: ByteRoom,
     pub(crate) hedges: HedgeTokens,
+    /// The places for reads that ask two sources at once.
+    pub(crate) races: Arc<Semaphore>,
     /// The fetches that read a losing answer to its end, at once.
     pub(crate) losers: Arc<Semaphore>,
     pub(crate) providers: Providers,
@@ -124,6 +137,8 @@ pub struct Engine {
     pub(crate) next_broker: AtomicU64,
     /// The entry of every object that a broker reads: its flights are every broker's.
     pub(crate) contents: Contents,
+    /// The spans read again after their bytes failed a check.
+    pub(crate) recoveries: Recoveries,
     pub(crate) settling: Arc<Settling>,
     /// Reads the kernel would make wait, on the brokers' runtime's blocking threads.
     pub(crate) waiting_reads: BlockingLane,
@@ -170,12 +185,14 @@ impl Engine {
                 write_behind(WriteBehindClass::Background),
             ),
             hedges: HedgeTokens::new(settings.hedge_quantile),
+            races: Arc::new(Semaphore::new(settings.races)),
             losers: Arc::new(Semaphore::new(LOSERS)),
             providers: Providers::new(),
             discovery: Mutex::new(Discovery::new()),
             next_flight: AtomicU64::new(1),
             next_broker: AtomicU64::new(1),
             contents: Contents::default(),
+            recoveries: Recoveries::default(),
             settling: Settling::new(),
             waiting_reads: BlockingLane::new(settings.waiting_read_threads),
             looks: BlockingLane::new(settings.cache_looks),

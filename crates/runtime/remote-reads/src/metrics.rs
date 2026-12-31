@@ -128,7 +128,11 @@ pub(crate) enum Read {
     ReadaheadsReached,
     WindowsDoubled,
     WindowsCut,
+    FetchesLeft,
+    RacesHeldBack,
     Withdrawals,
+    FormatFailures,
+    FormatUnrecovered,
 }
 
 /// One read family: a count by kind.
@@ -191,8 +195,16 @@ pub struct EngineMetrics {
     windows_doubled_total: Family,
     /// Doubled windows and windows ahead cut to the first window: the window budget had no room.
     windows_cut_total: Family,
+    /// Fetches ended early because nobody waited for them any more.
+    fetches_left_total: Family,
+    /// Reads that asked one source and not two at once: the process races no more at a time.
+    races_held_back_total: Family,
     /// Chunks a reader withdrew.
     withdrawals_total: Family,
+    /// Spans whose bytes failed their format's check, each read again from one source at a time.
+    format_failures_total: Family,
+    /// Those that no source had bytes for which pass, or none in time.
+    format_failures_unrecovered_total: Family,
     /// Source requests in flight, by class; demand counts those outside the ceiling too.
     pub(crate) scheduler_in_flight: Gauge<RequestClass, { RequestClass::CARDINALITY }>,
     /// Source requests waiting for a place, by class.
@@ -240,6 +252,8 @@ pub struct EngineMetrics {
     peer_failed_reads_total: Counter,
     /// Requests of peers answered busy, by the peer or by the node itself past its grant.
     peer_busy_reads_total: Counter,
+    /// Requests of peers that answered that they do not hold the object.
+    peer_lacked_reads_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -281,7 +295,11 @@ impl EngineMetrics {
             Read::ReadaheadsReached => &self.readaheads_reached_total,
             Read::WindowsDoubled => &self.windows_doubled_total,
             Read::WindowsCut => &self.windows_cut_total,
+            Read::FetchesLeft => &self.fetches_left_total,
+            Read::RacesHeldBack => &self.races_held_back_total,
             Read::Withdrawals => &self.withdrawals_total,
+            Read::FormatFailures => &self.format_failures_total,
+            Read::FormatUnrecovered => &self.format_failures_unrecovered_total,
         }
     }
 
@@ -379,6 +397,11 @@ impl EngineMetrics {
         } else {
             self.peer_failed_reads_total.inc();
         }
+    }
+
+    /// Counts a request of a peer that does not hold the object.
+    pub(crate) fn peer_lacked(&self) {
+        self.peer_lacked_reads_total.inc();
     }
 
     /// Requests of peers that failed, and those answered busy, since the process started.
@@ -494,7 +517,11 @@ impl EngineMetrics {
             readaheads_reached: get(Read::ReadaheadsReached),
             windows_doubled: get(Read::WindowsDoubled),
             windows_cut: get(Read::WindowsCut),
+            fetches_left: get(Read::FetchesLeft),
+            races_held_back: get(Read::RacesHeldBack),
             withdrawals: get(Read::Withdrawals),
+            format_failures: get(Read::FormatFailures),
+            format_unrecovered: get(Read::FormatUnrecovered),
         }
     }
 

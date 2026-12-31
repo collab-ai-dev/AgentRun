@@ -1432,6 +1432,7 @@ dependencies = [
  "agentrun-metrics",
  "agentrun-remote-reads",
  "agentrun-uffd-sys",
+ "futures-util",
  "parking_lot",
  "rustix",
  "serde",

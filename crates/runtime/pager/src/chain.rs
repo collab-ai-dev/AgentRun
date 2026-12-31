@@ -72,7 +72,9 @@ impl GenerationChain {
         GenerationChain::from_bitmaps(pages, bitmaps)
     }
 
-    /// A chain of `pages` pages from bitmaps alone, base first.
+    /// A chain of `pages` pages from bitmaps alone, base first. A page that reads as zero is one
+    /// its generation owns: a data page's place is counted by both bitmaps, so one zero page
+    /// outside the owned would give the guest another page's bytes, and every checksum would pass.
     pub fn from_bitmaps(pages: u64, generations: Vec<GenerationPages>) -> Result<Self> {
         if generations.is_empty()
             || generations
@@ -82,6 +84,12 @@ impl GenerationChain {
             return Err(PagerError::refused(
                 "a generation chain",
                 "no generation, or bitmaps of another image",
+            ));
+        }
+        if let Some(i) = generations.iter().position(|g| !g.owned.contains(&g.zero)) {
+            return Err(PagerError::refused(
+                "a generation chain",
+                format!("generation {i} has a zero page that it does not own"),
             ));
         }
         let window = 0..generations.len();

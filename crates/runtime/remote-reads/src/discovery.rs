@@ -7,20 +7,22 @@
 //! | Digests per inventory list | 1,024 |
 //! | Inventory validity | At most 120 s |
 //! | Hints per interest | 8 |
-//! | Interests per request | 64 |
+//! | Interests per request | 64, of at most 2,048 tracked |
 //! | Member, hint and seed expiry | At most 125 s ahead |
 //! | Members kept on a node | 4,096 |
 //! | A seed | 8 digests and 8 peers, for 120 s; 256 digests held |
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_identity::ObjectDigest;
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use tokio::time::Instant;
 
 use crate::error::{DiscoverySnafu, Result};
+use crate::interests::{InterestCounts, Interests};
 use crate::source::ProviderKey;
 
 pub const MAX_INVENTORY_DIGESTS: usize = 1024;
@@ -171,8 +173,7 @@ pub struct Discovery {
     hints: AHashMap<ObjectDigest, Vec<Holder>>,
     members: AHashMap<String, (PeerEndpoint, Instant)>,
     seeds: VecDeque<HeldSeed>,
-    interests: Vec<Interest>,
-    interested: AHashSet<ObjectDigest>,
+    interests: Interests,
 }
 
 impl Discovery {
@@ -181,16 +182,16 @@ impl Discovery {
         Discovery::default()
     }
 
-    /// Takes the hints answered for `digest`: at most 8, each expiring at most 125 s ahead.
+    /// Takes the hints answered for `digest`: at most 8, each expiring at most 125 s ahead. An
+    /// answer that names no holder leaves the hints there are until they end.
     pub fn apply_hints(&mut self, digest: ObjectDigest, mut holders: Vec<Holder>, now: Instant) {
         holders.truncate(MAX_HINTS);
         for holder in &mut holders {
             holder.expires = holder.expires.min(now + MAX_EXPIRY_AHEAD);
         }
         holders.retain(|h| h.expires > now);
-        if holders.is_empty() {
-            self.hints.remove(&digest);
-        } else {
+        if let Some(until) = holders.iter().map(|h| h.expires).max() {
+            self.interests.answered(&digest, until);
             self.hints.insert(digest, holders);
         }
     }
@@ -301,25 +302,51 @@ impl Discovery {
         out
     }
 
-    /// Notes a digest read without a hint: an interest to post. A digest noted already keeps
-    /// its first read.
-    pub fn note_interest(&mut self, interest: Interest) {
-        if self.interested.insert(interest.digest) {
-            self.interests.push(interest);
-        }
+    /// The holders a read of `digest` may ask at `now`, as [`Discovery::holders`]. The read is
+    /// noted: with no holder, or none for longer than the time it takes to ask again, as
+    /// `interest`, which the cell is asked about.
+    pub fn look(
+        &mut self,
+        digest: &ObjectDigest,
+        now: Instant,
+        interest: impl FnOnce() -> Interest,
+    ) -> Vec<Holder> {
+        self.look_seeded(digest, now, interest)
+            .into_iter()
+            .map(|(holder, _)| holder)
+            .collect()
     }
 
-    /// The interests of the next post: at most 64, oldest first; they stay noted until
-    /// [`Discovery::forget_interest`].
-    pub fn interests(&self) -> Vec<Interest> {
-        self.interests.iter().take(MAX_INTERESTS).cloned().collect()
+    /// [`Discovery::look`], each holder marked `true` where only a seed names it.
+    pub(crate) fn look_seeded(
+        &mut self,
+        digest: &ObjectDigest,
+        now: Instant,
+        interest: impl FnOnce() -> Interest,
+    ) -> Vec<(Holder, bool)> {
+        let holders = self.holders_seeded(digest, now);
+        let lasts = now + crate::interests::RENEW_AHEAD;
+        if holders.iter().any(|(holder, _)| holder.expires > lasts) {
+            self.interests.read_again(digest, now);
+        } else {
+            self.interests.note(interest(), now);
+        }
+        holders
     }
 
-    /// Drops an interest (its object was read, or hinted).
-    pub fn forget_interest(&mut self, digest: &ObjectDigest) {
-        if self.interested.remove(digest) {
-            self.interests.retain(|interest| interest.digest != *digest);
-        }
+    /// The interests of the post that stands at `now`: at most 64.
+    pub fn interests(&mut self, now: Instant) -> Vec<Interest> {
+        self.interests.post(now)
+    }
+
+    /// What the interests count.
+    pub fn interest_counts(&self) -> InterestCounts {
+        self.interests.counts()
+    }
+
+    /// Told once a digest is read that no interest named before.
+    pub fn noticed(&self) -> Arc<tokio::sync::Notify> {
+        self.interests.noticed()
     }
 
     /// Drops what expired by `now`.

@@ -124,7 +124,7 @@ fn broker(
     sources: Vec<Arc<dyn RemoteSource>>,
     cache_dir: &std::path::Path,
 ) -> RangeBroker {
-    let cache = Arc::new(SparseCache::new(cache_dir).unwrap());
+    let cache = Arc::new(SparseCache::new(cache_dir));
     RangeBroker::new(
         Engine::new(EngineSettings::default()),
         BrokerConfig {
