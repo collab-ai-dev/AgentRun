@@ -381,7 +381,7 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = order.sandbox;
         let operation = order.mutation.operation_id;
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Snapshot)?;
+        check_accepts(core, &entry, Command::Snapshot)?;
         check_run(&entry, order.mutation.run)?;
         if !booted(&entry.record, &order.source) {
             return Err(EngineError::invalid(format!(
@@ -625,7 +625,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let lock = core.lock(sandbox, Access::Mutate)?;
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Snapshot)?;
+        check_accepts(core, &entry, Command::Snapshot)?;
         let Some((backend, generation)) = core.live.filed(&sandbox) else {
             return Err(EngineError::recovering(format!(
                 "sandbox {sandbox}: the node does not hold its VM"

@@ -1,6 +1,5 @@
 //! The lifecycle sweep: the write probe, unrecorded kills, unaccounted VMMs, unreserved
-//! launches, expiry, idle pause and own pauses waiting for a retry, unclaimed checkpoints, the
-//! custody of peer imports, the exports of artifacts with no row, the publication store's
+//! launches, expiry, the own pauses that are due, unclaimed checkpoints, the custody of peer imports, the exports of artifacts with no row, the publication store's
 //! retirement, history retention and lock pruning.
 //!
 //! The sweep never ends a sandbox with a create or restore in flight, never writes a terminal
@@ -8,22 +7,19 @@
 //! holds: the next sweep comes back to it.
 
 use std::os::unix::fs::MetadataExt as _;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
 
-use agentrun_identity::{OperationId, OwnPauseCause, SandboxId};
+use agentrun_identity::{OperationId, SandboxId};
 use agentrun_launch::StartKind as PlanStart;
 use agentrun_mounts::CaptureKind;
-use agentrun_node_store::{
-    ExpiryAction, HistoryReport, NodeState, OperationPhase, ProbeOutcome, SandboxEntry, WriterUse,
-};
+use agentrun_node_store::{ExpiryAction, HistoryReport, NodeState, ProbeOutcome, WriterUse};
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::discovery::{AdoptionExpectation, UnownedReason};
 
-use crate::engine::{Engine, FenceReason, OperationRequest, OwnPauseRetry, applied, begin, replay};
+use crate::engine::{Engine, FenceReason, OperationRequest, applied, begin};
 use crate::entry::capture::remove_checkpoint;
-use crate::entry::pause::{prepare_pause, run_pause};
+use crate::entry::own_pauses::{Due, OwnWork};
 use crate::entry::{end_run, ended_draft};
 use crate::error::{EngineError, Result};
 use crate::metrics::METRICS;
@@ -37,13 +33,15 @@ pub struct SweepReport {
     pub unrecorded_recorded: usize,
     /// VMMs no row accounts for that were ended.
     pub unaccounted_ended: usize,
+    /// Running rows with no VMM that were ended.
+    pub runs_without_vmm: usize,
     /// Launches re-planned and admitted.
     pub reserved: usize,
     /// Runs ended at their deadline.
     pub expired: usize,
-    /// Own pauses started (expiry and idle).
+    /// Own pauses (expiry and idle) that ended since the pass before.
     pub own_pauses: usize,
-    /// Own pauses that failed and wait for their retry.
+    /// Those of them that failed and wait for their retry.
     pub own_pause_failures: usize,
     /// Checkpoint and staging directories removed.
     pub orphans_removed: usize,
@@ -115,8 +113,15 @@ impl<D: Driver + 'static> Engine<D> {
         reclaimed
     }
 
-    /// One pass of the lifecycle sweep.
+    /// One pass of the lifecycle sweep, and the end of the own pauses that were due at it.
     pub fn sweep(&self) -> SweepReport {
+        self.sweep_pass(true)
+    }
+
+    /// One pass of the lifecycle sweep. The own pauses that are due go on by themselves, unless
+    /// the caller waits for them: a guest prepares for as long as its hook takes, and what else
+    /// the sweep does is not to wait for it.
+    pub(crate) fn sweep_pass(&self, waits: bool) -> SweepReport {
         let core = &self.core;
         let mut report = SweepReport::default();
         if core.check_alive().is_err() {
@@ -142,13 +147,19 @@ impl<D: Driver + 'static> Engine<D> {
             report.unrecorded_recorded = self.record_unrecorded_kills();
         }
         report.unaccounted_ended = self.end_unaccounted();
+        report.runs_without_vmm = self.end_runs_without_vmm();
         report.reserved = self.reserve_unreserved();
-        let (expired, own) = self.expire(now);
+        let (expired, mut due) = self.expire(now);
         report.expired = expired;
-        report.own_pauses = own;
-        let (idle, failures) = self.idle_pauses(now);
-        report.own_pauses += idle;
-        report.own_pause_failures = failures;
+        due.extend(self.idle_sandboxes(now));
+        self.start_own_pauses(due, now);
+        if waits {
+            core.own_tasks.wait_idle();
+        }
+        let ended = core.own_tasks.take_ended();
+        report.expired += ended.killed;
+        report.own_pauses = ended.paused;
+        report.own_pause_failures = ended.failed;
         let (orphans, whole) = self.remove_orphans();
         report.orphans_removed = orphans;
         report.orphans_incomplete = !whole;
@@ -385,22 +396,24 @@ impl<D: Driver + 'static> Engine<D> {
         reserved
     }
 
-    /// Expiry: the live rows past their running deadline.
-    fn expire(&self, now: i64) -> (usize, usize) {
+    /// Ends the live rows past their running deadline that no pause waits for, and names the
+    /// others: a guest is asked before its sandbox pauses, and none that is to end waits for it.
+    fn expire(&self, now: i64) -> (usize, Vec<Due>) {
         let core = &self.core;
         let mut expired = 0;
-        let mut own = 0;
+        let mut due = Vec::new();
         for row in core.store.expired(now) {
             let sandbox = row.sandbox_id;
-            if core.attempts.running(&sandbox) {
+            if core.attempts.running(&sandbox) || core.own_tasks.runs(&sandbox) {
                 continue;
             }
             if self.expiry_pauses(&row, now) {
-                self.trim_before_own_pause(
-                    &row,
-                    OwnPauseCause::ExpiryPause,
-                    row.record.deadline_ms,
-                );
+                due.push(Due {
+                    at_ms: row.record.deadline_ms,
+                    sandbox,
+                    why: OwnWork::Expiry,
+                });
+                continue;
             }
             let Some(_lock) = core.locks.try_acquire(sandbox) else {
                 continue;
@@ -417,65 +430,9 @@ impl<D: Driver + 'static> Engine<D> {
             if entry.state == NodeState::Running
                 && entry.record.lifecycle.on_expiry == ExpiryAction::Pause
             {
-                let deadline = entry.record.deadline_ms;
-                let retry = core.own_pauses.lock().get(&sandbox).copied();
-                if retry.is_some_and(|retry| retry.anchor == deadline && retry.next_at_ms > now) {
-                    continue;
-                }
                 // The policy of its mounts never allows this pause: a later try is refused too.
                 if let Err(reason) = core.mounts.capturable(sandbox, CaptureKind::ExpiryPause) {
                     expired += usize::from(self.end_unpaused(&entry, &reason));
-                    continue;
-                }
-                match self.own_pause(&entry, OwnPauseCause::ExpiryPause, deadline) {
-                    OwnPause::Paused => own += 1,
-                    OwnPause::Refused { reason } => {
-                        let grace = core.settings.expiry_pause_grace.as_millis();
-                        let grace = i64::try_from(grace).unwrap_or(i64::MAX);
-                        if now.saturating_sub(deadline) >= grace {
-                            expired += usize::from(self.end_unpaused(&entry, &reason));
-                        }
-                    }
-                    OwnPause::HookAborted {
-                        disks_alone_at_expiry,
-                    } => {
-                        // The hook's abort at an expiry kills the sandbox, unless the hook asks
-                        // for a pause of the disks alone, which runs no hook; a kill follows
-                        // where that pause fails.
-                        if disks_alone_at_expiry
-                            && let Some(entry) = core.row(&sandbox)
-                            && entry.state == NodeState::Running
-                            && self.own_pause(
-                                &entry,
-                                OwnPauseCause::ExpiryDiskPause,
-                                entry.record.deadline_ms,
-                            ) == OwnPause::Paused
-                        {
-                            own += 1;
-                            continue;
-                        }
-                        let Some(entry) = core.row(&sandbox) else {
-                            continue;
-                        };
-                        if entry.state != NodeState::Running {
-                            continue;
-                        }
-                        // A failed fallback is not tried again: the kill ends it.
-                        core.own_pauses.lock().remove(&sandbox);
-                        if end_run(
-                            &self.core,
-                            &entry,
-                            &OperationId::new_create(),
-                            None,
-                            Some("hook_aborted"),
-                            false,
-                        )
-                        .is_ok()
-                        {
-                            expired += 1;
-                        }
-                    }
-                    OwnPause::Failed => {}
                 }
                 continue;
             }
@@ -498,288 +455,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
-        (expired, own)
-    }
-
-    /// Idle pause, and the own pauses due for their retry.
-    fn idle_pauses(&self, now: i64) -> (usize, usize) {
-        let core = &self.core;
-        let mut paused = 0;
-        let mut failures = 0;
-        for (sandbox, _, _) in core.live.sandboxes() {
-            let Some(entry) = core.row(&sandbox) else {
-                continue;
-            };
-            if entry.state != NodeState::Running || core.attempts.running(&sandbox) {
-                continue;
-            }
-            let Some(idle) = self.idle_pause_due(&entry, now) else {
-                continue;
-            };
-            self.trim_before_own_pause(&entry, OwnPauseCause::AutoPause, idle.anchor);
-            let Some(_lock) = core.locks.try_acquire(sandbox) else {
-                continue;
-            };
-            // Read again under the lock: the row may have changed since, and its guest may have
-            // been trimmed for seconds, in which its owner came back.
-            let due = core
-                .row(&sandbox)
-                .filter(|entry| entry.state == NodeState::Running)
-                .and_then(|entry| Some((self.idle_pause_due(&entry, core.now_ms())?, entry)));
-            let Some((idle, entry)) = due else {
-                continue;
-            };
-            match self.own_pause(&entry, OwnPauseCause::AutoPause, idle.anchor) {
-                OwnPause::Paused => paused += 1,
-                OwnPause::Failed | OwnPause::Refused { .. } => failures += 1,
-                OwnPause::HookAborted { .. } => {
-                    // An idle sandbox whose hook aborts waits a whole idle timeout again.
-                    let failed_at_ms = core.now_ms();
-                    core.own_pauses.lock().insert(
-                        sandbox,
-                        OwnPauseRetry {
-                            cause: OwnPauseCause::AutoPause,
-                            anchor: now,
-                            attempt: 0,
-                            next_at_ms: now.saturating_add(idle.timeout_ms),
-                            failed_at_ms,
-                        },
-                    );
-                    failures += 1;
-                }
-            }
-        }
-        (paused, failures)
-    }
-
-    /// Whether the running sandbox of `entry` is to pause now because it is idle. A sandbox that
-    /// was used after a pause of it failed is idle from then on, and no attempt goes on.
-    fn idle_pause_due(&self, entry: &SandboxEntry, now: i64) -> Option<IdlePause> {
-        let core = &self.core;
-        let sandbox = entry.sandbox_id;
-        let timeout = match entry.record.lifecycle.idle_timeout_secs {
-            Some(0) => None,
-            None if core.settings.managed => None,
-            secs => Some(secs.unwrap_or(core.settings.default_idle_secs)),
-        };
-        let retry = core.own_pauses.lock().get(&sandbox).copied();
-        if retry.is_some_and(|retry| retry.cause != OwnPauseCause::AutoPause) {
-            // An expiry's pause, which the pass over the expired tries again. A deadline that was
-            // moved since leaves nothing to try.
-            if entry.record.deadline_ms > now {
-                core.own_pauses.lock().remove(&sandbox);
-            }
-            return None;
-        }
-        let closed = core.sessions.last_session_close_ms(sandbox).unwrap_or(0);
-        let in_use = core.sessions.has_open_session(sandbox);
-        let used_since = |retry: &OwnPauseRetry| {
-            in_use || closed > retry.failed_at_ms || entry.updated_at_ms > retry.failed_at_ms
-        };
-        let retry = match retry {
-            Some(retry) if timeout.is_none() || used_since(&retry) => {
-                core.own_pauses.lock().remove(&sandbox);
-                None
-            }
-            retry => retry,
-        };
-        let timeout_ms = i64::try_from(timeout?.saturating_mul(1_000)).unwrap_or(i64::MAX);
-        if in_use {
-            return None;
-        }
-        let anchor = match retry {
-            Some(retry) if retry.next_at_ms > now => return None,
-            Some(retry) => retry.anchor,
-            None => {
-                let quiet_since = entry.updated_at_ms.max(closed).max(core.started_ms);
-                if now.saturating_sub(quiet_since) < timeout_ms {
-                    return None;
-                }
-                quiet_since
-            }
-        };
-        // One whose mounts forbid a pause that nobody asked runs on.
-        (core.mounts)
-            .capturable(sandbox, CaptureKind::IdlePause)
-            .ok()?;
-        Some(IdlePause { anchor, timeout_ms })
-    }
-
-    /// Whether the sandbox of `row`, whose deadline passed, is to pause now, as far as can be seen
-    /// without its lock.
-    fn expiry_pauses(&self, row: &SandboxEntry, now: i64) -> bool {
-        let core = &self.core;
-        let (sandbox, deadline) = (row.sandbox_id, row.record.deadline_ms);
-        let retry = core.own_pauses.lock().get(&sandbox).copied();
-        row.state == NodeState::Running
-            && row.record.lifecycle.on_expiry == ExpiryAction::Pause
-            && !retry.is_some_and(|retry| retry.anchor == deadline && retry.next_at_ms > now)
-            && core.gate.state(&sandbox).is_none()
-            && !core.gate.in_inventory()
-            && core
-                .mounts
-                .capturable(sandbox, CaptureKind::ExpiryPause)
-                .is_ok()
-    }
-
-    /// Has the guest trim its disks for the node's own pause of `cause`, before its lock is taken.
-    fn trim_before_own_pause(&self, entry: &SandboxEntry, cause: OwnPauseCause, anchor: i64) {
-        let sandbox = entry.sandbox_id;
-        let (operation, _) = self.own_operation(sandbox, cause, anchor);
-        crate::entry::trim::trim_before_capture(&self.core, sandbox, operation);
-    }
-
-    /// The operation of the node's next pause of `sandbox` for `cause`, and which attempt it is.
-    fn own_operation(
-        &self,
-        sandbox: SandboxId,
-        cause: OwnPauseCause,
-        anchor: i64,
-    ) -> (OperationId, u32) {
-        let held = self.core.own_pauses.lock().get(&sandbox).copied();
-        let held = held.filter(|retry| retry.cause == cause && retry.anchor == anchor);
-        let mut attempt = held.map_or(0, |retry| retry.attempt);
-        let mut operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
-        // The process before this one may have made attempts of the same pause: one that failed
-        // would answer its failure again and pause nothing.
-        while held.is_none()
-            && attempt < ATTEMPTS_LOOKED_AT
-            && self.has_failed(&sandbox, &operation)
-        {
-            attempt += 1;
-            operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
-        }
-        (operation, attempt)
-    }
-
-    /// Whether the journal holds `operation` as failed.
-    fn has_failed(&self, sandbox: &SandboxId, operation: &OperationId) -> bool {
-        (self.core.operation(sandbox, operation))
-            .ok()
-            .flatten()
-            .is_some_and(|entry| entry.record.phase == OperationPhase::Failed)
-    }
-
-    /// A node's own pause of a running row, under the caller's lock: a local pause under an
-    /// operation derived from its cause, its anchor and its attempt. A failure that leaves the VM
-    /// running is tried again after 10 s, doubling to 300 s, without end.
-    fn own_pause(&self, entry: &Arc<SandboxEntry>, cause: OwnPauseCause, anchor: i64) -> OwnPause {
-        let core = &self.core;
-        let sandbox = entry.sandbox_id;
-        let (operation, attempt) = self.own_operation(sandbox, cause, anchor);
-        let outcome = (|| -> Result<()> {
-            // An expiry whose pause kind keeps the disks alone pauses them alone; it carries
-            // the row's archive as a memory pause does.
-            let disks_alone = cause == OwnPauseCause::ExpiryDiskPause
-                || (cause == OwnPauseCause::ExpiryPause
-                    && entry.record.lifecycle.expiry_pause_kind.as_deref()
-                        == Some(crate::entry::disk_pause::FILESYSTEM_ONLY));
-            let plan = crate::entry::archive::row_plan(core, entry);
-            let capture = match cause {
-                OwnPauseCause::AutoPause => CaptureKind::IdlePause,
-                _ => CaptureKind::ExpiryPause,
-            };
-            // A pause of the disks alone would lose a data disk that keeps versions, and a
-            // refusal here would end the sandbox with all of them: the node pauses such a
-            // sandbox to memory, where the disk stays.
-            let disks_alone = disks_alone
-                && crate::entry::versioned::keeps_the_disk(
-                    entry,
-                    CaptureKind::DiskPause,
-                    plan.is_some(),
-                )
-                .is_ok();
-            // The disk-only pause an expiry's abort falls back to runs no hook.
-            let hook_timeout_ms = (cause == OwnPauseCause::ExpiryDiskPause).then_some(0);
-            let mut run = prepare_pause(
-                core,
-                entry,
-                capture,
-                operation,
-                None,
-                false,
-                hook_timeout_ms,
-                true,
-                plan,
-                None,
-            )?;
-            if disks_alone {
-                crate::entry::disk_pause::keep_disks_alone(&mut run)?;
-            }
-            let begun = core.journal(WriterUse::Step, &run.operation, None)?;
-            if begun.is_replay() {
-                replay(begun.entry())?;
-                return Ok(());
-            }
-            run_pause(&self.core, entry, &run)?;
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) => {
-                core.own_pauses.lock().remove(&sandbox);
-                OwnPause::Paused
-            }
-            Err(EngineError::HookAborted {
-                disks_alone_at_expiry,
-                ..
-            }) => {
-                core.own_pauses.lock().remove(&sandbox);
-                OwnPause::HookAborted {
-                    disks_alone_at_expiry,
-                }
-            }
-            Err(error) => {
-                METRICS.own_pause_failures_total.inc();
-                let still_running = core
-                    .row(&sandbox)
-                    .is_some_and(|row| row.state == NodeState::Running);
-                if still_running {
-                    let wait = backoff(
-                        core.settings.own_pause_retry_first,
-                        core.settings.own_pause_retry_max,
-                        attempt,
-                    );
-                    tracing::warn!(%sandbox, %error, ?wait, "an own pause failed; it is tried again");
-                    let failed_at_ms = core.now_ms();
-                    let wait = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
-                    core.own_pauses.lock().insert(
-                        sandbox,
-                        OwnPauseRetry {
-                            cause,
-                            anchor,
-                            attempt: attempt.saturating_add(1),
-                            next_at_ms: failed_at_ms.saturating_add(wait),
-                            failed_at_ms,
-                        },
-                    );
-                } else {
-                    core.own_pauses.lock().remove(&sandbox);
-                    tracing::error!(%sandbox, %error, "an own pause lost its VM");
-                }
-                match error {
-                    EngineError::NotCapturable { reason, .. } if still_running => {
-                        OwnPause::Refused { reason }
-                    }
-                    _ => OwnPause::Failed,
-                }
-            }
-        }
-    }
-
-    /// Ends an expired run that refuses the pause its expiry asks, for `reason`; answers whether
-    /// it ended. The time it was asked for is over, and it would run on without end.
-    fn end_unpaused(&self, entry: &Arc<SandboxEntry>, reason: &str) -> bool {
-        let core = &self.core;
-        let sandbox = entry.sandbox_id;
-        tracing::warn!(%sandbox, reason, "an expired sandbox cannot be paused: it is ended");
-        core.own_pauses.lock().remove(&sandbox);
-        let why = Some("expiry_pause_refused");
-        let ended = end_run(core, entry, &OperationId::new_create(), None, why, false);
-        ended
-            .inspect_err(|error| {
-                tracing::warn!(%sandbox, %error, "an expired run did not end; the next sweep retries");
-            })
-            .is_ok()
+        (expired, due)
     }
 
     /// Releases each hold of each delta root whose owner checkpoint is gone, once older than
@@ -939,35 +615,6 @@ impl<D: Driver + 'static> Engine<D> {
             .orphan_sweep_age_seconds
             .set(i64::try_from(last.elapsed().as_secs()).unwrap_or(i64::MAX));
     }
-}
-
-/// The most attempts of a pause that are looked up in the journal after a restart.
-const ATTEMPTS_LOOKED_AT: u32 = 64;
-
-/// An idle sandbox that is to pause.
-#[derive(Clone, Copy, Debug)]
-struct IdlePause {
-    /// When it went quiet, which names the pause.
-    anchor: i64,
-    /// Its idle timeout, in milliseconds.
-    timeout_ms: i64,
-}
-
-/// What an own pause did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum OwnPause {
-    Paused,
-    /// The `before_checkpoint` hook aborted; at an expiry it may ask for a pause of the disks
-    /// alone in place of the kill.
-    HookAborted {
-        disks_alone_at_expiry: bool,
-    },
-    /// The sandbox's mounts refused it, and its guest runs on: it is tried again.
-    Refused {
-        /// What the mounts said.
-        reason: String,
-    },
-    Failed,
 }
 
 /// `first` doubled `attempt` times, at most `max`.

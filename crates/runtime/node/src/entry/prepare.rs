@@ -99,7 +99,7 @@ impl<D: Driver + 'static> Engine<D> {
                 hook_timeout_ms: None,
             };
             let capture = agentrun_mounts::CaptureKind::TemplatePublication;
-            self.snapshot_as(sandbox, request, artifact, false, capture)
+            self.snapshot_as(sandbox, request, artifact, false, capture, None)
         });
         self.end_build(sandbox, operation);
         let captured = captured?.artifact_id;
@@ -130,14 +130,8 @@ impl<D: Driver + 'static> Engine<D> {
                 EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
             })?;
         let bound = hook_bound(core, None, false);
-        before_checkpoint(core, &entry, &target, operation, bound).map_err(|abort| {
-            EngineError::HookAborted {
-                sandbox,
-                reason: abort.reason,
-                disks_alone_at_expiry: false,
-                location: snafu::location!(),
-            }
-        })
+        before_checkpoint(core, &entry, &target, operation, bound)
+            .map_err(|abort| abort.into_error(sandbox))
     }
 
     /// Ends the build sandbox `sandbox` of the build `operation`, and drops its row; a kill

@@ -362,3 +362,33 @@ fn a_service_guest_s_disk_is_its_image_s_whatever_was_charged_for_it() {
         assert_eq!(crate::engine::disk_mib_of(record), 1_024, "{asked:?}");
     }
 }
+
+#[test]
+fn a_guest_on_the_node_s_kernel_that_never_answers_ends_its_start_at_the_limit_and_names_it() {
+    const KEY: &str = "lifecycle.guest_answer_timeout_secs";
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.guest_answer_timeout = Duration::from_millis(100);
+    });
+    let engine = node.engine();
+    let silent = || node.host.inject(crate::testing::FakeFault::GuestSilent);
+    let began = Instant::now();
+    silent();
+    let mut request = node.boot_request(crate::testing::sandbox());
+    request.budget = Duration::from_secs(60);
+    let error = engine.create(request).unwrap_err();
+    assert!(error.to_string().contains(KEY), "{error}");
+    assert_eq!(
+        agentrun_error::ErrorExt::status_code(&error),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::GuestNotReady)
+    );
+
+    let sandbox = node.create();
+    engine.pause(sandbox, pause()).unwrap();
+    silent();
+    let error = engine.resume(sandbox, mutation()).unwrap_err();
+    assert!(error.to_string().contains(KEY), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(5));
+    // The pause stands, and a guest that answers resumes from it.
+    assert_eq!(engine.get(sandbox).unwrap().state(), NodeState::Paused);
+    engine.resume(sandbox, mutation()).unwrap();
+}

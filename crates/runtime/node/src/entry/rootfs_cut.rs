@@ -603,7 +603,7 @@ impl<D: Driver + 'static> Engine<D> {
             return replay(&row, sandbox, &mutation, mutation.run, &compression);
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Snapshot)?;
+        check_accepts(core, &entry, Command::Snapshot)?;
         crate::entry::check_run(&entry, mutation.run)?;
         let matrix = core.driver.capabilities();
         if !matrix.disk_capture {

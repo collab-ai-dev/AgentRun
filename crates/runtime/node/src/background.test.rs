@@ -39,6 +39,33 @@ fn the_chore_threads_end_a_dead_vmm_s_run() {
 }
 
 #[test]
+fn a_loop_outlives_the_turn_that_panics() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let stopper = Arc::new(Stopper::default());
+    let turns = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&turns);
+    let before = METRICS.background_panics_total.get(BackgroundLoop::Flat);
+    let body = move |_: Engine<_>, stopper: Arc<Stopper>| {
+        while !stopper.wait(Duration::from_millis(1)) {
+            let turn = counted.fetch_add(1, Ordering::SeqCst);
+            assert!(turn != 1, "the second turn");
+        }
+    };
+    let thread = engine.spawn(BackgroundLoop::Flat, "engine-test", &stopper, body);
+    let until = Instant::now() + Duration::from_secs(10);
+    while turns.load(Ordering::SeqCst) < 4 {
+        assert!(Instant::now() < until, "no turn after the panic");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stopper.stop();
+    thread.unwrap().join().unwrap();
+    let panics = METRICS.background_panics_total.get(BackgroundLoop::Flat);
+    assert_eq!(panics, before + 1);
+}
+
+#[test]
 fn a_disk_that_fills_between_two_sweeps_is_seen_and_wakes_the_sweep() {
     use agentrun_launch::PressureLevel;
     let node = FakeNode::with(Default::default(), |settings| {

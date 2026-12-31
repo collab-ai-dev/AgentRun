@@ -15,7 +15,7 @@ A kill ends a sandbox in any state.
 
 | Step | Action | On failure |
 |---|---|---|
-| 1 | Cancel a running create or restore of the sandbox, without its lock | — |
+| 1 | Cancel, without its lock, whatever starts the sandbox: its create, its restore from the archive, and a resume, a rollback, a cold boot or a restore that recovery runs again. Each wait of such a start ends at its next look: for the guest's first answer, its mounts, its hook, its SDK daemon and its application's readiness. The start ends its VM and lets the lock go. A kill that names a run cancels the create and the starts of that run; a start of another run goes on, and the kill is refused once it holds the lock | — |
 | 2 | Take the lock with `kill` access. The recovery gate refuses it only while the node does not hold the VM. | `503`, retryable |
 | 3 | Answer a replayed operation | — |
 | 4 | Stop any archive publication; **commit `killing`** with a `kill` operation | The store refuses the write: stop the VM anyway, and remember the kill first in `<run_dir>/unrecorded-kills/` (the store refused, and its filesystem is usually why; the run directory survives a control-process restart, and a host reset ends every VM with it). The entry `{sandbox_id, request}` is written to `<sandbox>.staged` and renamed to `<sandbox>.json`, with no sync, before the VM is touched; if the entry cannot be written the VM keeps running. If the kill's outcome is neither `gone` nor `applied`, the entry is forgotten and the node keeps the handle. The sweep records each entry once the store takes writes. At open, `.staged` files are removed and an unreadable entry is logged and kept. Restart inventory reads the entries before any evidence rule ([node/restart-and-adoption.md](../node/restart-and-adoption.md#adoption-evidence)), because a `running` row with no VMM would otherwise be quarantined and never give its quota back |
@@ -130,8 +130,8 @@ their deadline in the states `creating`, `restoring`, `running`, `snapshotting`,
 
 1. Skip a sandbox with a create or restore still running.
 
-2. A `running` sandbox whose policy says `on_expiry: pause`: start an own pause
-([pause-resume.md](pause-resume.md#a-nodes-own-pause)).
+2. A `running` sandbox whose policy says `on_expiry: pause`: name it to the node's own pauses
+([pause-resume.md](pause-resume.md#a-nodes-own-pause)), which run beside the sweep. The kills of a pass come first.
 
 3. A `creating` or `restoring` row past its create deadline: discard the row and release its
 reservation.
@@ -195,17 +195,21 @@ route first, which cancels the sessions on it.
 `end_reason`: `oom_killed` where the VMM's cgroup leaf counts an `oom_kill` in `memory.events`,
 `vmm_exited` otherwise.
 
+**A death that the store does not take** (its disk is full) is asked of it again each second, with its reason: the VMM's handle is gone, so
+nothing else would end the run. Its end is then the time at which it was written, and its charge stays until then. Behind that, the sweep ends a row that runs with no VMM and
+nobody at work on it, found so in two passes in a row (`agentrun_runs_without_vmm_total`).
+
 A guest that reboots or panics resets, and a reset ends its VMM on both backends. A row that names
 another VMM, or that an operation has moved on, is left as it is.
 
 ## An agent that stops answering
 
 Each running guest's agent is asked for the opening exchange of a connection once per
-`agent_probe_period_secs` (60), each ask bounded to 5 s (`agent_probe_check_bound`), with no
+`agent_probe_period_secs` (60), each ask bounded to 5 s, with no
 lock held. The questions are spread over the period: a tick of 1 s asks the share it owes, the longest
 unasked first, at most 16 at once, so a node of 4,096 guests wakes 68 or 69 of them each second and never all
 at once, and a silent guest delays no other. A guest that a start, a pause or a capture holds is left for a
-later tick, and its silence then says nothing. An agent that misses `agent_probe_misses` (3) checks in a row is
+later tick, and its silence then says nothing. An agent that misses 3 checks in a row (this and the bound are constants) is
 reported unresponsive since the first of them:
 a log warning, a gauge and `agent_unresponsive_since_ms` in the sandbox's usage. An answer clears
 the report. **Nothing ends the sandbox for it**: agent silence never manufactures a terminal state.

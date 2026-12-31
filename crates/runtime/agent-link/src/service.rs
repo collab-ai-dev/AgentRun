@@ -13,6 +13,7 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agentrun_guest_client::{Error as SessionError, GuestSession};
 use agentrun_guest_wire::handshake::{MIN_RETRY_GAP, SERVICE_RETRY_GAP};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, GuestNativeNetwork, ServiceBootstrap, ServiceResume,
@@ -23,7 +24,6 @@ use tokio::time::Instant;
 
 use crate::error::{Error, NotAsSpecifiedSnafu, NotBoundSnafu};
 use crate::link::AgentLink;
-use crate::session::GuestSession;
 
 /// What a guest's service is bound to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,11 +251,15 @@ impl AgentLink {
                     }
                     .fail();
                 }
-                Err(error) if error.disqualifies() => return Err(error),
                 Err(error) => error,
             };
+            let refused = matches!(error, SessionError::Refused { .. });
+            let error = Error::from(error);
+            if error.disqualifies() {
+                return Err(error);
+            }
             *last = error.to_string();
-            if !matches!(error, Error::Refused { .. }) {
+            if !refused {
                 return Ok(false);
             }
             tracing::debug!(sends = *sends, %error, "the guest's service is not ready to be bound");

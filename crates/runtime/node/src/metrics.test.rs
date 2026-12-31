@@ -69,6 +69,7 @@ fn readiness_splits_into_connect_handshake_and_marks() {
         attempts: 2,
         agent_hello: Some(Duration::from_micros(20)),
         agent_ready: Some(Duration::from_micros(180)),
+        hooks: None,
     };
     let connect = PHASES.phase_nanos(PhaseLabel::AgentConnect);
     let handshake = PHASES.phase_nanos(PhaseLabel::AgentHandshake);
@@ -91,6 +92,7 @@ fn parts_of_no_attempt_record_nothing() {
         attempts: 0,
         agent_hello: None,
         agent_ready: None,
+        hooks: None,
     };
     let mut timeline = timeline(OperationLabel::ClosureSettle);
     let connect = PHASES.phase_nanos(PhaseLabel::AgentHandshake);

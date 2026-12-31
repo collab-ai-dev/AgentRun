@@ -51,7 +51,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(i.transport, Transport::LoopbackCleartext);
     assert_eq!(
         (i.max_node_connections, i.max_sandbox_connections),
-        (65_536, 1_024)
+        (65_536, 959)
     );
     assert_eq!(
         (i.handshake_timeout_ms, i.response_header_timeout_ms),
@@ -290,12 +290,26 @@ fn ingress_bounds_are_checked() {
     };
     assert!(keys(|c| edge.check(c)).is_empty());
     let connections = IngressSettings {
-        max_sandbox_connections: 65_537,
+        max_node_connections: 958,
         ..base.clone()
     };
     assert_eq!(
         keys(|c| connections.check(c)),
         ["network.ingress.max_node_connections"]
+    );
+    // A VM's device carries no more, and the node needs its own.
+    let too_many = IngressSettings {
+        max_sandbox_connections: 960,
+        ..base.clone()
+    };
+    assert_eq!(
+        keys(|c| too_many.check(c)),
+        ["network.ingress.max_sandbox_connections"]
+    );
+    assert_eq!(
+        (VSOCK_SESSIONS, agentrun_vmm_ir::VSOCK_CONNECTIONS),
+        (959, 1_023),
+        "the refusal names both"
     );
     let zeros = IngressSettings {
         handshake_timeout_ms: 0,

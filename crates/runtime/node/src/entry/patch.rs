@@ -93,7 +93,7 @@ impl<D: Driver + 'static> Engine<D> {
             )));
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Patch)?;
+        check_accepts(core, &entry, Command::Patch)?;
         check_run(&entry, mutation.run)?;
         let now = core.now_ms();
         let mut patched = entry.to_draft();

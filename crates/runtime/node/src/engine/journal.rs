@@ -264,6 +264,9 @@ pub enum OperationRequest {
         artifact_id: ArtifactId,
         /// The generation of the restored run.
         generation: u64,
+        /// The template's application is replaced before the run is called running.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restart_application: bool,
     },
     /// A snapshot: a fork source with no children.
     ForkSource {
@@ -273,6 +276,9 @@ pub enum OperationRequest {
         directory: String,
         /// The digest of the child plan; a snapshot's is empty.
         child_plan: Option<String>,
+        /// How long the guest may take to prepare, in milliseconds; none where it is not asked to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_wait_ms: Option<u64>,
     },
     /// A rollback.
     Rollback {

@@ -6,12 +6,18 @@
 //! `snapshotting` or `forking` row (or idle stock) that names the VMM ends its run, with
 //! `oom_killed` where the VMM's cgroup leaf counts an OOM kill and `vmm_exited` otherwise. A row
 //! that names another VMM, or that an operation moved on, is left as it is.
+//!
+//! A death that the store does not take is kept with its reason and asked of it again each second:
+//! the VMM's handle is gone by then, so nothing else would end the run. Behind it, the sweep ends a
+//! row that runs, with no VMM and nobody at work on it, in two sweeps in a row.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_identity::{OperationId, SandboxId};
-use agentrun_node_store::NodeState;
+use agentrun_identity::{BackendId, OperationId, SandboxId};
+use agentrun_node_store::{NodeState, SandboxEntry};
 use agentrun_vmm_driver::Driver;
+use ahash::{AHashMap, AHashSet};
 
 use crate::engine::{Access, Engine, Exit};
 use crate::entry::end_run;
@@ -19,6 +25,17 @@ use crate::metrics::{DeathReason, METRICS};
 
 /// How long a judgment waits for one sandbox before it turns to the next.
 const DEATH_PATIENCE: Duration = Duration::from_millis(20);
+
+/// How long a death that the store refused waits before it is asked again.
+const RECORD_PAUSE: Duration = Duration::from_secs(1);
+
+/// A VMM's death whose end the store did not take.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UnrecordedDeath {
+    backend: BackendId,
+    reason: DeathReason,
+    due: Instant,
+}
 
 /// Why a keeper ends a run.
 pub const BACKING_LOST: &str = "backing_lost";
@@ -120,10 +137,7 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(entry) = core.row(&exit.sandbox) else {
             return;
         };
-        let dies = matches!(
-            entry.state,
-            NodeState::Running | NodeState::Snapshotting | NodeState::Forking | NodeState::Warm
-        );
+        let dies = may_die(entry.state);
         let filed = core.live.filed(&exit.sandbox).map(|(backend, _)| backend);
         if !dies
             || entry.record.backend_id != Some(exit.backend_id)
@@ -137,30 +151,156 @@ impl<D: Driver + 'static> Engine<D> {
             .flatten()
             .unwrap_or(0)
             > 0;
-        let (reason, label) = if oom {
-            ("oom_killed", DeathReason::OomKilled)
+        let reason = if oom {
+            DeathReason::OomKilled
         } else {
-            ("vmm_exited", DeathReason::VmmExited)
+            DeathReason::VmmExited
         };
         tracing::warn!(
             sandbox = %exit.sandbox,
             backend_id = %exit.backend_id,
             status = %exit.status,
-            reason,
+            reason = end_reason(reason),
             "a VMM exited; its run ends"
         );
-        let operation = OperationId::new_create();
+        self.end_dead(&entry, exit.backend_id, reason);
+    }
+
+    /// Ends the run of `entry`, whose VMM is dead, under its sandbox's lock. One that does not end
+    /// is remembered, and asked again.
+    fn end_dead(&self, entry: &Arc<SandboxEntry>, backend: BackendId, reason: DeathReason) -> bool {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
         let stock = entry.state == NodeState::Warm;
-        match end_run(core, &entry, &operation, None, Some(reason), false) {
+        let operation = OperationId::new_create();
+        let text = Some(end_reason(reason));
+        match end_run(core, entry, &operation, None, text, false) {
             Ok(_) => {
-                METRICS.vmm_deaths_total.with(label).inc();
+                core.unrecorded_deaths.lock().remove(&sandbox);
+                METRICS.vmm_deaths_total.with(reason).inc();
                 if stock {
                     METRICS.warm_vmm_exits_total.inc();
                 }
+                true
             }
             Err(error) => {
-                tracing::error!(sandbox = %exit.sandbox, %error, "a dead VMM's run did not end");
+                let death = UnrecordedDeath {
+                    backend,
+                    reason,
+                    due: Instant::now() + RECORD_PAUSE,
+                };
+                let known = core.unrecorded_deaths.lock().insert(sandbox, death);
+                if known.is_none() {
+                    tracing::error!(%sandbox, %error, "a dead VMM's run did not end; it is asked again each second");
+                }
+                false
             }
         }
     }
+
+    /// Asks the store again for each remembered death that is due at `now`; answers how many ended.
+    /// A sandbox that an operation holds waits for the next call.
+    pub(crate) fn record_deaths(&self, now: Instant) -> usize {
+        let core = &self.core;
+        let due: Vec<_> = {
+            let deaths = core.unrecorded_deaths.lock();
+            let due = deaths.iter().filter(|(_, death)| death.due <= now);
+            due.map(|(sandbox, death)| (*sandbox, *death)).collect()
+        };
+        let mut ended = 0;
+        for (sandbox, death) in due {
+            let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                continue;
+            };
+            let row = core.row(&sandbox).filter(|entry| {
+                may_die(entry.state) && entry.record.backend_id == Some(death.backend)
+            });
+            // A kill that ended it meanwhile, or that the store refused too, records its end.
+            let Some(entry) = row.filter(|_| !core.gate.has_unrecorded_kill(&sandbox)) else {
+                core.unrecorded_deaths.lock().remove(&sandbox);
+                continue;
+            };
+            ended += usize::from(self.end_dead(&entry, death.backend, death.reason));
+        }
+        ended
+    }
+
+    /// Ends each running row that has no VMM and nobody at work on it in this sweep and in the one
+    /// before it: a run whose VMM's exit was never judged. A VMM of it that is found alive is no such
+    /// run, and is told of.
+    pub(crate) fn end_runs_without_vmm(&self) -> usize {
+        let core = &self.core;
+        let mut suspects = AHashMap::new();
+        for entry in core.store.live_rows() {
+            let sandbox = entry.sandbox_id;
+            if entry.state == NodeState::Running
+                && let Some(backend) = entry.record.backend_id
+                && core.live.filed(&sandbox).is_none()
+                && core.gate.state(&sandbox).is_none()
+                && !core.gate.has_unrecorded_kill(&sandbox)
+                && !core.attempts.running(&sandbox)
+                && !core.unrecorded_deaths.lock().contains_key(&sandbox)
+                && core.locks.try_acquire(sandbox).is_some()
+            {
+                suspects.insert(sandbox, backend);
+            }
+        }
+        let before = std::mem::replace(&mut *core.without_vmm.lock(), suspects.clone());
+        suspects.retain(|sandbox, backend| before.get(sandbox) == Some(backend));
+        if suspects.is_empty() {
+            return 0;
+        }
+        let found = match core.driver.discover() {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "discovery failed; the rows with no VMM wait for the next sweep");
+                return 0;
+            }
+        };
+        let owned = found.owned.iter().map(|vm| vm.backend_id);
+        let alive: AHashSet<_> = owned
+            .chain(found.unowned.iter().map(|vm| vm.backend_id))
+            .collect();
+        let mut ended = 0;
+        for (sandbox, backend) in suspects {
+            if alive.contains(&backend) {
+                tracing::error!(%sandbox, %backend, "a running sandbox's VMM lives and the node holds no handle of it");
+                continue;
+            }
+            let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                continue;
+            };
+            let row = core.row(&sandbox).filter(|entry| {
+                entry.state == NodeState::Running
+                    && entry.record.backend_id == Some(backend)
+                    && core.live.filed(&sandbox).is_none()
+            });
+            let Some(entry) = row else { continue };
+            tracing::error!(%sandbox, %backend, "a running sandbox has no VMM; its run ends");
+            METRICS.runs_without_vmm_total.inc();
+            ended += usize::from(self.end_dead(&entry, backend, DeathReason::VmmExited));
+        }
+        ended
+    }
 }
+
+/// Whether the exit of the VMM of a row in `state` is a death.
+fn may_die(state: NodeState) -> bool {
+    matches!(
+        state,
+        NodeState::Running | NodeState::Snapshotting | NodeState::Forking | NodeState::Warm
+    )
+}
+
+/// The end reason of a run whose VMM died.
+fn end_reason(reason: DeathReason) -> &'static str {
+    match reason {
+        DeathReason::OomKilled => "oom_killed",
+        DeathReason::VmmExited => "vmm_exited",
+        DeathReason::BackingLost => BACKING_LOST,
+    }
+}
+
+#[cfg(test)]
+#[path = "death.test.rs"]
+mod tests;

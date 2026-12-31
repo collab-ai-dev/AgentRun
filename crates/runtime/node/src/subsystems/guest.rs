@@ -130,6 +130,8 @@ pub struct GuestTarget {
     pub backend_id: BackendId,
     /// The VMM's hybrid vsock socket.
     pub vsock: PathBuf,
+    /// The guest port at which the agent answers the node.
+    pub agent_port: u32,
     /// The address the guest reaches the node's servers at: its gateway, on a node with a
     /// native network.
     pub gateway: Option<std::net::IpAddr>,
@@ -302,6 +304,12 @@ pub enum GuestError {
         /// What the guest answered.
         reason: String,
     },
+    /// The agent answered that it does not do what was asked, so nothing of it runs in the guest.
+    /// Only the replacement of the application tells this apart from no answer.
+    Refused {
+        /// What the agent said.
+        reason: String,
+    },
     /// The attempt that asked was cancelled.
     Cancelled,
     /// The link failed.
@@ -321,6 +329,7 @@ impl fmt::Display for GuestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GuestError::Unanswered { reason } => write!(f, "the agent did not answer: {reason}"),
+            GuestError::Refused { reason } => write!(f, "the agent refused: {reason}"),
             GuestError::Disqualified { reason } => {
                 write!(f, "the guest disqualified itself: {reason}")
             }
@@ -333,8 +342,7 @@ impl fmt::Display for GuestError {
     }
 }
 
-/// The engine's link to guest agents.
-/// How a readiness wait was spent, as the link that waited measured it.
+/// How a readiness wait was spent, as the link that waited measured it, and what the agent said.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadyParts {
     /// The opening exchange of the connection that answered, on the node's clock.
@@ -345,9 +353,44 @@ pub struct ReadyParts {
     pub agent_hello: Option<Duration>,
     /// The agent's ready, after its accept, on the agent's clock.
     pub agent_ready: Option<Duration>,
+    /// The hooks the guest holds, as its agent said; none where the link does not hear it.
+    pub hooks: Option<agentrun_guest_wire::operations::HookPoints>,
+}
+
+/// The connection that the steps of one start share. Dropped, it ends.
+#[derive(Default)]
+pub struct HeldLine(Option<Box<dyn FnOnce() + Send>>);
+
+impl HeldLine {
+    /// A line that `end` ends.
+    pub fn new(end: impl FnOnce() + Send + 'static) -> Self {
+        HeldLine(Some(Box::new(end)))
+    }
+}
+
+impl fmt::Debug for HeldLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HeldLine").field(&self.0.is_some()).finish()
+    }
+}
+
+impl Drop for HeldLine {
+    fn drop(&mut self) {
+        if let Some(end) = self.0.take() {
+            end();
+        }
+    }
 }
 
 pub trait GuestAgent: Send + Sync {
+    /// Has the asks of this run's guest share a connection for as long as the answer lives: a
+    /// start asks for many things, one after the other. It ends with the start, since a capture
+    /// cuts a guest's connections without a word to the node.
+    fn hold_line(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> HeldLine {
+        let _ = (sandbox, generation);
+        HeldLine::default()
+    }
+
     /// Waits until the agent answers the opening exchange bound to `target`, which says `hello`,
     /// before `deadline`, polling `cancel`.
     /// A `Ready` that differs from `expected` disqualifies the guest.
@@ -482,6 +525,7 @@ pub trait GuestAgent: Send + Sync {
             name: None,
             supervision: None,
             oom_score_adj: None,
+            output_window: None,
         };
         self.run_exec(target, key, exec, bound)
     }

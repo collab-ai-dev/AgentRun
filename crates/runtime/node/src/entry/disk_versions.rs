@@ -438,7 +438,7 @@ fn replayed<T: serde::de::DeserializeOwned>(
 
 fn guest_refusal(disk: &str, error: &GuestError) -> EngineError {
     match error {
-        GuestError::Unanswered { reason } => busy(format!(
+        GuestError::Unanswered { reason } | GuestError::Refused { reason } => busy(format!(
             "the guest did not write the disk {disk} back in time: {reason}; nothing was cut"
         )),
         GuestError::Cancelled => busy("the write-back of the disk was cancelled"),
@@ -868,7 +868,7 @@ impl<D: Driver + 'static> Engine<D> {
                 "sandbox {sandbox} is paused: a version is taken of a running sandbox"
             )));
         }
-        crate::entry::check_accepts(&entry, crate::entry::Command::Snapshot)?;
+        crate::entry::check_accepts(core, &entry, crate::entry::Command::Snapshot)?;
         crate::entry::check_run(&entry, mutation.run)?;
         let Some(filed) = core.live.filed(&sandbox) else {
             return Err(EngineError::recovering(format!(

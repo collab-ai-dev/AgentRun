@@ -15,6 +15,7 @@ fn a_handle_is_filed_taken_and_filed_again() {
                 vm: 7,
                 backend_id: backend,
                 generation: ExecutionGeneration(2),
+                hooks: None,
             },
         )
         .is_none()
@@ -102,6 +103,7 @@ fn an_outliving_vmm_is_taken_at_its_exit_with_how_long_it_was_kept() {
         vm: 3,
         backend_id: backend,
         generation: ExecutionGeneration(1),
+        hooks: None,
     });
     // Not exited yet: the handle stays.
     assert!(live.take_outliving(&backend, |_| false).is_none());
@@ -124,6 +126,7 @@ fn vm(vm: u32) -> LiveVm<u32> {
         vm,
         backend_id: BackendId::new(BackendKind::Firecracker, 1, u64::from(vm)).unwrap(),
         generation: ExecutionGeneration(1),
+        hooks: None,
     }
 }
 

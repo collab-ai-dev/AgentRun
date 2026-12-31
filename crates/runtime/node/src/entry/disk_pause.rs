@@ -41,17 +41,17 @@ use agentrun_vmm_ir::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{Core, LiveVm, OperationRequest, StartGuard, decode, section};
+use crate::engine::{Core, LiveVm, OperationRequest, Patience, StartGuard, decode, section};
 use crate::entry::capture::{CaptureFate, fate, prepare_staging};
 use crate::entry::environment::EnvironmentView;
 use crate::entry::pause::{PauseRun, Room, capture_failed, runs_on, seal_and_end, take_back};
 use crate::error::{EngineError, Result};
 use crate::guest_settings::{GuestSettings, RunStart};
 use crate::kp;
-use crate::restore::{RestoreFailure, end_after_failure, wait_failure};
+use crate::restore::{RestoreFailure, end_after_failure};
 use crate::service_guest::BindFor;
 use crate::subsystems::{
-    CancelFlag, EnvironmentDelivery, GuestError, GuestHello, GuestTarget, ResolvedTemplate,
+    EnvironmentDelivery, GuestError, GuestHello, GuestTarget, ResolvedTemplate,
 };
 
 /// The memory form of a checkpoint of the disks alone, as the row records it.
@@ -342,6 +342,16 @@ pub(crate) fn is_cold(entry: &SandboxEntry) -> bool {
         .is_some_and(|snapshot| snapshot.memory_form == FILESYSTEM_ONLY)
 }
 
+/// The time that the readiness check of the application in the boot record of `entry` may take,
+/// which a boot over its disks waits for; none where it has none.
+pub(crate) fn readiness_of(entry: &SandboxEntry) -> Duration {
+    let boot = BootRecord::of(&entry.record).ok().flatten();
+    let application = boot.and_then(|boot| boot.application);
+    application.map_or(Duration::ZERO, |application| {
+        Duration::from_millis(u64::from(application.readiness.timeout_ms))
+    })
+}
+
 /// Freezes the guest's filesystems before its disks are taken alone. A guest whose agent does
 /// not freeze is synced instead, as a memory pause's shed syncs it, and taken as a power cut after
 /// the sync would leave it. Answers whether the guest froze. A guest whose agent knows neither
@@ -578,7 +588,7 @@ pub(crate) struct ColdBoot<'a> {
     pub checkpoint: &'a DiskCheckpoint,
     pub directory: &'a Path,
     pub execution: ExecutionId,
-    pub deadline: Instant,
+    pub patience: Patience<'a>,
 }
 
 /// A guest that booted over a checkpoint's disks and answers. It holds nothing of its run yet:
@@ -614,6 +624,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
     let row = boot.row;
     let sandbox = row.sandbox_id;
     let generation = row.record.execution_generation;
+    boot.patience.check(sandbox).map_err(not_started)?;
     let template = check_boot(core, boot.checkpoint).map_err(not_started)?;
     // The row's record, else the one the checkpoint carries (a boot of an archive elsewhere).
     let record = BootRecord::of(&row.record)
@@ -634,7 +645,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
         core,
         &mut spec.tools,
         Some(boot.directory),
-        boot.deadline,
+        boot.patience.until,
     )
     .map_err(not_started)?;
     let saved = VmDescription::new(spec)
@@ -697,7 +708,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
             boot.operation,
             saved.spec(),
             &network,
-            boot.deadline,
+            boot.patience.until,
         )
         .map_err(not_started)?,
     };
@@ -740,7 +751,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
                 network_adapter_profile_version: template.network_adapter_profile_version,
                 network,
                 devices: Vec::new(),
-                deadline: boot.deadline,
+                deadline: boot.patience.until,
                 process: process.id(),
                 steps: None,
             },
@@ -770,22 +781,21 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
     let live = LiveVm {
         backend_id: vm.backend_id(),
         generation,
+        hooks: None,
         vm,
     };
     if let Err(error) = core.network.hand_over(sandbox) {
         let error = Core::<D>::subsystem("network", "hand the network over", error);
         return Err(end_after_failure(core, boot.operation, live, error));
     }
-    let target = GuestTarget {
-        sandbox_id: sandbox,
-        tenancy: row.record.tenancy,
-        execution_id: boot.execution,
+    let target = core.run_target(
+        sandbox,
+        row.record.tenancy,
+        boot.execution,
+        live.backend_id,
         generation,
-        backend_id: live.backend_id,
-        vsock: RunDir::new(&core.settings.system_dir, live.backend_id).vsock_socket(),
-        gateway: core.network.gateway(),
-    };
-    let waiting = CancelFlag::new().or_exit(core.driver.when_ended(&live.vm));
+    );
+    let waiting = (boot.patience.cancel).or_exit(core.driver.when_ended(&live.vm));
     let expected =
         crate::subsystems::ready_expectation(&description, core.driver.capabilities().backend);
     let hello = GuestHello {
@@ -793,16 +803,15 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
         settings,
     };
     let spec = description.spec();
-    let wait = core.boot_wait(spec, boot.deadline);
+    let wait = core.answer_wait(spec, boot.patience.until);
     let ready = core
         .bind_service(spec, &target, BindFor::Boot, wait.until, &waiting)
         .and_then(|_| {
             core.guest
                 .wait_ready(&target, hello, &expected, wait.until, &waiting)
-        })
-        .map_err(|error| wait.explain(error));
+        });
     if let Err(error) = ready {
-        let error = wait_failure(sandbox, error, &waiting);
+        let error = core.answer_failure(sandbox, wait, error, &waiting);
         return Err(end_after_failure(core, boot.operation, live, error));
     }
     core.driver.guest_answered(&live.vm);
@@ -841,7 +850,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
                 boot.operation,
                 crate::subsystems::EnvironmentMode::Replace,
                 entries,
-                boot.deadline,
+                boot.patience.until,
             ) {
                 Ok(delivered) => delivered.map(|delivered| delivered.view),
                 Err(error) => return Err(end_after_failure(core, boot.operation, live, error)),
@@ -851,15 +860,23 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     };
     // A new agent guards as it does by default: the sandbox's own choice is told again.
     if let Some(early_kill) = row.record.early_kill {
-        let bound = boot.deadline.saturating_duration_since(Instant::now());
+        let bound = boot
+            .patience
+            .until
+            .saturating_duration_since(Instant::now());
         if let Err(error) = core.guest.set_memory_guard(&target, early_kill, bound) {
             let error = crate::restore::guest_failure(row.sandbox_id, error);
             return Err(end_after_failure(core, boot.operation, live, error));
         }
     }
     if let Some(hooks) = record.hooks.as_ref()
-        && let Err(error) =
-            crate::entry::create::set_hooks(core, &target, boot.operation, hooks, boot.deadline)
+        && let Err(error) = crate::entry::create::set_hooks(
+            core,
+            &target,
+            boot.operation,
+            hooks,
+            boot.patience.until,
+        )
     {
         return Err(end_after_failure(core, boot.operation, live, error));
     }
@@ -871,7 +888,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
             &target,
             boot.operation,
             application,
-            boot.deadline,
+            boot.patience,
         ) {
             Ok(()) => Ok(live),
             Err(error) => Err(end_after_failure(core, boot.operation, live, error)),
@@ -883,7 +900,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
             &target,
             &row.record,
             record.environment.as_ref(),
-            boot.deadline.min(crate::envd::replacement_deadline()),
+            boot.patience,
         )
     };
     let (live, envd) = match application {

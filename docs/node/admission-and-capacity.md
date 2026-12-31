@@ -366,7 +366,7 @@ its request said.
 | `node.max_sandboxes` | 4,096 |
 | `node.placement_workers` | 0: as many as the starts lane, one for each CPU, from 32 to 256 |
 | `node.lanes.starts` | 0: one for each CPU, from 32 to 256 ([node/control-process.md](control-process.md#threads-and-bounds)) |
-| `node.lanes.reads`, `mutations`, `background` | 16, 64, 8 |
+| `node.lanes.reads`, `ends`, `mutations`, `captures`, `background` | 16, 32, 64, 64, 8 |
 | `node.placement.worker_queue_capacity`, `event_capacity` | 256, 1,024 |
 | `node.placement.tickets`, `tickets_per_scheduler`, `tickets_per_tenant` | 256, 128, 64 |
 | `node.placement.live_offers`, `scheduling_classes` | 256, 256 |

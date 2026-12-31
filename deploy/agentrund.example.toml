@@ -239,6 +239,7 @@ cpu_millicores = 1000
 [lifecycle]
 terminal_retention_secs = 86400
 max_create_budget_secs = 3600
+guest_answer_timeout_secs = 30
 create_operation_lifetime_secs = 3600
 publication_deadline_secs = 1800
 kept_copy_max_age_secs = 300
@@ -598,7 +599,8 @@ listen = "0.0.0.0:8443"
 advertise = "node-a-01.example.net:8443"
 transport = "tls"
 max_node_connections = 65536
-max_sandbox_connections = 1024
+# A VM's vsock device has 1023 connections, and the node keeps 64 of them: at most 959.
+max_sandbox_connections = 959
 # The public ingress must wait longer than this node: its `response_header_timeout_ms` is above
 # four times `handshake_timeout_ms` plus 60 s for a wake plus `response_header_timeout_ms`, and its
 # `request_idle_timeout_ms` is above `stream_idle_timeout_secs`.

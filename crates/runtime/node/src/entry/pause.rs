@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::GuestOperation;
-use agentrun_error::{Disposition, ErrorExt, InternalCode};
+use agentrun_error::{Disposition, ErrorExt};
 use agentrun_guest_wire::operations::ReclaimStep;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_mounts::CaptureKind;
@@ -39,7 +39,7 @@ use crate::entry::{
 use crate::error::{EngineError, NotCapturableSnafu, Result};
 use crate::kp;
 use crate::ledger::{Reserved, Writes};
-use crate::metrics::{HandoffUnstopped, METRICS};
+use crate::metrics::{CaptureStep, HandoffUnstopped, METRICS};
 use crate::subsystems::{Cut, GuestError, GuestTarget, HookOutcome, HookPoint};
 
 /// The room for the VMM's state, the manifest and the other small files of a checkpoint.
@@ -214,7 +214,7 @@ impl<D: Driver + 'static> Engine<D> {
         {
             return Ok(self.view(entry));
         }
-        check_accepts(&entry, Command::Pause)?;
+        check_accepts(core, &entry, Command::Pause)?;
         check_run(&entry, mutation.run)?;
         if request.filesystem_only {
             let kind = CaptureKind::DiskPause;
@@ -328,13 +328,37 @@ pub(crate) fn hook_bound<D: Driver + 'static>(
     }
 }
 
-/// A `before_checkpoint` hook's abort.
+/// Why a capture ends at its `before_checkpoint` hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HookAbort {
-    /// What the guest said.
-    pub reason: String,
-    /// The hook asks, at an expiry, for a pause of the disks alone in place of the kill.
-    pub disks_alone_at_expiry: bool,
+pub(crate) enum HookAbort {
+    /// The hook aborted.
+    ByGuest {
+        /// What the guest said.
+        reason: String,
+        /// The hook asks, at an expiry, for a pause of the disks alone in place of the kill.
+        disks_alone_at_expiry: bool,
+    },
+    /// Nobody waits for the capture any more: its sandbox is being killed, or its start is
+    /// cancelled.
+    Cut,
+}
+
+impl HookAbort {
+    /// The error of the capture of `sandbox` that it ends.
+    pub(crate) fn into_error(self, sandbox: SandboxId) -> EngineError {
+        match self {
+            HookAbort::ByGuest {
+                reason,
+                disks_alone_at_expiry,
+            } => EngineError::HookAborted {
+                sandbox,
+                reason,
+                disks_alone_at_expiry,
+                location: snafu::location!(),
+            },
+            HookAbort::Cut => EngineError::conflict(sandbox, NodeState::Killing, "a capture"),
+        }
+    }
 }
 
 /// Runs the guest's `before_checkpoint` hook where the row says the guest holds one: `Err` with
@@ -347,25 +371,45 @@ pub(crate) fn before_checkpoint<D: Driver + 'static>(
     operation: OperationId,
     bound: Duration,
 ) -> std::result::Result<(), HookAbort> {
+    let cut = || core.haste.cuts(&entry.sandbox_id);
+    before_checkpoint_unless(core, entry, target, operation, bound, &cut)
+}
+
+/// [`before_checkpoint`] of a guest whose answer nobody waits for once `cut` says so.
+pub(crate) fn before_checkpoint_unless<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    target: &GuestTarget,
+    operation: OperationId,
+    bound: Duration,
+    cut: &dyn Fn() -> bool,
+) -> std::result::Result<(), HookAbort> {
     if !entry.record.before_checkpoint || bound.is_zero() {
         return Ok(());
     }
+    // What the guest is told of the capture before comes to its end first.
+    let until = Instant::now() + bound;
+    if !core.counterparts.wait(&entry.sandbox_id, until, cut) {
+        if cut() {
+            return Err(HookAbort::Cut);
+        }
+        tracing::warn!(sandbox = %entry.sandbox_id, "the guest still goes on from its last capture: its before_checkpoint is not run");
+        return Ok(());
+    }
+    let bound = until.saturating_duration_since(Instant::now());
     let key = format!("{operation}:{}", HookPoint::BeforeCheckpoint.as_str());
     let (guest, target) = (Arc::clone(&core.guest), target.clone());
-    let ran = core.haste.unless_cut(&entry.sandbox_id, move || {
+    let ran = crate::engine::haste::unless(&entry.sandbox_id, cut, move || {
         guest.run_hook(&target, HookPoint::BeforeCheckpoint, &key, bound)
     });
     let Some(ran) = ran else {
-        return Err(HookAbort {
-            reason: "the sandbox is being killed".to_owned(),
-            disks_alone_at_expiry: false,
-        });
+        return Err(HookAbort::Cut);
     };
     match ran {
         Ok(HookOutcome::Aborted {
             reason,
             disks_alone_at_expiry,
-        }) => Err(HookAbort {
+        }) => Err(HookAbort::ByGuest {
             reason,
             disks_alone_at_expiry,
         }),
@@ -377,62 +421,113 @@ pub(crate) fn before_checkpoint<D: Driver + 'static>(
     }
 }
 
-/// Runs the guest's `after_restore` hook with the reason `source_resumed`, where the guest holds
-/// a `before_checkpoint` hook: a guest that prepared for a checkpoint takes its state back. One
-/// that is being killed is told nothing.
-pub(crate) fn source_resumed<D: Driver + 'static>(
+/// Tells the guest of `target` that it runs on after the capture of `operation`, whatever came of
+/// that: its `after_restore` hook runs with the reason `source_resumed`, where the guest holds a
+/// `before_checkpoint` hook and so prepared. Only one that runs is told, with its network and its
+/// mounts back: a guest whose VM ended or is in doubt is nobody's to tell, and one that is being
+/// killed is not told either.
+///
+/// Nobody waits for it but the sandbox's next capture ([`crate::engine::counterparts`]).
+pub(crate) fn goes_on<D: Driver + 'static>(
     core: &Core<D>,
-    entry: &SandboxEntry,
     target: &GuestTarget,
     operation: OperationId,
 ) {
-    if !entry.record.before_checkpoint {
+    let sandbox = target.sandbox_id;
+    let runs = core.live.filed(&sandbox) == Some((target.backend_id, target.generation))
+        && core
+            .row(&sandbox)
+            .is_some_and(|row| row.state == NodeState::Running && row.record.before_checkpoint);
+    if !runs || core.haste.cuts(&sandbox) {
         return;
     }
-    let key = format!("{operation}:{}", HookPoint::SourceResumed.as_str());
-    let (guest, target) = (Arc::clone(&core.guest), target.clone());
     let bound = core.settings.after_restore_bound;
-    let ran = core.haste.unless_cut(&entry.sandbox_id, move || {
-        guest.run_hook(&target, HookPoint::SourceResumed, &key, bound)
-    });
-    if let Some(Err(error)) = ran {
-        tracing::warn!(sandbox = %entry.sandbox_id, %error, "source_resumed had no answer");
+    let (guest, target) = (Arc::clone(&core.guest), target.clone());
+    let counterparts = Arc::clone(&core.counterparts);
+    let tell = move || {
+        let key = format!("{operation}:{}", HookPoint::SourceResumed.as_str());
+        let ran = std::panic::AssertUnwindSafe(|| {
+            guest.run_hook(&target, HookPoint::SourceResumed, &key, bound)
+        });
+        // The next capture waits for the end of this, whichever it is.
+        let ran = std::panic::catch_unwind(ran);
+        counterparts.ends(&sandbox);
+        match ran {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%sandbox, %error, "source_resumed had no answer");
+            }
+            Err(_) => tracing::error!(%sandbox, "source_resumed ended in a panic"),
+        }
+    };
+    core.counterparts.begins(sandbox);
+    let thread = std::thread::Builder::new().name("engine-tell".to_owned());
+    if let Err(error) = thread.spawn(tell.clone()) {
+        tracing::warn!(%sandbox, %error, "no thread to tell a guest that it runs on: its call waits");
+        tell();
     }
 }
 
-/// A pause that ends before anything of its guest is closed: the guest runs on, its application is
-/// told where its hook was asked (`hooked`), and the operation ends with `record`, not applied.
-fn never_stopped<D: Driver + 'static>(
+/// Ends the capture `operation` of a row that is `running`, before anything of its guest is
+/// closed: the guest runs on, and the operation ends with `error`, not applied.
+pub(crate) fn never_stopped<D: Driver + 'static>(
     core: &Core<D>,
-    entry: &Arc<SandboxEntry>,
-    run: &PauseRun,
-    live: LiveVm<D::Vm>,
-    target: &GuestTarget,
-    record: &ErrorRecord,
-    hooked: bool,
+    entry: &SandboxEntry,
+    operation: &OperationDraft,
+    error: &EngineError,
 ) -> Result<()> {
-    let sandbox = entry.sandbox_id;
-    core.file(sandbox, live);
-    let mut running = entry.to_draft();
-    running.state = NodeState::Running;
     let record = failed(
-        &run.operation,
+        operation,
         Disposition::NotApplied,
-        record,
+        &ErrorRecord::of(error),
         core.now_ms(),
     )?;
     core.commit(
-        &run.id(),
+        &operation.operation_id,
         WriterUse::Step,
-        sandbox,
-        Some(running),
+        entry.sandbox_id,
+        Some(entry.to_draft()),
         &[record],
         None,
     )?;
-    if hooked {
-        source_resumed(core, entry, target, run.id());
-    }
     Ok(())
+}
+
+/// Ends the pause `run` with `error` before its row says `pausing`: the rounds of a move go back
+/// where there are any (`after_rounds`), the guest runs on in its VM, which is filed, and the
+/// operation ends, not applied. Every such end goes through here: one that left its operation
+/// open would have it run again at the next start of the process, long after its caller was
+/// refused.
+fn ends_unstopped<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &Arc<SandboxEntry>,
+    run: &PauseRun,
+    after_rounds: bool,
+    failure: HandoffUnstopped,
+    error: EngineError,
+) -> EngineError {
+    let sandbox = entry.sandbox_id;
+    if after_rounds {
+        core.live.with(&sandbox, |live| {
+            crate::entry::rounds::stop_does_not_come(core, run, live);
+        });
+    }
+    let error = if entry.state == NodeState::Pausing {
+        // A restart runs a pause again whose network and mounts were closed before it.
+        match core.live.take(&sandbox) {
+            Some(live) => {
+                runs_on(core, entry, &run.operation, live, error).unwrap_or_else(|store| store)
+            }
+            None => error,
+        }
+    } else {
+        if let Err(refused) = never_stopped(core, entry, &run.operation, &error) {
+            tracing::warn!(%sandbox, error = %refused, "the end of a pause that did not stop its guest is not written");
+        }
+        error
+    };
+    crate::entry::handoff::tell_rounds_failure(core, entry, run, failure);
+    error
 }
 
 /// What a pause holds of the node's disks from before its guest stops until its row is written.
@@ -570,11 +665,29 @@ fn rounds_of_a_move<D: Driver + 'static>(
 }
 
 /// Steps 8 to 14 of a pause of a row that is `running` (or `pausing`, where recovery runs the
-/// pause again), under the caller's lock. Answers the paused row.
+/// pause again), under the caller's lock. Answers the paused row. A guest that was asked to
+/// prepare and runs on is told so, whichever step failed.
 pub(crate) fn run_pause<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     entry: &Arc<SandboxEntry>,
     run: &PauseRun,
+) -> Result<Arc<SandboxEntry>> {
+    let mut hooked = None;
+    let paused = pause_steps(core, entry, run, &mut hooked);
+    if paused.is_err()
+        && let Some(target) = &hooked
+    {
+        goes_on(core, target, run.id());
+    }
+    paused
+}
+
+/// [`run_pause`], which leaves in `hooked` the guest that was asked to prepare.
+fn pause_steps<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    entry: &Arc<SandboxEntry>,
+    run: &PauseRun,
+    hooked: &mut Option<GuestTarget>,
 ) -> Result<Arc<SandboxEntry>> {
     let sandbox = entry.sandbox_id;
     let operation = run.id();
@@ -603,71 +716,44 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         false => None,
     };
     let entry = read_again.as_ref().unwrap_or(entry);
-    let live = core.live.take(&sandbox).ok_or_else(unheld)?;
-    let Some(target) = core.target(entry, live.backend_id, live.generation) else {
-        core.file(sandbox, live);
-        return Err(EngineError::invalid("a running row names no execution"));
+    // The VM stays filed until its guest prepared: it is measured and probed meanwhile, and its
+    // exit is noted.
+    let ends = |after_rounds, failure, error| {
+        ends_unstopped(core, entry, run, after_rounds, failure, error)
+    };
+    let source_failed = HandoffUnstopped::SourceFailed;
+    let Some((backend, generation)) = core.live.filed(&sandbox) else {
+        return Err(ends(false, source_failed, unheld()));
+    };
+    let Some(target) = core.target(entry, backend, generation) else {
+        let error = EngineError::invalid("a running row names no execution");
+        return Err(ends(false, source_failed, error));
     };
     if let Some((reason, failure)) = rounds.unstopped() {
-        let record = ErrorRecord::new(InternalCode::Conflict, reason.clone(), false);
-        never_stopped(core, entry, run, live, &target, &record, false)?;
-        crate::entry::handoff::tell_rounds_failure(core, entry, run, failure);
-        return NotCapturableSnafu { sandbox, reason }.fail();
+        let error = NotCapturableSnafu { sandbox, reason }.build();
+        return Err(ends(false, failure, error));
     }
     let after_rounds = matches!(rounds, crate::entry::rounds::RoundsOutcome::Taken { .. });
+    let bound = hook_bound(core, run.hook_timeout_ms, run.own);
+    let asks = entry.record.before_checkpoint && !bound.is_zero();
+    if asks && entry.state == NodeState::Pausing {
+        // The process before this one asked it, and closed its network and its mounts.
+        *hooked = Some(target.clone());
+    }
 
     // The room for all that the pause writes, held while its guest still runs: a disk that fills
     // under a stopped guest costs it a stop for nothing. It comes before the hook, for a full
     // disk would have the application prepare for nothing.
-    let mut room = match reserve_room(core, entry, run, live.generation) {
-        Ok(room) => room,
-        Err(error) => {
-            if after_rounds {
-                crate::entry::rounds::stop_does_not_come(core, run, &live);
-            }
-            let error = if entry.state == NodeState::Pausing {
-                // A restart runs a pause again whose network and mounts were closed before it.
-                let error = runs_on(core, entry, &run.operation, live, error)?;
-                source_resumed(core, entry, &target, operation);
-                error
-            } else {
-                let record = ErrorRecord::of(&error);
-                never_stopped(core, entry, run, live, &target, &record, false)?;
-                error
-            };
-            crate::entry::handoff::tell_rounds_failure(
-                core,
-                entry,
-                run,
-                HandoffUnstopped::SourceFailed,
-            );
-            return Err(error);
-        }
-    };
+    let mut room = reserve_room(core, entry, run, generation)
+        .map_err(|error| ends(after_rounds, source_failed, error))?;
 
     // From here on the application is quiet, so nothing that takes long comes after its hook.
-    let bound = hook_bound(core, run.hook_timeout_ms, run.own);
-    if let Err(HookAbort {
-        reason,
-        disks_alone_at_expiry,
-    }) = before_checkpoint(core, entry, &target, operation, bound)
-    {
-        if after_rounds {
-            crate::entry::rounds::stop_does_not_come(core, run, &live);
-        }
-        let record = ErrorRecord::new(
-            InternalCode::Conflict,
-            format!("the guest's before_checkpoint hook aborted: {reason}"),
-            false,
-        );
-        never_stopped(core, entry, run, live, &target, &record, true)?;
-        crate::entry::handoff::tell_rounds_failure(core, entry, run, HandoffUnstopped::HookAborted);
-        return Err(EngineError::HookAborted {
-            sandbox,
-            reason,
-            disks_alone_at_expiry,
-            location: snafu::location!(),
-        });
+    if asks {
+        *hooked = Some(target.clone());
+    }
+    if let Err(abort) = before_checkpoint(core, entry, &target, operation, bound) {
+        let error = abort.into_error(sandbox);
+        return Err(ends(after_rounds, HandoffUnstopped::HookAborted, error));
     }
     if run.leaves_node() && !moves {
         crate::entry::capture_mounts::flush_ahead(core, sandbox);
@@ -682,35 +768,35 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     if std::mem::take(&mut pausing.record.runs_again) {
         pausing.record.snapshot = None;
     }
-    if run.filesystem_only()
-        && entry.state == NodeState::Running
-        && let Err(error) = crate::entry::disk_pause::refresh_boot_record(
+    if run.filesystem_only() && entry.state == NodeState::Running {
+        crate::entry::disk_pause::refresh_boot_record(
             core,
             &target,
             operation,
             &mut pausing.record,
         )
-    {
-        core.file(sandbox, live);
-        return Err(error);
+        .map_err(|error| ends(after_rounds, source_failed, error))?;
     }
     let checkpointing = advance(&run.operation, OperationPhase::Checkpointing);
-    let pausing = match core.commit(
+    // From here on the VM is this pause's alone.
+    let Some(live) = core.live.take(&sandbox) else {
+        return Err(ends(after_rounds, source_failed, unheld()));
+    };
+    let committed = core.commit(
         &operation,
         WriterUse::Step,
         sandbox,
         Some(pausing),
         std::slice::from_ref(&checkpointing),
         None,
-    ) {
+    );
+    let pausing = match committed {
         Ok(Some(row)) => row,
-        Ok(None) => {
+        refused => {
             core.file(sandbox, live);
-            return Err(EngineError::invalid("a pausing commit wrote no row"));
-        }
-        Err(error) => {
-            core.file(sandbox, live);
-            return Err(error);
+            let error = (refused.err())
+                .unwrap_or_else(|| EngineError::invalid("a pausing commit wrote no row"));
+            return Err(ends(after_rounds, source_failed, error));
         }
     };
 
@@ -1271,17 +1357,20 @@ pub(crate) fn shed<D: Driver + 'static>(
     let budget = core.settings.reclaim_step_budget;
     match core.guest.prepare_capture(target, steps, budget) {
         Ok(steps) => {
-            for step in steps
-                .iter()
-                .filter(|step| step.outcome != ReclaimResult::Ran)
-            {
-                METRICS.capture_steps_unfinished_total.inc();
-                tracing::info!(%sandbox, step = ?step.step, outcome = ?step.outcome, "a step of the guest before its capture did not end");
+            for step in &steps {
+                let labels = CaptureStep::of(step.step, Some(step.outcome));
+                METRICS.capture_steps_total.with(labels).inc();
+                if step.outcome != ReclaimResult::Ran {
+                    tracing::info!(%sandbox, step = ?step.step, outcome = ?step.outcome, "a step of the guest before its capture did not end");
+                }
             }
             (steps.iter()).any(|step| step.outcome != ReclaimResult::Unsupported)
         }
         Err(error) => {
-            METRICS.capture_steps_unfinished_total.inc();
+            for step in steps {
+                let labels = CaptureStep::of(*step, None);
+                METRICS.capture_steps_total.with(labels).inc();
+            }
             tracing::info!(%sandbox, %error, "the guest did not shed memory before its capture");
             !matches!(error, GuestError::Unsupported { .. })
         }

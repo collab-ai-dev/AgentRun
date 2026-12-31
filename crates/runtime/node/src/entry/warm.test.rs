@@ -689,6 +689,74 @@ fn a_take_of_frozen_stock_restores_it_and_runs_the_owed_hook() {
 }
 
 #[test]
+fn a_frozen_build_s_guest_prepares_before_its_capture() {
+    let hooks = TemplateHooks {
+        before_checkpoint: true,
+        ..TemplateHooks::default()
+    };
+    let node = FakeNode::with(hooks, |_| {});
+    let id = build_frozen(&node);
+    let asked = |id| {
+        let script = node.guest.script.lock();
+        let of = script.hooks.iter().filter(|(sandbox, ..)| *sandbox == id);
+        of.map(|(_, point, _)| *point).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asked(id),
+        [HookPoint::BeforeCheckpoint],
+        "once, and nothing runs on"
+    );
+    let steps = node.host.journal.take();
+    let hook = (steps.iter()).position(|step| *step == "guest: before_checkpoint");
+    let captured = steps.iter().position(|step| *step == "checkpoint");
+    assert!(hook.is_some() && hook < captured, "{steps:?}");
+
+    // A hook that aborts ends the build, with no checkpoint and no stock.
+    let id = sandbox();
+    node.guest.script.lock().abort_before_checkpoint.push(id);
+    let error = (node.engine())
+        .build_frozen(warm_request(node.boot_request(id), FROZEN))
+        .unwrap_err();
+    assert!(matches!(error, EngineError::HookAborted { .. }), "{error}");
+    assert_eq!(asked(id), [HookPoint::BeforeCheckpoint]);
+    assert!(node.host.live_of(id).is_empty());
+    assert_eq!(node.engine().warm_index().list().len(), 1);
+}
+
+#[test]
+fn stock_whose_guest_fails_is_built_again_later_each_time() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 0, 1)]);
+    let builds = |fails: bool| {
+        if fails {
+            node.host.inject(FakeFault::GuestSilent);
+        }
+        let built = engine.refill_warm();
+        assert!(
+            built.iter().all(|built| built.is_err() == fails),
+            "{built:?}"
+        );
+        engine.run_chores();
+        built.len()
+    };
+    let mut wait = 10_000;
+    for _ in 0..8 {
+        assert_eq!(builds(true), 1);
+        node.clock.advance(wait - 1);
+        assert!(engine.refill_warm().is_empty(), "{wait} ms are not over");
+        node.clock.advance(1);
+        wait = (wait * 2).min(600_000);
+    }
+    // One that comes up ends the row of failures.
+    assert_eq!(builds(false), 1);
+    engine.take(take(FROZEN)).unwrap();
+    assert_eq!(builds(true), 1);
+    node.clock.advance(10_000);
+    assert_eq!(builds(false), 1);
+}
+
+#[test]
 fn a_frozen_take_the_host_refuses_leaves_the_checkpoint_takeable() {
     let node = FakeNode::new();
     let id = build_frozen(&node);
@@ -1653,4 +1721,95 @@ fn only_a_take_that_waits_for_a_guest_counts_as_a_start() {
     assert!(engine.take_starts_a_guest(&again));
     build_frozen(&node);
     assert!(engine.take_starts_a_guest(&take(FROZEN)));
+}
+
+const HOOK: &str = "guest: after_restore";
+const RESTART: &str = "guest: restart the application";
+/// The guest's hook runs once, under what the caller of the take gave: the take's intent is
+/// recorded before anything of the guest changes, and its own application starts last.
+#[test]
+fn a_take_changes_its_guest_in_one_order_behind_its_intent() {
+    let hooks = TemplateHooks {
+        after_restore: true,
+        ..TemplateHooks::default()
+    };
+    for (restart, environment, steps) in [
+        (true, true, &["guest: environment", HOOK, RESTART][..]),
+        (false, true, &["guest: environment", HOOK][..]),
+        (true, false, &[HOOK, RESTART][..]),
+        (false, false, &[HOOK][..]),
+    ] {
+        let node = FakeNode::with(hooks, |_| {});
+        let id = build_frozen(&node);
+        let core = std::sync::Arc::clone(&node.engine().core);
+        let intended = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&intended);
+        node.guest.script.lock().during_hook =
+            Some(crate::testing::GuestStep(std::sync::Arc::new(move || {
+                let row = core.row(&id).unwrap();
+                seen.lock().push(row.record.application.is_some());
+            })));
+        node.host.journal.take();
+        let mut request = take(FROZEN);
+        request.restart_application = restart;
+        let mut options = crate::StartOptions {
+            early_kill: Some(true),
+            ..crate::StartOptions::default()
+        };
+        if environment {
+            let token = ("TOKEN".to_owned(), "new".to_owned());
+            options.environment.extend([token]);
+        }
+        let taken = node.engine().take_with(request, options).unwrap();
+        assert!(taken.sandbox.entry().record.application.is_none());
+        let label = format!("restart {restart}, environment {environment}");
+        let asked: Vec<_> = (node.host.journal.take().into_iter())
+            .filter(|step| step.starts_with("guest: "))
+            .collect();
+        assert_eq!(
+            asked,
+            [&["guest: memory guard"][..], steps].concat(),
+            "{label}"
+        );
+        assert_eq!(*intended.lock(), [true], "{label}");
+    }
+}
+
+/// The node dies while the guest runs its hook: the guest ran it once, and no other take gets it.
+#[test]
+fn stock_whose_node_died_during_its_hook_is_ended() {
+    let hooks = TemplateHooks {
+        after_restore: true,
+        ..TemplateHooks::default()
+    };
+    let mut node = FakeNode::with(hooks, |_| {});
+    let remote = node.publish_remote();
+    let stock = sandbox();
+    let build = super::StockBuild {
+        key: KEY.to_owned(),
+        network_open: false,
+        frozen: false,
+    };
+    node.engine()
+        .build_stock_from_published(
+            node.remote_request(stock, &remote),
+            build,
+            remote.clone(),
+            Vec::new(),
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    node.guest.script.lock().during_hook =
+        Some(crate::testing::GuestStep(std::sync::Arc::new(|| {
+            std::panic::panic_any(crate::kp::Crash)
+        })));
+    let died = catch_unwind(AssertUnwindSafe(|| node.engine().take(take(KEY))));
+    assert!(died.is_err());
+    node.guest.script.lock().during_hook = None;
+    node.crash();
+    node.boot();
+    let row = node.engine().core.row_any(&stock).unwrap().unwrap();
+    assert_eq!(row.state, NodeState::Ended);
+    assert_eq!(row.record.end_reason.as_deref(), Some("take_interrupted"));
+    assert!(node.engine().warm_index().list().is_empty());
 }

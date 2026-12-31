@@ -190,6 +190,11 @@ impl<D: Driver + 'static> Engine<D> {
             let mut one = SettleReport::default();
             match answer {
                 Ok(_) => {
+                    // An application that prepared for a capture of the process before this one.
+                    // Before the gate opens, behind which another capture may wait.
+                    if let Some(operation) = core.counterparts.take_owed(&sandbox) {
+                        crate::entry::pause::goes_on(core, &target, operation);
+                    }
                     core.gate.settled(&sandbox, GateState::Unsettled);
                     one.answered = 1;
                 }

@@ -58,10 +58,11 @@ pub(crate) struct SharePlace {
 }
 
 impl Shares {
-    /// Half of a lane of `bound` places for each tenant, and one place at the least.
-    pub(crate) fn half_of(bound: usize) -> Self {
+    /// For each tenant one of `parts` parts of a lane of `bound` places, and one place at the
+    /// least.
+    pub(crate) fn part_of(bound: usize, parts: usize) -> Self {
         Shares {
-            each: bound.div_ceil(2).max(1),
+            each: bound.div_ceil(parts.max(1)).max(1),
             held: Arc::default(),
         }
     }

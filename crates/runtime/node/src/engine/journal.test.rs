@@ -68,11 +68,13 @@ fn every_request_kind_round_trips_through_its_section() {
         OperationRequest::Resume {
             artifact_id: artifact,
             generation: 4,
+            restart_application: true,
         },
         OperationRequest::ForkSource {
             artifact_id: artifact,
             directory: "/d".into(),
             child_plan: None,
+            hook_wait_ms: Some(1_500),
         },
         OperationRequest::Rollback {
             artifact_id: artifact,

@@ -298,11 +298,16 @@ fn the_steps_of_guest_network_and_servers_keep_their_order() {
             hook_timeout_ms: None,
         };
         engine.snapshot(id, request).unwrap();
-        let around = ["network: served", "guest: mount again"];
-        assert_eq!(
-            journal.take(),
-            [&["guest: unmount", "snapshot"][..], &around].concat()
-        );
+        // New sessions wait while the mounts are away.
+        let around = [
+            "network: hold sessions",
+            "guest: unmount",
+            "snapshot",
+            "network: served",
+            "guest: mount again",
+            "network: let sessions",
+        ];
+        assert_eq!(journal.take(), around);
 
         engine.pause(id, pause(false)).unwrap();
         let captured = |by: &[&'static str]| [&[first], &CUT[..], by, &["server: stop"]].concat();

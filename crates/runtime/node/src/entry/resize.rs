@@ -47,7 +47,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Resize)?;
+        check_accepts(core, &entry, Command::Resize)?;
         check_run(&entry, mutation.run)?;
         if let Some(limits) = request.limits
             && limits.flows() != entry.record.limits().flows()

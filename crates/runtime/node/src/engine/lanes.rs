@@ -21,8 +21,14 @@ use crate::settings::LaneBounds;
 pub enum LaneKind {
     /// Get, query, metrics.
     Reads,
-    /// Kill, delete, touch, pause, snapshot, cancel, resize.
+    /// What ends a run: kill, delete, cancel, fence, discard. None of them waits for a guest, so
+    /// none waits here for one that does.
+    Ends,
+    /// Touch, patch, resize, network policy, and what else waits for the host's own work.
     Mutations,
+    /// Pause, snapshot, fork source, the pause of a move: each waits for its guest's hook, for
+    /// minutes where it says so.
+    Captures,
     /// Everything that starts a guest: a create, a resume, a rollback.
     Starts,
     /// The worker of an operation after its answer.
@@ -36,7 +42,9 @@ impl LaneKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             LaneKind::Reads => "reads",
+            LaneKind::Ends => "ends",
             LaneKind::Mutations => "mutations",
+            LaneKind::Captures => "captures",
             LaneKind::Starts => "starts",
             LaneKind::Background => "background",
             LaneKind::Versions => "versions",
@@ -46,7 +54,9 @@ impl LaneKind {
     const fn label(self) -> LaneLabel {
         match self {
             LaneKind::Reads => LaneLabel::Reads,
+            LaneKind::Ends => LaneLabel::Ends,
             LaneKind::Mutations => LaneLabel::Mutations,
+            LaneKind::Captures => LaneLabel::Captures,
             LaneKind::Starts => LaneLabel::Starts,
             LaneKind::Background => LaneLabel::Background,
             LaneKind::Versions => LaneLabel::Versions,
@@ -200,9 +210,11 @@ impl Lane {
 }
 
 /// Every lane's kind.
-const LANES: [LaneKind; 5] = [
+const LANES: [LaneKind; 7] = [
     LaneKind::Reads,
+    LaneKind::Ends,
     LaneKind::Mutations,
+    LaneKind::Captures,
     LaneKind::Starts,
     LaneKind::Background,
     LaneKind::Versions,
@@ -212,10 +224,15 @@ const LANES: [LaneKind; 5] = [
 #[derive(Debug)]
 pub struct Lanes {
     reads: Lane,
+    ends: Lane,
     mutations: Lane,
+    captures: Lane,
     starts: Lane,
     background: Lane,
     versions: Lane,
+    /// What one tenant may have of the captures.
+    prepares: Shares,
+    /// What one tenant may have of the takes of disk versions.
     takes: Shares,
 }
 
@@ -224,11 +241,14 @@ impl Lanes {
     pub fn new(bounds: LaneBounds) -> Self {
         Lanes {
             reads: Lane::new(LaneKind::Reads, bounds.reads),
+            ends: Lane::new(LaneKind::Ends, bounds.ends),
             mutations: Lane::new(LaneKind::Mutations, bounds.mutations),
+            captures: Lane::new(LaneKind::Captures, bounds.captures),
             starts: Lane::new(LaneKind::Starts, bounds.starts),
             background: Lane::new(LaneKind::Background, bounds.background),
             versions: Lane::new(LaneKind::Versions, bounds.versions),
-            takes: Shares::half_of(bounds.versions),
+            prepares: Shares::part_of(bounds.captures, 4),
+            takes: Shares::part_of(bounds.versions, 2),
         }
     }
 
@@ -236,7 +256,9 @@ impl Lanes {
     pub fn lane(&self, kind: LaneKind) -> &Lane {
         match kind {
             LaneKind::Reads => &self.reads,
+            LaneKind::Ends => &self.ends,
             LaneKind::Mutations => &self.mutations,
+            LaneKind::Captures => &self.captures,
             LaneKind::Starts => &self.starts,
             LaneKind::Background => &self.background,
             LaneKind::Versions => &self.versions,
@@ -260,24 +282,24 @@ impl Lanes {
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
     {
-        let waiting = Counted::up(Gauged::Waiting, self.versions.kind.label());
-        let share = self.takes.enter(tenant).await;
-        drop(waiting);
-        let Some(share) = share else {
-            let lane = self.versions.kind.as_str();
-            return ClosedSnafu { lane }.fail();
-        };
-        self.versions
-            .run(move || {
-                let _share = share;
-                call()
-            })
-            .await
+        run_within(&self.takes, &self.versions, tenant, call).await
+    }
+
+    /// Runs a capture of a sandbox of `tenant`. One tenant has a quarter of the lane at the most,
+    /// also where places are free: its hooks may run for ten minutes each, and nobody else's
+    /// captures wait for them.
+    pub async fn run_capture<R, F>(&self, tenant: TenantId, call: F) -> Result<R, LaneError>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        run_within(&self.prepares, &self.captures, tenant, call).await
     }
 
     /// Closes every lane.
     pub fn close(&self) {
         self.takes.close();
+        self.prepares.close();
         for kind in LANES {
             self.lane(kind).close();
         }
@@ -287,6 +309,31 @@ impl Lanes {
     pub fn busy(&self) -> usize {
         LANES.iter().map(|kind| self.lane(*kind).busy()).sum()
     }
+}
+
+/// Runs `call` of `tenant` in `lane`, once it has a place of what the tenant may have of it.
+async fn run_within<R, F>(
+    shares: &Shares,
+    lane: &Lane,
+    tenant: TenantId,
+    call: F,
+) -> Result<R, LaneError>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    let waiting = Counted::up(Gauged::Waiting, lane.kind.label());
+    let share = shares.enter(tenant).await;
+    drop(waiting);
+    let Some(share) = share else {
+        let lane = lane.kind.as_str();
+        return ClosedSnafu { lane }.fail();
+    };
+    lane.run(move || {
+        let _share = share;
+        call()
+    })
+    .await
 }
 
 #[cfg(test)]

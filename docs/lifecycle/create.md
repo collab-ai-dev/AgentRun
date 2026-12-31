@@ -249,6 +249,12 @@ build restored from a checkpoint, and every restore of a warm row (a frozen thaw
 hook **owed** (`after_restore_owed`), and the take that hands the sandbox out runs it (step 6 of a take). A cold-booted
 build owes nothing.
 
+A restore starts neither the application nor the hooks: both live in the memory. The checkpoint names them beside its files
+(`start.json`: the template's declared start and hooks, and no variable of the sandbox's environment), and it is published with them. The new
+row keeps them, so that a later pause of its disks alone, on whatever node it runs, is resumed by a boot that starts the same
+application under the same hooks. A sandbox booted from its template has them from the template. A `start.json` that does not read refuses
+the restore before a VM starts.
+
 The failure rows of the boot's steps 11 to 20 apply. The guest's memory pages are fetched in none of these steps: the memory
 source the launch starts serves them.
 
@@ -281,7 +287,7 @@ stock's node:
 | 3 | Validate tenant, key, shape, policy, effective network, DNS servers and live mounts with each provider's room | `no_warm`, costs nothing |
 | 4 | Move one sandbox from idle to taken by compare-and-swap in the warm index; pick again if it ended, at most 3 picks | `no_warm` |
 | 5 | Under the sandbox lock: acquire the live mounts' servers; keep the stock's open admission where the take's network digest equals the stock's and it forwards no live mount and serves no toolkit, otherwise close it, bind the request's policy and open a new admission; hold toolkit images; have the guest mount; bind labels, lifecycle and a TTL counted from the take | Room or toolkit failure: give the stock back (unpick). Any other failure: destroy the taken sandbox |
-| 6 | Run the owed `after_restore` hook, on **every** take of stock that owes it, running or frozen, with or without a restart (key `<op>:after_restore`, reason `restored`; after the mounts, the admission, the memory guard and the restart intent; 60 s for a take of running stock without a restart, else the lesser of 60 s and the budget left); clear the flag before the commit. Where the take names an environment or asks for an application restart: record the configuration intent in the row, deliver the environment, and where it asks, restart the application with its readiness check | An aborting hook or a failed restart: destroy the taken sandbox; the caller goes on with a create |
+| 6 | Tell the guest its memory guard and its rest, where the take names them. Then, for a take that owes a hook, names an environment or asks for an application restart, in this order: record the configuration intent in the row; deliver the environment (with a restart and no hook it goes with the restart alone); run the owed `after_restore` hook, on **every** take of stock that owes it, running or frozen, with or without a restart (key `<op>:after_restore`, reason `restored`; 60 s for a take of running stock without a restart, else the lesser of 60 s and the budget left), which so sees the caller's variables; restart the application with its readiness check where the take asks. The commit clears the flag and the intent | An aborting hook or a failed restart: destroy the taken sandbox; the caller goes on with a create |
 | 7 | Check the take's budget once more: a take ready after it is destroyed and answers `budget_exhausted`. **Commit `running` and the take's operation in one write**. The commit changes the stock's `creating` route to `running`, which wakes a request that followed the take's answer | — |
 
 A take of running stock needs no VM admission and works at any host pressure. A take of frozen
@@ -295,7 +301,8 @@ create placed on a node, under an operation of its own where the take was sent a
 
 `cancel-create` reaches an attempt by its sandbox ID:
 
-1. Cancel the running attempt and any fork child of that ID.
+1. Cancel the running attempt and any fork child of that ID. A resume or a rollback of a sandbox that became ready is no
+attempt of its create: a cancel that comes late ends neither.
 
 2. **Record the cancel** before waiting for the lock. The record lives until
 `create_operation_lifetime_secs` plus `max_create_budget_secs` have passed.

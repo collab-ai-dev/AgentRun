@@ -54,6 +54,7 @@ mod store_sizes;
 pub mod subsystems;
 mod usage_series;
 pub mod versions;
+mod wakes;
 
 pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
 pub use agentrun_publication::ChainBase;
@@ -63,13 +64,13 @@ pub use background::{
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{
     AcceptedCreate, Access, AdmissionFence, AttemptGuard, AttemptJoin, Attempts, CHECKPOINT_KIND,
-    CheckpointRecord, DrainProgress, Engine, EngineBook, EngineParts, Entered, ErrorRecord, Exit,
-    FenceReason, GateState, HandoffRecord, HeldStock, HostStanding, Intent, Lane, LaneError,
-    LaneKind, Lanes, Moves, NodeIdentity, OWNER_KEY_FILE, OperationRequest, OwnPauseRetry, Phase,
-    PlacedCreate, ProbeState, RecoveryGate, RestorePlace, RoomStanding, RootfsSection, RowTally,
-    SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount, StockView,
-    TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
-    random_bytes, scratch_mib_of,
+    Cancels, CheckpointRecord, DrainProgress, Engine, EngineBook, EngineParts, Entered,
+    ErrorRecord, Exit, FenceReason, GateState, HandoffRecord, HeldStock, HostStanding, Intent,
+    Lane, LaneError, LaneKind, Lanes, Moves, NodeIdentity, OWNER_KEY_FILE, OperationRequest,
+    OwnPauseRetry, Phase, PlacedCreate, ProbeState, RecoveryGate, RestorePlace, RoomStanding,
+    RootfsSection, RowTally, SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, Starts,
+    StockClaim, StockCount, StockView, TimingSection, UnrecordedKill, UnrecordedKills, WarmStock,
+    load_or_create_owner_key, random_bytes, scratch_mib_of,
 };
 pub use entry::claims;
 pub use entry::disk_versions::{
@@ -134,6 +135,7 @@ pub use recovery::{InventoryReport, SettleReport};
 pub use settings::{
     DiagnosticsSettings, EngineSettings, LaneBounds, MemoryPressureSettings, SizeBounds,
 };
+pub use wakes::{WAKES_FOR_A_PLACE, answer_wakes};
 
 #[cfg(test)]
 #[path = "testing.test.rs"]
@@ -146,6 +148,10 @@ mod model;
 #[cfg(test)]
 #[path = "scenarios.test.rs"]
 mod scenarios;
+
+#[cfg(test)]
+#[path = "hook_flows.test.rs"]
+mod hook_flows;
 
 #[cfg(test)]
 #[path = "writes.test.rs"]

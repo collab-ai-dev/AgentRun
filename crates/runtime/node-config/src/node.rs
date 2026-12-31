@@ -163,7 +163,9 @@ impl NodeSettings {
         );
         check.at_least("node.runtime_threads", self.runtime_threads, 1);
         check.at_least("node.lanes.reads", self.lanes.reads, 1);
+        check.at_least("node.lanes.ends", self.lanes.ends, 1);
         check.at_least("node.lanes.mutations", self.lanes.mutations, 1);
+        check.at_least("node.lanes.captures", self.lanes.captures, 1);
         check.at_least("node.lanes.background", self.lanes.background, 1);
         check.at_least("node.lanes.versions", self.lanes.versions, 1);
         let p = &self.placement;
@@ -221,8 +223,13 @@ pub struct LaneSettings {
     pub starts: u32,
     /// Places of the reads lane.
     pub reads: u32,
+    /// Places of the lane of kills, cancels and fences.
+    pub ends: u32,
     /// Places of the mutations lane.
     pub mutations: u32,
+    /// Places of the lane of captures: each waits for its guest's hook in one. One tenant has a
+    /// quarter of them at the most.
+    pub captures: u32,
     /// Places of the background lane.
     pub background: u32,
     /// Places of the lane of disk versions: each take waits for its guest in one.
@@ -234,7 +241,9 @@ impl Default for LaneSettings {
         LaneSettings {
             starts: 0,
             reads: 16,
+            ends: 32,
             mutations: 64,
+            captures: 64,
             background: 8,
             versions: 64,
         }

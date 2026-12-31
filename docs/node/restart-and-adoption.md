@@ -122,6 +122,7 @@ so in the request (`servers_replaced`), and the agent detaches such a mount and 
 | Step 4 on an adopted VM | Tried three times, 1 s then 2 s apart, where another try may pass; then `quarantined`, its row naming the reason. It does not go back to its checkpoint: its guest may have run and written for as long as the node was down |
 | The binding asked in step 3: the service answers that it never took the run | The VM is ended and the sandbox is `paused` again. Its programs may have run while the node was down, but never as this run, and nobody was told of it. A service that does not answer is asked again once the sandbox runs |
 | The restore of step 3, or step 4 after it | As for every resume: the VM is ended and the sandbox is `paused` again |
+| Any step, because the process stops | Nothing is decided: the row stays as it is, a VM that step 3 started is ended and an adopted one runs on, and the next process begins at step 1 |
 
 **What reopens admission**: the end of the settling phase clears `recovering`. Admission also
 needs every other fence reason cleared: `unreserved` once each reservation is rebuilt,

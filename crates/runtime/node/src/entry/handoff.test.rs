@@ -18,7 +18,7 @@ use crate::subsystems::{ArchiveAnswer, TemplateHooks};
 use crate::testing::{FakeNode, LIVE_PROVIDER, live_mounts, mutation, sandbox};
 use crate::{EngineError, FenceReason, HandoffOutcome, InboundNeeds, KillOutcome, ToolkitImageRef};
 
-fn record(running: bool) -> HandoffRecord {
+pub(crate) fn record(running: bool) -> HandoffRecord {
     HandoffRecord {
         plan: serde_json::json!({ "migration": "test" }),
         migration: Uuid::from_bytes(u128::to_be_bytes(0x0190_f000_0000_7000_8000_0000_0000_0042)),
@@ -1328,6 +1328,7 @@ fn the_guest_prepares_for_the_stop_of_a_move_after_its_rounds() {
     node.guest.script.lock().abort_before_checkpoint.push(id);
     let aborted = engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
     assert!(matches!(aborted, Err(EngineError::HookAborted { .. })));
+    node.heard(id);
     assert_eq!(calls(&node, "take_round"), 2, "both rounds came before it");
     assert_eq!(calls(&node, "give_back_rounds"), 1);
     assert_eq!(calls(&node, "checkpoint_held"), 0);

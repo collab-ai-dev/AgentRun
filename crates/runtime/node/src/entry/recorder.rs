@@ -506,8 +506,12 @@ impl<D: Driver + 'static> Engine<D> {
             .ok_or_else(|| {
                 EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
             })?;
-        let deadline = Instant::now() + core.settings.max_create_budget;
-        wait_ready(core, &target, application, deadline)
+        let attempt = core.enter_start(
+            sandbox,
+            entry.record.execution_id,
+            core.settings.max_create_budget,
+        );
+        wait_ready(core, &target, application, attempt.patience())
     }
 
     /// The overlay images a recorder of the checkpoint in `directory` maps from recording

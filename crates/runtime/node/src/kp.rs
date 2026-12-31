@@ -7,6 +7,9 @@
 //! can be placed at every commit point of every operation. No fault hook is compiled outside the
 //! crate's own tests: there, a test arms a hook of its thread that ends the operation where it
 //! stands, as a `SIGKILL` would, by unwinding with [`Crash`] and running no further step.
+//!
+//! A debugger stops the process at a point by its symbol. Each body names its point: functions
+//! with equal bodies are one function to the optimizer, and one breakpoint would stand at all.
 
 use agentrun_identity::{OperationId, SandboxId};
 
@@ -27,7 +30,7 @@ macro_rules! kill_points {
             $(#[$meta])*
             #[inline(never)]
             pub(crate) fn $name(operation: &OperationId) {
-                std::hint::black_box(operation);
+                std::hint::black_box(($label, operation));
                 reached(Point::Named($label), operation);
             }
         )*
@@ -144,7 +147,7 @@ macro_rules! kill_points_of_a_sandbox {
             $(#[$meta])*
             #[inline(never)]
             pub(crate) fn $name(sandbox: &SandboxId) {
-                std::hint::black_box(sandbox);
+                std::hint::black_box(($label, sandbox));
                 #[cfg(test)]
                 reached(Point::Named($label), &OperationId::new_create());
             }
@@ -167,14 +170,14 @@ kill_points_of_a_sandbox! {
 /// Just before a commit of a step of `operation`.
 #[inline(never)]
 pub(crate) fn before_commit(operation: &OperationId) {
-    std::hint::black_box(operation);
+    std::hint::black_box(("before", operation));
     reached(Point::BeforeCommit, operation);
 }
 
 /// Just after a commit of a step of `operation`.
 #[inline(never)]
 pub(crate) fn after_commit(operation: &OperationId) {
-    std::hint::black_box(operation);
+    std::hint::black_box(("after", operation));
     reached(Point::AfterCommit, operation);
 }
 

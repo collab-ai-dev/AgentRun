@@ -85,6 +85,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | P6 | VMM | Pause, step 11 | VMM answer | The capture failure table by disposition; `gone`: `quarantined`, `operation_outcome_ambiguous` (`snapshot-fork.md#capture-failure`) | `SIGKILL` the VMM at BP in `checkpoint` after the request |
 | P7 | GA | Pause, step 8a hook | — | Bounded by the smaller of `hook_timeout_ms` and the hook's own; an abort is `not_applied`, the guest runs on | `SIGSTOP` the agent; or a hook that exits non-zero |
 | P8 | RP | Pause or snapshot of a device-served guest, `FlushMemory` | read record | Sealed without a read record: the record of first reads costs only the hint (`snapshot-fork.md#capture-failure`) | `SIGKILL` the RP at `FlushMemory` |
+| S0 | CP | Snapshot, step 2 hook | the hook's answer | The snapshot is journaled: recovery runs it again under the same operation, and the hook answers once for it (`snapshot-fork.md#snapshot-and-fork-source`) | `SIGKILL` the CP while the hook runs |
 | S1 | CP | Snapshot, steps 3 to 4 | driver `snapshot` | Gated until its launch is held again, then captured again (`snapshot-fork.md#transition-table`) | BP at `snapshot` entry |
 | S2 | CP | Snapshot, after `snapshot` returns | seal commit | The writer holds the pages; recovery runs the fork source again under the same operation (`capture.md#what-a-failed-capture-leaves`) | BP at `snapshot` return |
 | S3 | VMM | Snapshot, step 4 | VMM answer | `still_running`, online, retryable: `indeterminate`, reconciled in its budget; other: `not_applied` | `SIGSTOP` the VMM past the 2 s control request |
@@ -202,5 +203,6 @@ was written.
 | CL1, CL2, CL3 | Crashed in the collector's tests, or stopped at the read before a batch until its lease was over (tests `the_next_collector_finishes_a_condemnation_that_was_half_delivered`, `the_delayed_old_collector_deletes_nothing_it_should_not`, `a_republication_during_a_delete_keeps_its_new_copy`) |
 | AP1 | The scenario `r2.killed-replica.create`: the replica is a process of its own, killed while a node makes the sandbox |
 | A3 | The scenario `r2.killed-replica.archive`: as above, killed while the store's answer to the commit is held on its link |
+| S0 | Crashed in the engine's tests with every other point of a snapshot (test `an_application_that_prepared_is_told_that_it_runs_on_wherever_the_process_died`) |
 | P6, P7, S3, S4, C3, C4, C5, L2, L3, L4, F2, F3, R1, R2, M1, M2, RD1, RD2, E5, B1, B2, B3, B4, B5, B6, A4, A5 | Nothing stops at the point: it needs the VMM, the guest agent, the remote process or a fault device of a KVM host, and no scenario names it |
 | AR2, AR3, AR4, H1, H5, H6, H7, H8, H9, RP2, RS1, RS3, RS4, K2, K4, N1, N2, N3, G1, G2, V1 | Nothing, as above |

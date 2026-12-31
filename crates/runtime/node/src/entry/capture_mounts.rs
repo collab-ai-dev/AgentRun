@@ -43,10 +43,41 @@ use crate::entry::admit::{Forwards, reopen_admission_with};
 use crate::entry::network_mend::OwedMounts;
 use crate::error::{EngineError, GuestNotReadySnafu, NotCapturableSnafu, Result};
 use crate::metrics::{PHASES, PhaseLabel};
-use crate::subsystems::{Cut, GuestError, GuestTarget, LiveMounts, MountRefusal, MountedLive};
+use crate::subsystems::{
+    Cut, GuestError, GuestTarget, LiveMounts, MountRefusal, MountedLive, NetworkPlane,
+};
 
 /// The bound on the guest's unmounts before a capture, and on its mounts again after one.
 pub(crate) const MOUNTS_BOUND: Duration = Duration::from_secs(30);
+
+/// No new session of a sandbox reaches its guest while this is held: one that started a program
+/// in a guest without its mounts would write beside them, or keep the empty directory open.
+pub(crate) struct SessionsHeld<'a> {
+    network: &'a dyn NetworkPlane,
+    sandbox: SandboxId,
+}
+
+impl Drop for SessionsHeld<'_> {
+    fn drop(&mut self) {
+        self.network.let_sessions(self.sandbox);
+    }
+}
+
+/// Holds the new sessions of `sandbox` where a capture with `cut` has its guest unmount anything.
+/// A guest that keeps all it has is stopped for milliseconds, which its sessions wait.
+pub(crate) fn hold_sessions<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    cut: Cut,
+) -> Option<SessionsHeld<'_>> {
+    let parts = !core.mounts.capture_unmounts(sandbox, cut).is_empty()
+        || !core.mounts.checkpoint_filesystems(sandbox).is_empty();
+    parts.then(|| {
+        let network = &*core.network;
+        network.hold_sessions(sandbox);
+        SessionsHeld { network, sandbox }
+    })
+}
 
 /// Has the guest unmount, before a capture of `target`, each live mount and scratch disk that
 /// `cut` leaves out of it. A refusal mounts again what

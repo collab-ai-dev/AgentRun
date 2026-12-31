@@ -105,11 +105,12 @@ fn a_daemon_s_answer_is_read_to_its_status_and_the_start_of_its_body() {
 mod fake_agent {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use agentrun_guest_wire::agent::v1::host_envelope;
     use agentrun_guest_wire::operations::{
-        AgentResponse, AttachResponse, BootMarks, EnvironmentSnapshot, ExecAccepted, ExecResult,
-        ExitFrame, RootfsState, RootfsTransport,
+        AgentRequest, AgentResponse, AttachResponse, BootMarks, EnvironmentSnapshot, ExecAccepted,
+        ExecResult, ExitFrame, RootfsState, RootfsTransport,
     };
     use agentrun_guest_wire::{
         AgentError, AgentErrorCode, ErrorFrame, FRAME_HEADER_BYTES, GuestFrame, GuestWireVersion,
@@ -132,6 +133,14 @@ mod fake_agent {
         pub taken: Mutex<Vec<(u32, &'static str)>>,
         /// The execution ends: told once a forward to a port of the guest was asked.
         exit: tokio::sync::Notify,
+        /// It ended for good: who attaches to it hears its end alone.
+        exited: AtomicBool,
+        /// Each attach: its connection, and whether it is for the exit alone.
+        pub attached: Mutex<Vec<(u32, bool)>>,
+        /// The connections that ended, in the order in which they did.
+        gone: Mutex<Vec<u32>>,
+        /// The waits of the hooks it was asked for, each of which uses all of its time.
+        pub hook_waits: Mutex<Vec<u32>>,
     }
 
     /// Serves `wire` at a socket in `dir` on `runtime`; answers the socket and the agent.
@@ -145,6 +154,10 @@ mod fake_agent {
             wire,
             taken: Mutex::new(Vec::new()),
             exit: tokio::sync::Notify::new(),
+            exited: AtomicBool::new(false),
+            attached: Mutex::new(Vec::new()),
+            gone: Mutex::new(Vec::new()),
+            hook_waits: Mutex::new(Vec::new()),
         });
         let listener = runtime
             .block_on(async { UnixListener::bind(&socket) })
@@ -154,13 +167,48 @@ mod fake_agent {
             let mut connection = 0;
             while let Ok((stream, _)) = listener.accept().await {
                 connection += 1;
-                tokio::spawn(Arc::clone(&serving).serve(stream, connection));
+                let agent = Arc::clone(&serving);
+                tokio::spawn(async move {
+                    Arc::clone(&agent).serve(stream, connection).await;
+                    agent.gone.lock().push(connection);
+                });
             }
         });
         (socket, agent)
     }
 
     impl Agent {
+        /// The execution ends now.
+        pub fn end(&self) {
+            self.exited.store(true, Ordering::Release);
+            self.exit.notify_one();
+        }
+
+        /// Waits until these connections ended.
+        pub fn wait_gone(&self, connections: &[u32]) {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut gone = self.gone.lock().clone();
+                gone.sort_unstable();
+                if gone == connections {
+                    return;
+                }
+                assert!(std::time::Instant::now() < until, "ended: {gone:?}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn exit_frame() -> GuestFrame {
+            GuestFrame::Exit(ExitFrame {
+                result: ExecResult {
+                    execution_id: EXECUTION,
+                    exit_code: 1,
+                    setup_error: None,
+                    oom_killed: None,
+                },
+            })
+        }
+
         async fn serve(self: Arc<Self>, mut stream: UnixStream, connection: u32) {
             let mut line = Vec::new();
             while line.last() != Some(&b'\n') {
@@ -170,7 +218,11 @@ mod fake_agent {
                 }
                 line.push(byte[0]);
             }
-            if line != b"CONNECT 1024\n" {
+            let agent = format!(
+                "CONNECT {}\n",
+                agentrun_guest_wire::transport::MANAGEMENT_PORT
+            );
+            if line != agent.as_bytes() {
                 self.exit.notify_one();
                 return std::future::pending().await;
             }
@@ -180,15 +232,8 @@ mod fake_agent {
                 let read = tokio::select! {
                     read = stream.read_exact(&mut header) => read,
                     () = self.exit.notified() => {
-                        let exit = GuestFrame::Exit(ExitFrame {
-                            result: ExecResult {
-                                execution_id: EXECUTION,
-                                exit_code: 1,
-                                setup_error: None,
-                                oom_killed: None,
-                            },
-                        });
-                        stream.write_all(&encode_control(&exit).unwrap()).await.unwrap();
+                        let exit = encode_control(&Agent::exit_frame()).unwrap();
+                        stream.write_all(&exit).await.unwrap();
                         continue;
                     }
                 };
@@ -206,7 +251,15 @@ mod fake_agent {
                 let Some(host_envelope::Payload::ControlJson(json)) = envelope.payload else {
                     continue;
                 };
-                for frame in self.answer(decode_control_json(&json).unwrap(), connection) {
+                let frame = decode_control_json(&json).unwrap();
+                if let HostFrame::Request(request) = &frame
+                    && let AgentRequest::RunHook(hook) = &request.request
+                {
+                    // It is ended only then, and has some time to go.
+                    let wait = u64::from(hook.wait_ms) + 300;
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                }
+                for frame in self.answer(frame, connection) {
                     stream
                         .write_all(&encode_control(&frame).unwrap())
                         .await
@@ -249,11 +302,13 @@ mod fake_agent {
                     let operation = request.request.operation();
                     self.taken.lock().push((connection, operation));
                     use agentrun_guest_wire::operations::AgentRequest as Asked;
+                    let mut ended = false;
                     let response = match request.request {
                         Asked::ServeMetadata(_) => AgentResponse::MetadataServed,
                         Asked::Execute(_) => AgentResponse::ExecAccepted(ExecAccepted {
                             started: true,
                             execution_id: EXECUTION,
+                            input_credit: None,
                         }),
                         Asked::SetEnvironment(_) => {
                             AgentResponse::EnvironmentSet(EnvironmentSnapshot {
@@ -272,13 +327,31 @@ mod fake_agent {
                                 },
                             },
                         ),
-                        Asked::Attach(attach) => AgentResponse::Attached(AttachResponse {
-                            kind: attach.kind,
-                            id: attach.id,
-                            output: Vec::new(),
-                            input_offset: 0,
-                            exit_code: None,
-                        }),
+                        Asked::RunHook(hook) => {
+                            self.hook_waits.lock().push(hook.wait_ms);
+                            AgentResponse::HookRan(
+                                serde_json::from_value(serde_json::json!({
+                                    "point": "before_checkpoint",
+                                    "outcome": "timed_out",
+                                    "on_failure": "abort",
+                                    "duration_ms": 200,
+                                }))
+                                .unwrap(),
+                            )
+                        }
+                        Asked::Attach(attach) => {
+                            let alone = attach.exit_only == Some(true);
+                            self.attached.lock().push((connection, alone));
+                            ended = self.exited.load(Ordering::Acquire);
+                            AgentResponse::Attached(AttachResponse {
+                                kind: attach.kind,
+                                id: attach.id,
+                                output: Vec::new(),
+                                input_offset: 0,
+                                exit_code: ended.then_some(1),
+                                input_credit: None,
+                            })
+                        }
                         _ => {
                             return vec![GuestFrame::Error(ErrorFrame {
                                 request_id: Some(request.request_id),
@@ -290,10 +363,12 @@ mod fake_agent {
                             })];
                         }
                     };
-                    vec![GuestFrame::Response(Response {
+                    let answer = GuestFrame::Response(Response {
                         request_id: request.request_id,
                         response,
-                    })]
+                    });
+                    let exit = ended.then(Agent::exit_frame);
+                    std::iter::once(answer).chain(exit).collect()
                 }
                 _ => Vec::new(),
             }
@@ -318,6 +393,7 @@ fn target_at(socket: std::path::PathBuf) -> crate::subsystems::GuestTarget {
         generation: ExecutionGeneration(2),
         backend_id: BackendId::new(BackendKind::Firecracker, 1, 1).unwrap(),
         vsock: socket,
+        agent_port: agentrun_guest_wire::transport::MANAGEMENT_PORT,
         gateway: Some(std::net::IpAddr::from([10, 0, 0, 1])),
     }
 }
@@ -383,6 +459,75 @@ fn a_daemon_s_session_serves_metadata_starts_by_name_and_reads_on_one_connection
         end.recv_timeout(bound).unwrap(),
         crate::subsystems::EnvdWatchEnd::Lost
     );
+}
+
+/// A watch hears of the daemon's exit on a connection that is there for nothing else, so what the
+/// daemon prints never reaches the node; the connection it was started on goes.
+#[test]
+fn a_watch_waits_for_the_exit_alone_on_a_connection_of_its_own() {
+    use crate::subsystems::{EnvdWatchEnd, GuestAgent as _};
+    let runtime = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let current = agentrun_guest_wire::GuestWireVersion::CURRENT;
+    let (socket, agent) = fake_agent::start(&runtime, dir.path(), current);
+    let guest = super::LinkedGuest::new(
+        runtime.handle().clone(),
+        agentrun_agent_link::LinkConfig::default(),
+    );
+    let bound = Duration::from_secs(5);
+    let mut session = guest.open_envd(&target_at(socket), bound).unwrap();
+    assert!(session.attach(fake_agent::EXECUTION, bound).unwrap());
+    let (told, end) = std::sync::mpsc::channel();
+    session.watch(Box::new(move |end| told.send(end).unwrap()));
+    agent.wait_gone(&[1]);
+    assert_eq!(*agent.attached.lock(), [(1, false), (2, true)]);
+    agent.end();
+    assert_eq!(end.recv_timeout(bound).unwrap(), EnvdWatchEnd::Exited);
+    // It was asked once more, for what the daemon said last.
+    assert_eq!(*agent.attached.lock(), [(1, false), (2, true), (2, false)]);
+    agent.wait_gone(&[1, 2]);
+}
+
+#[test]
+fn the_steps_of_a_start_share_a_connection_that_ends_with_the_start() {
+    use crate::subsystems::{CancelFlag, GuestAgent as _};
+    let runtime = runtime();
+    let soon = || std::time::Instant::now() + Duration::from_secs(5);
+    let dir = tempfile::tempdir().unwrap();
+    let current = agentrun_guest_wire::GuestWireVersion::CURRENT;
+    let (socket, agent) = fake_agent::start(&runtime, dir.path(), current);
+    let guest = super::LinkedGuest::new(
+        runtime.handle().clone(),
+        agentrun_agent_link::LinkConfig::default(),
+    );
+    let target = target_at(socket);
+    let write_back = |key: &str| guest.write_back_block(&target, key, Some("work"), soon());
+    let connections = || -> Vec<u32> { agent.taken.lock().drain(..).map(|(on, _)| on).collect() };
+    let line = guest.hold_line(target.sandbox_id, target.generation);
+    guest
+        .wait_ready(
+            &target,
+            GuestHello::default(),
+            &agentrun_guest_wire::ReadyExpectation::default(),
+            soon(),
+            &CancelFlag::default(),
+        )
+        .unwrap();
+    write_back("take-1").unwrap();
+    // A step that the agent refuses leaves the connection as it is.
+    let shed = reclaim_request(2, &[ReclaimStep::Sync], Duration::from_secs(1));
+    let refused = guest.reclaim(&target, "shed", &shed, Duration::from_secs(5));
+    assert!(refused.is_err(), "{refused:?}");
+    write_back("take-2").unwrap();
+    assert_eq!(connections(), [1, 1, 1]);
+    agent.wait_gone(&[]);
+    drop(line);
+    agent.wait_gone(&[1]);
+    // Without a start each ask has a connection of its own, which ends with it.
+    write_back("take-3").unwrap();
+    write_back("take-4").unwrap();
+    assert_eq!(connections(), [2, 3]);
+    agent.wait_gone(&[1, 2, 3]);
 }
 
 #[test]
@@ -508,4 +653,33 @@ fn a_command_s_end_has_the_last_of_its_errors() {
     assert!(text.ends_with("aabc") && text.starts_with("aa"), "{text}");
     tail.push(&vec![b'z'; 3 * STDERR_KEPT]);
     assert_eq!(tail.text(), "z".repeat(STDERR_KEPT));
+}
+
+/// A hook that takes all of its time answers after it: its abort is heard, and does not pass for
+/// a guest that said nothing.
+#[test]
+fn a_hook_that_used_all_of_its_time_is_heard_to_abort() {
+    use crate::subsystems::{GuestAgent as _, HookOutcome, HookPoint};
+    let runtime = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let current = agentrun_guest_wire::GuestWireVersion::CURRENT;
+    let (socket, agent) = fake_agent::start(&runtime, dir.path(), current);
+    let guest = super::LinkedGuest::new(
+        runtime.handle().clone(),
+        agentrun_agent_link::LinkConfig::default(),
+    );
+    let bound = Duration::from_millis(200);
+    let ran = guest
+        .run_hook(
+            &target_at(socket),
+            HookPoint::BeforeCheckpoint,
+            "p:1",
+            bound,
+        )
+        .unwrap();
+    assert!(
+        matches!(&ran, HookOutcome::Aborted { reason, .. } if reason.contains("timed_out")),
+        "{ran:?}"
+    );
+    assert_eq!(*agent.hook_waits.lock(), [200]);
 }

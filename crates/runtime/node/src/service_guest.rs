@@ -12,11 +12,14 @@ use std::time::{Duration, Instant};
 
 use agentrun_agent_link::{ServiceBinding, ServiceBound, ServiceStart};
 use agentrun_guest_wire::operations::{GuestAddress, GuestNativeNetwork};
+use agentrun_identity::SandboxId;
+use agentrun_launch::PressureLevel;
 use agentrun_vmm_driver::{Driver, GuestFamily, GuestNetwork};
 use agentrun_vmm_ir::VmSpec;
 
 use crate::engine::{Core, random_bytes};
 use crate::error::EngineError;
+use crate::restore::wait_failure;
 use crate::subsystems::{CancelFlag, GuestError, GuestTarget};
 
 /// What a guest's service is bound for.
@@ -36,45 +39,67 @@ pub(crate) fn is_service(spec: &VmSpec) -> bool {
     spec.runtime.profile().bootstrap.is_service()
 }
 
-/// How long the first answer of a guest that boots is waited for: as long as its start has, and
-/// no longer than its node gives the boot of a firmware guest. A guest that is stuck then gives
-/// its memory back before its caller's patience ends.
+/// How long the first answer of a guest is waited for after its boot or its restore: as long as its
+/// start has, and no longer than its node gives such a guest. A guest that is stuck then gives its
+/// memory back before its caller's patience ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BootWait {
+pub(crate) struct AnswerWait {
     pub until: Instant,
-    /// The node's limit, where it ends before the start does.
-    limit: Option<Duration>,
+    /// The node's limit and the setting that states it, where it ends before the start does.
+    limit: Option<(Duration, &'static str)>,
 }
 
-impl BootWait {
-    /// The wait's error, with the setting that ended it where one did.
-    pub(crate) fn explain(&self, error: GuestError) -> GuestError {
-        match (error, self.limit) {
-            (GuestError::Unanswered { reason }, Some(limit)) if Instant::now() >= self.until => {
-                GuestError::Unanswered {
-                    reason: format!(
-                        "{reason}; the guest's boot has {} s (vmm.cloud_hv.guest_boot_timeout_secs)",
-                        limit.as_secs()
-                    ),
-                }
-            }
-            (error, _) => error,
-        }
-    }
-}
+/// The setting for a guest on the node's kernel.
+const ANSWER_SETTING: &str = "lifecycle.guest_answer_timeout_secs";
+/// The setting for a firmware guest, whose system boots for tens of seconds.
+const BOOT_SETTING: &str = "vmm.cloud_hv.guest_boot_timeout_secs";
 
 impl<D: Driver + 'static> Core<D> {
-    /// The wait for the guest that `spec` describes and that boots now, in a start that ends at
-    /// `deadline`.
-    pub(crate) fn boot_wait(&self, spec: &VmSpec, deadline: Instant) -> BootWait {
-        let limit = (self.settings.guest_boot_timeout)
-            .filter(|_| is_service(spec))
-            .map(|limit| (Instant::now() + limit, limit))
+    /// The wait for the first answer of the guest that `spec` describes and that starts now, in a
+    /// start that ends at `deadline`.
+    pub(crate) fn answer_wait(&self, spec: &VmSpec, deadline: Instant) -> AnswerWait {
+        let limit = match is_service(spec) {
+            true => (self.settings.guest_boot_timeout).map(|limit| (limit, BOOT_SETTING)),
+            false => Some((self.settings.guest_answer_timeout, ANSWER_SETTING)),
+        };
+        let limit = limit
+            .map(|limit| (Instant::now() + limit.0, limit))
             .filter(|(until, _)| *until < deadline);
-        BootWait {
+        AnswerWait {
             until: limit.map_or(deadline, |(until, _)| until),
             limit: limit.map(|(_, limit)| limit),
         }
+    }
+
+    /// The error of a start whose guest gave no first answer within `wait`, under `waiting`. It
+    /// names the setting that ended the wait where one did. A guest that was only slow on a node
+    /// whose memory is used up is the node's failure: another node may start it.
+    pub(crate) fn answer_failure(
+        &self,
+        sandbox: SandboxId,
+        wait: AnswerWait,
+        error: GuestError,
+        waiting: &CancelFlag,
+    ) -> EngineError {
+        let (reason, limit) = match (error, wait.limit) {
+            (GuestError::Unanswered { reason }, Some(limit)) if Instant::now() >= wait.until => {
+                (reason, limit)
+            }
+            (error, _) => return wait_failure(sandbox, error, waiting),
+        };
+        let (limit, setting) = limit;
+        let reason = format!(
+            "{reason}; the guest's first answer has {} s ({setting})",
+            limit.as_secs()
+        );
+        let starved = self.pressure.lock().memory_level() == PressureLevel::Critical;
+        if starved && !waiting.is_cancelled() {
+            return EngineError::BudgetExhausted {
+                what: format!("on a node with no memory left: {reason}"),
+                location: snafu::location!(),
+            };
+        }
+        wait_failure(sandbox, GuestError::Unanswered { reason }, waiting)
     }
 
     /// Binds the service in the guest of `target`, which `spec` describes, before `deadline`.

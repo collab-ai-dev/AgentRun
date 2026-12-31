@@ -65,6 +65,7 @@ impl<D: Driver + 'static> Engine<D> {
                 mutation: request.mutation,
                 hook_timeout_ms: request.hook_timeout_ms,
             },
+            None,
         )?;
         let artifact_id = source.artifact_id;
         let operation = request.mutation.operation_id;

@@ -121,8 +121,8 @@ pub(crate) fn in_doubt_error(sandbox: SandboxId) -> ErrorRecord {
     )
 }
 
-/// The checkpoint record of a capture of `entry`. The scratch disks that the capture dropped are
-/// named in the checkpoint first, so that its files say it too.
+/// The checkpoint record of a capture of `entry`. The scratch disks that the capture dropped and
+/// what the guest was started with are named in the checkpoint first, so that its files say it too.
 pub(crate) fn checkpoint_record(
     entry: &SandboxEntry,
     operation: OperationId,
@@ -134,6 +134,7 @@ pub(crate) fn checkpoint_record(
     if let Some(disks) = &scratch {
         crate::entry::carried_scratch::write(&captured.directory, disks)?;
     }
+    crate::entry::carried_start::write(&captured.directory, record)?;
     Ok(CheckpointRecord {
         sandbox_id: entry.sandbox_id,
         operation_id: operation,

@@ -10,11 +10,12 @@ use std::sync::Arc;
 use agentrun_domain::SandboxClass;
 use agentrun_identity::{OperationId, SandboxId, TenantId};
 use agentrun_launch::{
-    Addition, AdmitConditions, Charge, MemoryReservation, PressureLevel, Refusal, RefusalCode,
+    Addition, AdmitConditions, Charge, GateEntry, MemoryReservation, PressureLevel, Refusal,
+    RefusalCode,
 };
 use agentrun_vmm_driver::Driver;
 
-use super::{Core, Engine, FenceReason};
+use super::{Core, Engine, FenceReason, RestorePlace};
 
 /// A placed create as the node judges it before it answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,14 +32,17 @@ pub struct PlacedCreate {
     pub class: SandboxClass,
     /// It builds warm stock.
     pub builds_stock: bool,
+    /// It starts from a checkpoint, for which it takes a place in the restore gate.
+    pub restores: bool,
 }
 
 /// The room and the host memory of an accepted create, until its start takes them or this is
-/// dropped.
+/// dropped; and the place of a restore in the gate, for as long as this lives.
 pub struct AcceptedCreate<D: Driver + 'static> {
     core: Arc<Core<D>>,
     operation: OperationId,
     revision: u64,
+    place: Option<RestorePlace>,
 }
 
 impl<D: Driver + 'static> std::fmt::Debug for AcceptedCreate<D> {
@@ -59,6 +63,11 @@ impl<D: Driver + 'static> AcceptedCreate<D> {
     /// The capacity revision from which on the node's reports contain the create.
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Whether the create holds a place in the restore gate, which its start then does not take.
+    pub const fn holds_place(&self) -> bool {
+        self.place.is_some()
     }
 }
 
@@ -116,12 +125,18 @@ impl<D: Driver + 'static> Engine<D> {
         if create.builds_stock {
             core.pressure.lock().admits(Addition::WarmBuild)?;
         }
+        // Taken now and not by the start, which waits for a worker and a lane first: another node
+        // may have room while this one's queue is long.
+        let place = create
+            .restores
+            .then(|| RestorePlace::enter(&core.restore_gate, GateEntry::Restore))
+            .transpose()?;
         let reservation = core.reserve_memory(create.class, create.guest_mib)?;
         let conditions = core.conditions_with_disk();
         let accepted = core.with_book(|book| {
             book.accept(create.operation, create.tenant, create.charge, conditions)
         });
-        core.keep_accepted(create.operation, reservation, accepted)
+        core.keep_accepted(create.operation, reservation, accepted, place)
     }
 
     /// Takes the room of a live ready offer for the create that redeems it, with its host
@@ -135,7 +150,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let accepted = core.with_book(|book| book.accept_offer(operation, tenant));
         let reservation = core.host_memory.reserve_redeemed(guest_mib);
-        core.keep_accepted(operation, reservation, accepted)
+        core.keep_accepted(operation, reservation, accepted, None)
     }
 
     /// The pressure an offer's create would start under; the refusal where the host lets no
@@ -214,6 +229,7 @@ impl<D: Driver + 'static> Core<D> {
         operation: OperationId,
         reservation: MemoryReservation,
         accepted: Result<u64, Refusal>,
+        place: Option<RestorePlace>,
     ) -> Result<AcceptedCreate<D>, Refusal> {
         match accepted {
             Ok(revision) => {
@@ -222,6 +238,7 @@ impl<D: Driver + 'static> Core<D> {
                     core: Arc::clone(self),
                     operation,
                     revision,
+                    place,
                 })
             }
             Err(refusal) => {

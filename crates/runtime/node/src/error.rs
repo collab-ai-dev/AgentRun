@@ -194,7 +194,9 @@ pub enum EngineError {
         location: Location,
     },
 
-    #[snafu(display("the guest of {sandbox} aborted the capture in its hook: {reason}"))]
+    /// What the sandbox's own application asks for: another node would do no better, and nothing
+    /// is tried again.
+    #[snafu(display("the guest of {sandbox} aborted the operation in its hook: {reason}"))]
     HookAborted {
         sandbox: SandboxId,
         reason: String,
@@ -399,6 +401,14 @@ pub enum EngineError {
     #[snafu(display("sandbox {sandbox} is archived: its resume takes the archived path"))]
     Archived {
         sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("only an explicit resume resumes {sandbox}: {why}"))]
+    OnlyExplicit {
+        sandbox: SandboxId,
+        why: &'static str,
         #[snafu(implicit)]
         location: Location,
     },
@@ -625,7 +635,8 @@ impl ErrorExt for EngineError {
             EngineError::StartFailed { .. }
             | EngineError::EnvdNotReady { .. }
             | EngineError::EnvdRefused { .. }
-            | EngineError::SdkCommand { .. } => I::StartFailed,
+            | EngineError::SdkCommand { .. }
+            | EngineError::HookAborted { .. } => I::StartFailed,
             EngineError::SnapshotNotReady { .. } => {
                 return StatusCode::Public(PublicCode::SnapshotNotReady.answer());
             }
@@ -635,7 +646,6 @@ impl ErrorExt for EngineError {
             EngineError::NotCapturable { .. } => {
                 return StatusCode::Public(PublicCode::NotCapturable.answer());
             }
-            EngineError::HookAborted { .. } => I::Conflict,
             EngineError::ArtifactUnavailable { .. } => I::ArtifactUnavailable,
             EngineError::Recorded { code, .. } => *code,
             EngineError::PolicyRevoked { .. } => I::NetworkUnavailable,
@@ -674,7 +684,7 @@ impl ErrorExt for EngineError {
                     I::ArtifactUnavailable
                 }
             }
-            EngineError::Archived { .. } => {
+            EngineError::Archived { .. } | EngineError::OnlyExplicit { .. } => {
                 return StatusCode::Public(PublicCode::ExplicitResumeRequired.answer());
             }
             EngineError::ArchiveSettling { .. } => I::ArchiveSettling,
@@ -712,7 +722,7 @@ impl ErrorExt for EngineError {
             EngineError::NotCapturable { reason, .. } => Some(reason.clone()),
             EngineError::DiskVersions { what, .. } => Some(what.clone()),
             EngineError::HookAborted { reason, .. } => {
-                Some(format!("the guest's hook refused the capture: {reason}"))
+                Some(format!("the guest's hook aborted the operation: {reason}"))
             }
             EngineError::StartFailed { reason, output, .. } => Some(match output {
                 // The end of what it wrote says more than its beginning, which a bound would keep.

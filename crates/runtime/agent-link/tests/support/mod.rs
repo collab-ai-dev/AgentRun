@@ -31,14 +31,20 @@ use tokio::sync::mpsc;
 
 /// The file a download reads.
 pub const FILE: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+/// What every execution writes to its standard output first.
+const GREETING: &[u8] = b"hello world\n";
 /// The credit the agent grants an upload at a time.
 pub const UPLOAD_WINDOW: u64 = 8;
+/// The room for input that a process begins with, more than these tests send.
+const INPUT_CREDIT: u64 = 1 << 20;
 
 /// What the fake agent does.
 #[derive(Debug)]
 pub struct Agent {
     /// The wire it speaks.
     pub wire: Mutex<GuestWireVersion>,
+    /// Sends what is no frame in place of its first answer, this many times.
+    pub garbled: AtomicU32,
     /// Answers nothing at all once set (a frozen guest).
     pub silent: AtomicBool,
     /// Answers `HelloAck` but never `Ready`.
@@ -81,6 +87,7 @@ impl Default for Agent {
     fn default() -> Self {
         Agent {
             wire: Mutex::new(GuestWireVersion::CURRENT),
+            garbled: AtomicU32::new(0),
             silent: AtomicBool::new(false),
             no_ready: AtomicBool::new(false),
             wrong_seed: AtomicBool::new(false),
@@ -250,7 +257,7 @@ impl Agent {
                 self.control(state, frame, out)
             }
             host_envelope::Payload::ExecutionInput(input) => {
-                // An echo: input comes back as output at its offset; eof ends it.
+                // An echo: input comes back as output behind the greeting; eof ends it.
                 let id = input.execution_id;
                 if !input.data.is_empty() {
                     send_stream(
@@ -259,7 +266,7 @@ impl Agent {
                             execution_id: id,
                             stream: WireStream::Stdout as i32,
                             data: input.data.clone(),
-                            offset: input.offset,
+                            offset: GREETING.len() as u64 + input.offset,
                         }),
                     );
                 }
@@ -326,6 +333,7 @@ impl Agent {
                 }
                 true
             }
+            host_envelope::Payload::OutputCredit(_) => true,
             host_envelope::Payload::FileCredit(credit) => {
                 self.download(state, credit.transfer_id, Some(credit.up_to), out);
                 true
@@ -337,6 +345,14 @@ impl Agent {
         match frame {
             HostFrame::Hello(hello) => {
                 self.hellos.fetch_add(1, Ordering::SeqCst);
+                let garble = |left: u32| left.checked_sub(1);
+                if (self.garbled)
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, garble)
+                    .is_ok()
+                {
+                    let _ = out.send(vec![0, 0, 0, 3, 0xff, 0xff, 0xff]);
+                    return false;
+                }
                 let ours = *self.wire.lock();
                 let ack = |wire| {
                     GuestFrame::HelloAck(HelloAck {
@@ -437,11 +453,13 @@ impl Agent {
                     AgentRequest::Execute(_) => AgentResponse::ExecAccepted(ExecAccepted {
                         started: true,
                         execution_id: self.next_id.fetch_add(1, Ordering::SeqCst),
+                        input_credit: Some(INPUT_CREDIT),
                     }),
                     AgentRequest::CreateSession(create) => {
                         AgentResponse::SessionCreated(CreateSessionResponse {
                             kind: create.kind,
                             session_id: self.next_id.fetch_add(1, Ordering::SeqCst),
+                            input_credit: Some(INPUT_CREDIT),
                         })
                     }
                     AgentRequest::OpenTransfer(open) => match &open.direction {
@@ -518,7 +536,11 @@ impl Agent {
                 );
                 true
             }
-            HostFrame::ExecutionInput(_) => true,
+            HostFrame::EndTransfer(end) => {
+                state.uploads.remove(&end.transfer_id);
+                state.downloads.remove(&end.transfer_id);
+                true
+            }
         }
     }
 
@@ -536,8 +558,8 @@ impl Agent {
             AgentResponse::ExecAccepted(accepted) => {
                 let id = accepted.execution_id;
                 for (stream, offset, data) in [
-                    (WireStream::Stdout, 0u64, &b"hello "[..]),
-                    (WireStream::Stdout, 6, b"world\n"),
+                    (WireStream::Stdout, 0u64, &GREETING[..6]),
+                    (WireStream::Stdout, 6, &GREETING[6..]),
                     (WireStream::Stderr, 0, b"warn\n"),
                 ] {
                     send_stream(

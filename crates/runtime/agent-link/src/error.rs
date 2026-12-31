@@ -1,11 +1,16 @@
 //! The agent link's error.
 
 use std::any::Any;
+use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use agentrun_error::{ErrorExt, InternalCode, StatusCode, stack_trace_debug};
+use agentrun_guest_client::Error as SessionError;
 use agentrun_guest_wire::{AgentError, ForwardRefusal};
 use snafu::{Location, Snafu};
+
+use crate::link::Unready;
 
 /// Why a dial, a handshake, a request or a relay failed.
 #[stack_trace_debug]
@@ -67,37 +72,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("the agent sent {what} where the wire wants another frame"))]
-    Unexpected {
-        what: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the agent speaks another wire major"))]
-    WireMismatch {
-        source: agentrun_guest_wire::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the request needs a newer wire than the agent's"))]
-    WireTooOld {
-        source: agentrun_guest_wire::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the agent refused: {}: {}", refusal.code, refusal.message))]
-    Refused {
-        refusal: AgentError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the agent's Ready does not name the restore seed {machine_id}"))]
-    SeedNotTaken {
-        machine_id: String,
+    /// A session's own failure.
+    #[snafu(transparent)]
+    Session {
+        source: SessionError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -111,23 +89,33 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "the request's deadline passed; it may have taken effect: retry with the same key"
-    ))]
-    Deadline {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the session with the agent ended: {reason}"))]
+    #[snafu(display("the agent closed the connection: {reason}"))]
     Closed {
         reason: String,
         #[snafu(implicit)]
         location: Location,
     },
 
-    #[snafu(display("the agent did not answer in time, and last: {last}"))]
+    #[snafu(display(
+        "the agent did not answer in {:.1} s: {attempts} connections, {accepted} accepted; last: \
+         {last}",
+        waited.as_secs_f64()
+    ))]
     Inconclusive {
+        waited: Duration,
+        /// The connections tried.
+        attempts: u32,
+        /// Those that the guest took.
+        accepted: u32,
+        /// What the last one failed with.
+        last: String,
+        cause: Unready,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the agent broke the wire on two connections in a row; last: {last}"))]
+    BrokenWire {
         last: String,
         #[snafu(implicit)]
         location: Location,
@@ -141,13 +129,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("the agent's streamed answer passed {limit} bytes"))]
-    AnswerTooLarge {
-        limit: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("the agent refused the forward: {refusal}"))]
     ForwardRefused {
         refusal: ForwardRefusal,
@@ -157,18 +138,65 @@ pub enum Error {
 }
 
 impl Error {
+    /// What the agent refused with, where it did.
+    pub fn refusal(&self) -> Option<&AgentError> {
+        match self {
+            Error::Session { source, .. } => source.refusal(),
+            _ => None,
+        }
+    }
+
     /// Whether the guest answered and its answer disqualifies it, as opposed to a guest that has
     /// not answered yet, which a readiness wait keeps trying. A refusal that the guest marks
-    /// retryable says "not yet".
+    /// retryable says "not yet". So does one frame that breaks the wire: a connection that a
+    /// restore cut may end in the middle of one.
     pub fn disqualifies(&self) -> bool {
         match self {
-            Error::Refused { refusal, .. } => !refusal.retryable,
-            Error::Wire { .. }
-            | Error::Unexpected { .. }
-            | Error::WireMismatch { .. }
-            | Error::SeedNotTaken { .. }
-            | Error::NotAsSpecified { .. } => true,
+            Error::Session { source, .. } => match source {
+                SessionError::Refused { refusal, .. } => !refusal.retryable,
+                SessionError::WireMismatch { .. } | SessionError::SeedNotTaken { .. } => true,
+                _ => false,
+            },
+            Error::NotAsSpecified { .. } | Error::BrokenWire { .. } => true,
             _ => false,
+        }
+    }
+
+    /// Whether the guest sent something that the wire refuses.
+    pub(crate) fn breaks_the_wire(&self) -> bool {
+        matches!(
+            self,
+            Error::Session {
+                source: SessionError::Wire { .. } | SessionError::Unexpected { .. },
+                ..
+            }
+        )
+    }
+
+    /// Why a guest is not ready, by this failure of a connection to it.
+    pub fn unready(&self) -> Unready {
+        match self {
+            Error::ConnectSocket { error, .. } if error.kind() == ErrorKind::NotFound => {
+                Unready::NoSocket
+            }
+            Error::Inconclusive { cause, .. } => *cause,
+            Error::NotAsSpecified { .. } => Unready::Refused,
+            Error::BrokenWire { .. } | Error::Wire { .. } => Unready::Wire,
+            Error::TimedOut { .. } => Unready::Silent,
+            Error::Session { source, .. } => match source {
+                SessionError::TimedOut { .. } | SessionError::Deadline { .. } => Unready::Silent,
+                SessionError::Refused { .. } | SessionError::SeedNotTaken { .. } => {
+                    Unready::Refused
+                }
+                SessionError::Closed { .. } | SessionError::Io { .. } => Unready::Closed,
+                _ => Unready::Wire,
+            },
+            Error::Io { .. } | Error::Closed { .. } | Error::NotBound { .. } => Unready::Closed,
+            Error::ConnectSocket { .. }
+            | Error::ConnectVsock { .. }
+            | Error::VmmRefused { .. }
+            | Error::ForwardRefused { .. }
+            | Error::Unsupported { .. } => Unready::VmmRefused,
         }
     }
 }
@@ -176,16 +204,13 @@ impl Error {
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::WireMismatch { .. } => StatusCode::Internal(InternalCode::WireMismatch),
-            Error::WireTooOld { .. } | Error::Unsupported { .. } => {
-                StatusCode::Internal(InternalCode::Unsupported)
+            Error::Unsupported { .. } => StatusCode::Internal(InternalCode::Unsupported),
+            Error::Session { source, .. } => source.status_code(),
+            Error::Wire { .. } | Error::BrokenWire { .. } => {
+                StatusCode::Internal(InternalCode::VmmFailed)
             }
-            Error::Deadline { .. } => StatusCode::Internal(InternalCode::RequestDeadlineExceeded),
-            Error::Refused { refusal, .. } => StatusCode::Internal(refusal_code(refusal)),
-            Error::ForwardRefused { .. } | Error::NotAsSpecified { .. } => {
-                StatusCode::Internal(InternalCode::GuestNotReady)
-            }
-            Error::SeedNotTaken { .. }
+            Error::ForwardRefused { .. }
+            | Error::NotAsSpecified { .. }
             | Error::Inconclusive { .. }
             | Error::NotBound { .. }
             | Error::VmmRefused { .. }
@@ -194,26 +219,10 @@ impl ErrorExt for Error {
             | Error::TimedOut { .. }
             | Error::Closed { .. }
             | Error::Io { .. } => StatusCode::Internal(InternalCode::GuestNotReady),
-            Error::Wire { .. } | Error::Unexpected { .. } | Error::AnswerTooLarge { .. } => {
-                StatusCode::Internal(InternalCode::VmmFailed)
-            }
         }
     }
 
     fn as_any(&self) -> &dyn Any {
         self
-    }
-}
-
-/// The internal code of an agent's refusal.
-fn refusal_code(refusal: &AgentError) -> InternalCode {
-    use agentrun_guest_wire::AgentErrorCode as C;
-    match refusal.code {
-        C::InvalidRequest => InternalCode::InvalidRequest,
-        C::NotFound | C::PermissionDenied | C::Internal => InternalCode::VmmFailed,
-        C::Conflict => InternalCode::Conflict,
-        C::ResourceExhausted => InternalCode::CapacityUnavailable,
-        C::Unsupported => InternalCode::Unsupported,
-        C::Indeterminate => InternalCode::Ambiguous,
     }
 }

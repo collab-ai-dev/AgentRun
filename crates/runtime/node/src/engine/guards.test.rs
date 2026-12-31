@@ -53,3 +53,48 @@ fn a_restore_is_refused_while_a_child_waits_and_a_child_past_its_deadline_gives_
     drop(place);
     assert_eq!(gates.held(), 0);
 }
+
+#[tokio::test]
+async fn a_child_that_waits_on_no_thread_gets_the_place_that_is_freed_or_gives_its_ticket_up() {
+    let gates = gates(1);
+    let far = Instant::now() + Duration::from_secs(10);
+    let held = RestorePlace::enter(&gates, GateEntry::Restore).unwrap();
+    let waiter = {
+        let gates = Arc::clone(&gates);
+        tokio::spawn(async move { RestorePlace::child(&gates, far).await.is_ok() })
+    };
+    let gone = {
+        let gates = Arc::clone(&gates);
+        tokio::spawn(async move { RestorePlace::child(&gates, far).await.is_ok() })
+    };
+    while gates.waiting() < 2 {
+        tokio::task::yield_now().await;
+    }
+    // One whose caller goes away gives its ticket up, and takes no place later.
+    gone.abort();
+    assert!(gone.await.is_err());
+    assert_eq!(gates.waiting(), 1);
+    drop(held);
+    assert!(waiter.await.unwrap());
+    assert_eq!((gates.held(), gates.waiting()), (0, 0));
+
+    let held = RestorePlace::enter(&gates, GateEntry::Restore).unwrap();
+    let soon = Instant::now() + Duration::from_millis(30);
+    assert!(RestorePlace::child(&gates, soon).await.is_err());
+    assert_eq!((gates.held(), gates.waiting()), (1, 0));
+    drop(held);
+    assert_eq!(gates.held(), 0);
+}
+
+#[test]
+fn a_place_handed_to_a_child_that_went_away_goes_back() {
+    let gates = gates(1);
+    let held = RestorePlace::enter(&gates, GateEntry::Restore).unwrap();
+    let Err(ticket) = RestorePlace::ask(&gates) else {
+        panic!("the gate is full");
+    };
+    drop(held);
+    assert_eq!(gates.held(), 1, "the place is the child's");
+    drop(ticket);
+    assert_eq!((gates.held(), gates.waiting()), (0, 0));
+}

@@ -24,11 +24,12 @@ use agentrun_vmm_driver::{
 };
 use agentrun_vmm_ir::{RestoreFormatKey, VmDescription};
 
-use crate::engine::{Core, LiveVm, StartGuard, random_bytes};
+use crate::engine::{Core, LiveVm, Patience, StartGuard, random_bytes};
 use crate::error::{EngineError, GuestNotReadySnafu};
 use crate::guest_settings::{GuestSettings, RunStart};
 use crate::metrics::{PhaseLabel, Timeline, record_bound, record_ready, record_steps};
 use crate::service_guest::{BindFor, is_service};
+use crate::settings::HOOK_ANSWER_MARGIN;
 use crate::subsystems::{
     CancelFlag, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, RestoreHello,
 };
@@ -134,6 +135,11 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     timeline: &mut Timeline<'_>,
 ) -> Result<LiveVm<D::Vm>, RestoreFailure<D::Vm>> {
     let not_started = RestoreFailure::NotStarted;
+    let patience = Patience {
+        until: input.deadline,
+        cancel: input.cancel,
+    };
+    patience.check(input.sandbox).map_err(not_started)?;
     let saved = describe(core, input.checkpoint).ok_or_else(|| {
         not_started(EngineError::ArtifactUnavailable {
             what: format!("the checkpoint in {}", input.checkpoint.display()),
@@ -379,6 +385,8 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             .read_ahead(&mapped.image, &mapped.read_ahead_runs());
     }
     timeline.lap(PhaseLabel::MemoryServingStart);
+    // The last look before a VMM starts: what was served and lent for it goes back.
+    patience.check(input.sandbox).map_err(unwind)?;
     let steps = StartSteps::new();
     let started = core.driver.restore(
         input.operation,
@@ -421,9 +429,10 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     core.launched(input.sandbox, input.generation, &vm, guard.hand_over());
     // A run on a memory device or a served disk has chains to fill: its jobs go first.
     core.hydration.started_running(input.sandbox);
-    let live = LiveVm {
+    let mut live = LiveVm {
         backend_id: vm.backend_id(),
         generation: input.generation,
+        hooks: None,
         vm,
     };
     let reconnect = timeline.begin(PhaseLabel::CreateIoReconnect);
@@ -451,19 +460,13 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         let error = Core::<D>::subsystem("network", "hand the network over", error);
         return Err(end_after_failure(core, input.operation, live, error));
     }
-    let target = GuestTarget {
-        sandbox_id: input.sandbox,
-        tenancy: input.tenancy,
-        execution_id: input.execution,
-        generation: input.generation,
-        backend_id: live.backend_id,
-        vsock: agentrun_vmm_driver::jail::run_dir::RunDir::new(
-            &core.settings.system_dir,
-            live.backend_id,
-        )
-        .vsock_socket(),
-        gateway: core.network.gateway(),
-    };
+    let target = core.run_target(
+        input.sandbox,
+        input.tenancy,
+        input.execution,
+        live.backend_id,
+        input.generation,
+    );
     let class = input.class.unwrap_or(saved.spec().priority);
     let service = is_service(description.spec());
     let restore = RestoreHello {
@@ -481,18 +484,22 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     timeline.lap(PhaseLabel::CreateResume);
     let waiting = input.cancel.or_exit(core.driver.when_ended(&live.vm));
     let run = BindFor::Restore(&seed.machine_id);
+    let wait = core.answer_wait(description.spec(), input.deadline);
     let ready = core
-        .bind_service(description.spec(), &target, run, input.deadline, &waiting)
+        .bind_service(description.spec(), &target, run, wait.until, &waiting)
         .and_then(|bound| {
             record_bound(timeline, bound.as_ref());
             core.guest
-                .wait_ready_timed(&target, hello, &expected, input.deadline, &waiting)
+                .wait_ready_timed(&target, hello, &expected, wait.until, &waiting)
         });
     let waited = timeline.lap(PhaseLabel::Readiness);
     match ready {
-        Ok((_, parts)) => record_ready(timeline, waited, &parts),
+        Ok((_, parts)) => {
+            record_ready(timeline, waited, &parts);
+            live.hooks = parts.hooks;
+        }
         Err(error) => {
-            let error = wait_failure(input.sandbox, error, &waiting);
+            let error = core.answer_failure(input.sandbox, wait, error, &waiting);
             return Err(end_after_failure(core, input.operation, live, error));
         }
     }
@@ -500,21 +507,37 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     Ok(live)
 }
 
+/// How long an `after_restore` hook may run, `most` at most, in a start that ends at `deadline`:
+/// the guest has time to say afterwards how it ended. None where no time is left for it.
+pub(crate) fn hook_wait(most: Duration, deadline: Instant) -> Option<Duration> {
+    const LEAST: Duration = Duration::from_millis(100);
+    let left = deadline.saturating_duration_since(Instant::now());
+    let wait = left - HOOK_ANSWER_MARGIN.min(left / 2);
+    (wait >= LEAST).then(|| wait.min(most))
+}
+
 /// Runs the `after_restore` hook of the guest of `target` for at most `bound`, after the guest has
 /// its network and its mounts: the hook finds what the application uses. Answers the reason of an
-/// abort; a hook that did not pass otherwise, or gave no answer, stops no start.
+/// abort; a hook that did not pass otherwise, or gave no answer, stops no start. Once `cut` says
+/// that the start has no use for it any more, its answer is not waited for. It is asked wherever
+/// the guest holds one: a restored guest starts none of its checks and restarts before.
 pub(crate) fn run_after_restore<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
     operation: &OperationId,
     bound: Duration,
+    cut: &dyn Fn() -> bool,
 ) -> std::result::Result<(), String> {
     let sandbox = target.sandbox_id;
     let key = format!("{operation}:{}", HookPoint::AfterRestore.as_str());
-    match core
-        .guest
-        .run_hook(target, HookPoint::AfterRestore, &key, bound)
-    {
+    let (guest, asked) = (Arc::clone(&core.guest), target.clone());
+    let ran = crate::engine::haste::unless(&sandbox, cut, move || {
+        guest.run_hook(&asked, HookPoint::AfterRestore, &key, bound)
+    });
+    let Some(ran) = ran else {
+        return Err("its start was cancelled during its after_restore hook".to_owned());
+    };
+    match ran {
         Ok(HookOutcome::Aborted { reason, .. }) => {
             return Err(format!("its after_restore hook aborted: {reason}"));
         }
@@ -527,6 +550,16 @@ pub(crate) fn run_after_restore<D: Driver + 'static>(
         }
     }
     Ok(())
+}
+
+/// The error of a start of `sandbox` that its `after_restore` hook aborted, for `reason`.
+pub(crate) fn hook_aborted(sandbox: SandboxId, reason: String) -> EngineError {
+    EngineError::HookAborted {
+        sandbox,
+        reason,
+        disks_alone_at_expiry: false,
+        location: snafu::location!(),
+    }
 }
 
 /// The error of a guest that did not answer as asked.

@@ -17,6 +17,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(l.agent_probe_period_secs, 60);
     assert_eq!(l.sweep_interval_secs, 10);
     assert_eq!(l.orphan_age_guard_secs, 600);
+    assert_eq!(l.guest_answer_timeout_secs, 30);
     assert_eq!(l.expire_ttl.secs(), 86_400);
     assert_eq!(l.idle_pause_ttl.secs(), 1_800);
     assert!(keys(|c| l.check(c)).is_empty());
@@ -356,5 +357,17 @@ fn object_compression_spells_lz4_zstd_and_none() {
                 .is_err(),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn a_guest_s_first_answer_has_five_seconds_to_ten_minutes() {
+    for (secs, taken) in [(4, false), (5, true), (600, true), (601, false)] {
+        let l = LifecycleSettings {
+            guest_answer_timeout_secs: secs,
+            ..LifecycleSettings::default()
+        };
+        let refused = keys(|c| l.check(c));
+        assert_eq!(refused.is_empty(), taken, "{secs}: {refused:?}");
     }
 }

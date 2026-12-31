@@ -9,9 +9,7 @@ use agentrun_mounts::Declaration;
 use agentrun_node_store::NodeState;
 
 use super::*;
-use crate::testing::{
-    FakeNode, WriteBackStep, live_mounts, mounted, mutation, sandbox, scratch_disk,
-};
+use crate::testing::{FakeNode, GuestStep, live_mounts, mounted, mutation, sandbox, scratch_disk};
 use crate::{EngineError, PauseRequest};
 
 const BLOCK: u64 = 4096;
@@ -242,7 +240,7 @@ fn a_sandbox_that_changed_while_its_guest_wrote_back_is_not_cut() {
     let engine = node.engine().clone();
     // A pause in the middle of the write-back: the VM that answered is not the one to cut.
     let pausing = engine.clone();
-    node.guest.script.lock().during_write_back = Some(WriteBackStep(Arc::new(move || {
+    node.guest.script.lock().during_write_back = Some(GuestStep(Arc::new(move || {
         pausing.pause(id, pause()).unwrap();
     })));
     let error = engine.take_disk_version(id, take(mutation())).unwrap_err();
@@ -267,7 +265,7 @@ fn a_sandbox_that_changed_while_its_guest_wrote_back_is_not_cut() {
     let second = engine.clone();
     let refused = Arc::new(parking_lot::Mutex::new(None));
     let seen = Arc::clone(&refused);
-    node.guest.script.lock().during_write_back = Some(WriteBackStep(Arc::new(move || {
+    node.guest.script.lock().during_write_back = Some(GuestStep(Arc::new(move || {
         *seen.lock() = second.take_disk_version(id, take(mutation())).err();
     })));
     engine.take_disk_version(id, take(mutation())).unwrap();

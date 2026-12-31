@@ -444,7 +444,7 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(self.view(row));
         }
         let entry = live_row(core, sandbox)?;
-        crate::entry::check_accepts(&entry, crate::entry::Command::Pause)?;
+        crate::entry::check_accepts(core, &entry, crate::entry::Command::Pause)?;
         let run = crate::entry::pause::prepare_pause(
             core,
             &entry,

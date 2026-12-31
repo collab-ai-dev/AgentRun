@@ -9,7 +9,7 @@ use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::clock::after_secs;
-use crate::engine::{Access, Engine};
+use crate::engine::{Access, Cancels, Engine};
 use crate::entry::{SandboxView, end_run};
 use crate::error::{Result, StoreSnafu};
 
@@ -31,7 +31,7 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<CancelOutcome> {
         let core = &self.core;
         core.check_alive()?;
-        core.attempts.cancel(&sandbox);
+        core.attempts.cancel(&sandbox, Cancels::Create);
         let keep = core
             .settings
             .create_operation_lifetime

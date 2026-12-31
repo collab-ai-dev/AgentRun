@@ -38,15 +38,15 @@ use snafu::ResultExt;
 
 use crate::clock::after_secs;
 use crate::engine::{
-    Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest, Phase, StartGuard,
-    advance, applied, failed, next_generation,
+    AttemptGuard, Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest,
+    Phase, StartGuard, advance, applied, failed, next_generation,
 };
 use crate::entry::capture::{Captured, remove_checkpoint, sealed_on_disk, unmake_checkpoint};
 use crate::entry::pause::{
     PauseRun, commit_pause, end_recorded, record_pause, release_servers, run_pause,
 };
 use crate::entry::resume::{OwnRestore, restore_own};
-use crate::entry::snapshot::{SnapshotRun, run_snapshot, seal_snapshot};
+use crate::entry::snapshot::{SnapshotRun, run_snapshot, seal_snapshot, snapshot_running};
 use crate::entry::{end_run, ended_draft};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::progress::RECOVERY;
@@ -510,6 +510,7 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(adopted) => Ok(Some(LiveVm {
                 backend_id: adopted.backend_id(),
                 generation: ExecutionGeneration(generation),
+                hooks: None,
                 vm: adopted,
             })),
             Err(error @ DriverError::AdoptionRefused { .. }) => {
@@ -709,6 +710,12 @@ impl<D: Driver + 'static> Engine<D> {
                             PauseRun::of(&operation)?,
                         ));
                     }
+                    // Its guest was asked to prepare: it is asked again, which answers what the
+                    // hook came to or waits for one that still runs, and is captured then.
+                    (Some(OperationRequest::ForkSource { .. }), Some(operation)) => {
+                        let run = SnapshotRun::of(&operation)?;
+                        deferred.push(Deferred::Snapshot(Arc::clone(entry), run));
+                    }
                     (Some(OperationRequest::Resize { .. }), Some(operation)) => {
                         deferred.push(Deferred::Resize(Arc::clone(entry), operation));
                     }
@@ -831,6 +838,9 @@ impl<D: Driver + 'static> Engine<D> {
                         true,
                     )?;
                     seal_snapshot(&self.core, entry, &run, &captured)?;
+                    if run.hook_wait.is_some() {
+                        core.counterparts.owe(sandbox, run.operation.operation_id);
+                    }
                     // Its guest unmounted for the cut, and the process that would have had it
                     // mount again ended: only that one knew whether it had.
                     core.network_mends.owe_mounts(
@@ -1279,12 +1289,27 @@ impl<D: Driver + 'static> Engine<D> {
                     Err(error) => self.not_given_back(&entry, operation, error, report),
                 }
             }
+            Deferred::Snapshot(entry, run) if entry.state == NodeState::Running => {
+                let target = (core.live.filed(&sandbox))
+                    .and_then(|(backend, generation)| core.target(&entry, backend, generation));
+                match target {
+                    Some(target) => snapshot_running(core, &entry, &target, &run).map(|_| ()),
+                    None => Err(EngineError::recovering(format!(
+                        "sandbox {sandbox}: the node does not hold its VM"
+                    ))),
+                }
+            }
             Deferred::Snapshot(entry, run) => {
                 let operation = run.operation.operation_id;
-                match self.give_back_stopped(&entry, operation, &run.directory, &run.staging) {
-                    Ok(()) => run_snapshot(&self.core, &entry, &run).map(|_| ()),
-                    Err(error) => self.not_given_back(&entry, operation, error, report),
+                let captured =
+                    match self.give_back_stopped(&entry, operation, &run.directory, &run.staging) {
+                        Ok(()) => run_snapshot(core, &entry, &run).map(|_| ()),
+                        Err(error) => self.not_given_back(&entry, operation, error, report),
+                    };
+                if run.hook_wait.is_some() {
+                    core.counterparts.owe(sandbox, operation);
                 }
+                captured
             }
             Deferred::GoesBack(entry) => self.finish_going_back(&entry, report),
             Deferred::Resize(entry, operation) => self.rerun_resize(&entry, &operation),
@@ -1408,6 +1433,7 @@ impl<D: Driver + 'static> Engine<D> {
         row: &Arc<SandboxEntry>,
         operation: &OperationEntry,
         directory: &Path,
+        attempt: &AttemptGuard,
     ) -> Result<()> {
         let core = &self.core;
         let sandbox = row.sandbox_id;
@@ -1461,7 +1487,8 @@ impl<D: Driver + 'static> Engine<D> {
             operation: &restoring,
             directory: directory.to_path_buf(),
             execution: ExecutionId::of_local_resume(operation.operation_id),
-            deadline: Instant::now() + core.settings.max_create_budget,
+            restarts: crate::entry::resume::restarts(operation),
+            attempt,
         };
         restore_own(&self.core, &restore, guard).map(|_| ())
     }

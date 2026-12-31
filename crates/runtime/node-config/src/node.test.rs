@@ -36,7 +36,9 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         LaneSettings {
             starts: 0,
             reads: 16,
+            ends: 32,
             mutations: 64,
+            captures: 64,
             background: 8,
             versions: 64,
         }
@@ -123,6 +125,10 @@ fn every_node_bound_is_checked_at_its_edges() {
             n.runtime_threads = u32::from(!bad)
         }),
         ("node.lanes.reads", |n, bad| n.lanes.reads = u32::from(!bad)),
+        ("node.lanes.ends", |n, bad| n.lanes.ends = u32::from(!bad)),
+        ("node.lanes.captures", |n, bad| {
+            n.lanes.captures = u32::from(!bad)
+        }),
         ("node.lanes.mutations", |n, bad| {
             n.lanes.mutations = u32::from(!bad)
         }),

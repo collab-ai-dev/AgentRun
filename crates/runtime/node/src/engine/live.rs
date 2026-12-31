@@ -9,8 +9,10 @@
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use agentrun_guest_wire::operations::HookPoints;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_launch::{LaunchLease, MemoryReservation};
+use agentrun_node_store::SandboxRecord;
 use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex};
 
@@ -23,6 +25,26 @@ pub struct LiveVm<V> {
     pub backend_id: BackendId,
     /// The row's execution generation the VM was started at.
     pub generation: ExecutionGeneration,
+    /// The hooks its guest holds, as the guest said once it was restored; none where the row
+    /// knows them.
+    pub hooks: Option<HookPoints>,
+}
+
+impl<V> LiveVm<V> {
+    /// Writes into the record of its run which hooks its guest holds, where the guest said so.
+    pub(crate) fn note_hooks(&self, record: &mut SandboxRecord) {
+        if let Some(hooks) = self.hooks {
+            record.before_checkpoint = hooks.before_checkpoint == Some(true);
+            record.after_restore = hooks.after_restore == Some(true);
+            record.after_restore_owed &= record.after_restore;
+        }
+    }
+}
+
+/// Whether a guest that said `said` of its hooks holds an `after_restore` hook, where the row says
+/// `row` of it.
+pub(crate) fn holds_after_restore(said: Option<HookPoints>, row: bool) -> bool {
+    said.map_or(row, |hooks| hooks.after_restore == Some(true))
 }
 
 /// What a VMM holds until it exits.

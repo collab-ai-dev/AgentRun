@@ -171,7 +171,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// The last steps of a guest that runs again in the VM a move held: its network, its mounts
     /// and its admission, then the row without the mark and the checkpoint. A store that refuses
-    /// the row leaves the mark, which the row's next step or the node's next start takes away.
+    /// the row leaves the mark, which the row's next step or the node's next start takes away. At
+    /// the end its application, which prepared for the move, is told that it runs on.
     pub(crate) fn went_on(
         &self,
         running: &Arc<SandboxEntry>,
@@ -211,6 +212,9 @@ impl<D: Driver + 'static> Engine<D> {
             Err(error) => {
                 tracing::warn!(%sandbox, %error, "a guest that runs on keeps the mark of its rollback");
                 crate::envd::after_running(core, running, None);
+                if let Some(target) = &target {
+                    crate::entry::pause::goes_on(core, target, operation);
+                }
                 return;
             }
         };
@@ -225,6 +229,9 @@ impl<D: Driver + 'static> Engine<D> {
                 .write(WriterUse::StepRecords, |txn| txn.delete_artifact(&artifact))
         {
             tracing::debug!(%sandbox, %error, "a rolled-back checkpoint's record stays for the sweep");
+        }
+        if let Some(target) = &target {
+            crate::entry::pause::goes_on(core, target, operation);
         }
     }
 

@@ -7,7 +7,6 @@
 //! commit with a new execution decides the step.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use agentrun_error::Disposition;
 use agentrun_identity::{ExecutionId, SandboxId};
@@ -20,7 +19,7 @@ use crate::engine::{
     next_generation, replay,
 };
 use crate::entry::create::load_checkpoint;
-use crate::entry::resume::{OwnRestore, restore_own};
+use crate::entry::resume::{OwnRestore, enter_own, restore_own};
 use crate::entry::{Command, RollbackRequest, SandboxView, check_accepts, check_run, live_row};
 use crate::error::{EngineError, Result};
 use crate::restore::describe;
@@ -44,8 +43,10 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(self.view(live_row(core, sandbox)?));
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Rollback)?;
+        check_accepts(core, &entry, Command::Rollback)?;
         check_run(&entry, mutation.run)?;
+        // A kill ends the rollback from here on, before it waits for the lock.
+        let attempt = enter_own(core, &entry, false);
         let checkpoint = load_checkpoint(core, &request.artifact_id)?;
         if checkpoint.sandbox_id != sandbox || checkpoint.boot_shape != entry.record.boot_shape {
             return Err(EngineError::InvalidRequest {
@@ -144,7 +145,8 @@ impl<D: Driver + 'static> Engine<D> {
             operation: &restoring,
             directory,
             execution: ExecutionId::of_local_resume(mutation.operation_id),
-            deadline: Instant::now() + core.settings.max_create_budget,
+            restarts: false,
+            attempt: &attempt,
         };
         let running = restore_own(&self.core, &restore, guard)?;
         Ok(self.view(running))

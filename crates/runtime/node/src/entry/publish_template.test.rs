@@ -692,7 +692,13 @@ fn a_version_with_its_source_s_memory_is_of_the_images_that_its_guest_has_mounte
         hook_timeout_ms: None,
     };
     node.engine()
-        .snapshot_named(id, request, checkpoint)
+        .snapshot_source(
+            id,
+            request,
+            checkpoint,
+            ArtifactId::new_v7(false, crate::testing::tenant()),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
         .unwrap();
     let core = &node.engine().core;
     let captured = crate::entry::create::load_checkpoint(core, &checkpoint).unwrap();

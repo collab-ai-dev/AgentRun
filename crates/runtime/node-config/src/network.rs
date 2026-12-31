@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use agentrun_network_policy::{Cidr, Family, Nat64Prefix};
+use agentrun_vmm_ir::VSOCK_SESSIONS;
 use serde::Deserialize;
 
 use crate::values::{Check, Choice, Listen, Transport, socket_address};
@@ -475,7 +476,7 @@ pub struct IngressSettings {
     pub tls: Option<IngressTls>,
     /// Connections of the node.
     pub max_node_connections: u32,
-    /// Connections of one sandbox.
+    /// Connections of one sandbox: at most those that its VM's vsock device has beside the node's.
     pub max_sandbox_connections: u32,
     /// The handshake bound, which also bounds a wait for a route on its way to running.
     pub handshake_timeout_ms: u64,
@@ -504,7 +505,7 @@ impl Default for IngressSettings {
             transport: Transport::LoopbackCleartext,
             tls: None,
             max_node_connections: 65_536,
-            max_sandbox_connections: 1_024,
+            max_sandbox_connections: VSOCK_SESSIONS,
             handshake_timeout_ms: 5_000,
             response_header_timeout_ms: 30_000,
             stream_idle_timeout_secs: 610,
@@ -549,6 +550,11 @@ impl IngressSettings {
             "network.ingress.max_sandbox_connections",
             self.max_sandbox_connections,
             1,
+        );
+        check.rule(
+            self.max_sandbox_connections <= VSOCK_SESSIONS,
+            "network.ingress.max_sandbox_connections",
+            "at most 959: a VM's vsock device has 1023 connections, and 64 of them are the node's",
         );
         check.rule(
             self.max_sandbox_connections <= self.max_node_connections,

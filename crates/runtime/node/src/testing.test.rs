@@ -1950,21 +1950,29 @@ pub fn guest_base(os: agentrun_vmm_ir::GuestOs) -> crate::GuestBase {
     }
 }
 
-/// What the fake guest does with hooks, and what it was asked.
-/// A step of a test in the middle of a guest's write-back.
+/// A step of a test in the middle of something that a guest does.
 #[derive(Clone)]
-pub struct WriteBackStep(pub Arc<dyn Fn() + Send + Sync>);
+pub struct GuestStep(pub Arc<dyn Fn() + Send + Sync>);
 
-impl std::fmt::Debug for WriteBackStep {
+impl std::fmt::Debug for GuestStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WriteBackStep")
+        f.write_str("GuestStep")
     }
 }
 
+/// What the fake guest does with hooks, and what it was asked.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
-    /// How long each hook runs.
+    /// How long each hook runs, but one that tells a guest that it runs on.
     pub hook_lasts: Duration,
+    /// How long a hook runs that tells a guest that it runs on.
+    pub going_on_lasts: Duration,
+    /// The test's own step in the middle of each hook.
+    pub during_hook: Option<GuestStep>,
+    /// What each hook comes to that a capture or a start asks; it passes where a test says nothing.
+    pub hook_answer: Option<HookOutcome>,
+    /// The hooks that a restored guest says it holds; none where the link does not hear it.
+    pub says_hooks: Option<agentrun_guest_wire::operations::HookPoints>,
     /// Sandboxes whose `before_checkpoint` hook aborts.
     pub abort_before_checkpoint: Vec<SandboxId>,
     /// An abort of `before_checkpoint` asks for a pause of the disks alone at an expiry.
@@ -2014,7 +2022,7 @@ pub struct Script {
     pub write_back_answers: std::collections::VecDeque<&'static str>,
     /// What a guest's write-back runs before it answers: the test's own step in the middle of
     /// a take.
-    pub during_write_back: Option<WriteBackStep>,
+    pub during_write_back: Option<GuestStep>,
     /// Every live filesystem a guest mounted: the sandbox and the tag.
     pub filesystems: Vec<(SandboxId, String)>,
     /// Every live filesystem a guest unmounted strictly before a checkpoint, and every one it
@@ -2059,6 +2067,10 @@ pub struct Script {
     )>,
     /// Guests whose replaced application fails its readiness check.
     pub fail_readiness: Vec<SandboxId>,
+    /// How many of the next replacements of an application lose their answers.
+    pub lose_replacements: u32,
+    /// The outcome of each replacement, by its key.
+    pub replacements: BTreeMap<String, crate::subsystems::GuestApplication>,
     /// Every drain of diagnostics: the sandbox and the offer it confirmed.
     pub drains: Vec<(SandboxId, Option<u64>)>,
     /// Every application a boot launched: the sandbox and its argv.
@@ -2537,6 +2549,22 @@ impl GuestAgent for FakeGuest {
         }
     }
 
+    fn wait_ready_timed(
+        &self,
+        target: &GuestTarget,
+        hello: crate::subsystems::GuestHello<'_>,
+        expected: &agentrun_guest_wire::ReadyExpectation,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<(HelloAck, crate::subsystems::ReadyParts), GuestError> {
+        let ack = self.wait_ready(target, hello, expected, deadline, cancel)?;
+        let parts = crate::subsystems::ReadyParts {
+            hooks: self.script.lock().says_hooks,
+            ..Default::default()
+        };
+        Ok((ack, parts))
+    }
+
     fn probe(&self, target: &GuestTarget, _bound: Duration) -> Result<(), GuestError> {
         if self.host.answers(target.backend_id) {
             Ok(())
@@ -2554,8 +2582,15 @@ impl GuestAgent for FakeGuest {
         key: &str,
         bound: Duration,
     ) -> Result<HookOutcome, GuestError> {
-        let lasts = self.script.lock().hook_lasts;
+        let lasts = match point {
+            HookPoint::SourceResumed => self.script.lock().going_on_lasts,
+            _ => self.script.lock().hook_lasts,
+        };
         std::thread::sleep(lasts.min(bound));
+        let step = self.script.lock().during_hook.clone();
+        if let Some(step) = step {
+            (step.0)();
+        }
         let mut script = self.script.lock();
         self.host.journal.push(match point {
             HookPoint::BeforeCheckpoint => "guest: before_checkpoint",
@@ -2567,6 +2602,11 @@ impl GuestAgent for FakeGuest {
         script
             .hooks
             .push((target.sandbox_id, point, key.to_owned()));
+        if point != HookPoint::SourceResumed
+            && let Some(answer) = &script.hook_answer
+        {
+            return Ok(answer.clone());
+        }
         if point == HookPoint::BeforeCheckpoint
             && script.abort_before_checkpoint.contains(&target.sandbox_id)
         {
@@ -3039,6 +3079,9 @@ impl GuestAgent for FakeGuest {
                 reason: "the guest is silent".into(),
             });
         }
+        if *delivery != crate::subsystems::EnvironmentDelivery::read() {
+            self.host.journal.push("guest: environment");
+        }
         let epoch = fake_epoch(target);
         let mut script = self.script.lock();
         let booted = script.booted.contains(&(target.sandbox_id, epoch.clone()));
@@ -3223,6 +3266,9 @@ impl GuestAgent for FakeGuest {
                 reason: "the guest is silent".into(),
             });
         }
+        if let Some(outcome) = self.script.lock().replacements.get(key) {
+            return Ok(outcome.clone());
+        }
         let current = self.application(target, Duration::ZERO)?;
         let mut script = self.script.lock();
         if restart.expected_epoch != current.environment_epoch
@@ -3231,7 +3277,7 @@ impl GuestAgent for FakeGuest {
                 .expected_generation
                 .is_some_and(|generation| generation != current.generation)
         {
-            return Err(GuestError::Disqualified {
+            return Err(GuestError::Refused {
                 reason: "a restart of another version".into(),
             });
         }
@@ -3252,14 +3298,22 @@ impl GuestAgent for FakeGuest {
         script
             .restarts
             .push((target.sandbox_id, key.to_owned(), environment));
-        Ok(crate::subsystems::GuestApplication {
+        let outcome = crate::subsystems::GuestApplication {
             generation,
             phase: phase.to_owned(),
             environment_epoch: current.environment_epoch,
             environment_revision: current.environment_revision,
             failure: (phase == "failed").then(|| "the readiness check failed".to_owned()),
             last_output: None,
-        })
+        };
+        script.replacements.insert(key.to_owned(), outcome.clone());
+        if script.lose_replacements > 0 {
+            script.lose_replacements -= 1;
+            return Err(GuestError::Unanswered {
+                reason: "the script loses the answer".into(),
+            });
+        }
+        Ok(outcome)
     }
 
     fn set_hooks(
@@ -3287,6 +3341,7 @@ impl GuestAgent for FakeGuest {
         early_kill: bool,
         _bound: Duration,
     ) -> Result<(), GuestError> {
+        self.host.journal.push("guest: memory guard");
         self.script
             .lock()
             .guards
@@ -3696,6 +3751,14 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         self.journal.push("network: open");
         self.held.lock().remove(&sandbox);
         Ok(())
+    }
+
+    fn hold_sessions(&self, _sandbox: SandboxId) {
+        self.journal.push("network: hold sessions");
+    }
+
+    fn let_sessions(&self, _sandbox: SandboxId) {
+        self.journal.push("network: let sessions");
     }
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
@@ -5713,6 +5776,13 @@ impl FakeNode {
     /// The engine.
     pub fn engine(&self) -> &Engine<FakeDriver> {
         self.engine.as_ref().unwrap()
+    }
+
+    /// Waits until the guest of `sandbox` was told all that it is being told of its last capture.
+    pub fn heard(&self, sandbox: SandboxId) {
+        let until = Instant::now() + Duration::from_secs(60);
+        let counterparts = &self.engine().core.counterparts;
+        assert!(counterparts.wait(&sandbox, until, &|| false), "still told");
     }
 
     /// The control process dies where it stands.

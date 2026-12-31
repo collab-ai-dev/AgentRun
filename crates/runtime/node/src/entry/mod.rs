@@ -9,11 +9,12 @@ mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;
 mod carried_scratch;
+mod carried_start;
 pub mod claims;
 pub(crate) mod condemn;
 pub(crate) mod create;
 pub(crate) mod custody;
-mod death;
+pub(crate) mod death;
 mod decoded;
 #[cfg(test)]
 pub(crate) use decoded::decode_chain;
@@ -46,6 +47,7 @@ pub(crate) mod maintenance;
 pub(crate) mod memory_bases;
 pub(crate) mod memory_start;
 pub(crate) mod network_mend;
+pub(crate) mod own_pauses;
 pub(crate) mod owners;
 mod patch;
 pub(crate) mod pause;
@@ -173,6 +175,7 @@ pub use warm::{
 
 pub(crate) use kill::{EndRecord, end_run, end_run_as};
 pub(crate) use stopped_guests::StoppedGuests;
+pub(crate) use warm::RefillWaits;
 
 use crate::clock::after_secs;
 use crate::engine::{Core, Engine, next_generation};
@@ -403,6 +406,9 @@ pub struct StartOptions {
     /// The start is a fork child its coordinator placed here: it waits at the restore gate for
     /// a place, within its budget, where a restore would be refused.
     pub fork_child: bool,
+    /// The caller holds the start's place in the restore gate ([`Engine::hold_restore`]), which
+    /// it took before the start waited for its lane.
+    pub place_held: bool,
     /// The tenant's archive target as the start names it (an origin, or `none`): a pause of
     /// the sandbox carries it.
     pub archive_target: Option<String>,
@@ -731,7 +737,11 @@ pub(crate) fn live_row<D: Driver + 'static>(
 }
 
 /// Refuses a command the row's state does not accept.
-pub(crate) fn check_accepts(entry: &SandboxEntry, command: Command) -> Result<()> {
+pub(crate) fn check_accepts<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    command: Command,
+) -> Result<()> {
     if !accepts(entry.state, command) {
         return Err(EngineError::conflict(
             entry.sandbox_id,
@@ -746,7 +756,31 @@ pub(crate) fn check_accepts(entry: &SandboxEntry, command: Command) -> Result<()
     {
         return Err(EngineError::conflict(entry.sandbox_id, entry.state, what));
     }
+    // Neither does one that would find the guest between its old application and its new one.
+    if let Some(what) = waits_for_restart(command)
+        && crate::entry::environment::restarts_unknown(entry, core.now_ms())
+    {
+        return Err(EngineError::conflict(entry.sandbox_id, entry.state, what));
+    }
     Ok(())
+}
+
+/// What a command is refused as while nobody knows how a restart of the application ended; none
+/// for a command that does not wait for that.
+const fn waits_for_restart(command: Command) -> Option<&'static str> {
+    match command {
+        Command::Pause => Some("pause while an application restart has no outcome"),
+        Command::Snapshot => Some("snapshot while an application restart has no outcome"),
+        Command::Resize => Some("resize while an application restart has no outcome"),
+        Command::Rollback
+        | Command::Kill
+        | Command::Resume
+        | Command::Touch
+        | Command::Patch
+        | Command::CancelCreate
+        | Command::DeleteRow
+        | Command::Get => None,
+    }
 }
 
 /// What a command that waits for a whole environment delivery is refused as; none for a

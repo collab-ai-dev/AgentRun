@@ -669,7 +669,7 @@ fn a_restore_that_ends_as_soon_as_a_discard_cancels_it_was_discarded() {
         });
         wait_until("the VM starts", || !node.host.live().is_empty());
         let run = engine.get(id).unwrap().execution_id().unwrap();
-        assert!(engine.core.attempts.cancel(&id));
+        assert!(engine.core.attempts.cancel(&id, crate::Cancels::All));
         assert!(restore.join().unwrap().is_err());
         run
     });

@@ -10,7 +10,9 @@ use crate::settings::LaneBounds;
 async fn a_lane_runs_at_most_its_bound_at_once() {
     let lanes = Arc::new(Lanes::new(LaneBounds {
         reads: 1,
+        ends: 1,
         mutations: 2,
+        captures: 4,
         starts: 3,
         background: 1,
         versions: 1,
@@ -58,7 +60,9 @@ async fn a_closed_lane_refuses_and_a_panic_is_answered() {
 async fn a_closed_lane_counts_its_calls_in_flight_until_they_return() {
     let lanes = Arc::new(Lanes::new(LaneBounds {
         reads: 2,
+        ends: 1,
         mutations: 1,
+        captures: 4,
         starts: 1,
         background: 1,
         versions: 1,
@@ -96,7 +100,9 @@ async fn a_closed_lane_counts_its_calls_in_flight_until_they_return() {
 async fn a_take_of_a_version_holds_no_place_of_a_kill() {
     let lanes = Arc::new(Lanes::new(LaneBounds {
         reads: 1,
+        ends: 1,
         mutations: 1,
+        captures: 4,
         starts: 1,
         background: 1,
         versions: 1,
@@ -127,7 +133,9 @@ async fn a_take_of_a_version_holds_no_place_of_a_kill() {
 async fn a_caller_that_goes_and_a_call_that_panics_leave_no_gauge_up() {
     let lanes = Arc::new(Lanes::new(LaneBounds {
         reads: 1,
+        ends: 1,
         mutations: 1,
+        captures: 4,
         starts: 1,
         background: 1,
         versions: 1,
@@ -181,7 +189,9 @@ async fn a_caller_that_goes_and_a_call_that_panics_leave_no_gauge_up() {
 async fn one_tenant_has_half_of_the_takes_and_leaves_the_rest_to_others() {
     let lanes = Arc::new(Lanes::new(LaneBounds {
         reads: 1,
+        ends: 1,
         mutations: 1,
+        captures: 4,
         starts: 1,
         background: 1,
         versions: 4,
@@ -234,5 +244,60 @@ async fn one_tenant_has_half_of_the_takes_and_leaves_the_rest_to_others() {
     assert_eq!(lanes.takes.tenants(), 0, "no entry is left of anybody");
     lanes.close();
     let closed = lanes.run_take(one, || ()).await;
+    assert!(matches!(closed, Err(LaneError::Closed { .. })));
+}
+
+/// A capture waits for its guest's hook: one tenant's slow hooks leave three quarters of the lane
+/// to the others, and what ends a run has a lane of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_tenant_has_a_quarter_of_the_captures_and_holds_up_no_kill() {
+    let lanes = Arc::new(Lanes::new(LaneBounds {
+        ends: 1,
+        captures: 8,
+        ..LaneBounds::default()
+    }));
+    let tenant = |text: &str| TenantId::parse(text).unwrap();
+    let (one, other) = (tenant("t0a1b2c3"), tenant("t9z8y7x6"));
+    let (entered, running) = std::sync::mpsc::channel();
+    let mut releases = Vec::new();
+    let mut captures = Vec::new();
+    for _ in 0..2 {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        releases.push(release);
+        let (lanes, entered) = (Arc::clone(&lanes), entered.clone());
+        captures.push(tokio::spawn(async move {
+            let hook = move || {
+                entered.send(()).unwrap();
+                held.recv().unwrap();
+            };
+            lanes.run_capture(one, hook).await
+        }));
+    }
+    tokio::task::spawn_blocking(move || {
+        running.recv().unwrap();
+        running.recv().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let third = lanes.run_capture(one, || ());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), third)
+            .await
+            .is_err(),
+        "a third capture of the tenant ran beside two"
+    );
+    lanes.run_capture(other, || ()).await.unwrap();
+    lanes.run(LaneKind::Ends, || ()).await.unwrap();
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    for capture in captures {
+        capture.await.unwrap().unwrap();
+    }
+    lanes.run_capture(one, || ()).await.unwrap();
+    assert_eq!(lanes.prepares.tenants(), 0, "no entry is left of anybody");
+    lanes.close();
+    let closed = lanes.run_capture(one, || ()).await;
     assert!(matches!(closed, Err(LaneError::Closed { .. })));
 }

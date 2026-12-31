@@ -1,14 +1,18 @@
 //! The guest seam over the agent link: each call dials the guest's agent through the VMM's
-//! hybrid vsock socket, runs the handshake, and asks its one request. The engine's calls are
-//! synchronous and run on blocking threads of the process's runtime; this adapter waits for the
-//! link's futures on that runtime, so it must never be called from an async task.
+//! hybrid vsock socket, runs the handshake, and asks its one request. The steps of a start share
+//! one connection, one step at a time: it begins with the wait for the guest and ends with the
+//! start. The engine's calls are synchronous and run on blocking threads of the process's runtime;
+//! this adapter waits for the link's futures on that runtime, so it must never be called from an
+//! async task.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_agent_link::{
-    AgentLink, Connected, Error as LinkError, LinkConfig, ServiceBinding, ServiceBound, VsockTarget,
+    AgentLink, Connected, Error as LinkError, GuestSession, LinkConfig, Pace, ProcessEvent,
+    ProcessStream, ServiceBinding, ServiceBound, SessionError, VsockTarget,
 };
 use agentrun_guest_wire::handshake::SERVICE_RETRY_GAP;
 use agentrun_guest_wire::operations::{
@@ -18,15 +22,20 @@ use agentrun_guest_wire::operations::{
     RunHookRequest, SetEnvironmentRequest, SetMemoryGuardRequest, SetOnlineMemoryRequest,
     SetOnlineVcpusRequest, ThawGuestRequest,
 };
-use agentrun_guest_wire::{Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep};
+use agentrun_guest_wire::{
+    AgentErrorCode, Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep,
+};
+use agentrun_identity::{ExecutionGeneration, SandboxId};
+use parking_lot::Mutex;
 use tokio::runtime::Handle;
 
 use crate::metrics::{HookEnd, HookRun, METRICS, PHASES, PhaseLabel};
+use crate::settings::HOOK_ANSWER_MARGIN;
 use crate::subsystems::guest::STDERR_KEPT;
 use crate::subsystems::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
     EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
-    GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, HttpAnswer,
+    GuestError, GuestHello, GuestTarget, HeldLine, HookOutcome, HookPoint, HttpAnswer,
 };
 
 /// How long a command ended past its bound has to report its end.
@@ -37,6 +46,9 @@ const STEP_BUDGET_MAX_MS: u32 = 60_000;
 
 /// The exchange of a workload's hold, beside the budget the guest has for the hold itself.
 const HOLD_EXCHANGE: Duration = Duration::from_secs(5);
+
+/// The longest wait that a request for a hook may name.
+const HOOK_WAIT_MAX: Duration = Duration::from_secs(600);
 
 /// The shed of a guest's memory before a capture: `steps`, each within `budget`; the wire bounds a
 /// step to 1 ms to 60 s.
@@ -55,11 +67,15 @@ fn reclaim_request(
     }
 }
 
+/// The connections of the starts under way, by run: none while a step has it.
+type Lines = Mutex<HashMap<(SandboxId, ExecutionGeneration), Option<GuestSession>>>;
+
 /// The guest seam over the agent link.
 #[derive(Clone)]
 pub struct LinkedGuest {
     runtime: Handle,
     config: LinkConfig,
+    lines: Arc<Lines>,
 }
 
 impl fmt::Debug for LinkedGuest {
@@ -73,16 +89,56 @@ impl fmt::Debug for LinkedGuest {
 impl LinkedGuest {
     /// The seam over links of `config`, waiting on `runtime`.
     pub fn new(runtime: Handle, config: LinkConfig) -> Self {
-        LinkedGuest { runtime, config }
+        LinkedGuest {
+            runtime,
+            config,
+            lines: Arc::default(),
+        }
+    }
+
+    /// A session with the guest: the one that its start holds, where no other step has it, or a new
+    /// one within `bound`.
+    fn session(&self, target: &GuestTarget, bound: Duration) -> Result<GuestSession, GuestError> {
+        let run = (target.sandbox_id, target.generation);
+        let held = self.lines.lock().get_mut(&run).and_then(Option::take);
+        match held.filter(|session| session.closed_reason().is_none()) {
+            Some(session) => Ok(session),
+            None => Ok(self.connect(target, bound)?.session),
+        }
+    }
+
+    /// Gives a session back that answered: the start's next step has it, and without a start it
+    /// ends.
+    fn give_back(&self, target: &GuestTarget, session: GuestSession) {
+        let run = (target.sandbox_id, target.generation);
+        let mut lines = self.lines.lock();
+        let spare = match lines.get_mut(&run) {
+            Some(line) => line.replace(session),
+            None => Some(session),
+        };
+        drop(lines);
+        drop(spare);
     }
 
     fn link(&self, target: &GuestTarget) -> AgentLink {
         self.link_of(target, self.config)
     }
 
+    /// The link of a probe of a guest that runs.
+    fn probing(&self, target: &GuestTarget) -> AgentLink {
+        let pace = Pace::Probe;
+        self.link_of(
+            target,
+            LinkConfig {
+                pace,
+                ..self.config
+            },
+        )
+    }
+
     fn link_of(&self, target: &GuestTarget, config: LinkConfig) -> AgentLink {
         let socket = target.vsock.clone();
-        AgentLink::new(VsockTarget::Hybrid { socket }, config)
+        AgentLink::new(VsockTarget::Hybrid { socket }, target.agent_port, config)
     }
 
     /// Dials and handshakes once, within `bound`.
@@ -180,44 +236,120 @@ impl LinkedGuest {
         request: AgentRequest,
         bound: Duration,
     ) -> Result<AgentResponse, GuestError> {
-        let started = Instant::now();
-        let connected = self.connect(target, bound)?;
-        let key =
-            IdempotencyKey::try_from(key.to_owned()).map_err(|reason| GuestError::Unanswered {
-                reason: format!("the request's key is refused: {reason}"),
-            })?;
-        let left = bound.saturating_sub(started.elapsed());
-        let deadline = tokio::time::Instant::now() + left;
-        let session = connected.session;
+        self.asked(target, key, request, bound)?.map_err(classify)
+    }
+
+    /// [`SessionLink::ask`] whose caller tells a refusal from an answer that did not come.
+    fn asked(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        request: AgentRequest,
+        bound: Duration,
+    ) -> Result<Result<AgentResponse, SessionError>, GuestError> {
+        let deadline = tokio::time::Instant::now() + bound;
+        let key = key_of(key.to_owned())?;
+        let session = self.session(target, bound)?;
         let answer = self
             .runtime
-            .block_on(async { session.request(key, request, deadline).await });
-        session.close();
-        answer.map(|answer| answer.response).map_err(classify)
+            .block_on(session.request(key, request, deadline));
+        if matches!(answer, Ok(_) | Err(SessionError::Refused { .. })) {
+            self.give_back(target, session);
+        }
+        Ok(answer.map(|answer| answer.response))
+    }
+
+    /// Runs one command of the guest to its end, within `bound`.
+    fn run_to_end(
+        &self,
+        target: &GuestTarget,
+        key: IdempotencyKey,
+        exec: agentrun_guest_wire::operations::ExecRequest,
+        bound: Duration,
+    ) -> Result<CommandEnd, GuestError> {
+        let deadline = tokio::time::Instant::now() + bound;
+        let session = self.session(target, bound)?;
+        let end = self
+            .runtime
+            .block_on(command_end(&session, key, exec, deadline));
+        if matches!(
+            end,
+            CommandEnd::Exited { .. } | CommandEnd::Refused { .. } | CommandEnd::TimedOut
+        ) {
+            self.give_back(target, session);
+        }
+        Ok(end)
+    }
+}
+
+/// Starts a command on `session` and waits for its end until `deadline`; one that runs past it is
+/// ended.
+async fn command_end(
+    session: &GuestSession,
+    key: IdempotencyKey,
+    exec: agentrun_guest_wire::operations::ExecRequest,
+    deadline: tokio::time::Instant,
+) -> CommandEnd {
+    let unseen = |reason: String| CommandEnd::Unseen { reason };
+    let mut stream = match session.execute(key, exec, deadline).await {
+        Ok((_, Some(stream))) => stream,
+        Ok((_, None)) => return unseen("a command of its name runs already".to_owned()),
+        // An answer that refuses the command: it never ran.
+        Err(error @ (SessionError::Refused { .. } | SessionError::WireTooOld { .. })) => {
+            return CommandEnd::Refused {
+                reason: error.to_string(),
+            };
+        }
+        Err(error) => return unseen(error.to_string()),
+    };
+    let mut stderr = Tail::default();
+    let ended = ended_with(&mut stream, &mut stderr);
+    match tokio::time::timeout_at(deadline, ended).await {
+        Ok(Some(result)) => match result.setup_error {
+            Some(reason) => CommandEnd::Refused { reason },
+            None => CommandEnd::Exited {
+                exit_code: result.exit_code,
+                stderr: stderr.text(),
+            },
+        },
+        Ok(None) => unseen("the command's stream closed before its end".to_owned()),
+        Err(_) => {
+            // Past its bound: the node ends it, and waits a short while for its end.
+            stream.kill(None);
+            let ended = ended_with(&mut stream, &mut stderr);
+            match tokio::time::timeout(COMMAND_END_WAIT, ended).await {
+                Ok(Some(_)) => CommandEnd::TimedOut,
+                _ => unseen("the command ran past its bound and its end was not seen".to_owned()),
+            }
+        }
     }
 }
 
 /// A link's error as the engine judges it: a request the agent's wire cannot carry, an answer
 /// that disqualifies the guest, or a guest that has not answered.
-fn classify(error: LinkError) -> GuestError {
-    match error {
-        LinkError::WireTooOld { source, .. } => GuestError::Unsupported {
+fn classify(error: impl Into<LinkError>) -> GuestError {
+    let error = error.into();
+    if let LinkError::Session {
+        source: SessionError::WireTooOld { source, .. },
+        ..
+    } = &error
+    {
+        return GuestError::Unsupported {
             reason: source.to_string(),
-        },
-        // The agent answered that it cannot: a guest as sound as before the ask.
-        LinkError::Refused { refusal, .. }
-            if refusal.code == agentrun_guest_wire::AgentErrorCode::Unsupported =>
-        {
-            GuestError::Unsupported {
-                reason: refusal.message,
-            }
-        }
-        error if error.disqualifies() => GuestError::Disqualified {
-            reason: error.to_string(),
-        },
-        error => GuestError::Unanswered {
-            reason: error.to_string(),
-        },
+        };
+    }
+    // The agent answered that it cannot: a guest as sound as before the ask.
+    if let Some(refusal) = error.refusal()
+        && refusal.code == AgentErrorCode::Unsupported
+    {
+        return GuestError::Unsupported {
+            reason: refusal.message.clone(),
+        };
+    }
+    let reason = error.to_string();
+    match error.disqualifies() {
+        true => GuestError::Disqualified { reason },
+        false => GuestError::Unanswered { reason },
     }
 }
 
@@ -339,7 +471,8 @@ impl LinkedGuest {
             HookPoint::AfterRestore => (WirePoint::AfterRestore, HookReason::Restored),
             HookPoint::SourceResumed => (WirePoint::AfterRestore, HookReason::SourceResumed),
         };
-        let wait_ms = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX);
+        let wait = bound.clamp(Duration::from_millis(1), HOOK_WAIT_MAX);
+        let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
         let response = match self.ask(
             target,
             key,
@@ -348,7 +481,8 @@ impl LinkedGuest {
                 reason,
                 wait_ms,
             }),
-            bound,
+            // A hook that used all of its time is ended first, and answered then.
+            wait.saturating_add(HOOK_ANSWER_MARGIN),
         ) {
             Ok(response) => response,
             Err(GuestError::Unanswered { .. }) => return Ok(HookOutcome::Unanswered),
@@ -372,6 +506,16 @@ impl LinkedGuest {
 }
 
 impl GuestAgent for LinkedGuest {
+    fn hold_line(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> HeldLine {
+        let run = (sandbox, generation);
+        self.lines.lock().insert(run, None);
+        let lines = Arc::clone(&self.lines);
+        HeldLine::new(move || {
+            let held = lines.lock().remove(&run);
+            drop(held);
+        })
+    }
+
     fn mount_live(
         &self,
         target: &GuestTarget,
@@ -741,10 +885,15 @@ impl GuestAgent for LinkedGuest {
             Some(Ok(connected)) => {
                 let ack = connected.session.hello_ack().clone();
                 let parts = ready_parts(&connected);
-                connected.session.close();
+                self.give_back(target, connected.session);
                 Ok((ack, parts))
             }
-            Some(Err(error)) => Err(classify(error)),
+            Some(Err(error)) => {
+                let cause = error.unready();
+                METRICS.guest_ready_failures_total.with(cause.into()).inc();
+                tracing::warn!(sandbox = %target.sandbox_id, generation = target.generation.0, cause = cause.as_str(), %error, "a guest was not ready");
+                Err(classify(error))
+            }
         }
     }
 
@@ -759,7 +908,9 @@ impl GuestAgent for LinkedGuest {
         let link = self.link_of(
             target,
             LinkConfig {
-                longest_gap: SERVICE_RETRY_GAP,
+                pace: Pace::Start {
+                    longest_gap: SERVICE_RETRY_GAP,
+                },
                 ..self.config
             },
         );
@@ -775,7 +926,12 @@ impl GuestAgent for LinkedGuest {
     }
 
     fn probe(&self, target: &GuestTarget, bound: Duration) -> Result<(), GuestError> {
-        let connected = self.connect(target, bound)?;
+        let link = self.probing(target);
+        let deadline = tokio::time::Instant::now() + bound;
+        let asked = self
+            .runtime
+            .block_on(link.wait_ready(&Hello::fresh(), deadline));
+        let connected = asked.map_err(classify)?;
         connected.session.close();
         Ok(())
     }
@@ -786,11 +942,15 @@ impl GuestAgent for LinkedGuest {
         bound: Duration,
         done: Box<dyn FnOnce(bool) + Send>,
     ) {
-        let link = self.link(&target);
-        let deadline = tokio::time::Instant::now() + bound;
+        let link = self.probing(&target);
+        let began = tokio::time::Instant::now();
+        let deadline = began + bound;
         self.runtime.spawn(async move {
             let answered = match link.wait_ready(&Hello::fresh(), deadline).await {
                 Ok(connected) => {
+                    METRICS
+                        .agent_check_seconds
+                        .observe_duration(began.elapsed());
                     connected.session.close();
                     true
                 }
@@ -807,7 +967,12 @@ impl GuestAgent for LinkedGuest {
         key: &str,
         bound: Duration,
     ) -> Result<HookOutcome, GuestError> {
+        let began = Instant::now();
         let ran = self.ask_hook(target, point, key, bound);
+        METRICS
+            .hook_seconds
+            .with(point.into())
+            .observe_duration(began.elapsed());
         let labels = HookRun {
             point: point.into(),
             outcome: HookEnd::of(&ran),
@@ -890,65 +1055,7 @@ impl GuestAgent for LinkedGuest {
         exec: agentrun_guest_wire::operations::ExecRequest,
         bound: Duration,
     ) -> Result<CommandEnd, GuestError> {
-        let key =
-            IdempotencyKey::try_from(key.to_owned()).map_err(|reason| GuestError::Unanswered {
-                reason: format!("the command's key is refused: {reason}"),
-            })?;
-        let started = Instant::now();
-        let connected = self.connect(target, bound)?;
-        let session = connected.session;
-        let deadline = tokio::time::Instant::now() + bound.saturating_sub(started.elapsed());
-        let end = self.runtime.block_on(async {
-            let mut stderr = Tail::default();
-            let (accepted, mut stream) = match session.execute(key, exec, deadline).await {
-                Ok(opened) => opened,
-                // An answer that refuses the command: it never ran.
-                Err(
-                    error @ (LinkError::Refused { .. }
-                    | LinkError::Unsupported { .. }
-                    | LinkError::WireTooOld { .. }),
-                ) => {
-                    return CommandEnd::Refused {
-                        reason: error.to_string(),
-                    };
-                }
-                Err(error) => {
-                    return CommandEnd::Unseen {
-                        reason: error.to_string(),
-                    };
-                }
-            };
-            let ended = ended_with(&mut stream, &mut stderr);
-            match tokio::time::timeout_at(deadline, ended).await {
-                Ok(Some(result)) => match result.setup_error {
-                    Some(reason) => CommandEnd::Refused { reason },
-                    None => CommandEnd::Exited {
-                        exit_code: result.exit_code,
-                        stderr: stderr.text(),
-                    },
-                },
-                Ok(None) => CommandEnd::Unseen {
-                    reason: "the command's stream closed before its end".to_owned(),
-                },
-                Err(_) => {
-                    // Past its bound: the node ends it, and waits a short while for its end.
-                    if let Err(error) = session.kill_execution(accepted.execution_id, None).await {
-                        return CommandEnd::Unseen {
-                            reason: format!("the command ran past its bound: {error}"),
-                        };
-                    }
-                    match tokio::time::timeout(COMMAND_END_WAIT, exit_of(&mut stream)).await {
-                        Ok(Some(_)) => CommandEnd::TimedOut,
-                        _ => CommandEnd::Unseen {
-                            reason: "the command ran past its bound and its end was not seen"
-                                .to_owned(),
-                        },
-                    }
-                }
-            }
-        });
-        session.close();
-        Ok(end)
+        self.run_to_end(target, key_of(key.to_owned())?, exec, bound)
     }
 
     fn freeze_filesystems(
@@ -1103,9 +1210,21 @@ impl GuestAgent for LinkedGuest {
             expected_generation: restart.expected_generation,
             wait_ms: millis_u32(bound),
         });
-        match self.ask(target, key, request, bound)? {
-            AgentResponse::Application(status) => Ok(application_of(status)),
-            other => Err(unexpected(&other)),
+        match self.asked(target, key, request, bound)? {
+            Ok(AgentResponse::Application(status)) => Ok(application_of(status)),
+            Ok(other) => Err(unexpected(&other)),
+            Err(error) => {
+                // An agent that does not know says so with a code of its own.
+                let refused = matches!(
+                    &error,
+                    SessionError::Refused { refusal, .. }
+                        if refusal.code != AgentErrorCode::Indeterminate
+                );
+                Err(match classify(error) {
+                    GuestError::Unanswered { reason } if refused => GuestError::Refused { reason },
+                    other => other,
+                })
+            }
         }
     }
 
@@ -1263,15 +1382,6 @@ impl GuestAgent for LinkedGuest {
                     target.generation.0,
                     PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
-                let key =
-                    IdempotencyKey::try_from(key).map_err(|reason| GuestError::Unanswered {
-                        reason: format!("the probe's key is refused: {reason}"),
-                    })?;
-                let started = Instant::now();
-                let connected = self.connect(target, bound)?;
-                let session = connected.session;
-                let left = bound.saturating_sub(started.elapsed());
-                let deadline = tokio::time::Instant::now() + left;
                 let exec = agentrun_guest_wire::operations::ExecRequest {
                     argv: exec.argv.clone(),
                     cwd: application.command.cwd.clone(),
@@ -1281,24 +1391,10 @@ impl GuestAgent for LinkedGuest {
                     name: None,
                     supervision: None,
                     oom_score_adj: None,
+                    output_window: None,
                 };
-                let passed = self.runtime.block_on(async {
-                    let Ok((_, mut stream)) = session.execute(key, exec, deadline).await else {
-                        return false;
-                    };
-                    let ended = tokio::time::timeout_at(deadline, async {
-                        while let Some(event) = stream.next().await {
-                            if let agentrun_agent_link::ProcessEvent::Exit(result) = event {
-                                return result.exit_code == 0;
-                            }
-                        }
-                        false
-                    })
-                    .await;
-                    ended.unwrap_or(false)
-                });
-                session.close();
-                Ok(passed)
+                let end = self.run_to_end(target, key_of(key)?, exec, bound)?;
+                Ok(matches!(end, CommandEnd::Exited { exit_code: 0, .. }))
             }
         }
     }
@@ -1342,7 +1438,7 @@ impl GuestAgent for LinkedGuest {
         bound: Duration,
     ) -> Result<Box<dyn EnvdSession>, GuestError> {
         Ok(Box::new(LinkedEnvd {
-            session: self.connect(target, bound)?.session,
+            session: self.session(target, bound)?,
             guest: self.clone(),
             target: target.clone(),
             stream: None,
@@ -1445,9 +1541,9 @@ fn init_request(port: u16, body: &str) -> String {
 struct LinkedEnvd {
     guest: LinkedGuest,
     target: GuestTarget,
-    session: agentrun_agent_link::GuestSession,
+    session: GuestSession,
     /// The daemon's events, from the launch or the attach that found it running.
-    stream: Option<agentrun_agent_link::ProcessStream>,
+    stream: Option<ProcessStream>,
     /// The end of what the daemon said on its standard error.
     said: String,
 }
@@ -1460,22 +1556,11 @@ enum StreamEnd {
 
 /// Follows a daemon's stream to its end, keeping the end of what it says in `said`. Dropped
 /// before that, it has lost no event.
-async fn follow(
-    stream: &mut agentrun_agent_link::ProcessStream,
-    session: &agentrun_agent_link::GuestSession,
-    said: &mut String,
-) -> StreamEnd {
+async fn follow(stream: &mut ProcessStream, said: &mut String) -> StreamEnd {
     loop {
-        let event = tokio::select! {
-            biased;
-            event = stream.next() => event,
-            _ = session.closed() => return StreamEnd::Lost,
-        };
-        match event {
-            Some(agentrun_agent_link::ProcessEvent::Exit(result)) => {
-                return StreamEnd::Exited(result);
-            }
-            Some(agentrun_agent_link::ProcessEvent::Output { data, .. }) => {
+        match stream.next().await {
+            Some(ProcessEvent::Exit(result)) => return StreamEnd::Exited(result),
+            Some(ProcessEvent::Output { data, .. }) => {
                 said.push_str(&String::from_utf8_lossy(&data));
                 let from = said.len().saturating_sub(EXCERPT_MAX);
                 if let Some(from) = (from..said.len()).find(|at| said.is_char_boundary(*at)) {
@@ -1498,7 +1583,68 @@ impl LinkedEnvd {
             agentrun_identity::OperationId::new_create()
         ))
     }
+
+    /// Follows the daemon to its end for as long as its sandbox runs, on a connection that hears
+    /// of nothing else: what the daemon prints stays in its guest, which keeps the end of it.
+    async fn outlive(&mut self) -> StreamEnd {
+        let Some(mut stream) = self.stream.take() else {
+            return StreamEnd::Lost;
+        };
+        let alone = match stream.end() {
+            None => self.exit_alone(stream.id()).await,
+            Some(_) => None,
+        };
+        let Some((session, mut exit)) = alone else {
+            return follow(&mut stream, &mut self.said).await;
+        };
+        self.session.close();
+        self.session = session;
+        let execution = stream.id();
+        drop(stream);
+        let end = follow(&mut exit, &mut self.said).await;
+        if matches!(end, StreamEnd::Exited(_)) {
+            let words = self.last_words(execution);
+            if let Ok(Some(said)) = tokio::time::timeout(LAST_WORDS_BOUND, words).await {
+                self.said = said;
+            }
+        }
+        end
+    }
+
+    /// A new connection attached to the daemon for its exit alone; none where the guest gives none,
+    /// or the daemon ended already.
+    async fn exit_alone(&self, execution: u64) -> Option<(GuestSession, ProcessStream)> {
+        let deadline = tokio::time::Instant::now() + EXIT_ALONE_BOUND;
+        let link = self.guest.link(&self.target);
+        let connected = link.wait_ready(&Hello::fresh(), deadline).await.ok()?;
+        let key = self.fresh_key("watch").ok()?;
+        let session = connected.session;
+        match attach_execution(&session, key, execution, true, deadline).await {
+            Ok(Attached::Running(exit)) => Some((session, exit)),
+            Ok(Attached::Ended) | Err(_) => None,
+        }
+    }
+
+    /// The end of what a daemon that ended had said.
+    async fn last_words(&self, execution: u64) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + LAST_WORDS_BOUND;
+        let key = self.fresh_key("words").ok()?;
+        let request = attach_request(execution, false);
+        let answer = self.session.request(key, request, deadline).await.ok()?;
+        let Some(agentrun_agent_link::OpenedStream::Process(mut stream)) = answer.stream else {
+            return None;
+        };
+        let mut said = String::new();
+        follow(&mut stream, &mut said).await;
+        Some(said)
+    }
 }
+
+/// How long the attach for a daemon's exit alone may take; without it the first one goes on.
+const EXIT_ALONE_BOUND: Duration = Duration::from_secs(5);
+
+/// How long a daemon that ended is asked for what it said.
+const LAST_WORDS_BOUND: Duration = Duration::from_secs(2);
 
 impl EnvdSession for LinkedEnvd {
     fn launch(
@@ -1537,11 +1683,14 @@ impl EnvdSession for LinkedEnvd {
                 Err(error) if not_found(&error) => return Ok(None),
                 Err(error) => return Err(classify(error)),
             };
-            if !again {
+            // An answer that may be of an earlier ask says nothing of now, and one that ran before
+            // has no stream here.
+            if let Some(stream) = stream.filter(|_| !again) {
                 return Ok(Some((accepted, stream)));
             }
+            let execution = accepted.execution_id;
             Ok(
-                match attach_execution(session, attach, accepted.execution_id, deadline).await? {
+                match attach_execution(session, attach, execution, false, deadline).await? {
                     Attached::Running(stream) => Some((accepted, stream)),
                     Attached::Ended => None,
                 },
@@ -1567,6 +1716,7 @@ impl EnvdSession for LinkedEnvd {
             &self.session,
             key,
             execution,
+            false,
             deadline,
         ))?;
         self.stream = match attached {
@@ -1603,14 +1753,14 @@ impl EnvdSession for LinkedEnvd {
             EXCERPT_MAX,
             bound,
         );
-        let (session, said) = (&self.session, &mut self.said);
+        let said = &mut self.said;
         let Some(stream) = &mut self.stream else {
             return self.guest.runtime.block_on(answer).map(EnvdInit::Answered);
         };
         let answered = self.guest.runtime.block_on(async {
             tokio::select! {
                 biased;
-                end = follow(stream, session, said) => Err(end),
+                end = follow(stream, said) => Err(end),
                 answer = answer => Ok(answer),
             }
         });
@@ -1618,7 +1768,7 @@ impl EnvdSession for LinkedEnvd {
         let answered = match answered {
             Ok(answer) => {
                 let end = self.guest.runtime.block_on(async {
-                    tokio::time::timeout(Duration::ZERO, follow(stream, session, said)).await
+                    tokio::time::timeout(Duration::ZERO, follow(stream, said)).await
                 });
                 match end {
                     Ok(ended @ StreamEnd::Exited(_)) => Err(ended),
@@ -1640,21 +1790,18 @@ impl EnvdSession for LinkedEnvd {
         let runtime = self.guest.runtime.clone();
         runtime.spawn(async move {
             let mut held = *self;
-            let end = match &mut held.stream {
-                Some(stream) => match follow(stream, &held.session, &mut held.said).await {
-                    StreamEnd::Exited(result) => {
-                        let sandbox = held.target.sandbox_id;
-                        let killed = result.oom_killed == Some(true);
-                        tracing::warn!(%sandbox, exit_code = result.exit_code, oom_killed = killed, said = held.said.trim(), "a sandbox's SDK daemon ended");
-                        if killed {
-                            EnvdWatchEnd::OomKilled
-                        } else {
-                            EnvdWatchEnd::Exited
-                        }
+            let end = match held.outlive().await {
+                StreamEnd::Exited(result) => {
+                    let sandbox = held.target.sandbox_id;
+                    let killed = result.oom_killed == Some(true);
+                    tracing::warn!(%sandbox, exit_code = result.exit_code, oom_killed = killed, said = held.said.trim(), "a sandbox's SDK daemon ended");
+                    if killed {
+                        EnvdWatchEnd::OomKilled
+                    } else {
+                        EnvdWatchEnd::Exited
                     }
-                    StreamEnd::Lost => EnvdWatchEnd::Lost,
-                },
-                None => EnvdWatchEnd::Lost,
+                }
+                StreamEnd::Lost => EnvdWatchEnd::Lost,
             };
             held.session.close();
             ended(end);
@@ -1680,42 +1827,40 @@ fn key_of(key: String) -> Result<IdempotencyKey, GuestError> {
 }
 
 /// Whether the agent refused a request for naming what it does not hold.
-fn not_found(error: &LinkError) -> bool {
-    matches!(
-        error,
-        LinkError::Refused { refusal, .. }
-            if refusal.code == agentrun_guest_wire::AgentErrorCode::NotFound
-    )
+fn not_found(error: &SessionError) -> bool {
+    (error.refusal()).is_some_and(|refusal| refusal.code == AgentErrorCode::NotFound)
 }
 
 /// What an attach to an execution found.
 enum Attached {
     /// It runs: its stream, which reports its end.
-    Running(agentrun_agent_link::ProcessStream),
+    Running(ProcessStream),
     /// It ended, or the agent holds it no more.
     Ended,
 }
 
+/// The request that attaches to `execution`: for its output and its exit, or for its exit alone.
+fn attach_request(execution: u64, exit_only: bool) -> AgentRequest {
+    use agentrun_guest_wire::operations::{AttachRequest, ProcessKind};
+    AgentRequest::Attach(AttachRequest {
+        kind: ProcessKind::Execution,
+        id: execution,
+        output: None,
+        output_window: None,
+        exit_only: exit_only.then_some(true),
+    })
+}
+
 /// Attaches the session to `execution`.
 async fn attach_execution(
-    session: &agentrun_agent_link::GuestSession,
+    session: &GuestSession,
     key: IdempotencyKey,
     execution: u64,
+    exit_only: bool,
     deadline: tokio::time::Instant,
 ) -> Result<Attached, GuestError> {
-    use agentrun_guest_wire::operations::{AttachRequest, ProcessKind};
-    let answer = match session
-        .request(
-            key,
-            AgentRequest::Attach(AttachRequest {
-                kind: ProcessKind::Execution,
-                id: execution,
-                output: None,
-            }),
-            deadline,
-        )
-        .await
-    {
+    let request = attach_request(execution, exit_only);
+    let answer = match session.request(key, request, deadline).await {
         Ok(answer) => answer,
         Err(error) if not_found(&error) => return Ok(Attached::Ended),
         Err(error) => return Err(classify(error)),
@@ -1786,19 +1931,11 @@ fn nfs_lookups(
     }
 }
 
-/// The end of an execution's stream, where it reports one.
-async fn exit_of(
-    stream: &mut agentrun_agent_link::ProcessStream,
-) -> Option<agentrun_guest_wire::operations::ExecResult> {
-    ended_with(stream, &mut Tail::default()).await
-}
-
 /// The end of an execution, the last of its standard error kept in `stderr`.
 async fn ended_with(
-    stream: &mut agentrun_agent_link::ProcessStream,
+    stream: &mut ProcessStream,
     stderr: &mut Tail,
 ) -> Option<agentrun_guest_wire::operations::ExecResult> {
-    use agentrun_agent_link::ProcessEvent;
     while let Some(event) = stream.next().await {
         match event {
             ProcessEvent::Exit(result) => return Some(result),
@@ -1845,10 +1982,13 @@ fn virtio_fs_mounts(
 }
 
 /// How the wait that `connected` ended was spent: its handshake on the node's clock, the attempts
-/// it took, and the agent's marks after its accept.
+/// it took, and the agent's marks after its accept; and the hooks its guest holds.
 fn ready_parts(connected: &agentrun_agent_link::Connected) -> crate::subsystems::ReadyParts {
-    let marks = connected.session.ready().exchange;
+    let ready = connected.session.ready();
+    let marks = ready.exchange;
     crate::subsystems::ReadyParts {
+        // An agent that names no hooks holds none.
+        hooks: Some(ready.hooks.unwrap_or_default()),
         handshake: connected.exchange,
         attempts: connected.attempts,
         agent_hello: marks.map(|marks| Duration::from_micros(marks.hello_us)),

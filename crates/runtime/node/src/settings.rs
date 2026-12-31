@@ -14,6 +14,11 @@ use snafu::ResultExt;
 
 use crate::error::{EngineError, LaunchSnafu, Result};
 
+/// How much longer than its hook may run the node waits for a guest's answer. The agent ends a hook
+/// that used all of its time (2 s from its `SIGTERM` to its `SIGKILL`, and 2 s for what it still
+/// writes) and answers then: a node that gave up with the hook would never learn that it timed out.
+pub const HOOK_ANSWER_MARGIN: Duration = Duration::from_secs(10);
+
 /// The sizes a guest of this node may have (`[machine]`): what a create boots, the most its boot
 /// may grow to, and what a resize asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,8 +81,12 @@ impl Default for MemoryPressureSettings {
 pub struct LaneBounds {
     /// Reads: gets, queries, metrics.
     pub reads: usize,
-    /// Mutations: kill, delete, touch, pause, snapshot, cancel.
+    /// What ends a run: kill, delete, cancel, fence.
+    pub ends: usize,
+    /// Mutations that wait for the host alone: touch, patch, resize, network policy.
     pub mutations: usize,
+    /// Pauses, snapshots, fork sources and the pauses of moves: each waits for its guest's hook.
+    pub captures: usize,
     /// Everything that starts a guest.
     pub starts: usize,
     /// Work after an answer.
@@ -92,7 +101,9 @@ impl LaneBounds {
     pub fn of(node: &agentrun_node_config::NodeSettings, cpus: u32) -> Self {
         LaneBounds {
             reads: count(node.lanes.reads),
+            ends: count(node.lanes.ends),
             mutations: count(node.lanes.mutations),
+            captures: count(node.lanes.captures),
             starts: count(node.starts_lane(cpus)),
             background: count(node.lanes.background),
             versions: count(node.lanes.versions),
@@ -101,7 +112,13 @@ impl LaneBounds {
 
     /// The places of every lane together.
     pub fn total(&self) -> usize {
-        self.reads + self.mutations + self.starts + self.background + self.versions
+        self.reads
+            + self.ends
+            + self.mutations
+            + self.captures
+            + self.starts
+            + self.background
+            + self.versions
     }
 }
 
@@ -109,7 +126,9 @@ impl Default for LaneBounds {
     fn default() -> Self {
         LaneBounds {
             reads: 16,
+            ends: 32,
             mutations: 64,
+            captures: 64,
             starts: 32,
             background: 8,
             versions: 64,
@@ -217,6 +236,9 @@ pub struct EngineSettings {
     /// `vmm.cloud_hv.guest_boot_timeout_secs`: how long a firmware guest's boot may take until
     /// its agent answers; none on a node whose guests boot its kernel.
     pub guest_boot_timeout: Option<Duration>,
+    /// `lifecycle.guest_answer_timeout_secs`: how long the first answer of a guest on the node's
+    /// kernel may take after its boot or its restore.
+    pub guest_answer_timeout: Duration,
     /// Missed probes in a row after which an agent is reported unresponsive.
     pub agent_probe_misses: u32,
     /// `lifecycle.orphan_age_guard_secs`: unclaimed files younger than this stay.
@@ -243,6 +265,8 @@ pub struct EngineSettings {
     pub seal_attempts: u32,
     /// The gap between two attempts of a seal's preparation.
     pub seal_retry_gap: Duration,
+    /// The pauses that the node makes by itself at once.
+    pub own_pauses_at_once: usize,
     /// The longest an own pause waits for the guest's hook.
     pub own_pause_hook_wait: Duration,
     /// The first wait before an own pause that left its VM running is tried again.
@@ -447,6 +471,7 @@ impl EngineSettings {
             agent_probe_period: Duration::from_secs(60),
             agent_probe_check_bound: Duration::from_millis(5_000),
             guest_boot_timeout: None,
+            guest_answer_timeout: Duration::from_secs(30),
             agent_probe_misses: 3,
             orphan_age_guard: Duration::from_secs(600),
             default_ttl_secs: 86_400,
@@ -459,6 +484,7 @@ impl EngineSettings {
             resume_release_wait: Duration::from_millis(5_000),
             seal_attempts: 3,
             seal_retry_gap: Duration::from_millis(200),
+            own_pauses_at_once: 4,
             own_pause_hook_wait: Duration::from_millis(30_000),
             own_pause_retry_first: Duration::from_secs(10),
             own_pause_retry_max: Duration::from_secs(300),
@@ -557,6 +583,7 @@ impl EngineSettings {
         settings.default_ttl_secs = lifecycle.expire_ttl.secs();
         settings.default_idle_secs = lifecycle.idle_pause_ttl.secs();
         settings.max_create_budget = Duration::from_secs(lifecycle.max_create_budget_secs);
+        settings.guest_answer_timeout = Duration::from_secs(lifecycle.guest_answer_timeout_secs);
         settings.create_operation_lifetime =
             Duration::from_secs(lifecycle.create_operation_lifetime_secs);
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
@@ -684,6 +711,15 @@ impl EngineSettings {
         (self.guest_base.as_ref()).map_or(&agentrun_artifact_format::profile::LINUX, |base| {
             base.runtime.profile()
         })
+    }
+
+    /// The port at which its guests' agents answer the node: one of the node's own, whose places no
+    /// client can take. A guest whose agent is a service takes its binding there alone.
+    pub(crate) fn agent_port(&self) -> u32 {
+        match self.guest_profile().bootstrap.is_service() {
+            true => agentrun_guest_wire::transport::AGENT_PORT,
+            false => agentrun_guest_wire::transport::MANAGEMENT_PORT,
+        }
     }
 
     /// Whether the node's guests run Android, whose boot goes on after its agent answers.

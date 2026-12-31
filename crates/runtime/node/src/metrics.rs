@@ -8,7 +8,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_agent_link::ServiceBound;
+use agentrun_agent_link::{ServiceBound, Unready};
+use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
 use agentrun_launch::{HostObject, RefusalCode};
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 use agentrun_node_store::NodeState;
@@ -25,8 +26,12 @@ use crate::usage_series::{SandboxUsage, UsageSeries};
 pub enum LaneLabel {
     /// Gets, queries and metrics.
     Reads,
-    /// Kills, deletes, touches, pauses, snapshots and cancels.
+    /// Kills, deletes, cancels and fences.
+    Ends,
+    /// Touches, patches, resizes and network policies.
     Mutations,
+    /// Pauses, snapshots, fork sources and the pauses of moves.
+    Captures,
     /// Everything that starts a guest.
     Starts,
     /// Work after an answer.
@@ -163,6 +168,34 @@ pub enum VersionUploadRetry {
     Wait,
     /// Nothing helps before an operator acts.
     Operator,
+}
+
+/// A background loop of the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "loop")]
+pub enum BackgroundLoop {
+    Sweep,
+    OwnPause,
+    Disk,
+    Probe,
+    Warm,
+    Refill,
+    Publish,
+    Archives,
+    Diagnostics,
+    Replicas,
+    VersionUpload,
+    VersionIndex,
+    Maintenance,
+    Hydration,
+    Networks,
+    Flat,
+    Chore,
+    Death,
+    Envd,
+    Settle,
+    Finish,
+    Meminfo,
 }
 
 /// Why a VMM's death ended its run.
@@ -736,6 +769,37 @@ impl HookEnd {
     }
 }
 
+/// Why a guest was not ready within its start's time, by the last connection to its agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "cause")]
+pub enum UnreadyLabel {
+    /// The VMM has no vsock socket.
+    NoSocket,
+    /// The VMM did not open the agent's port: nobody listens there.
+    VmmRefused,
+    /// The guest took the connection and said nothing.
+    Silent,
+    /// The connection ended before the agent was ready.
+    Closed,
+    /// The agent refused, or answered as another guest than the one expected.
+    Refused,
+    /// The agent sent what the wire does not hold.
+    Wire,
+}
+
+impl From<Unready> for UnreadyLabel {
+    fn from(cause: Unready) -> Self {
+        match cause {
+            Unready::NoSocket => UnreadyLabel::NoSocket,
+            Unready::VmmRefused => UnreadyLabel::VmmRefused,
+            Unready::Silent => UnreadyLabel::Silent,
+            Unready::Closed => UnreadyLabel::Closed,
+            Unready::Refused => UnreadyLabel::Refused,
+            Unready::Wire => UnreadyLabel::Wire,
+        }
+    }
+}
+
 /// The point of a hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "point")]
@@ -767,6 +831,69 @@ pub struct HookRun {
     pub outcome: HookEnd,
 }
 
+/// A step of a guest before its capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum CaptureStepOf {
+    /// Its filesystems were written back.
+    Sync,
+    /// Its clean page cache was dropped.
+    DropCaches,
+    /// Its free memory was gathered into whole blocks.
+    CompactMemory,
+    /// The free blocks of its disks were discarded.
+    Fstrim,
+    /// Its reclaim was held until the restore.
+    StopReclaim,
+}
+
+/// How a step of a guest before its capture ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum CaptureStepEnd {
+    /// It ended within its budget.
+    Ran,
+    /// Its budget ran out.
+    TimedOut,
+    /// The guest's kernel cannot do it.
+    Unsupported,
+    /// The guest's kernel refused it.
+    Failed,
+    /// The guest's agent gave no answer.
+    Unanswered,
+}
+
+/// One step of a guest before its capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct CaptureStep {
+    /// The step.
+    pub step: CaptureStepOf,
+    /// How it ended.
+    pub outcome: CaptureStepEnd,
+}
+
+impl CaptureStep {
+    /// The labels of `step`, which the guest says ended as `outcome`; `None`: it said nothing.
+    pub fn of(step: ReclaimStep, outcome: Option<ReclaimResult>) -> CaptureStep {
+        CaptureStep {
+            step: match step {
+                ReclaimStep::Sync => CaptureStepOf::Sync,
+                ReclaimStep::DropCaches => CaptureStepOf::DropCaches,
+                ReclaimStep::CompactMemory => CaptureStepOf::CompactMemory,
+                ReclaimStep::Fstrim => CaptureStepOf::Fstrim,
+                ReclaimStep::StopReclaim => CaptureStepOf::StopReclaim,
+            },
+            outcome: match outcome {
+                Some(ReclaimResult::Ran) => CaptureStepEnd::Ran,
+                Some(ReclaimResult::TimedOut) => CaptureStepEnd::TimedOut,
+                Some(ReclaimResult::Unsupported) => CaptureStepEnd::Unsupported,
+                Some(ReclaimResult::Failed) => CaptureStepEnd::Failed,
+                None => CaptureStepEnd::Unanswered,
+            },
+        }
+    }
+}
+
 /// How an ask of a guest for its diagnostics ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -789,6 +916,16 @@ pub const VERSION_IMPORT_EDGES: [f64; 10] =
 /// 12 edges from 250 µs to a minute.
 pub const VERSION_TAKE_EDGES: [f64; 12] = [
     0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.1, 0.5, 2.5, 10.0, 60.0,
+];
+
+/// 12 edges from a millisecond to the longest that a hook may take.
+pub const HOOK_EDGES: [f64; 12] = [
+    0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 600.0,
+];
+
+/// 10 edges from 250 µs to a check's bound.
+pub const AGENT_CHECK_EDGES: [f64; 10] = [
+    0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 5.0,
 ];
 
 /// 14 edges from 10 µs to 10 s.
@@ -907,6 +1044,10 @@ pub struct EngineMetrics {
     pub nameless_vmms_ended_total: Counter,
     /// Runs a VMM's death ended, by reason.
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
+    /// Running rows that a sweep found with no VMM and no operation on them, ended by it.
+    pub runs_without_vmm_total: Counter,
+    /// Turns of the background loops that panicked, by loop.
+    pub background_panics_total: Counter<BackgroundLoop, { BackgroundLoop::CARDINALITY }>,
     /// Runs a keeper of the remote process's backings ended, by why.
     pub backing_ends_total: Counter<BackingEnd, { BackingEnd::CARDINALITY }>,
     /// The longest a device of the remote process has held requests without answering one, as
@@ -914,6 +1055,9 @@ pub struct EngineMetrics {
     pub backing_oldest_unanswered_seconds: Gauge,
     /// Probes of guest agents, by outcome.
     pub agent_checks_total: Counter<CheckOutcome, { CheckOutcome::CARDINALITY }>,
+    /// The time that an agent took to answer its check.
+    #[metric(buckets = AGENT_CHECK_EDGES)]
+    pub agent_check_seconds: Histogram<10>,
     /// Running guests whose agent is reported unresponsive.
     pub agents_unresponsive: Gauge,
     /// Running sandboxes whose guest lacks a live mount, a scratch disk or its exports: the node
@@ -941,9 +1085,9 @@ pub struct EngineMetrics {
     /// How long the deletion of objects that nothing names has been due and could not run, by
     /// what it waits on now.
     pub object_reclaim_waits_seconds: Gauge<ReclaimWait, { ReclaimWait::CARDINALITY }>,
-    /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
-    /// in time, or had no answer.
-    pub capture_steps_unfinished_total: Counter,
+    /// Steps asked of guests before their captures (a sync, the drop of the page cache), by step and
+    /// by how each ended.
+    pub capture_steps_total: Counter<CaptureStep, { CaptureStep::CARDINALITY }>,
     /// Pauses whose checkpoint was not recorded: their guests were given their pages and disks
     /// back.
     pub pauses_taken_back_total: Counter,
@@ -965,6 +1109,9 @@ pub struct EngineMetrics {
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
     pub own_pause_waiting: Gauge,
+    /// How long the own pause that is due the longest, waiting or running, has been due at the last
+    /// pass of the sweep.
+    pub own_pause_overdue_seconds: Gauge,
     /// Passes over the unclaimed checkpoints that were not whole, since a claim or a directory did
     /// not read.
     pub orphan_sweeps_incomplete_total: Counter,
@@ -1020,8 +1167,14 @@ pub struct EngineMetrics {
     pub vmm_cpu_seconds_total: Counter,
     /// The memory that every VMM of the node uses together.
     pub vmm_memory_bytes: Gauge,
+    /// Guests that were not ready within their start's time, by what the last connection to
+    /// their agent met.
+    pub guest_ready_failures_total: Counter<UnreadyLabel, { UnreadyLabel::CARDINALITY }>,
     /// Hooks asked of guests, by point and by how each ended.
     pub hook_runs_total: Counter<HookRun, { HookRun::CARDINALITY }>,
+    /// The time that a guest took to answer for a hook, by point.
+    #[metric(buckets = HOOK_EDGES)]
+    pub hook_seconds: Histogram<12, HookAt, { HookAt::CARDINALITY }>,
     /// Guests asked for the diagnostics they recorded.
     pub diagnostics_drains_total: Counter<DrainEnd, { DrainEnd::CARDINALITY }>,
     /// Samples of guests' diagnostics handed to the writer.

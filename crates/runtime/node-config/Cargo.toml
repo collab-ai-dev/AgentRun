@@ -13,6 +13,7 @@ agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-identity.workspace = true
 agentrun-network-policy.workspace = true
+agentrun-vmm-ir.workspace = true
 serde.workspace = true
 snafu.workspace = true
 toml.workspace = true
