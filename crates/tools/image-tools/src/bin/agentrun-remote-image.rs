@@ -9,11 +9,13 @@ use std::process::ExitCode;
 use agentrun_allocator as _;
 use agentrun_identity::{ContentDigest, TenantId};
 use agentrun_image_builder::ObjectCompression;
-use agentrun_image_tools::cli::{print_json, runtime};
+use agentrun_image_tools::cli::{print_json, runtime, runtime_text};
+use agentrun_image_tools::disk::{DiskEncode, encode_whole_disk, parse_disk_runtime};
 use agentrun_image_tools::encode::{
     OverlayEncode, Owner, encode_disk, encode_overlay, inspect, parse_runtime,
 };
 use agentrun_image_tools::publish::{PublishRequest, publish, read_origin};
+use agentrun_image_tools::qcow2;
 use agentrun_image_tools::tools::{KernelInput, PublishTools, publish_tools};
 use agentrun_image_tools::{Result, ToolError};
 use clap::{Args, Parser, Subcommand};
@@ -35,6 +37,15 @@ enum Command {
     EncodeOverlay(OverlayArgs),
     /// One layer over an all-zero base: a plain ext4 disk, for comparing readers.
     Encode(DiskArgs),
+    /// Checks the partition table of a Windows or macOS guest's raw disk and encodes the disk as
+    /// one layer over an all-zero base; the disk is the template.
+    EncodeDisk(WholeDiskArgs),
+    /// Joins the parts of a qcow2 image, each checked against its SHA-256, checks the whole, and
+    /// writes it as a new read-only file.
+    ImportQcow2(ImportArgs),
+    /// The checks of an import on a file that is there: before it becomes the backing file of an
+    /// image's preparation.
+    VerifyQcow2(VerifyArgs),
     /// What a manifest binds, without reading objects.
     Inspect(InspectArgs),
     /// Uploads a template's objects to a durable origin, bottom up, and prints the
@@ -90,7 +101,7 @@ struct OverlayArgs {
     /// A direct subtree's path.
     #[arg(long)]
     direct: Vec<String>,
-    /// The runtime of a root that is not Linux's default, as JSON.
+    /// The runtime of a root that is not Linux's default, as JSON or a file of it.
     #[arg(long)]
     runtime: Option<String>,
     /// The output directory: a complete-local origin.
@@ -110,6 +121,48 @@ struct DiskArgs {
     out: PathBuf,
     #[command(flatten)]
     encoding: Encoding,
+}
+
+#[derive(Debug, Args)]
+struct WholeDiskArgs {
+    #[command(flatten)]
+    disk: DiskArgs,
+    /// The guest's runtime, as JSON or a file of it: its platform, its firmware by content, its
+    /// disk's sectors and, for macOS, the shape its firmware tables were fitted for.
+    #[arg(long)]
+    runtime: String,
+}
+
+#[derive(Debug, Args)]
+struct ImportArgs {
+    /// The parts' checksums, as `sha256sum` writes them: one line for each part.
+    #[arg(long)]
+    checksums: PathBuf,
+    /// The SHA-256 of the whole image, as 64 hex digits.
+    #[arg(long)]
+    sha256: String,
+    /// The image to write; an existing file is never replaced.
+    #[arg(long)]
+    out: PathBuf,
+    /// The `qemu-img` that checks the image's own tables.
+    #[arg(long, default_value = "qemu-img")]
+    qemu_img: PathBuf,
+    /// The parts, in order.
+    #[arg(required = true)]
+    parts: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    /// The image, which must be read-only.
+    #[arg(long)]
+    image: PathBuf,
+    /// Its SHA-256, as 64 hex digits.
+    #[arg(long)]
+    sha256: String,
+    /// The `qemu-img` that checks the image's own tables.
+    #[arg(long, default_value = "qemu-img")]
+    qemu_img: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -153,7 +206,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::EncodeOverlay(args) => {
             let runtime = match &args.runtime {
-                Some(text) => Some(parse_runtime(text)?),
+                Some(text) => Some(parse_runtime(&runtime_text(text)?)?),
                 None => None,
             };
             let report = encode_overlay(&OverlayEncode {
@@ -176,6 +229,30 @@ fn run(cli: Cli) -> Result<()> {
                 args.encoding.compression()?,
             )?;
             print_json(&report)
+        }
+        Command::EncodeDisk(args) => {
+            let report = encode_whole_disk(&DiskEncode {
+                runtime: parse_disk_runtime(&runtime_text(&args.runtime)?)?,
+                owner: args.disk.encoding.owner()?,
+                compression: args.disk.encoding.compression()?,
+                image: args.disk.image,
+                out: args.disk.out,
+            })?;
+            print_json(&report)
+        }
+        Command::ImportQcow2(args) => {
+            let expected = qcow2::digest("--sha256", &args.sha256)?;
+            qcow2::import(
+                &args.parts,
+                &args.checksums,
+                expected,
+                &args.out,
+                &args.qemu_img,
+            )
+        }
+        Command::VerifyQcow2(args) => {
+            let expected = qcow2::digest("--sha256", &args.sha256)?;
+            qcow2::verify(&args.image, expected, &args.qemu_img)
         }
         Command::Inspect(args) => print_json(&inspect(&args.manifest)?),
         Command::Publish(args) => {

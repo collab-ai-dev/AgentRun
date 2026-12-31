@@ -244,3 +244,57 @@ pub(crate) fn template(dir: &Path, over_base: bool) -> PathBuf {
     .unwrap();
     output
 }
+
+/// A whole disk of 4 MiB made with sectors of `sector` bytes: an EFI system partition, and one
+/// of data with bytes at its start and its end.
+pub(crate) fn whole_disk(path: &Path, sector: u64) -> PathBuf {
+    const EFI_SYSTEM: [u8; 16] = [
+        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9,
+        0x3b,
+    ];
+    let crc = |bytes: &[u8]| {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum()
+    };
+    let size: u64 = 4 << 20;
+    let last = size / sector - 1;
+    let table_sectors = (16u64 << 10) / sector;
+    let (first, end) = (2 + table_sectors, last - table_sectors - 1);
+    let mut table = vec![0u8; 16 << 10];
+    let half = (first + end) / 2;
+    for (at, kind, from, to) in [
+        (0, EFI_SYSTEM, first, half - 1),
+        (128, [7u8; 16], half, end),
+    ] {
+        table[at..at + 16].copy_from_slice(&kind);
+        table[at + 32..at + 40].copy_from_slice(&from.to_le_bytes());
+        table[at + 40..at + 48].copy_from_slice(&to.to_le_bytes());
+    }
+    let file = std::fs::File::create(path).unwrap();
+    file.set_len(size).unwrap();
+    let mut mbr = vec![0u8; 512];
+    mbr[450] = 0xee;
+    mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+    file.write_all_at(&mbr, 0).unwrap();
+    for (here, peer, at) in [(1, last, 2), (last, 1, last - table_sectors)] {
+        let mut header = vec![0u8; 92];
+        header[..8].copy_from_slice(b"EFI PART");
+        header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        for (field, value) in [(24, here), (32, peer), (40, first), (48, end), (72, at)] {
+            header[field..field + 8].copy_from_slice(&u64::to_le_bytes(value));
+        }
+        header[56..72].fill(9);
+        header[80..84].copy_from_slice(&128u32.to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        header[88..92].copy_from_slice(&crc(&table).to_le_bytes());
+        let sum = crc(&header);
+        header[16..20].copy_from_slice(&sum.to_le_bytes());
+        file.write_all_at(&header, here * sector).unwrap();
+        file.write_all_at(&table, at * sector).unwrap();
+    }
+    file.write_all_at(b"first", half * sector).unwrap();
+    file.write_all_at(b"last", (end + 1) * sector - 4).unwrap();
+    path.to_path_buf()
+}
