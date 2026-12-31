@@ -979,6 +979,7 @@ impl<D: Driver + 'static> Engine<D> {
                 tenant_id: reader,
                 grants: served.grants.clone(),
                 roots: vec![store, fetched.clone()],
+                chunks: false,
                 output: staging.join(file),
                 onto: None,
                 keep_writable: false,

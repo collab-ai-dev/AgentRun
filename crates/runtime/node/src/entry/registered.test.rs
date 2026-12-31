@@ -265,6 +265,42 @@ fn the_root_and_each_image_are_read_at_their_copies_in_attach_order() {
     assert!(published.out.is_dir());
 }
 
+/// Reads that answer no image's document before every image was asked for.
+struct Together {
+    reads: Reads,
+    root: String,
+    asked: std::sync::Barrier,
+}
+
+impl PublicationReads for Together {
+    fn read_root(&self, read: crate::subsystems::RootRead<'_>) -> Result<Vec<u8>, BoxError> {
+        self.reads.read_root(read)
+    }
+
+    fn fetch_document(&self, key: &str, deadline_unix_ms: u64) -> Result<Vec<u8>, BoxError> {
+        if key != self.root {
+            self.asked.wait();
+        }
+        self.reads.fetch_document(key, deadline_unix_ms)
+    }
+}
+
+#[test]
+fn the_images_of_a_root_are_asked_for_at_once() {
+    let node = node();
+    let published = publish(&node, 2);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let together = Together {
+        reads: reads(&node),
+        root: template.root_key.clone(),
+        asked: std::sync::Barrier::new(3),
+    };
+    let root = read_registered(&together, template.clone(), u64::MAX).unwrap();
+    let alone = read_registered(&together.reads, template, u64::MAX).unwrap();
+    assert_eq!(root.images.len(), 3);
+    assert_eq!(root, alone);
+}
+
 #[test]
 fn a_root_whose_image_the_reference_holds_no_manifest_of_is_refused() {
     let node = node();

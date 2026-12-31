@@ -1530,13 +1530,14 @@ impl RemotePublication {
     }
 
     /// Has the remote process carry out a running handoff's `round` or `stop` step, asked again
-    /// while the remote process answers a retryable refusal (it restarts), for at most
-    /// [`GENERATION_RETRY_MOST`]: the step encodes by content, so a second ask answers what the
-    /// first would have.
+    /// while it answers that a later ask may pass (it restarts, or a reclaim holds its store), for
+    /// at most [`GENERATION_RETRY_MOST`] and until `given_up` is raised: the step encodes by
+    /// content, so a second ask answers what the first would have.
     fn generation(
         &self,
         fence: u64,
         step: &agentrun_publication::PublicationStep,
+        given_up: &agentrun_publication::Stop,
     ) -> Result<
         (
             agentrun_identity::ChainIdentity,
@@ -1546,7 +1547,7 @@ impl RemotePublication {
         BoxError,
     > {
         use agentrun_error::ErrorExt as _;
-        use agentrun_publication::PublicationOutcome;
+        use agentrun_publication::{FailureClass, PublicationOutcome};
         let value = serde_json::to_value(step).map_err(|error| {
             BoxError::new(EngineError::Record {
                 what: "a handoff's generation step",
@@ -1555,34 +1556,44 @@ impl RemotePublication {
             })
         })?;
         let until = Instant::now() + GENERATION_RETRY_MOST;
+        let refused = |reason: String, retryable: bool| EngineError::RemoteRefused {
+            what: "a handoff's generation step".to_owned(),
+            reason,
+            retryable,
+            location: snafu::location!(),
+        };
+        let ask = || -> Result<_, EngineError> {
+            let answer = self.channel.publish(fence, &value)?;
+            match serde_json::from_value::<PublicationOutcome>(answer) {
+                Ok(PublicationOutcome::Generation {
+                    memory_chain,
+                    rootfs_chain,
+                    rootfs_base,
+                }) => Ok((memory_chain, rootfs_chain, rootfs_base)),
+                Ok(PublicationOutcome::Failed { class, reason, .. }) => {
+                    Err(refused(reason, class == FailureClass::Retryable))
+                }
+                Ok(other) => Err(refused(format!("answered {other:?}"), false)),
+                Err(error) => Err(refused(
+                    format!("an outcome that does not decode: {error}"),
+                    false,
+                )),
+            }
+        };
         let mut pause = Duration::from_millis(100);
-        let answer = loop {
-            match self.channel.publish(fence, &value) {
-                Err(error) if error.is_retryable() && Instant::now() + pause < until => {
+        loop {
+            match ask() {
+                Err(error)
+                    if error.is_retryable()
+                        && !given_up.is_stopped()
+                        && Instant::now() + pause < until =>
+                {
                     tracing::debug!(%error, "a handoff's generation step is asked again");
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_secs(1));
                 }
-                answer => break answer.map_err(BoxError::new)?,
+                answer => return answer.map_err(BoxError::new),
             }
-        };
-        let refused = |reason: String| {
-            BoxError::new(EngineError::RemoteRefused {
-                what: "a handoff's generation step".to_owned(),
-                reason,
-                retryable: false,
-                location: snafu::location!(),
-            })
-        };
-        match serde_json::from_value::<PublicationOutcome>(answer) {
-            Ok(PublicationOutcome::Generation {
-                memory_chain,
-                rootfs_chain,
-                rootfs_base,
-            }) => Ok((memory_chain, rootfs_chain, rootfs_base)),
-            Ok(PublicationOutcome::Failed { reason, .. }) => Err(refused(reason)),
-            Ok(other) => Err(refused(format!("answered {other:?}"))),
-            Err(error) => Err(refused(format!("an outcome that does not decode: {error}"))),
         }
     }
 
@@ -1615,7 +1626,7 @@ impl Publication for RemotePublication {
         };
         let step = agentrun_publication::PublicationStep::Round(Box::new(rounds.order(round)));
         let (memory_chain, rootfs_chain, rootfs_base) =
-            self.generation(u64::from(round.round), &step)?;
+            self.generation(u64::from(round.round), &step, round.given_up)?;
         Ok(super::EncodedRound {
             memory_chain: agentrun_identity::ContentDigest::from_bytes(*memory_chain.as_bytes()),
             rootfs_chain,
@@ -1634,7 +1645,9 @@ impl Publication for RemotePublication {
             }));
         };
         let step = agentrun_publication::PublicationStep::Stop(Box::new(rounds.stop_order(stop)));
-        self.generation(0, &step).map(|(chain, ..)| chain)
+        // A stopped guest waits for it: only its deadline ends the ask.
+        self.generation(0, &step, &agentrun_publication::Stop::new())
+            .map(|(chain, ..)| chain)
     }
 
     fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError> {

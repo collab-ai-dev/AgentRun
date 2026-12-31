@@ -426,9 +426,11 @@ pressure from it. It is not the sweep's thread: a sweep that pauses many sandbox
 period, and that is when a disk fills. Where the pressure rises it wakes the sweep, since only the sweep frees
 anything; the sweep measures once more after its eviction. The same thread sums each shard's snapshot bytes
 once a sweep interval on a node of several shards, so a registration walks no directory. The remote process
-measures its device-base and hydration directories every period too. A placement asks its filesystems itself,
-one `statvfs` each, and a filesystem that cannot be measured has no room; a pause's reservation measures them
-under the reservation's lock ([The pause reservation](#the-pause-reservation)).
+measures its device-base and hydration directories every period too. A placement
+reads the thread's last reading of each data directory, taken once before the first placement, so no start waits
+for a filesystem that is slow to answer; a filesystem that could not be measured has no room. A capture and a
+pause's reservation, which are about to write much, measure theirs themselves, the reservation under its lock
+([The pause reservation](#the-pause-reservation)).
 
 ### Copies across disks
 

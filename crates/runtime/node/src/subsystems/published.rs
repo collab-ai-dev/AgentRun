@@ -372,10 +372,7 @@ impl PublishedReader {
         }
         let stored = self.root(asked)?;
         let decoded = PublicationRoot::decode(&stored).map_err(|error| {
-            unavailable(format!(
-                "the root of {} does not decode: {error}",
-                asked.artifact
-            ))
+            EngineError::undecoded(format!("the root of {}", asked.artifact), &error)
         })?;
         let root = decoded.root();
         if root.artifact_id != asked.artifact {
@@ -464,12 +461,16 @@ impl PublishedReader {
         if let (Some(file), Some(chain)) = (memory_image, &root.memory_chain) {
             let digest = ObjectDigest::from_bytes(*chain.document.as_bytes());
             let document = document_of(digest, "fetch a memory chain document")?;
-            MemoryChainDocument::decode(&document).map_err(|error| {
-                unavailable(format!(
-                    "the memory chain of {} does not decode: {error}",
-                    asked.artifact
-                ))
+            let decoded = MemoryChainDocument::decode(&document).map_err(|error| {
+                EngineError::undecoded(format!("the memory chain of {}", asked.artifact), &error)
             })?;
+            // A round of a running handoff is a chain like any other but for the VMM it lacks.
+            if decoded.document().vmm.is_rounds() {
+                return Err(unsupported(format!(
+                    "the memory chain of {} is a handoff's round, which names no VMM's state",
+                    asked.artifact
+                )));
+            }
             let manifest = String::from_utf8(document).map_err(|_| {
                 unavailable(format!(
                     "the memory chain of {} is not text",
@@ -519,10 +520,7 @@ impl PublishedReader {
             let digest = ObjectDigest::from_bytes(*chain.document.as_bytes());
             let document = document_of(digest, "fetch a disk chain document")?;
             let decoded = DiskChainDocument::decode(&document).map_err(|error| {
-                unavailable(format!(
-                    "the disk chain of {} does not decode: {error}",
-                    asked.artifact
-                ))
+                EngineError::undecoded(format!("the disk chain of {}", asked.artifact), &error)
             })?;
             if decoded.document().virtual_size != file.size {
                 return Err(unavailable(format!(

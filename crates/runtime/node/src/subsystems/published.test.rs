@@ -382,6 +382,79 @@ fn a_chained_memory_file_with_no_chain_is_unavailable() {
     );
 }
 
+/// A root of `artifact` whose memory is the chain `document`, which it carries.
+fn root_over_memory(artifact: ArtifactId, document: &[u8]) -> (PublicationRoot, Vec<u8>) {
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}")];
+    let (mut root, _) = root_of(artifact, files, &[], None);
+    let identity = ChainIdentity::of_bytes(document);
+    let name = ObjectName::Content(ObjectDigest::from_bytes(*identity.as_bytes()));
+    root.closure = Closure::Directory {
+        manifest: "manifest.json".to_owned(),
+        memory_image: Some(ChainedFile {
+            name: "memory.img".to_owned(),
+            size: 4 * 4096,
+        }),
+        rootfs: None,
+    };
+    root.memory_chain = Some(ChainRef {
+        document: identity,
+        objects: Vec::new(),
+    });
+    root.copies.push(CopyEntry { name, copy: copy() });
+    root.copies.sort_by_key(|entry| entry.name);
+    root.bundle.push(SizedObject {
+        name,
+        size: document.len() as u64,
+    });
+    let stored = root.encode(&[document]).unwrap();
+    (root, stored)
+}
+
+/// A document is named by its bytes: one that breaks a rule does on every node, and one of a
+/// later version may be read by a node of a later build.
+#[test]
+fn a_document_that_breaks_a_rule_is_no_outage() {
+    use agentrun_error::{InternalCode, StatusCode};
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let document = memory_document(artifact);
+    let text = std::str::from_utf8(&document).unwrap();
+    let code_of = |text: &str| {
+        let (root, stored) = root_over_memory(artifact, text.as_bytes());
+        let (_, reader) = reader_of(stored);
+        let error = reader.checkpoint(&asked(artifact, &root)).unwrap_err();
+        assert!(!error.is_retryable() || error.status_code() != code(InternalCode::Unsupported));
+        error.status_code()
+    };
+    fn code(code: InternalCode) -> StatusCode {
+        StatusCode::Internal(code)
+    }
+    let broken = text.replace("\"page_size\":4096", "\"page_size\":8192");
+    assert_ne!(broken, text);
+    assert_eq!(code_of(&broken), code(InternalCode::Unsupported));
+    let later = text.replacen("\"major\":2", "\"major\":3", 1);
+    assert_ne!(later, text);
+    assert_eq!(code_of(&later), code(InternalCode::NodeInfeasible));
+}
+
+#[test]
+fn no_guest_is_restored_from_the_chain_of_a_handoffs_round() {
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let document =
+        agentrun_artifact_format::MemoryChainDocument::decode(&memory_document(artifact)).unwrap();
+    let mut round = document.document().clone();
+    round.vmm = agentrun_artifact_format::VmmIdentity::rounds();
+    round.state.size = 0;
+    let round = round.freeze().unwrap();
+    let (root, stored) = root_over_memory(artifact, round.bytes());
+    let (_, reader) = reader_of(stored);
+    let error = reader.checkpoint(&asked(artifact, &root)).unwrap_err();
+    assert_eq!(
+        error.status_code(),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::Unsupported)
+    );
+    assert!(error.to_string().contains("a handoff's round"), "{error}");
+}
+
 #[test]
 fn a_chained_disk_takes_its_document_from_the_bundle_or_fetches_it_by_its_copy() {
     let node = FakeNode::new();

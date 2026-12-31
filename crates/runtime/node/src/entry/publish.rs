@@ -239,6 +239,10 @@ struct JobRecord {
     /// How many commits of this attempt were refused so.
     #[serde(default, skip_serializing_if = "is_zero")]
     repairs: u32,
+    /// A send found nothing of what the encode laid out, and the encode was owed once more: a
+    /// second such send ends the job.
+    #[serde(default, skip_serializing_if = "is_false")]
+    encoded_again: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -273,6 +277,18 @@ impl PublicationStatus {
 }
 
 impl JobRecord {
+    /// The job owes its encode again, at once: nothing that the encode before answered stands.
+    fn owe_encode(&mut self) {
+        self.step = StepKind::Encode;
+        self.encoded = None;
+        self.repair = None;
+        self.copies.clear();
+        self.uploads.clear();
+        self.attempt = 0;
+        self.next_at_ms = 0;
+        self.reason = None;
+    }
+
     /// The objects that the job's disk stands on and its memory lies over and its closure does not
     /// carry, each at the copy the origin holds.
     fn referenced(&self) -> impl Iterator<Item = &agentrun_publication::GrantedCopy> {
@@ -355,6 +371,7 @@ impl Job {
                 repair: None,
                 lost: Vec::new(),
                 repairs: 0,
+                encoded_again: false,
             },
         }
     }
@@ -1306,7 +1323,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let now = core.now_ms();
         let mut turned = 0;
-        for (_, job) in jobs {
+        for (moved_at, job) in jobs {
             if !job.due(now, core.started_ms) {
                 continue;
             }
@@ -1317,6 +1334,10 @@ impl<D: Driver + 'static> Engine<D> {
             else {
                 continue;
             };
+            let due_at = moved_at.max(job.record.next_at_ms);
+            let waited = u64::try_from(now.saturating_sub(due_at)).unwrap_or(0);
+            (METRICS.publication_turn_wait_seconds)
+                .observe_duration(std::time::Duration::from_millis(waited));
             let engine = self.clone();
             let spawned = std::thread::Builder::new()
                 .name("engine-publication".to_owned())
@@ -1336,7 +1357,8 @@ impl<D: Driver + 'static> Engine<D> {
         turned
     }
 
-    /// Cancels a job: it ends `cancelled`, and the step in flight is stopped.
+    /// Cancels a job: it ends `cancelled`, the step in flight is stopped, and what its sends left
+    /// open at the origin is aborted once nothing sends to it.
     pub fn cancel_publication(&self, artifact: ArtifactId) -> Result<Option<PublicationStatus>> {
         let core = &self.core;
         core.check_alive()?;
@@ -1353,8 +1375,12 @@ impl<D: Driver + 'static> Engine<D> {
             job.ended_at_ms = Some(core.now_ms());
             job.record.fence = fence.saturating_add(1);
             if swap(core, from, &job)? {
-                if let Err(error) = core.publication.cancel(artifact, fence) {
-                    tracing::warn!(%artifact, %error, "a cancelled publication's step did not stop");
+                match core.publication.cancel(artifact, fence) {
+                    Ok(()) => abort_left(core, artifact, &job.record.uploads),
+                    // The origin would keep a part that comes after the abort of its upload.
+                    Err(error) => {
+                        tracing::warn!(%artifact, %error, uploads = ?job.record.uploads.keys(), "a cancelled publication's step did not stop: its uploads stay open until the origin's own rule ends them");
+                    }
                 }
                 return Ok(Some(job.status()));
             }
@@ -1394,7 +1420,7 @@ impl<D: Driver + 'static> Engine<D> {
         record.next_at_ms = 0;
         record.step = StepKind::Encode;
         record.encoded = None;
-        record.uploads.clear();
+        let left = std::mem::take(&mut record.uploads);
         record.location = None;
         record.copies.clear();
         record.reason = None;
@@ -1402,7 +1428,12 @@ impl<D: Driver + 'static> Engine<D> {
         record.repair = None;
         record.repairs = 0;
         record.lost.clear();
-        swap(core, from, &job)
+        let started = swap(core, from, &job)?;
+        if started {
+            // Its sends store under a new plan's keys: nothing goes on with these.
+            abort_left(core, artifact, &left);
+        }
+        Ok(started)
     }
 
     /// The commit of a published root was refused: a condemnation took the copies it names of
@@ -1543,6 +1574,25 @@ impl<D: Driver + 'static> Engine<D> {
             }
             job.record.lost.clear();
         }
+        // Held until the row says what the encode left. A publication is what lets the node drop
+        // its own copies, so it is admitted above the level that other work stops at, wherever the
+        // filesystem can hold what it writes beside what every capture and job is about to.
+        let _room = if job.phase == JobPhase::Encoding {
+            let need = encode_need(&job.record);
+            match core.ledger.relieving(&core.publication_dir(), &need) {
+                Ok(room) => Some(room),
+                Err(refused) => {
+                    let from = job.phase;
+                    let next = Next::Unanswered {
+                        retryable: true,
+                        reason: refused.to_string(),
+                    };
+                    return swap(core, from, &self.settle_step(job, next));
+                }
+            }
+        } else {
+            None
+        };
         let artifact = job.artifact_id;
         let operation = job.record.operation_id;
         let step = match job.phase {
@@ -1585,6 +1635,7 @@ impl<D: Driver + 'static> Engine<D> {
             .publication
             .publish(job.record.sandbox_id, artifact, fence, &value);
         kp::kp_pj2(&operation);
+        let heard = answered.is_ok();
         let next = match answered {
             Ok(value) => outcome_of(value),
             Err(error) => {
@@ -1615,17 +1666,18 @@ impl<D: Driver + 'static> Engine<D> {
         {
             crate::entry::flat_build::link_image(core, chain, &image);
         }
-        if recorded && let Err(error) = core.publication.acknowledge(artifact, fence) {
+        // An outcome that nobody heard is not acknowledged: what a send stored is found by its plan,
+        // which goes with a send that ended.
+        if recorded
+            && (heard || moved.phase == JobPhase::Failed)
+            && let Err(error) = core.publication.acknowledge(artifact, fence)
+        {
             tracing::debug!(%artifact, fence, %error, "a step's outcome was not forgotten");
         }
         // A job that failed for good releases what its sends left open: no step will finish
         // those uploads.
-        if recorded
-            && moved.phase == JobPhase::Failed
-            && !moved.record.uploads.is_empty()
-            && let Err(error) = core.publication.abort_uploads(&moved.record.uploads)
-        {
-            tracing::warn!(%artifact, %error, "a failed job's open uploads were not aborted");
+        if recorded && moved.phase == JobPhase::Failed {
+            abort_left(core, artifact, &moved.record.uploads);
         }
         Ok(recorded)
     }
@@ -1730,15 +1782,7 @@ impl<D: Driver + 'static> Engine<D> {
                     .inc();
                 tracing::warn!(artifact = %moved.artifact_id, layers = names.len(), first = ?names.first(), "the origin does not hold a registered layer that a publication named: the base is encoded");
                 moved.phase = JobPhase::Encoding;
-                let record = &mut moved.record;
-                record.step = StepKind::Encode;
-                record.encoded = None;
-                record.repair = None;
-                record.copies.clear();
-                record.uploads.clear();
-                record.attempt = 0;
-                record.next_at_ms = 0;
-                record.reason = None;
+                moved.record.owe_encode();
             }
             Next::Outcome(PublicationOutcome::Unreferenced { names })
                 if moved.phase == JobPhase::Sending
@@ -1755,6 +1799,21 @@ impl<D: Driver + 'static> Engine<D> {
                 record.attempt = 0;
                 record.next_at_ms = 0;
                 record.reason = None;
+            }
+            // What the encode laid out is not here, or its record does not read, as after a host
+            // that lost its power: the checkpoint is encoded once more. A checkpoint that is gone
+            // too ends the job at that step.
+            Next::Outcome(PublicationOutcome::Gone)
+                if moved.phase == JobPhase::Sending && !moved.record.encoded_again =>
+            {
+                tracing::warn!(artifact = %moved.artifact_id, "a publication's send found nothing laid out: it is encoded once more");
+                moved.phase = JobPhase::Encoding;
+                let record = &mut moved.record;
+                record.encoded_again = true;
+                // The send after it stores the same objects, and goes on where this one stopped.
+                let uploads = std::mem::take(&mut record.uploads);
+                record.owe_encode();
+                record.uploads = uploads;
             }
             Next::Outcome(PublicationOutcome::Gone) => fail(
                 &mut moved,
@@ -1780,6 +1839,46 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         moved
+    }
+}
+
+/// What the encode of a job writes into the publication store at most: the written bytes of its
+/// memory image and of its disk's deltas, or of its flat disk. The base of a disk is not counted:
+/// the store holds its layer from the first publication over it on.
+fn encode_need(record: &JobRecord) -> crate::ledger::Need {
+    use agentrun_publication::MemoryPlan;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    let directory = Path::new(&record.directory);
+    let written = |path: &Path| {
+        std::fs::metadata(path).map_or(0u64, |meta| meta.blocks().saturating_mul(512))
+    };
+    let memory = match &record.encode.memory {
+        Some(MemoryPlan::Encode { image, .. }) => written(&directory.join(&image.image)),
+        _ => 0,
+    };
+    let disk = match &record.encode.disk {
+        Some(DiskPlan::Local(local)) => local.deltas.iter().map(|delta| written(delta)).sum(),
+        Some(DiskPlan::Cut(cut)) => cut.checkpoints.iter().map(|delta| written(delta)).sum(),
+        Some(DiskPlan::Flat(flat)) => written(&directory.join(&flat.blob)),
+        Some(DiskPlan::Blob) | None => 0u64,
+    };
+    crate::ledger::Need {
+        output: memory.saturating_add(disk),
+        ..crate::ledger::Need::default()
+    }
+}
+
+/// Aborts the uploads that the sends of an ended job left open at the origin.
+fn abort_left<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+    uploads: &std::collections::BTreeMap<String, String>,
+) {
+    if !uploads.is_empty()
+        && let Err(error) = core.publication.abort_uploads(uploads)
+    {
+        tracing::warn!(%artifact, %error, uploads = ?uploads.keys(), "an ended job's open uploads were not aborted");
     }
 }
 

@@ -10,6 +10,9 @@ use super::{JobPhase, PublicationKind, PublicationOrder};
 use crate::testing::{FakeNode, mutation};
 use crate::{Clock, SnapshotRequest};
 
+#[path = "publish_through.test.rs"]
+mod through;
+
 /// A checkpoint of a running sandbox of the node.
 pub(crate) fn snapshot(node: &FakeNode) -> ArtifactId {
     snapshot_of(node, node.create())
@@ -477,6 +480,53 @@ fn a_terminal_failure_ends_the_job_failed() {
 }
 
 #[test]
+fn a_send_that_finds_nothing_laid_out_has_the_checkpoint_encoded_once_more() {
+    let encoded = || PublicationOutcome::Encoded {
+        content: agentrun_publication::EncodedContent {
+            manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+            manifest: "{}".to_owned(),
+            memory_chain: None,
+            rootfs_chain: None,
+            objects: 1,
+            bytes: 1,
+        },
+    };
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher.state.lock().outcomes = vec![encoded(), PublicationOutcome::Gone];
+    // The node lost its power after the encode: its record does not read, the checkpoint does.
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 2);
+    assert_eq!(node.publisher.ran(artifact, StepKind::Send), 2);
+
+    // One that finds nothing again ends the job: something takes what each encode lays out.
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher.state.lock().outcomes = vec![
+        encoded(),
+        PublicationOutcome::Gone,
+        encoded(),
+        PublicationOutcome::Gone,
+    ];
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Failed
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 2);
+}
+
+#[test]
 fn a_publication_names_the_closure_as_its_seal_saw_it() {
     let node = FakeNode::new();
     let engine = node.engine();
@@ -544,6 +594,40 @@ fn a_terminal_failure_aborts_the_uploads_its_sends_left_open() {
         JobPhase::Failed
     );
     assert_eq!(node.publisher.state.lock().aborted, vec![open]);
+}
+
+#[test]
+fn an_encode_waits_until_the_disk_can_hold_what_it_writes() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    let mut asked = order(artifact, OperationId::new_create());
+    asked.encode.memory = Some(agentrun_publication::MemoryPlan::Blob);
+    let delta = node.dir.path().join("sealed.cow");
+    std::fs::write(&delta, vec![7u8; 1 << 20]).unwrap();
+    asked.encode.disk = Some(agentrun_publication::DiskPlan::Cut(
+        agentrun_publication::CutDisk {
+            file: "rootfs.img".to_owned(),
+            checkpoints: vec![delta],
+            referenced: node.dir.path().join("chain.json"),
+            compression: agentrun_publication::Compression::Lz4,
+        },
+    ));
+    // The filesystem has room for a part of the delta. The mark that other work stops at is passed
+    // long before that, and is not what an encode stops at.
+    node.disk.set(1 << 30, 512 << 10);
+    engine.ensure_publication(asked).unwrap();
+    let waits = engine.turn_publication(artifact).unwrap();
+    assert_eq!(waits.phase, JobPhase::Encoding);
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 0);
+    node.disk.set(1 << 30, 4 << 20);
+    node.clock.advance(3_600_000);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 1);
+    assert!(engine.core.ledger.idle());
 }
 
 #[test]
@@ -1357,24 +1441,48 @@ fn disk_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
 /// A local node whose template's disk stands on `base`.
 pub(crate) fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
     let node = FakeNode::local();
-    let local = node.local.as_ref().unwrap();
-    let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
-    record.disk_base = base.map(std::path::Path::to_path_buf);
-    local.install_template(record).unwrap();
+    stand_on(&node, base);
     node
 }
 
-/// A node of local disks whose template disk stands on a sparse base in `dir` of the disk's
-/// size that holds an ext4 superblock (4 KiB blocks): a disk that the node may publish written.
+/// The disk of the node's template stands on `base` from here on.
+fn stand_on(node: &FakeNode, base: Option<&std::path::Path>) {
+    let local = node.local.as_ref().unwrap();
+    let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
+    record.disk_base = base.map(std::path::Path::to_path_buf);
+    if let Some(base) = base {
+        let size = std::fs::metadata(base).unwrap().len();
+        record.disk_mib = size >> 20;
+        let agentrun_vmm_ir::Root::Block {
+            backing: agentrun_vmm_ir::RootBacking::LocalChain { size_bytes, .. },
+            ..
+        } = &mut record.spec.root
+        else {
+            panic!("{:?}", record.spec.root);
+        };
+        *size_bytes = size;
+    }
+    local.install_template(record).unwrap();
+}
+
+/// A node of local disks whose template disk stands on an ext4 base in `dir`.
 pub(crate) fn local_node_over_ext4(dir: &std::path::Path) -> FakeNode {
+    let node = FakeNode::local();
+    stand_on_ext4(&node, dir, 1_024);
+    node
+}
+
+/// The disk of the node's template is from here on one of `mib` MiB, on a sparse base in `dir` that
+/// holds an ext4 superblock (4 KiB blocks): a disk that the node may publish written.
+fn stand_on_ext4(node: &FakeNode, dir: &std::path::Path, mib: u64) {
     let base = dir.join("base.ext4");
     let file = std::fs::File::create(&base).unwrap();
-    file.set_len(1_024 << 20).unwrap();
+    file.set_len(mib << 20).unwrap();
     let mut superblock = [0u8; 1024];
     superblock[0x18] = 2;
     superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
     std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024).unwrap();
-    local_node_over(Some(&base))
+    stand_on(node, Some(&base));
 }
 
 #[test]

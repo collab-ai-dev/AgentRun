@@ -397,7 +397,7 @@ impl RemoteStore for AdmittedReads {
             .objects
             .iter()
             .map(|object| ObjectRead {
-                name: object.blob.clone(),
+                name: object.name.to_string(),
                 copy: Some(object.copy),
             })
             .collect();

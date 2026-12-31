@@ -803,3 +803,64 @@ fn a_served_root_whose_chain_the_node_was_not_told_is_refused_untouched() {
         .unwrap();
     assert!(planned.is_none(), "no capture is planned");
 }
+
+#[test]
+fn an_aged_entry_whose_layer_an_owner_names_serves_the_next_publication() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let images = tempfile::tempdir().unwrap();
+    let image = images.path().join("image");
+    fs::write(&image, vec![6; 8192]).unwrap();
+    let layer = agentrun_publication::disk::image_layer(
+        &store,
+        &image,
+        Default::default(),
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    crate::entry::held::keep_entry(
+        &crate::entry::held::imports_dir(&node.settings.data_dir).join("m.entry"),
+        ObjectDigest::from_bytes([8; 32]),
+        &[content(&layer.name)],
+    );
+    let entries = || agentrun_publication::disk::cache_entries(&store).unwrap();
+    let aged = std::time::SystemTime::now() - 2 * super::CACHE_KEPT;
+    fs::File::options()
+        .write(true)
+        .open(&entries()[0].path)
+        .unwrap()
+        .set_modified(aged)
+        .unwrap();
+    assert_eq!(engine.maintain(None).retired, 0);
+    // It stands, as one used now: no pass looks at its owners again before its hour is over.
+    let kept = entries();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].used > aged + super::CACHE_KEPT);
+    node.clock.advance(5_000);
+    assert_eq!(engine.maintain(None).retired, 0);
+    assert!(store.holds(&layer.name, layer.encoded_size));
+}
+
+#[test]
+fn what_a_dead_encode_left_half_made_goes_after_a_day() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let left = |name: &str, age: Duration| {
+        let path = store.objects().join(".staging").join(name);
+        fs::write(&path, b"half").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        path
+    };
+    let old = left("memory.1.partial", super::HALF_MADE_KEPT);
+    let young = left("memory.2.partial", super::HALF_MADE_KEPT / 24);
+    engine.maintain(None);
+    assert!(!old.exists());
+    assert!(young.exists());
+}

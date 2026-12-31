@@ -16,7 +16,7 @@ use agentrun_domain::Size;
 use agentrun_error::{BoxError, InternalCode};
 use agentrun_identity::{ContentDigest, ObjectDigest, SandboxId};
 use agentrun_internal_api::models as internal;
-use agentrun_node::subsystems::SeedPeer;
+use agentrun_node::subsystems::{MAX_SOURCE_ADDRESSES, SeedPeer, is_endpoint_id};
 use agentrun_node::subsystems::{PublishedCheckpoint, PublishedReader};
 use agentrun_node::{RegisteredRoot, RemoteCheckpoint, RemoteDisk};
 
@@ -78,14 +78,17 @@ fn boxed(error: NodeApiError) -> BoxError {
     BoxError::new(error)
 }
 
-/// A holder as a seed names it; one whose addresses do not parse is left out.
+/// A holder as a seed names it; one with no address, or one that does not parse, is left out: the
+/// remote process refuses a seed with such a peer whole.
 fn seed_peer(holder: &internal::PeerHolder) -> Option<SeedPeer> {
     let direct_addresses = holder
         .direct_addresses
         .iter()
         .map(|address| address.parse())
+        .take(MAX_SOURCE_ADDRESSES)
         .collect::<Result<Vec<std::net::SocketAddr>, _>>()
-        .ok()?;
+        .ok()
+        .filter(|addresses| !addresses.is_empty() && is_endpoint_id(&holder.endpoint_id))?;
     Some(SeedPeer {
         endpoint: holder.endpoint_id.clone(),
         node_instance: format!(

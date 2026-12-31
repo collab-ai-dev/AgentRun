@@ -132,3 +132,32 @@ fn a_filesystem_has_room_up_to_the_mark_and_none_where_it_cannot_be_measured() {
         assert_eq!(room.refusal("a start", dir).is_some(), refused, "{used:?}");
     }
 }
+
+/// What is placed asks the last reading: a filesystem that does not answer holds up only the
+/// thread that measures.
+#[test]
+fn a_directory_is_judged_by_its_last_reading() {
+    let meter = Arc::new(Scripted(Mutex::new(None)));
+    let set = |used: u64| {
+        *meter.0.lock() = Some(DiskReading {
+            size: 100,
+            available: 100 - used,
+        });
+    };
+    set(50);
+    let dirs = [std::path::PathBuf::from("/d0"), "/d1".into()];
+    let readings = Arc::new(DiskReadings::new(
+        Arc::clone(&meter) as Arc<dyn DiskMeter>,
+        &dirs,
+    ));
+    let room = DiskRoom::new(Arc::clone(&readings) as Arc<dyn DiskMeter>, 950_000);
+    set(99);
+    // The filesystem is held as it would be by a call that waits: no question reaches it.
+    let waits = meter.0.lock();
+    assert!(dirs.iter().all(|dir| room.has_room(dir)));
+    drop(waits);
+    // No directory of the node is measured as it is asked for.
+    assert!(!room.has_room(std::path::Path::new("/elsewhere")));
+    readings.refresh();
+    assert!(dirs.iter().all(|dir| !room.has_room(dir)));
+}

@@ -1076,12 +1076,14 @@ fn a_compression_has_one_spelling_wherever_it_is_named() {
         let object: internal::ObjectCompression = serde_json::from_value(value.clone()).unwrap();
         let memory: internal::MemoryCompression = serde_json::from_value(value).unwrap();
         assert_eq!((&object.to_string(), &memory.to_string()), (text, text));
-        assert_eq!(&capture(text).unwrap().as_str(), text);
+        assert_eq!(&capture(text).unwrap().to_string(), text);
         let image = image(text).unwrap();
         assert!(!images.contains(&image), "{text}");
         images.push(image);
     }
-    for text in ["", "LZ4", "zstd", "zstd:", "zstd:0", "zstd:23", "gzip"] {
+    for text in [
+        "", "LZ4", "zstd", "zstd:", "zstd:0", "zstd:23", "zstd:03", "gzip",
+    ] {
         let value = serde_json::Value::from(text);
         serde_json::from_value::<internal::ObjectCompression>(value.clone()).unwrap_err();
         serde_json::from_value::<internal::MemoryCompression>(value).unwrap_err();

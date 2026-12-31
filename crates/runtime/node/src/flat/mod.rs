@@ -27,7 +27,8 @@ pub use catalog::{Evicted, FlatCatalog, FlatLease, ImageView, Installed, Offer, 
 pub(crate) use checkpoints::CheckpointChains;
 pub(crate) use disk::eviction_need;
 pub use disk::{
-    DiskGuardReport, DiskMeter, DiskReading, DiskRoom, DiskWatermarks, Unmeasured, guard, percent,
+    DiskGuardReport, DiskMeter, DiskReading, DiskReadings, DiskRoom, DiskWatermarks, Unmeasured,
+    guard, percent,
 };
 pub use entry::{
     ENTRY_FILE, EntryFile, FlatEntry, GenerationNames, IMAGE_FILE, ImageId, ReadRun, STAGING_DIR,

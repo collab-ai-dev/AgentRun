@@ -585,7 +585,7 @@ impl<D: Driver + 'static> Engine<D> {
         core.check_alive()?;
         let operation = mutation.operation_id;
         let settings = core.settings.rootfs;
-        let compression = settings.compression.as_str();
+        let compression = settings.compression.to_string();
         crate::entry::trim::trim_before_capture(core, sandbox, operation);
         let _lock = core.lock(sandbox, Access::Mutate)?;
         // The answer stands whatever became of the sandbox since.

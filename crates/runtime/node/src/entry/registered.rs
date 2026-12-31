@@ -321,7 +321,7 @@ fn read_chain(
         return Err(unavailable(format!("the document at {key} is not {name}")));
     }
     let document = DiskChainDocument::decode(&bytes)
-        .map_err(|error| unavailable(format!("the document at {key} does not decode: {error}")))?
+        .map_err(|error| EngineError::undecoded(format!("the document at {key}"), &error))?
         .into_parts()
         .0;
     Ok((bytes, document))
@@ -385,9 +385,8 @@ pub fn read_registered(
             )));
         }
     };
-    let mut images = Vec::with_capacity(named.len());
-    for (digest, role) in named {
-        let manifest = manifest_of(&template.lower_manifests, &digest)?;
+    let image_of = |(digest, role): &(ContentDigest, RootRole)| -> Result<Vec<u8>> {
+        let manifest = manifest_of(&template.lower_manifests, digest)?;
         let chain = manifest
             .blobs
             .iter()
@@ -395,15 +394,30 @@ pub fn read_registered(
             .ok_or_else(|| unavailable(format!("the manifest {digest} names no chain")))?;
         let key = template.key_of(&chain.digest.to_string());
         let (bytes, image) = read_chain(reads, &key, &chain.digest, deadline_unix_ms)?;
-        if image.root != role {
+        if image.root != *role {
             return Err(unavailable(format!(
                 "the image {digest} is a `{}`, not the `{}` its root names",
                 image.root.kind(),
                 role.kind()
             )));
         }
-        images.push(bytes);
-    }
+        Ok(bytes)
+    };
+    // Every image is known once the root is read, so they are asked for at once: one after another,
+    // each would add its round trips to a template's first start. A root names a few.
+    let read: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
+        let asked: Vec<_> = (named.iter())
+            .map(|named| scope.spawn(|| image_of(named)))
+            .collect();
+        (asked.into_iter())
+            .map(|asked| {
+                asked
+                    .join()
+                    .unwrap_or_else(|_| Err(unavailable("a read of an image's document ended")))
+            })
+            .collect()
+    });
+    let images = read.into_iter().collect::<Result<Vec<_>>>()?;
     Ok(RegisteredRoot {
         template,
         root,
@@ -503,7 +517,7 @@ fn host_path(path: &Path) -> Result<HostPath> {
 fn decode(bytes: &[u8]) -> Result<DiskChainDocument> {
     DiskChainDocument::decode(bytes)
         .map(|frozen| frozen.into_parts().0)
-        .map_err(|error| unavailable(format!("a template's chain does not decode: {error}")))
+        .map_err(|error| EngineError::undecoded("a template's chain", &error))
 }
 
 /// The guest and the root's sectors of a whole disk of `runtime` on a node of `own`: it boots only

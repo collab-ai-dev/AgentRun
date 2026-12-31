@@ -166,6 +166,10 @@ struct HostState {
     /// The memory layers each restore over layers was lent: its base, its layers (newest first)
     /// and its run table.
     restored_layers: Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)>,
+    /// The captures that wrote a guest's memory.
+    memory_captures: u64,
+    /// A guest writes no page of its memory layer but those that the test writes.
+    guests_write_nothing: bool,
     calls: Vec<&'static str>,
     /// The CPU time every VMM reads, in microseconds past its 1 ms start.
     cpu_usec: u64,
@@ -238,6 +242,11 @@ impl FakeHost {
         self.state.lock().given_back.clone()
     }
 
+    /// The number that a guest last wrote into its memory's second page, before a capture of it.
+    pub fn memory_written(&self) -> u64 {
+        self.state.lock().memory_captures
+    }
+
     /// Every running VMM holds `queues` TAP queues, which a restarted node takes back.
     pub fn hold_tap_queues(&self, queues: usize) {
         self.state.lock().tap_queues = queues;
@@ -290,6 +299,11 @@ impl FakeHost {
     /// Each read-ahead asked so far: the image and its runs.
     pub fn read_aheads(&self) -> Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)> {
         self.state.lock().read_aheads.clone()
+    }
+
+    /// From here on a guest writes no page of its memory layer but those that the test writes.
+    pub fn guests_write_nothing(&self) {
+        self.state.lock().guests_write_nothing = true;
     }
 
     /// The memory layers each restore over layers was lent, in order.
@@ -710,7 +724,24 @@ impl FakeDriver {
                             .parent()
                             .map(|dir| dir.join("memory.cow"))
                     });
-                if writer.is_some_and(|writer| writer.is_file()) {
+                if let Some(writer) = writer.filter(|writer| writer.is_file()) {
+                    if state.guests_write_nothing {
+                        return Ok(());
+                    }
+                    // The guest wrote its second page since the capture before.
+                    state.memory_captures += 1;
+                    let mut page = [0u8; 4096];
+                    page[..8].copy_from_slice(&state.memory_captures.to_le_bytes());
+                    let file = fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(&writer)
+                        .unwrap();
+                    let io = agentrun_cow::PositionalIo::new(file.try_clone().unwrap());
+                    let header = agentrun_cow::file::read_header(&io).unwrap();
+                    // A writer owns the blocks that its file has bytes for.
+                    let at = header.layout().block_offset(1);
+                    std::os::unix::fs::FileExt::write_all_at(&file, &page, at).unwrap();
                     Ok(())
                 } else {
                     Err(DriverError::failed(
@@ -743,14 +774,29 @@ impl FakeDriver {
         };
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join(MEMORY_FILE), b"memory").unwrap();
-        if self.host.state.lock().firecracker_memory {
-            // The guest's memory, holes past the bytes written: a base a layer lies over.
-            fs::OpenOptions::new()
+        let captures = {
+            let mut state = self.host.state.lock();
+            // A capture in layers wrote the guest's page into its layer before, and has no image
+            // of its own.
+            let layered = state.forms.last() == Some(&agentrun_vmm_driver::MemoryForm::Layered);
+            if !layered {
+                state.memory_captures += 1;
+            }
+            (state.firecracker_memory && !layered).then_some(state.memory_captures)
+        };
+        if let Some(captures) = captures {
+            // The guest's memory, holes past the bytes written: a base a layer lies over. It wrote
+            // its second page since the capture before.
+            use std::os::unix::fs::FileExt;
+            let memory = fs::OpenOptions::new()
                 .write(true)
                 .open(dir.join(MEMORY_FILE))
-                .unwrap()
-                .set_len(description.memory_bytes().div_ceil(4096) * 4096)
                 .unwrap();
+            let len = description.memory_bytes().div_ceil(4096) * 4096;
+            memory.set_len(len).unwrap();
+            if len > 4096 {
+                memory.write_all_at(&captures.to_le_bytes(), 4096).unwrap();
+            }
         }
         let bytes = serde_json::to_vec(&FakeCheckpoint {
             template,
@@ -4546,6 +4592,116 @@ pub struct PublisherState {
     pub stop_encodes: Vec<(ArtifactId, agentrun_identity::ChainIdentity)>,
     /// The chain a stop's encode over rounds answers, where set.
     pub stop_chain: Option<agentrun_identity::ChainIdentity>,
+    /// The step runner itself, which carries out every step.
+    pub real: Option<Arc<RealSteps>>,
+}
+
+/// A registry that knows no copy.
+#[derive(Clone, Copy, Debug)]
+pub struct NoCopies;
+
+impl agentrun_publication::target::CopyRegistry for NoCopies {
+    async fn present(
+        &self,
+        _origin: &str,
+        names: &[agentrun_artifact_format::ObjectName],
+    ) -> Result<Vec<Option<agentrun_identity::CopyId>>, BoxError> {
+        Ok(vec![None; names.len()])
+    }
+}
+
+/// The step runner of the remote process, in this one, over the node's publication store and a
+/// directory for an origin.
+#[derive(Debug)]
+pub struct RealSteps {
+    runtime: tokio::runtime::Runtime,
+    publisher: agentrun_publication::runner::Publisher<
+        agentrun_publication::target::OriginTarget,
+        NoCopies,
+    >,
+    origin: agentrun_origin::Origin,
+    /// Which answer from here on is lost, the step having run: 1 the next, 0 none.
+    pub lost: std::sync::atomic::AtomicU32,
+}
+
+impl RealSteps {
+    /// The runner of a node with `settings`, its journal and its origin in `dir`.
+    pub fn over(settings: &EngineSettings, dir: &Path) -> RealSteps {
+        let origin = agentrun_origin::DirectoryOrigin::new("o1", &dir.join("origin")).unwrap();
+        let origin = agentrun_origin::Origin::Directory(origin);
+        let publisher = agentrun_publication::runner::Publisher::new(
+            crate::entry::maintenance::publication_store(settings).unwrap(),
+            agentrun_publication::journal::StepJournal::open(&dir.join("steps")).unwrap(),
+            Arc::new(agentrun_publication::target::OriginTarget::new(
+                origin.clone(),
+            )),
+            NoCopies,
+            "agentrun-test 1",
+            agentrun_publication::runner::StepLanes::default(),
+        );
+        RealSteps {
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+            publisher,
+            origin,
+            lost: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The answer of the `nth` step from here on is lost.
+    pub fn lose_answer_of(&self, nth: u32) {
+        self.lost.store(nth, Ordering::Relaxed);
+    }
+
+    fn publish(&self, fence: u64, step: PublicationStep) -> Result<serde_json::Value, BoxError> {
+        let ran = self.runtime.block_on(self.publisher.publish(fence, step));
+        let left = self.lost.load(Ordering::Relaxed);
+        self.lost.store(left.saturating_sub(1), Ordering::Relaxed);
+        if left == 1 {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a publication step".to_owned(),
+                reason: "the answer was lost".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        }
+        let record = ran.map_err(BoxError::new)?;
+        Ok(serde_json::to_value(&record.outcome).unwrap())
+    }
+
+    /// The object under `key` of the origin.
+    pub fn fetch(&self, key: &str) -> Vec<u8> {
+        self.runtime.block_on(async {
+            let meta = self.origin.head(key).await.unwrap().expect(key);
+            let bounds = agentrun_origin::ReadBounds {
+                timeout: Duration::from_secs(5),
+                deadline: None,
+            };
+            let mut stream = (self.origin.read_range(key, 0, meta.size, bounds))
+                .await
+                .unwrap();
+            stream.collect().await.unwrap().to_vec()
+        })
+    }
+
+    /// How many objects the origin holds under `prefix`.
+    pub fn stored(&self, prefix: &str) -> usize {
+        self.runtime.block_on(async {
+            let mut stored = 0;
+            let mut token: Option<String> = None;
+            loop {
+                let page = self.origin.list(prefix, token.as_deref()).await.unwrap();
+                stored += page.objects.len();
+                match page.next {
+                    Some(next) => token = Some(next),
+                    None => return stored,
+                }
+            }
+        })
+    }
 }
 
 /// The fake remote process's publication steps: each outcome is recorded under its fence
@@ -4592,6 +4748,10 @@ impl crate::subsystems::Publication for FakePublisher {
                 retryable,
                 location: snafu::location!(),
             }));
+        }
+        if let Some(real) = state.real.clone() {
+            drop(state);
+            return real.publish(fence, step);
         }
         if let Some((kind, recorded, outcome)) = state.recorded.get(&artifact) {
             if *recorded == fence && *kind == step.kind() {
@@ -4640,8 +4800,12 @@ impl crate::subsystems::Publication for FakePublisher {
     }
 
     fn acknowledge(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
-        self.state.lock().acknowledged.push((artifact, fence));
-        Ok(())
+        let mut state = self.state.lock();
+        state.acknowledged.push((artifact, fence));
+        match &state.real {
+            Some(real) => (real.publisher.acknowledge(artifact, fence)).map_err(BoxError::new),
+            None => Ok(()),
+        }
     }
 
     fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
@@ -4755,6 +4919,8 @@ pub struct FakeRemote {
     pub loses_flattens: std::sync::atomic::AtomicBool,
     /// Whether it serves the hydration's fills.
     pub serves_fills: std::sync::atomic::AtomicBool,
+    /// So many of the next fills and fetches panic.
+    pub panics: std::sync::atomic::AtomicUsize,
     /// Every fill asked.
     pub fills: Mutex<Vec<agentrun_node_channel::records::jobs::HydrationJob>>,
     /// Every fill's cancel asked, by key.
@@ -4766,8 +4932,6 @@ pub struct FakeRemote {
     /// Whether a fill waits, before it writes anything, until [`FakeRemote::release_fills`].
     pub fill_paused: Mutex<bool>,
     fill_released: parking_lot::Condvar,
-    /// The bytes the cache already holds of each hot fill's range, by key; none holds nothing.
-    pub hot_held: Mutex<BTreeMap<String, u64>>,
     /// Every set of ranges withdrawn.
     pub forgets: Mutex<Vec<agentrun_node_channel::records::jobs::ForgetRanges>>,
     /// Whether it lets go of nothing.
@@ -4785,6 +4949,12 @@ pub struct FakeRemote {
 }
 
 impl FakeRemote {
+    fn panics_now(&self) {
+        let one_less = |left: usize| left.checked_sub(1);
+        let left = (self.panics).fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        assert!(left.is_err(), "a panic a test asked for");
+    }
+
     /// Lets the fills a pause holds go on, and the fills after them run at once.
     pub fn release_fills(&self) {
         *self.fill_paused.lock() = false;
@@ -4844,6 +5014,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         };
         self.fetches.fetch_add(1, Ordering::SeqCst);
         self.purposes.lock().push(purpose.clone());
+        self.panics_now();
         // The delay ends with the caller's interest, as a real fetch does.
         let until = Instant::now() + *self.delay.lock();
         while Instant::now() < until {
@@ -5102,6 +5273,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         use agentrun_node_channel::records::RecordVersion;
         use agentrun_node_channel::records::jobs::{Fate, HydratorOutcome, ObjectFate};
         self.fills.lock().push(job.clone());
+        self.panics_now();
         {
             let mut paused = self.fill_paused.lock();
             while *paused {
@@ -5114,7 +5286,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             .objects
             .iter()
             .map(|object| {
-                let name = agentrun_artifact_format::ObjectName::Content(object.digest).to_string();
+                let name = object.name.to_string();
                 let path = into.join(&name);
                 let fate = if path.exists() {
                     Fate::Held
@@ -5133,7 +5305,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                     }
                 };
                 ObjectFate {
-                    digest: object.digest,
+                    name: object.name,
                     fate,
                 }
             })
@@ -5141,21 +5313,19 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         // A hot fill warms one range of 64 KiB, named by its key.
         let hot = job.hot.as_ref().map(|_| {
             let digest = agentrun_identity::ObjectDigest::of_bytes(job.key.as_bytes());
-            let held = self.hot_held.lock().get(&job.key).copied().unwrap_or(0);
             agentrun_node_channel::records::jobs::HotOutcome {
                 ranges: vec![agentrun_node_channel::records::jobs::HotRange {
                     kind: job.kind,
                     source: "manifest".to_owned(),
-                    blob: agentrun_artifact_format::ObjectName::Content(digest).to_string(),
-                    digest,
+                    name: agentrun_artifact_format::ObjectName::Content(digest),
                     size: 1 << 20,
                     extents: vec![agentrun_node_channel::records::backing::LogicalExtent {
                         offset: 0,
                         length: 64 << 10,
                     }],
                 }],
-                held_bytes: held,
-                fetched_bytes: (64 << 10) - held.min(64 << 10),
+                held_bytes: 0,
+                fetched_bytes: 64 << 10,
                 cut_bytes: 4 << 10,
                 failure: None,
             }

@@ -14,7 +14,7 @@ use agentrun_chains::{ChainContent, DiskChain, Writer, WriterOptions};
 use agentrun_cow::delta::BLOCK;
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_error::BoxError;
-use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch, SECTOR};
+use agentrun_layer_codec::{ByteSource, ChainReader, PassBlocks, ReadScratch, SECTOR};
 use agentrun_publication::store::FileSource;
 
 use crate::error::EngineError;
@@ -170,7 +170,8 @@ pub(crate) fn write_disk(
                 .map(|path| FileSource::open(path))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(of("open a layer"))?;
-            let reader = ChainReader::open(document, sources).map_err(of("open a chain"))?;
+            let reader = ChainReader::open_kept(document, sources, PassBlocks::for_a_pass())
+                .map_err(of("open a chain"))?;
             let size = document.virtual_size;
             room(mapped_bytes(&reader, size))?;
             let mut engine = begin(size)?;

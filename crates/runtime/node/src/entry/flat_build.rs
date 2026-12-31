@@ -1,5 +1,5 @@
 //! The build of flat memory images, on a background loop of its own: the most wanted chain whose
-//! objects the node holds whole is decoded by the remote process into the catalog's staging,
+//! objects the node holds, whole or with every chunk in its sparse cache, is decoded by the remote process into the catalog's staging,
 //! admitted by the maintenance ledger as a background job (its image's bytes its output, the
 //! chain's objects pinned), watched every second for disk pressure, described with its
 //! `read_first` and installed. One decode runs at a time, and only
@@ -20,6 +20,7 @@ use agentrun_artifact_format::{GenerationData, MemoryChainDocument, PAGE_SIZE};
 use agentrun_identity::ChainIdentity;
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenJob, IntoLayer, Onto};
+use agentrun_remote_reads::{ObjectRef, present_runs};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{Core, Engine};
@@ -30,7 +31,7 @@ use crate::flat::{
 use crate::ledger::Need;
 use crate::metrics::METRICS;
 
-/// The period of the build's loop.
+/// The longest sleep of the build's loop.
 pub const FLAT_BUILD_TICK: Duration = Duration::from_secs(5);
 
 /// How often a running decode's disk is looked at.
@@ -119,6 +120,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .filter(|(_, asked)| *asked)
                 .map(|(chain, _)| *chain),
         );
+        core.flats.nudge();
     }
 
     /// One pass of the build: the chains due, the most recently restored first, until one
@@ -208,7 +210,11 @@ fn build_one<D: Driver + 'static>(
         return Step::Offered;
     }
     let dirs = core.chain_object_dirs();
-    if !held_whole(&dirs, &document) {
+    // The generations of an image that is here are read no more: what lies over them is filled.
+    let first = offer.as_ref().map_or(0, |offer| offer.generations);
+    let first = if core.assembly.lays_parts() { first } else { 0 };
+    let chunks = core.settings.sparse_cache_dir.as_deref();
+    if !held_here(&dirs, chunks, &document, first) {
         return Step::Waiting;
     }
     if offer.is_none() {
@@ -372,6 +378,7 @@ fn build_image<D: Driver + 'static>(
         tenant_id: wanted.tenant,
         grants: Vec::new(),
         roots: core.chain_object_dirs(),
+        chunks: core.settings.sparse_cache_dir.is_some(),
         output: staged.join(IMAGE_FILE),
         onto: None,
         keep_writable: false,
@@ -482,6 +489,7 @@ fn build_part<D: Driver + 'static>(
         tenant_id: wanted.tenant,
         grants: Vec::new(),
         roots: dirs,
+        chunks: core.settings.sparse_cache_dir.is_some(),
         output: staged.clone(),
         onto: Some(Onto {
             generations: (first..=last).collect(),
@@ -626,14 +634,47 @@ fn unwritable(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o222))
 }
 
-/// Whether one of `dirs` holds each object of `document` whole.
-fn held_whole(dirs: &[PathBuf], document: &MemoryChainDocument) -> bool {
-    chain_objects(document).into_iter().all(|object| {
-        let name = object.name.to_string();
-        dirs.iter().any(|dir| {
-            std::fs::symlink_metadata(dir.join(&name))
-                .is_ok_and(|meta| meta.is_file() && meta.len() == object.size)
+/// Whether the node holds all that a decode of `document` from the generation `first` up reads: the
+/// maps of every generation, and the data of those. An object is here whole in one of `dirs`, or
+/// with every chunk of it in the sparse cache `chunks`, which a hot fill or a guest's own reads left.
+fn held_here(
+    dirs: &[PathBuf],
+    chunks: Option<&Path>,
+    document: &MemoryChainDocument,
+    first: usize,
+) -> bool {
+    let data_below: Vec<_> = (document.generations.iter().take(first))
+        .filter_map(|generation| match &generation.data {
+            GenerationData::Empty => None,
+            GenerationData::Raw { object } | GenerationData::Zfile { object, .. } => {
+                Some(object.name)
+            }
         })
+        .collect();
+    chain_objects(document)
+        .into_iter()
+        .filter(|object| !data_below.contains(&object.name))
+        .all(|object| {
+            let name = object.name.to_string();
+            dirs.iter().any(|dir| {
+                std::fs::symlink_metadata(dir.join(&name))
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == object.size)
+            }) || chunks.is_some_and(|cache| {
+                every_chunk_here(cache, &ObjectRef::new(object.name, object.size))
+            })
+        })
+}
+
+/// Whether the sparse cache at `cache` holds every chunk of `object`. It looks at the records of
+/// 64 MiB at a time and no further than the first chunk that lacks: the question is asked again at
+/// each pass for as long as the chain waits.
+fn every_chunk_here(cache: &Path, object: &ObjectRef) -> bool {
+    const LOOK: u64 = 4096;
+    let chunks = object.chunks();
+    (0..chunks).step_by(LOOK as usize).all(|first| {
+        let look = first..(first + LOOK).min(chunks);
+        present_runs(cache, object, std::slice::from_ref(&look))
+            .is_ok_and(|present| present == [look])
     })
 }
 

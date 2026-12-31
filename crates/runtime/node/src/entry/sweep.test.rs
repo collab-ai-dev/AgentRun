@@ -97,9 +97,13 @@ fn a_node_of_several_data_directories_refuses_root_full_what_its_full_shard_must
     });
     let first = node.settings.data_dir.clone();
     let second = first.join("second-data");
+    // Each shard is read again. Not the node's pressure: here the two are one filesystem, whose use
+    // is the first one's.
+    let read = || node.engine().core.disk_readings.refresh();
     // A run in the first shard: the second has no room at its boot, which ties to nothing.
     node.disk.set_at(&first, 500_000);
     node.disk.set_at(&second, 980_000);
+    read();
     let running = node.create();
     let generation = node
         .engine()
@@ -113,6 +117,7 @@ fn a_node_of_several_data_directories_refuses_root_full_what_its_full_shard_must
     assert_eq!(local.run_data_dir(running, generation), Some(first.clone()));
     node.disk.set_at(&first, 980_000);
     node.disk.set_at(&second, 500_000);
+    read();
 
     // A boot over holes ties nothing: it runs in the shard with room.
     let elsewhere = sandbox();
@@ -132,6 +137,7 @@ fn a_node_of_several_data_directories_refuses_root_full_what_its_full_shard_must
     assert!(error.is_retryable());
 
     node.disk.set_at(&first, 500_000);
+    read();
     node.engine().pause(running, pause()).unwrap();
 }
 

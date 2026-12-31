@@ -16,8 +16,8 @@
 //! and starts pulls of wanted targets, in push order, while fewer than 8 pull. Each pull runs on
 //! a thread of its own through the same flight a create of the template joins. A pull ends
 //! *held*, *busy* (every pull place taken: *wanted* again) or *failed*, retried 5 s later,
-//! doubling to 5 minutes. An accepted push and an owner's pull's end wake the owner; besides the
-//! earliest retry, a wanted target is looked at again after 1 s, since the place that was taken
+//! doubling to 5 minutes. An accepted push and an owner's pull's end wake the owner, and so does
+//! the remote process that serves again, with every failed target due; besides the earliest retry, a wanted target is looked at again after 1 s, since the place that was taken
 //! may be a create's, whose end does not wake the owner.
 
 use std::sync::Arc;
@@ -245,6 +245,21 @@ impl PushedTemplates {
             state.worker = true;
         }
         start
+    }
+
+    /// The remote process serves after it did not: each failed target is due now, and keeps its
+    /// failure count for the wait after its next failure.
+    pub fn retry_now(&self) {
+        let mut due = false;
+        for entry in &mut self.state.lock().entries {
+            if matches!(entry.phase, TargetPhase::Failed { .. }) {
+                entry.phase = TargetPhase::Wanted;
+                due = true;
+            }
+        }
+        if due {
+            self.wake_owner();
+        }
     }
 
     fn wake_owner(&self) {

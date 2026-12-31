@@ -381,6 +381,7 @@ fn run_step<D: Driver + 'static>(
         tenant_id: artifact.tenant(),
         grants: Vec::new(),
         roots: core.chain_object_dirs(),
+        chunks: false,
         output: layer.path.clone(),
         onto: Some(Onto {
             generations: placing.collect(),

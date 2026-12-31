@@ -59,7 +59,7 @@ use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
-use agentrun_layer_codec::ChainReader;
+use agentrun_layer_codec::{ChainReader, PassBlocks};
 use agentrun_publication::store::FileSource;
 use agentrun_vmm_driver::{Capture, CaptureForm, DiskFate, MemoryForm};
 use agentrun_vmm_ir::{DriveRole, HostPath, RestoreMode, Root, RootBacking, VmDescription, VmSpec};
@@ -3466,7 +3466,7 @@ fn add_layers(staged: &mut StagedDelta, disk: &PublishedDisk) -> Result<(), BoxE
         .map(|path| FileSource::open(path).map_err(BoxError::new))
         .collect::<Result<Vec<_>, BoxError>>()
         .map_err(import_error("open a layer"))?;
-    let reader = ChainReader::open(&above, sources)
+    let reader = ChainReader::open_kept(&above, sources, PassBlocks::for_a_pass())
         .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
     let mut engine = open_import(staged)?;
     crate::subsystems::disk_import::copy_layers(&reader, &mut engine, staged.size)?;

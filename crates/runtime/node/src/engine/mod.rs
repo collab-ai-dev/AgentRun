@@ -78,7 +78,7 @@ pub(crate) use wake::Wake;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{EngineError, HaltedSnafu, IoSnafu, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
-use crate::metrics::{METRICS, ObjectLabel, RowState};
+use crate::metrics::{EvictedLabel, METRICS, ObjectLabel, RowState};
 use crate::progress::{Mark, Progress, SETTLING, Stall, stall_of};
 use crate::settings::EngineSettings;
 use crate::subsystems::{
@@ -299,6 +299,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) revision_floor: revisions::RevisionFloor,
     /// The disk's last reading, in millionths used.
     pub(crate) disk_used_ppm: std::sync::atomic::AtomicU64,
+    /// The walk that measures the node's stores: only the disk's measurement takes it.
+    pub(crate) store_walk: parking_lot::Mutex<crate::store_sizes::StoreWalk>,
     pub(crate) restore_gate: RestoreGates,
     pub(crate) chores: Chores,
     /// The exits that may be deaths, each waiting for its sandbox's lock.
@@ -390,6 +392,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) round_disks: crate::entry::round_disk::RoundDisks,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
+    /// The last reading of each data directory: where new work is placed.
+    pub(crate) disk_readings: Arc<crate::flat::DiskReadings>,
     /// The delta roots of the data directories.
     pub(crate) shards: agentrun_chains::Shards,
     /// The bytes that the maintenance jobs and the pauses hold, and the room they are admitted by.
@@ -398,6 +402,9 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) homes: crate::entry::home::TemplateHomes,
     /// Wakes the lifecycle sweep before its period.
     pub(crate) sweeps: Wake<()>,
+    /// Wakes the loop that decodes memory images and lays disks out: a fill ended, or a push asks
+    /// for an image.
+    pub(crate) flats: Wake<()>,
     /// What the node reads from its origin now, and what it may read there no more.
     pub(crate) reads: Arc<crate::engine::OriginReads>,
     /// One condemnation is held or let go at a time.
@@ -580,8 +587,12 @@ impl<D: Driver + 'static> Engine<D> {
                 what: "open the data directories' delta roots",
             },
         )?;
-        assembly.judge_room_by(crate::flat::DiskRoom::new(
+        let disk_readings = Arc::new(crate::flat::DiskReadings::new(
             Arc::clone(&disk),
+            &settings.shard_dirs(),
+        ));
+        assembly.judge_room_by(crate::flat::DiskRoom::new(
+            Arc::clone(&disk_readings) as _,
             settings.disk_pressure_ppm.1,
         ));
         // Each shard keeps the flat images of its own snapshots.
@@ -613,9 +624,11 @@ impl<D: Driver + 'static> Engine<D> {
                 settings.disk_pressure_ppm.1,
             ),
             disk,
+            disk_readings,
             shards,
             homes: crate::entry::home::TemplateHomes::new(settings.sweep_interval),
             sweeps: Wake::new(),
+            flats: Wake::new(),
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
@@ -624,6 +637,9 @@ impl<D: Driver + 'static> Engine<D> {
             accepted_memory: Mutex::new(AHashMap::new()),
             revision_floor,
             disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
+            store_walk: parking_lot::Mutex::new(crate::store_sizes::StoreWalk::new(
+                crate::store_sizes::stores_of(&settings),
+            )),
             restore_gate: RestoreGates::new(restore_gate),
             chores: Chores::new(),
             deaths: Chores::new(),
@@ -788,28 +804,24 @@ impl<D: Driver + 'static> Engine<D> {
         report.images_evicted = images.images;
         report.images_evicted_bytes = images.bytes;
         report.templates_evicted = images.templates;
-        let evicted = [
-            report.evicted_bytes,
-            report.parts_evicted_bytes,
-            report.sparse_evicted_bytes,
-            report.hydrated_evicted_bytes,
-            report.laid_evicted_bytes,
-            report.landed_evicted_bytes,
-            report.scratch_evicted_bytes,
-            report.images_evicted_bytes,
-        ]
-        .into_iter()
-        .fold(0u64, u64::saturating_add);
-        if evicted > 0 {
-            crate::metrics::METRICS
-                .disk_evicted_bytes_total
-                .add(evicted);
+        for (kind, bytes) in [
+            (EvictedLabel::FlatMemory, report.evicted_bytes),
+            (EvictedLabel::MemoryParts, report.parts_evicted_bytes),
+            (EvictedLabel::SparseChunks, report.sparse_evicted_bytes),
+            (EvictedLabel::Hydrated, report.hydrated_evicted_bytes),
+            (EvictedLabel::LaidDisks, report.laid_evicted_bytes),
+            (EvictedLabel::Published, report.landed_evicted_bytes),
+            (EvictedLabel::ScratchBases, report.scratch_evicted_bytes),
+            (EvictedLabel::Images, report.images_evicted_bytes),
+        ] {
+            METRICS.disk_evicted_bytes_total.with(kind).add(bytes);
         }
         report
     }
 
     /// One turn of the disk's measurement: sets the pressure, wakes the sweep where it rose, since
-    /// only the sweep frees anything, and sums the shards' snapshots that are due.
+    /// only the sweep frees anything, sums the shards' snapshots that are due and goes on with the
+    /// walk round the node's stores.
     pub(crate) fn measure_disk(&self) {
         let core = &self.core;
         let change = self.observe_disk_pressure();
@@ -817,15 +829,22 @@ impl<D: Driver + 'static> Engine<D> {
             core.sweeps.nudge();
         }
         core.homes.measure(&core.settings.shard_dirs());
+        core.store_walk.lock().turn(
+            std::time::Instant::now(),
+            crate::store_sizes::ENTRIES_PER_TURN,
+            crate::store_sizes::show,
+        );
     }
 
-    /// Reads the disk and sets its pressure: the data directories'
+    /// Reads the disk, keeps each data directory's reading for what is placed until the next, and
+    /// sets the pressure: the data directories'
     /// filesystems summed (each counted once), and the system directory's filesystem alone where
     /// it is none of theirs; the reading is the fuller of the two. Nothing measured keeps the
     /// level; a change of level is answered and logged.
     pub fn observe_disk_pressure(&self) -> Option<agentrun_launch::LevelChange> {
         use std::os::unix::fs::MetadataExt;
         let core = &self.core;
+        core.disk_readings.refresh();
         let settings = &core.settings;
         let dirs = if settings.data_dirs.is_empty() {
             std::slice::from_ref(&settings.data_dir)
@@ -1175,6 +1194,12 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             DrainProgress::Empty
         }
+    }
+
+    /// Whether a checkpoint is left on the node; one is taken to be where the store does not say.
+    pub fn keeps_checkpoints(&self) -> bool {
+        let rows = self.core.store.node().read(|view| view.artifacts());
+        rows.map_or(true, |rows| !rows.is_empty())
     }
 
     /// Ends the driver's process stock: the node's stop, once the network recorded its slots.

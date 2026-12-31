@@ -1505,7 +1505,7 @@ impl<D: Driver + 'static> Engine<D> {
         // already is read in place.
         let shards = core.settings.shard_dirs();
         let room = crate::flat::DiskRoom::new(
-            std::sync::Arc::clone(&core.disk),
+            std::sync::Arc::clone(&core.disk_readings) as _,
             core.settings.disk_pressure_ppm.1,
         );
         let key = decoded_name(&root.upper.1);

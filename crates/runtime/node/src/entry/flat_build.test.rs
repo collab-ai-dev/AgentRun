@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use agentrun_artifact_format::{ObjectName, Region, VmmIdentity};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest};
+use agentrun_remote_reads::{ChunkStore, SparseCache};
 
 use super::*;
 use crate::flat::ReadRun;
@@ -682,6 +683,48 @@ fn a_build_reads_a_chain_s_objects_from_the_hydration_stores() {
     engine.core.flat_builds.note(chain, tenant());
     assert_eq!(engine.build_flat(&|| false).built, 1);
     assert!(node.remote.flattens.lock()[0].roots.contains(&hydrated));
+}
+
+#[test]
+fn a_part_whose_chunks_are_all_in_the_sparse_cache_is_made_a_file() {
+    let mut node = FakeNode::layered();
+    let cache = node.dir.path().join("chunks");
+    node.settings.sparse_cache_dir = Some(cache.clone());
+    node.restart();
+    serving(&node);
+    let base = seed_chain(&node, true);
+    let engine = node.engine();
+    let core = &engine.core;
+    core.flat_builds.note(base, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let chain = seed_generations(&node, true, &[7, 9]);
+    let (_, document) = core.chain_document(chain).unwrap();
+    let data = |generation: usize| match &document.generations[generation].data {
+        GenerationData::Raw { object } => object.name,
+        other => panic!("raw data, not {other:?}"),
+    };
+    // The template's data went when its image was made: a part over the image reads none of it.
+    let published = node.settings.data_dir.join("published").join("objects");
+    fs::remove_file(published.join(data(0).to_string())).unwrap();
+    let own = published.join(data(1).to_string());
+    let bytes = fs::read(&own).unwrap();
+    fs::remove_file(own).unwrap();
+    // Its own are here in no form: no file is made, and nobody is asked for them.
+    core.flat_builds.note(chain, tenant());
+    let asked = node.remote.flattens.lock().len();
+    let report = engine.build_flat(&|| false);
+    assert_eq!((report.built, report.waiting), (0, 1));
+    assert_eq!(node.remote.flattens.lock().len(), asked);
+    // A hot fill, or a guest's reads, left every chunk of them.
+    let object = ObjectRef::new(data(1), bytes.len() as u64);
+    let chunks = SparseCache::new(&cache);
+    chunks.write_run(&object, 0, &[bytes.into()]).unwrap();
+    core.flat_builds.note(chain, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let job = node.remote.flattens.lock().last().cloned().unwrap();
+    assert!(job.chunks, "the decode reads the sparse cache too");
+    assert_eq!(job.onto.unwrap().generations, vec![1]);
+    assert!(core.plan_flat(Some(chain)).unwrap().part.is_some());
 }
 
 #[test]

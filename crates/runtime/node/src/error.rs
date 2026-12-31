@@ -528,6 +528,25 @@ impl EngineError {
         InvalidRequestSnafu { what: what.into() }.build()
     }
 
+    /// `what`, whose bytes are the ones its name says, does not decode. Another copy of it has the
+    /// same bytes, so no later try and no other node of this build reads it; a version this build
+    /// does not know is one that another node may read.
+    pub(crate) fn undecoded(
+        what: impl std::fmt::Display,
+        error: &agentrun_artifact_format::FormatError,
+    ) -> Self {
+        let text = format!("{what} does not decode: {error}");
+        match error.status_code() {
+            StatusCode::Internal(InternalCode::NodeInfeasible) => {
+                EngineError::refused(Refusal::new(RefusalCode::NodeInfeasible, text))
+            }
+            StatusCode::Internal(InternalCode::Unsupported) => {
+                UnsupportedSnafu { what: text }.build()
+            }
+            _ => ArtifactUnavailableSnafu { what: text }.build(),
+        }
+    }
+
     pub(crate) fn recovering(what: impl Into<String>) -> Self {
         Self::recovering_for(what, None)
     }

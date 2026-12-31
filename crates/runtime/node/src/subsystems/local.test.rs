@@ -2714,11 +2714,13 @@ fn on_two_data_directories_a_full_tied_shard_refuses_root_full_with_nothing_laid
     let second = node.settings.data_dir.join("data-2");
     // The first one has room: a directory that cannot be measured has none.
     node.disk.set_at(&node.settings.data_dir, 100_000);
+    node.engine().observe_disk_pressure();
     let running = crate::testing::sandbox();
     node.engine()
         .create(decoded_request(&node, running))
         .unwrap();
     node.disk.set_at(&second, 970_000);
+    node.engine().observe_disk_pressure();
 
     let refused = crate::testing::sandbox();
     let error = node

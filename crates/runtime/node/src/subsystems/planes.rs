@@ -933,6 +933,8 @@ pub struct RoundEncode<'a> {
     pub lineage: bool,
     /// The root's chain at this round's cut, where it was cut, as the stop will send it.
     pub root: Option<&'a agentrun_publication::LocalDisk>,
+    /// Raised once nobody waits for the round: its encode is not asked again.
+    pub given_up: &'a agentrun_publication::Stop,
 }
 
 /// An encoded round.

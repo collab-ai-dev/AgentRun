@@ -15,6 +15,7 @@ use agentrun_node_store::NodeState;
 use agentrun_telemetry::{PhaseMetrics, PhaseTimer};
 use agentrun_vmm_driver::{StartStep, StartSteps, VmUsage};
 
+use crate::store_sizes::StoreLabel;
 use crate::subsystems::{HookOutcome, HookPoint, ReadyParts};
 use crate::usage_series::{SandboxUsage, UsageSeries};
 
@@ -32,6 +33,30 @@ pub enum LaneLabel {
     Background,
     /// Takes of disk versions.
     Versions,
+}
+
+/// What the disk guard evicted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum EvictedLabel {
+    /// Decoded memory chains.
+    FlatMemory,
+    /// The filled parts of memory chains.
+    MemoryParts,
+    /// Entries of the chunk cache.
+    SparseChunks,
+    /// Objects filled whole, and what ended fills left staged.
+    Hydrated,
+    /// Disks laid out of a published closure.
+    LaidDisks,
+    /// Publications that landed.
+    Published,
+    /// The empty disks that scratch disks lie over.
+    ScratchBases,
+    /// Decoded images.
+    Images,
+    /// Checkpoints that an archive keeps too.
+    KeptCopies,
 }
 
 /// Why a disk version left its node.
@@ -465,6 +490,16 @@ pub enum PolicyReadSource {
     Catalog,
 }
 
+/// What a hydration job fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum FilledKind {
+    /// A memory chain's objects, or the hot part of one.
+    Memory,
+    /// A disk's layers, an image's, or a template that is pulled whole.
+    Disk,
+}
+
 /// What woke the archives' loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "by")]
@@ -568,6 +603,11 @@ pub enum ImageFetch {
     /// It has not: the origin, the disk or the budget failed.
     Failed,
 }
+
+/// 10 edges from 10 ms to an hour.
+pub const PUBLICATION_TURN_WAIT_EDGES: [f64; 10] = [
+    0.01, 0.1, 1.0, 5.0, 15.0, 60.0, 180.0, 600.0, 1800.0, 3600.0,
+];
 
 /// 12 edges from 1 ms to 60 s.
 pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
@@ -948,6 +988,9 @@ pub struct EngineMetrics {
     /// The phases of a handoff at its source, each while the guest is stopped.
     #[metric(buckets = HANDOFF_PHASE_EDGES)]
     pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,
+    /// From when a publication's job was due to when it began a turn.
+    #[metric(buckets = PUBLICATION_TURN_WAIT_EDGES)]
+    pub publication_turn_wait_seconds: Histogram<10>,
     /// Replica rounds, by how each ended.
     pub replica_rounds_total: Counter<ReplicaOutcome, { ReplicaOutcome::CARDINALITY }>,
     /// Replica rounds that began more than one period after they were due.
@@ -1040,8 +1083,13 @@ pub struct EngineMetrics {
     pub data_dir_free_inodes: Gauge,
     /// The checkpoints of moved sandboxes that this node keeps until the sandbox runs elsewhere.
     pub handoff_exports_held: Gauge,
-    /// The bytes the disk guard evicted, of every kind.
-    pub disk_evicted_bytes_total: Counter,
+    /// What each of the node's stores holds of the disks, once a walk has seen all of it.
+    pub node_store_bytes: Gauge<StoreLabel, { StoreLabel::CARDINALITY }>,
+    /// What the entries of the chunk cache that readers held occupied when the disk guard last asked
+    /// the cache for room: it cannot free these.
+    pub sparse_held_bytes: Gauge,
+    /// The bytes the disk guard evicted, by what they were.
+    pub disk_evicted_bytes_total: Counter<EvictedLabel, { EvictedLabel::CARDINALITY }>,
     /// Delayed archives the disk's relief brought forward.
     pub disk_archived_early_total: Counter,
     /// Pauses the disk's relief deleted, frozen stock included.
@@ -1076,9 +1124,9 @@ pub struct EngineMetrics {
     /// Maintenance jobs the maintenance ledger refused: no room, or a foreground job waiting.
     pub maintenance_ledger_refused_total: Counter,
     /// Hydration fills running.
-    pub hydration_fills: Gauge,
+    pub hydration_fills: Gauge<FilledKind, { FilledKind::CARDINALITY }>,
     /// Hydration jobs the last pass left waiting.
-    pub hydration_waiting: Gauge,
+    pub hydration_waiting: Gauge<FilledKind, { FilledKind::CARDINALITY }>,
     /// The bytes the last pass's jobs lacked.
     pub hydration_missing_bytes: Gauge,
     /// The bytes hydration fills brought in: objects filled whole and extents warmed.
@@ -1101,7 +1149,7 @@ pub struct EngineMetrics {
     /// The bytes of the hot entries' records that their caps left out: a start waits for these.
     pub hot_cut_bytes: Gauge,
     /// The bytes of the hot entries let go: not derived, idle, or beyond the budget.
-    pub hot_let_go_bytes_total: Counter,
+    pub hot_let_go_bytes_total: Counter<crate::hot::Gone, { crate::hot::Gone::CARDINALITY }>,
     /// The bytes withdrawing let-go hot entries handed back to the sparse cache.
     pub hot_reclaimed_bytes_total: Counter,
     /// Hot jobs not started because the ledger had no room for them.

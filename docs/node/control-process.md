@@ -272,7 +272,9 @@ is admitted, so the room a running job gives back goes to the caller; with no jo
 nothing could give room back. A **capture** (a pause) holds its bytes in the same ledger before it stops its guest, on every
 filesystem it writes to or on none, and against `capacity.disk.refuse_above`: a capture frees a guest's memory and cannot
 wait for a job to end ([node/disks/roots.md](disks/roots.md#the-pause-reservation)). A **background** job is admitted only where there is room now and no foreground job waits;
-otherwise it is refused as capacity and its owner tries again, woken by a release. The ledger bounds bytes outstanding only: it
+otherwise it is refused as capacity and its owner tries again, woken by a release. The encode of a publication holds what it is
+about to write (the written bytes of the memory image and of the disk's deltas) and is admitted wherever the filesystem can hold
+it beside what the others hold, also above both marks: only a publication lets the node drop its own copies. The ledger bounds bytes outstanding only: it
 isolates no CPU, disk queue or network bandwidth, which is a qualification measurement, not a property of a counter.
 
 ## Health

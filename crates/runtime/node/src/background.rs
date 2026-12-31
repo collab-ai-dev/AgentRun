@@ -72,7 +72,7 @@ impl<D: Driver + 'static> Sleeping for UploadLanes<D> {
     }
 }
 
-/// The lifecycle sweep, which sleeps on its own wake-up.
+/// The lifecycle sweep, and the loop of the decodes and lay-outs: each sleeps on its own wake-up.
 struct Sweeps<D: Driver>(Engine<D>);
 
 impl<D: Driver> std::fmt::Debug for Sweeps<D> {
@@ -84,6 +84,7 @@ impl<D: Driver> std::fmt::Debug for Sweeps<D> {
 impl<D: Driver + 'static> Sleeping for Sweeps<D> {
     fn close(&self) {
         self.0.core.sweeps.close();
+        self.0.core.flats.close();
     }
 }
 
@@ -205,6 +206,7 @@ impl<D: Driver + 'static> Engine<D> {
         let (jobs, archives) = (&self.core.jobs.wake, &self.core.archive_tasks.wake);
         let (replicas, sweeps) = (&self.core.replica_tasks.tasks.wake, &self.core.sweeps);
         sweeps.open();
+        self.core.flats.open();
         jobs.open();
         archives.open();
         replicas.open();
@@ -402,9 +404,12 @@ impl<D: Driver + 'static> Engine<D> {
         })?);
 
         // The build of flat memory images, one decode at a time, the most wanted first; then the
-        // settling of served disks, one lay-out at a time.
+        // settling of served disks, one lay-out at a time. A pass that made something is followed
+        // by the next at once, and the end of a fill wakes the loop: the tick is for what waits for
+        // room, for a retry's time or for a use.
         threads.push(self.spawn("engine-flat", &stopper, |engine, stopper| {
-            while !stopper.wait(crate::entry::FLAT_BUILD_TICK) {
+            let mut wait = crate::entry::FLAT_BUILD_TICK;
+            while engine.core.flats.wait(wait).is_some() {
                 let report = engine.build_flat(&|| stopper.stopped());
                 if report != crate::entry::FlatBuildReport::default() {
                     tracing::debug!(?report, "a flat memory build pass ended");
@@ -413,6 +418,11 @@ impl<D: Driver + 'static> Engine<D> {
                 if settled.laid > 0 || settled.failed > 0 {
                     tracing::debug!(?settled, "a served disk settle pass ended");
                 }
+                wait = if report.built > 0 || settled.laid > 0 {
+                    Duration::ZERO
+                } else {
+                    crate::entry::FLAT_BUILD_TICK
+                };
             }
         })?);
 

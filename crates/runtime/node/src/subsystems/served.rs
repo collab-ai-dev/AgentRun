@@ -72,6 +72,17 @@ pub(crate) struct PartOpen {
     pub base: Option<PathBuf>,
 }
 
+impl PartOpen {
+    /// The first generation whose data the part's devices read: with no base to map, the device
+    /// under the part reads those below it.
+    fn reads_from(&self) -> usize {
+        match self.base {
+            Some(_) => usize::try_from(self.first).unwrap_or(0),
+            None => 0,
+        }
+    }
+}
+
 /// A run's memory backing's open sent, its answer not yet read. A start waits for every open
 /// it sent, whatever else failed: the answer read records the backing in its run, which the
 /// failed start's close then closes, and no device the remote process opened outlives it.
@@ -119,6 +130,7 @@ impl SentMemoryOpen<'_> {
             let run = runs.entry((self.sandbox, self.generation.0)).or_default();
             run.closure
                 .get_or_insert_with(|| Arc::new(self.closure.clone()));
+            run.memory_from = self.part.as_ref().map_or(0, PartOpen::reads_from);
             run.memory.replace((backing, served.node, served.hold))
         };
         // A device opened beside the disks that the layout does not map: the run maps this
@@ -247,6 +259,8 @@ pub(crate) fn images_to_serve(
 #[derive(Debug, Default)]
 struct ServedRun {
     memory: Option<(u64, PathBuf, Box<dyn BackingHold>)>,
+    /// The first generation of the chain whose data the memory device reads.
+    memory_from: usize,
     roots: Vec<(u32, u64, Box<dyn BackingHold>)>,
     /// The root backing of the run's images alone, where it stands on no root device: the
     /// backing, each image's place among the overlay's, and the hold.
@@ -567,8 +581,8 @@ impl ServedRuns {
         }))
     }
 
-    /// Each run that stands on backings, with the closure they serve, whether it maps the
-    /// memory device, and the drives of its root devices.
+    /// Each run that stands on backings, with the closure they serve, what its memory device
+    /// reads of it, and the drives of its root devices.
     pub(crate) fn running_closures(&self) -> Vec<RunningClosure> {
         self.runs
             .lock()
@@ -577,7 +591,7 @@ impl ServedRuns {
                 run.closure.as_ref().map(|closure| RunningClosure {
                     sandbox: *sandbox,
                     closure: Arc::clone(closure),
-                    memory: run.memory.is_some(),
+                    memory: run.memory.as_ref().map(|_| run.memory_from),
                     drives: run.roots.iter().map(|(drive, _, _)| *drive).collect(),
                 })
             })

@@ -196,7 +196,7 @@ these takes no round, and the stop captures every page.
 
 | Reason | Condition |
 |---|---|
-| `converged` | The last round copied `round_residual_mib` or less and took `round_residual_ms` or less from the start of its copy to the end of its target's fetch |
+| `converged` | The last round copied `round_residual_mib` or less, the blocks of the root that its cut sealed among them, and took `round_residual_ms` or less from the start of its copy to the end of its target's fetch |
 | `most_rounds` | `rounds` rounds were taken |
 | `out_of_time` | The next round, if it takes as long as the last, ends after `rounds_secs`. After a round that the target did not take: if its copy alone takes as long as the last one's |
 | `deepest` | The root's chain has no room for another cut beside the stop's seal. The memory chain never ends the rounds: a round that would pass its 64 generations folds the newest of them ([README.md](README.md)) |

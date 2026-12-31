@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -7,7 +8,7 @@ use agentrun_chains::VmDir;
 use agentrun_cow::DeviceDescriptor;
 use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, ObjectDigest, SandboxId};
 
-use super::{MemoryOpen, ServedRuns};
+use super::{MemoryOpen, PartOpen, ServedRuns};
 use crate::subsystems::assembly::{ServedChain, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingKind, ServedBackings};
 use crate::testing::FakeBackings;
@@ -880,4 +881,29 @@ fn a_memory_open_the_layout_does_not_map_is_closed_when_the_right_one_opens() {
             (BackingKind::Memory, 5, Some(2)),
         ]
     );
+}
+
+#[test]
+fn a_run_names_the_first_generation_whose_data_its_memory_device_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
+    let (generation, playback) = (ExecutionGeneration(1), Playback::default());
+    runs.open_memory(sandbox(), generation, &closure(), playback, None)
+        .unwrap();
+    assert_eq!(runs.running_closures()[0].memory, Some(0));
+    let part = |base: Option<&str>| PartOpen {
+        first: 1,
+        last: 1,
+        base: base.map(PathBuf::from),
+    };
+    assert_eq!(part(Some("/store/base.img")).reads_from(), 1);
+    // With no base to map, the device under the part reads the generations below it.
+    assert_eq!(part(None).reads_from(), 0);
 }

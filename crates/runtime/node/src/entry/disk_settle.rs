@@ -198,6 +198,11 @@ impl DiskSettling {
         self.laid.lock().contains(&artifact)
     }
 
+    /// Lets every closure whose settle failed be tried at the next pass.
+    pub(crate) fn retry_now(&self) {
+        self.retry.lock().clear();
+    }
+
     fn due(&self, artifact: ArtifactId, now: Instant) -> bool {
         self.retry
             .lock()

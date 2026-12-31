@@ -4,7 +4,8 @@
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::flat::catalog::FlatCatalog;
 use crate::flat::parts::PartStore;
@@ -55,12 +56,80 @@ pub trait DiskMeter: Send + Sync {
     }
 }
 
+/// The last reading of each data directory, taken by one thread: what chooses a directory for new
+/// work asks this, and never the filesystem, whose answer may wait behind a burst of writes. What
+/// is about to write much asks the filesystem itself.
+pub struct DiskReadings {
+    meter: Arc<dyn DiskMeter>,
+    last: RwLock<Vec<(PathBuf, Option<DiskReading>)>>,
+}
+
+impl std::fmt::Debug for DiskReadings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskReadings")
+            .field(
+                "last",
+                &*self.last.read().unwrap_or_else(PoisonError::into_inner),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl DiskReadings {
+    /// The readings of `dirs` by `meter`, each taken once here.
+    pub fn new(meter: Arc<dyn DiskMeter>, dirs: &[PathBuf]) -> Self {
+        let last = (dirs.iter())
+            .map(|dir| (dir.clone(), meter.measure(dir)))
+            .collect();
+        DiskReadings {
+            meter,
+            last: RwLock::new(last),
+        }
+    }
+
+    /// Reads each directory's filesystem again.
+    pub fn refresh(&self) {
+        let dirs: Vec<PathBuf> = (self
+            .last
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter())
+        .map(|(dir, _)| dir.clone())
+        .collect();
+        // Measured with no lock held.
+        let read = dirs.into_iter().map(|dir| {
+            let reading = self.meter.measure(&dir);
+            (dir, reading)
+        });
+        let read = read.collect();
+        *self.last.write().unwrap_or_else(PoisonError::into_inner) = read;
+    }
+}
+
+impl DiskMeter for DiskReadings {
+    /// The last reading of `dir`; a directory that is none of the node's is measured now.
+    fn measure(&self, dir: &Path) -> Option<DiskReading> {
+        let known = (self
+            .last
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter())
+        .find(|(of, _)| of == dir)
+        .map(|(_, reading)| *reading);
+        known.unwrap_or_else(|| self.meter.measure(dir))
+    }
+
+    fn free_inodes(&self, dir: &Path) -> Option<u64> {
+        self.meter.free_inodes(dir)
+    }
+}
+
 /// The judge of a data directory's room: its filesystem is no fuller than the refusal
 /// watermark. An unmeasured filesystem has none for what may go elsewhere, and refuses nothing
 /// that is tied to it.
 #[derive(Clone)]
 pub struct DiskRoom {
-    meter: std::sync::Arc<dyn DiskMeter>,
+    meter: Arc<dyn DiskMeter>,
     refuse_above_ppm: u64,
 }
 
@@ -74,7 +143,7 @@ impl std::fmt::Debug for DiskRoom {
 
 impl DiskRoom {
     /// Room judged by `meter` against `refuse_above_ppm`.
-    pub fn new(meter: std::sync::Arc<dyn DiskMeter>, refuse_above_ppm: u64) -> Self {
+    pub fn new(meter: Arc<dyn DiskMeter>, refuse_above_ppm: u64) -> Self {
         DiskRoom {
             meter,
             refuse_above_ppm,

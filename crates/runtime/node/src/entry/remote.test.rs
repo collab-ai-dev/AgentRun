@@ -595,6 +595,7 @@ fn a_served_closure_over_an_image_of_its_older_generations_maps_the_newer_from_a
 
     // A snapshot: the guest wrote pages 0 and 2, and the seal's merge joins page 1 between
     // them and page 3 after them into one run, each read from the part's device.
+    node.host.guests_write_nothing();
     write_memory_page(&run.join("memory.cow"), 0, 0xA0);
     write_memory_page(&run.join("memory.cow"), 2, 0xA2);
     let artifact = engine

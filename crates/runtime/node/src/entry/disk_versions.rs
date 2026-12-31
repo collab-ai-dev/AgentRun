@@ -1589,7 +1589,10 @@ impl<D: Driver + 'static> Engine<D> {
         let store = match core.stores.opened(sandbox) {
             Some(store) => store,
             None => {
-                let Some(entry) = core.row_any(&sandbox)? else {
+                // The store of one that ended is being removed: opened here it would stay in the map
+                // with no directory.
+                let row = core.row_any(&sandbox)?;
+                let Some(entry) = row.filter(|entry| entry.state != NodeState::Ended) else {
                     return Ok(Compaction::default());
                 };
                 let Some(kept) = section_of(&entry.record)? else {

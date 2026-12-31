@@ -148,8 +148,9 @@ swept. A target that holds the template at `full` but has not decoded it asks fo
 layered guest with no lineage (over the empty base, or resumed from a checkpoint no publication carries), a guest
 not running, and a backend without rounds.
 
-4. A round of at most `round_residual_mib` that took at most `round_residual_ms` is the last. The
-rounds end at `rounds` or `rounds_secs`.
+4. A round of at most `round_residual_mib` that took at most `round_residual_ms` is the last. A round is as large as the pages
+that it copied and the blocks of the root that its cut sealed: a guest that writes little memory and much to its disk does not
+converge. The rounds end at `rounds` or `rounds_secs`.
 
 5. Rounds that do not converge: with `on_timeout: abort`, the source gives every round back before
 any stop and reports `not_converging`, `running_on_source`. With `force_complete`, the guest stops
@@ -167,7 +168,7 @@ the rounds.
 8. A memory chain with no room for a round and the stop over it folds its newest 32 generations into
 that round's. The fold runs while the guest does; the target fetches the folded pages with the round.
 
-8. The rounds and the disk's preparation run while the row is `running` with the handoff's pause journaled; the `pausing`
+9. The rounds and the disk's preparation run while the row is `running` with the handoff's pause journaled; the `pausing`
 commit comes after the last round, just before the stop. The source records where its rounds stand after each round. A
 control process restart during the rounds ends that delivery; recovery runs the handoff's pause again, alone, from the
 journal; a record of the rounds that disagrees with the VMM refuses the capture and the guest runs on, and the migration
@@ -292,6 +293,7 @@ resume and a waking request get `409`; every mutation but a kill is refused whil
 | A control process of the source restarts with a VM held | It ends the held VM; the handoff goes on, or rolls back by a restore of the checkpoint |
 | It restarts while the held VM is on its way back (the row is `running` with `runs_again`) | It adopts the VM and finishes the way: the guest runs on with what it wrote meanwhile. With no VMM left the sandbox is quarantined |
 
+A round that nobody waits for any more (its sandbox ends) is not encoded to its end: the node cancels the encode.
 A rollback cancels the publication and reclaims what the handoff linked for the peers before the
 held VM runs again. The rollback gives the sandbox the deadline it had running, and does not start
 a sandbox whose deadline passed while it was stopped.

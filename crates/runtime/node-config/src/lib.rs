@@ -25,6 +25,7 @@ mod storage;
 mod values;
 mod vmm;
 
+pub use agentrun_artifact_format::Compression;
 pub use capacity::{
     CapacityComponents, CapacitySettings, ComponentRequest, CpuSettings, DISK_FORMAT_MAX_MIB,
     DiagnosticsSettings, DiskSettings, MACHINE_MEM_MIB_FLOOR, MACHINE_VCPUS_LIMIT, MachineSettings,
@@ -37,10 +38,10 @@ pub use config::{
 pub use cpu::{CPU_TEMPLATES_MAX, CpuTemplateSettings};
 pub use error::{NodeConfigError, Result, Violation, Violations};
 pub use lifecycle::{
-    BEST_EFFORT_RECLAIM_MIN_AGE_MS, ClassLimits, ClassSettings, ClassesSettings, Compression,
-    DAY_SECS, HydrationSettings, LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS, LifecycleSettings,
-    LocalCowSettings, PublicationSettings, RECLAIM_MIN_AGE_MAX_MS, ReclaimSettings, SnapshotMode,
-    SnapshotSettings, WarmSettings,
+    BEST_EFFORT_RECLAIM_MIN_AGE_MS, ClassLimits, ClassSettings, ClassesSettings, DAY_SECS,
+    HydrationSettings, LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS, LifecycleSettings, LocalCowSettings,
+    PublicationSettings, RECLAIM_MIN_AGE_MAX_MS, ReclaimSettings, SnapshotMode, SnapshotSettings,
+    WarmSettings,
 };
 pub use metrics::{METRICS_INTERVAL_MIN_SECS, MetricsSettings, PeriodicMetricsSettings};
 pub use network::{

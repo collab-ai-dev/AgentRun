@@ -19,6 +19,7 @@ fn budget(on_timeout: OnTimeout) -> RoundsBudget {
 fn taken(pages: u64, ms: u64) -> Taken {
     Taken {
         pages,
+        disk_bytes: 0,
         copied: Duration::from_millis(ms / 2),
         took: Duration::from_millis(ms),
         offer: RoundOffer::Held,
@@ -94,6 +95,20 @@ fn the_stop_rules_end_the_rounds_as_the_table_says() {
     assert_eq!(
         rounds_end(&b, &[taken(100_000, 900)], s, true),
         Some(RoundsEnd::Deepest)
+    );
+    // A small round of memory whose guest writes to its disk all the while is none to stop after.
+    let writes = |mib: u64| Taken {
+        disk_bytes: mib << 20,
+        ..taken(1_000, 150)
+    };
+    assert_eq!(
+        rounds_end(&b, &[taken(1_000, 150)], s, false),
+        Some(RoundsEnd::Converged)
+    );
+    assert_eq!(rounds_end(&b, &[writes(400)], s, false), None);
+    assert_eq!(
+        rounds_end(&b, &[writes(400), writes(390), writes(380)], s, false),
+        Some(RoundsEnd::Stalled)
     );
     // most_rounds.
     let shrinking: Vec<Taken> = (0..8).map(|i| taken(200_000 - i * 20_000, 300)).collect();

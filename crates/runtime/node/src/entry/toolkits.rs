@@ -688,7 +688,7 @@ fn fetch(
             return Ok(());
         };
         tracing::warn!(image = %image.digest, %read, "a toolkit image was read as other bytes: it is read again");
-        forget(remote, image, &name);
+        forget(remote, image);
         let Some(read) = read_once()? else {
             return Ok(());
         };
@@ -746,7 +746,7 @@ fn not_fetched(
 }
 
 /// Has the remote process give up what it holds of the image.
-fn forget(remote: &dyn RemoteStore, image: &ToolkitImageRef, name: &str) {
+fn forget(remote: &dyn RemoteStore, image: &ToolkitImageRef) {
     use agentrun_node_channel::records::RecordVersion;
     use agentrun_node_channel::records::backing::LogicalExtent;
     use agentrun_node_channel::records::jobs::{ForgetRanges, HotRange, JobKind};
@@ -758,8 +758,7 @@ fn forget(remote: &dyn RemoteStore, image: &ToolkitImageRef, name: &str) {
         ranges: vec![HotRange {
             kind: JobKind::Rootfs,
             source: String::new(),
-            blob: name.to_owned(),
-            digest,
+            name: agentrun_artifact_format::ObjectName::Content(digest),
             size: image.size_bytes,
             extents: vec![LogicalExtent {
                 offset: 0,

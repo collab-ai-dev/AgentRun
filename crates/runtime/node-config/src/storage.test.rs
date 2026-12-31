@@ -134,6 +134,28 @@ fn an_s3_origin_parses_with_its_credentials_and_defaults() {
     assert_eq!(set.max_concurrent_parts(), 2);
     assert_eq!(set.request_timeout_secs(), 5);
 
+    let conditional = |header: &str| {
+        let conditional = ConditionalCreate {
+            header: header.to_owned(),
+            ..s3.conditional_create.clone().unwrap()
+        };
+        let storage = ArtifactStorageSettings {
+            root: None,
+            origin: Some(Origin::S3(S3Origin {
+                conditional_create: Some(conditional),
+                ..s3.clone()
+            })),
+        };
+        keys(|c| storage.check(c))
+    };
+    assert!(conditional("X-OSS-Forbid-Overwrite").is_empty());
+    for unknown in ["", "if-non-match"] {
+        assert_eq!(
+            conditional(unknown),
+            ["artifact_storage.origin.conditional_create.header"]
+        );
+    }
+
     let small = ArtifactStorageSettings {
         root: None,
         origin: Some(Origin::S3(S3Origin {

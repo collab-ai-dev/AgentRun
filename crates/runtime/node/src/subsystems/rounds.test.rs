@@ -6,7 +6,7 @@ use std::path::Path;
 
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, TenantId};
-use agentrun_publication::memory::{ROUNDS_VMM, sealed_chain, shows_holes};
+use agentrun_publication::memory::{sealed_chain, shows_holes};
 use agentrun_publication::store::PublicationStore;
 use agentrun_publication::{Compression, DiskBase, LocalDisk};
 
@@ -81,6 +81,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
             parent: None,
             root: Some(&cut),
             lineage: false,
+            given_up: &agentrun_publication::Stop::new(),
         })
         .unwrap();
     let chain = ChainIdentity::from_bytes(*one.memory_chain.as_bytes());
@@ -88,7 +89,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
     let document = document.document.document();
     assert_eq!(document.generations.len(), 1);
     assert_eq!(document.generations[0].owned_pages, PAGES);
-    assert_eq!(document.vmm.backend, ROUNDS_VMM);
+    assert!(document.vmm.is_rounds());
     let disk = one.rootfs_chain.expect("the root's chain at the cut");
     let name = ObjectName::Content(ObjectDigest::from_bytes(*disk.as_bytes()));
     assert!(store.object_path(&name).is_file());
@@ -105,6 +106,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
         parent: Some(one.memory_chain),
         root: None,
         lineage: false,
+        given_up: &agentrun_publication::Stop::new(),
     });
     if !shows_holes(&second).unwrap() {
         assert!(encoded.is_err());
@@ -120,7 +122,7 @@ fn rounds_are_one_chain_named_for_the_checkpoint_and_the_root_is_encoded_at_each
 }
 
 #[test]
-fn rounds_of_a_backend_that_copies_no_bytes_encode_as_empty_generations() {
+fn a_round_that_copied_no_page_leaves_the_chain_as_it_was() {
     // A simulated guest's memory holds no bytes: each round's file is holes of the image's
     // length, and its set a file beside it.
     let root = tempfile::tempdir().unwrap();
@@ -141,6 +143,7 @@ fn rounds_of_a_backend_that_copies_no_bytes_encode_as_empty_generations() {
             parent,
             root: None,
             lineage: false,
+            given_up: &agentrun_publication::Stop::new(),
         });
         if number > 1 && !shows_holes(&dir).unwrap() {
             assert!(encoded.is_err());
@@ -150,11 +153,10 @@ fn rounds_of_a_backend_that_copies_no_bytes_encode_as_empty_generations() {
         let chain = ChainIdentity::from_bytes(*encoded.memory_chain.as_bytes());
         let document = sealed_chain(&store, chain, artifact).unwrap();
         let document = document.document.document();
-        assert_eq!(document.generations.len(), number as usize);
-        let newest = document.generations.last().unwrap();
-        let owned = if number == 1 { PAGES } else { 0 };
-        assert_eq!(newest.owned_pages, owned);
-        assert_eq!(newest.zero_pages, owned);
+        assert_eq!(document.generations.len(), 1);
+        let base = &document.generations[0];
+        assert_eq!((base.owned_pages, base.zero_pages), (PAGES, PAGES));
+        assert!(parent.is_none_or(|parent| parent == encoded.memory_chain));
         parent = Some(encoded.memory_chain);
     }
 }
@@ -188,6 +190,7 @@ fn rounds_that_name_their_runs_extend_the_chain_on_any_filesystem() {
                 parent,
                 root: None,
                 lineage: false,
+                given_up: &agentrun_publication::Stop::new(),
             })
             .unwrap();
         let chain = ChainIdentity::from_bytes(*encoded.memory_chain.as_bytes());
@@ -230,6 +233,7 @@ fn a_first_round_lies_over_a_held_chain_of_another_checkpoint() {
             parent: None,
             root: None,
             lineage: false,
+            given_up: &agentrun_publication::Stop::new(),
         })
         .unwrap();
     let base = ChainIdentity::from_bytes(*base.memory_chain.as_bytes());
@@ -253,6 +257,7 @@ fn a_first_round_lies_over_a_held_chain_of_another_checkpoint() {
             )),
             root: None,
             lineage,
+            given_up: &agentrun_publication::Stop::new(),
         })
     };
     assert!(

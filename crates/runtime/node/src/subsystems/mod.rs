@@ -35,7 +35,8 @@ pub use agentrun_node_channel::records::discovery::{
 };
 /// The records of reads from named peers the node sends.
 pub use agentrun_node_channel::records::peer::{
-    ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
+    ImportLimits, MAX_SOURCE_ADDRESSES, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
+    is_endpoint_id,
 };
 pub use assembly::{
     BootVersion, BootVersions, ChainWrites, HeldTemplate, KeptDevice, LaidOutRestore,

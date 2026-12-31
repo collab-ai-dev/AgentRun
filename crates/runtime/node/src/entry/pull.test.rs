@@ -870,3 +870,30 @@ fn a_template_whose_images_a_restore_cannot_serve_is_not_held_at_its_head() {
         "pmem images no served device maps"
     );
 }
+
+#[test]
+fn a_pull_that_panics_gives_its_place_back_and_the_next_start_pulls() {
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.template_pulls = 1;
+    });
+    let path = node.dir.path().join("origin-first");
+    std::fs::write(&path, b"x").unwrap();
+    (node.remote.objects.lock()).insert("sha256:first".to_owned(), path);
+    let template = "t0a1b2c3/first:1";
+    let start = || {
+        let mut pull = node.template_pull(template, ORIGIN, TemplateDisk::Holes);
+        pull.disk = TemplateDisk::Image(RemoteFile {
+            digest: "sha256:first".to_owned(),
+            size: 1,
+            name: String::new(),
+            source: None,
+        });
+        node.engine()
+            .create_pulling(node.template_request(sandbox(), template), pull)
+    };
+    node.remote.panics.store(1, Ordering::SeqCst);
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+    assert!(died.is_err(), "the pull panicked");
+    // The one place of the origin is free, and nobody waits for the pull that is gone.
+    start().unwrap();
+}

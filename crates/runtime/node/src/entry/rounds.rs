@@ -150,12 +150,30 @@ const MISSED_WAIT: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Taken {
     pub pages: u64,
+    /// The bytes of the root's blocks that the guest wrote since the cut before.
+    pub disk_bytes: u64,
     /// From the start of its copy to its offer.
     pub copied: Duration,
     /// From the start of its copy to the end of its target's fetch.
     pub took: Duration,
     /// What the target made of it.
     pub offer: RoundOffer,
+}
+
+impl Taken {
+    /// What the round copied: a stop right after it copies as much again.
+    fn bytes(&self) -> u64 {
+        (self.pages.saturating_mul(PAGE_BYTES)).saturating_add(self.disk_bytes)
+    }
+}
+
+/// The bytes that the delta sealed by a round's cut owns; none where its map cannot be read, which
+/// its encode says.
+fn cut_bytes(cut: &agentrun_vmm_driver::RootCut) -> u64 {
+    agentrun_chains::owned_blocks(cut.sealed.as_path()).map_or(0, |runs| {
+        let blocks: u64 = runs.iter().map(|run| run.end - run.start).sum();
+        blocks.saturating_mul(PAGE_BYTES)
+    })
 }
 
 /// Whether the rounds stop after `taken`, `elapsed` into them; `deepest` where no chain has
@@ -170,10 +188,7 @@ pub(crate) fn rounds_end(
 ) -> Option<RoundsEnd> {
     let last = taken.last()?;
     let held = last.offer == RoundOffer::Held;
-    if held
-        && last.pages.saturating_mul(PAGE_BYTES) <= budget.residual_bytes
-        && last.took <= budget.residual
-    {
+    if held && last.bytes() <= budget.residual_bytes && last.took <= budget.residual {
         return Some(RoundsEnd::Converged);
     }
     if deepest {
@@ -187,8 +202,8 @@ pub(crate) fn rounds_end(
         return (elapsed.saturating_add(next) > budget.budget).then_some(RoundsEnd::OutOfTime);
     }
     if let [.., a, b, c] = taken
-        && b.pages.saturating_mul(100) > a.pages.saturating_mul(STALL_PERCENT)
-        && c.pages.saturating_mul(100) > b.pages.saturating_mul(STALL_PERCENT)
+        && b.bytes().saturating_mul(100) > a.bytes().saturating_mul(STALL_PERCENT)
+        && c.bytes().saturating_mul(100) > b.bytes().saturating_mul(STALL_PERCENT)
     {
         return Some(RoundsEnd::Stalled);
     }
@@ -586,10 +601,12 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
                 })
                 .ok()
         });
+        let given_up = agentrun_publication::Stop::new();
         let encoding = {
             let publication = Arc::clone(&core.publication);
             let (artifact, parent) = (run.artifact_id, chain.or(base));
             let lineage = chain.is_none() && base.is_some();
+            let given_up = given_up.clone();
             core.haste.unless_cut(&sandbox, move || {
                 publication.encode_round(&RoundEncode {
                     sandbox,
@@ -599,11 +616,19 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
                     parent,
                     lineage,
                     root: root.as_ref(),
+                    given_up: &given_up,
                 })
             })
         };
         let encoded = match encoding {
-            None => break None,
+            None => {
+                // The remote process would encode it to its end.
+                given_up.stop();
+                if let Err(error) = (core.publication).cancel(run.artifact_id, u64::from(number)) {
+                    tracing::debug!(%sandbox, %error, round = number, "a round that nobody waits for is encoded to its end");
+                }
+                break None;
+            }
             Some(Ok(encoded)) => encoded,
             Some(Err(error)) => {
                 tracing::info!(%sandbox, %error, round = number, "a round was not encoded");
@@ -634,6 +659,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         }
         taken.push(Taken {
             pages: round.pages,
+            disk_bytes: cut.as_ref().map_or(0, cut_bytes),
             copied,
             took: at.elapsed(),
             offer,

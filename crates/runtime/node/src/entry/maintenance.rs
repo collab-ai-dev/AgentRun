@@ -25,8 +25,9 @@
 //!   leaves the store, and an object named by its content that no other served store holds is
 //!   forgotten by the held index. Before it, each entry of the encode cache that nobody used for
 //!   [`CACHE_KEPT`] records its object as a candidate and goes, and so does one whose object is
-//!   gone; another is kept for a reuse. A layer that an encode named, and no index entry after it,
-//!   is a candidate too: what an encode that failed or died left behind.
+//!   gone; another is kept for a reuse, and so is one whose object an owner names. A layer that an
+//!   encode named, and no index entry after it, is a candidate too: what an encode that failed or
+//!   died left behind. What a writer left half made for [`HALF_MADE_KEPT`] goes at once.
 //!
 //! An export and a compaction are background jobs of the maintenance ledger, refused where the
 //! publication store's filesystem has no room for them now and tried again at the next pass: an
@@ -58,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::{Access, Core, Engine};
-use crate::entry::owners::{Except, Gathered, object_path};
+use crate::entry::owners::{Except, Gathered, Owners, object_path};
 use crate::entry::rootfs_cut::{
     HeldBase, RootfsRow, phase, put_row, release_hold, rows_in, rows_of,
 };
@@ -91,6 +92,10 @@ const RETIRE_BATCH: usize = 256;
 /// How long an entry of the encode cache is kept for its next use; past it, the object it names
 /// is a reclamation candidate and the entry goes.
 pub const CACHE_KEPT: Duration = Duration::from_secs(3600);
+
+/// How long a file that a writer of the publication store left half made is kept: longer than any
+/// encode runs.
+pub const HALF_MADE_KEPT: Duration = Duration::from_secs(24 * 3600);
 
 /// The bound of one object's upload.
 pub(crate) const STORE_BOUND: Duration = Duration::from_secs(600);
@@ -556,8 +561,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let tenant = TenantId::parse(&row.capture.tenant_id)
             .map_err(|_| EngineError::invalid("a cut row names no tenant"))?;
-        let compression =
-            Compression::parse(&row.capture.compression).map_err(EngineError::invalid)?;
+        let compression = Compression::parse(&row.capture.compression)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
         let producer = producer();
         let stop = Stop::new();
         let mut charge = charge;
@@ -891,7 +896,13 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let entries = agentrun_publication::disk::cache_entries(store)
             .map_err(publication("list the encode cache"))?;
-        Ok(entries.iter().any(is_aged))
+        if entries.iter().any(is_aged) {
+            return Ok(true);
+        }
+        let left = store
+            .left_half_made(HALF_MADE_KEPT)
+            .map_err(publication("list what was left half made"))?;
+        Ok(!left.is_empty())
     }
 
     /// Retires the candidates older than the orphan guard that no owner names, only while the
@@ -921,12 +932,13 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(None) => return waits(ReclaimWait::Encoding, "an encoder holds the store"),
             Err(error) => return failed("the store's activity lock", &error),
         };
+        take_half_made(store);
         let owners = match core.gather_owners(Except::Nothing) {
             Ok(Gathered::Owners(owners)) => owners,
             Ok(Gathered::Waits(wait)) => return waits(wait.on, &wait.why),
             Err(error) => return failed("the owners of the store's objects", &error),
         };
-        self.age_cache(store);
+        self.age_cache(store, &owners);
         self.take_new_layers(store);
         let candidates = match core
             .store
@@ -1003,8 +1015,9 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Ages the encode cache: each entry that nobody used for [`CACHE_KEPT`] records the object it
     /// names as a candidate (where it is not one already), then goes, and so does one whose object
-    /// is gone.
-    fn age_cache(&self, store: &PublicationStore) {
+    /// is gone. One whose object an owner names is kept for as long again: it takes no room of its
+    /// own, and without it the next publication of the same delta would encode and send it again.
+    fn age_cache(&self, store: &PublicationStore, owners: &Owners) {
         let core = &self.core;
         let entries = match agentrun_publication::disk::cache_entries(store) {
             Ok(entries) => entries,
@@ -1013,7 +1026,11 @@ impl<D: Driver + 'static> Engine<D> {
                 return;
             }
         };
-        let aged: Vec<_> = entries.into_iter().filter(is_aged).collect();
+        let mut aged: Vec<_> = entries.into_iter().filter(is_aged).collect();
+        aged.retain(|entry| {
+            let owned = (entry.name.as_ref()).is_some_and(|name| owners.names(&object_path(name)));
+            !(entry.held && owned && is_renewed(&entry.path))
+        });
         if aged.is_empty() {
             return;
         }
@@ -1088,6 +1105,46 @@ impl Retirement {
                 .object_reclaim_waits_seconds
                 .with(reason)
                 .set_duration(std::time::Duration::ZERO);
+        }
+    }
+}
+
+/// Whether the entry of the encode cache at `path` is as one used just now.
+fn is_renewed(path: &Path) -> bool {
+    let renewed = std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|entry| entry.set_modified(std::time::SystemTime::now()));
+    if let Err(error) = &renewed {
+        tracing::warn!(path = %path.display(), %error, "an encode cache entry was not renewed");
+    }
+    renewed.is_ok()
+}
+
+/// Removes what writers of `store` left half made more than [`HALF_MADE_KEPT`] ago. No writer runs
+/// while the caller holds the store.
+fn take_half_made(store: &PublicationStore) {
+    let left = match store.left_half_made(HALF_MADE_KEPT) {
+        Ok(left) => left,
+        Err(error) => {
+            tracing::warn!(%error, "what was left half made in the publication store was not listed");
+            return;
+        }
+    };
+    for path in left {
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "a file left half made in the publication store was removed");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "a file left half made in the publication store was not removed");
+            }
         }
     }
 }

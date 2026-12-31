@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use agentrun_artifact_format::Compression;
 use agentrun_domain::{NEW_FLOWS_PER_SEC_MAX, SandboxClass};
 use serde::{Deserialize, Deserializer};
 
@@ -467,36 +468,6 @@ pub enum SnapshotMode {
     Anon,
     /// Every page is dumped (Cloud Hypervisor only).
     Full,
-}
-
-/// An object encoding, spelled `lz4`, `zstd:N` (N from 1 to 22) or `none`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
-#[serde(try_from = "String")]
-pub enum Compression {
-    /// LZ4.
-    #[default]
-    Lz4,
-    /// zstd at a level from 1 to 22.
-    Zstd(u8),
-    /// None.
-    None,
-}
-
-impl TryFrom<String> for Compression {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        match text.as_str() {
-            "lz4" => Ok(Compression::Lz4),
-            "none" => Ok(Compression::None),
-            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
-                Some(Ok(level)) if (1..=22).contains(&level) => Ok(Compression::Zstd(level)),
-                _ => Err(format!(
-                    "`{other}`: `lz4`, `zstd:N` (N from 1 to 22) or `none`"
-                )),
-            },
-        }
-    }
 }
 
 /// The `[snapshot]` section.

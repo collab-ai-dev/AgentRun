@@ -209,6 +209,13 @@ impl<D: Driver + 'static> NodeApi<D> {
         self.shared.targets.lock().templates().to_vec()
     }
 
+    /// The remote process serves after it did not: the pulls, the fills and the lay-outs that failed
+    /// meanwhile are tried now.
+    pub fn remote_serves(&self) {
+        self.shared.templates.retry_now();
+        self.shared.engine.remote_serves();
+    }
+
     /// The interfaces of `engine`. A standalone node signs data-plane tickets with `tickets`;
     /// a managed node passes none and serves no public route.
     pub fn new(

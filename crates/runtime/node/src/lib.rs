@@ -50,6 +50,7 @@ mod recovery;
 mod restore;
 mod service_guest;
 mod settings;
+mod store_sizes;
 pub mod subsystems;
 mod usage_series;
 pub mod versions;

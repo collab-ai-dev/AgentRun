@@ -132,6 +132,31 @@ impl Pulls {
     }
 }
 
+/// The end of the pull a start leads, however it ends: one that panicked lands as a failure for
+/// those who joined it and gives its place back.
+struct Landing<'a> {
+    pulls: &'a Pulls,
+    reference: &'a str,
+    /// The origin whose place the pull holds.
+    place: Option<&'a str>,
+    flight: Arc<Flight>,
+    outcome: std::result::Result<(), String>,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        // Before it lands: a start that comes after a failed pull pulls again.
+        self.pulls.flights.lock().remove(self.reference);
+        let outcome = std::mem::replace(&mut self.outcome, Ok(()));
+        self.flight.land(outcome);
+        if let Some(origin) = self.place
+            && let Some(taken) = self.pulls.places.lock().get_mut(origin)
+        {
+            *taken = taken.saturating_sub(1);
+        }
+    }
+}
+
 /// What a start found of a template's pull.
 enum Joined {
     /// It leads the pull, holding a place of the origin.
@@ -579,13 +604,15 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
             Joined::Lead(flight) => {
+                let mut landing = Landing {
+                    pulls: &core.pulls,
+                    reference,
+                    place: placed.then_some(origin.as_str()),
+                    flight,
+                    outcome: Err("the pull ended without an outcome".to_owned()),
+                };
                 let pulled = self.fetch_template(pull, deadline, &purpose);
-                // Before it lands: a start that comes after a failed pull pulls again.
-                core.pulls.flights.lock().remove(reference);
-                flight.land(pulled.as_ref().map(drop).map_err(ToString::to_string));
-                if placed && let Some(taken) = core.pulls.places.lock().get_mut(origin) {
-                    *taken = taken.saturating_sub(1);
-                }
+                landing.outcome = pulled.as_ref().map(drop).map_err(ToString::to_string);
                 pulled
             }
         }

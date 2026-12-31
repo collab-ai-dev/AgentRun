@@ -16,7 +16,7 @@ use agentrun_artifact_format::DiskChainDocument;
 use agentrun_chains::names::temporary_name;
 use agentrun_error::BoxError;
 use agentrun_launch::{Refusal, RefusalCode};
-use agentrun_layer_codec::{ChainReader, ReadScratch, SECTOR};
+use agentrun_layer_codec::{ChainReader, PassBlocks, ReadScratch, SECTOR};
 use agentrun_publication::ChainBase;
 use agentrun_publication::store::FileSource;
 use ahash::AHashMap;
@@ -175,7 +175,7 @@ fn decode_into(document: &DiskChainDocument, layers: &[PathBuf], staged: &Path) 
         .map(|path| FileSource::open(path).map_err(BoxError::new))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(unread("open a layer"))?;
-    let reader = ChainReader::open(document, sources)
+    let reader = ChainReader::open_kept(document, sources, PassBlocks::for_a_pass())
         .map_err(|error| unread("open a chain")(BoxError::new(error)))?;
     let file = fs::File::create_new(staged).map_err(io("stage a decoded image", staged))?;
     file.set_len(document.virtual_size)

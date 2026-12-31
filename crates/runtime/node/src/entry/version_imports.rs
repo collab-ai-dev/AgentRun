@@ -222,7 +222,7 @@ impl<D: Driver + 'static> Core<D> {
                 let mut roots = self.shards.roots();
                 let there = roots.find(|root| self.imports.find(&key(from(), root), now).is_some());
                 let room = crate::flat::DiskRoom::new(
-                    std::sync::Arc::clone(&self.disk),
+                    std::sync::Arc::clone(&self.disk_readings) as _,
                     self.settings.disk_pressure_ppm.1,
                 );
                 let root = there.unwrap_or_else(|| {

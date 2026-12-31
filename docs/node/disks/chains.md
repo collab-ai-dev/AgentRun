@@ -241,7 +241,8 @@ file (device and inode) counted once, bases not counted. **A replay** of an oper
 request digest or compression is invalid; guest recovery not complete is capacity; not accepted is invalid ("a new checkpoint
 needs a new operation identity"); otherwise the stored result. The answer's block count is the newest sealed delta's owned bytes
 (data and explicit zeros) over 4,096. The backing's read record becomes the manifest's prefetch, normalized to the manifest's
-bound in its logical blocks; with no record the parent's hint stays. **The head** is installed in one transaction with the cut's
+bound in its logical blocks; with no record the parent's hint stays. The record is the shared base's: what all its executions
+read first, each read that was answered, so a cut of an execution that joined the base carries it as its founder's does. **The head** is installed in one transaction with the cut's
 move to `releasing`, only while the sandbox is still at the cut's execution, and only over a head of a lower execution or of a
 lower revision of the same one: no earlier cut is unfinished then, and one that was lost leaves a gap that stops nobody. The
 cut row must still be `captured`; a miss is tried again. The result's objects are the lowers whose digest is not in the capture's

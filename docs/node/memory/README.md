@@ -60,13 +60,15 @@ VM state ([artifacts/formats.md](../../artifacts/formats.md#memory-chain-documen
 owned bitmap says which pages it holds; its zero bitmap which of those read as zero; each ends with
 the CRC32C of its words. Its data object packs the other owned pages in page order. A reader resolves
 a page from the newest generation that owns it. A restore fetches every generation's two bitmaps
-before the guest's first instruction, so a fault never fetches metadata. **The remote process decodes each chain it serves
-once**: every generation's bitmaps, rank and frame index, keyed by the digests the manifest pins for them and by the
-geometry, and held while any backing over the chain serves. A backing that opens a chain another backing decoded, or is
-decoding, opens over that decode with no fetch and no decode of its own (one single flight for each chain), looked up once at
-the open and never on a guest's read; what its guest gives back stays its own. A decode that fails, or whose backing goes
-away, leaves the chain to the next waiting backing, which decodes with its own broker and deadline. In a burst over one
-template the node fetches and decodes that metadata once, not once per restore.
+before the guest's first instruction, so a fault never fetches metadata. **The remote process decodes each
+generation it serves once**: its bitmaps, rank and frame index, keyed by all that the manifest says of the generation and by
+the image's pages, and held while any device over it serves. So the devices of one chain, a part and the base below it, and
+all checkpoints of one template share what they have in common, with the frames that a generation keeps. An open asks for the
+generations that nobody holds and nobody decodes, all at once, and waits for those that another open decodes (one single
+flight for each generation); it looks them up once and never on a guest's read, and what its guest gives back stays its own. A
+decode that fails leaves its generations to the opens that wait, each of which decodes them with its own broker and deadline.
+A device holds the generations it presents and no other. In a burst over one template the node fetches and decodes that
+metadata once, not once per restore.
 
 | Checkpoint | Chain made | Encoder | Written |
 |---|---|---|---|

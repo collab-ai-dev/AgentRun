@@ -254,8 +254,9 @@ pub struct RunningClosure {
     pub sandbox: SandboxId,
     /// The closure its backings serve.
     pub closure: std::sync::Arc<ServedClosure>,
-    /// Whether the run maps the closure's memory device.
-    pub memory: bool,
+    /// The first generation of the closure's memory chain whose data the run's memory device
+    /// reads, where the run maps one: those below it are a base that the run maps from a file.
+    pub memory: Option<usize>,
     /// The drives whose root devices the run stands on.
     pub drives: Vec<u32>,
 }

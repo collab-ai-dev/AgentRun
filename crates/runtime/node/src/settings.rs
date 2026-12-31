@@ -618,18 +618,10 @@ impl EngineSettings {
         settings.replicas = ReplicaRounds::of(control.replica);
         settings.publication_retry_after =
             Duration::from_secs(control.publication.retry_after_secs.max(1));
-        let compression = |compression| match compression {
-            agentrun_node_config::Compression::Lz4 => agentrun_publication::Compression::Lz4,
-            agentrun_node_config::Compression::Zstd(level) => {
-                agentrun_publication::Compression::Zstd(level)
-            }
-            agentrun_node_config::Compression::None => agentrun_publication::Compression::None,
-        };
-        settings.memory_object_compression =
-            compression(control.snapshot.memory_object_compression);
+        settings.memory_object_compression = control.snapshot.memory_object_compression;
         settings.rootfs = crate::entry::RootfsSettings::from_config(
             control.remote_block,
-            compression(control.snapshot.disk_object_compression),
+            control.snapshot.disk_object_compression,
         );
         let diagnostics = control.diagnostics;
         let reserve_cap = match capacity.disk.node_reserve_mib {
