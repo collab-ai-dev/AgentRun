@@ -1,5 +1,5 @@
 //! The memory pager: a `userfaultfd` pager that serves a whole memory chain to a VMM, built and
-//! off by default; and the planning every restore of layered memory shares with it.
+//! off by default.
 //!
 //! - [`GenerationChain`]: which generation owns each page, zero or data, and where a data page
 //!   lies in its generation's packed data; a window of it is a part.
@@ -8,8 +8,6 @@
 //! - [`plan_span`]: a fault's span; [`InFlight`]: coalescing of spans in flight; [`PageSet`]:
 //!   the removed and served pages.
 //! - [`Regions`]: the VMM's handshake regions and address translation.
-//! - [`plan_mapping`] and [`join_data_runs`]: restore mapping in pieces over a run table and
-//!   the base's data runs; [`file_advice`] and [`device_advice`].
 //! - The memory device as a source: [`memory_device_key`], [`PackedRanges`] and
 //!   [`DeviceSource`], the bytes a memory device serves.
 //! - [`ReadRecord`]: the pages a restore's guest read first, in order, normalized into the runs
@@ -33,7 +31,6 @@ mod geometry;
 #[cfg(target_os = "linux")]
 mod handshake;
 mod inflight;
-mod mapping;
 mod metrics;
 mod peer;
 mod playback;
@@ -59,11 +56,6 @@ pub use geometry::{GuestRegion, MAX_HANDSHAKE_BYTES, MAX_REGIONS, Regions};
 #[cfg(target_os = "linux")]
 pub use handshake::{Armed, HandshakeSocket, take_over};
 pub use inflight::{Claim, InFlight, Released, SpanGuard};
-pub use mapping::{
-    ANONYMOUS_HOLE_MIN, BURST_RESTORES_AT, DATA_RUN_JOIN_GAP, DEVICE_BURST_AT, DeviceAdvice,
-    FileAdvice, MAX_ANONYMOUS_HOLES, MAX_DATA_RUNS, Piece, device_advice, file_advice,
-    join_data_runs, plan_mapping,
-};
 pub use metrics::{METRICS, PagerMetrics};
 pub use peer::{PeerIdentity, read_start_time, staging_name, start_time_of};
 pub use playback::{

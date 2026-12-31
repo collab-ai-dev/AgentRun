@@ -50,14 +50,14 @@ pub use claim::{
     BOOT_FILE, Claimed, boot_of, claim_for_boot, claim_in_use, name_boot, remove_discarded,
 };
 pub use content::{ChainContent, Owner, owned_blocks};
-pub use copy::{LinkOutcome, link_or_copy};
+pub use copy::{LinkOutcome, copy_apart, link_or_copy, link_within};
 pub use cut::{
     BaseSource, Cut, Drive, DriveUpdater, PendingCut, Served, Settled, base_link, not_taken,
     served_by_process, served_by_seal, settle,
 };
 pub use device::{
     MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, device_alias, device_descriptor_name,
-    identify_device,
+    device_stands, identify_device, open_present,
 };
 pub use error::{ChainError, Result};
 pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, Folding, fold_apart, place_kept_fold};

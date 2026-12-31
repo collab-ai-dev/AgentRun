@@ -70,3 +70,29 @@ fn another_file_under_the_name_is_refused_and_the_link_limit_is_typed() {
     });
     assert!(matches!(limited, Err(crate::ChainError::LinkLimit { .. })));
 }
+
+#[test]
+fn a_link_within_one_filesystem_never_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = source(dir.path());
+    let to = dir.path().join("kept");
+    assert!(link_within(&from, &to).unwrap());
+    assert!(link_within(&from, &to).unwrap(), "the same file stands");
+    let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+    assert_eq!(inode(&from), inode(&to));
+    // A copy is a file of its own, beside the original too.
+    let copy = dir.path().join("copy");
+    assert_eq!(copy_apart(&from, &copy).unwrap().length, 1 << 20);
+    assert_ne!(inode(&from), inode(&copy));
+    assert_eq!(fs::read(&from).unwrap(), fs::read(&copy).unwrap());
+}
+
+/// `/proc` is another filesystem than every other.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_to_another_filesystem_is_answered_and_copies_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("kept");
+    assert!(!link_within(Path::new("/proc/self/status"), &to).unwrap());
+    assert!(!to.exists());
+}

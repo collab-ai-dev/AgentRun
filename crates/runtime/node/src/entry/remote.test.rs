@@ -621,7 +621,7 @@ fn a_served_closure_over_an_image_of_its_older_generations_maps_the_newer_from_a
     // The settling loop fills the part, and the next restore of the chain maps the copy with
     // no device.
     assert_eq!(engine.build_flat(&|| false).built, 1);
-    assert!(engine.core.parts.find(chain, 1, 1).is_some());
+    assert!(engine.core.parts.find(chain, 1, 1, None).is_some());
     let next = sandbox();
     engine
         .create_from_published(
@@ -663,7 +663,7 @@ fn a_served_closure_over_an_image_of_its_older_generations_maps_the_newer_from_a
     use std::os::unix::fs::MetadataExt;
     assert_eq!(
         std::fs::metadata(again_run.join(&head)).unwrap().ino(),
-        std::fs::metadata(&engine.core.parts.find(chain, 1, 1).unwrap().path)
+        std::fs::metadata(&engine.core.parts.find(chain, 1, 1, None).unwrap().path)
             .unwrap()
             .ino()
     );
@@ -765,7 +765,7 @@ fn a_held_chain_over_a_part_on_a_device_maps_an_image_of_the_generations_below_i
     assert_eq!(layers.last(), Some(&run.join(&head)));
     assert_eq!(
         std::fs::metadata(run.join(&head)).unwrap().ino(),
-        std::fs::metadata(&engine.core.parts.find(chain, 1, 1).unwrap().path)
+        std::fs::metadata(&engine.core.parts.find(chain, 1, 1, None).unwrap().path)
             .unwrap()
             .ino()
     );

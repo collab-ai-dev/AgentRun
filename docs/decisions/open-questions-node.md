@@ -906,10 +906,10 @@ holds the filled part of the newer generations. The prefix form needs layered me
 chains and the build decodes whole chains for it. A restore of a prefix links the image as its base and the part beside it,
 derives the run table of the two in the VM's directory, and stands its next capture's writer over the part. Such a restore maps
 one page cache of the image with every other chain over it.
-- A filled part is `<chain>-<first>-<last>.m.cow` in `memory-parts/` of the first data directory, its chain's 64 hex digits
-first; a build makes it in `memory-parts/staging/` and renames it in whole, so a name in the store is a complete, sealed part.
+- A filled part is `<chain>-<first>-<last>.m.cow` in `memory-parts/` of the data directory of the image it lies over, its chain's
+64 hex digits first; a build makes it in `memory-parts/staging/` there and renames it in whole, so a name in the store is a complete, sealed part.
 The run links it as `part.<chain>.<first>-<last>.m.cow`, the name a remote part's descriptor takes, since a chain reads the two
-alike. The store holds one part of each (chain, first, last): a second build of it keeps the first.
+alike. The store holds one part of each (chain, first, last) in a data directory: a second build of it keeps the first.
 - The build fills a part instead of decoding the whole chain whenever an image of a prefix is offered and the node lays parts: it
 writes only the newer generations' pages, where a whole decode would write every page again. Its charge of the maintenance
 ledger is the newer generations' data bytes. A part a build left unfinished goes at the build's first pass, with the staged
@@ -918,7 +918,7 @@ images.
 is gone at the lease fails the start retryable, as before. A restart takes an image's lease again from the run's link name but
 takes no part's lease: the part a VM's directory links has a second name, which the guard never evicts, so an adopted VMM's part
 stays without a lease.
-- The disk guard evicts idle filled parts after the idle images of the same filesystem, the least recently modified first, and
+- The disk guard evicts idle filled parts after the idle images of the same filesystem, the least recently leased first, and
 never one a lease holds or another name links. A part is a serving form, as an image is: its removal invalidates nothing.
 - `into` of a flatten (which no design page details) is read as: the node makes the empty writer and names the chain it expects,
 and the remote process fills the generations `onto` names into the writer's payload, marks the pages they own data or zero in its

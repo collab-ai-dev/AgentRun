@@ -287,8 +287,14 @@ The seal applies the cap **at capture time**, so a restore never waits for backg
 that reads as zero costs the same; no bound limits covered zero pages.
 
 2. Below the cap, also make each merge that costs at most 4 pages (the join bound), cheapest
-first, **except in a held capture** (join 0), whose seal is a handoff's stop. No VMM joins a gap inside the
+first, **except in a held capture** (join 0), whose seal is a handoff's stop, and over a memory device (join 0),
+which may have to fetch the pages between two runs while the guest is stopped. No VMM joins a gap inside the
 stop.
+
+   **A base that a device serves counts as data everywhere**, and the pages that a merge needs of it are read from the device, which
+stays until the seal ends. A page the device does not give fails the capture: a pause is taken back and the guest runs on. Where the
+device is gone (a seal that a restart of the node repeats for a VMM that ended), the layer is sealed with the runs it has, and
+the guest's next capture brings the chain below the cap.
 
 3. A publication of the layered checkpoint keeps the runs the seal planned. Its generation may leave
 out a page equal to the chain beneath only before the first page of a run that stays and after the

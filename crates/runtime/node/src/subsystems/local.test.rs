@@ -1181,6 +1181,43 @@ fn a_seal_that_died_after_its_plan_was_written_plans_and_seals_the_same_again() 
     assert_eq!(read_memory(&hold, &head, &base, PAGES), expected);
 }
 
+/// A guest whose memory a device serves: its release takes the device, and a seal that a restart
+/// of the node repeats after that finds none to read a base page from.
+#[test]
+fn a_memory_chain_whose_device_is_gone_is_sealed_as_it_was_written() {
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    let alias = agentrun_chains::MEMORY_DEVICE_ALIAS;
+    std::os::unix::fs::symlink(fixture.dir.path().join("ublkb7"), vm.join(alias)).unwrap();
+    let descriptor = agentrun_cow::DeviceDescriptor {
+        size: PAGES * 4096,
+        device_number: 7,
+        disk_sequence: 1,
+        content: [9; 32],
+        name: alias.to_owned(),
+        metadata_len: 0,
+    };
+    fs::write(vm.join(super::MEMORY_BASE), descriptor.encode().unwrap()).unwrap();
+    agentrun_chains::Writer::create(
+        &vm,
+        super::MEMORY_WRITER,
+        agentrun_cow::delta::ParentKind::DeviceDescriptor,
+        super::MEMORY_BASE,
+        PAGES * 4096,
+        agentrun_chains::WriterOptions::default(),
+    )
+    .unwrap();
+    let writer = vm.join(super::MEMORY_WRITER);
+    let data = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    // Every page of a device counts as data.
+    assert_eq!(data.as_slice(), std::slice::from_ref(&(0..PAGES)));
+    let plan = fixture.assembly.plan_memory(&vm, &writer, &data, 0, &[]);
+    assert!(plan.unwrap().is_none());
+}
+
 #[test]
 fn a_bases_data_is_sought_once_and_again_for_another_base() {
     const PAGES: u64 = 64;
@@ -2664,6 +2701,8 @@ fn on_two_data_directories_each_run_and_its_checkpoints_stay_in_the_shard_it_sta
 fn on_two_data_directories_a_full_tied_shard_refuses_root_full_with_nothing_laid_out() {
     let node = sharded_node();
     let second = node.settings.data_dir.join("data-2");
+    // The first one has room: a directory that cannot be measured has none.
+    node.disk.set_at(&node.settings.data_dir, 100_000);
     let running = crate::testing::sandbox();
     node.engine()
         .create(decoded_request(&node, running))
@@ -2701,8 +2740,6 @@ fn on_two_data_directories_a_full_tied_shard_refuses_root_full_with_nothing_laid
 #[test]
 fn a_guest_with_a_live_filesystem_restores_its_image_by_a_copy_with_no_layer() {
     const PAGES: u64 = 16;
-    // The first one has room: a directory that cannot be measured has none.
-    node.disk.set_at(&node.settings.data_dir, 100_000);
     let fixture = layered_fixture();
     let sandbox = sandbox();
     let spec = fixture.boot(sandbox, 1);
@@ -2792,6 +2829,64 @@ fn concurrent_starts_of_one_size_share_one_base_of_holes() {
     fs::write(&wrong, b"short").unwrap();
     assert!(super::holes(&data, 8_192).is_err());
     assert_eq!(fs::metadata(&wrong).unwrap().len(), 5);
+}
+
+#[test]
+fn a_base_of_holes_at_its_limit_of_links_gives_its_name_to_a_new_file() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+    let path = super::holes_linked(&data, 1 << 20, 3).unwrap();
+    let runs = ["a", "b"].map(|name| data.join(name));
+    for run in &runs {
+        fs::hard_link(super::holes_linked(&data, 1 << 20, 3).unwrap(), run).unwrap();
+    }
+    let first = inode(&runs[0]);
+    assert_eq!(inode(&runs[1]), first);
+    // The third name was the last: the next run is given another file under the same name.
+    assert_eq!(super::holes_linked(&data, 1 << 20, 3).unwrap(), path);
+    assert_ne!(inode(&path), first);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 20);
+    assert_eq!(inode(&runs[0]), first, "what linked the old one keeps it");
+    let again = super::holes_linked(&data, 1 << 20, 3).unwrap();
+    assert_eq!(inode(&again), inode(&path));
+}
+
+/// A file with as many names as its filesystem allows, and a run on another filesystem.
+#[test]
+fn a_memory_base_that_cannot_be_linked_is_made_anew_only_where_it_is_holes() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = |from: &Path, _: &Path| {
+        Err(agentrun_chains::ChainError::LinkLimit {
+            path: from.to_path_buf(),
+            location: snafu::location!(),
+        })
+    };
+    let apart = |_: &Path, _: &Path| Ok(false);
+    let holes = dir.path().join("holes");
+    fs::File::create(&holes).unwrap().set_len(1 << 20).unwrap();
+    let meta = fs::metadata(&holes).unwrap();
+    let own = |name: &str| dir.path().join(name);
+    super::link_base_with(&holes, &own("a"), &meta, limit).unwrap();
+    super::link_base_with(&holes, &own("b"), &meta, apart).unwrap();
+    for name in ["a", "b"] {
+        let made = fs::read(own(name)).unwrap();
+        assert!(made.len() == 1 << 20 && made.iter().all(|byte| *byte == 0));
+    }
+    let data = dir.path().join("data.img");
+    fs::write(&data, [7u8; 8_192]).unwrap();
+    let meta = fs::metadata(&data).unwrap();
+    super::link_base_with(&data, &own("c"), &meta, limit).unwrap_err();
+    let refused = super::link_base_with(&data, &own("d"), &meta, apart).unwrap_err();
+    assert!(matches!(
+        engine_error(&refused),
+        crate::EngineError::ArtifactUnavailable { .. }
+    ));
+    assert!(
+        !own("c").exists() && !own("d").exists(),
+        "nothing was copied"
+    );
 }
 
 #[test]

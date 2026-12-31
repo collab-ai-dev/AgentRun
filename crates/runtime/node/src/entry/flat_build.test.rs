@@ -716,7 +716,7 @@ fn a_chain_over_an_image_of_its_older_generations_gets_a_filled_part_and_maps_bo
     // The lease holds the part as it holds the image.
     let device = {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(core.parts.root()).unwrap().dev()
+        fs::metadata(&core.parts.roots()[0]).unwrap().dev()
     };
     let (lease, mapped) = core.lease_flat(&offer).unwrap();
     assert_eq!(mapped.part, Some(part.clone()));

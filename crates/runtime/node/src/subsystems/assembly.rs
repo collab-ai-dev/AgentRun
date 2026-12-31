@@ -344,6 +344,9 @@ pub trait StartAssembly: Send + Sync {
     /// Judges a data directory's room by `room` where it places a launch among several.
     fn judge_room_by(&self, _room: crate::flat::DiskRoom) {}
 
+    /// Looks for the filled copies of the remote parts it lays out in `parts`.
+    fn take_parts_from(&self, _parts: std::sync::Arc<crate::flat::PartStore>) {}
+
     /// The data directory a run of `sandbox` at `generation` is laid out in, where the
     /// assembly places runs among several.
     fn run_data_dir(

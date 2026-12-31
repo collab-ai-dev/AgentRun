@@ -335,7 +335,8 @@ base it maps with no device. A fill:
 2. takes a maintenance ledger charge by the bytes it writes, room on the disk, and a hold on the
 objects;
 
-3. makes an empty layer in the part store's staging;
+3. makes an empty layer in the staging of the part store's root in the data directory of the image
+the part lies over;
 
 4. asks the remote process to flatten the part's generations into it, mark the pages they own as
 zero, and seal it as a copy of the part;
@@ -345,8 +346,19 @@ zero, and seal it as a copy of the part;
 A restore whose chain holds a part this node filled maps the copy in the part's place, with no device
 and no remote process: it plans as a local image, links the copy under the part's name, and makes the
 chain's index and run table again in the VM's directory. A publication stops at the copy as at the
-part. Disk pressure removes an idle filled part after the flat memory images; a part that a VM's
-directory or a hold links stays. A failed fill retries after 5 minutes.
+part. Disk pressure removes an idle filled part after the flat memory images, the least recently
+leased first; a part that a VM's directory or a hold links stays, as its space would not come back.
+A failed fill retries after 5 minutes.
+
+**The part store has a root, `memory-parts/`, in every data directory, and a part stays where it was
+filled.** A restore links the part of its own data directory. Where another data directory on another
+filesystem holds the part, the restore makes one copy of it in its own directory's root, under a
+maintenance ledger charge; the starts that ask for it meanwhile wait for that copy, and every later
+run there links it. A copy for each run would be a file of that run alone, whose pages in memory no
+other run shares. A copy that finds no room refuses the start `artifact_unavailable`, retryable; a
+held chain maps the part from its device instead. The copies are counted
+(`agentrun_memory_part_copies_total`). **A memory base is never copied**: a start whose base is
+on another filesystem than its run is refused the same way.
 
 ## The memory device as a source
 

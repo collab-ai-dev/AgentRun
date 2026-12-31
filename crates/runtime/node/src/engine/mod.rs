@@ -571,7 +571,8 @@ impl<D: Driver + 'static> Engine<D> {
         ));
         // Each shard keeps the flat images of its own snapshots.
         let flat = crate::flat::FlatCatalog::open(&settings.shard_dirs())?;
-        let parts = crate::flat::PartStore::open(&settings.data_dir)?;
+        let parts = crate::flat::PartStore::open(&settings.shard_dirs())?;
+        assembly.take_parts_from(Arc::clone(&parts));
         let replica_tasks = crate::entry::replica_tasks::ReplicaTasks::of(&store)?;
         let envd = Arc::new(crate::envd::EnvdWatches::new());
         // What waits for the owner's word on a closed SDK route is due when it comes.
@@ -1996,7 +1997,7 @@ impl<D: Driver + 'static> Core<D> {
         if !self.assembly.lays_parts() {
             return None;
         }
-        match self.parts.find(chain, first, last) {
+        match self.parts.find(chain, first, last, root) {
             Some(part) => Some(crate::flat::Offer {
                 part: Some(part),
                 ..offer
@@ -2028,7 +2029,9 @@ impl<D: Driver + 'static> Core<D> {
             None => self.flat.offer(below),
         }?;
         (offer.generations == below.len()).then(|| crate::flat::Offer {
-            part: self.parts.find(part.chain, part.first, part.last),
+            part: self
+                .parts
+                .find(part.chain, part.first, part.last, Some(checkpoint)),
             remote: None,
             under_hold: true,
             ..offer
@@ -2073,12 +2076,12 @@ impl<D: Driver + 'static> Core<D> {
         let leased = self
             .flat
             .lease(offer.id)
-            .and_then(|lease| match &offer.part {
+            .and_then(|lease| match &mapped.part {
                 Some(part) => self.parts.lease(part).map(|part| lease.with_part(part)),
                 None => Some(lease),
             });
         match leased {
-            Some(lease) => Ok((lease, crate::flat::MappedImage::of(offer))),
+            Some(lease) => Ok((lease, mapped)),
             None => {
                 METRICS.flat_memory_misses_total.inc();
                 Err(EngineError::ArtifactUnavailable {
@@ -2086,12 +2089,48 @@ impl<D: Driver + 'static> Core<D> {
                         "the flat memory image {} the restore chose, or its filled part, is gone",
                         offer.id
                     ),
+    /// The filled part `part` where a run in the data directory of `beside` can link it: itself, or
+    /// where it lies on another filesystem the one copy of it that data directory keeps. A copy
+    /// that finds no room is refused, retryable: the start finds its part on another node, or here
+    /// once the disk has room.
+    pub(crate) fn part_beside(
+        &self,
+        part: &crate::flat::FilledPart,
+        beside: &std::path::Path,
+    ) -> Result<crate::flat::FilledPart> {
+        let root = self.parts.root_for(beside);
+        if !self.parts.is_apart(part, root) {
+            return Ok(part.clone());
+        }
+        let copy = self.parts.bring(part, root, |bytes| {
+            let need = crate::ledger::Need {
+                staging: 0,
+                output: bytes,
+                pins: Vec::new(),
+            };
+            self.ledger.background(root, &need).ok()
+        })?;
+        copy.ok_or_else(|| EngineError::ArtifactUnavailable {
+            what: format!(
+                "a copy of the filled memory part {} in {}",
+                part.path.display(),
+                root.display()
+            ),
+            location: snafu::location!(),
+        })
+    }
+
                     location: snafu::location!(),
                 })
+    /// A filled part on another filesystem than the image is copied beside the image first.
             }
         }
     }
 
+        let mut mapped = crate::flat::MappedImage::of(offer);
+        if let Some(part) = &mut mapped.part {
+            *part = self.part_beside(part, &offer.image)?;
+        }
     /// Holds the launch release of a VMM a capture ends until the guard drops, after the seal
     /// retained what the VMM wrote: the layout the seal reads stays while the VMM exits.
     pub(crate) fn hold_release(&self, backend_id: BackendId) -> ReleaseHold<'_, D> {

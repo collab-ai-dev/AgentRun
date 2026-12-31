@@ -90,6 +90,53 @@ pub fn bind_memory_device(
     Ok(device.size)
 }
 
+/// Whether the device that the descriptor `name` in `vm` binds is there, so that a chain over it can
+/// be read. Its presenter takes it away when the VMM's run is released, and the device that has its
+/// number then is another.
+///
+/// Linux only; elsewhere the block layer's `unsupported` where a file has the alias.
+pub fn device_stands(vm: &VmDir, name: &str) -> Result<bool> {
+    let path = vm.file(name);
+    let bytes = fs::read(&path).context(IoSnafu {
+        op: "read a device descriptor",
+        path: &path,
+    })?;
+    let descriptor = DeviceDescriptor::decode(&bytes).context(FormatSnafu)?;
+    let alias = vm.file(&descriptor.name);
+    let Some(device) = open_present(&alias)? else {
+        return Ok(false);
+    };
+    let identity = BlockIdentity::read(&device).context(DeviceSnafu)?;
+    Ok(identity
+        .verify(&ExpectedDevice {
+            device_number: descriptor.device_number,
+            size: descriptor.size,
+            disk_sequence: descriptor.disk_sequence,
+        })
+        .is_ok())
+}
+
+/// Opens the device that `alias` leads to; none where it is gone: a link to a node that went with
+/// it, or a node of a number that no device has.
+pub fn open_present(alias: &Path) -> Result<Option<fs::File>> {
+    match fs::File::open(alias) {
+        Ok(device) => Ok(Some(device)),
+        Err(error) if is_gone(&error) => Ok(None),
+        Err(error) => Err(error).context(IoSnafu {
+            op: "open a served device",
+            path: alias,
+        }),
+    }
+}
+
+fn is_gone(error: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    error.kind() == std::io::ErrorKind::NotFound
+        || [Errno::NXIO, Errno::NODEV]
+            .iter()
+            .any(|gone| error.raw_os_error() == Some(gone.raw_os_error()))
+}
+
 /// Links `alias` to `node` in `vm` and writes the descriptor `name` binding it; refuses an
 /// alias that is there already.
 fn bind(

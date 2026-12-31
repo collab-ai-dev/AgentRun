@@ -1058,6 +1058,9 @@ pub struct EngineMetrics {
     /// The bytes the hot entries hold, each chunk once.
     pub hot_held_bytes: Gauge,
     /// The bytes of the hot entries' records that their caps left out: a start waits for these.
+    /// Filled memory parts copied to the data directory of a run on another filesystem: one for
+    /// each part and data directory.
+    pub memory_part_copies_total: Counter,
     pub hot_cut_bytes: Gauge,
     /// The bytes of the hot entries let go: not derived, idle, or beyond the budget.
     pub hot_let_go_bytes_total: Counter,

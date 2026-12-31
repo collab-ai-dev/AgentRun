@@ -1421,7 +1421,6 @@ name = "agentrun-pager"
 version = "0.1.0"
 dependencies = [
  "agentrun-artifact-format",
- "agentrun-cow",
  "agentrun-error",
  "agentrun-identity",
  "agentrun-layer-codec",

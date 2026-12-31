@@ -197,10 +197,23 @@ fn build_one<D: Driver + 'static>(
         .and_then(|offer| crate::engine::part_after(offer.generations, generations.len()))
         && core.assembly.lays_parts()
     {
-        if core.parts.find(wanted.chain, first, last).is_some() {
-            return Step::Offered;
-        }
-        return build_part(core, wanted, manifest, &document, (first, last), dirs, stop);
+        // The part goes beside the image it lies over. One that a run of another data directory
+        // had filled is copied from there, which reads no object and decodes nothing.
+        let parts = core.parts.root_for(&root).to_path_buf();
+        return match core.parts.find(wanted.chain, first, last, Some(&root)) {
+            Some(part) if !core.parts.is_apart(&part, &parts) => Step::Offered,
+            Some(part) => match core.part_beside(&part, &root) {
+                Ok(_) => Step::Installed,
+                Err(error) => {
+                    tracing::debug!(chain = %wanted.chain, %error, "a filled part's copy waits for room");
+                    Step::Waiting
+                }
+            },
+            None => {
+                let part = (first, last, parts);
+                build_part(core, wanted, manifest, &document, part, dirs, stop)
+            }
+        };
     }
     let memory = document.total_pages().saturating_mul(PAGE_SIZE);
     let bytes = image_bytes(&document).min(memory);
@@ -297,18 +310,17 @@ fn build_one<D: Driver + 'static>(
 }
 
 /// Fills the part of `wanted`'s chain from `first` to `last` into an empty layer in the part
-/// store's staging, through the remote process, and installs it: a background job of the
+/// store's root `root`, through the remote process, and installs it: a background job of the
 /// maintenance ledger whose output is the part's data pages, its chain's objects pinned.
 fn build_part<D: Driver + 'static>(
     core: &Core<D>,
     wanted: &Wanted,
     manifest: String,
     document: &MemoryChainDocument,
-    (first, last): (u32, u32),
+    (first, last, root): (u32, u32, PathBuf),
     dirs: Vec<PathBuf>,
     stop: &dyn Fn() -> bool,
 ) -> Step {
-    let root = core.parts.root().to_path_buf();
     let marks = core.settings.disk_watermarks;
     let memory = document.total_pages().saturating_mul(PAGE_SIZE);
     let bytes = document
@@ -332,7 +344,7 @@ fn build_part<D: Driver + 'static>(
             return Step::Waiting;
         }
     };
-    let staged = core.parts.stage();
+    let staged = crate::flat::PartStore::stage_in(&root);
     if let Err(error) = empty_layer(&staged, memory) {
         tracing::warn!(chain = %wanted.chain, %error, "a filled part's layer was not made");
         return Step::Failed;

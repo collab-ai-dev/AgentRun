@@ -66,9 +66,33 @@ pub(crate) fn link_or_copy_with(
             path: to,
         });
     }
-    let report = ExtentCopy::new().copy_to(from, to).context(CopySnafu)?;
+    let report = copy_apart(from, to)?;
     METRICS.base_copied();
     Ok(LinkOutcome::Copied(report))
+}
+
+/// Copies the data extents of `from` to a staged name beside `to`, renamed onto it: a file of its
+/// own, whichever filesystem `to` is on.
+pub fn copy_apart(from: &Path, to: &Path) -> Result<CopyReport> {
+    ExtentCopy::new().copy_to(from, to).context(CopySnafu)
+}
+
+/// Hard-links `from` as `to`; the same file there already stands. Answers false where `to` is on
+/// another filesystem, and copies nothing.
+pub fn link_within(from: &Path, to: &Path) -> Result<bool> {
+    let mut apart = false;
+    let linked = link_or_copy_with(from, to, |from, to| {
+        let linked = fs::hard_link(from, to);
+        if linked
+            .as_ref()
+            .is_err_and(|error| is_errno(error, rustix::io::Errno::XDEV))
+        {
+            apart = true;
+            return Ok(());
+        }
+        linked
+    });
+    linked.map(|_| !apart)
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::engine::Core;
-use crate::flat::{GenerationNames, ImageId};
+use crate::flat::{GenerationNames, ImageId, PartStore};
 use crate::ledger::Need;
 
 /// How long a restore waits for a round still being placed before it takes the checkpoint's own
@@ -250,7 +250,13 @@ fn place<D: Driver + 'static>(
 ) -> Result<(), String> {
     let document = placing.document;
     let generations = GenerationNames::of_chain(document);
-    let offer = core.flat.offer(&generations);
+    // The handoff's checkpoint is laid out in the first data directory: its restore maps only an
+    // image from there, and links a part from there.
+    let snapshots = core.settings.snapshots_dir();
+    let offer = core
+        .flat
+        .root_for(&snapshots)
+        .and_then(|root| core.flat.offer_in(&generations, root));
     let held = offer.as_ref().map_or(0, |offer| offer.generations);
     let mut layer = match staged.take() {
         Some(layer)
@@ -269,7 +275,7 @@ fn place<D: Driver + 'static>(
             else {
                 return Ok(());
             };
-            let path = core.parts.stage();
+            let path = PartStore::stage_in(core.parts.root_for(&snapshots));
             let size = document.total_pages().saturating_mul(PAGE_SIZE);
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
@@ -329,7 +335,10 @@ fn run_step<D: Driver + 'static>(
     seal: bool,
 ) -> Result<(), String> {
     let (artifact, document) = (of.artifact, of.document);
-    let root = core.parts.root().to_path_buf();
+    let root = core
+        .parts
+        .root_for(&core.settings.snapshots_dir())
+        .to_path_buf();
     let marks = core.settings.disk_watermarks;
     let output = document
         .generations

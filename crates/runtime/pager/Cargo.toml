@@ -1,6 +1,6 @@
 [package]
 name = "agentrun-pager"
-description = "The memory pager: the generation chain and page resolution, restore mapping in pieces, the memory device as a source, prefault and playback plans, succession records and the userfaultfd fault loop"
+description = "The memory pager: the generation chain and page resolution, the memory device as a source, prefault and playback plans, succession records and the userfaultfd fault loop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 agentrun-artifact-format.workspace = true
-agentrun-cow.workspace = true
 agentrun-error.workspace = true
 agentrun-layer-codec.workspace = true
 agentrun-metrics.workspace = true

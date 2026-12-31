@@ -329,6 +329,8 @@ pub struct LocalAssembly {
     shards: Shards,
     /// The judge of a shard's room, where the node measures its disks.
     room: std::sync::RwLock<Option<crate::flat::DiskRoom>>,
+    /// The node's filled memory parts, from the engine's start on.
+    parts: std::sync::OnceLock<Arc<crate::flat::PartStore>>,
     templates: RwLock<AHashMap<String, Arc<TemplateRecord>>>,
     layered: Mutex<AHashMap<(SandboxId, u64), LayeredMemory>>,
     folds: MemoryFolds,
@@ -986,6 +988,10 @@ fn remove_stale_run(path: &Path) -> Result<(), BoxError> {
     }
 }
 
+/// How many names a base of holes is given before a new file takes its place: ext4 allows a file
+/// 65,000, and each run and each kept checkpoint over it takes one.
+const HOLES_LINKS_MOST: u64 = 60_000;
+
 /// Where the base of holes of `size` bytes is in the data directory `data_dir`.
 fn holes_path(data_dir: &Path, size: u64) -> PathBuf {
     data_dir.join("decoded").join(format!("holes-{size}.img"))
@@ -997,10 +1003,23 @@ fn holes_path(data_dir: &Path, size: u64) -> PathBuf {
 /// it never write one file, and the first one placed is kept: a base a VM already uses is never
 /// replaced. A file of another size at the name is refused, not used.
 fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
+    holes_linked(data_dir, size, HOLES_LINKS_MOST)
+}
+
+/// [`holes`], where a file of `most` names gives its name to a new one: what links the old one
+/// keeps it, and it goes with the last of them.
+fn holes_linked(data_dir: &Path, size: u64, most: u64) -> Result<PathBuf, BoxError> {
+    use std::os::unix::fs::MetadataExt as _;
     let dir = data_dir.join("decoded");
     fs::create_dir_all(&dir).map_err(io_error("create the decoded store", &dir))?;
     let path = holes_path(data_dir, size);
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() == size
+    {
+        if meta.nlink() >= most {
+            tracing::info!(path = %path.display(), links = meta.nlink(), "a base of holes with as many names as it may have is made anew");
+            stand_hole(&path, size)?;
+        }
         return Ok(path);
     }
     let staged = dir.join(temporary_name(&format!("holes-{size}"), "base"));
@@ -1095,6 +1114,7 @@ impl LocalAssembly {
             data,
             shards,
             room: std::sync::RwLock::new(None),
+            parts: std::sync::OnceLock::new(),
             templates: RwLock::new(AHashMap::new()),
             layered: Mutex::new(AHashMap::new()),
             folds: MemoryFolds::default(),
@@ -1577,7 +1597,7 @@ impl LocalAssembly {
         let hold = hold?;
         fs::symlink_metadata(hold.dir().join(memory_head(name))).ok()?;
         let filled = match (held.over_device, under) {
-            (false, _) => self.filled_copy(&held.part).is_some(),
+            (false, _) => self.filled_copy(&held.part, vm.path()).is_some(),
             (true, Some(mapped)) => mapped.part.is_some(),
             (true, None) => false,
         };
@@ -2637,18 +2657,29 @@ impl LocalAssembly {
         })
     }
 
-    /// The filled copy of `part` the part store holds, where it holds one.
-    fn filled_copy(&self, part: &crate::flat::RemotePart) -> Option<PathBuf> {
-        let path = self
-            .data
-            .memory_parts()
-            .ok()?
-            .join(crate::flat::FilledPart::file_name(
-                part.chain, part.first, part.last,
-            ));
-        fs::metadata(&path)
-            .is_ok_and(|meta| meta.is_file())
-            .then_some(path)
+    /// The filled copy of `part` the part store holds, where it holds one that the run in `vm` can
+    /// link. One on another filesystem is copied to the run's data directory first; where that
+    /// finds no room, or fails, the run maps the part from its device.
+    fn filled_copy(&self, part: &crate::flat::RemotePart, vm: &Path) -> Option<PathBuf> {
+        let parts = self.parts.get()?;
+        let held = parts.find(part.chain, part.first, part.last, Some(vm))?;
+        let root = parts.root_for(vm);
+        if !parts.is_apart(&held, root) {
+            return Some(held.path);
+        }
+        let admit = |_| {
+            let room = self.room.read().ok()?;
+            let dir = root.parent().unwrap_or(root);
+            let has_room = room.as_ref().is_none_or(|room| room.has_room(dir));
+            has_room.then_some(())
+        };
+        match parts.bring(&held, root, admit) {
+            Ok(copy) => copy.map(|copy| copy.path),
+            Err(error) => {
+                tracing::warn!(part = %held.path.display(), %error, "a filled part was not copied to the run's data directory");
+                None
+            }
+        }
     }
 
     /// Links a held memory chain that holds the remote part `held` into `vm`, as
@@ -2692,7 +2723,7 @@ impl LocalAssembly {
             (true, None) => None,
         };
         let filled = match (held.over_device, under) {
-            (false, _) => self.filled_copy(&held.part),
+            (false, _) => self.filled_copy(&held.part, vm.path()),
             (true, Some(mapped)) => mapped.part.as_ref().map(|part| part.path.clone()),
             (true, None) => None,
         };
@@ -2973,7 +3004,10 @@ impl LocalAssembly {
                 // A fold made while the guest ran takes the place of the layers it folds, then
                 // the plan keeps the chain's runs within the cap.
                 self.place_memory_fold(dir)?;
-                let join = if held { 0 } else { runs::JOIN_PAGES };
+                // Below the cap a join of a layer over a device would wait for the pages between
+                // two runs, which may be nowhere on this node.
+                let is_quick = !held && !memory_on_device(dir);
+                let join = if is_quick { runs::JOIN_PAGES } else { 0 };
                 // The pages the guest gave back are marked owned zero, or go back to the
                 // base where the chain is above its cap.
                 let block = agentrun_cow::delta::BLOCK;
@@ -3030,8 +3064,7 @@ impl LocalAssembly {
         {
             let source =
                 fs::canonicalize(&base).map_err(io_error("resolve a memory base", &base))?;
-            agentrun_chains::link_or_copy(&source, &kept)
-                .map_err(chain_error("link a memory base into its checkpoint"))?;
+            link_base(&source, &kept)?;
         }
         Ok(head)
     }
@@ -3110,8 +3143,10 @@ impl LocalAssembly {
 
     /// Plans the runs of the memory writer in `dir` over the chain below it and writes the
     /// plan into it: the pages its merges cover copied from the layer, the part's device or the
-    /// base that holds them, the rest marked owned zero. A chain over a served memory device of
-    /// its whole chain, whose pages only the device serves, is sealed as the VMM wrote it.
+    /// base, a file or a device, that holds them, the rest marked owned zero. A chain whose device
+    /// is gone is sealed as the VMM wrote it: a seal that a restart of the node repeats finds none,
+    /// and the guest's next capture plans the chain. A page that a device does not give fails
+    /// the capture; the guest it stopped for runs on.
     fn plan_memory(
         &self,
         dir: &Path,
@@ -3120,26 +3155,32 @@ impl LocalAssembly {
         join: u64,
         given_back: &[std::ops::Range<u64>],
     ) -> Result<Option<runs::RunPlan>, BoxError> {
-        // A served memory device ends with the VMM: the pages only it holds are read from the
-        // closure again, never copied into the layer.
-        if memory_on_device(dir) {
-            tracing::debug!(dir = %dir.display(), "a memory chain over a served device is sealed unplanned");
+        let is_over_device = memory_on_device(dir);
+        if is_over_device
+            && !agentrun_chains::device_stands(&VmDir::at(dir), MEMORY_BASE)
+                .map_err(chain_error("look for a memory chain's device"))?
+        {
+            tracing::info!(dir = %dir.display(), "a memory chain is sealed unplanned: its device is gone");
             return Ok(None);
         }
         let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
             .map_err(chain_error("read a memory chain"))?;
         // A remote part's pages are read from its device, linked beside the chain: a merge
-        // copies them from there. A part whose device is not linked is sealed unplanned.
+        // copies them from there.
         let parts = chain
             .sealed()
             .iter()
             .filter(|sealed| sealed.header.part_kind == PartKind::RemoteDescriptor)
             .count();
-        if (0..parts).any(|part| {
-            fs::symlink_metadata(dir.join(agentrun_cow::part_device_name(part))).is_err()
-        }) {
-            tracing::debug!(dir = %dir.display(), "a memory chain over a part with no device is sealed unplanned");
-            return Ok(None);
+        for part in 0..parts {
+            let device = dir.join(agentrun_cow::part_device_name(part));
+            if agentrun_chains::open_present(&device)
+                .map_err(chain_error("look for a part's device"))?
+                .is_none()
+            {
+                tracing::info!(dir = %dir.display(), "a memory chain is sealed unplanned: its part's device is gone");
+                return Ok(None);
+            }
         }
         let below =
             agentrun_chains::index::maps(&chain).map_err(chain_error("read a chain's maps"))?;
@@ -3204,6 +3245,7 @@ impl LocalAssembly {
             runs = planned.runs,
             merged_from = planned.merged_from,
             copied = planned.joined_pages(),
+            is_over_device,
             "a memory layer's runs planned"
         );
         Ok(Some(planned))
@@ -3532,9 +3574,41 @@ fn link_base(from: &Path, to: &Path) -> Result<(), BoxError> {
     if fs::symlink_metadata(to).is_ok() {
         return Ok(());
     }
-    agentrun_chains::link_or_copy(from, to)
-        .map(drop)
-        .map_err(chain_error("link a memory base"))
+    link_base_with(from, to, &meta, agentrun_chains::link_within)
+}
+
+/// Links the base file `from`, of `meta`, as `to` by `link`. Where the file has as many names as
+/// its filesystem allows, or `to` is on another one, a base of holes gives `to` a file of holes of
+/// its own, which reads alike and takes no block. A base that holds data is refused: a copy would
+/// be a file of this run alone, no page of which in memory another run shares.
+fn link_base_with(
+    from: &Path,
+    to: &Path,
+    meta: &fs::Metadata,
+    link: impl FnOnce(&Path, &Path) -> Result<bool, agentrun_chains::ChainError>,
+) -> Result<(), BoxError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let refused = match link(from, to) {
+        Ok(true) => return Ok(()),
+        Ok(false) => boxed(EngineError::ArtifactUnavailable {
+            what: format!(
+                "the memory base {} on the filesystem of {}",
+                from.display(),
+                to.display()
+            ),
+            location: snafu::location!(),
+        }),
+        Err(error @ agentrun_chains::ChainError::LinkLimit { .. }) => {
+            chain_error("link a memory base")(error)
+        }
+        Err(error) => return Err(chain_error("link a memory base")(error)),
+    };
+    if meta.blocks() > 0 {
+        return Err(refused);
+    }
+    tracing::debug!(from = %from.display(), to = %to.display(), "a base of holes gives a run a file of its own");
+    stand_hole(to, meta.len())?;
+    fs::set_permissions(to, meta.permissions()).map_err(io_error("seal a base of holes", to))
 }
 
 /// Hard-links `from` as `to`, in place of another file of that name.
@@ -3550,15 +3624,22 @@ fn replace_link(from: &Path, to: &Path) -> Result<(), BoxError> {
     link_file(from, to)
 }
 
-/// Hard-links the filled memory part `from` as `to`, or copies it where `to` is on another
-/// filesystem: a part is filled in the first data directory, and a run may be in another.
+/// Hard-links the filled memory part `from` as `to`. A part of another filesystem was copied to
+/// the run's data directory before.
 fn link_part(from: &Path, to: &Path) -> Result<(), BoxError> {
-    if fs::symlink_metadata(to).is_ok() {
+    if fs::symlink_metadata(to).is_ok()
+        || agentrun_chains::link_within(from, to).map_err(chain_error("link a filled part"))?
+    {
         return Ok(());
     }
-    agentrun_chains::link_or_copy(from, to)
-        .map(drop)
-        .map_err(chain_error("link a filled part"))
+    Err(boxed(EngineError::ArtifactUnavailable {
+        what: format!(
+            "the filled part {} on the filesystem of {}",
+            from.display(),
+            to.display()
+        ),
+        location: snafu::location!(),
+    }))
 }
 
 /// The file a boot of `record` over `spec` stands on, which ties it to its shard: the
@@ -3610,6 +3691,10 @@ impl StartAssembly for LocalAssembly {
         if let Ok(mut judge) = self.room.write() {
             *judge = Some(room);
         }
+    }
+
+    fn take_parts_from(&self, parts: Arc<crate::flat::PartStore>) {
+        let _ = self.parts.set(parts);
     }
 
     fn run_data_dir(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> Option<PathBuf> {

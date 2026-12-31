@@ -291,7 +291,10 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         .assembly
         .memory_part_device(input.sandbox, input.generation);
     if let Some(part) = &part_device
-        && core.parts.find(part.chain, part.first, part.last).is_none()
+        && core
+            .parts
+            .find(part.chain, part.first, part.last, None)
+            .is_none()
     {
         core.flat_builds
             .note_beside(part.chain, input.sandbox.tenant(), input.checkpoint);

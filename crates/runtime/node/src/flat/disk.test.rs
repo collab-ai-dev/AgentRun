@@ -28,7 +28,7 @@ fn bed() -> (tempfile::TempDir, PathBuf, Arc<FlatCatalog>, Arc<PartStore>) {
     write_image(&root, image_id(2), chain("y", 1), 4);
     let catalog = FlatCatalog::open(std::slice::from_ref(&data)).unwrap();
     catalog.reconcile();
-    let parts = PartStore::open(&data).unwrap();
+    let parts = PartStore::open(std::slice::from_ref(&data)).unwrap();
     (dir, root, catalog, parts)
 }
 
@@ -96,7 +96,7 @@ fn a_node_whose_disks_are_not_measured_evicts_nothing() {
 #[test]
 fn idle_filled_parts_go_once_the_idle_images_were_not_enough() {
     let (_dir, _root, catalog, parts) = bed();
-    let staged = parts.stage();
+    let staged = PartStore::stage_in(&parts.roots()[0]);
     fs::write(&staged, vec![1u8; 64 << 10]).unwrap();
     let part = parts
         .install(&staged, crate::flat::fixture::chain_id("p"), 1, 1)
