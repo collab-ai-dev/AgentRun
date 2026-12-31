@@ -3,9 +3,11 @@ id: 91
 title: "Encode and publication metrics are served by no process: agentrun_memory_encode_* and agentrun_publication_* are never registered"
 type: bug
 labels: [type/bug, area/remote, area/guest, area/publication, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2026-12-31
 milestone: M8
+resolution: "fixed in ec976d82 and 12b61cb0: both families are on the control process's page and on the remote process's"
 ---
 
 ## Summary
@@ -41,11 +43,16 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 - Build or fix what the summary names, in the crate it points to.
 - Remove the fault string that names this issue from the scenario once it holds.
 
+## Resolution
+
+The control process registers both families, and the remote process serves a page of its own, on which they are too. A test of each reads the page a process serves and looks for the names. A gate compares the names of the metrics page of the design with the names in the code, in both directions.
+
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 
 - Found during the acceptance harness work (scenario runner, kill points, levels, isolation).
+- `crates/runtime/daemon/src/control.test.rs`, `crates/runtime/remote/src/metrics.test.rs`

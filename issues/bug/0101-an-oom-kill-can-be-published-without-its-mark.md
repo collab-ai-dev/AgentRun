@@ -3,9 +3,11 @@ id: 101
 title: "An OOM kill can be published without its mark: the exit is sent before the reap and no kernel-log catch-up runs on exit 137"
 type: bug
 labels: [type/bug, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2026-12-31
 milestone: M8
+resolution: "fixed in ba8c3716: the agent asks who ended the leader before it tells the end"
 ---
 
 ## Summary
@@ -41,11 +43,16 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 - Build or fix what the summary names, in the crate it points to.
 - Remove the fault string that names this issue from the scenario once it holds.
 
+## Resolution
+
+Once a leader ended, and before its end is told and before it is reaped, the agent asks the platform whether it ended for memory. The Linux agent reads the kernel's log to its end for a leader that `SIGKILL` ended. A mark is refused only once the leader is reaped.
+
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 
 - Found during the acceptance harness work (scenario runner, kill points, levels, isolation).
+- `crates/guest/agent-core/src/process.rs`, `crates/guest/agent-core/tests/processes.rs`
