@@ -112,6 +112,16 @@ impl GenerationBitmap {
         self.words.iter().map(|w| u64::from(w.count_ones())).sum()
     }
 
+    /// Whether every page set in `other` is set here too, for bitmaps of as many pages.
+    pub fn contains(&self, other: &GenerationBitmap) -> bool {
+        self.pages == other.pages
+            && self
+                .words
+                .iter()
+                .zip(&other.words)
+                .all(|(a, b)| b & !a == 0)
+    }
+
     /// The set pages, ascending.
     pub fn iter_ones(&self) -> impl Iterator<Item = u64> + '_ {
         self.words.iter().enumerate().flat_map(|(w, &word)| {

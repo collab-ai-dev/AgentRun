@@ -67,3 +67,25 @@ fn every_page_sets_each_page_and_ranks_as_set_bit_by_bit() {
         );
     }
 }
+
+#[test]
+fn a_bitmap_contains_another_page_by_page_and_not_by_count() {
+    let of = |pages: &[u64]| {
+        let mut bitmap = GenerationBitmap::new(130);
+        pages.iter().for_each(|&page| bitmap.set(page));
+        bitmap
+    };
+    let owned = of(&[5, 64, 129]);
+    for inside in [of(&[]), of(&[5]), of(&[64, 129]), owned.clone()] {
+        assert!(owned.contains(&inside));
+    }
+    assert!(
+        !owned.contains(&of(&[0])),
+        "fewer pages, and not one of these"
+    );
+    assert!(!owned.contains(&of(&[5, 128])));
+    assert!(
+        !owned.contains(&GenerationBitmap::new(131)),
+        "of another image"
+    );
+}

@@ -1568,8 +1568,10 @@ def proto_vectors():
             ("agentrun.placement.v1.CreateReply", "a rejection", {"operation_id": OP, "rejected": {"operation_id": OP, "code": "REJECTION_CODE_NODE_BUSY", "phase": "REJECTION_PHASE_DIRECT_CREATE", "retry_after_ms": 250}}),
         ],
         "peer-transport": [
-            ("agentrun.peer.v1.RangeRead", "a range read", {"version": v1, "request_id": OP, "artifact_id": "art1-" + T + "-" + OP, "manifest_digest": "ab" * 32, "blob": "memory", "object_digest": "cd" * 32, "object_size": 1 << 20, "first_chunk": 2, "chunk_count": 4, "offset": 32768, "length": 65536, "tenant_id": T, "max_returned_bytes": 65536, "deadline_ms": 2000, "priority": "RANGE_PRIORITY_FOREGROUND"}),
+            ("agentrun.peer.v1.RangeRead", "a range read", {"version": v1, "request_id": OP, "artifact_id": "art1-" + T + "-" + OP, "manifest_digest": "ab" * 32, "blob": "memory", "object": "sha256:" + "cd" * 32, "object_size": 1 << 20, "first_chunk": 2, "chunk_count": 4, "offset": 32768, "length": 65536, "tenant_id": T, "max_returned_bytes": 65536, "deadline_ms": 2000, "priority": "RANGE_PRIORITY_FOREGROUND"}),
+            ("agentrun.peer.v1.RangeRead", "a range read of an object that its writer named", {"version": v1, "request_id": OP, "manifest_digest": "ab" * 32, "blob": "rootfs", "object": "uuid7:" + T + "-" + OP, "object_size": 1 << 20, "first_chunk": 0, "chunk_count": 1, "offset": 0, "length": 16384, "tenant_id": T, "max_returned_bytes": 16384, "deadline_ms": 2000, "priority": "RANGE_PRIORITY_FOREGROUND"}),
             ("agentrun.peer.v1.RangeAnswer", "a busy answer", {"version": v1, "request_id": OP, "status": "READ_STATUS_BUSY", "retryable": True}),
+            ("agentrun.peer.v1.RangeAnswer", "an answer that the provider does not hold the object", {"version": v1, "request_id": OP, "status": "READ_STATUS_NOT_HELD"}),
         ],
         "node-channels": [
             ("agentrun.remote.v1.Request", "the remote channel's hello", {"version": v1, "hello": {}}),
@@ -2341,13 +2343,13 @@ UUID7_TEXT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3
 
 
 def root_names(body):
-    """Every object name a root references: what its copies must cover."""
+    """Every object name a root references: what its copies must cover. Its base image is no object."""
     names = set()
     for chain in (body["memory_chain"], body["rootfs_chain"]):
         if chain:
             names.add("sha256:" + chain["document"])
             names.update("sha256:" + o["digest"] for o in chain["objects"])
-    for one in (body["rootfs_base"] and body["rootfs_base"]["image"], body["tools"], body.get("image_reads")):
+    for one in (body["tools"], body.get("image_reads")):
         if one:
             names.add("sha256:" + one["digest"])
     return names
@@ -2414,6 +2416,13 @@ def root_vectors():
     of_reads = {"name": "sha256:" + reads["digest"], "copy": "01890a5d-ac96-774b-bcce-b302099a805a"}
     recorded["copies"] = sorted(body["copies"] + [of_reads], key=lambda c: c["name"])
     recorded = compact(recorded) + b"\n" + doc_a
+    # The lowest layer of the disk chain is a template's, whose image no copy names.
+    based = dict(body, rootfs_chain={"document": hashlib.sha256(doc_b).hexdigest(), "objects": []},
+                 rootfs_base={"layers": 1, "image": {"digest": hashlib.sha256(b"assembly").hexdigest(), "size": 1 << 30}},
+                 closure=dict(body["closure"], rootfs={"name": "drive-0.img", "size": 1 << 30}))
+    of_disk = {"name": "sha256:" + hashlib.sha256(doc_b).hexdigest(), "copy": "01890a5d-ac96-774b-bcce-b302099a805b"}
+    based["copies"] = sorted(body["copies"] + [of_disk], key=lambda c: c["name"])
+    based = compact(based) + b"\n" + doc_a
     v3 = compact(dict({"version": 3}, **{k: v for k, v in body.items() if k != "version"})) + b"\n" + doc_a
     return {
         "artifacts/root.valid.bin": root,
@@ -2424,13 +2433,16 @@ def root_vectors():
         "artifacts/root.valid-image-reads.bin": recorded,
         "artifacts/root.valid-image-reads.expected.json": {
             "name": hashlib.sha256(recorded).hexdigest(), "artifact_id": m["artifact_id"], "bundle_matches": [True], "image_reads": reads},
+        "artifacts/root.valid-base.bin": based,
+        "artifacts/root.valid-base.expected.json": {
+            "name": hashlib.sha256(based).hexdigest(), "artifact_id": m["artifact_id"], "bundle_matches": [True]},
         "artifacts/root.invalid-image-reads-copy.bin": uncopied, "artifacts/root.invalid-image-reads-copy.expected.json": {"refused": "copies"},
     }
 
 
 def check_roots(files):
     for stem in ("artifacts/root.valid", "artifacts/root.invalid-bundle", "artifacts/root.invalid-version", "artifacts/root.invalid-copies",
-                 "artifacts/root.valid-image-reads", "artifacts/root.invalid-image-reads-copy"):
+                 "artifacts/root.valid-image-reads", "artifacts/root.valid-base", "artifacts/root.invalid-image-reads-copy"):
         assert decode_root(files[stem + ".bin"]) == files[stem + ".expected.json"], (stem, decode_root(files[stem + ".bin"]))
 
 def produce():

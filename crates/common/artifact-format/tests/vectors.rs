@@ -286,6 +286,7 @@ fn roots() {
         "root.invalid-version",
         "root.invalid-copies",
         "root.valid-image-reads",
+        "root.valid-base",
         "root.invalid-image-reads-copy",
     ] {
         let stored = bytes(&format!("{stem}.bin"));
@@ -299,7 +300,7 @@ fn roots() {
 
 #[test]
 fn a_valid_root_re_encodes_to_its_bytes() {
-    for stem in ["root.valid", "root.valid-image-reads"] {
+    for stem in ["root.valid", "root.valid-image-reads", "root.valid-base"] {
         let stored = bytes(&format!("{stem}.bin"));
         let decoded = PublicationRoot::decode(&stored).unwrap();
         let carried: Vec<&[u8]> = decoded.carried().map(|(_, bytes)| bytes).collect();

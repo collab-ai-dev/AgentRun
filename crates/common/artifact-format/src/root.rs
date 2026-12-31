@@ -180,7 +180,9 @@ impl ChainRef {
     }
 }
 
-/// How many base layers assemble to a flat image, and that image.
+/// How many of the disk chain's lowest layers assemble to a flat image that other chains share, a
+/// template's, and that image: the assembly digest of those layers names it. It is a statement and
+/// no object of the origin's: whoever wants the image assembles it once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RootfsBase {
     pub layers: u32,
@@ -329,7 +331,7 @@ pub struct PublicationRoot {
     pub memory_chain: Option<ChainRef>,
     /// The disk chain, except the registered template's layers.
     pub rootfs_chain: Option<ChainRef>,
-    /// The flat image the base layers assemble to.
+    /// The flat image the base layers assemble to; no copy is bound for it.
     pub rootfs_base: Option<RootfsBase>,
     /// The tools drive the guest booted from.
     pub tools: Option<SizedObject>,
@@ -400,9 +402,6 @@ impl PublicationRoot {
             )));
             out.extend(chain.objects.iter().map(|o| o.name));
         }
-        if let Some(base) = &self.rootfs_base {
-            out.push(base.image.name);
-        }
         if let Some(tools) = &self.tools {
             out.push(tools.name);
         }
@@ -442,6 +441,16 @@ impl PublicationRoot {
             return invalid(
                 "a publication root",
                 "toolkits written although there are none",
+            );
+        }
+        if let Some(base) = &self.rootfs_base
+            && (base.layers == 0
+                || base.image.name.content().is_none()
+                || self.rootfs_chain.is_none())
+        {
+            return invalid(
+                "a publication root",
+                "a base image of no layer, of no assembly or under no disk chain",
             );
         }
         if let Some(image_reads) = &self.image_reads {

@@ -3,34 +3,36 @@
 //! The encode reads only where the image holds data (`SEEK_DATA`, `SEEK_HOLE`), leaves out
 //! every 4,096-byte block that reads as zero, and carries every other block in an LSMT layer
 //! file, stored as a ZFile of LZ4 or zstd blocks (or raw), wrapped in a one-member tar archive: the
-//! layer object, named by its SHA-256. Before the object is named, the layer is read back
-//! through a chain reader and must hash to the image. The disk chain document names the layer,
+//! layer object, written in place and named by its SHA-256. Before the object is named, the layer
+//! is read back through a chain reader: each block it carries must be the image's, and it must
+//! carry no other. So the cost of an encode follows the image's data and not its size: a writable
+//! disk is a large file with little in it. The disk chain document names the layer,
 //! the image's filesystem profile and role, the extents a node holds before a guest's first
 //! read, and the image's metadata as prefetch hints; the manifest names the document and the
 //! layer. Every object lands in the output directory under its name, so the directory is a
 //! complete-local origin.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentrun_artifact_format::{
     ArtifactKind, Blob, BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, Extent,
-    FilesystemProfile, Frozen, MAX_INLINE_BOOTSTRAP_BYTES, Manifest, ObjectName, RootRole,
+    FilesystemProfile, Frozen, MAX_INLINE_BOOTSTRAP_BYTES, Manifest, ObjectName, RootRole, crc32c,
 };
 use agentrun_identity::{ArtifactId, ObjectDigest};
 use agentrun_layer_codec::{
-    BlockCompressor, ChainReader, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, ZFile,
-    ZFileEncoder, ZstdCompressor, tar_headers, tar_trailer,
+    BlockCompressor, ChainReader, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, TAR_BLOCK,
+    Window, ZFile, ZFileEncoder, ZstdCompressor, tar_headers, tar_trailer,
 };
 use rustix::fs::SeekFrom;
 use sha2::{Digest, Sha256};
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 
 use crate::erofs::FileSource;
-use crate::error::{FormatSnafu, IoSnafu, LayerSnafu, Result, bad_input, refuse};
+use crate::error::{BuildError, FormatSnafu, IoSnafu, LayerSnafu, Result, bad_input, refuse};
 
 /// The media type of a layer object.
 pub const LAYER_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar";
@@ -48,6 +50,8 @@ const MAX_PREFETCH_RANGES: usize = 1024;
 const MAX_PREFETCH_BYTES: u64 = 64 << 20;
 /// The piece an encode reads at once.
 const PIECE: usize = 1 << 20;
+/// The unit a layer's index maps in.
+const SECTOR: u64 = 512;
 
 /// How a layer file is stored in its object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,10 +153,39 @@ fn temporary(out: &Path, what: &str) -> PathBuf {
     out.join(format!(".{what}.{}.{n}.partial", std::process::id()))
 }
 
-/// What a scan of an image found: its SHA-256 and the runs it holds data in.
-struct Scan {
-    digest: [u8; 32],
-    runs: Vec<(u64, u64)>,
+/// A run of the image's data as the encoder got it: at most [`PIECE`] bytes.
+struct Run {
+    offset: u64,
+    length: usize,
+    crc: u32,
+}
+
+/// What a chain of the one layer `layer` over an image of `size` bytes derives from: the image,
+/// which the layer's bytes and its size are all of. No reader compares it.
+fn subject_of(size: u64, layer: &ObjectDigest) -> ObjectDigest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"disk image\0");
+    hasher.update(size.to_le_bytes());
+    hasher.update(layer.as_bytes());
+    ObjectDigest::from_bytes(hasher.finalize().into())
+}
+
+/// Writes forward into a file from a fixed offset.
+struct OffsetWriter<'a> {
+    file: &'a File,
+    at: u64,
+}
+
+impl Write for OffsetWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write_all_at(buf, self.at)?;
+        self.at += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl RemoteImage {
@@ -188,46 +221,37 @@ impl RemoteImage {
             );
         }
 
-        // The layer file.
-        let payload_path = temporary(out, "layer");
-        let payload = OpenOptions::new()
+        // The layer file, at its place in the layer object.
+        let staged = temporary(out, "layer");
+        let object = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
-            .open(&payload_path)
+            .open(&staged)
             .context(IoSnafu {
                 action: "create",
-                path: &payload_path,
+                path: &staged,
             })?;
-        let sink = BufWriter::with_capacity(1 << 20, payload);
+        let writer = OffsetWriter {
+            file: &object,
+            at: TAR_BLOCK,
+        };
+        let sink = BufWriter::with_capacity(PIECE, writer);
         let outcome = encode_payload(&file, image, size, sink, options.compression);
-        let (scan, summary) = match outcome {
+        let (runs, summary) = match outcome {
             Ok(done) => done,
             Err(error) => {
-                let _ = fs::remove_file(&payload_path);
+                let _ = fs::remove_file(&staged);
                 return Err(error);
             }
         };
         let finish = || -> Result<EncodedImage> {
-            verify_payload(&payload_path, size, &scan.digest)?;
-            let payload_len = fs::metadata(&payload_path)
-                .context(IoSnafu {
-                    action: "stat",
-                    path: &payload_path,
-                })?
-                .len();
-            let headers = tar_headers(LAYER_MEMBER, payload_len).context(LayerSnafu)?;
-            let layer = store_object(out, LAYER_MEDIA_TYPE, &mut |sink| {
-                sink.write_all(&headers)?;
-                let mut source = File::open(&payload_path)?;
-                std::io::copy(&mut source, sink)?;
-                sink.write_all(&tar_trailer(payload_len))
-            })?;
-            let payload_extent = Extent {
-                offset: headers.len() as u64,
-                length: payload_len,
-            };
+            let payload_extent = wrap(&object, &staged)?;
+            verify_payload(&staged, payload_extent, size, &runs)?;
             let bootstrap =
-                bootstrap_extents(&payload_path, payload_extent, &summary, options.compression)?;
+                bootstrap_extents(&staged, payload_extent, &summary, options.compression)?;
+            let digest = hash_object(&object, &staged)?;
+            let layer = name_object(out, LAYER_MEDIA_TYPE, &staged, digest)?;
             let inline = !matches!(
                 role,
                 RootRole::OverlayLower | RootRole::OverlayMetadata { .. }
@@ -259,12 +283,14 @@ impl RemoteImage {
             }
             let hints = match &metadata {
                 Some(extents) => extents.clone(),
-                None => scan.runs.clone(),
+                None => (runs.iter())
+                    .map(|run| (run.offset, run.length as u64))
+                    .collect(),
             };
             let prefetch = cap_prefetch(hints, size);
             let document = DiskChainDocument {
                 minimum_reader_major: CHAIN_MAJOR,
-                subject: ObjectDigest::from_bytes(scan.digest),
+                subject: subject_of(size, &digest),
                 logical_block_size: LOGICAL_BLOCK as u32,
                 virtual_size: size,
                 filesystem,
@@ -319,8 +345,68 @@ impl RemoteImage {
             })
         };
         let outcome = finish();
-        let _ = fs::remove_file(&payload_path);
+        let _ = fs::remove_file(&staged);
         outcome
+    }
+}
+
+/// Makes the layer object of the file `object` at `path`, whose payload lies after one tar
+/// block: its headers and its trailer. Answers where its payload lies. A payload whose size
+/// takes more headers is moved behind them.
+fn wrap(object: &File, path: &Path) -> Result<Extent> {
+    let written = |error: std::io::Error| -> BuildError {
+        IoSnafu {
+            action: "write the layer's archive",
+            path,
+        }
+        .into_error(error)
+    };
+    let length = (object.metadata().map_err(written)?.len()).saturating_sub(TAR_BLOCK);
+    let headers = tar_headers(LAYER_MEMBER, length).context(LayerSnafu)?;
+    let offset = headers.len() as u64;
+    move_up(object, TAR_BLOCK, offset, length).map_err(written)?;
+    object.write_all_at(&headers, 0).map_err(written)?;
+    object
+        .write_all_at(&tar_trailer(length), offset + length)
+        .map_err(written)?;
+    Ok(Extent { offset, length })
+}
+
+/// Moves the `length` bytes at `from` of `object` up to `to`, from their end: no byte is written
+/// over before it was moved.
+fn move_up(object: &File, from: u64, to: u64, length: u64) -> std::io::Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let mut buf = vec![0u8; PIECE];
+    let mut left = length;
+    while left > 0 {
+        let n = left.min(PIECE as u64) as usize;
+        left -= n as u64;
+        let piece = &mut buf[..n];
+        object.read_exact_at(piece, from + left)?;
+        object.write_all_at(piece, to + left)?;
+    }
+    Ok(())
+}
+
+/// The SHA-256 of the whole file `object` at `path`.
+fn hash_object(mut object: &File, path: &Path) -> Result<ObjectDigest> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; PIECE];
+    let read = |error: std::io::Error| -> BuildError {
+        IoSnafu {
+            action: "read the object",
+            path,
+        }
+        .into_error(error)
+    };
+    object.seek(std::io::SeekFrom::Start(0)).map_err(read)?;
+    loop {
+        match object.read(&mut buf).map_err(read)? {
+            0 => return Ok(ObjectDigest::from_bytes(hasher.finalize().into())),
+            n => hasher.update(&buf[..n]),
+        }
     }
 }
 
@@ -332,23 +418,23 @@ fn content_digest(name: &ObjectName) -> Result<ObjectDigest> {
 }
 
 /// Encodes the image's data blocks into an LSMT file in `sink`, as a ZFile where asked.
-fn encode_payload(
+fn encode_payload<W: Write>(
     file: &File,
     path: &Path,
     size: u64,
-    sink: BufWriter<File>,
+    sink: W,
     compression: ObjectCompression,
-) -> Result<(Scan, LayerSummary)> {
+) -> Result<(Vec<Run>, LayerSummary)> {
     match compression {
         ObjectCompression::None => {
             let mut encoder = LayerEncoder::new(sink, size).context(LayerSnafu)?;
-            let scan = scan_image(file, path, size, &mut encoder)?;
+            let runs = scan_image(file, path, size, &mut encoder)?;
             let (mut sink, summary) = encoder.finish().context(LayerSnafu)?;
             sink.flush().context(IoSnafu {
                 action: "write the layer",
                 path,
             })?;
-            Ok((scan, summary))
+            Ok((runs, summary))
         }
         ObjectCompression::Lz4 { block_kib } => {
             let zfile = ZFileEncoder::new(sink, block_kib * 1024).context(LayerSnafu)?;
@@ -364,21 +450,21 @@ fn encode_payload(
 }
 
 /// Encodes the image's data blocks into an LSMT file inside the ZFile `zfile`.
-fn encode_zfile<C: BlockCompressor>(
+fn encode_zfile<W: Write, C: BlockCompressor>(
     file: &File,
     path: &Path,
     size: u64,
-    zfile: ZFileEncoder<BufWriter<File>, C>,
-) -> Result<(Scan, LayerSummary)> {
+    zfile: ZFileEncoder<W, C>,
+) -> Result<(Vec<Run>, LayerSummary)> {
     let mut encoder = LayerEncoder::new(zfile, size).context(LayerSnafu)?;
-    let scan = scan_image(file, path, size, &mut encoder)?;
+    let runs = scan_image(file, path, size, &mut encoder)?;
     let (zfile, summary) = encoder.finish().context(LayerSnafu)?;
     let (mut sink, _) = zfile.finish().context(LayerSnafu)?;
     sink.flush().context(IoSnafu {
         action: "write the layer",
         path,
     })?;
-    Ok((scan, summary))
+    Ok((runs, summary))
 }
 
 /// The next data region at or after `from`: `(data, hole)`; `(size, size)` past the last.
@@ -393,26 +479,17 @@ fn next_region(file: &File, from: u64, size: u64) -> (u64, u64) {
     (data.min(size), hole.clamp(data.min(size), size))
 }
 
-/// Reads the image where it holds data, hashing every byte (holes as zeros) and handing each
-/// run of non-zero blocks to `encoder`.
+/// Reads the image where it holds data, handing each run of non-zero blocks to `encoder`;
+/// answers the runs.
 fn scan_image<W: Write>(
     file: &File,
     path: &Path,
     size: u64,
     encoder: &mut LayerEncoder<W>,
-) -> Result<Scan> {
-    let zeros = vec![0u8; PIECE];
+) -> Result<Vec<Run>> {
     let mut buf = vec![0u8; PIECE];
-    let mut hasher = Sha256::new();
-    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut runs: Vec<Run> = Vec::new();
     let mut pos = 0u64;
-    let hash_zeros = |hasher: &mut Sha256, mut count: u64| {
-        while count > 0 {
-            let n = count.min(PIECE as u64) as usize;
-            hasher.update(&zeros[..n]);
-            count -= n as u64;
-        }
-    };
     while pos < size {
         let (data, hole) = next_region(file, pos, size);
         let start = (data / LOGICAL_BLOCK * LOGICAL_BLOCK).max(pos);
@@ -420,7 +497,6 @@ fn scan_image<W: Write>(
             .next_multiple_of(LOGICAL_BLOCK)
             .min(size)
             .max((start + LOGICAL_BLOCK).min(size));
-        hash_zeros(&mut hasher, start - pos);
         let mut at = start;
         while at < end {
             let n = (end - at).min(PIECE as u64) as usize;
@@ -429,7 +505,6 @@ fn scan_image<W: Write>(
                 action: "read the image",
                 path,
             })?;
-            hasher.update(&*piece);
             let mut block = 0usize;
             while block < n {
                 if piece[block..block + LOGICAL_BLOCK as usize]
@@ -448,14 +523,13 @@ fn scan_image<W: Write>(
                     block += LOGICAL_BLOCK as usize;
                 }
                 let offset = at + first as u64;
-                encoder
-                    .data(offset, &piece[first..block])
-                    .context(LayerSnafu)?;
-                let length = (block - first) as u64;
-                match runs.last_mut() {
-                    Some((o, l)) if *o + *l == offset => *l += length,
-                    _ => runs.push((offset, length)),
-                }
+                let data = &piece[first..block];
+                encoder.data(offset, data).context(LayerSnafu)?;
+                runs.push(Run {
+                    offset,
+                    length: data.len(),
+                    crc: crc32c(data),
+                });
             }
             at += n as u64;
         }
@@ -464,37 +538,49 @@ fn scan_image<W: Write>(
     if runs.is_empty() {
         return refuse("an image", "every block reads as zero");
     }
-    Ok(Scan {
-        digest: hasher.finalize().into(),
-        runs,
-    })
+    Ok(runs)
 }
 
-/// Reads the layer file back through a chain reader: the disk it assembles must hash to the
-/// image.
-fn verify_payload(path: &Path, size: u64, digest: &[u8; 32]) -> Result<()> {
-    let layer = OpenLayer::open(FileSource::open(path)?).context(LayerSnafu)?;
-    let reader = ChainReader::from_layers(size, vec![layer]).context(LayerSnafu)?;
-    let mut scratch = ReadScratch::new();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; PIECE];
-    let mut at = 0u64;
-    while at < size {
-        let n = (size - at).min(PIECE as u64) as usize;
-        reader
-            .read(at, &mut buf[..n], &mut scratch)
-            .context(LayerSnafu)?;
-        hasher.update(&buf[..n]);
-        at += n as u64;
-    }
-    let back: [u8; 32] = hasher.finalize().into();
-    if &back != digest {
-        return crate::error::DigestSnafu {
-            what: "the encoded layer read back",
-            expected: hex::encode(digest),
-            actual: hex::encode(back),
+/// Reads the layer whose payload lies at `payload` of the object at `path` back through a chain
+/// reader: it must hold each of `runs` as the image did, and nothing else. A block that it maps
+/// without need, or not at all, changes how much it maps: no run reads as zeros alone.
+fn verify_payload(path: &Path, payload: Extent, size: u64, runs: &[Run]) -> Result<()> {
+    let differs = |what: String, expected: String, actual: String| {
+        crate::error::DigestSnafu {
+            what,
+            expected,
+            actual,
         }
-        .fail();
+        .fail()
+    };
+    let layer = OpenLayer::open_payload(FileSource::open(path)?, payload).context(LayerSnafu)?;
+    let reader = ChainReader::from_layers(size, vec![layer]).context(LayerSnafu)?;
+    let mapped: u64 = (reader.view().iter())
+        .map(|mapping| (mapping.end() - mapping.offset()) * SECTOR)
+        .sum();
+    let given: u64 = runs.iter().map(|run| run.length as u64).sum();
+    if mapped != given {
+        return differs(
+            "what the encoded layer maps, in bytes,".to_owned(),
+            given.to_string(),
+            mapped.to_string(),
+        );
+    }
+    let mut scratch = ReadScratch::new();
+    let mut buf = vec![0u8; PIECE];
+    for run in runs {
+        let piece = &mut buf[..run.length];
+        reader
+            .read(run.offset, piece, &mut scratch)
+            .context(LayerSnafu)?;
+        let back = crc32c(piece);
+        if back != run.crc {
+            return differs(
+                format!("the encoded layer read back at {}", run.offset),
+                format!("{:08x}", run.crc),
+                format!("{back:08x}"),
+            );
+        }
     }
     Ok(())
 }
@@ -518,7 +604,6 @@ fn store_object(
     let mut sink = HashingWriter {
         inner: BufWriter::with_capacity(1 << 20, file),
         hasher: Sha256::new(),
-        bytes: 0,
     };
     let written = write(&mut sink).and_then(|()| sink.inner.flush());
     if let Err(error) = written {
@@ -529,14 +614,30 @@ fn store_object(
         });
     }
     let digest = ObjectDigest::from_bytes(sink.hasher.finalize().into());
-    let size = sink.bytes;
+    name_object(out, media_type, &temp, digest)
+}
+
+/// Gives the whole object at `temp`, whose SHA-256 is `digest`, its name in `out`; one already
+/// there at the same size is kept.
+fn name_object(
+    out: &Path,
+    media_type: &str,
+    temp: &Path,
+    digest: ObjectDigest,
+) -> Result<StoredObject> {
+    let size = (fs::metadata(temp))
+        .context(IoSnafu {
+            action: "stat the object",
+            path: temp,
+        })?
+        .len();
     let name = ObjectName::Content(digest);
     let path = out.join(name.to_string());
     match fs::metadata(&path) {
         Ok(existing) if existing.len() == size => {
-            let _ = fs::remove_file(&temp);
+            let _ = fs::remove_file(temp);
         }
-        _ => fs::rename(&temp, &path).context(IoSnafu {
+        _ => fs::rename(temp, &path).context(IoSnafu {
             action: "name the object",
             path: &path,
         })?,
@@ -552,14 +653,12 @@ fn store_object(
 struct HashingWriter<W> {
     inner: W,
     hasher: Sha256,
-    bytes: u64,
 }
 
 impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
         self.hasher.update(&buf[..n]);
-        self.bytes += n as u64;
         Ok(n)
     }
 
@@ -572,7 +671,7 @@ impl<W: Write> Write for HashingWriter<W> {
 /// the ZFile's records and jump table, and the blocks holding the LSMT header, index and
 /// trailer. Sorted and merged.
 fn bootstrap_extents(
-    payload_path: &Path,
+    path: &Path,
     payload: Extent,
     summary: &LayerSummary,
     compression: ObjectCompression,
@@ -598,8 +697,9 @@ fn bootstrap_extents(
             });
         }
         ObjectCompression::Lz4 { .. } | ObjectCompression::Zstd { .. } => {
-            let source = FileSource::open(payload_path)?;
-            let zfile = ZFile::open(&source).context(LayerSnafu)?;
+            let source = FileSource::open(path)?;
+            let window = Window::new(&source, payload.offset, payload.length);
+            let zfile = ZFile::open(&window).context(LayerSnafu)?;
             let block = u64::from(zfile.block_size());
             extents.push(Extent {
                 offset: base,

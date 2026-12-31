@@ -60,6 +60,21 @@ pub trait ByteSource {
         Ok(())
     }
 
+    /// Reads `buf` at `offset` again, whose bytes failed the format's `check`: the source lets go of
+    /// what it keeps of them, and answers whether it then had bytes that pass. One that has several
+    /// places to read them from asks each alone until its bytes pass; the default reads once. On
+    /// `false` the bytes of `buf` are the last ones that failed, or unspecified.
+    fn read_again(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool, Self::Error> {
+        self.withdraw(offset, buf.len() as u64)?;
+        self.read_exact_at(offset, buf)?;
+        Ok(check(buf))
+    }
+
     /// Told by the opener of a layer that is the whole of the source: its format checks every
     /// byte a reader uses (its records, its jump table and each of its blocks carry a checksum),
     /// so a source that keeps bytes need not check them a second time.
@@ -91,6 +106,15 @@ impl<T: ByteSource + ?Sized> ByteSource for &T {
 
     fn withdraw(&self, offset: u64, length: u64) -> Result<(), Self::Error> {
         (**self).withdraw(offset, length)
+    }
+
+    fn read_again(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool, Self::Error> {
+        (**self).read_again(offset, buf, check)
     }
 
     fn format_checked(&self) {
@@ -272,6 +296,20 @@ impl<S: ByteSource> ByteSource for Window<S> {
         };
         self.source.withdraw(at, length).context(WindowSourceSnafu)
     }
+
+    fn read_again(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool, Self::Error> {
+        let Some(at) = self.place(offset, buf.len() as u64) else {
+            return Err(self.range_error(offset, buf.len() as u64));
+        };
+        (self.source)
+            .read_again(at, buf, check)
+            .context(WindowSourceSnafu)
+    }
 }
 
 /// The error of a read through a [`Window`].
@@ -357,6 +395,19 @@ pub(crate) fn withdraw_at<S: ByteSource + ?Sized>(
 ) -> Result<()> {
     source
         .withdraw(offset, length)
+        .map_err(BoxError::new)
+        .context(SourceSnafu)
+}
+
+/// Reads `buf` at `offset` of `source` again until its bytes pass `check`; answers whether any did.
+pub(crate) fn read_again_at<S: ByteSource + ?Sized>(
+    source: &S,
+    offset: u64,
+    buf: &mut [u8],
+    check: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<bool> {
+    source
+        .read_again(offset, buf, check)
         .map_err(BoxError::new)
         .context(SourceSnafu)
 }

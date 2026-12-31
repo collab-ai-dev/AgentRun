@@ -11,7 +11,7 @@ use crate::decoded::{BlockKey, CHECKSUMMED, KeptBlocks};
 use crate::error::{Refusal, Result, SinkFullSnafu, SinkSnafu, bad_input, refuse};
 use crate::frames::{FramePool, Frames};
 use crate::lsmt::{le_u32, le_u64};
-use crate::source::{ByteSource, again, read_at, read_held_at, withdraw_at};
+use crate::source::{ByteSource, read_again_at, read_at, read_held_at, withdraw_at};
 use snafu::ResultExt;
 
 /// The bytes of a ZFile record.
@@ -287,36 +287,39 @@ struct Run {
 
 impl ZFile {
     /// Opens the ZFile `source` holds: its header, its trailer (unless the header says it holds
-    /// the geometry) and its jump table. Records or a table that are refused are withdrawn from
-    /// the source and read again, once: the source may keep damaged bytes that nothing else
-    /// checks.
+    /// the geometry) and its jump table. Records or a table that are refused are read again
+    /// ([`ByteSource::read_again`]): the source may keep damaged bytes that nothing else checks.
     pub fn open<S: ByteSource + ?Sized>(source: &S) -> Result<Self> {
         let len = source.len();
         if len < 2 * ZFILE_RECORD_BYTES {
             return refuse("a ZFile", Refusal::Layout, "shorter than its two records");
         }
-        let records = || {
-            let mut header = [0u8; ZFILE_RECORD_BYTES as usize];
-            read_at(source, 0, &mut header)?;
-            let mut trailer = [0u8; ZFILE_RECORD_BYTES as usize];
-            read_at(source, len - ZFILE_RECORD_BYTES, &mut trailer)?;
-            Ok((
-                ZFile::geometry(&header, &trailer, len)?,
-                ZFile::records_checked(&header, &trailer),
-            ))
-        };
-        let (record, checked) = again(records, || {
-            withdraw_at(source, 0, ZFILE_RECORD_BYTES)?;
-            withdraw_at(source, len - ZFILE_RECORD_BYTES, ZFILE_RECORD_BYTES)
-        })?;
+        let last = len - ZFILE_RECORD_BYTES;
+        let mut header = [0u8; ZFILE_RECORD_BYTES as usize];
+        read_at(source, 0, &mut header)?;
+        let mut trailer = [0u8; ZFILE_RECORD_BYTES as usize];
+        read_at(source, last, &mut trailer)?;
+        let record = match ZFile::geometry(&header, &trailer, len) {
+            Err(error) if error.refusal().is_some() => {
+                let mut is_record = |bytes: &[u8]| ZFileRecord::decode(bytes).is_ok();
+                read_again_at(source, 0, &mut header, &mut is_record)?;
+                read_again_at(source, last, &mut trailer, &mut is_record)?;
+                ZFile::geometry(&header, &trailer, len)
+            }
+            other => other,
+        }?;
+        let checked = ZFile::records_checked(&header, &trailer);
+        let with_table = |table: &[u8]| ZFile::with_table(record, checked, table, len);
         let mut table = vec![0u8; (record.index_entries * 4) as usize];
-        again(
-            || {
-                read_at(source, record.index_offset, &mut table)?;
-                ZFile::with_table(record, checked, &table, len)
-            },
-            || withdraw_at(source, record.index_offset, record.index_entries * 4),
-        )
+        read_at(source, record.index_offset, &mut table)?;
+        match with_table(&table) {
+            Err(error) if error.refusal().is_some() => {
+                let mut is_table = |bytes: &[u8]| with_table(bytes).is_ok();
+                read_again_at(source, record.index_offset, &mut table, &mut is_table)?;
+                with_table(&table)
+            }
+            other => other,
+        }
     }
 
     /// Whether both records carry a CRC32C that holds.
@@ -631,13 +634,40 @@ impl ZFile {
         match self.decode_frame(block, frame, out) {
             Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
                 // A block that fails its checksum: the source lets go of the run it came in and
-                // the block is fetched again alone, once.
-                withdraw_at(source, offset, u64::from(length))?;
-                read_at(source, offset, frame)?;
+                // the block is fetched again alone.
+                self.frame_again(source, block, offset, frame)?;
                 self.decode_frame(block, frame, out).map(drop)
             }
             other => other.map(drop),
         }
+    }
+
+    /// Reads the frame of block `block` again into `frame`, whose bytes failed their CRC32C.
+    fn frame_again<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        block: u64,
+        offset: u64,
+        frame: &mut [u8],
+    ) -> Result<()> {
+        let mut holds = |bytes: &[u8]| self.payload(block, bytes).is_ok();
+        read_again_at(source, offset, frame, &mut holds).map(drop)
+    }
+
+    /// Whether the CRC32C of each block of `first..=last` holds, whose frames start at `from` in
+    /// `frames`.
+    pub fn frames_hold(&self, frames: &[u8], from: u64, first: u64, last: u64) -> bool {
+        let to = from + frames.len() as u64;
+        let run = Run {
+            first,
+            last,
+            from,
+            to,
+        };
+        (first..=last).all(|block| {
+            self.frame_of(&run, frames, block)
+                .is_ok_and(|(_, _, frame)| self.payload(block, frame).is_ok())
+        })
     }
 
     /// The representation of this file's blocks: its codec, with [`CHECKSUMMED`] where each
@@ -845,7 +875,7 @@ impl ZFile {
     /// [`ZFile::read_at`] through `kept`: each block it keeps is copied out with no fetch, the
     /// frames of the others that touch are one read of the source, and each block decoded is
     /// kept, in a buffer of the block's length. A block that fails its CRC32C is never kept: the
-    /// source lets go of its frame, and it is fetched again alone, once.
+    /// source lets go of its frame, and it is fetched again alone.
     pub fn read_at_kept<S: ByteSource + ?Sized>(
         &self,
         source: &S,
@@ -864,9 +894,8 @@ impl ZFile {
                 let (at, length, frame) = self.frame_of(run, read, block)?;
                 let decoded = match self.decode_block(block, frame) {
                     Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
-                        withdraw_at(source, at, u64::from(length))?;
                         let mut frame = vec![0u8; length as usize];
-                        read_at(source, at, &mut frame)?;
+                        self.frame_again(source, block, at, &mut frame)?;
                         self.decode_block(block, &frame)
                     }
                     other => other,
@@ -999,8 +1028,8 @@ impl ZFile {
     }
 
     /// Fetches the frames of blocks `first..=last` as one run of `source` into a buffer of the
-    /// pool, and decodes each into the process's pool; a block that fails its CRC32C withdraws
-    /// the run and the run is fetched again, once.
+    /// pool, and decodes each into the process's pool; where a block fails its CRC32C the source
+    /// lets go of the run and the run is fetched again.
     pub fn read_frames<S: ByteSource + ?Sized>(
         &self,
         source: &S,
@@ -1017,8 +1046,8 @@ impl ZFile {
         read_at(source, from, &mut frames)?;
         match self.decode_run(&frames, from, first, last) {
             Err(error) if error.refusal() == Some(Refusal::BlockCrc) => {
-                withdraw_at(source, from, span)?;
-                read_at(source, from, &mut frames)?;
+                let mut hold = |bytes: &[u8]| self.frames_hold(bytes, from, first, last);
+                read_again_at(source, from, &mut frames, &mut hold)?;
                 self.decode_run(&frames, from, first, last)
             }
             other => other,

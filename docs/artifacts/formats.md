@@ -303,7 +303,9 @@ crc:    u32, little-endian: CRC32C (standard) of the words' bytes
 
 A reader checks the CRC32C before it reads a bit: a bitmap has an assigned name, which nothing checks
 the bytes against, and damage that kept the count of set bits would move every later page. A count
-that differs from `owned_pages` or `zero_pages` refuses the generation.
+that differs from `owned_pages` or `zero_pages` refuses the generation, and so does a zero page that the generation does
+not own: a page is zero because its generation says so, and one that it does not own is an earlier generation's. A frame
+index of another codec than the document names for the generation's data is refused as well.
 
 ## Image-reads document
 
@@ -348,12 +350,12 @@ objects that `bundle` names, in that order. The body holds no newline.
 | 7 | `closure` | `{"kind": "directory", manifest, memory_image, rootfs}` (each chained file `{name, size}` or `null`) or `{"kind": "descriptor", path}` |
 | 8 | `memory_chain` | `{document, objects: [{digest, size}]}`, the memory chain's document and objects, or `null` |
 | 9 | `rootfs_chain` | The same for the disk chain, except the registered template's layers, or `null` |
-| 10 | `rootfs_base` | `{layers, image: {digest, size}}`: how many base layers assemble to a flat image, and that image; or `null` |
+| 10 | `rootfs_base` | `{layers, image: {digest, size}}`: how many of the disk chain's lowest layers are the ones that its template shares with other chains, and the image that they make: `digest` is their assembly digest, which names the image wherever a node holds it decoded, and `size` the disk's. A statement and no object: no origin stores the image and `copies` does not name it. `null` where the publishing node knows no such layers |
 | 11 | `tools` | `{digest, size}` of the tools drive the guest booted from, or `null` |
 | 12 | `toolkits` | The checkpoint's toolkit mounts, export path and exports; the key is left out when there are none |
 | 13 | `image_reads` | `{digest, size}` of the build's [image-reads document](#image-reads-document); the key is left out when the build recorded none. A reader that does not know the key refuses the root |
 | 14 | `bundle` | `[{digest, size}]`: the objects whose bytes follow the body, in order, copies of objects the publication also stores on their own |
-| 15 | `copies` | `[{name, copy}]`, sorted by name, each name once: for every object the root references (the chain documents and objects, the base image, the tools drive, the image-reads document, the closure's files), the physical copy on the root's origin that the publication stored or reused. A reader makes an object's key `objects/<name>.<copy>` from it and never asks the store ([artifacts/publication.md](publication.md#object-keys-and-copies)). A name in a document the root references and missing here, a name twice, or a copy that is not a lowercase UUIDv7 text refuses the root |
+| 15 | `copies` | `[{name, copy}]`, sorted by name, each name once: for every object the root references (the chain documents and objects, the tools drive, the image-reads document, the closure's files), the physical copy on the root's origin that the publication stored or reused. A reader makes an object's key `objects/<name>.<copy>` from it and never asks the store ([artifacts/publication.md](publication.md#object-keys-and-copies)). A name in a document the root references and missing here, a name twice, or a copy that is not a lowercase UUIDv7 text refuses the root |
 
 The body is compact JSON in this key order; the stored root is the body, one newline (`0x0A`), then the bundle's bytes, and its name is the SHA-256 of
 the whole stored bytes.

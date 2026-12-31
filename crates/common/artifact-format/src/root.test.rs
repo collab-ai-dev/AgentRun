@@ -1,7 +1,7 @@
 use agentrun_identity::{ArtifactId, ChainIdentity, CopyId, ObjectDigest};
 
 use super::{
-    AgentVersion, ChainRef, ChainedFile, Closure, CopyEntry, PublicationRoot, RawJson,
+    AgentVersion, ChainRef, ChainedFile, Closure, CopyEntry, PublicationRoot, RawJson, RootfsBase,
     parse_hyphenated_v7, root_name,
 };
 use crate::error::Refusal;
@@ -257,4 +257,38 @@ fn a_reader_refuses_a_key_it_does_not_know_where_the_bundle_belongs() {
             .refusal(),
         Refusal::Key
     );
+}
+
+/// The base says which layers other chains share: no origin holds its image, so the root binds no
+/// copy of it.
+#[test]
+fn a_root_names_its_base_image_without_a_copy() {
+    let mut based = root(b"{}");
+    let base = RootfsBase {
+        layers: 2,
+        image: SizedObject {
+            name: ObjectName::Content(ObjectDigest::of_bytes(b"the lowest layers")),
+            size: 6 << 30,
+        },
+    };
+    based.rootfs_chain = based.memory_chain.clone();
+    based.rootfs_base = Some(base);
+    assert!(!based.referenced().contains(&base.image.name));
+    let stored = based.encode(&[b"{}"]).unwrap();
+    let read = PublicationRoot::decode(&stored).unwrap().into_root();
+    assert_eq!(read.rootfs_base, Some(base));
+
+    let refused = |change: &dyn Fn(&mut PublicationRoot)| {
+        let mut wrong = based.clone();
+        change(&mut wrong);
+        assert!(wrong.encode(&[b"{}"]).is_err());
+    };
+    refused(&|root| root.rootfs_chain = None);
+    refused(&|root| root.rootfs_base = Some(RootfsBase { layers: 0, ..base }));
+    refused(&|root| {
+        let mut unnamed = base;
+        unnamed.image.name =
+            ObjectName::parse("uuid7:t0a1b2c3-01a22be779c07d9d9d9d9d9d9d9d9d9d").unwrap();
+        root.rootfs_base = Some(unnamed);
+    });
 }
