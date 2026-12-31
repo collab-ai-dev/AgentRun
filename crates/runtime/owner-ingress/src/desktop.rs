@@ -25,7 +25,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::body::{Body, BodyError, empty, full};
 use crate::clock::unix_secs;
-use crate::guest::{AGENT_PORT, GuestDial};
+use crate::guest::GuestDial;
 use crate::metrics::{HelperOutcome, METRICS, PointerOutcome, ScreenOutcome};
 use crate::program::{self, Failed};
 use crate::refusal::{Refusal, RefusalReason};
@@ -91,7 +91,7 @@ where
         let (ingress, route) = (Arc::clone(ingress), Arc::clone(route));
         return at_turn(slot, async move {
             let stream = ingress
-                .dial_port(&route, AGENT_PORT)
+                .dial_agent(&route)
                 .await
                 .map_err(|refusal| Stopped::NotNow(refusal.message().to_owned()))?;
             let deadline = Instant::now() + touches.within;
@@ -107,7 +107,9 @@ where
         ingress: Arc::clone(ingress),
         route: Arc::clone(route),
     };
-    let ended = slot.sessions.bind(route.run);
+    let Some(ended) = slot.sessions.bind(route.run) else {
+        return Err(crate::service::moved_on());
+    };
     let work = async move { pointer::send_plan(&plan, &paths, &ended, &wheel).await };
     at_turn(slot, work).await
 }
@@ -133,7 +135,7 @@ fn android_screen<D: GuestDial>(ingress: &Arc<Ingress<D>>, route: &Arc<Route>) -
     Source::Guest(Box::pin(async move {
         let not_now = |why: String| ScreenError::NotNow(why);
         let stream = ingress
-            .dial_port(&route, AGENT_PORT)
+            .dial_agent(&route)
             .await
             .map_err(|refusal| not_now(refusal.message().to_owned()))?;
         let deadline = Instant::now() + android::PICTURE_TIMEOUT;
@@ -296,7 +298,7 @@ pub(crate) async fn answer<D: GuestDial>(
             return Err(Unanswered::NotNow(why.to_owned()));
         };
         let stream = ingress
-            .dial_port(&slot.route, AGENT_PORT)
+            .dial_agent(&slot.route)
             .await
             .map_err(|refusal| Unanswered::NotNow(refusal.message().to_owned()))?;
         helper::ask(stream, &request, deadline).await

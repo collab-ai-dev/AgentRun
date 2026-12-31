@@ -100,8 +100,11 @@ impl Drop for Open {
     }
 }
 
-/// Serves `listener` until `accepting` is cancelled, then drains: the connections finish for
-/// `ingress`'s drain bound, after which they and every relayed session end.
+/// How long the sessions that a drain ended may take to close.
+const CLOSING: Duration = Duration::from_secs(1);
+
+/// Serves `listener` until `accepting` is cancelled, then drains: the connections and the relayed
+/// sessions finish for `ingress`'s drain bound, after which those still open end.
 pub async fn serve<D: GuestDial>(
     ingress: Arc<Ingress<D>>,
     mut listener: HopListener,
@@ -158,15 +161,25 @@ pub async fn serve<D: GuestDial>(
         }
         late.shutdown().await;
     };
-    let drained = async { tokio::join!(graceful.shutdown(), in_hand) };
+    let drained = async {
+        tokio::join!(graceful.shutdown(), in_hand);
+        // A stream that HTTP/1.1 upgraded left its connection, which ended with it: the session
+        // alone says that it still runs.
+        ingress.limits.all_closed().await;
+    };
     if tokio::time::timeout(ingress.config.stop_drain, drained)
         .await
         .is_err()
     {
-        tracing::info!("the drain ended with connections still open");
+        tracing::info!(
+            sessions = ingress.limits.open(),
+            "the drain ended with connections still open"
+        );
     }
     ingress.stops.agents.cancel();
     ingress.stops.sessions.cancel();
+    // The process ends after this: what the ended ones still say to their peers goes out first.
+    let _ = tokio::time::timeout(CLOSING, ingress.limits.all_closed()).await;
 }
 
 /// A connection that must say what it speaks: a read that waits for the bytes of its preface past

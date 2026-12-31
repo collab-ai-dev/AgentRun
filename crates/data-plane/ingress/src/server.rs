@@ -15,7 +15,7 @@ use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::Instant;
 
 use crate::connection::{ClientConnection, ClientSocket, Due};
@@ -45,6 +45,32 @@ pub const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The questions without an answer that end a connection.
 pub const CLIENT_KEEPALIVE_PROBES: u32 = 4;
+
+/// How many connections wait for the ingress to accept them. Past it the kernel drops a client's
+/// first packet, which the client sends again after a second. It takes `net.core.somaxconn` where
+/// that is less.
+pub const BACKLOG: u32 = 4_096;
+
+/// The public listener at `address`, with a queue of [`BACKLOG`].
+pub fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }?;
+    // A replica that starts again takes its address back from the connections it left behind.
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").ok();
+    let limit = limit.and_then(|text| text.trim().parse::<u32>().ok());
+    if let Some(limit) = limit.filter(|limit| *limit < BACKLOG) {
+        tracing::warn!(
+            limit,
+            wanted = BACKLOG,
+            "net.core.somaxconn is low: a burst of clients past it connects a second late"
+        );
+    }
+    socket.listen(BACKLOG)
+}
 
 /// Serves `listener` until the ingress's drain closes admission.
 pub async fn serve<C: ControlPlane>(listener: TcpListener, ingress: Arc<PublicIngress<C>>) {

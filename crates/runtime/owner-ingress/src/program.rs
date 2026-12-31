@@ -10,9 +10,10 @@
 //! - A program belongs to the sandbox and outlives a connection that breaks. One that runs past
 //!   its time is ended, and each of them ends by itself where nobody asks it anything.
 
+use std::convert::Infallible;
 use std::time::Duration;
 
-use agentrun_agent_link::{Error, GuestSession, ProcessEvent, SessionConfig};
+use agentrun_agent_link::{GuestSession, ProcessEvent, SessionConfig, SessionError};
 use agentrun_guest_wire::operations::{ExecRequest, OutputStream};
 use agentrun_guest_wire::{AgentErrorCode, Hello, IdempotencyKey};
 use agentrun_identity::Uuid;
@@ -23,9 +24,8 @@ use crate::guest::GuestStream;
 
 /// What is kept of a program's words on standard error: it says its reason first.
 const REASON_BYTES: usize = 1 << 10;
-/// The frames of a program's output that may wait for this process: a picture comes in thousands
-/// of them.
-const OUTPUT_FRAMES: usize = 8 << 10;
+/// How much of a program's output is on its way at once: a picture has megabytes.
+const OUTPUT_WINDOW: u64 = 1 << 20;
 
 /// A program and what it may do.
 #[derive(Clone, Debug)]
@@ -70,7 +70,7 @@ pub(crate) async fn run<S: GuestStream>(
     deadline: Instant,
 ) -> Result<Ended, Failed> {
     let config = SessionConfig {
-        stream_events: OUTPUT_FRAMES,
+        output_window: OUTPUT_WINDOW,
         ..SessionConfig::default()
     };
     let session = GuestSession::handshake(stream, &Hello::fresh(), config, left(deadline))
@@ -88,17 +88,23 @@ pub(crate) async fn run<S: GuestStream>(
         name: None,
         supervision: None,
         oom_score_adj: None,
+        output_window: None,
     };
-    let (accepted, mut events) = match session.execute(key, exec, deadline).await {
-        Ok(started) => started,
+    let mut events = match session.execute(key, exec, deadline).await {
+        Ok((_, Some(events))) => events,
+        Ok((_, None)) => return Err(Failed::NotNow("another start has its key".to_owned())),
         Err(error) => return Err(not_started(&error, program.is_told_by_arguments)),
     };
-    let id = accepted.execution_id;
-    let work = async {
-        // An input that does not arrive ends with the session, which the events say.
-        let _ = session
-            .send_execution_input(id, 0, program.input, true)
-            .await;
+    let input = events.take_input();
+    // It goes out beside the output's way in: a program may write before it read all of it. One
+    // that does not arrive ends with the session, or with the program, which the events say.
+    let feed = async {
+        if let Some(mut input) = input {
+            let _ = input.send(program.input, true).await;
+        }
+        std::future::pending::<Infallible>().await
+    };
+    let read = async {
         let mut output = Vec::new();
         let mut reason = Vec::new();
         while let Some(event) = events.next().await {
@@ -134,18 +140,20 @@ pub(crate) async fn run<S: GuestStream>(
         let why = "the connection to its agent broke".to_owned();
         Err(Failed::Unknown(why))
     };
+    let work = async {
+        tokio::select! {
+            ended = read => ended,
+            never = feed => match never {},
+        }
+    };
     let ended = timeout_at(deadline, work)
         .await
         .unwrap_or_else(|_| Err(Failed::Unknown("it did not end in time".to_owned())));
     if matches!(ended, Err(Failed::Unknown(_))) {
         // It would go on with nobody to read it. The order is out once its end is here.
         let ending = async {
-            let _ = session.kill_execution(id, None).await;
-            while let Some(event) = events.next().await {
-                if matches!(event, ProcessEvent::Exit(_)) {
-                    break;
-                }
-            }
+            events.kill(None);
+            while events.next().await.is_some() {}
         };
         let _ = tokio::time::timeout(KILL_TIMEOUT, ending).await;
     }
@@ -160,15 +168,15 @@ fn left(deadline: Instant) -> Duration {
 }
 
 /// What an exec that was not accepted says of its program.
-fn not_started(error: &Error, is_told_by_arguments: bool) -> Failed {
+fn not_started(error: &SessionError, is_told_by_arguments: bool) -> Failed {
     let why = error.to_string();
     match error {
-        Error::Refused { refusal, .. } => match refusal.code {
+        SessionError::Refused { refusal, .. } => match refusal.code {
             AgentErrorCode::Indeterminate => Failed::Unknown(why),
             _ if refusal.retryable => Failed::NotNow(why),
             _ => Failed::Missing(why),
         },
-        Error::WireTooOld { .. } => Failed::Missing(why),
+        SessionError::WireTooOld { .. } => Failed::Missing(why),
         _ if is_told_by_arguments => Failed::Unknown(why),
         _ => Failed::NotNow(why),
     }

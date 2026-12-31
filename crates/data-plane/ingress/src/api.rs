@@ -97,6 +97,7 @@ impl AnswerClass {
             | InternalErrorCode::NodeTagTaken
             | InternalErrorCode::NotHere
             | InternalErrorCode::AttemptExpired
+            | InternalErrorCode::SandboxNotReady
             | InternalErrorCode::SnapshotNotReady
             | InternalErrorCode::SnapshotNotRestorable
             | InternalErrorCode::NoWarm

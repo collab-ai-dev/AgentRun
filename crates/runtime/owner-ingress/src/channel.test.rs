@@ -257,6 +257,56 @@ async fn a_newer_connection_replaces_the_older() {
         .unwrap_err();
 }
 
+#[tokio::test]
+async fn nothing_of_a_replaced_connection_is_applied_and_its_wakes_end() {
+    let (server, ingress) = server();
+    let (mut first, net) = UnixStream::pair().unwrap();
+    let older = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { server.connection(net).await })
+    };
+    first.write_all(&to_net(state(vec![]))).await.unwrap();
+    let _ = read_from_net(&mut first).await;
+    let waking = {
+        let ingress = Arc::clone(&ingress);
+        let run = run(1, 9);
+        tokio::spawn(async move { ingress.wakes.wake(&ingress.link, sandbox(9), run).await })
+    };
+    let asked = next_answer(&mut first).await;
+    assert!(matches!(asked, wire::from_net::Message::Resume(_)));
+
+    // The older one has a route to read when the newer one states the node.
+    let (mut second, net) = UnixStream::pair().unwrap();
+    second
+        .write_all(&to_net(state(vec![
+            running(sandbox(3), run(2, 3)).to_wire(),
+        ])))
+        .await
+        .unwrap();
+    let stale = |id: u8| {
+        let route = Some(running(sandbox(id.into()), run(1, id)).to_wire());
+        to_net(wire::to_net::Message::Route(wire::RouteChange { route }))
+    };
+    let held = server.current.lock();
+    first.try_write(&stale(3)).unwrap();
+    first.try_write(&stale(4)).unwrap();
+    drop(held);
+    let newer = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move { server.connection(net).await })
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(5), older);
+    ended.await.unwrap().unwrap().unwrap();
+    let _ = read_from_net(&mut second).await;
+    let route = ingress.table.route(&sandbox(3)).unwrap();
+    assert_eq!(route.run, Some(run(2, 3)));
+    // Not after the bound of a wake.
+    let refused = tokio::time::timeout(Duration::from_secs(5), waking).await;
+    assert!(refused.unwrap().unwrap().is_err());
+    drop(second);
+    let _ = tokio::time::timeout(Duration::from_secs(5), newer).await;
+}
+
 #[test]
 fn a_beat_reports_activity() {
     let (server, ingress) = server();

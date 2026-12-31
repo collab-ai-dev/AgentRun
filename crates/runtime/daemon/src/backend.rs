@@ -941,7 +941,7 @@ impl Backend for FirecrackerDriver {
     fn metric_collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
         static COLLECTIONS: [&dyn agentrun_metrics::Collection; 3] = [
             &agentrun_vmm_driver::pool_metrics::METRICS,
-            &agentrun_vmm_firecracker::slow_steps::METRICS,
+            &agentrun_vmm_driver::slow_steps::METRICS,
             &agentrun_vmm_firecracker::burst::METRICS,
         ];
         &COLLECTIONS
@@ -1253,8 +1253,9 @@ impl Backend for CloudHypervisorDriver {
     const LAYERED_MEMORY: bool = true;
 
     fn metric_collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
-        static COLLECTIONS: [&dyn agentrun_metrics::Collection; 2] = [
+        static COLLECTIONS: [&dyn agentrun_metrics::Collection; 3] = [
             &agentrun_vmm_driver::pool_metrics::METRICS,
+            &agentrun_vmm_driver::slow_steps::METRICS,
             &agentrun_vmm_cloud_hypervisor::advice::METRICS,
         ];
         &COLLECTIONS

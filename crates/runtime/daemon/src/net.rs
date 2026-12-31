@@ -9,22 +9,20 @@
 //! for `node.stop_drain_secs`.
 
 use std::ffi::OsString;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
 use agentrun_node_config::{Listen, NetSection, NodeConfiguration};
 use agentrun_owner_ingress::guest::VsockDial;
-use agentrun_owner_ingress::process::{
-    CHANNEL_LISTENER, DATA_LISTENER, Listeners, METRICS_LISTENER, NetworkProcess,
-};
+use agentrun_owner_ingress::process::{BACKLOG, Listeners, NetworkProcess};
 use agentrun_owner_ingress::server::ListenerTransport;
 use agentrun_owner_ingress::{
-    ControlLink, Ingress, IngressConfig, RouteTable, load_forwarding_keys, load_ticket_keys,
+    ControlLink, Ingress, IngressConfig, RouteTable, Unit, load_forwarding_keys, load_ticket_keys,
 };
 use agentrun_telemetry::MetricsAccess;
 use agentrun_tls::{HopIdentity, IdentityFiles};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{decided_capabilities, probe_context, user_id};
@@ -130,6 +128,19 @@ pub fn upgrade_command() -> (PathBuf, Vec<OsString>) {
     (executable, args.collect())
 }
 
+/// Says where the host holds the data listener's queue below what the process asks for.
+fn warn_of_a_short_queue() {
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").ok();
+    let limit = limit.and_then(|text| text.trim().parse::<i32>().ok());
+    if let Some(limit) = limit.filter(|limit| *limit < BACKLOG) {
+        tracing::warn!(
+            limit,
+            wanted = BACKLOG,
+            "net.core.somaxconn is low: a restart drops the connections that do not fit its queue"
+        );
+    }
+}
+
 fn ingress(section: &NetSection<'_>, settings: &NetSettings) -> Result<Ingress<VsockDial>> {
     let keys = load_ticket_keys(section).map_err(boxed("read the ticket keys"))?;
     let forwarding = load_forwarding_keys(&section.network.ingress.forwarded_metadata_key_file)
@@ -156,14 +167,63 @@ pub fn net_metrics() -> &'static agentrun_metrics::Registry {
     &REGISTRY
 }
 
-/// Runs the network process until `stop`, a stop signal or a hot upgrade's handoff; a `SIGHUP`
-/// reads the ticket keys and the forwarded metadata keys of `node_file` again.
+/// The signals that ask the running process for something: `SIGHUP` and `SIGUSR2`. Each ends a
+/// process that does not catch it, so a unit's process catches both before anything else, and
+/// answers what came meanwhile once it serves.
+#[derive(Debug)]
+pub struct Asked {
+    hangup: Signal,
+    upgrade: Signal,
+}
+
+impl Asked {
+    /// Catches the two from here on.
+    pub fn catch() -> Result<Self> {
+        let refused =
+            |error| DaemonError::refused(format!("the signals cannot be caught: {error}"));
+        // The handlers are the process's, and stay when this runtime goes. It has no thread: the
+        // process has yet to restrict itself, and each of its threads with it.
+        let catching = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .map_err(refused)?;
+        let _entered = catching.enter();
+        Ok(Asked {
+            hangup: signal(SignalKind::hangup()).map_err(refused)?,
+            upgrade: signal(SignalKind::user_defined2()).map_err(refused)?,
+        })
+    }
+}
+
+/// Every signal that the serving process follows.
+struct Signals {
+    asked: Asked,
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl Signals {
+    fn catch(asked: Asked) -> Result<Self> {
+        let refused =
+            |error| DaemonError::refused(format!("the signals cannot be caught: {error}"));
+        Ok(Signals {
+            asked,
+            terminate: signal(SignalKind::terminate()).map_err(refused)?,
+            interrupt: signal(SignalKind::interrupt()).map_err(refused)?,
+        })
+    }
+}
+
+/// Runs the network process until `stop`, a hot upgrade's handoff or, with the signals of `asked`,
+/// a stop signal; a `SIGHUP` reads the ticket keys and the forwarded metadata keys of `node_file`
+/// again.
 pub fn run(
     configuration: &NodeConfiguration,
     node_file: Option<&Path>,
     manager: Arc<Manager>,
     stop: CancellationToken,
     mode: RunMode,
+    asked: Option<Asked>,
 ) -> Result<()> {
     let mut progress = Progress::new("net", START_ORDER, &manager);
     progress.enter("check the network account");
@@ -175,6 +235,7 @@ pub fn run(
                 .map_err(|error| DaemonError::io("read", "/etc/passwd", error))?;
             check_account(&passwd)?;
         }
+        warn_of_a_short_queue();
         progress.enter("decide the host capabilities");
         let wanted = decided_capabilities(Process::Network, None, configuration);
         let prober = HostProber::new(probe_context(Some(configuration)));
@@ -217,8 +278,10 @@ pub fn run(
         identity,
     };
 
+    check_threads(settings.serving_threads)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(settings.serving_threads)
+        .max_blocking_threads(BLOCKING_THREADS)
         .thread_name("net-serving")
         .enable_all()
         .build()
@@ -230,31 +293,18 @@ pub fn run(
         let mut inherited = agentrun_owner_ingress::upgrade::inherited()
             .map_err(boxed("take the inherited listeners"))?;
         let candidate = inherited.from_predecessor;
-        let fresh = inherited.is_empty();
+        let unit: &dyn Unit = &**manager;
         let mut listeners =
-            Listeners::take_or_bind(&mut inherited, settings.data, &settings.channel)
+            Listeners::take_or_bind(&mut inherited, unit, settings.data, &settings.channel)
                 .map_err(boxed("bind the listeners"))?;
         // A listener that cannot bind is logged and the process serves on without it: a
         // session never waits on metrics.
-        let metrics_bound = match listeners.bind_metrics(settings.metrics) {
-            Ok(bound) => bound,
-            Err(error) => {
-                tracing::warn!(address = %settings.metrics, %error, "the process serves no metrics");
-                false
-            }
-        };
+        if let Err(error) = listeners.take_or_bind_metrics(&mut inherited, unit, settings.metrics) {
+            tracing::warn!(%error, "the process serves no metrics");
+        }
         let data = listeners.data.local_addr().map_err(|error| {
             DaemonError::io("read the data listener of", &settings.channel, error)
         })?;
-        if fresh {
-            manager.store(DATA_LISTENER, listeners.data.as_fd());
-            manager.store(CHANNEL_LISTENER, listeners.channel.as_fd());
-        }
-        // A candidate is not the unit's main process yet: what it binds, the next start
-        // binds and keeps.
-        if let (true, false, Some(metrics)) = (metrics_bound, candidate, &listeners.metrics) {
-            manager.store(METRICS_LISTENER, metrics.as_fd());
-        }
         let (executable, arguments) = upgrade_command();
         let process = NetworkProcess::new(
             Arc::clone(&ingress),
@@ -263,9 +313,12 @@ pub fn run(
             executable,
             arguments,
         )
+        .in_unit(Arc::clone(manager) as Arc<dyn Unit>)
         .with_metrics(net_metrics(), settings.metrics_access.clone());
-        let (upgrades, asked) = tokio::sync::mpsc::channel(1);
+        let (upgrades, wanted) = tokio::sync::mpsc::channel(1);
         let serving = CancellationToken::new();
+        // Before the service manager hears that the process is up, which may ask it at once.
+        let signals = asked.map(Signals::catch).transpose()?;
         tokio::spawn(follow(
             Arc::clone(manager),
             KeySource::new(configuration, node_file),
@@ -273,7 +326,7 @@ pub fn run(
             upgrades,
             stop,
             serving.clone(),
-            mode.signals,
+            signals,
         ));
 
         if mode.signals {
@@ -282,7 +335,7 @@ pub fn run(
         }
 
         progress.enter("send READY=1");
-        // A candidate tells the service manager itself once its predecessor hands off.
+        // Its predecessor names a candidate to the service manager when it hands off.
         if !candidate {
             manager.ready(&format!("serves on {data}"));
         }
@@ -292,9 +345,10 @@ pub fn run(
             let ingress = Arc::clone(&ingress);
             let stop = watchdog.clone();
             tokio::spawn(async move {
-                // The probe takes the route table's locks as a request would.
+                // The probe takes the route table's locks as a request would: where one of them
+                // is never given back it does not return, and the watchdog hears nothing.
                 let alive = move || {
-                    let _ = ingress.table().len();
+                    ingress.table().probe();
                     true
                 };
                 manager.feed_watchdog(alive, stop).await;
@@ -302,7 +356,7 @@ pub fn run(
         }
 
         progress.enter("serve");
-        let served = process.run(listeners, inherited, asked, serving).await;
+        let served = process.run(listeners, inherited, wanted, serving).await;
         progress.enter("stop: stop accepting, drain the connections");
         watchdog.cancel();
         served.map_err(boxed("serve owner ingress"))
@@ -361,6 +415,25 @@ impl KeySource {
     }
 }
 
+/// The threads for work that waits: the pictures of screens above all, a quarter of the CPUs at
+/// once.
+const BLOCKING_THREADS: usize = 64;
+/// The threads that the process starts beside its runtime: its log, its metrics and the libraries'.
+const OTHER_THREADS: u64 = 32;
+
+/// Refuses the start where the host lets this process have fewer threads than it may need: the
+/// first that could not start would be one of a busy moment.
+fn check_threads(serving: usize) -> Result<()> {
+    let terms = vec![
+        ("serving threads", serving as u64),
+        ("blocking threads", BLOCKING_THREADS as u64),
+        ("the process's other threads", OTHER_THREADS),
+    ];
+    agentrun_remote::ThreadBound { terms }
+        .check(&agentrun_remote::bound::host_thread_limits())
+        .map_err(boxed("count the network process's threads"))
+}
+
 fn make_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
@@ -377,20 +450,9 @@ async fn follow(
     upgrades: tokio::sync::mpsc::Sender<()>,
     stop: CancellationToken,
     serving: CancellationToken,
-    signals: bool,
+    signals: Option<Signals>,
 ) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let handlers = signals
-        .then(|| {
-            Some((
-                signal(SignalKind::terminate()).ok()?,
-                signal(SignalKind::interrupt()).ok()?,
-                signal(SignalKind::hangup()).ok()?,
-                signal(SignalKind::user_defined2()).ok()?,
-            ))
-        })
-        .flatten();
-    let Some((mut terminate, mut interrupt, mut hangup, mut upgrade)) = handlers else {
+    let Some(mut signals) = signals else {
         stop.cancelled().await;
         manager.stopping("draining");
         serving.cancel();
@@ -399,13 +461,13 @@ async fn follow(
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
-            _ = hangup.recv() => match keys.reload(&ingress) {
+            _ = signals.terminate.recv() => break,
+            _ = signals.interrupt.recv() => break,
+            _ = signals.asked.hangup.recv() => match keys.reload(&ingress) {
                 Ok(()) => tracing::info!("the ticket and forwarded metadata keys are reloaded"),
                 Err(error) => tracing::warn!(%error, "the keys stay as they were"),
             },
-            _ = upgrade.recv() => {
+            _ = signals.asked.upgrade.recv() => {
                 if upgrades.try_send(()).is_err() {
                     tracing::warn!("a hot upgrade is already asked for");
                 }

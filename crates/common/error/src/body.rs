@@ -63,6 +63,9 @@ pub struct ErrorBody {
     /// committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicated_at_ms: Option<u64>,
+    /// Only on `owner_unavailable` of a guest port: what the guest's agent said of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl ErrorBody {

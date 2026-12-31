@@ -10,8 +10,8 @@ use std::time::Duration;
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 
 use super::{
-    INHERITED_VARIABLES, Manager, Notice, Notifier, NotifyAddress, Watchdog, message,
-    parse_listen_fds, without_inherited,
+    INHERITED_VARIABLES, Manager, Notice, Notifier, NotifyAddress, UNWATCHED_EVERY, Watchdog,
+    message, parse_listen_fds, without_inherited,
 };
 
 /// A service manager's notify socket in a short temporary directory (`sun_path` is short).
@@ -132,18 +132,21 @@ fn an_abstract_socket_is_refused_off_linux() {
 #[test]
 fn the_watchdog_is_this_process_s_and_fed_at_half_its_period() {
     let me = 77;
-    let watchdog = Watchdog::parse(Some("20000000"), Some("77"), me).unwrap();
+    let parse = |usec, pid| Watchdog::parse(usec, pid, me).unwrap();
+    let watchdog = parse(Some("20000000"), Some("77")).unwrap();
     assert_eq!(watchdog.timeout, Duration::from_secs(20));
     assert_eq!(watchdog.every(), Duration::from_secs(10));
     assert_eq!(
-        Watchdog::parse(Some("20000000"), None, me),
+        parse(Some("20000000"), None),
         Some(watchdog),
         "no pid names this process"
     );
-    assert_eq!(Watchdog::parse(Some("20000000"), Some("78"), me), None);
-    assert_eq!(Watchdog::parse(Some("0"), None, me), None);
-    assert_eq!(Watchdog::parse(Some("soon"), None, me), None);
-    assert_eq!(Watchdog::parse(None, Some("77"), me), None);
+    assert_eq!(parse(Some("20000000"), Some("78")), None);
+    assert_eq!(parse(Some("soon"), Some("78")), None, "another process's");
+    assert_eq!(parse(Some("0"), None), None);
+    assert_eq!(parse(None, Some("77")), None);
+    let refused = Watchdog::parse(Some("soon"), None, me).unwrap_err();
+    assert!(refused.contains("WATCHDOG_USEC") && refused.contains("soon"));
 }
 
 #[test]
@@ -214,6 +217,18 @@ async fn the_watchdog_is_fed_while_alive_and_starves_otherwise() {
     feeding.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_process_with_no_watchdog_is_still_asked_whether_it_makes_progress() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let manager = Manager::with(None, None);
+    let asked = AtomicU32::new(0);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let alive = || asked.fetch_add(1, Ordering::Relaxed) == 0;
+    let feeding = manager.feed_watchdog(alive, stop);
+    let _ = tokio::time::timeout(UNWATCHED_EVERY * 2 + Duration::from_secs(1), feeding).await;
+    assert_eq!(asked.load(Ordering::Relaxed), 3);
+}
+
 #[test]
 fn no_child_inherits_the_service_manager_s_variables() {
     let mut command = std::process::Command::new("env");
@@ -231,4 +246,28 @@ fn no_child_inherits_the_service_manager_s_variables() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("KEEP=1"));
     assert!(!text.contains("NOTIFY_SOCKET"));
+}
+
+#[test]
+fn a_process_waits_until_the_service_manager_took_its_messages() {
+    let dir = crate::testkit::short_dir("sb");
+    let (socket, manager) = crate::testkit::notified(dir.path());
+    let taken = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        crate::testkit::wait_for(&socket, "BARRIER=1")
+    });
+    manager.forget("data");
+    assert_eq!(
+        taken.join().unwrap(),
+        ["FDSTOREREMOVE=1\nFDNAME=data", "BARRIER=1"]
+    );
+
+    // One that takes nothing holds the process no longer than the bound.
+    let (_silent, manager) = {
+        let dir = crate::testkit::short_dir("ss");
+        let (socket, manager) = crate::testkit::notified(dir.path());
+        ((dir, socket), manager)
+    };
+    let notifier = manager.notifier().unwrap();
+    assert!(!notifier.heard(Duration::from_millis(20)).unwrap());
 }

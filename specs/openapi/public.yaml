@@ -2624,6 +2624,10 @@ components:
           format: int64
           minimum: 0
           description: "Only on `owner_unavailable` where the cell looked past the silent owner: when the last replica of the protected sandbox was committed. A sandbox whose host is lost restores from it."
+        reason:
+          type: string
+          maxLength: 64
+          description: "Only on `owner_unavailable` of a guest port whose sandbox runs: what the guest's agent said of the port. `guest_port_refused`: nothing listens there, as while a server starts. `guest_port_timeout`, `guest_port_unreachable`, `guest_port_unavailable`: the port did not take the connection. `forward_exhausted`: the guest forwards as many connections as it may. A client reads a reason it does not know as none."
     ErrorCode:
       type: string
       enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, idempotency_conflict, operation_superseded, explicit_resume_required, revision_gap, snapshot_not_ready, not_capturable, gone, sandbox_not_ready, quota_exceeded, rate_limited, capacity_unavailable, owner_unavailable, restoring, artifact_unavailable, snapshot_not_restorable, publication_failed, create_outcome_ambiguous, operation_outcome_ambiguous, internal]
@@ -2686,7 +2690,7 @@ components:
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         remote_memory: {$ref: "#/components/schemas/RemoteMemoryBackends"}
         root: {$ref: "#/components/schemas/RootfsRealizations"}
-        hook_timeout_ms: {type: integer, format: int64, minimum: 1}
+        hook_timeout_ms: {type: integer, format: int64, minimum: 100, maximum: 600000}
         drop_page_cache: {type: boolean, default: false}
     ForkFailure:
       type: object
@@ -3315,7 +3319,7 @@ components:
           minimum: 1
           description: A local pause the node archives this many seconds after the seal. Needs the tenant's archive target and no `retention`.
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
-        hook_timeout_ms: {type: integer, format: int64, minimum: 1, description: The `before_checkpoint` hook's bound.}
+        hook_timeout_ms: {type: integer, format: int64, minimum: 100, maximum: 600000, description: The `before_checkpoint` hook's bound.}
         drop_page_cache: {type: boolean, default: false}
     PauseRetention: {type: string, enum: [node_local, archived]}
     PublishTemplateRequest:
@@ -3849,7 +3853,7 @@ components:
           type: boolean
           description: Store the checkpoint durably. A standalone node refuses true; a cell defaults to true and refuses false.
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
-        hook_timeout_ms: {type: integer, format: int64, minimum: 1}
+        hook_timeout_ms: {type: integer, format: int64, minimum: 100, maximum: 600000}
         drop_page_cache: {type: boolean, default: false}
     SnapshotRestore:
       type: object

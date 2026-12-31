@@ -12,6 +12,7 @@ async fn a_failed_candidate_is_killed_and_the_process_serves_on() {
     let mut inherited = Inherited::default();
     let listeners = Listeners::take_or_bind(
         &mut inherited,
+        &(),
         "127.0.0.1:0".parse().unwrap(),
         &directory.path().join("net.sock"),
     )
@@ -84,22 +85,16 @@ async fn the_process_serves_its_metrics_on_the_listener_it_binds_or_inherits() {
     let mut inherited = Inherited::default();
     let mut listeners = Listeners::take_or_bind(
         &mut inherited,
+        &(),
         "127.0.0.1:0".parse().unwrap(),
         &directory.path().join("net.sock"),
     )
     .unwrap();
     assert!(listeners.metrics.is_none(), "nothing was inherited");
-    assert!(
-        listeners
-            .bind_metrics("127.0.0.1:0".parse().unwrap())
-            .unwrap()
-    );
-    assert!(
-        !listeners
-            .bind_metrics("127.0.0.1:0".parse().unwrap())
-            .unwrap(),
-        "a listener held is kept"
-    );
+    let any = "127.0.0.1:0".parse().unwrap();
+    listeners
+        .take_or_bind_metrics(&mut inherited, &(), any)
+        .unwrap();
     let address = listeners.metrics.as_ref().unwrap().local_addr().unwrap();
     // What a restart's process inherits: the descriptors the unit kept, by name.
     let kept = listeners.duplicate().unwrap();
@@ -154,17 +149,15 @@ async fn the_process_serves_its_metrics_on_the_listener_it_binds_or_inherits() {
     ]);
     let mut listeners = Listeners::take_or_bind(
         &mut inherited,
+        &(),
         "127.0.0.1:0".parse().unwrap(),
-        &directory.path().join("other.sock"),
+        &directory.path().join("net.sock"),
     )
     .unwrap();
+    listeners
+        .take_or_bind_metrics(&mut inherited, &(), any)
+        .unwrap();
     assert!(inherited.is_empty());
-    assert!(
-        !listeners
-            .bind_metrics("127.0.0.1:0".parse().unwrap())
-            .unwrap(),
-        "the inherited listener is the one served"
-    );
     assert_eq!(
         listeners.metrics.as_ref().unwrap().local_addr().unwrap(),
         address
@@ -193,8 +186,118 @@ fd=${AGENTRUN_NET_UPGRADE##*handoff=}; fd=${fd%%,*}
 printf P >&"$fd"; head -c 1 <&"$fd" >/dev/null; printf R >&"$fd"; cat <&"$fd" >/dev/null
 "#;
 
+/// What a process asked of its unit.
+#[derive(Debug, Default)]
+struct Asked {
+    said: parking_lot::Mutex<Vec<String>>,
+    /// The service manager takes its time to hear of a main process.
+    slow: AtomicBool,
+}
+
+impl Asked {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.said.lock())
+    }
+}
+
+impl Unit for Asked {
+    fn main_process(&self, pid: u32) {
+        let me = pid == std::process::id();
+        let who = if me { "this process" } else { "the candidate" };
+        self.said.lock().push(format!("main is {who}"));
+        if self.slow.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    fn keep(&self, name: &str, _fd: std::os::fd::BorrowedFd<'_>) {
+        self.said.lock().push(format!("keep {name}"));
+    }
+
+    fn forget(&self, name: &str) {
+        self.said.lock().push(format!("forget {name}"));
+    }
+}
+
+#[test]
+fn a_kept_listener_is_used_only_where_the_process_is_configured() {
+    let directory = tempfile::tempdir().unwrap();
+    let (here, there) = (
+        directory.path().join("net.sock"),
+        directory.path().join("moved.sock"),
+    );
+    let asked = Asked::default();
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut none = Inherited::default();
+    let first = Listeners::take_or_bind(&mut none, &asked, any, &here).unwrap();
+    assert_eq!(asked.take(), ["keep data", "keep net"]);
+    let port = first.data.local_addr().unwrap().port();
+    let kept = |listeners: &Listeners| {
+        let kept = listeners.duplicate().unwrap();
+        Inherited::of([(DATA_LISTENER, kept.data), (CHANNEL_LISTENER, kept.channel)])
+    };
+
+    // The same places: nothing is bound, and nothing asked.
+    let bound = SocketAddr::from(([127, 0, 0, 1], port));
+    let again = Listeners::take_or_bind(&mut kept(&first), &asked, bound, &here).unwrap();
+    assert_eq!(again.data.local_addr().unwrap(), bound);
+    assert!(asked.take().is_empty());
+
+    // Only one of the two was kept: the other alone is bound.
+    let mut half = kept(&first);
+    drop(half.take(CHANNEL_LISTENER));
+    let halved = Listeners::take_or_bind(&mut half, &asked, bound, &here).unwrap();
+    assert_eq!(halved.data.local_addr().unwrap(), bound);
+    assert_eq!(asked.take(), ["keep net"]);
+
+    // A candidate moves no listener: its predecessor may serve on.
+    let mut candidate = kept(&first);
+    candidate.from_predecessor = true;
+    let refused = Listeners::take_or_bind(&mut candidate, &asked, bound, &there);
+    assert!(
+        matches!(refused, Err(crate::IngressError::ListenerMoved { .. })),
+        "{refused:?}"
+    );
+    assert!(asked.take().is_empty());
+
+    // Moved to every address of the same port, which the old one covers a part of.
+    let mut moved = kept(&first);
+    drop((first, again, halved));
+    let everywhere = SocketAddr::from(([0, 0, 0, 0], port));
+    let listeners = Listeners::take_or_bind(&mut moved, &asked, everywhere, &there).unwrap();
+    assert_eq!(listeners.data.local_addr().unwrap(), everywhere);
+    assert_eq!(
+        asked.take(),
+        ["forget data", "keep data", "forget net", "keep net"]
+    );
+    std::os::unix::net::UnixStream::connect(&there).unwrap();
+}
+
+/// Linux: elsewhere the kernel's own limit is below the queue.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_inherited_listener_queues_as_many_as_one_that_the_process_binds() {
+    let directory = tempfile::tempdir().unwrap();
+    let kept = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    rustix::net::listen(&kept, 1).unwrap();
+    let at = kept.local_addr().unwrap();
+    let mut inherited = Inherited::of([(DATA_LISTENER, OwnedFd::from(kept))]);
+    let socket = directory.path().join("net.sock");
+    let _listeners = Listeners::take_or_bind(&mut inherited, &(), at, &socket).unwrap();
+    // Nobody accepts.
+    let mut dials = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        dials.spawn(tokio::net::TcpStream::connect(at));
+    }
+    let dialled = tokio::time::timeout(Duration::from_millis(900), dials.join_all())
+        .await
+        .expect("a dial past the queue is asked for again after a second");
+    assert!(dialled.iter().all(std::result::Result::is_ok));
+}
+
 /// The process under a test's control connection, whose hot upgrade runs `script`.
 struct Upgrading {
+    unit: Arc<Asked>,
     socket: PathBuf,
     control: tokio::net::UnixStream,
     upgrades: tokio::sync::mpsc::Sender<()>,
@@ -212,15 +315,18 @@ async fn upgrading(script: &str) -> Upgrading {
     let socket = directory.path().join("net.sock");
     let mut inherited = Inherited::default();
     let listeners =
-        Listeners::take_or_bind(&mut inherited, "127.0.0.1:0".parse().unwrap(), &socket).unwrap();
+        Listeners::take_or_bind(&mut inherited, &(), "127.0.0.1:0".parse().unwrap(), &socket)
+            .unwrap();
     let held = listeners.channel.try_clone().unwrap();
+    let unit = Arc::new(Asked::default());
     let process = NetworkProcess::new(
         Arc::clone(&h.ingress),
         None,
         ListenerTransport::cleartext(),
         PathBuf::from("bash"),
         vec!["-c".into(), script.into()],
-    );
+    )
+    .in_unit(Arc::clone(&unit) as Arc<dyn Unit>);
     let (upgrades, receiver) = tokio::sync::mpsc::channel(1);
     let stop = CancellationToken::new();
     let stopped = stop.clone();
@@ -233,6 +339,7 @@ async fn upgrading(script: &str) -> Upgrading {
         .await
         .unwrap();
     Upgrading {
+        unit,
         socket,
         control,
         upgrades,
@@ -282,6 +389,7 @@ async fn a_process_that_hands_over_says_so_once_its_successor_alone_accepts() {
         matches!(said, Some(wire::from_net::Message::HandedOver(_))),
         "{said:?}"
     );
+    assert_eq!(up.unit.take(), ["main is the candidate"]);
     // The next connection waits for the successor, which holds the same listener.
     let mut next = tokio::net::UnixStream::connect(&up.socket).await.unwrap();
     next.write_all(&to_net(state(Vec::new()))).await.unwrap();
@@ -321,4 +429,84 @@ async fn a_drain_that_a_failed_upgrade_held_back_is_said_after_it() {
     assert!(!up.running.is_finished());
     up.stop.cancel();
     up.running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_candidate_that_ends_before_the_handoff_leaves_the_unit_its_main_process() {
+    // The candidate says that it serves and is gone when the predecessor answers.
+    let failing = CANDIDATE.replace("; cat <&\"$fd\" >/dev/null", "; exec {fd}>&-");
+    assert_ne!(failing, CANDIDATE);
+    let mut up = upgrading(&failing).await;
+    up.unit.slow.store(true, Ordering::Relaxed);
+    up.upgrades.send(()).await.unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let mut asked = Vec::new();
+    while asked.len() < 2 {
+        assert!(std::time::Instant::now() < until, "{asked:?}");
+        asked.extend(up.unit.take());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(asked, ["main is the candidate", "main is this process"]);
+    up.close_sdk(1).await;
+    assert!(
+        up.says(Duration::from_secs(10)).await.is_some(),
+        "it serves on"
+    );
+    assert!(!up.running.is_finished());
+    up.stop.cancel();
+    up.running.await.unwrap().unwrap();
+}
+
+/// The channel's path is a setting. What lies there and is no socket is somebody's file.
+#[test]
+fn a_start_takes_the_place_of_an_earlier_socket_and_of_nothing_else() {
+    let directory = tempfile::tempdir().unwrap();
+    let channel = directory.path().join("net.sock");
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let start = || Listeners::take_or_bind(&mut Inherited::default(), &(), any, &channel);
+
+    std::fs::write(&channel, "a report").unwrap();
+    let refused = start().unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("is no socket"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&channel).unwrap(), "a report");
+    std::fs::remove_file(&channel).unwrap();
+
+    drop(std::os::unix::net::UnixListener::bind(&channel).unwrap());
+    assert!(channel.exists(), "a process that ended leaves its socket");
+    let _listeners = start().unwrap();
+    std::os::unix::net::UnixStream::connect(&channel).unwrap();
+}
+
+/// The unit's store may hold the listener of a process that asked for a short queue. Linux alone:
+/// the most that another host queues is its own setting, and small.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kept_listener_queues_as_many_as_a_new_one() {
+    const CLIENTS: usize = 300;
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+    if limit.trim().parse::<usize>().unwrap() < CLIENTS {
+        eprintln!(
+            "skipped: the host queues {} connections at most",
+            limit.trim()
+        );
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let short = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = short.local_addr().unwrap();
+    let mut inherited = Inherited::of([(DATA_LISTENER, OwnedFd::from(short))]);
+    let channel = directory.path().join("net.sock");
+    let _listeners = Listeners::take_or_bind(&mut inherited, &(), address, &channel).unwrap();
+    // Nobody accepts: a client past the queue would wait a second for its next try.
+    let within = Duration::from_millis(900);
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|n| {
+            std::net::TcpStream::connect_timeout(&address, within)
+                .unwrap_or_else(|error| panic!("client {n}: {error}"))
+        })
+        .collect();
+    drop(clients);
 }

@@ -569,6 +569,7 @@ pub fn thread_bound(
             ("template pulls' images", 40),
             ("diagnostics", 5),
             ("the watch thread and its chores", 7),
+            ("the node's own pauses", 4),
             ("launch release", 32),
             ("guests asked at the settling", 16),
             ("handoff publications", 16),
@@ -576,8 +577,11 @@ pub fn thread_bound(
             // kill leaves behind; the last few are the captures of builds and of the sweep.
             (
                 "waits that a kill cuts short",
-                count(lanes.mutations + lanes.background + 8),
+                count(lanes.captures + lanes.starts + lanes.background + 8),
             ),
+            // Each guest that is told that it runs on after its capture, on a thread that nobody
+            // waits for.
+            ("guests told that they run on", count(lanes.captures)),
             // The exits, the leaves, the read-ahead and the read advice, and the 32 that close the
             // KVM VMs held of released VMMs.
             ("the VMM driver's own", 36),
@@ -972,7 +976,6 @@ fn api_host_facts(real: bool) -> agentrun_node_api::HostFacts {
         kvm: real && Path::new("/dev/kvm").exists(),
         page_size: rustix::param::page_size() as u64,
         soft_dirty: real && Path::new("/proc/self/clear_refs").exists(),
-        vhost_vsock: real && Path::new("/dev/vhost-vsock").exists(),
     }
 }
 
@@ -1293,15 +1296,22 @@ pub fn control_listener(
         listener_mode(transport),
         agentrun_tls::PeerCertificates::Required,
     );
-    let kept = kept.filter(|kept| {
-        let same = kept.local_addr().is_ok_and(|bound| {
-            bound == listen || (listen.port() == 0 && bound.ip() == listen.ip())
-        });
-        if !same {
+    let is_wanted = |kept: &std::net::TcpListener| {
+        kept.local_addr()
+            .is_ok_and(|bound| bound == listen || (listen.port() == 0 && bound.ip() == listen.ip()))
+    };
+    let mut moved = false;
+    let kept = match kept {
+        Some(kept) if !is_wanted(&kept) => {
+            moved = true;
             tracing::info!("the kept control listener is not api.listen: it is let go");
+            drop(kept);
+            // Left in the store, it would come back at every start in place of the new one.
+            manager.forget(CONTROL_LISTENER);
+            None
         }
-        same
-    });
+        kept => kept,
+    };
     let listener = match kept {
         Some(kept) => kept,
         None => {
@@ -1309,8 +1319,14 @@ pub fn control_listener(
                 .mode
                 .check(listen, identity.as_ref())
                 .map_err(boxed("bind a listener"))?;
-            let fresh = std::net::TcpListener::bind(listen)
-                .map_err(|error| DaemonError::refused(format!("bind {listen}: {error}")))?;
+            let bind = || std::net::TcpListener::bind(listen);
+            let fresh = if moved {
+                agentrun_owner_ingress::bind_once_closed(bind)
+            } else {
+                bind()
+            };
+            let fresh =
+                fresh.map_err(|error| DaemonError::refused(format!("bind {listen}: {error}")))?;
             manager.store(CONTROL_LISTENER, fresh.as_fd());
             fresh
         }
@@ -2000,7 +2016,8 @@ impl<B: Backend> ControlProcess<B> {
         crate::native::spawn_link(
             Arc::clone(&net),
             crate::net::channel_socket(&node.run_dir),
-            crate::native::resume_answer(engine.clone()),
+            agentrun_node::answer_wakes(engine.clone(), tokio::runtime::Handle::current()),
+            configuration.network.native.net_uid,
             draining.clone(),
         )
         .map_err(|error| DaemonError::io("start the link to", &node.run_dir, error))?;

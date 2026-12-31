@@ -118,6 +118,7 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Net { config } => {
+            let asked = net::Asked::catch()?;
             let configuration = control::load(&config)?;
             // The network process's inherited listeners are adopted by owner ingress.
             net::run(
@@ -126,6 +127,7 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
                 manager(false)?,
                 CancellationToken::new(),
                 RunMode::UNIT,
+                Some(asked),
             )?;
             Ok(ExitCode::SUCCESS)
         }

@@ -34,7 +34,7 @@ fn another_run_ends_the_old_runs_sessions_and_the_same_run_keeps_them() {
         &CancellationToken::new(),
     ));
     let mut permit = limits.reserve(&sessions, 1, Counts::Activity).unwrap();
-    permit.bind(Some(run(1, 1)));
+    assert!(permit.bind(Some(run(1, 1))));
     let ended = permit.ended();
     assert!(!sessions.follow(Some(run(1, 1))));
     assert!(!ended.is_cancelled());
@@ -43,14 +43,18 @@ fn another_run_ends_the_old_runs_sessions_and_the_same_run_keeps_them() {
 }
 
 #[test]
-fn a_bind_to_another_run_drains_the_old_binding() {
+fn only_the_route_moves_a_sandbox_to_a_run_and_nothing_binds_once_it_went() {
     let sessions = SandboxSessions::new(Some(run(1, 1)), &CancellationToken::new());
-    let old = sessions.bind(Some(run(1, 1)));
-    let new = sessions.bind(Some(run(2, 2)));
+    let old = sessions.bind(Some(run(1, 1))).unwrap();
+    assert!(sessions.follow(Some(run(2, 2))));
     assert!(old.is_cancelled());
+    let new = sessions.bind(Some(run(2, 2))).unwrap();
+    // A request that read the route before it moved.
+    assert!(sessions.bind(Some(run(1, 1))).is_none());
     assert!(!new.is_cancelled());
     sessions.end();
     assert!(new.is_cancelled());
+    assert!(sessions.bind(Some(run(2, 2))).is_none());
 }
 
 #[test]

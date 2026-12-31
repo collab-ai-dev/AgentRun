@@ -40,7 +40,8 @@ impl pointer::Wheel for NoWheel {
 async fn drag(paths: &DesktopPaths, slot: &Slot) -> Result<Response<Body>, Refusal> {
     let body = br#"{"actions":[{"kind":"drag","from":{"x":1,"y":1},"to":{"x":90,"y":90}}]}"#;
     let plan = pointer::plan_of(body).unwrap();
-    let (paths, ended) = (paths.clone(), slot.sessions.bind(slot.route.run));
+    let ended = slot.sessions.bind(slot.route.run).unwrap();
+    let paths = paths.clone();
     let work = async move { pointer::send_plan(&plan, &paths, &ended, &NoWheel).await };
     at_turn(slot, work).await
 }

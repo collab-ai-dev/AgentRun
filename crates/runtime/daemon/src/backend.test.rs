@@ -222,7 +222,6 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
     let names: Vec<_> = control.iter().map(|(capability, _)| *capability).collect();
     for wanted in [
         HostCapability::Kvm,
-        HostCapability::VhostVsock,
         HostCapability::Firecracker,
         HostCapability::Landlock,
         HostCapability::ErofsUtils,

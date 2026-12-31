@@ -18,8 +18,8 @@ async fn the_handoff_passes_the_state_and_stops_the_predecessor_at_ready() {
     let stopped = std::sync::Arc::new(AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&stopped);
     let handing = tokio::spawn(async move {
-        hand_off(&mut predecessor, sent, move || {
-            flag.store(true, Ordering::SeqCst)
+        hand_off(&mut predecessor, sent, async move {
+            flag.store(true, Ordering::SeqCst);
         })
         .await?;
         Ok::<_, crate::IngressError>(predecessor)
@@ -47,7 +47,7 @@ async fn a_broken_handoff_is_refused() {
         candidate.write_all(b"X").await.unwrap();
         candidate
     });
-    let refused = hand_off(&mut predecessor, wire::State::default(), || {}).await;
+    let refused = hand_off(&mut predecessor, wire::State::default(), async {}).await;
     assert!(matches!(refused, Err(crate::IngressError::Handoff { .. })));
 }
 
@@ -90,13 +90,6 @@ fn every_handoff_byte_round_trips() {
         assert_eq!(Handoff::of(step.byte()), Some(step));
     }
     assert_eq!(Handoff::of(b'x'), None);
-}
-
-#[test]
-fn notify_without_a_socket_does_nothing() {
-    if std::env::var_os("NOTIFY_SOCKET").is_none() {
-        notify("READY=1").unwrap();
-    }
 }
 
 #[test]

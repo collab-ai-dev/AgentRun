@@ -2,24 +2,28 @@
 //! data plane, its metrics, `SIGHUP` (the ticket keys) and `SIGUSR2` (the hot upgrade).
 
 use std::ffi::OsString;
-use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_telemetry::MetricsAccess;
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::channel::ChannelServer;
-use crate::error::{BindSnafu, Result, UpgradeRefusedSnafu, UpgradeSnafu};
+use crate::error::{BindSnafu, ListenerMovedSnafu, Result, UpgradeRefusedSnafu, UpgradeSnafu};
 use crate::guest::GuestDial;
 use crate::server::{ListenerTransport, serve};
 use crate::service::Ingress;
+use crate::unit::{Unit, bind_once_closed};
 use crate::upgrade::{
     CANDIDATE_DEADLINE, HANDOFF_NAME, Inherited, UpgradeGuard, confirm_serving, hand_off,
-    notify_main_ready, predecessor_exit, receive_state, spawn_candidate,
+    predecessor_exit, receive_state, spawn_candidate,
 };
 
 /// The name of the data-plane listener's descriptor.
@@ -31,6 +35,12 @@ pub const CHANNEL_LISTENER: &str = "net";
 /// The name of the metrics listener's descriptor.
 pub const METRICS_LISTENER: &str = "metrics";
 
+/// The connections that wait at most until the process accepts them. It is the buffer of a restart,
+/// through which the unit keeps the listener: at a few thousand connections a second the standard
+/// library's 128 fill within a tenth of a second, and a connection past them is asked for again only
+/// after a second. The kernel takes `net.core.somaxconn` where that is less.
+pub const BACKLOG: i32 = 4_096;
+
 /// The listeners of the process, as descriptors it keeps for a candidate.
 #[derive(Debug)]
 pub struct Listeners {
@@ -38,56 +48,53 @@ pub struct Listeners {
     pub data: std::net::TcpListener,
     /// The network channel listener, `<run_dir>/net/net.sock`.
     pub channel: std::os::unix::net::UnixListener,
-    /// The metrics listener, where one was inherited or bound ([`Listeners::bind_metrics`]).
+    /// The metrics listener, where there is one ([`Listeners::take_or_bind_metrics`]).
     pub metrics: Option<std::net::TcpListener>,
 }
 
 impl Listeners {
-    /// The inherited listeners where both are, else listeners bound now. The metrics listener
-    /// is the inherited one, where there is one.
+    /// The data-plane listener at `data` and the channel's at `channel`: each the inherited one
+    /// where that is bound there, else one bound now, which `unit` keeps from here on.
     pub fn take_or_bind(
         inherited: &mut Inherited,
-        data: std::net::SocketAddr,
-        channel: &std::path::Path,
+        unit: &dyn Unit,
+        data: SocketAddr,
+        channel: &Path,
     ) -> Result<Listeners> {
-        if let (Some(data_fd), Some(channel_fd)) = (
-            inherited.take(DATA_LISTENER),
-            inherited.take(CHANNEL_LISTENER),
-        ) {
-            return Ok(Listeners {
-                data: std::net::TcpListener::from(data_fd),
-                channel: std::os::unix::net::UnixListener::from(channel_fd),
-                metrics: inherited
-                    .take(METRICS_LISTENER)
-                    .map(std::net::TcpListener::from),
-            });
-        }
-        let bound = std::net::TcpListener::bind(data).context(BindSnafu {
-            what: "data-plane listener",
-            listen: data.to_string(),
-        })?;
-        let _ = std::fs::remove_file(channel);
-        let socket = std::os::unix::net::UnixListener::bind(channel).context(BindSnafu {
-            what: "network channel listener",
-            listen: channel.display().to_string(),
-        })?;
-        set_owner_only(channel)?;
+        let mut places = Places { inherited, unit };
         Ok(Listeners {
-            data: bound,
-            channel: socket,
+            data: places.tcp(DATA_LISTENER, "data-plane listener", data)?,
+            channel: places.take_or_bind(
+                CHANNEL_LISTENER,
+                "network channel listener",
+                &channel.display().to_string(),
+                |kept: &std::os::unix::net::UnixListener| {
+                    // A socket whose name is gone is one that nobody can dial.
+                    let at = kept.local_addr().ok();
+                    at.is_some_and(|at| at.as_pathname() == Some(channel)) && channel.exists()
+                },
+                || {
+                    remove_socket(channel)?;
+                    let bound = std::os::unix::net::UnixListener::bind(channel)?;
+                    set_owner_only(channel)?;
+                    Ok(bound)
+                },
+            )?,
             metrics: None,
         })
     }
 
-    /// Binds the metrics listener at `listen` where none was inherited; whether it bound one
-    /// now (which the unit's descriptor store does not hold yet). A listener that cannot bind
-    /// leaves the process without metrics and with its data plane.
-    pub fn bind_metrics(&mut self, listen: std::net::SocketAddr) -> std::io::Result<bool> {
-        if self.metrics.is_some() {
-            return Ok(false);
-        }
-        self.metrics = Some(std::net::TcpListener::bind(listen)?);
-        Ok(true)
+    /// The metrics listener at `listen`, taken or bound as the others are. A process whose metrics
+    /// listener cannot bind goes on without metrics and with its data plane.
+    pub fn take_or_bind_metrics(
+        &mut self,
+        inherited: &mut Inherited,
+        unit: &dyn Unit,
+        listen: SocketAddr,
+    ) -> Result<()> {
+        let mut places = Places { inherited, unit };
+        self.metrics = Some(places.tcp(METRICS_LISTENER, "metrics listener", listen)?);
+        Ok(())
     }
 
     fn duplicate(&self) -> Result<Kept> {
@@ -113,6 +120,86 @@ impl Listeners {
     }
 }
 
+/// Where a start finds its listeners: among what it inherited, or by binding them.
+struct Places<'a> {
+    inherited: &'a mut Inherited,
+    unit: &'a dyn Unit,
+}
+
+impl Places<'_> {
+    fn tcp(
+        &mut self,
+        name: &'static str,
+        what: &'static str,
+        listen: SocketAddr,
+    ) -> Result<std::net::TcpListener> {
+        self.take_or_bind(
+            name,
+            what,
+            &listen.to_string(),
+            |kept: &std::net::TcpListener| {
+                let at = kept.local_addr().ok();
+                // Port 0 asks for any.
+                at.is_some_and(|at| {
+                    at.ip() == listen.ip() && (listen.port() == 0 || at.port() == listen.port())
+                })
+            },
+            || std::net::TcpListener::bind(listen),
+        )
+    }
+
+    /// The inherited listener `name` where it `is_wanted`, else the one that `bind` makes at
+    /// `listen`. A listener that is bound elsewhere is closed, here and in the unit's store, before
+    /// the new one is bound: the operator moved it, and the two may overlap. A candidate moves none,
+    /// for its predecessor may serve on.
+    fn take_or_bind<L: From<OwnedFd> + AsFd>(
+        &mut self,
+        name: &'static str,
+        what: &'static str,
+        listen: &str,
+        is_wanted: impl FnOnce(&L) -> bool,
+        bind: impl Fn() -> io::Result<L>,
+    ) -> Result<L> {
+        let queue = |listener: &L| rustix::net::listen(listener, BACKLOG);
+        let mut moved = false;
+        if let Some(fd) = self.inherited.take(name) {
+            let kept = L::from(fd);
+            // On a socket that listens already this sets its backlog.
+            if is_wanted(&kept) && queue(&kept).is_ok() {
+                return Ok(kept);
+            }
+            ensure!(
+                !self.inherited.from_predecessor,
+                ListenerMovedSnafu { what, listen }
+            );
+            tracing::info!(
+                listener = name,
+                listen,
+                "a kept listener is bound elsewhere"
+            );
+            drop(kept);
+            self.unit.forget(name);
+            moved = true;
+        }
+        let bound = if moved {
+            bind_once_closed(bind)
+        } else {
+            bind()
+        };
+        let bound = bound
+            .and_then(|bound| {
+                queue(&bound)?;
+                Ok(bound)
+            })
+            .context(BindSnafu { what, listen })?;
+        // What a candidate binds, the next start binds and keeps: it is not the unit's yet.
+        if !self.inherited.from_predecessor {
+            self.unit.keep(name, bound.as_fd());
+        }
+        Ok(bound)
+    }
+}
+
 /// The listeners' descriptors the process keeps for a candidate.
 struct Kept {
     data: OwnedFd,
@@ -120,12 +207,24 @@ struct Kept {
     metrics: Option<OwnedFd>,
 }
 
-fn set_owner_only(path: &std::path::Path) -> Result<()> {
+/// Removes the socket that an earlier process left at `path`. Anything else there is somebody's
+/// file, which the settings name by mistake.
+fn remove_socket(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_socket() => std::fs::remove_file(path),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is no socket: it is left as it is", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn set_owner_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).context(BindSnafu {
-        what: "network channel listener",
-        listen: path.display().to_string(),
-    })
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 /// The network process: owner ingress, the channel's server, and the upgrade's state.
@@ -134,6 +233,7 @@ pub struct NetworkProcess<D> {
     channel: Arc<ChannelServer<D>>,
     transport: ListenerTransport,
     guard: Arc<UpgradeGuard>,
+    unit: Arc<dyn Unit>,
     executable: PathBuf,
     arguments: Vec<OsString>,
     scraped: Option<(&'static agentrun_metrics::Registry, MetricsAccess)>,
@@ -162,10 +262,17 @@ impl<D: GuestDial> NetworkProcess<D> {
             ingress,
             transport,
             guard: Arc::new(UpgradeGuard::new()),
+            unit: Arc::new(()),
             executable,
             arguments,
             scraped: None,
         }
+    }
+
+    /// The same process in the unit `unit`.
+    pub fn in_unit(mut self, unit: Arc<dyn Unit>) -> Self {
+        self.unit = unit;
+        self
     }
 
     /// The same process serving `GET /metrics` of `registry` on its metrics listener, to the
@@ -250,9 +357,6 @@ impl<D: GuestDial> NetworkProcess<D> {
                     }
                     .build()
                 })??;
-            if let Err(error) = notify_main_ready() {
-                tracing::warn!(%error, "the service manager was not told of the handoff");
-            }
             let guard = Arc::clone(&self.guard);
             let ingress = Arc::clone(&self.ingress);
             tokio::spawn(async move {
@@ -275,7 +379,7 @@ impl<D: GuestDial> NetworkProcess<D> {
                         stop.cancelled().await;
                         break;
                     }
-                    match self.upgrade(&kept).await {
+                    match self.upgrade(&kept, &stop).await {
                         Ok(handoff) => {
                             accepting.cancel();
                             // The candidate holds the metrics listener too: from here every
@@ -312,21 +416,25 @@ impl<D: GuestDial> NetworkProcess<D> {
         let routes = state
             .routes
             .into_iter()
-            .filter_map(|route| crate::route::Route::from_wire(route).ok())
+            .filter_map(crate::route::Route::stated)
             .collect();
         self.ingress.table.restate(routes);
     }
 
     /// Starts a candidate and hands off to it; on any failure the candidate is killed and this
     /// process goes on accepting.
-    async fn upgrade(&self, kept: &Kept) -> Result<tokio::net::UnixStream> {
+    async fn upgrade(
+        &self,
+        kept: &Kept,
+        stop: &CancellationToken,
+    ) -> Result<tokio::net::UnixStream> {
         if !self.guard.try_begin() {
             return UpgradeRefusedSnafu {
                 reason: "an upgrade runs, or a predecessor still drains",
             }
             .fail();
         }
-        let result = self.hand_off_to_candidate(kept).await;
+        let result = self.hand_off_to_candidate(kept, stop).await;
         if result.is_err() {
             self.ingress.link.withhold_drains(false);
             self.ingress.table.acknowledge_drained(&self.ingress.link);
@@ -335,7 +443,11 @@ impl<D: GuestDial> NetworkProcess<D> {
         result
     }
 
-    async fn hand_off_to_candidate(&self, kept: &Kept) -> Result<tokio::net::UnixStream> {
+    async fn hand_off_to_candidate(
+        &self,
+        kept: &Kept,
+        stop: &CancellationToken,
+    ) -> Result<tokio::net::UnixStream> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().context(UpgradeSnafu {
             step: "make the handoff pair",
         })?;
@@ -372,24 +484,43 @@ impl<D: GuestDial> NetworkProcess<D> {
         };
         // Both processes accept from the candidate's readiness until this one sees the
         // handoff through; the caller stops accepting then.
-        let handed =
-            tokio::time::timeout(CANDIDATE_DEADLINE, hand_off(&mut stream, state, || {})).await;
-        match handed {
-            Ok(Ok(())) => Ok(stream),
-            Ok(Err(error)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error)
+        let named = AtomicBool::new(false);
+        let serving = async {
+            named.store(true, Ordering::Relaxed);
+            self.name_main_process(child.id()).await;
+        };
+        // A stop does not wait for a candidate that says nothing.
+        let handed = tokio::select! {
+            handed = tokio::time::timeout(
+                CANDIDATE_DEADLINE,
+                hand_off(&mut stream, state, serving),
+            ) => handed,
+            () = stop.cancelled() => Ok(UpgradeRefusedSnafu {
+                reason: "the process stops",
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                UpgradeRefusedSnafu {
-                    reason: "the candidate was not ready within 15 s",
-                }
-                .fail()
+            .fail()),
+        };
+        let error = match handed {
+            Ok(Ok(())) => return Ok(stream),
+            Ok(Err(error)) => error,
+            Err(_) => UpgradeRefusedSnafu {
+                reason: "the candidate was not ready within 15 s",
             }
+            .build(),
+        };
+        // Before the candidate ends: its end as the main process would be the unit's.
+        if named.load(Ordering::Relaxed) {
+            self.name_main_process(std::process::id()).await;
         }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(error)
+    }
+
+    /// The unit's main process is `pid`, once the service manager has heard it.
+    async fn name_main_process(&self, pid: u32) {
+        let unit = Arc::clone(&self.unit);
+        let _ = tokio::task::spawn_blocking(move || unit.main_process(pid)).await;
     }
 }
 

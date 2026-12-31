@@ -111,7 +111,7 @@ carries one side's bounds to the other; a test compares the example files that s
 
 | Bound | Setting, default | Past it |
 |---|---|---|
-| Client connections of the replica, idle ones included | `max_client_connections` 32,768 | The next one is not accepted until another ends: it waits in the listener's backlog (`agentrun_ingress_accept_waits_total`) |
+| Client connections of the replica, idle ones included | `max_client_connections` 32,768 | The next one is not accepted until another ends: it waits in the listener's backlog, which queues 4,096 (the kernel takes `net.core.somaxconn` where that is less, which the start logs; `agentrun_ingress_accept_waits_total`) |
 | Client connections of one address, an IPv6 network of 64 bits being one, that carried no request whose ticket passed | `max_client_connections_per_address` 256, 0 for no bound | The oldest of them without a request in hand ends (`agentrun_ingress_crowded_connections_total`). A trusted proxy's connections are not counted |
 | Relays of the replica: an exchange or tunnel whose ticket passed | `max_connections` 16,384 | `429 connection_limit` |
 | Relays of one tenant | `tenant_share_percent` 25 of `max_connections`, only while `tenant_share_from_percent` 50 of them are open | `429 connection_limit` |

@@ -19,9 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::guest::{AGENT_PORT, read_line};
+use crate::guest::{AGENT_PORT, DialCause, DialFailure, read_line};
 use crate::headers::CAPABILITY_HEADER;
-use crate::route::{DesktopSystem, Lifecycle, ResumeMode, SdkRoute};
+use crate::route::{DesktopSystem, Lifecycle, ResumeMode, SdkCredential, SdkRoute};
 use crate::support::{
     Play, Programs, connect_ticket, in_state, ingress_ticket, issuer, run, running, sandbox,
 };
@@ -37,9 +37,13 @@ pub(crate) struct FakeGuest {
     /// `OK`; an empty text closes the stream, and `...` answers nothing for ever.
     pub(crate) after_the_head: Option<&'static str>,
     pub(crate) unreachable: bool,
+    /// The forwarder answers nothing.
+    pub(crate) silent: bool,
     pub(crate) dials: Arc<AtomicUsize>,
     /// Holds every dial back until it has a permit.
     pub(crate) hold: Option<Arc<tokio::sync::Semaphore>>,
+    /// Holds every dial back for so long.
+    pub(crate) slow: Option<Duration>,
     /// The path and the daemon's credential of each request that reached the guest.
     pub(crate) reached: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
     /// Runs programs on the agent port, which echoes without it.
@@ -49,15 +53,25 @@ pub(crate) struct FakeGuest {
 impl GuestDial for FakeGuest {
     type Stream = DuplexStream;
 
-    async fn dial(&self, _vsock: &Path, port: u32) -> io::Result<DuplexStream> {
+    async fn dial(&self, _vsock: &Path, port: u32) -> Result<DuplexStream, DialFailure> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         if self.unreachable {
-            return Err(io::ErrorKind::ConnectionRefused.into());
+            return Err(DialFailure::new(DialCause::NoSocket, "no VMM"));
+        }
+        if let Some(slow) = self.slow {
+            tokio::time::sleep(slow).await;
         }
         if let Some(hold) = &self.hold {
             hold.acquire().await.unwrap().forget();
         }
         let (host, guest) = duplex(64 * 1024);
+        if self.silent {
+            tokio::spawn(async move {
+                let _guest = guest;
+                std::future::pending::<()>().await;
+            });
+            return Ok(host);
+        }
         if let Some(programs) = self.programs.clone().filter(|_| port == AGENT_PORT) {
             tokio::spawn(programs.serve(guest));
             return Ok(host);
@@ -631,7 +645,7 @@ async fn the_sdk_route_admits_its_calls_and_holds_the_daemon_credential() {
     route.sdk = Some(SdkRoute {
         port: 49_983,
         epoch: 1,
-        credential: Some("daemon-secret".into()),
+        credential: SdkCredential::parse("daemon-secret"),
     });
     state(&h, vec![route.clone()]);
     let token = ingress_ticket(&h.issuer, sandbox(1), 49_983);
@@ -700,6 +714,70 @@ async fn the_sdk_route_admits_its_calls_and_holds_the_daemon_credential() {
     );
 }
 
+/// The agent has more places than one sandbox's clients may take: past them a client hears why and
+/// when to come again, and a stream that ends gives its place back.
+#[tokio::test]
+async fn a_sandbox_has_a_bound_of_agent_streams_of_its_own() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let mut open = Vec::new();
+    let Lookup::Found(slot) = h.ingress.table.lookup(&sandbox(1)) else {
+        panic!("no route");
+    };
+    for _ in 0..agentrun_guest_wire::transport::CLIENT_STREAMS {
+        let permit = h
+            .ingress
+            .limits
+            .reserve(&slot.sessions, 1, Counts::Activity);
+        let mut permit = permit.unwrap();
+        assert!(permit.take_agent() && permit.take_agent());
+        open.push(permit);
+    }
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let ask = || Arc::clone(&h.ingress).handle(agent_request(&token));
+    let (status, code, headers) = code_of(ask().await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("connection_limit"))
+    );
+    assert_eq!(headers["retry-after"], "1");
+    open.pop();
+    assert_eq!(ask().await.status(), StatusCode::SWITCHING_PROTOCOLS);
+}
+
+/// The dial and the forwarder's answer have one bound together.
+#[tokio::test(start_paused = true)]
+async fn a_forward_takes_no_longer_than_its_one_bound() {
+    let bound = Duration::from_secs(5);
+    let h = harness_with(
+        IngressConfig {
+            handshake_timeout: bound,
+            ..IngressConfig::default()
+        },
+        FakeGuest {
+            slow: Some(bound.mul_f32(0.8)),
+            silent: true,
+            ..FakeGuest::default()
+        },
+    );
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let request = Request::builder()
+        .uri(format!("/v1/sandboxes/{}/ports/8080", sandbox(1)))
+        .header("connection", "upgrade")
+        .header("upgrade", "agentrun-vsock")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
+    assert_eq!(started.elapsed().as_secs(), bound.as_secs());
+}
+
 #[tokio::test]
 async fn a_guest_port_that_refuses_answers_503() {
     let h = harness_with(
@@ -711,17 +789,30 @@ async fn a_guest_port_that_refuses_answers_503() {
     );
     state(&h, vec![running(sandbox(1), run(1, 1))]);
     let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
-    let (status, code, headers) = code_of(
-        Arc::clone(&h.ingress)
-            .handle(forwarded_request(&token, 8080, "/", Method::GET))
-            .await,
-    )
-    .await;
-    assert_eq!(
-        (status, code.as_deref()),
-        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
-    );
-    assert_eq!(headers["x-agentrun-refused"], "port_closed");
+    let answer = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/", Method::GET))
+        .await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.headers()["x-agentrun-refused"], "port_closed");
+    assert_eq!(answer.headers()["retry-after"], "1");
+    let body = answer.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "owner_unavailable");
+    assert_eq!(body["reason"], "guest_port_refused");
+    // A stream of the port is refused before its upgrade, with the same answer.
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let stream = Request::builder()
+        .uri(format!("/v1/sandboxes/{}/ports/8080", sandbox(1)))
+        .header("connection", "upgrade")
+        .header("upgrade", "agentrun-vsock")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let answer = Arc::clone(&h.ingress).handle(stream).await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = answer.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["reason"], "guest_port_refused");
 
     let unreachable = harness_with(
         IngressConfig::default(),
@@ -1254,5 +1345,67 @@ async fn a_port_stream_lives_as_its_caller_asks_within_the_nodes_most() {
     for wrong in [&["59"][..], &["86401"], &["60s"], &["-1"], &["60", "60"]] {
         let refusal = idle(wrong).unwrap_err();
         assert_eq!(refusal.status(), StatusCode::BAD_REQUEST, "{wrong:?}");
+    }
+}
+
+/// A refused wake whose sandbox another resume brought back is served, one whose sandbox ended is
+/// not here, and the reason of any other stays in the log.
+#[tokio::test(start_paused = true)]
+async fn a_refused_wake_is_answered_by_what_the_route_says_now() {
+    let paused = in_state(running(sandbox(1), run(1, 1)), Lifecycle::PausedLocalReady);
+    type Change = fn(&Harness);
+    let cases: [(Change, StatusCode, Option<&str>); 3] = [
+        (
+            |h| {
+                h.ingress.table.upsert(running(sandbox(1), run(2, 2)));
+            },
+            StatusCode::OK,
+            None,
+        ),
+        (
+            |h| {
+                h.ingress.table.remove(&sandbox(1));
+            },
+            StatusCode::MISDIRECTED_REQUEST,
+            None,
+        ),
+        (
+            |_| {},
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("owner_unavailable"),
+        ),
+    ];
+    for (change, status, code) in cases {
+        let mut h = harness();
+        state(&h, vec![paused.clone()]);
+        let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+        let ingress = Arc::clone(&h.ingress);
+        let request = tokio::spawn(async move {
+            ingress
+                .handle(forwarded_request(&token, 8080, "/", Method::GET))
+                .await
+        });
+        let ask = loop {
+            match h.control.recv().await.unwrap().message {
+                Some(wire::from_net::Message::Resume(resume)) => break resume,
+                _ => continue,
+            }
+        };
+        change(&h);
+        h.ingress.wakes.resumed(wire::Resumed {
+            ask: ask.ask,
+            outcome: Some(wire::resumed::Outcome::Refused(wire::ResumeRefused {
+                reason: "no room under /srv/agentrun".into(),
+                retry_after_ms: Some(1_500),
+                explicit_resume_required: false,
+            })),
+        });
+        let answer = request.await.unwrap();
+        assert_eq!(answer.status(), status);
+        let Some(code) = code else { continue };
+        let (_, headers, body) = text_of(answer).await;
+        assert!(body.contains(code), "{body}");
+        assert!(!body.contains("/srv/agentrun"), "{body}");
+        assert_eq!(headers["retry-after"], "2");
     }
 }

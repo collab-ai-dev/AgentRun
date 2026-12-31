@@ -22,19 +22,19 @@ use http::{Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 use hyper::body::Body as HttpBody;
 use hyper_util::rt::TokioIo;
+use tokio::time::timeout_at;
 
 use crate::body::{Body, BodyError};
-use crate::guest::{GuestDial, GuestStream};
+use crate::dialing::Dialing;
+use crate::guest::{DialCause, DialFailure, GuestDial, GuestStream};
 use crate::headers::{self, ACCESS_TOKEN_HEADER, ForwardedFor};
-use crate::metrics::METRICS;
+use crate::metrics::{METRICS, RelayKind};
 use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness, relay};
 use crate::request::{Parsed, WEBSOCKET_UPGRADE};
 use crate::sdk::SdkPass;
 use crate::sdk_calls::{SdkCall, SdkOutcome};
-use crate::service::{
-    Ingress, OpenedForwarded, ended, forward_refused, scheme_text, upgrade_response,
-};
+use crate::service::{Ingress, OpenedForwarded, ended, scheme_text, upgrade_response, upgraded};
 use crate::session::SessionPermit;
 
 /// A guest's answer that the hop to the public ingress would not carry.
@@ -50,6 +50,8 @@ pub(crate) struct Exchange<'a> {
     /// The pass of a call on the SDK route.
     pub(crate) pass: Option<SdkPass>,
     pub(crate) call: &'a mut SdkCall,
+    /// The dial that goes out with the request.
+    pub(crate) dialing: Dialing,
 }
 
 /// Sends `request` to the guest over `guest`, the forwarder's stream with its dial still to be
@@ -88,10 +90,7 @@ where
     let own = session.ended().child_token();
     // The credential of the daemon this connection was made to, and of no other.
     let sdk = exchange.pass.is_some();
-    let credential = exchange
-        .pass
-        .as_ref()
-        .and_then(|pass| HeaderValue::from_str(pass.credential()).ok());
+    let credential = exchange.pass.as_ref().map(|pass| pass.credential().clone());
     let bounds = HeadBounds {
         body_idle: ingress.config.stream_idle_timeout,
         head: ingress.config.response_header_timeout,
@@ -183,17 +182,23 @@ where
     exchange.call.sent();
     let answer = sender.try_send_request(outbound);
     tokio::spawn(driver);
-    match tokio::time::timeout(ingress.config.handshake_timeout, dialed).await {
-        Ok(Ok(Dialed::Open)) => exchange.call.step(SdkOutcome::GuestFailed),
-        Ok(Ok(Dialed::Refused(refusal))) => return Err(forward_refused(refusal)),
-        Ok(Ok(Dialed::Unreached(_))) => {
-            return Err(Refusal::unavailable(
-                RefusalReason::Guest,
-                "the guest's agent cannot be reached",
-            ));
+    let dialing = exchange.dialing;
+    match timeout_at(dialing.deadline, dialed).await {
+        Ok(Ok(Dialed::Open)) => {
+            dialing.reached();
+            dialing.opened();
+            exchange.call.step(SdkOutcome::GuestFailed);
+        }
+        Ok(Ok(Dialed::Refused(refusal))) => {
+            dialing.reached();
+            return Err(dialing.refused(refusal));
+        }
+        Ok(Ok(Dialed::Unreached(why))) => {
+            return Err(dialing.unreached(&DialFailure::new(DialCause::Refused, why)));
         }
         // The guest has the request, or may still take it: nobody said that its port did not.
         Ok(Ok(Dialed::Lost(_)) | Err(_)) | Err(_) => {
+            dialing.unanswered();
             exchange.call.step(SdkOutcome::GuestFailed);
             return Err(Refusal::outcome_unknown(
                 method,
@@ -242,18 +247,16 @@ where
             stalls: http2.then(|| (Arc::clone(&ingress.stalls), sandbox)),
         };
         tokio::spawn(async move {
-            let (client, guest) = match tokio::join!(client_upgrade, guest_upgrade) {
-                (Ok(client), Ok(guest)) => (TokioIo::new(client), TokioIo::new(guest)),
-                _ => {
-                    tracing::debug!(%sandbox, target = "ingress", "an upgrade failed");
-                    return;
-                }
+            let both = tokio::join!(
+                upgraded(client_upgrade, &ends),
+                upgraded(guest_upgrade, &ends),
+            );
+            let (Some(client), Some(guest)) = both else {
+                tracing::debug!(%sandbox, target = "ingress", "an upgrade was not completed");
+                return;
             };
             let outcome = relay(client, guest, liveness, ends).await;
-            tracing::debug!(
-                %sandbox, target = "ingress", up = outcome.up, down = outcome.down,
-                end = ?outcome.end, "a stream ended"
-            );
+            outcome.told(RelayKind::Web, sandbox);
             drop(session);
         });
         return Ok(upgrade_response(http2, WEBSOCKET_UPGRADE, answer));

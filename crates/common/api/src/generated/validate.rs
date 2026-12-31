@@ -3615,6 +3615,10 @@ fn check_error_body(v: &Value, at: &At<'_>) -> R {
                 refuse(!(is_integer(x85)), at86, "not integer")?;
                 refuse(below(x85, 0), at86, "below 0")?;
             }
+            "reason" => {
+                refuse(!(x85.is_string()), at86, "not string")?;
+                refuse(chars_above(x85, 64), at86, "longer than 64 characters")?;
+            }
             _ => {}
         }
     }
@@ -3905,7 +3909,8 @@ fn check_fork_request(v: &Value, at: &At<'_>) -> R {
             }
             "hook_timeout_ms" => {
                 refuse(!(is_integer(x112)), at113, "not integer")?;
-                refuse(below(x112, 1), at113, "below 1")?;
+                refuse(below(x112, 100), at113, "below 100")?;
+                refuse(above(x112, 600000), at113, "above 600000")?;
             }
             "drop_page_cache" => {
                 refuse(!(x112.is_boolean()), at113, "not boolean")?;
@@ -6043,7 +6048,8 @@ fn check_pause_request(v: &Value, at: &At<'_>) -> R {
             }
             "hook_timeout_ms" => {
                 refuse(!(is_integer(x273)), at274, "not integer")?;
-                refuse(below(x273, 1), at274, "below 1")?;
+                refuse(below(x273, 100), at274, "below 100")?;
+                refuse(above(x273, 600000), at274, "above 600000")?;
             }
             "drop_page_cache" => {
                 refuse(!(x273.is_boolean()), at274, "not boolean")?;
@@ -7786,7 +7792,8 @@ fn check_snapshot_request(v: &Value, at: &At<'_>) -> R {
             }
             "hook_timeout_ms" => {
                 refuse(!(is_integer(x420)), at421, "not integer")?;
-                refuse(below(x420, 1), at421, "below 1")?;
+                refuse(below(x420, 100), at421, "below 100")?;
+                refuse(above(x420, 600000), at421, "above 600000")?;
             }
             "drop_page_cache" => {
                 refuse(!(x420.is_boolean()), at421, "not boolean")?;

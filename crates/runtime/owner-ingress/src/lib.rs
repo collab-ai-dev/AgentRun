@@ -19,6 +19,7 @@ mod clock;
 mod config;
 mod control;
 pub mod desktop;
+mod dialing;
 mod error;
 mod exchange;
 mod forward;
@@ -40,6 +41,7 @@ mod session;
 #[path = "support.test.rs"]
 mod support;
 mod table;
+mod unit;
 pub mod upgrade;
 mod wake;
 
@@ -58,4 +60,5 @@ pub use route::{
 pub use service::{Ingress, OpenedForwarded, Stops};
 pub use session::{LimitHit, SessionLimits, SessionPermit};
 pub use table::{ROUTE_SHARDS, RouteTable};
+pub use unit::{Unit, bind_once_closed};
 pub use wake::{WAKE_TIMEOUT, WakeOutcome, Wakes};

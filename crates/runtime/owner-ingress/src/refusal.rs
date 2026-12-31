@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use agentrun_error::{BodyCode, DataPlaneCode, ErrorBody};
+use agentrun_guest_wire::ForwardRefusal;
 use agentrun_identity::RequestId;
 use agentrun_relay::{NOT_HERE_HEADER, PORT_CLOSED, REFUSED_HEADER};
 use bytes::Bytes;
@@ -49,7 +50,8 @@ pub struct Refusal {
     retry_after_secs: Option<u32>,
     reason: RefusalReason,
     safe_method: bool,
-    port_closed: bool,
+    /// What the guest's forwarder said of the port.
+    forward: Option<ForwardRefusal>,
 }
 
 impl Refusal {
@@ -65,7 +67,7 @@ impl Refusal {
             retry_after_secs: code.fixed_retry_after_secs(),
             reason,
             safe_method: false,
-            port_closed: false,
+            forward: None,
         }
     }
 
@@ -77,7 +79,7 @@ impl Refusal {
             retry_after_secs: None,
             reason: RefusalReason::Route,
             safe_method: false,
-            port_closed: false,
+            forward: None,
         }
     }
 
@@ -95,10 +97,12 @@ impl Refusal {
         Refusal::code(DataPlaneCode::OwnerUnavailable, reason, message)
     }
 
-    /// `503 owner_unavailable` of a guest that runs with nothing listening on the port.
-    pub fn port_closed(message: impl Into<Cow<'static, str>>) -> Self {
+    /// `503 owner_unavailable` of a guest that runs and whose agent refused the forward: the port
+    /// got nothing, and the body says why.
+    pub fn forward(refusal: ForwardRefusal) -> Self {
+        let message = format!("the guest port refused the forward: {}", refusal.as_str());
         Refusal {
-            port_closed: true,
+            forward: Some(refusal),
             ..Refusal::unavailable(RefusalReason::Guest, message)
         }
     }
@@ -181,6 +185,7 @@ impl Refusal {
                     sandbox_ids: None,
                     retry_after_ms: self.retry_after_secs.map(|secs| u64::from(secs) * 1_000),
                     replicated_at_ms: None,
+                    reason: (self.forward).map(|refusal| refusal.as_str().to_owned()),
                 };
                 serde_json::to_vec(&body)
                     .map(Bytes::from)
@@ -193,7 +198,7 @@ impl Refusal {
         let headers = response.headers_mut();
         if let Answer::Code(code) = self.answer {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            let mark = if self.port_closed {
+            let mark = if self.forward == Some(ForwardRefusal::GuestPortRefused) {
                 PORT_CLOSED
             } else {
                 code.as_str()

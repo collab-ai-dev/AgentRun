@@ -209,6 +209,7 @@ impl RequestError {
             sandbox_ids: None,
             retry_after_ms: retry_after_secs.map(|s| s * 1000),
             replicated_at_ms: None,
+            reason: None,
         };
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
         let mut response = Response::new(Full::new(Bytes::from(bytes)));

@@ -44,7 +44,8 @@ pub struct ChannelServer<D> {
     ingress: Arc<Ingress<D>>,
     control_uid: Option<u32>,
     next_connection: AtomicU64,
-    current: Mutex<Option<CancellationToken>>,
+    /// The management connection that states the node now, and what ends it.
+    current: Mutex<Option<(u64, CancellationToken)>>,
     started_at: i64,
 }
 
@@ -143,23 +144,36 @@ impl<D: GuestDial> ChannelServer<D> {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
         let ended = CancellationToken::new();
-        if let Some(older) = self.current.lock().replace(ended.clone()) {
-            older.cancel();
-        }
         let (sender, outbound) = mpsc::channel(OUTBOUND_QUEUE);
-        self.ingress.link.attach(id, sender);
+        let id = {
+            let mut current = self.current.lock();
+            let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, older)) = current.replace((id, ended.clone())) {
+                older.cancel();
+            }
+            self.ingress.link.attach(id, sender);
+            // Nobody answers what was asked on the older one.
+            self.ingress.wakes.abandon_all();
+            self.restate(state);
+            id
+        };
         tracing::info!(connection = id, "a control process is connected");
         let beats = Arc::clone(self);
         let writing = tokio::spawn(beats.write_loop(outbound, writer, ended.clone()));
 
-        self.restate(state);
         let result = loop {
             let delivery = tokio::select! {
-                delivery = session.next(&mut reader) => delivery,
+                biased;
                 () = ended.cancelled() => break Ok(()),
+                delivery = session.next(&mut reader) => delivery,
             };
+            // Held while the delivery is applied: nothing of a replaced connection comes after the
+            // state that the newer one gave.
+            let current = self.current.lock();
+            if current.as_ref().is_none_or(|(held, _)| *held != id) {
+                break Ok(());
+            }
             let applied = match delivery {
                 Ok(Delivery::State(state)) => {
                     self.restate(state);
@@ -180,6 +194,7 @@ impl<D: GuestDial> ChannelServer<D> {
                 .fail(),
                 Err(error) => Err(error),
             };
+            drop(current);
             if let Err(error) = applied {
                 break Err(error);
             }
@@ -295,17 +310,8 @@ impl<D: GuestDial> ChannelServer<D> {
     }
 
     fn restate(&self, state: wire::State) {
-        let routes = state
-            .routes
-            .into_iter()
-            .filter_map(|route| match Route::from_wire(route) {
-                Ok(route) => Some(route),
-                Err(refusal) => {
-                    tracing::warn!(reason = refusal.as_str(), "a stated route is refused");
-                    None
-                }
-            })
-            .collect();
+        let routes = state.routes.into_iter().filter_map(Route::stated);
+        let routes = routes.collect();
         for (route, sessions) in self.ingress.table.restate(routes) {
             sessions
                 .sdk
@@ -314,21 +320,12 @@ impl<D: GuestDial> ChannelServer<D> {
     }
 
     fn apply_route(&self, route: wire::Route) {
-        let sandbox = SandboxId::parse(&route.sandbox_id).ok();
-        match Route::from_wire(route) {
-            Ok(route) => {
-                let sandbox = route.sandbox_id;
-                let sessions = self.ingress.table.upsert(route);
-                sessions.sdk.acknowledge(sandbox, &self.ingress.link);
-            }
-            Err(refusal) => {
-                tracing::warn!(reason = refusal.as_str(), "a route is refused");
-                // Fail closed: a sandbox whose route cannot be read is not served.
-                if let Some(sandbox) = sandbox {
-                    self.ingress.table.remove(&sandbox);
-                }
-            }
-        }
+        let Some(route) = Route::stated(route) else {
+            return;
+        };
+        let sandbox = route.sandbox_id;
+        let sessions = self.ingress.table.upsert(route);
+        sessions.sdk.acknowledge(sandbox, &self.ingress.link);
     }
 
     /// The process's status.

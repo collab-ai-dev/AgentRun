@@ -3,24 +3,35 @@
 //!
 //! A session belongs to one run. When the route names another run, or goes, the sessions of the
 //! old run end at once: each holds the run's [`CancellationToken`], which the route table
-//! cancels. A pause keeps the run, so a pause ends no session.
+//! cancels. A pause ends the run's VM and with it every stream: its sessions have [`LAST_BYTES`]
+//! to hand over what they still hold.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::time::Duration;
 
+use agentrun_guest_wire::transport::CLIENT_STREAMS;
 use agentrun_identity::Run;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::desktop::screen::ScreenTurns;
 use crate::metrics::METRICS;
 use crate::sdk::SdkGate;
 
+/// How long the sessions of a paused sandbox go on, for the bytes that they hold. No more come:
+/// one whose client keeps its side open would else have its places, and keep the resumed sandbox
+/// busy, until its silence ends it.
+pub(crate) const LAST_BYTES: Duration = Duration::from_secs(1);
+
 /// The run a sandbox's sessions are bound to, and the token that ends them.
 #[derive(Debug)]
 struct Binding {
     run: Option<Run>,
     ended: CancellationToken,
+    /// Whether the route went: nothing binds here any more, since nothing would end it.
+    gone: bool,
 }
 
 /// The sessions of one sandbox: their count, the run they are bound to, their activity and the
@@ -30,6 +41,8 @@ pub(crate) struct SandboxSessions {
     open: AtomicU32,
     /// The open ones that keep the sandbox busy.
     busy: AtomicU32,
+    /// The open ones that are streams of the guest's agent.
+    agents: AtomicU32,
     /// Ends the sessions of every sandbox; each binding's token is a child of it.
     stop: CancellationToken,
     binding: Mutex<Binding>,
@@ -54,10 +67,12 @@ impl SandboxSessions {
         SandboxSessions {
             open: AtomicU32::new(0),
             busy: AtomicU32::new(0),
+            agents: AtomicU32::new(0),
             stop: stop.clone(),
             binding: Mutex::new(Binding {
                 run,
                 ended: stop.child_token(),
+                gone: false,
             }),
             had_session: AtomicBool::new(false),
             last_closed: AtomicI64::new(0),
@@ -79,32 +94,42 @@ impl SandboxSessions {
         *binding = Binding {
             run,
             ended: self.stop.child_token(),
+            gone: false,
         };
         true
     }
 
-    /// Ends every session: the route went.
+    /// Ends the sessions of a sandbox whose VM is gone with its pause, once they had
+    /// [`LAST_BYTES`]. Called on a runtime.
+    pub(crate) fn pause(&self) {
+        if self.open.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let ended = {
+            let mut binding = self.binding.lock();
+            std::mem::replace(&mut binding.ended, self.stop.child_token())
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(LAST_BYTES).await;
+            ended.cancel();
+        });
+    }
+
+    /// Ends every session: the route went, and these are the sessions of no sandbox any more.
     pub(crate) fn end(&self) {
         {
             let mut binding = self.binding.lock();
             binding.ended.cancel();
-            binding.ended = self.stop.child_token();
+            binding.gone = true;
         }
         self.sdk.state(None);
     }
 
-    /// The token of `run`'s sessions. A binding of another run is drained first: the next
-    /// request after a run change ends the old run's sessions.
-    pub(crate) fn bind(&self, run: Option<Run>) -> CancellationToken {
-        let mut binding = self.binding.lock();
-        if binding.run != run {
-            binding.ended.cancel();
-            *binding = Binding {
-                run,
-                ended: self.stop.child_token(),
-            };
-        }
-        binding.ended.clone()
+    /// The token of `run`'s sessions; none where the route names another run by now, or went:
+    /// only the route moves a sandbox to a run, and a request that read an older one does not.
+    pub(crate) fn bind(&self, run: Option<Run>) -> Option<CancellationToken> {
+        let binding = self.binding.lock();
+        (!binding.gone && binding.run == run).then(|| binding.ended.clone())
     }
 
     /// Marks the sandbox in use at `now_secs`, by a request that opens no session.
@@ -147,6 +172,13 @@ pub(crate) struct PointerTurn {
     sessions: Arc<SandboxSessions>,
 }
 
+impl SandboxSessions {
+    /// Takes the lock that a session of the sandbox takes.
+    pub(crate) fn probe(&self) {
+        drop(self.binding.lock());
+    }
+}
+
 impl PointerTurn {
     /// The sessions of its sandbox.
     pub(crate) fn sessions(&self) -> &SandboxSessions {
@@ -166,6 +198,8 @@ pub struct SessionLimits {
     node_open: AtomicU32,
     max_node: u32,
     max_sandbox: u32,
+    /// Told when the last open session closed.
+    none_open: Notify,
 }
 
 /// What a session says of its sandbox, beside the place it takes in both bounds.
@@ -193,6 +227,27 @@ impl SessionLimits {
             node_open: AtomicU32::new(0),
             max_node,
             max_sandbox,
+            none_open: Notify::new(),
+        }
+    }
+
+    /// Waits until no session is open.
+    pub(crate) async fn all_closed(&self) {
+        loop {
+            let closed = self.none_open.notified();
+            tokio::pin!(closed);
+            // Registered before the count is read, so the close between the two is not missed.
+            closed.as_mut().enable();
+            if self.open() == 0 {
+                return;
+            }
+            closed.await;
+        }
+    }
+
+    fn release(&self) {
+        if self.node_open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.none_open.notify_waiters();
         }
     }
 
@@ -212,7 +267,7 @@ impl SessionLimits {
             return Err(LimitHit::Node);
         }
         if !take(&sandbox.open, self.max_sandbox) {
-            self.node_open.fetch_sub(1, Ordering::AcqRel);
+            self.release();
             return Err(LimitHit::Sandbox);
         }
         if counts == Counts::Activity {
@@ -226,6 +281,7 @@ impl SessionLimits {
             ended: None,
             opened_at: now_secs,
             counts,
+            agent: false,
         })
     }
 }
@@ -248,12 +304,24 @@ pub struct SessionPermit {
     ended: Option<CancellationToken>,
     opened_at: i64,
     counts: Counts,
+    /// Whether it has one of the sandbox's places for agent streams.
+    agent: bool,
 }
 
 impl SessionPermit {
-    /// Binds the session to `run`.
-    pub(crate) fn bind(&mut self, run: Option<Run>) {
-        self.ended = Some(self.sandbox.bind(run));
+    /// Takes one of the sandbox's places for agent streams: fewer than the agent has, so that the
+    /// next client is refused here, where it hears why.
+    #[must_use]
+    pub(crate) fn take_agent(&mut self) -> bool {
+        self.agent = self.agent || take(&self.sandbox.agents, CLIENT_STREAMS);
+        self.agent
+    }
+
+    /// Binds the session to `run`; whether the route still names it.
+    #[must_use]
+    pub(crate) fn bind(&mut self, run: Option<Run>) -> bool {
+        self.ended = self.sandbox.bind(run);
+        self.ended.is_some()
     }
 
     /// The token that ends the session with its run; a session not yet bound has its own,
@@ -277,9 +345,12 @@ impl Drop for SessionPermit {
             );
             self.sandbox.busy.fetch_sub(1, Ordering::AcqRel);
         }
+        if self.agent {
+            self.sandbox.agents.fetch_sub(1, Ordering::AcqRel);
+        }
         self.sandbox.open.fetch_sub(1, Ordering::AcqRel);
-        self.limits.node_open.fetch_sub(1, Ordering::AcqRel);
         METRICS.sessions_open.dec();
+        self.limits.release();
     }
 }
 

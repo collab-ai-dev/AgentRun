@@ -406,6 +406,7 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
     // A kept listener of another address is let go and the configured one bound. The port is
     // chosen by binding it and letting it go: a test beside this one may take it in between,
     // so another freed port is tried then, eight times at most.
+    let store = std::thread::spawn(move || crate::testkit::wait_for(&socket, "BARRIER=1"));
     let mut tries = 0;
     let (bound, wanted_address) = loop {
         tries += 1;
@@ -428,6 +429,10 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
         }
     };
     assert_eq!(bound.local_addr(), wanted_address);
+    // The unit's store closes the old one: kept on, it would come back at every start.
+    let told = store.join().unwrap();
+    let forgotten = "FDSTOREREMOVE=1\nFDNAME=control";
+    assert!(told.iter().any(|message| message == forgotten), "{told:?}");
 }
 
 #[test]
@@ -957,7 +962,7 @@ fn the_threads_of_the_process_are_counted_and_the_lanes_never_wait_for_one() {
     let mut configuration = NodeConfiguration::default();
     let lanes = agentrun_node::LaneBounds::of(&configuration.node, 32);
     let total = super::thread_bound(&configuration, &lanes, 32).total();
-    assert!((300..700).contains(&total), "{total}");
+    assert!((300..800).contains(&total), "{total}");
     assert_eq!(super::runtime_blocking_threads(&lanes), 512);
     configuration.node.lanes.starts = 2_000;
     let raised = agentrun_node::LaneBounds::of(&configuration.node, 32);

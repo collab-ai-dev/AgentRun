@@ -236,7 +236,7 @@ impl Bridge {
         .await;
         match &copied.end {
             CopyEnd::Failed(error) if self.shared => count_cut(error),
-            CopyEnd::Stopped(()) | CopyEnd::Silent => {
+            CopyEnd::Stopped(()) | CopyEnd::Silent(_) => {
                 METRICS.relays_cut_total.with(CutSide::Stop).inc();
             }
             _ => {}

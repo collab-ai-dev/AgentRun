@@ -13,13 +13,11 @@
 //! 8. Bytes are relayed.
 
 use std::future::Future;
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_agent_link::EarlyForward;
 use agentrun_error::DataPlaneCode;
-use agentrun_guest_wire::ForwardRefusal;
 use agentrun_identity::SandboxId;
 use agentrun_relay::{STREAM_IDLE_HEADER, STREAM_IDLE_SECS, StallBounds, StallTable};
 use agentrun_telemetry::{InboundId, REQUEST_ID_HEADER, request_id_from_header};
@@ -31,15 +29,16 @@ use bytes::Bytes;
 use http::header::{CONNECTION, HOST, UPGRADE};
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Version};
 use hyper::body::Body as HttpBody;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::body::{Body, BodyError, empty};
 use crate::config::IngressConfig;
 use crate::control::ControlLink;
 use crate::desktop::screen::Screens;
+use crate::dialing::Dialing;
 use crate::guest::{AGENT_PORT, FORWARD_PORT, Forwarded, GuestDial, forward};
-use crate::metrics::{ForwardedKey, METRICS, RefusalLabel};
+use crate::metrics::{DialKind, ForwardedKey, METRICS, RefusalLabel, RelayKind};
 use crate::refusal::{Refusal, RefusalReason};
 use crate::relay::{Ends, Liveness};
 use crate::request::{Parsed, Target};
@@ -287,15 +286,14 @@ impl<D: GuestDial> Ingress<D> {
             .limits
             .reserve(&slot.sessions, now, counts)
             .map_err(|hit| {
-                Refusal::code(
-                    DataPlaneCode::ConnectionLimit,
-                    RefusalReason::Limit,
-                    match hit {
-                        LimitHit::Node => "the node's connection bound is reached",
-                        LimitHit::Sandbox => "the sandbox's connection bound is reached",
-                    },
-                )
+                at_limit(match hit {
+                    LimitHit::Node => "the node's connection bound is reached",
+                    LimitHit::Sandbox => "the sandbox's connection bound is reached",
+                })
             })?;
+        if parsed.target == Target::Agent && !permit.take_agent() {
+            return Err(at_limit("the sandbox has as many agent streams as it may"));
+        }
 
         // 6. The guest, awake and with its SDK route open. What was read before is old from here.
         call.step(SdkOutcome::WakeFailed);
@@ -308,13 +306,15 @@ impl<D: GuestDial> Ingress<D> {
 
         // 7. Bind and dial; 8. relay.
         call.step(SdkOutcome::DialFailed);
-        permit.bind(slot.route.run);
+        if !permit.bind(slot.route.run) {
+            return Err(moved_on());
+        }
         let route = Arc::clone(&slot.route);
         let stalls = (request.version() == Version::HTTP_2)
             .then(|| (Arc::clone(&self.stalls), parsed.sandbox_id));
         match parsed.target.clone() {
             Target::Agent => {
-                let guest = self.dial_port(&route, AGENT_PORT).await?;
+                let guest = self.dial_agent(&route).await?;
                 let liveness = Liveness::Agent(self.config.agent_silence);
                 let ends = Ends {
                     run: permit.ended(),
@@ -328,7 +328,7 @@ impl<D: GuestDial> Ingress<D> {
                     liveness,
                     ends,
                     parsed.sandbox_id,
-                    "agent",
+                    RelayKind::Agent,
                 ))
             }
             Target::Port(port) => {
@@ -346,7 +346,7 @@ impl<D: GuestDial> Ingress<D> {
                     liveness,
                     ends,
                     parsed.sandbox_id,
-                    "port",
+                    RelayKind::Port,
                 ))
             }
             Target::Internal {
@@ -354,7 +354,7 @@ impl<D: GuestDial> Ingress<D> {
                 path_and_query,
             } => {
                 let closed = pass.as_ref().map(sdk::SdkPass::closed);
-                let guest = tokio::select! {
+                let (guest, dialing) = tokio::select! {
                     biased;
                     () = ended(closed.as_ref()) => return Err(sdk::route_closed()),
                     guest = self.dial_request(&route, port) => guest?,
@@ -371,6 +371,7 @@ impl<D: GuestDial> Ingress<D> {
                         forwarded: forwarded.as_ref(),
                         pass,
                         call,
+                        dialing,
                     },
                 )
                 .await
@@ -413,7 +414,15 @@ impl<D: GuestDial> Ingress<D> {
                 }
                 woken = true;
                 call.wakes();
-                self.wakes.wake(&self.link, parsed.sandbox_id, run).await?;
+                let waked = self.wakes.wake(&self.link, parsed.sandbox_id, run).await;
+                if let Err(refusal) = waked {
+                    // Another resume may have been faster, or the sandbox may have ended: its
+                    // route says so, and it changed before the answer came.
+                    let slot = self.settle(parsed, Instant::now()).await?;
+                    if admit_state(&slot.route, &parsed.target)? == Some(run) {
+                        return Err(refusal);
+                    }
+                }
                 continue;
             }
             if !is_sdk_call(parsed, &slot.route, headers)? {
@@ -471,47 +480,52 @@ impl<D: GuestDial> Ingress<D> {
         }
     }
 
-    /// A stream to vsock `port` of the guest behind `route`.
-    pub(crate) async fn dial_port(&self, route: &Route, port: u32) -> Result<D::Stream, Refusal> {
-        self.within(self.dial.dial(vsock_of(route)?, port)).await
+    fn dialing(&self, kind: DialKind, route: &Route) -> Dialing {
+        Dialing::begin(kind, route.sandbox_id, self.config.handshake_timeout)
     }
 
-    /// The stream of one request to guest `port`, whose dial goes out with the request.
+    /// A stream to the agent of the guest behind `route`.
+    pub(crate) async fn dial_agent(&self, route: &Route) -> Result<D::Stream, Refusal> {
+        let vsock = vsock_of(route)?;
+        let dialing = self.dialing(DialKind::Agent, route);
+        let stream = dialing.within(self.dial.dial(vsock, AGENT_PORT)).await?;
+        dialing.reached();
+        Ok(stream)
+    }
+
+    /// The stream of one request to guest `port`, whose dial goes out with the request: what
+    /// became of the dial is known once the stream is read.
     async fn dial_request(
         &self,
         route: &Route,
         port: u16,
-    ) -> Result<EarlyForward<D::Stream>, Refusal> {
-        self.within(self.dial.forward(vsock_of(route)?, port)).await
+    ) -> Result<(EarlyForward<D::Stream>, Dialing), Refusal> {
+        let vsock = vsock_of(route)?;
+        let dialing = self.dialing(DialKind::Forward, route);
+        let stream = dialing.within(self.dial.forward(vsock, port)).await?;
+        Ok((stream, dialing))
     }
 
-    /// What a dial answers within the handshake's bound.
-    async fn within<S>(&self, dial: impl Future<Output = io::Result<S>>) -> Result<S, Refusal> {
-        match tokio::time::timeout(self.config.handshake_timeout, dial).await {
-            Ok(Ok(stream)) => Ok(stream),
-            Ok(Err(_)) | Err(_) => Err(Refusal::unavailable(
-                RefusalReason::Guest,
-                "the guest's agent cannot be reached",
-            )),
-        }
-    }
-
-    /// The forwarder's stream to guest `port`, after its `OK`.
-    pub(crate) async fn dial_forward(
-        &self,
-        route: &Route,
-        port: u16,
-    ) -> Result<D::Stream, Refusal> {
-        let mut stream = self.dial_port(route, FORWARD_PORT).await?;
-        let answer =
-            tokio::time::timeout(self.config.handshake_timeout, forward(&mut stream, port)).await;
-        match answer {
-            Ok(Ok(Forwarded::Ok)) => Ok(stream),
-            Ok(Ok(Forwarded::Refused(refusal))) => Err(forward_refused(refusal)),
-            Ok(Err(_)) | Err(_) => Err(Refusal::unavailable(
-                RefusalReason::Guest,
-                "the guest's forwarder did not answer",
-            )),
+    /// The forwarder's stream to guest `port`, after its `OK`. The dial and the answer share one
+    /// bound.
+    async fn dial_forward(&self, route: &Route, port: u16) -> Result<D::Stream, Refusal> {
+        let vsock = vsock_of(route)?;
+        let dialing = self.dialing(DialKind::Forward, route);
+        let mut stream = dialing.within(self.dial.dial(vsock, FORWARD_PORT)).await?;
+        dialing.reached();
+        match timeout_at(dialing.deadline, forward(&mut stream, port)).await {
+            Ok(Ok(Forwarded::Ok)) => {
+                dialing.opened();
+                Ok(stream)
+            }
+            Ok(Ok(Forwarded::Refused(refusal))) => Err(dialing.refused(refusal)),
+            Ok(Err(_)) | Err(_) => {
+                dialing.unanswered();
+                Err(Refusal::unavailable(
+                    RefusalReason::Guest,
+                    "the guest's forwarder did not answer",
+                ))
+            }
         }
     }
 }
@@ -524,14 +538,14 @@ fn vsock_of(route: &Route) -> Result<&std::path::Path, Refusal> {
         .ok_or_else(|| Refusal::unavailable(RefusalReason::Guest, "no VMM serves the guest"))
 }
 
-/// The refusal of a forward that the guest's agent refused: its port got nothing.
-pub(crate) fn forward_refused(refusal: ForwardRefusal) -> Refusal {
-    let message = format!("the guest port refused the forward: {}", refusal.as_str());
-    if refusal == ForwardRefusal::GuestPortRefused {
-        Refusal::port_closed(message)
-    } else {
-        Refusal::unavailable(RefusalReason::Guest, message)
-    }
+/// The refusal of a session past a bound.
+fn at_limit(message: &'static str) -> Refusal {
+    Refusal::code(
+        DataPlaneCode::ConnectionLimit,
+        RefusalReason::Limit,
+        message,
+    )
+    .with_retry_after_secs(1)
 }
 
 /// Whether the request is a call on the SDK route of `route`: then it is one the route admits by
@@ -615,7 +629,7 @@ fn upgrade_to_relay<B, S>(
     liveness: Liveness,
     ends: Ends,
     sandbox: SandboxId,
-    target: &'static str,
+    kind: RelayKind,
 ) -> Response<Body>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -623,21 +637,47 @@ where
     let on_upgrade = hyper::upgrade::on(&mut *request);
     let http2 = request.version() == Version::HTTP_2;
     tokio::spawn(async move {
-        let client = match on_upgrade.await {
-            Ok(upgraded) => hyper_util::rt::TokioIo::new(upgraded),
-            Err(error) => {
-                tracing::debug!(%sandbox, target, %error, "the client's upgrade failed");
-                return;
-            }
+        let Some(client) = upgraded(on_upgrade, &ends).await else {
+            tracing::debug!(%sandbox, ?kind, "the client's upgrade was not completed");
+            return;
         };
         let outcome = crate::relay::relay(client, guest, liveness, ends).await;
-        tracing::debug!(
-            %sandbox, target, up = outcome.up, down = outcome.down, end = ?outcome.end,
-            "a stream ended"
-        );
+        outcome.told(kind, sandbox);
         drop(permit);
     });
     upgrade_response(http2, crate::request::VSOCK_UPGRADE, HeaderMap::new())
+}
+
+/// How long the two sides of an upgrade may take once it was answered.
+const UPGRADED: Duration = Duration::from_secs(5);
+
+/// What `upgrading` answers, unless the session ends first or it takes too long: a client that is
+/// gone completes nothing, and its session is not held for it.
+pub(crate) async fn upgraded<T>(
+    upgrading: impl Future<Output = Result<T, hyper::Error>>,
+    ends: &Ends,
+) -> Option<hyper_util::rt::TokioIo<T>>
+where
+    hyper_util::rt::TokioIo<T>: Sized,
+{
+    tokio::select! {
+        biased;
+        () = ends.run.cancelled() => None,
+        () = ends.stop.cancelled() => None,
+        upgraded = tokio::time::timeout(UPGRADED, upgrading) => {
+            upgraded.ok()?.ok().map(hyper_util::rt::TokioIo::new)
+        }
+    }
+}
+
+/// The refusal of a request whose sandbox changed its run, or went, while it was served: nothing
+/// was sent to the guest, and the same request meets the sandbox as it is now.
+pub(crate) fn moved_on() -> Refusal {
+    Refusal::unavailable(
+        RefusalReason::State,
+        "the sandbox changed while the request was on its way",
+    )
+    .with_retry_after_secs(1)
 }
 
 /// The answer that completes a client's upgrade: `101` with `Upgrade` over HTTP/1.1, `200`

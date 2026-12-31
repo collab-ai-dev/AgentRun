@@ -1,7 +1,8 @@
 //! The service manager's side of each process, written by hand: a notify message is one datagram
 //! on `$NOTIFY_SOCKET` (`READY=1`, `STATUS=…`, `WATCHDOG=1`, `STOPPING=1`, `MAINPID=…`), a
 //! descriptor handed to the unit's store is the same datagram with `FDSTORE=1`, `FDNAME=…` and the
-//! descriptor as `SCM_RIGHTS`, the watchdog's period is `$WATCHDOG_USEC` for `$WATCHDOG_PID`, and
+//! descriptor as `SCM_RIGHTS`, a message is heard once the service manager closed the descriptor
+//! that `BARRIER=1` brought it, the watchdog's period is `$WATCHDOG_USEC` for `$WATCHDOG_PID`, and
 //! the descriptors a start inherits are `$LISTEN_FDS` from 3 on, named by `$LISTEN_FDNAMES`, for
 //! `$LISTEN_PID`.
 //!
@@ -10,10 +11,10 @@
 //! environment, and every program the binary starts has [`INHERITED_VARIABLES`] removed.
 
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -34,6 +35,9 @@ pub const INHERITED_VARIABLES: &[&str] = &[
 
 /// The first descriptor the service manager passes.
 pub const LISTEN_FDS_START: RawFd = 3;
+
+/// How long a process waits at most for the service manager to take its messages.
+const HEARD_BOUND: Duration = Duration::from_secs(5);
 
 /// Where the service manager listens for notify messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +97,8 @@ pub enum Notice {
     MainPid(u32),
     /// `EXTEND_TIMEOUT_USEC=…`: the start or stop needs this much longer.
     ExtendTimeout(Duration),
+    /// `FDSTOREREMOVE=1`: the unit's store closes the descriptors of this name.
+    Forget(String),
 }
 
 impl Notice {
@@ -106,6 +112,7 @@ impl Notice {
             Notice::Status(text) => format!("STATUS={}", text.replace('\n', " ")),
             Notice::MainPid(pid) => format!("MAINPID={pid}"),
             Notice::ExtendTimeout(by) => format!("EXTEND_TIMEOUT_USEC={}", by.as_micros()),
+            Notice::Forget(name) => format!("FDSTOREREMOVE=1\nFDNAME={name}"),
         }
     }
 }
@@ -152,6 +159,27 @@ impl Notifier {
         self.datagram(store_message(name).as_bytes(), &[fd])
     }
 
+    /// Waits until the service manager has taken every message sent before, `bound` at most;
+    /// whether it did.
+    pub fn heard(&self, bound: Duration) -> io::Result<bool> {
+        let (mut ours, theirs) = UnixStream::pair()?;
+        ours.set_read_timeout(Some(bound))?;
+        self.datagram(b"BARRIER=1", &[theirs.as_fd()])?;
+        drop(theirs);
+        match ours.read(&mut [0u8; 1]) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn datagram(&self, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let address = self.address.socket_address()?;
         // A socket of the standard library is made close-on-exec.
@@ -182,19 +210,32 @@ pub struct Watchdog {
     pub timeout: Duration,
 }
 
+/// How often a process with no watchdog is asked whether it makes progress.
+const UNWATCHED_EVERY: Duration = Duration::from_secs(30);
+
 impl Watchdog {
-    /// The watchdog `$WATCHDOG_USEC` names for `$WATCHDOG_PID`; none where it is unset, zero,
-    /// malformed or another process's.
-    pub fn parse(usec: Option<&str>, pid: Option<&str>, me: u32) -> Option<Watchdog> {
+    /// The watchdog `$WATCHDOG_USEC` names for `$WATCHDOG_PID`; none where it is unset, zero or
+    /// another process's. A period that is no number is refused: the service manager would end the
+    /// process after a period that the process does not know, with no word of why.
+    pub fn parse(
+        usec: Option<&str>,
+        pid: Option<&str>,
+        me: u32,
+    ) -> Result<Option<Watchdog>, String> {
         if let Some(pid) = pid
             && pid.trim().parse::<u32>().ok() != Some(me)
         {
-            return None;
+            return Ok(None);
         }
-        let usec = usec?.trim().parse::<u64>().ok().filter(|usec| *usec > 0)?;
-        Some(Watchdog {
-            timeout: Duration::from_micros(usec),
-        })
+        let Some(usec) = usec else {
+            return Ok(None);
+        };
+        let period: u64 = usec.trim().parse().map_err(|_| {
+            format!("WATCHDOG_USEC is {usec:?}, which is no number of microseconds")
+        })?;
+        Ok((period > 0).then(|| Watchdog {
+            timeout: Duration::from_micros(period),
+        }))
     }
 
     /// How often to feed it: half its timeout, so one late feed is not a miss.
@@ -325,7 +366,13 @@ impl Manager {
             var("WATCHDOG_USEC").as_deref(),
             var("WATCHDOG_PID").as_deref(),
             me,
-        );
+        )?;
+        if watchdog.is_some() && notifier.is_none() {
+            return Err(
+                "WATCHDOG_USEC sets a watchdog and NOTIFY_SOCKET names no socket to feed it at"
+                    .to_owned(),
+            );
+        }
         let inherited = if adopt {
             adopt_listen_fds(parse_listen_fds(
                 var("LISTEN_PID").as_deref(),
@@ -402,6 +449,22 @@ impl Manager {
         }
     }
 
+    /// Closes what the unit's store keeps under `name`, and waits until the service manager has
+    /// taken that.
+    pub fn forget(&self, name: &str) {
+        self.notify(&[Notice::Forget(name.to_owned())]);
+        self.heard();
+    }
+
+    /// Waits until the service manager has taken what it was told, [`HEARD_BOUND`] at most.
+    pub fn heard(&self) {
+        match self.notifier.as_ref().map(|it| it.heard(HEARD_BOUND)) {
+            None | Some(Ok(true)) => {}
+            Some(Ok(false)) => tracing::warn!("the service manager is slow to take its messages"),
+            Some(Err(error)) => tracing::warn!(%error, "the service manager was not waited for"),
+        }
+    }
+
     /// Feeds the watchdog every half period while `alive` answers `true`, until `stop`; a
     /// failing verdict starves it, and the service manager aborts and restarts the process.
     /// Nothing where the unit has no watchdog.
@@ -410,10 +473,23 @@ impl Manager {
         alive: impl Fn() -> bool,
         stop: tokio_util::sync::CancellationToken,
     ) {
-        let (Some(notifier), Some(watchdog)) = (self.notifier.clone(), self.watchdog) else {
-            return;
-        };
-        let mut tick = tokio::time::interval(watchdog.every());
+        let fed = self.notifier.clone().zip(self.watchdog);
+        self.watch(fed, alive, stop, UNWATCHED_EVERY).await;
+    }
+
+    /// Asks `alive` at half the watchdog's period and feeds it while the answer is yes. Without a
+    /// watchdog it asks every `unwatched`, and only the log hears the answer.
+    async fn watch(
+        &self,
+        fed: Option<(Notifier, Watchdog)>,
+        alive: impl Fn() -> bool,
+        stop: tokio_util::sync::CancellationToken,
+        unwatched: Duration,
+    ) {
+        let every = fed
+            .as_ref()
+            .map_or(unwatched, |(_, watchdog)| watchdog.every());
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut starving = false;
         loop {
@@ -423,17 +499,37 @@ impl Manager {
             }
             if alive() {
                 if starving {
-                    tracing::info!("the process makes progress again: the watchdog is fed");
+                    tracing::info!("the process makes progress again");
                     starving = false;
                 }
-                if let Err(error) = notifier.send(&[Notice::Watchdog]) {
+                if let Some((notifier, _)) = &fed
+                    && let Err(error) = notifier.send(&[Notice::Watchdog])
+                {
                     tracing::warn!(%error, "the watchdog was not fed");
                 }
             } else if !starving {
-                tracing::error!("the process makes no progress: the watchdog starves");
+                tracing::error!(
+                    watched = fed.is_some(),
+                    "the process makes no progress; a watchdog, where there is one, starves"
+                );
                 starving = true;
             }
         }
+    }
+}
+
+impl agentrun_owner_ingress::Unit for Manager {
+    fn main_process(&self, pid: u32) {
+        self.notify(&[Notice::MainPid(pid), Notice::Ready]);
+        self.heard();
+    }
+
+    fn keep(&self, name: &str, fd: BorrowedFd<'_>) {
+        self.store(name, fd);
+    }
+
+    fn forget(&self, name: &str) {
+        Manager::forget(self, name);
     }
 }
 

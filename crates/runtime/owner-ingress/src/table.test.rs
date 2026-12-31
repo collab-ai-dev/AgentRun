@@ -37,13 +37,16 @@ fn a_restatement_ends_left_out_and_rerun_sandboxes_and_keeps_the_rest() {
     ]);
     let kept = found(table.lookup(&sandbox(1)))
         .sessions
-        .bind(Some(run(1, 1)));
+        .bind(Some(run(1, 1)))
+        .unwrap();
     let left = found(table.lookup(&sandbox(2)))
         .sessions
-        .bind(Some(run(1, 2)));
+        .bind(Some(run(1, 2)))
+        .unwrap();
     let rerun = found(table.lookup(&sandbox(3)))
         .sessions
-        .bind(Some(run(1, 3)));
+        .bind(Some(run(1, 3)))
+        .unwrap();
     table.restate(vec![
         running(sandbox(1), run(1, 1)),
         running(sandbox(3), run(2, 4)),
@@ -56,20 +59,50 @@ fn a_restatement_ends_left_out_and_rerun_sandboxes_and_keeps_the_rest() {
 }
 
 #[test]
-fn a_pause_keeps_the_run_and_its_sessions_and_an_unroute_ends_them() {
+fn an_unroute_ends_the_sessions_of_the_run() {
     let table = RouteTable::new();
     table.restate(vec![running(sandbox(1), run(1, 1))]);
     let ended = found(table.lookup(&sandbox(1)))
         .sessions
-        .bind(Some(run(1, 1)));
-    table.upsert(in_state(
-        running(sandbox(1), run(1, 1)),
-        Lifecycle::PausedLocalReady,
-    ));
+        .bind(Some(run(1, 1)))
+        .unwrap();
+    table.upsert(running(sandbox(1), run(1, 1)));
     assert!(!ended.is_cancelled());
     table.remove(&sandbox(1));
     assert!(ended.is_cancelled());
     assert!(table.is_empty());
+}
+
+/// The VM is gone with the pause, whichever way the route says so: what a session still holds goes
+/// to its client, and a client that keeps its side open holds nothing for long.
+#[tokio::test(start_paused = true)]
+async fn a_pause_ends_the_sessions_once_they_handed_over_what_they_hold() {
+    use crate::session::{Counts, LAST_BYTES, SessionLimits};
+    let limits = Arc::new(SessionLimits::new(8, 8));
+    let paused = || in_state(running(sandbox(1), run(1, 1)), Lifecycle::PausedLocalReady);
+    for stated_anew in [false, true] {
+        let table = RouteTable::new();
+        table.restate(vec![running(sandbox(1), run(1, 1))]);
+        let sessions = found(table.lookup(&sandbox(1))).sessions;
+        let mut session = limits.reserve(&sessions, 1, Counts::Activity).unwrap();
+        assert!(session.bind(Some(run(1, 1))));
+        if stated_anew {
+            table.restate(vec![paused()]);
+        } else {
+            table.upsert(paused());
+        }
+        let ended = session.ended();
+        let began = Instant::now();
+        assert!(!ended.is_cancelled());
+        ended.cancelled().await;
+        assert_eq!(began.elapsed(), LAST_BYTES);
+        // Its resume is another run, whose sessions the pause does not touch.
+        table.upsert(running(sandbox(1), run(2, 1)));
+        let mut next = limits.reserve(&sessions, 1, Counts::Activity).unwrap();
+        assert!(next.bind(Some(run(2, 1))));
+        tokio::time::sleep(LAST_BYTES * 2).await;
+        assert!(!next.ended().is_cancelled());
+    }
 }
 
 #[tokio::test]

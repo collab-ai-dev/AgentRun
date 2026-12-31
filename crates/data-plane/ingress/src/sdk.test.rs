@@ -89,6 +89,7 @@ async fn an_owners_refusal_is_read_by_its_code() {
             sandbox_ids: None,
             retry_after_ms: None,
             replicated_at_ms: None,
+            reason: None,
         };
         let owners = owners(PORT_CLOSED, serde_json::to_vec(&body).unwrap());
         assert!(is_refusal(owners.headers()));
