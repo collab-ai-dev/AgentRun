@@ -11,7 +11,11 @@
 //!
 //! A running handoff's `round` and `stop` steps belong to no job: each runs at once, outside any
 //! fence, and keeps no record. What they encode is named by its content, so the same step asked
-//! again answers the same chain.
+//! again answers the same chain. A cancel of the checkpoint ends it as it ends a job's step.
+//!
+//! **What a stop leaves.** A step that is stopped ends the transfers on its way and names the
+//! uploads that they left open. The step that takes its place goes on with them; a cancel aborts
+//! them, once the step has ended.
 //!
 //! **Where a step runs.** A handoff's steps run on the runtime they are asked on, at most
 //! [`HANDOFF_STEPS`] at once, and what they encode is compressed on the threads of a pool: a
@@ -25,7 +29,6 @@ use std::time::Duration;
 
 use agentrun_identity::ArtifactId;
 use agentrun_layer_codec::FramePool;
-use agentrun_origin::OpenUpload;
 use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::runtime::Handle;
@@ -36,7 +39,7 @@ use crate::error::{FencedSnafu, PublicationError, Result, StoppedSnafu, TaskSnaf
 use crate::journal::StepJournal;
 use crate::metrics::METRICS;
 use crate::record::{PublicationOutcome, PublicationStep, StepClass, StepKind, StepRecord};
-use crate::send::{SendContext, SendFailed, hold_for_peers, send};
+use crate::send::{SendContext, SendFailed, give_up, hold_for_peers, send};
 use crate::stop::Stop;
 use crate::store::PublicationStore;
 use crate::target::{CopyRegistry, PublicationOrigin};
@@ -80,6 +83,8 @@ struct Inner<O, R> {
     registry: R,
     producer: String,
     running: Mutex<HashMap<ArtifactId, Running>>,
+    /// The rounds and stops of running handoffs that are encoded now.
+    generations: Mutex<Vec<(u64, ArtifactId, Stop)>>,
     next_id: Mutex<u64>,
 }
 
@@ -108,7 +113,12 @@ impl<O, R> std::fmt::Debug for Publisher<O, R> {
 enum Next {
     Attach(watch::Receiver<Option<StepRecord>>),
     Supersede(watch::Receiver<Option<StepRecord>>),
-    Run(u64, Stop, watch::Sender<Option<StepRecord>>),
+    Run(
+        u64,
+        Stop,
+        watch::Sender<Option<StepRecord>>,
+        BTreeMap<String, String>,
+    ),
     Replay(StepRecord),
 }
 
@@ -139,6 +149,7 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                 registry,
                 producer: producer.to_owned(),
                 running: Mutex::new(HashMap::new()),
+                generations: Mutex::new(Vec::new()),
                 next_id: Mutex::new(0),
             }),
         }
@@ -155,7 +166,7 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
     }
 
     /// Carries out `step` under `fence` and answers its recorded outcome.
-    pub async fn publish(&self, fence: u64, step: PublicationStep) -> Result<StepRecord> {
+    pub async fn publish(&self, fence: u64, mut step: PublicationStep) -> Result<StepRecord> {
         let artifact = step.artifact_id();
         let kind = step.kind();
         if matches!(kind, StepKind::Round | StepKind::Stop) {
@@ -172,8 +183,13 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                     METRICS.outcomes_replayed_total.inc();
                     return Ok(record);
                 }
-                Next::Run(id, stop, done) => {
+                Next::Run(id, stop, done, left) => {
                     let receiver = done.subscribe();
+                    if let PublicationStep::Send(order) = &mut step {
+                        for (key, upload) in left {
+                            order.uploads.entry(key).or_insert(upload);
+                        }
+                    }
                     let this = self.clone();
                     let background = (self.inner.background.as_ref())
                         .filter(|_| step.class() == StepClass::Background);
@@ -226,13 +242,15 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
     /// keeps its outcome.
     async fn generation(&self, fence: u64, step: PublicationStep) -> Result<StepRecord> {
         let kind = step.kind();
+        let stop = Stop::new();
+        let _running = GenerationRuns::new(&self.inner, step.artifact_id(), stop.clone());
         let _round = match kind {
             StepKind::Round => self.inner.rounds.acquire().await.ok(),
             _ => None,
         };
         let encoded = self.blocking(StepClass::Handoff, move |inner, store| {
             let producer = &inner.producer;
-            let stop = Stop::new();
+            stop.check()?;
             match step {
                 PublicationStep::Round(order) => {
                     crate::rounds::encode_round(store, &order, producer, &stop).map(|round| {
@@ -284,6 +302,8 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
             current.stop.stop();
             return Ok(Next::Supersede(current.done.clone()));
         }
+        // What a send before this one left open, whoever was told of it.
+        let mut left = BTreeMap::new();
         if let Some(record) = self.inner.journal.read(&artifact)? {
             if record.fence > fence {
                 return FencedSnafu {
@@ -295,12 +315,11 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
             if record.fence == fence && record.kind == kind {
                 return Ok(Next::Replay(record));
             }
+            if let PublicationOutcome::Failed { open, .. } = record.outcome {
+                left = open;
+            }
         }
-        let id = {
-            let mut next = self.inner.next_id.lock();
-            *next += 1;
-            *next
-        };
+        let id = self.inner.next_id();
         let stop = Stop::new();
         let (sender, receiver) = watch::channel(None);
         running.insert(
@@ -313,7 +332,7 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                 done: receiver,
             },
         );
-        Ok(Next::Run(id, stop, sender))
+        Ok(Next::Run(id, stop, sender, left))
     }
 
     /// Runs the step and records its outcome; answers what it recorded.
@@ -388,7 +407,9 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
     }
 
     /// Stops whatever step of `artifact`'s job runs under `fence` or below, waiting for it up to
-    /// [`CANCEL_WAIT`]. The job ends with it: no send follows that its plan is kept for.
+    /// [`CANCEL_WAIT`], and aborts the uploads that it left open. The job ends with it: no send
+    /// follows that its plan is kept for. A round or a stop of its handoff is told to stop and not
+    /// waited for.
     pub async fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<()> {
         self.cancel_within(artifact, fence, CANCEL_WAIT).await?;
         self.inner.journal.forget_plan(&artifact)
@@ -401,6 +422,11 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
         fence: u64,
         wait_for: Duration,
     ) -> Result<()> {
+        for (_, of, stop) in self.inner.generations.lock().iter() {
+            if *of == artifact {
+                stop.stop();
+            }
+        }
         let done = {
             let running = self.inner.running.lock();
             match running.get(&artifact) {
@@ -418,10 +444,19 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                 }
             }
         };
-        match tokio::time::timeout(wait_for, wait(done)).await {
-            Ok(_) => Ok(()),
-            Err(_) => StoppedSnafu.fail(),
+        // An upload is aborted only once nothing sends parts to it: the origin would keep a part
+        // that came after its abort.
+        let Ok(ended) = tokio::time::timeout(wait_for, wait(done)).await else {
+            return StoppedSnafu.fail();
+        };
+        if let Ok(StepRecord {
+            outcome: PublicationOutcome::Failed { open, .. },
+            ..
+        }) = ended
+        {
+            self.abort_uploads(&open).await;
         }
+        Ok(())
     }
 
     /// Forgets the outcome of `artifact`'s last step: the control process recorded it.
@@ -441,18 +476,38 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
         &self,
         uploads: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
-        let mut left = BTreeMap::new();
-        for (key, upload) in uploads {
-            let aborted = match upload.parse::<OpenUpload>() {
-                Ok(open) => self.inner.origin.abort_upload(key, &open.id).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = aborted {
-                tracing::warn!(%key, %error, "an open upload could not be aborted");
-                left.insert(key.clone(), upload.clone());
-            }
-        }
-        left
+        give_up(self.inner.origin.as_ref(), uploads).await
+    }
+}
+
+impl<O, R> Inner<O, R> {
+    fn next_id(&self) -> u64 {
+        let mut next = self.next_id.lock();
+        *next += 1;
+        *next
+    }
+}
+
+/// A handoff's generation that is encoded, for as long as its step is asked.
+struct GenerationRuns<'a, O, R> {
+    inner: &'a Inner<O, R>,
+    id: u64,
+}
+
+impl<'a, O, R> GenerationRuns<'a, O, R> {
+    fn new(inner: &'a Inner<O, R>, artifact: ArtifactId, stop: Stop) -> Self {
+        let id = inner.next_id();
+        inner.generations.lock().push((id, artifact, stop));
+        GenerationRuns { inner, id }
+    }
+}
+
+impl<O, R> Drop for GenerationRuns<'_, O, R> {
+    fn drop(&mut self) {
+        self.inner
+            .generations
+            .lock()
+            .retain(|(id, ..)| *id != self.id);
     }
 }
 

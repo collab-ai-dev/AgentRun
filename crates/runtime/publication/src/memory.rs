@@ -18,9 +18,9 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use agentrun_artifact_format::{
-    CHAIN_MAJOR, ChainObject, FRAME_BYTES, FrameCodec, Frozen, Generation, GenerationBitmap,
-    GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE, PageRun, Region,
-    VmmIdentity,
+    CHAIN_MAJOR, ChainObject, Compression, FRAME_BYTES, FrameCodec, Frozen, Generation,
+    GenerationBitmap, GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE,
+    PageRun, Region, VmmIdentity, is_zero,
 };
 use agentrun_block_sys::{DataExtents, FileMapping};
 use agentrun_chains::{ChainReader, DiskChain};
@@ -34,7 +34,7 @@ use crate::error::{
     Result, TooLargeSnafu, VerifySnafu, refused,
 };
 use crate::fold::{FOLDED, Tail};
-use crate::record::{AnyCompressor, Compression, GrantedCopy};
+use crate::record::{AnyCompressor, GrantedCopy, compressor_of};
 use crate::stop::Stop;
 use crate::store::{FileSource, Hashed, PublicationStore, StoredObject};
 
@@ -382,10 +382,6 @@ pub fn encode_seed(
     outcome
 }
 
-/// What the chains of a running handoff's rounds name of the VMM until the stop's capture names
-/// its own.
-pub const ROUNDS_VMM: &str = "rounds";
-
 /// One more generation of a running handoff's chain: a round's pages, or the stop's.
 #[derive(Clone, Debug)]
 pub struct GenerationOver<'a> {
@@ -399,10 +395,9 @@ pub struct GenerationOver<'a> {
     /// The guest's regions; none keeps the parent's, or makes a first round's one region of
     /// the file's length.
     pub regions: Option<&'a [Region]>,
-    /// The VMM; none keeps the parent's, or names [`ROUNDS_VMM`].
-    pub vmm: Option<VmmIdentity>,
-    /// The VMM state file; none keeps the parent's, or names an empty state.
-    pub state: Option<&'a Path>,
+    /// The VMM and its state file; none for a round, whose chain names no VMM
+    /// ([`VmmIdentity::rounds`]) and an empty state, whatever its parent names.
+    pub vmm: Option<(VmmIdentity, &'a Path)>,
     /// How the data is stored.
     pub compression: Compression,
     /// The artifact the chain realizes.
@@ -530,27 +525,19 @@ pub fn encode_over(
     };
     let _ = std::fs::remove_file(&staged);
     let generation = generation?;
-    let state = match (input.state, &parent) {
-        (Some(path), _) => link_state(store, path)?,
-        (None, Some(parent)) => parent.state.clone(),
-        (None, None) => put_content(store, &[], DATA_MEDIA_TYPE)?.chain_object(),
-    };
-    let rounds = || VmmIdentity {
-        backend: ROUNDS_VMM.to_owned(),
-        snapshot_format: ROUNDS_VMM.to_owned(),
-        cpu_template: ROUNDS_VMM.to_owned(),
-    };
-    let vmm = match (&input.vmm, &parent) {
-        (Some(vmm), _) => vmm.clone(),
-        (None, Some(parent)) => parent.vmm.clone(),
-        (None, None) => rounds(),
+    let (vmm, state) = match &input.vmm {
+        Some((vmm, state)) => (vmm.clone(), link_state(store, state)?),
+        None => {
+            let none = put_content(store, &[], DATA_MEDIA_TYPE)?;
+            (VmmIdentity::rounds(), none.chain_object())
+        }
     };
     let mut generations = parent
         .as_ref()
         .map(|parent| parent.generations.clone())
         .unwrap_or_default();
     generations.truncate(kept);
-    generations.push(generation);
+    push_generation(&mut generations, generation);
     // A round carries the recorded order of the chain it extends: its restore reads first what
     // the parent's did.
     let prefetch = parent
@@ -708,7 +695,7 @@ pub fn encode_layers_over(
     let generation = generation?;
     let mut generations = parent.generations.clone();
     generations.truncate(kept);
-    generations.push(generation);
+    push_generation(&mut generations, generation);
     let document = MemoryChainDocument {
         minimum_reader_major: CHAIN_MAJOR,
         subject: input.subject,
@@ -727,6 +714,14 @@ pub fn encode_layers_over(
         what: "a memory chain document",
     })?;
     finish(store, document)
+}
+
+/// Puts `generation` over `generations`. One that owns no page changes none beneath it: it would
+/// cost each restore two bitmaps and a step of every lookup, so the chain goes without it.
+fn push_generation(generations: &mut Vec<Generation>, generation: Generation) {
+    if generation.owned_pages > 0 || generations.is_empty() {
+        generations.push(generation);
+    }
 }
 
 /// The runs of `layers`, each without the pages of data at its two ends that the image `beneath`
@@ -932,7 +927,7 @@ fn encode_generation(
         Compression::Lz4 | Compression::None => FrameCodec::Lz4,
     };
     let file = BufWriter::with_capacity(1 << 20, Hashed::new(file));
-    let mut sink = match input.compression.compressor()? {
+    let mut sink = match compressor_of(input.compression)? {
         None => DataSink::Raw(file),
         Some(compressor) => {
             DataSink::Frames(store.zfile(file, FRAME_BYTES as u32, compressor).context(
@@ -966,7 +961,7 @@ fn encode_generation(
                 let at = page + i as u64;
                 set(&mut owned_words, at);
                 owned_pages += 1;
-                if bytes.iter().all(|&b| b == 0) {
+                if is_zero(bytes) {
                     set(&mut zero_words, at);
                 } else {
                     sink.push(bytes, staged)?;

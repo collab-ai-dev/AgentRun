@@ -278,3 +278,42 @@ fn a_kept_root_replaces_the_one_kept_before_and_goes_with_the_release() {
     assert_eq!(store.kept_root(&artifact), None);
     assert_eq!(fs::read_dir(store.roots()).unwrap().count(), 0);
 }
+
+#[test]
+fn what_a_writer_left_half_made_is_told_once_it_is_old() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let day = Duration::from_secs(24 * 3600);
+    let aged = |path: PathBuf, age: Duration| {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "staging")
+        {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, b"half").unwrap();
+        }
+        let file = File::open(&path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        path
+    };
+    let staging = store.objects().join(".staging");
+    let old = 25 * day / 24;
+    let mut left = vec![
+        aged(staging.join("memory.1.partial"), old),
+        aged(staging.join("sha256:00.1.torn"), old),
+        aged(store.root().join(".a.b.staging"), old),
+        aged(store.root().join("a.encoded.1.partial"), old),
+        aged(store.roots().join("sha256:00.1.partial"), old),
+    ];
+    // What a writer may still be at, and what is whole.
+    aged(staging.join("memory.2.partial"), day / 24);
+    aged(store.root().join(".a.c.staging"), day / 24);
+    aged(store.root().join("a.encoded.json"), old);
+    aged(store.roots().join("sha256:01"), old);
+    aged(store.objects().join("sha256:02"), old);
+    let mut told = store.left_half_made(day).unwrap();
+    left.sort();
+    told.sort();
+    assert_eq!(told, left);
+}

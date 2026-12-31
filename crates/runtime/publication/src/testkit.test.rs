@@ -87,6 +87,41 @@ pub fn sealed_delta(
     path
 }
 
+/// A filesystem of two groups of 1,024 blocks of 4 KiB with 256 inodes of 256 bytes each: its
+/// descriptors in block 1, its bitmaps in blocks 2 to 5, its inode tables from blocks 6 and 22.
+/// The second group's inodes were never made.
+pub fn ext4_filesystem() -> Vec<u8> {
+    const BLOCK: usize = 4096;
+    let put = |image: &mut [u8], at: usize, bytes: &[u8]| {
+        image[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    let mut image = vec![0u8; 2048 * BLOCK];
+    let sb = 1024;
+    put(&mut image, sb + 0x04, &2048u32.to_le_bytes());
+    put(&mut image, sb + 0x18, &2u32.to_le_bytes());
+    put(&mut image, sb + 0x20, &1024u32.to_le_bytes());
+    put(&mut image, sb + 0x28, &256u32.to_le_bytes());
+    put(&mut image, sb + 0x38, &0xEF53u16.to_le_bytes());
+    put(&mut image, sb + 0x4C, &1u32.to_le_bytes());
+    put(&mut image, sb + 0x58, &256u16.to_le_bytes());
+    put(&mut image, sb + 0x60, &0x80u32.to_le_bytes());
+    put(&mut image, sb + 0x64, &0x400u32.to_le_bytes());
+    put(&mut image, sb + 0xFE, &64u16.to_le_bytes());
+    for (group, (blocks, inodes, table, flags, unused)) in
+        [(2u32, 4u32, 6u32, 0u16, 224u16), (3, 5, 22, 1, 256)]
+            .into_iter()
+            .enumerate()
+    {
+        let at = BLOCK + group * 64;
+        put(&mut image, at, &blocks.to_le_bytes());
+        put(&mut image, at + 0x4, &inodes.to_le_bytes());
+        put(&mut image, at + 0x8, &table.to_le_bytes());
+        put(&mut image, at + 0x12, &flags.to_le_bytes());
+        put(&mut image, at + 0x1C, &unused.to_le_bytes());
+    }
+    image
+}
+
 /// Writes an ext4-looking image of `size` bytes: a superblock of 4 KiB blocks, and each
 /// `(block, byte)` filled.
 pub fn ext4_image(path: &Path, size: u64, blocks: &[(u64, u8)]) {

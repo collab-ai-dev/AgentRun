@@ -1,12 +1,13 @@
 use std::fs;
 use std::path::Path;
 
+use agentrun_artifact_format::Compression;
 use agentrun_origin::{DirectoryOrigin, Origin};
 
 use super::*;
 use crate::FailureClass;
-use crate::record::{Compression, SendOrder};
-use crate::target::OriginTarget;
+use crate::record::SendOrder;
+use crate::target::{NoOrigin, OriginTarget};
 use crate::testkit::{Checkpoint, Registry};
 
 fn publisher(root: &Path) -> Publisher<OriginTarget, Registry> {
@@ -240,6 +241,49 @@ async fn failures_are_recorded_with_their_class() {
     assert_eq!(
         publisher.journal().read(&reclaimed.artifact).unwrap(),
         Some(record)
+    );
+}
+
+#[tokio::test]
+async fn a_node_with_no_origin_encodes_what_it_hands_over_and_refuses_a_send() {
+    let root = tempfile::tempdir().unwrap();
+    let publisher = Publisher::new(
+        PublicationStore::open(&root.path().join("published")).unwrap(),
+        StepJournal::open(&root.path().join("state")).unwrap(),
+        Arc::new(NoOrigin),
+        Registry::default(),
+        "agentrun-test 1",
+        StepLanes::default(),
+    );
+    let checkpoint = Checkpoint::new(root.path());
+    let mut encode = checkpoint.encode_order(Compression::Lz4);
+    // What a peer is to serve is named by its content.
+    if let Some(crate::DiskPlan::Local(local)) = &mut encode.disk {
+        local.content_names = true;
+    }
+    let encoded = publisher
+        .publish(1, PublicationStep::Encode(Box::new(encode)))
+        .await
+        .unwrap();
+    let send = send_step(&checkpoint, &encoded);
+    let refused = publisher.publish(2, send.clone()).await.unwrap();
+    let PublicationOutcome::Failed { class, reason, .. } = &refused.outcome else {
+        panic!("{refused:?}");
+    };
+    // It waits for a configuration that names an origin.
+    assert_eq!(*class, FailureClass::Blocked);
+    assert!(reason.contains("no durable origin"), "{reason}");
+    let PublicationStep::Send(mut order) = send else {
+        panic!("{send:?}");
+    };
+    order.peers_only = true;
+    let held = publisher
+        .publish(3, PublicationStep::Send(order))
+        .await
+        .unwrap();
+    assert!(
+        matches!(held.outcome, PublicationOutcome::Held { .. }),
+        "{held:?}"
     );
 }
 

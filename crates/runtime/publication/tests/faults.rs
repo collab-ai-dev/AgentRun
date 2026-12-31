@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{ObjectName, PublicationRoot};
 use agentrun_error::BoxError;
@@ -27,7 +27,7 @@ use agentrun_publication::runner::{Publisher, StepLanes};
 use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::{OriginTarget, PublicationOrigin};
 use agentrun_publication::{
-    Compression, FailureClass, PublicationOutcome, PublicationStep, SendOrder, StepRecord,
+    Compression, FailureClass, PublicationOutcome, PublicationStep, SendOrder, StepRecord, Stop,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -43,7 +43,7 @@ struct Script {
     unavailable: BTreeSet<usize>,
     /// Answer a stopped multipart upload with this ID.
     stop_upload: BTreeMap<usize, OpenUpload>,
-    /// From this call on, never answer.
+    /// From this call on, answer nothing but the step's stop, which leaves an upload open.
     hang_from: Option<usize>,
     /// Store the root, then lose the reply.
     lose_root_reply: bool,
@@ -55,6 +55,10 @@ struct FaultyOrigin {
     calls: AtomicUsize,
     per_key: Mutex<BTreeMap<String, usize>>,
     resumes: Mutex<Vec<(String, Option<OpenUpload>)>>,
+    /// Whether each store of a copy or of a root, in their order, was of one minted for it.
+    minted: Mutex<Vec<bool>>,
+    /// The uploads aborted: each key and its ID.
+    aborts: Mutex<BTreeSet<(String, String)>>,
     hung: Notify,
     entered: Notify,
     gate: Option<Semaphore>,
@@ -68,6 +72,8 @@ impl FaultyOrigin {
             calls: AtomicUsize::new(0),
             per_key: Mutex::new(BTreeMap::new()),
             resumes: Mutex::new(Vec::new()),
+            minted: Mutex::new(Vec::new()),
+            aborts: Mutex::new(BTreeSet::new()),
             hung: Notify::new(),
             entered: Notify::new(),
             gate: gated.then(|| Semaphore::new(0)),
@@ -80,6 +86,7 @@ fn unavailable() -> OriginError {
         what: "put",
         status: 503,
         code: Some("SlowDown".to_owned()),
+        request: None,
         location: snafu::location!(),
     }
 }
@@ -103,11 +110,14 @@ impl PublicationOrigin for FaultyOrigin {
         size: u64,
         resume: Option<OpenUpload>,
         body: Arc<File>,
+        stop: Stop,
+        minted: bool,
     ) -> agentrun_origin::Result<UploadReport> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let key = copy.key();
         *self.per_key.lock().entry(key.clone()).or_default() += 1;
-        self.resumes.lock().push((key, resume.clone()));
+        self.resumes.lock().push((key.clone(), resume.clone()));
+        self.minted.lock().push(minted);
         self.entered.notify_one();
         if let Some(gate) = &self.gate {
             gate.acquire().await.unwrap().forget();
@@ -131,9 +141,18 @@ impl PublicationOrigin for FaultyOrigin {
         };
         if hang {
             self.hung.notify_one();
-            std::future::pending::<()>().await;
+            stop.stopped().await;
+            return Err(OriginError::UploadStopped {
+                upload: OpenUpload::new(16 << 20, format!("left-by-{key}")),
+                source: BoxError::new(OriginError::GivenUp {
+                    location: snafu::location!(),
+                }),
+                location: snafu::location!(),
+            });
         }
-        let report = self.inner.store_copy(copy, size, resume, body).await?;
+        let report = (self.inner)
+            .store_copy(copy, size, resume, body, stop, minted)
+            .await?;
         if lose {
             return Err(lost());
         }
@@ -144,8 +163,10 @@ impl PublicationOrigin for FaultyOrigin {
         &self,
         root: RootCopy,
         bytes: Bytes,
+        minted: bool,
     ) -> agentrun_origin::Result<UploadOutcome> {
-        let outcome = self.inner.store_root(root, bytes).await?;
+        self.minted.lock().push(minted);
+        let outcome = self.inner.store_root(root, bytes, minted).await?;
         if std::mem::take(&mut self.script.lock().lose_root_reply) {
             return Err(lost());
         }
@@ -153,6 +174,9 @@ impl PublicationOrigin for FaultyOrigin {
     }
 
     async fn abort_upload(&self, key: &str, upload: &str) -> agentrun_origin::Result<()> {
+        self.aborts
+            .lock()
+            .insert((key.to_owned(), upload.to_owned()));
         self.inner.abort_upload(key, upload).await
     }
 }
@@ -286,6 +310,9 @@ async fn a_lost_reply_is_found_present_and_never_copied_twice() {
         .unwrap();
     let (class, _) = failure(&first);
     assert_eq!(class, FailureClass::Retryable);
+    // The copies were named by this very attempt: the origin is not asked for any of them.
+    assert!(origin.minted.lock().iter().all(|minted| *minted));
+    origin.minted.lock().clear();
     // The job waits its jittered 15 s; the retry is a request above the fence.
     let wait = RetryPolicy::default().after(class, 0.5).unwrap();
     assert_eq!(wait, Duration::from_secs(15));
@@ -293,6 +320,7 @@ async fn a_lost_reply_is_found_present_and_never_copied_twice() {
         .publish(3, send_of(&checkpoint, &encoded, BTreeMap::new()))
         .await
         .unwrap();
+    assert!(!origin.minted.lock().iter().any(|minted| *minted));
     assert_complete(&node.origin_dir(), &sent);
     let PublicationOutcome::Sent { present_bytes, .. } = &sent.outcome else {
         panic!();
@@ -414,6 +442,76 @@ async fn a_stopped_upload_is_resumed_by_the_id_the_outcome_kept() {
     let resumes = origin.resumes.lock().clone();
     let upload = Some(upload.parse().unwrap());
     assert!(resumes.contains(&(key, upload)), "{resumes:?}");
+}
+
+#[tokio::test]
+async fn a_cancel_ends_the_transfers_on_their_way_and_aborts_what_they_left_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node {
+        root: dir.path().to_path_buf(),
+    };
+    let checkpoint = Checkpoint::new(&node.root.join("node"));
+    let origin = node.origin(Script {
+        hang_from: Some(2),
+        ..Script::default()
+    });
+    let publisher = node.publisher(Arc::clone(&origin));
+    let encoded = publisher.publish(1, encode(&checkpoint)).await.unwrap();
+    let step = send_of(&checkpoint, &encoded, BTreeMap::new());
+    let sending = {
+        let publisher = publisher.clone();
+        tokio::spawn(async move { publisher.publish(2, step).await })
+    };
+    origin.hung.notified().await;
+    // The step answers nothing by itself: the transfers end with the cancel.
+    let asked = Instant::now();
+    publisher.cancel(checkpoint.artifact, 2).await.unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(10));
+    let ended = sending.await.unwrap().unwrap();
+    let PublicationOutcome::Failed { class, open, .. } = &ended.outcome else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(*class, FailureClass::Retryable);
+    assert!(!open.is_empty());
+    let left: BTreeSet<(String, String)> = (open.iter())
+        .map(|(key, upload)| (key.clone(), upload.parse::<OpenUpload>().unwrap().id))
+        .collect();
+    assert_eq!(*origin.aborts.lock(), left);
+}
+
+#[tokio::test]
+async fn a_send_goes_on_with_what_the_one_it_took_the_place_of_left_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node {
+        root: dir.path().to_path_buf(),
+    };
+    let checkpoint = Checkpoint::new(&node.root.join("node"));
+    let origin = node.origin(Script {
+        hang_from: Some(1),
+        ..Script::default()
+    });
+    let publisher = node.publisher(Arc::clone(&origin));
+    let encoded = publisher.publish(1, encode(&checkpoint)).await.unwrap();
+    let step = send_of(&checkpoint, &encoded, BTreeMap::new());
+    let first = {
+        let (publisher, step) = (publisher.clone(), step.clone());
+        tokio::spawn(async move { publisher.publish(2, step).await })
+    };
+    origin.hung.notified().await;
+    // The job's row knows of no upload: it never heard how the first send ended.
+    origin.script.lock().hang_from = None;
+    let sent = publisher.publish(3, step).await.unwrap();
+    assert_complete(&node.origin_dir(), &sent);
+    let ended = first.await.unwrap().unwrap();
+    let PublicationOutcome::Failed { open, .. } = &ended.outcome else {
+        panic!("{ended:?}");
+    };
+    assert!(!open.is_empty());
+    let resumes = origin.resumes.lock().clone();
+    for (key, upload) in open {
+        let upload = Some(upload.parse().unwrap());
+        assert!(resumes.contains(&(key.clone(), upload)), "{resumes:?}");
+    }
 }
 
 #[test]

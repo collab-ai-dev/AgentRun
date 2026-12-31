@@ -21,7 +21,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_artifact_format::{ChainObject, ObjectName, SizedObject, root_name};
 use agentrun_block_sys::ExtentCopy;
@@ -33,8 +33,7 @@ use sha2::{Digest as _, Sha256};
 use snafu::ResultExt;
 
 use crate::error::{
-    CopySnafu, EncodeSnafu, GoneSnafu, IoSnafu, ReadSnafu, RecordSnafu, Result, SourceError,
-    TornSnafu, changed,
+    CopySnafu, EncodeSnafu, GoneSnafu, IoSnafu, ReadSnafu, Result, SourceError, TornSnafu, changed,
 };
 use crate::metrics::METRICS;
 use crate::record::{AnyCompressor, LayoutEntry};
@@ -601,7 +600,7 @@ impl PublicationStore {
     }
 
     /// Whether the store already holds `target` at `size`; a name at another size is moved
-    /// aside to `.staging/<name>.<uuidv7>.torn`, with a warning.
+    /// aside, with a warning.
     fn clear_torn(&self, target: &Path, size: u64) -> Result<bool> {
         let meta = match fs::symlink_metadata(target) {
             Ok(meta) => meta,
@@ -616,6 +615,33 @@ impl PublicationStore {
         if meta.is_file() && meta.len() == size {
             return Ok(true);
         }
+        tracing::warn!(
+            path = %target.display(),
+            found = meta.len(),
+            expected = size,
+            "an object of another size stands under its name"
+        );
+        self.move_aside(target)?;
+        Ok(false)
+    }
+
+    /// Whether the object that the store holds as `name` has the bytes that a name by content
+    /// says; a name its writer gave says nothing of them. One with others is moved aside.
+    pub(crate) fn has_its_content(&self, name: &ObjectName) -> Result<bool> {
+        let Some(digest) = name.content() else {
+            return Ok(true);
+        };
+        let path = self.object_path(name);
+        if crate::disk::hash_file(&path)? == digest {
+            return Ok(true);
+        }
+        self.move_aside(&path)?;
+        Ok(false)
+    }
+
+    /// Moves the object at `target`, which is not the one its name says, to
+    /// `.staging/<name>.<uuidv7>.torn`: the next encode makes the object again.
+    pub(crate) fn move_aside(&self, target: &Path) -> Result<()> {
         let file_name = target
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -623,18 +649,50 @@ impl PublicationStore {
         let aside = self
             .staging()
             .join(format!("{file_name}.{}.torn", Uuid::now_v7()));
-        tracing::warn!(
-            path = %target.display(),
-            found = meta.len(),
-            expected = size,
-            "an object of another size stands under its name; moved aside"
-        );
+        tracing::warn!(path = %target.display(), aside = %aside.display(), "a torn object was moved aside");
         fs::rename(target, &aside).context(IoSnafu {
             op: "move aside the torn object",
             path: target,
         })?;
         METRICS.torn_objects_total.inc();
-        Ok(false)
+        Ok(())
+    }
+
+    /// What a writer of the store left half made and nobody wrote to for `kept`: objects on their
+    /// way, torn ones moved aside, staged records and roots, and the closures that were being laid
+    /// out. Whoever removes them holds the store ([`Self::reclaiming`]).
+    pub fn left_half_made(&self, kept: Duration) -> Result<Vec<PathBuf>> {
+        let now = SystemTime::now();
+        let mut left = Vec::new();
+        let mut look = |dir: &Path, takes: fn(&str) -> bool| -> Result<()> {
+            let listed = IoSnafu {
+                op: "list",
+                path: dir,
+            };
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error).context(listed),
+            };
+            for entry in entries {
+                let entry = entry.context(listed)?;
+                // One that went meanwhile is not left.
+                let Ok(written) = entry.metadata().and_then(|meta| meta.modified()) else {
+                    continue;
+                };
+                let is_old = now.duration_since(written).is_ok_and(|age| age >= kept);
+                if is_old && entry.file_name().to_str().is_some_and(takes) {
+                    left.push(entry.path());
+                }
+            }
+            Ok(())
+        };
+        look(&self.staging(), |_| true)?;
+        look(&self.roots(), |name| name.ends_with(".partial"))?;
+        look(&self.root, |name| {
+            name.ends_with(".partial") || name.starts_with('.') && name.ends_with(".staging")
+        })?;
+        Ok(left)
     }
 
     fn staged_path(&self, what: &str) -> PathBuf {
@@ -642,7 +700,11 @@ impl PublicationStore {
             .join(format!("{what}.{}.partial", Uuid::now_v7()))
     }
 
-    /// Reads the JSON record at `path`; `None` where there is none.
+    /// Reads the JSON record at `path`; `None` where there is none, or one that does not read.
+    ///
+    /// A record is renamed into place and not synced, so a power loss may leave it empty or cut
+    /// short under its name. Every record says what can be found out or done again, so such a one
+    /// is no record: the step runs again and writes it anew.
     pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -651,9 +713,13 @@ impl PublicationStore {
                 return Err(error).context(IoSnafu { op: "read", path });
             }
         };
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .context(RecordSnafu { path })
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => Ok(Some(record)),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), bytes = bytes.len(), %error, "a publication's record does not read: what it said is made again");
+                Ok(None)
+            }
+        }
     }
 
     /// Writes the JSON record at `path` whole: a staged file renamed over it.

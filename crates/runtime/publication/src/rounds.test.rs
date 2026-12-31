@@ -4,12 +4,11 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+use agentrun_artifact_format::Compression;
 use agentrun_chains::round_owned::OwnedRuns;
 
 use super::*;
-use crate::record::{
-    ChainBase, Compression, DiskBase, DiskPlan, MemoryImage, PublicationStep, RegisteredBase,
-};
+use crate::record::{ChainBase, DiskBase, DiskPlan, MemoryImage, PublicationStep, RegisteredBase};
 use crate::testkit::{Checkpoint, PAGE, PAGES, artifact, from_store, read_memory, template_of};
 
 /// A round's directory: each `(page, byte)` written whole at its offset and named as owned.

@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument};
+use agentrun_artifact_format::{Compression, DiskChainDocument, MemoryChainDocument};
 
 use super::*;
 use crate::FailureClass;
 use crate::error::PublicationError;
-use crate::record::{Compression, MemoryPlan};
+use crate::record::MemoryPlan;
 use crate::testkit::{Checkpoint, from_store, read_disk, read_memory};
 
 const PRODUCER: &str = "agentrun-test 1";

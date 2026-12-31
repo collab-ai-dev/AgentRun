@@ -21,7 +21,8 @@ use crate::canonical::canonical_manifest;
 use crate::disk::{DiskEncoder, EncodedDisk, LocalBase, hash_file, read_document};
 use crate::error::{ArtifactGoneSnafu, FormatSnafu, IoSnafu, Result, refused};
 use crate::memory::{EncodedMemory, SeedInput, encode_seed, extended_chain};
-use crate::metrics::METRICS;
+use crate::metrics::{METRICS, PublicationPhase};
+use crate::phases::Phases;
 use crate::record::{
     ArtifactRow, ChainBase, DiskBase, DiskPlan, EncodeOrder, EncodedContent, LocalDisk, MemoryPlan,
     ToolsDrive,
@@ -332,10 +333,12 @@ fn encode_within(
     let Some(row) = &order.artifact else {
         return ArtifactGoneSnafu { artifact }.fail();
     };
+    let mut phases = Phases::begin();
     // The objects an encode writes are named only once its record is: reclamation waits for it.
     let _activity = store
         .encoding_within(wait, stop)?
         .ok_or_else(crate::PublicationError::reclaiming)?;
+    phases.ended(PublicationPhase::Wait);
     let chained = check_plans(order, row)?;
     // A plan that reads no file of the closure for a disk or a memory: its layers lie elsewhere.
     let unread: Vec<&str> = [
@@ -359,6 +362,7 @@ fn encode_within(
         &row.layout,
         &unread,
     )?;
+    phases.ended(PublicationPhase::Layout);
     stop.check()?;
     let entry_size = |name: &str| row.entry(name).map_or(0, |e| e.size);
 
@@ -399,6 +403,9 @@ fn encode_within(
             entry_size(file)
         ));
     }
+    if disk.is_some() {
+        phases.ended(PublicationPhase::Disk);
+    }
     stop.check()?;
 
     let memory = match &order.memory {
@@ -432,6 +439,9 @@ fn encode_within(
             memory.document.total_pages(),
             entry_size(file)
         ));
+    }
+    if memory.is_some() {
+        phases.ended(PublicationPhase::Memory);
     }
     stop.check()?;
 
@@ -487,9 +497,11 @@ fn encode_within(
         manifest_object,
     };
     PublicationStore::write_record(&store.encoded_path(&artifact), &record)?;
-    METRICS
-        .stored_objects_total
-        .add(record.objects().len() as u64);
+    phases.ended(PublicationPhase::Files);
+    let objects = record.objects();
+    METRICS.stored_objects_total.add(objects.len() as u64);
+    let bytes: u64 = objects.iter().map(|object| object.size).sum();
+    tracing::info!(%artifact, objects = objects.len(), bytes, total_ms = phases.total_ms(), %phases, "a publication is encoded");
     Ok(record)
 }
 

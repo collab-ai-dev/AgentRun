@@ -1,15 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agentrun_artifact_format::MAX_ROOT_BYTES;
+use agentrun_artifact_format::{Compression, MAX_ROOT_BYTES};
 use agentrun_origin::{DirectoryOrigin, Origin};
 
 use super::*;
 use crate::FailureClass;
 use crate::encode::encode;
-use crate::record::{
-    Compression, DiskBase, DiskPlan, EncodeOrder, GrantedCopy, LocalDisk, RegisteredBase,
-};
+use crate::record::{DiskBase, DiskPlan, EncodeOrder, GrantedCopy, LocalDisk, RegisteredBase};
 use crate::target::OriginTarget;
 use crate::testkit::{Checkpoint, Registry, template_of};
 
@@ -405,9 +403,46 @@ fn a_root_leaves_out_the_groups_that_do_not_fit() {
     assert!(stored.len() <= MAX_ROOT_BYTES);
     let decoded = PublicationRoot::decode(&stored).unwrap();
     let bundle: Vec<ObjectName> = decoded.root().bundle.iter().map(|o| o.name).collect();
-    // The documents and the manifest fit; the closure's other files do not, and nothing after.
-    assert_eq!(bundle.len(), 3, "{bundle:?}");
+    // The documents and the manifest fit; the closure's other files do not, and what comes after
+    // them does.
+    let after = &bed.encoded.memory_chain.as_ref().unwrap().bundled;
+    assert!(!after.is_empty());
+    assert_eq!(bundle.len(), 3 + after.len(), "{bundle:?}");
     assert_eq!(bundle[2], bed.encoded.manifest_object);
+    assert_eq!(bundle[3], after[0].name);
+}
+
+#[tokio::test]
+async fn an_object_with_other_bytes_than_its_name_says_is_published_nowhere() {
+    // The manifest, which the root carries, and the largest object, which it does not.
+    for carried in [true, false] {
+        let bed = bed(|_| {});
+        let objects = bed.encoded.objects();
+        let by_content = objects.iter().filter(|o| o.name.content().is_some());
+        let damaged = if carried {
+            bed.encoded.manifest_object
+        } else {
+            by_content.max_by_key(|object| object.size).unwrap().name
+        };
+        let path = bed.store.object_path(&damaged);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        // The object is a link of a file of the closure: the damage is the store's alone.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let failed = bed.send(&bed.order()).await.unwrap_err();
+        assert!(
+            matches!(failed.error, PublicationError::Gone { .. }),
+            "{}",
+            failed.error
+        );
+        // The next encode makes it again.
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_dir(bed.origin_dir.join("roots")).map_or(0, Iterator::count),
+            0
+        );
+    }
 }
 
 #[test]

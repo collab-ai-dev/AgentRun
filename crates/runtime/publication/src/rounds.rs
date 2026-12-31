@@ -59,7 +59,6 @@ pub fn encode_round(
             parent: order.parent,
             regions: None,
             vmm: None,
-            state: None,
             compression: order.memory_compression,
             subject: order.artifact_id,
             producer,
@@ -102,12 +101,14 @@ pub fn encode_stop(
             file: &order.dir.join(&image.image),
             parent: Some(order.parent),
             regions: Some(&image.regions),
-            vmm: Some(VmmIdentity {
-                backend: image.backend.clone(),
-                snapshot_format: image.snapshot_format.clone(),
-                cpu_template: image.cpu_template.clone(),
-            }),
-            state: Some(&order.dir.join(&image.state)),
+            vmm: Some((
+                VmmIdentity {
+                    backend: image.backend.clone(),
+                    snapshot_format: image.snapshot_format.clone(),
+                    cpu_template: image.cpu_template.clone(),
+                },
+                &order.dir.join(&image.state),
+            )),
             compression: image.compression,
             subject: order.artifact_id,
             producer,

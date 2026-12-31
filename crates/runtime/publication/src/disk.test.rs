@@ -797,3 +797,143 @@ fn a_recorded_read_replaces_the_bases_hint_and_none_keeps_it() {
         .unwrap();
     assert_eq!(over_image.document.prefetch, recorded.to_vec());
 }
+
+/// What a sector of the model shows: nothing, a zero that a layer owns, or data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Absent,
+    Zero,
+    Data(u8),
+}
+
+#[test]
+fn a_fold_of_any_window_reads_as_a_sector_by_sector_model_does() {
+    const SECTORS: u64 = 1_024;
+    const LAYERS: usize = 9;
+    // A small generator with a fixed start.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let size = SECTORS * SECTOR;
+    let mut layers = Vec::new();
+    let mut shown = Vec::new();
+    for layer in 0..LAYERS {
+        // Runs of 1 to 12 sectors, a third of them owned zeros; no byte of data is zero.
+        let mut runs = Vec::new();
+        let mut model = vec![Shown::Absent; SECTORS as usize];
+        let mut at = next(20);
+        while at < SECTORS {
+            let length = (1 + next(12)).min(SECTORS - at);
+            let is_zero = next(3) == 0;
+            let bytes: Vec<u8> = (0..length)
+                .map(|sector| ((layer as u64 * 37 + (at + sector) * 5) % 255) as u8 + 1)
+                .collect();
+            for (sector, byte) in (at..).zip(&bytes) {
+                model[sector as usize] = if is_zero {
+                    Shown::Zero
+                } else {
+                    Shown::Data(*byte)
+                };
+            }
+            runs.push((at, is_zero, bytes));
+            at += length + next(20);
+        }
+        let mut feed = |sink: &mut dyn RunSink| {
+            for (at, is_zero, bytes) in &runs {
+                let length = bytes.len() as u64 * SECTOR;
+                if *is_zero {
+                    sink.zero(at * SECTOR, length)?;
+                    continue;
+                }
+                let data: Vec<u8> = (bytes.iter())
+                    .flat_map(|byte| [*byte; SECTOR as usize])
+                    .collect();
+                sink.data(at * SECTOR, &data)?;
+            }
+            Ok(())
+        };
+        let encoded = write_noted_layer(&store, size, Compression::Lz4, Naming::Content, &mut feed);
+        layers.push(encoded.unwrap().disk_layer());
+        shown.push(model);
+    }
+    // The newest layer of `window` that owns a sector shows it.
+    let modelled = |window: std::ops::Range<usize>| {
+        let mut model = vec![Shown::Absent; SECTORS as usize];
+        for layer in &shown[window] {
+            for (over, under) in layer.iter().zip(&mut model) {
+                if *over != Shown::Absent {
+                    *under = *over;
+                }
+            }
+        }
+        model
+    };
+    let read = |layers: &[DiskLayer]| {
+        let opened = layers.iter().map(|layer| open_held(&store, layer).unwrap());
+        let reader = ChainReader::from_layers(size, opened.collect()).unwrap();
+        let mut scratch = ReadScratch::new();
+        let mut read = vec![Shown::Absent; SECTORS as usize];
+        for mapping in reader.view() {
+            for sector in mapping.offset()..mapping.end() {
+                let mut bytes = [0u8; SECTOR as usize];
+                reader
+                    .read(sector * SECTOR, &mut bytes, &mut scratch)
+                    .unwrap();
+                assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+                read[sector as usize] = match mapping.zeroed() {
+                    true => Shown::Zero,
+                    false => Shown::Data(bytes[0]),
+                };
+            }
+        }
+        read
+    };
+    assert_eq!(read(&layers), modelled(0..LAYERS));
+    for window in [0..LAYERS, 0..2, 3..7, 7..LAYERS] {
+        let fold = |naming| {
+            let tail = &layers[window.clone()];
+            fold_layers(&store, tail, size, Compression::Lz4, naming, &stop).unwrap()
+        };
+        let folded = fold(Naming::Content);
+        assert_eq!(
+            folded.name,
+            fold(Naming::Content).name,
+            "{window:?}: the same bytes"
+        );
+        let folded = folded.disk_layer();
+        // Alone it owns what its window owns; in the window's place the chain reads as before.
+        assert_eq!(
+            read(std::slice::from_ref(&folded)),
+            modelled(window.clone()),
+            "{window:?}"
+        );
+        let mut chain = layers[..window.start].to_vec();
+        chain.push(folded);
+        chain.extend_from_slice(&layers[window.end..]);
+        assert_eq!(read(&chain), modelled(0..LAYERS), "{window:?}");
+    }
+}
+
+#[test]
+fn a_disk_over_a_plain_image_names_what_its_first_mount_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let image = root.path().join("disk.img");
+    fs::write(&image, crate::testkit::ext4_filesystem()).unwrap();
+    let stop = Stop::new();
+    let disk = encoder(&store, Compression::Lz4, &stop)
+        .flat(&image, None)
+        .unwrap();
+    let blocks = |first: u64, blocks: u64| Extent {
+        offset: first * 4096,
+        length: blocks * 4096,
+    };
+    assert_eq!(disk.document.prefetch, vec![blocks(0, 5), blocks(6, 2)]);
+}

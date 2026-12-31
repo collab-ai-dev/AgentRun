@@ -12,11 +12,13 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use agentrun_artifact_format::{
-    BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, Frozen,
-    MAX_DISK_PREFETCH, MAX_INLINE_BOOTSTRAP_BYTES, MAX_LAYERS, ObjectName, RootRole,
+    BootstrapExtent, CHAIN_MAJOR, Compression, DiskChainDocument, DiskLayer, Extent,
+    FilesystemProfile, Frozen, MAX_DISK_PREFETCH, MAX_INLINE_BOOTSTRAP_BYTES, MAX_LAYERS,
+    ObjectName, RootRole, is_zero,
 };
 use agentrun_block_sys::FileMapping;
 use agentrun_chains::DiskChain;
@@ -25,7 +27,7 @@ use agentrun_cow::delta::{BLOCK, DeltaHeader, Ownership, OwnershipMap, ParentKin
 use agentrun_cow::file::{check_length, load_sealed_map, read_header};
 use agentrun_identity::{AssignedName, ObjectDigest, TenantId};
 use agentrun_layer_codec::{
-    ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, SECTOR,
+    ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, PassBlocks, ReadScratch, SECTOR,
     SegmentMapping, TAR_BLOCK, Window, ZFile, tar_headers, tar_trailer,
 };
 use serde::{Deserialize, Serialize};
@@ -37,7 +39,7 @@ use crate::error::{
     VerifySnafu, refused,
 };
 use crate::metrics::METRICS;
-use crate::record::Compression;
+use crate::record::compressor_of;
 use crate::stop::Stop;
 use crate::store::{FileSource, PublicationStore, StoredObject, file_key};
 
@@ -325,7 +327,7 @@ fn write_staged(
             (summary, summary.layer_size)
         }
         Compression::Lz4 | Compression::Zstd(_) => {
-            let Some(compressor) = compression.compressor()? else {
+            let Some(compressor) = compressor_of(compression)? else {
                 return refused("a compressed layer of no compressor");
             };
             let zfile = store
@@ -625,14 +627,14 @@ fn feed_image(
             let mut i = 0usize;
             while i < n {
                 let block = (BLOCK as usize).min(n - i);
-                if piece[i..i + block].iter().all(|&b| b == 0) {
+                if is_zero(&piece[i..i + block]) {
                     i += block;
                     continue;
                 }
                 let first = i;
                 while i < n {
                     let block = (BLOCK as usize).min(n - i);
-                    if piece[i..i + block].iter().all(|&b| b == 0) {
+                    if is_zero(&piece[i..i + block]) {
                         break;
                     }
                     i += block;
@@ -732,7 +734,7 @@ fn index_path(
     store
         .objects()
         .join(index)
-        .join(format!("lsmt-{}-{ENCODER_BUILD}", compression.as_str()))
+        .join(format!("lsmt-{}-{ENCODER_BUILD}", compression))
         .join(key)
 }
 
@@ -974,9 +976,13 @@ fn fold_layers(
     if layers.is_empty() {
         return refused("a fold of no layer");
     }
+    let blocks = PassBlocks::for_a_pass();
     let opened = layers
         .iter()
-        .map(|layer| open_held(store, layer))
+        .map(|layer| {
+            let opened = open_held(store, layer)?;
+            Ok(opened.with_blocks(Arc::clone(&blocks), layer.name))
+        })
         .collect::<Result<Vec<_>>>()?;
     let reader = ChainReader::from_layers(virtual_size, opened).context(LayerSnafu {
         what: "the layers a fold reads",
@@ -1167,6 +1173,46 @@ pub fn chain_ext4_profile(image: &Path, deltas: &[PathBuf]) -> Result<Filesystem
     ext4_of(&block[1024..2048], head)
 }
 
+/// What the first mount reads of the filesystem on the disk of `size` bytes that the sealed
+/// `deltas` (newest first) make over the raw `image`. None where that cannot be said: it is a hint.
+fn mount_reads(image: &Path, deltas: &[PathBuf], size: u64) -> Option<Vec<Extent>> {
+    let ranges = match deltas.first() {
+        None => File::open(image)
+            .context(IoSnafu {
+                op: "open",
+                path: image,
+            })
+            .and_then(|file| {
+                let read = |offset: u64, buf: &mut [u8]| {
+                    file.read_exact_at(buf, offset).context(IoSnafu {
+                        op: "read",
+                        path: image,
+                    })
+                };
+                crate::mount_reads::of_ext4(read, size)
+            }),
+        Some(head) => {
+            let dir = head.parent()?;
+            let name = head.file_name()?.to_string_lossy();
+            DiskChain::from_head(dir, &name)
+                .and_then(|chain| agentrun_chains::chain::ChainReader::open(&chain, image))
+                .context(ChainSnafu)
+                .and_then(|reader| {
+                    let read =
+                        |offset: u64, buf: &mut [u8]| reader.read(offset, buf).context(ChainSnafu);
+                    crate::mount_reads::of_ext4(read, size)
+                })
+        }
+    };
+    match ranges {
+        Ok(ranges) => ranges,
+        Err(error) => {
+            tracing::debug!(image = %image.display(), %error, "what a first mount reads of a disk was not found out");
+            None
+        }
+    }
+}
+
 /// The ext4 profile a superblock `sb` (its first 1024 bytes) states; `path` names the disk.
 fn ext4_of(sb: &[u8], path: &Path) -> Result<FilesystemProfile> {
     if sb.len() < 1024 {
@@ -1226,7 +1272,11 @@ impl DiskEncoder<'_> {
                 block: None,
             },
         };
-        self.standalone(vec![layer], kind, None)
+        let mounts = match base {
+            Some(base) => Some(base.prefetch.clone()),
+            None => mount_reads(image, &[], layer.virtual_size),
+        };
+        self.standalone(vec![layer], kind, mounts.as_deref())
     }
 
     /// The chain of the sealed `deltas` (newest first, each in the directory of the first) over
@@ -1248,7 +1298,8 @@ impl DiskEncoder<'_> {
 
     /// [`DiskEncoder::local_named`] whose document names `recorded` as its prefetch list, where
     /// given: the first reads a backing recorded of the disk, normalized as
-    /// [`recorded_prefetch`] normalizes them. None keeps the base's hint.
+    /// [`recorded_prefetch`] normalizes them. None keeps the base's hint; a disk over a plain image,
+    /// which has none, gets what a first mount reads of its filesystem.
     pub fn local_recorded(
         &self,
         base: LocalBase<'_>,
@@ -1297,12 +1348,17 @@ impl DiskEncoder<'_> {
                     subject,
                     block: None,
                 };
-                self.standalone(layers, kind, recorded)
+                let mounts = match recorded {
+                    Some(_) => None,
+                    None => mount_reads(image, deltas, size),
+                };
+                self.standalone(layers, kind, recorded.or(mounts.as_deref()))
             }
             LocalBase::Realized(_, document) => {
                 if document.virtual_size != size {
                     return refused("a base of another size than the disk of its deltas");
                 }
+                let recorded = recorded.or(Some(&document.prefetch));
                 self.standalone(layers, Kind::of(document), recorded)
             }
         }

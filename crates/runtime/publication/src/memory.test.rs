@@ -776,7 +776,6 @@ fn over<'a>(
         parent,
         regions: None,
         vmm: None,
-        state: None,
         compression: Compression::Lz4,
         subject,
         producer: "agentrun-test 1",
@@ -798,7 +797,7 @@ fn rounds_are_generations_over_the_round_before_and_the_stop_names_the_vmm() {
     let one = encode_over(&store, &over(&first, None, subject), &Stop::new()).unwrap();
     let document = one.document.document();
     assert_eq!(document.generations.len(), 1);
-    assert_eq!(document.vmm.backend, ROUNDS_VMM);
+    assert!(document.vmm.is_rounds());
     assert_eq!(document.state.size, 0);
     let mut expected = vec![0u8; (PAGES * PAGE) as usize];
     for (page, byte) in [(1u64, 0x11u8), (2, 0x12), (3, 0x13)] {
@@ -851,12 +850,14 @@ fn rounds_are_generations_over_the_round_before_and_the_stop_names_the_vmm() {
         &store,
         &GenerationOver {
             regions: Some(&regions),
-            vmm: Some(VmmIdentity {
-                backend: "firecracker".to_owned(),
-                snapshot_format: "firecracker-14".to_owned(),
-                cpu_template: "T2S".to_owned(),
-            }),
-            state: Some(&checkpoint.dir.join("vmstate.bin")),
+            vmm: Some((
+                VmmIdentity {
+                    backend: "firecracker".to_owned(),
+                    snapshot_format: "firecracker-14".to_owned(),
+                    cpu_template: "T2S".to_owned(),
+                },
+                &checkpoint.dir.join("vmstate.bin"),
+            )),
             reserve: 0,
             owned: (!holes).then_some(&named[..]),
             ..over(&stop, Some(two.identity()), subject)
@@ -952,11 +953,11 @@ fn a_first_round_lies_over_the_chain_of_another_checkpoint_whoever_owns_it() {
     let document = one.document.document();
     assert_eq!(document.subject, subject);
     assert_eq!(document.generations.len(), 3);
-    assert_eq!(
-        document.vmm.backend, "firecracker",
-        "the parent's VMM stands"
+    assert!(
+        document.vmm.is_rounds(),
+        "the parent's saved registers are not those of these pages"
     );
-    assert_eq!(document.state.size, 8192);
+    assert_eq!(document.state.size, 0);
     expected[PAGE as usize..(2 * PAGE) as usize].fill(0x11);
     expected[(6 * PAGE) as usize..(7 * PAGE) as usize].fill(0x66);
     assert_eq!(read_memory(document, &from_store(&store)), expected);

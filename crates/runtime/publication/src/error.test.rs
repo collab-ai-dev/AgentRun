@@ -38,6 +38,7 @@ fn an_origin_failure_is_classed_by_its_fault() {
         what: "put",
         status: 503,
         code: None,
+        request: None,
         location: snafu::location!(),
     };
     let error = OriginSnafu { what: "objects/x" }.into_error(busy);
@@ -57,4 +58,35 @@ fn the_class_text_is_the_records() {
         serde_json::to_string(&FailureClass::Terminal).unwrap(),
         "\"terminal\""
     );
+}
+
+#[test]
+fn a_failure_of_the_disk_means_the_same_inside_an_encoder() {
+    use std::io;
+    let failed = |errno: i32| io::Error::from_raw_os_error(errno);
+    let (no_space, io_error, no_files, denied, read_only) = (28, 5, 24, 13, 30);
+    for (errno, class) in [
+        (no_space, FailureClass::Retryable),
+        (io_error, FailureClass::Retryable),
+        (no_files, FailureClass::Retryable),
+        (denied, FailureClass::Blocked),
+        (read_only, FailureClass::Blocked),
+    ] {
+        let plain = IoSnafu {
+            op: "write",
+            path: "objects/x",
+        }
+        .into_error(failed(errno));
+        assert_eq!(plain.class(), class, "errno {errno} at a write");
+        let inside = LayerSnafu { what: "a layer" }.into_error(LayerError::Sink {
+            error: failed(errno),
+            location: snafu::location!(),
+        });
+        assert_eq!(inside.class(), class, "errno {errno} in an encoder");
+    }
+    let bytes = LayerSnafu { what: "a layer" }.into_error(LayerError::Input {
+        detail: "runs out of order".to_owned(),
+        location: snafu::location!(),
+    });
+    assert_eq!(bytes.class(), FailureClass::Blocked);
 }
