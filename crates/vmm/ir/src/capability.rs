@@ -215,7 +215,7 @@ pub struct CapabilityMatrix {
     /// Hotplug of filesystem devices (`attach_fs`, `detach_fs`).
     pub hotplug: Feature,
     pub network: NetworkForm,
-    /// A restored Linux guest's clock continues from its saved value.
+    /// A restored guest's clock continues from its saved value, where its profile asks for it.
     pub restored_clock_continues: bool,
     pub adoption: Adoption,
     pub cpu_baseline: CpuBaseline,

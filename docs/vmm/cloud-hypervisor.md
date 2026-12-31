@@ -74,7 +74,7 @@ deletes the VM before the answer, so no half-restored VM remains.
 | `memory_chained` | For a memory device, and for every private (`CopyOnWrite`) restore | `pagemap` |
 | `memory_runs` | Where the restore maps a memory file of this host and the node knows its runs ([Memory runs](#memory-runs)) | `CopyOnWrite`, `resume: false` |
 | `net_fds`, `net_queues_owned: true` | For each NIC ([Owned TAP queue](#owned-tap-queue)) | `resume: false` |
-| `clock_continues: true` | For a Linux or Android guest ([Clock at restore](#clock-at-restore)) | `resume: false` |
+| `clock_continues: true` | For every guest but Windows ([Clock at restore](#clock-at-restore)) | `resume: false` |
 | `irq_routes_at_once: true` | Always ([Interrupt routes at once](#interrupt-routes-at-once)) | `resume: false` |
 | `memory_layers: N`, `pagemap: true` | As [Memory layers](#memory-layers) and [Written pages](#written-pages) say | `CopyOnWrite`, `resume: false` |
 
@@ -315,9 +315,12 @@ slept 175 s of 278 s there (M-282). Feature `restore_owned_net_queues`.
 ## Clock at restore
 
 With `clock_continues`, a restore sets the guest's saved kvm-clock without its wall-time flag (x86_64), so neither the clock
-nor the TSC advances by the time the snapshot lay stored. The node sends it for a guest whose bootstrap is the Linux agent's
-(Linux and Android); that agent sets the wall clock from the restore seed ([contracts/guest-wire.md](../contracts/guest-wire.md#the-restore-seed)).
-A Windows or macOS restore keeps the VMM's advance, and its agent sets the clock when its service is bound again. Without it, a
+nor the TSC advances by the time the snapshot lay stored. The guest's profile asks for it: Linux, Android and macOS do. Their
+agent sets the wall clock, from the restore seed ([contracts/guest-wire.md](../contracts/guest-wire.md#the-restore-seed)) or when the
+macOS service is bound again. A Windows restore keeps the VMM's advance. A macOS guest needs it for its life: its kernel waits for
+its other processors with a deadline about 32 s ahead, and a clock that jumped past one ends the guest in a panic. Evidence
+(sandbox-lab): of 48 macOS guests resumed about 70 s after a capture in the middle of their login, 3 panicked with the advance, and
+of 66 none without it; the median create from a startup checkpoint took 318 to 364 ms with it and 29 to 34 ms without. Without it, a
 Linux guest woken hours later served no device for about 24 ms. Measured (M-313): in bursts of 1,000, the guest's setup took
 8-10 ms against 137-167 ms and create p50 189-305 against 592-682 ms. Feature `restore_clock_continues`.
 

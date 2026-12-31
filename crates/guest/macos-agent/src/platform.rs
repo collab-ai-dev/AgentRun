@@ -131,14 +131,24 @@ impl GuestPlatform for MacosGuest {
         {
             let launcher = self.launcher.clone();
             Box::pin(async move {
-                tokio::task::spawn_blocking(move || launcher.start(spec))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(SpawnError {
-                            error: agentrun_agent_core::internal("the start stopped"),
-                            indeterminate: true,
-                        })
+                // Every thread of the runtime is raised: a program starts from one that is not.
+                let (done, result) = tokio::sync::oneshot::channel();
+                std::thread::Builder::new()
+                    .name("agentrun-start".to_owned())
+                    .spawn(move || {
+                        let _ = done.send(launcher.start(spec));
                     })
+                    .map_err(|error| {
+                        SpawnError::refused(agentrun_agent_core::exhausted(format!(
+                            "cannot start a thread for the command: {error}"
+                        )))
+                    })?;
+                result.await.unwrap_or_else(|_| {
+                    Err(SpawnError {
+                        error: agentrun_agent_core::internal("the start stopped"),
+                        indeterminate: true,
+                    })
+                })
             })
         }
         #[cfg(not(target_os = "macos"))]

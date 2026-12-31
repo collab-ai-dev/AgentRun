@@ -238,6 +238,7 @@ fn a_firmware_guest_needs_firmware_and_a_macos_one_desktop_devices() {
     with.firmware = Some(Path::new("/fw/OVMF.fd"));
     let config = vm_config(&windows, &with).unwrap();
     assert!(config.cpus.kvm_hyperv);
+    assert!(config.cpus.cpuid_overrides.is_empty());
     assert_eq!(config.disks[0].guest_block_size, 512);
     assert_eq!(config.disks[1].id, "d1");
     assert_eq!(config.disks[1].guest_block_size, 512);
@@ -255,6 +256,11 @@ fn a_firmware_guest_needs_firmware_and_a_macos_one_desktop_devices() {
     assert_eq!(config.display.unwrap().size, 16 << 20);
     assert_eq!(config.input, with.desktop.as_ref().unwrap().inputs());
     assert!(!config.cpus.kvm_hyperv);
+    // Its kernel reads the counters at each entry: it is told that there are none.
+    assert_eq!(
+        config.cpus.cpuid_overrides,
+        [CpuidOverride::NO_PERFORMANCE_COUNTERS]
+    );
 }
 
 #[test]

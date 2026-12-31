@@ -20,6 +20,8 @@ use agentrun_vmm_ir::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::model::InputKind;
+use crate::desktop::POINTERS;
 use crate::restore::{SANDBOX_MANIFEST_FILE, write_atomically};
 
 /// The manifest's schema.
@@ -103,6 +105,15 @@ pub struct ToolsShape {
     pub agent_wire: String,
 }
 
+/// The devices of a desktop, without their paths. The display's size and format are the product's
+/// and never differ.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopShape {
+    /// The pointers in the order of their slots.
+    pub inputs: Vec<InputKind>,
+}
+
 /// A checkpoint's compatibility shape: what a restoring VM must equal, with no host path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +133,9 @@ pub struct CompatibilityShape {
     pub filesystems: Vec<FsShape>,
     pub tools: ToolsShape,
     pub disk_atime: DiskAtime,
+    /// Absent for a VM with no display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopShape>,
 }
 
 fn block(size: BlockSize) -> u32 {
@@ -210,13 +224,16 @@ impl CompatibilityShape {
                 agent_wire: spec.tools.agent_wire.to_string(),
             },
             disk_atime: spec.disk_atime,
+            desktop: spec.runtime.profile().desktop.then(|| DesktopShape {
+                inputs: POINTERS.iter().map(|pointer| pointer.kind).collect(),
+            }),
         }
     }
 
     /// The first axis on which `other` differs from this shape, where one does. The filesystems
     /// are not compared: a restore attaches its own after the load.
     pub fn first_difference(&self, other: &CompatibilityShape) -> Option<&'static str> {
-        let axes: [(&'static str, bool); 10] = [
+        let axes: [(&'static str, bool); 11] = [
             ("runtime", self.runtime == other.runtime),
             ("cpu_template", self.cpu_template == other.cpu_template),
             ("boot", self.boot == other.boot),
@@ -230,6 +247,7 @@ impl CompatibilityShape {
             ("nics", self.nics == other.nics),
             ("tools", self.tools == other.tools),
             ("disk_atime", self.disk_atime == other.disk_atime),
+            ("desktop", self.desktop == other.desktop),
         ];
         axes.into_iter()
             .find(|(_, same)| !same)

@@ -116,6 +116,11 @@ pub struct GuestProfile {
     pub framebuffer_bytes: u64,
     /// Whether the host's KVM must scale the guest's TSC.
     pub tsc_scaling: bool,
+    /// Whether a restored guest's clock goes on from its saved value, instead of jumping by the
+    /// time that its checkpoint lay stored. Its agent sets the wall clock.
+    pub clock_continues: bool,
+    /// Whether the guest sees the processor's performance counters.
+    pub performance_counters: bool,
     /// Whether the guest's agent gives memory back, trims its disks and prepares a capture. The
     /// node asks nothing of the kind of a guest whose agent does not.
     pub reclaim: bool,
@@ -136,6 +141,8 @@ pub const LINUX: GuestProfile = GuestProfile {
     desktop: false,
     framebuffer_bytes: 0,
     tsc_scaling: false,
+    clock_continues: true,
+    performance_counters: true,
     reclaim: true,
     settle_commands: true,
     refuses: &[],
@@ -173,6 +180,8 @@ pub const WINDOWS: GuestProfile = GuestProfile {
     desktop: false,
     framebuffer_bytes: 0,
     tsc_scaling: false,
+    clock_continues: false,
+    performance_counters: true,
     reclaim: false,
     settle_commands: false,
     refuses: &[
@@ -190,6 +199,11 @@ pub const WINDOWS: GuestProfile = GuestProfile {
 
 /// A macOS guest booting UEFI firmware at its runtime's one shape. It keeps time by its TSC
 /// alone, so it stays on the node that runs it: placement knows no node's TSC rate.
+///
+/// - Its clock goes on after a restore: its kernel waits for its other processors with a deadline
+///   some 32 s ahead, and panics where the clock jumped past one that was captured.
+/// - It sees no performance counters: its kernel reads them at each entry, and each read leaves
+///   the guest.
 pub const MACOS: GuestProfile = GuestProfile {
     name: "macos",
     implemented: true,
@@ -200,6 +214,8 @@ pub const MACOS: GuestProfile = GuestProfile {
     desktop: true,
     framebuffer_bytes: DESKTOP_FRAMEBUFFER_BYTES,
     tsc_scaling: true,
+    clock_continues: true,
+    performance_counters: false,
     reclaim: false,
     settle_commands: true,
     refuses: &GuestOperation::ALL,

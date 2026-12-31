@@ -77,6 +77,9 @@ fn only_a_service_is_bound_on_the_management_port() {
     let reclaims = [LINUX, ANDROID, WINDOWS, MACOS].map(|profile| profile.reclaim);
     assert_eq!(reclaims, [true, true, false, false]);
     // The node's settle commands are a Linux guest's; macOS has the default one too.
+    // A clock that jumped ends a macOS guest; what a Windows one does with its own is not known.
+    let continues = [LINUX, ANDROID, WINDOWS, MACOS].map(|profile| profile.clock_continues);
+    assert_eq!(continues, [true, true, false, true]);
     let settles = [WINDOWS, MACOS].map(|profile| profile.settle_commands);
     assert_eq!(settles, [false, true]);
 }

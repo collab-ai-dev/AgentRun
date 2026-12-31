@@ -9,8 +9,9 @@ use snafu::ResultExt;
 use crate::error::{DomainSnafu, Result};
 use crate::path::HostPath;
 use crate::spec::{
-    BlockSize, DiskAtime, GuestArch, GuestRuntime, ImageFile, MacAddress, Nic, OverlayStack,
-    OverlayTransport, Root, RootBacking, RootLayout, ToolsDrive, VmDescription, VmSpec,
+    BlockSize, DiskAtime, GuestArch, GuestBoot, GuestOs, GuestRuntime, ImageFile, MacAddress, Nic,
+    OverlayStack, OverlayTransport, Root, RootBacking, RootLayout, ToolsDrive, VmDescription,
+    VmSpec,
 };
 
 fn image(path: &str, fill: u8, size_bytes: u64) -> Result<ImageFile> {
@@ -83,6 +84,26 @@ pub fn resizable_spec(dir: &str) -> Result<VmSpec> {
     let mut spec = linux_spec(dir)?;
     spec.boot =
         BootShape::new(4, 2048, true, Some(4096), true).context(DomainSnafu { what: "a boot" })?;
+    Ok(spec)
+}
+
+/// A macOS guest under `dir`: firmware, one writable disk of 512-byte sectors, and no overlay.
+pub fn macos_spec(dir: &str) -> Result<VmSpec> {
+    let mut spec = linux_spec(dir)?;
+    spec.runtime = GuestRuntime {
+        os: GuestOs::Macos,
+        architecture: GuestArch::X86_64,
+        boot: GuestBoot::Uefi,
+    };
+    spec.overlay = None;
+    spec.root = Root::Block {
+        layout: RootLayout::WholeDisk,
+        backing: RootBacking::LocalChain {
+            writer: HostPath::new(format!("{dir}/drive-0.cow"))?,
+            size_bytes: 1 << 30,
+        },
+        block_size: BlockSize::B512,
+    };
     Ok(spec)
 }
 

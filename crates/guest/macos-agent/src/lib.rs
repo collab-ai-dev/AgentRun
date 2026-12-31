@@ -27,6 +27,7 @@ pub mod launchd;
 pub mod log;
 pub mod net;
 pub mod platform;
+pub mod priority;
 pub mod profile;
 pub mod rootfs;
 pub mod service;

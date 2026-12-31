@@ -1916,7 +1916,7 @@ impl Driver for CloudHypervisorDriver {
             if !(vm.signalled() && status == ExitStatus::KILLED) {
                 warn_tail(
                     &vm.backend_id.to_string(),
-                    "a kill found the VMM exited",
+                    &format!("a kill found that the VMM {status}"),
                     &vm.run_dir.vmm_log(),
                 );
             }

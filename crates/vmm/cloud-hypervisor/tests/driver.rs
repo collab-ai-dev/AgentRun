@@ -31,10 +31,10 @@ use agentrun_vmm_driver::{
     Driver, DriverError, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest,
     RestoreRequest, RoundRequest, StartRequest, Vm,
 };
-use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
+use agentrun_vmm_ir::test_support::{linux_spec, macos_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
-    FsAttachment, HostPath, JailNetwork, JailShape, KvmAbiClass, OWNER_MANIFEST_FILE, OwnerClaim,
-    OwnerKey, RestoreMode, VmDescription, VmSpec,
+    FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, KvmAbiClass, OWNER_MANIFEST_FILE,
+    OwnerClaim, OwnerKey, RestoreMode, VmDescription, VmSpec,
 };
 use serde_json::{Value, json};
 use support::{FakeHost, Known, Reply};
@@ -1788,7 +1788,11 @@ fn a_guest_that_a_dead_node_left_in_a_capture_runs_again() {
 // ---- restore
 
 fn checkpoint_of(node: &Node) -> PathBuf {
-    let vm = node.create(&node.linux()).unwrap();
+    checkpoint_of_guest(node, &node.linux())
+}
+
+fn checkpoint_of_guest(node: &Node, description: &VmDescription) -> PathBuf {
+    let vm = node.create(description).unwrap();
     let dir = node.capture_dir("base");
     node.driver
         .checkpoint(
@@ -1803,6 +1807,42 @@ fn checkpoint_of(node: &Node) -> PathBuf {
         .unwrap();
     node.driver.kill(op(), vm).unwrap();
     dir
+}
+
+/// A Windows guest reads its time from a page that the VMM fills: a counter that goes on from the
+/// capture would hold its clock back by the time the checkpoint lay stored.
+#[test]
+fn a_restored_windows_guest_s_counter_takes_the_stored_time_with_it() {
+    let node = node_with(|config| {
+        let firmware = config.netns_path.with_file_name("firmware.fd");
+        fs::write(&firmware, b"firmware").unwrap();
+        config.firmware = Some(firmware);
+    });
+    node.make_writer();
+    let mut spec = macos_spec(&node.chain_dir()).unwrap();
+    spec.runtime.os = GuestOs::Windows;
+    let description = node.description(spec);
+    let checkpoint = checkpoint_of_guest(&node, &description);
+    let claim = node.claim();
+    let memory = checkpoint.join("memory-ranges");
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim, NetworkAttachment::None),
+                checkpoint: &checkpoint,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let restore = api(&node, &vm).calls("vm.restore").remove(0);
+    // The VMM's own rule, which nothing is said of.
+    assert_eq!(restore.body.get("clock_continues"), None);
 }
 
 #[test]

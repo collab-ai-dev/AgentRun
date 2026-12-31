@@ -1247,7 +1247,7 @@ impl Driver for SimBackend {
         if let Some(status) = vm.process.watch().status() {
             warn_tail(
                 &id.to_string(),
-                "a kill found the VMM exited",
+                &format!("a kill found that the VMM {status}"),
                 &vm.process.run_dir.vmm_log(),
             );
             self.release(&vm.process);

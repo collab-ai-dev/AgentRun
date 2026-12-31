@@ -1,4 +1,4 @@
-use agentrun_vmm_ir::test_support::linux_spec;
+use agentrun_vmm_ir::test_support::{linux_spec, macos_spec};
 use agentrun_vmm_ir::{DiskAtime, KvmAbiClass, RestoreFormatKey, VmDescription};
 
 use super::*;
@@ -84,6 +84,28 @@ fn the_first_difference_is_named() {
         MemoryForm::from(MemoryFormText::Layered),
         MemoryForm::Layered
     );
+}
+
+#[test]
+fn a_desktop_s_devices_are_part_of_its_shape() {
+    let linux = manifest().shape;
+    let text = serde_json::to_value(&linux).unwrap();
+    assert!(text.get("desktop").is_none(), "{text}");
+    let spec = VmDescription::new(macos_spec("/c").unwrap()).unwrap();
+    let ours = CompatibilityShape::of(&spec);
+    let inputs = vec![InputKind::Tablet, InputKind::Mouse];
+    assert_eq!(ours.desktop, Some(DesktopShape { inputs }));
+    // A guest that lost a device goes on and does not say so: the restore is refused by name.
+    let one = DesktopShape {
+        inputs: vec![InputKind::Tablet],
+    };
+    for changed in [Some(one), None] {
+        let theirs = CompatibilityShape {
+            desktop: changed,
+            ..ours.clone()
+        };
+        assert_eq!(ours.first_difference(&theirs), Some("desktop"));
+    }
 }
 
 /// A VMM state whose memory manager saved `ranges`, as upstream writes `state.json`.

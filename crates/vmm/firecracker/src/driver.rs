@@ -1656,7 +1656,7 @@ impl Driver for FirecrackerDriver {
             if !(inner.signalled() && status == ExitStatus::KILLED) {
                 warn_tail(
                     &inner.backend_id.to_string(),
-                    "a kill found the VMM exited",
+                    &format!("a kill found that the VMM {status}"),
                     &inner.run_dir.vmm_log(),
                 );
             }

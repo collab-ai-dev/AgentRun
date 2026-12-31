@@ -61,6 +61,7 @@ mod macos {
             .worker_threads(workers(vcpus))
             .max_blocking_threads(BLOCKING_THREADS)
             .thread_name("agentrun-worker")
+            .on_thread_start(crate::priority::raise)
             .enable_all()
             .build()
             .map_err(system("build the runtime"))?;

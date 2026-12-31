@@ -170,6 +170,7 @@ pub fn proof_vm_config(
             max_phys_bits,
             profile: None,
             core_scheduling: CoreScheduling::Off,
+            cpuid_overrides: Vec::new(),
         },
         memory: MemoryConfig {
             size: PROOF_BOOT_MIB * MIB,

@@ -619,13 +619,13 @@ impl Inner {
                         }
                     })
                     .collect();
-                let os = description.spec().runtime.os;
+                let profile = description.spec().runtime.profile();
                 let restore = staging::RestoreRequest {
                     source: source.clone(),
                     mode,
                     runs: runs.clone(),
                     nics,
-                    clock_continues: matches!(os, GuestOs::Linux | GuestOs::Android),
+                    clock_continues: profile.clock_continues,
                     chained: private || chained_device,
                     run_table: run_table.as_ref().map(File::as_fd),
                     layers: layers.iter().map(File::as_fd).collect(),

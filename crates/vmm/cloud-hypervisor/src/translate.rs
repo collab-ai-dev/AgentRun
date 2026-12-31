@@ -17,9 +17,9 @@ use agentrun_vmm_ir::{
 };
 
 use crate::api::model::{
-    BalloonConfig, ConsoleConfig, ConsoleMode, CoreScheduling, CpusConfig, DiskConfig, FsConfig,
-    HotplugMethod, ImageType, MemoryConfig, NetConfig, PayloadConfig, PmemConfig,
-    RateLimiterConfig, RngConfig, TokenBucket, VmConfig, VsockConfig,
+    BalloonConfig, ConsoleConfig, ConsoleMode, CoreScheduling, CpuidOverride, CpusConfig,
+    DiskConfig, FsConfig, HotplugMethod, ImageType, MemoryConfig, NetConfig, PayloadConfig,
+    PmemConfig, RateLimiterConfig, RngConfig, TokenBucket, VmConfig, VsockConfig,
 };
 use crate::config::QUEUE_SIZE;
 use crate::desktop::DesktopDevices;
@@ -377,6 +377,10 @@ pub fn vm_config(description: &VmDescription, with: &Translation<'_>) -> Result<
             max_phys_bits: with.max_phys_bits,
             profile: with.cpu_profile.clone(),
             core_scheduling: CoreScheduling::Off,
+            cpuid_overrides: match spec.runtime.profile().performance_counters {
+                true => Vec::new(),
+                false => vec![CpuidOverride::NO_PERFORMANCE_COUNTERS],
+            },
         },
         memory,
         payload,
