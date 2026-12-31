@@ -567,6 +567,26 @@ pub fn thread_bound(
     }
 }
 
+/// The largest guest this host's `vm.max_map_count` holds, in MiB, as the kernel has it now and
+/// not as a setup wrote it. `None` where the kernel states no count or no VMM maps a guest.
+fn mapping_bound(configuration: &NodeConfiguration, kind: BackendKind) -> Option<u64> {
+    let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?;
+    let limit = limit.trim().parse().ok()?;
+    let order = agentrun_vmm_driver::boot_line::DEFAULT_PAGE_REPORTING_ORDER;
+    let reported = match kind {
+        BackendKind::Simulated => return None,
+        // Firecracker maps a zero block in the place of each that its guest gives back.
+        BackendKind::Firecracker => configuration
+            .machine
+            .balloon_free_page_reporting
+            .then_some(4096 << order),
+        BackendKind::CloudHypervisor => None,
+    };
+    Some(agentrun_node::subsystems::mapping_bound_mib(
+        limit, reported,
+    ))
+}
+
 /// The lanes of `configuration` on this host, as the engine resolves them.
 pub fn host_lanes(configuration: &NodeConfiguration) -> LaneBounds {
     let cpus = std::thread::available_parallelism()
@@ -1322,6 +1342,16 @@ impl<B: Backend> ControlProcess<B> {
             .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
         let mut settings = EngineSettings::from_control(&configuration.control(), cpus, ceiling)
             .map_err(boxed("settle the engine's settings"))?;
+        if let Some(bound) = mapping_bound(&configuration, B::KIND) {
+            settings.mapping_bound_mib = bound;
+            if bound < machine.max_mem_mib {
+                tracing::warn!(
+                    mapping_bound_mib = bound,
+                    max_mem_mib = machine.max_mem_mib,
+                    "vm.max_map_count holds no guest of the largest size: a larger one than the bound is refused"
+                );
+            }
+        }
         // The node's own templates boot from its guest kit: its tools drive and its kernel,
         // read and checked against their attestations once, at start.
         settings.guest = guest_kit(&configuration, B::KIND)?;

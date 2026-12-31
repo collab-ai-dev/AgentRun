@@ -82,5 +82,5 @@ pub use remote::{
     RemoteWatch, RootRead, StatedObject, StoredObjects,
 };
 pub use rounds::{ROUND_MEMORY, RoundEncoder};
-pub use runs::derive as derive_run_table;
+pub use runs::{derive as derive_run_table, mapping_bound_mib};
 pub use served::MemoryOpen;

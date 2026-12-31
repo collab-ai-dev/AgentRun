@@ -45,6 +45,31 @@ pub fn run_cap(bytes: u64) -> u64 {
     (bytes / RUN_CAP_BYTES).max(RUN_CAP_FLOOR)
 }
 
+/// The mappings a VMM has beside its guest's memory: its program, stacks, rings and devices.
+const VMM_MAPPINGS: u64 = 1024;
+
+/// The largest guest, in MiB, that a host whose processes may hold `limit` mappings maps to its
+/// end: the VMM's own, two for each run of the guest's run cap, and one for each block of
+/// `reported` bytes the guest gives back, where the VMM puts a mapping of its own there.
+pub fn mapping_bound_mib(limit: u64, reported: Option<u64>) -> u64 {
+    let need = |mib: u64| {
+        let bytes = mib.saturating_mul(1 << 20);
+        let given_back = reported.map_or(0, |block| bytes / block.max(1));
+        VMM_MAPPINGS + 2 * run_cap(bytes) + given_back
+    };
+    // The largest size that fits: `need` never falls as a guest grows.
+    let (mut fits, mut past) = (0, 1 << 32);
+    while past - fits > 1 {
+        let middle = fits + (past - fits) / 2;
+        if need(middle) <= limit {
+            fits = middle;
+        } else {
+            past = middle;
+        }
+    }
+    fits
+}
+
 /// The newest owner of `block` among `maps` (newest first): the layer (from 1) and whether it
 /// holds data there; none where every layer inherits (the base).
 fn owner_of(maps: &[&OwnershipMap], block: u64) -> Option<(u32, bool)> {
