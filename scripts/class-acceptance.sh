@@ -4,8 +4,9 @@
 # A sandbox's class decides how its VM gives way on the host: a latency-sensitive VMM is weighted
 # by its vCPUs, a best-effort one runs on idle CPU only, is the first the kernel ends when the
 # host runs out of memory, its guest gives back untouched file pages sooner, and its disk is held
-# to the class's per-vCPU ceiling. The drill checks a boot and a restore of a startup snapshot
-# prepared at the default class, then a pause and a resume of the restored best-effort one.
+# to the class's per-vCPU ceiling. A restored guest's reclaim waits for new file pages. The drill
+# checks a boot and a restore of a startup snapshot prepared at the default class, then a pause
+# and a resume of the restored best-effort one.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. The exit status is 1 when any
@@ -352,6 +353,27 @@ await_guest_age() { # <sandbox-id> <microseconds>
   printf '%s\n' "${age:-absent}"
 }
 
+# A restored guest's reclaim is stopped: its pages look untouched to it, and it would push them out
+# only for the guest to read them back. New file pages start it at the agent's next look, 30 s
+# apart.
+expect_held_reclaim() { # <what> <sandbox-id>
+  local what="$1" id="$2" runs="" i
+  if [[ -z "${id}" ]]; then
+    acc_fail "${what}: no sandbox whose reclaim to read"
+    return
+  fi
+  acc_expect "${what}: the guest's reclaim is stopped" N "$(guest_reclaims "${id}")"
+  succeeds "${what}: a file of 32 MiB is written" tenant exec "${id}" -- \
+    sh -c 'dd if=/dev/zero of=/root/pages bs=1M count=32 2>/dev/null'
+  for (( i = 0; i < 75; i++ )); do
+    runs="$(guest_reclaims "${id}")"
+    [[ "${runs}" == Y ]] && break
+    sleep 1
+  done
+  acc_expect "${what}: the guest's reclaim runs once its file pages grew" Y "${runs:-absent}"
+  tenant exec "${id}" -- rm -f /root/pages >> "${report_dir}/cli.log" 2>&1
+}
+
 # Writes the probe and times it, in ms. It ends with sync(2), not an fsync of the file: the
 # guest's root overlay is mounted volatile and skips fsync, so an fsync would return before the
 # bytes reached the device and time the page cache, not the limiter.
@@ -445,6 +467,8 @@ create "a best-effort restore" --template acceptance --startup --class best-effo
 restored_be="${created}"
 expect_class "restored latency_sensitive" "${restored_ls}" latency_sensitive
 expect_class "restored best_effort" "${restored_be}" best_effort
+expect_held_reclaim "restored latency_sensitive" "${restored_ls}"
+expect_held_reclaim "restored best_effort" "${restored_be}"
 expect_disk_limit "restored latency_sensitive" "${restored_ls}" latency_sensitive
 expect_disk_limit "restored best_effort" "${restored_be}" best_effort
 

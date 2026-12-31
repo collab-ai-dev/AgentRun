@@ -98,6 +98,7 @@ fn a_node_of_several_data_directories_refuses_root_full_what_its_full_shard_must
     let first = node.settings.data_dir.clone();
     let second = first.join("second-data");
     // A run in the first shard: the second has no room at its boot, which ties to nothing.
+    node.disk.set_at(&first, 500_000);
     node.disk.set_at(&second, 980_000);
     let running = node.create();
     let generation = node
@@ -354,4 +355,58 @@ fn an_expired_sandbox_with_a_busy_disk_is_asked_again_for_a_time_and_then_ended(
         row.record.end_reason.as_deref(),
         Some("expiry_pause_refused")
     );
+}
+
+/// The sweep takes the expired one after the other: one that cannot end now is passed over.
+#[test]
+fn an_expired_sandbox_that_cannot_end_yet_delays_none_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(crate::subsystems::TemplateHooks::default(), adapter as _);
+    let create = |pauses: bool| {
+        let id = crate::testing::sandbox();
+        let mut request = node.boot_request(id);
+        if pauses {
+            request.lifecycle.on_expiry = agentrun_node_store::ExpiryAction::Pause;
+            request.lifecycle.expiry_pause_kind =
+                Some(crate::entry::disk_pause::FILESYSTEM_ONLY.to_owned());
+        }
+        request.lifecycle.ttl_secs = Some(60);
+        let options = crate::testing::mounted(vec![crate::testing::scratch_disk("cache")]);
+        node.engine().create_with_options(request, options).unwrap();
+        id
+    };
+    // On both sides of each that ends or pauses: one whose disk is busy, one that is held.
+    let mut busy = Vec::new();
+    let mut held = Vec::new();
+    let mut ends = Vec::new();
+    let mut pauses = Vec::new();
+    for _ in 0..2 {
+        busy.push(create(true));
+        ends.push(create(false));
+        held.push(create(false));
+        pauses.push(create(true));
+    }
+    node.guest.script.lock().busy.extend(&busy);
+    let core = &node.engine().core;
+    let locks: Vec<_> = held
+        .iter()
+        .map(|id| core.locks.try_acquire(*id).unwrap())
+        .collect();
+    node.clock.advance(61_000);
+    node.engine().sweep();
+    let states = |ids: &[agentrun_identity::SandboxId]| {
+        ids.iter()
+            .map(|id| core.row_any(id).unwrap().unwrap().state)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states(&ends), [NodeState::Ended; 2]);
+    assert_eq!(states(&pauses), [NodeState::Paused; 2]);
+    assert_eq!(states(&busy), [NodeState::Running; 2]);
+    assert_eq!(states(&held), [NodeState::Running; 2]);
+    // Whoever held them let go: the next sweep ends them.
+    drop(locks);
+    node.engine().sweep();
+    assert_eq!(states(&held), [NodeState::Ended; 2]);
 }

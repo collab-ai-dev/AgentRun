@@ -127,6 +127,36 @@ fn a_capture_freezes_cuts_holds_and_reserves_the_next_revision() {
     assert_eq!(disposition.disposition, Disposition::Applied);
 }
 
+/// A caller may choose its operations' IDs, and their order says nothing: the revision that each
+/// cut reserves is what orders them.
+#[test]
+fn cuts_reserve_rising_revisions_whatever_the_order_of_their_operations() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let mut asked: Vec<Mutation> = (0..3).map(|_| mutation()).collect();
+    asked.sort_by_key(|mutation| std::cmp::Reverse(mutation.operation_id));
+    let core = &node.engine().core;
+    let mut reserved = Vec::new();
+    for mutation in &asked {
+        let cut = node.engine().checkpoint_rootfs(id, *mutation).unwrap();
+        reserved.push((cut.installs_revision, mutation.operation_id));
+    }
+    assert_eq!(
+        reserved,
+        [
+            (1, asked[0].operation_id),
+            (2, asked[1].operation_id),
+            (3, asked[2].operation_id),
+        ]
+    );
+    // The store gives them back by their IDs: the newest is the one of the highest revision.
+    let rows = super::rows_of(core, id).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_ne!(rows.last().unwrap().operation, asked[2].operation_id);
+    let newest = rows.iter().max_by_key(|row| row.capture.installs_revision);
+    assert_eq!(newest.unwrap().operation, asked[2].operation_id);
+}
+
 #[test]
 fn a_replay_of_another_request_is_invalid() {
     let node = FakeNode::new();

@@ -972,8 +972,11 @@ reg_verdict() {
   REG_STATUS="$(acc_item_status "${status}")"
   if [[ -f "${run}/terminated" ]] && (( status != 0 )); then
     REG_RESULT="terminated: ${REG_RESULT}"
-  # A baseline measured beside someone else is not silently accepted.
-  elif (( status == 0 )) && [[ "${item}" == linux-kvm* ]] && grep -q 'WARN not alone on this host at end' "${log}"; then
+  # A baseline missed beside someone else is not silently accepted, and one that was met is not
+  # called missed.
+  elif (( status == 0 )) && [[ "${item}" == linux-kvm* ]] \
+    && grep -q 'WARN not alone on this host at end' "${log}" \
+    && grep -qE 'WARN the .* level is past its baseline' "${log}"; then
     other="$(grep -m1 -oE 'WARN not alone on this host at end.*' "${log}" | sed -E 's/^WARN not alone on this host at end[:; ]*//')"
     REG_RESULT="baseline missed beside another node at end (warning): ${other:-unnamed}"
   fi

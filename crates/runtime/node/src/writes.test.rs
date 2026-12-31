@@ -41,6 +41,10 @@ fn the_flows_of_the_engine_hold_the_writers_as_counted() {
     for has_network in [false, true] {
         let node = FakeNode::new();
         let engine = node.engine();
+        // The node's first run with a network has a block of marks reserved in the first shard, which
+        // may be that of the sandbox counted here.
+        let first = node.boot_request(sandbox());
+        (engine.create_with_options(first, networked("sha256:policy"))).unwrap();
         let id = sandbox();
         let options = match has_network {
             true => networked("sha256:policy"),
