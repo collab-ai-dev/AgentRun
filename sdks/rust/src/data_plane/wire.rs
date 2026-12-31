@@ -1,24 +1,15 @@
-//! The client's side of the guest wire: the requests a data-plane client builds, turned into the
-//! wire crate's operations, and the frames it reads.
+//! What a data-plane client asks a guest agent for, turned into the wire crate's operations.
 //!
-//! Every frame, operation payload and answer is the wire crate's: the handshake, the request
-//! envelope, the refusal and keepalive frames, the framing and the canonical JSON. What this
-//! module adds is the client's own inputs ([`ExecRequest`], [`SessionRequest`], [`RunAs`] and the
-//! transfer options), which carry no wire encoding of their own. Stream bytes (process input and
-//! output, file bytes and credit) travel in the envelope's protobuf variants, never in JSON.
+//! Every operation payload and answer is the wire crate's. What this module adds is the client's
+//! own inputs ([`ExecRequest`], [`SessionRequest`], [`RunAs`] and the transfer options), which
+//! carry no wire encoding of their own.
 
 use std::collections::BTreeMap;
 
-use agentrun_guest_wire::agent::v1::{
-    self as envelope, GuestEnvelope, HostEnvelope, guest_envelope, host_envelope,
-};
 use agentrun_guest_wire::operations::{
-    self as wire, CreateSessionRequest, GuestFrame, OpenTransferRequest, RunAsRoot, RunAsUser,
-    TransferDigest, TransferDirection,
+    self as wire, CreateSessionRequest, OpenTransferRequest, RunAsRoot, RunAsUser, TransferDigest,
+    TransferDirection,
 };
-use agentrun_guest_wire::{decode_control_json, encode_host};
-use prost::Message;
-use snafu::ResultExt;
 
 pub use agentrun_guest_wire::operations::{
     CreateSessionResponse as SessionCreated, ExecAccepted, ExecResult, FileKind,
@@ -27,7 +18,7 @@ pub use agentrun_guest_wire::operations::{
     TransferCommit, TransferResult,
 };
 
-use crate::error::{InvalidArgumentSnafu, Result, WireSnafu};
+use crate::error::{InvalidArgumentSnafu, Result};
 
 /// Who a process runs as. Absent runs it as root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +117,8 @@ impl ExecRequest {
             name: self.name.clone(),
             supervision: self.supervision.clone(),
             oom_score_adj,
+            // The connection's own.
+            output_window: None,
         })
     }
 }
@@ -172,6 +165,7 @@ impl SessionRequest {
             rows: self.rows,
             run_as: self.run_as.as_ref().map(Into::into),
             confinement: None,
+            output_window: None,
         }
     }
 }
@@ -257,62 +251,6 @@ impl DownloadOptions {
             digest: self.sha256.then_some(TransferDigest::Sha256),
         }
     }
-}
-
-/// The output stream a protobuf output frame names.
-pub(crate) fn output_stream(stream: i32) -> Option<OutputStream> {
-    match envelope::OutputStream::try_from(stream).ok()? {
-        envelope::OutputStream::Stdout => Some(OutputStream::Stdout),
-        envelope::OutputStream::Stderr => Some(OutputStream::Stderr),
-        envelope::OutputStream::Pty => Some(OutputStream::Pty),
-        envelope::OutputStream::Unspecified => None,
-    }
-}
-
-/// One frame from the agent.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Incoming {
-    Control(Box<GuestFrame>),
-    Output(guest_envelope::Payload),
-}
-
-/// Decodes a frame's payload from the agent; a control frame is checked against the operation
-/// schema.
-pub(crate) fn decode(payload: &[u8]) -> Result<Incoming, DecodeError> {
-    let envelope = GuestEnvelope::decode(payload).map_err(|_| DecodeError::Envelope)?;
-    match envelope.payload {
-        Some(guest_envelope::Payload::ControlJson(json)) => decode_control_json(&json)
-            .map(|frame| Incoming::Control(Box::new(frame)))
-            .map_err(|error| DecodeError::Control(error.to_string())),
-        Some(other) => Ok(Incoming::Output(other)),
-        None => Err(DecodeError::Empty),
-    }
-}
-
-/// Why a frame from the agent does not decode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DecodeError {
-    Envelope,
-    Empty,
-    Control(String),
-}
-
-impl std::fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DecodeError::Envelope => f.write_str("a frame's payload is not an envelope"),
-            DecodeError::Empty => f.write_str("an envelope carries nothing"),
-            DecodeError::Control(reason) => write!(f, "a control frame does not decode: {reason}"),
-        }
-    }
-}
-
-/// One whole frame carrying a protobuf variant: the length, then the envelope.
-pub(crate) fn encode_binary(payload: host_envelope::Payload) -> Result<Vec<u8>> {
-    encode_host(&HostEnvelope {
-        payload: Some(payload),
-    })
-    .context(WireSnafu)
 }
 
 #[cfg(test)]

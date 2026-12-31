@@ -142,7 +142,7 @@ A kill of a sandbox that never moved writes no tombstone ([lifecycle/delete-expi
 | `retention` | `node_local` or `archived`; absent: the tenant's archive policy |
 | `archive_after_secs` | 1 or more: a local pause that the node archives this many seconds after the seal, in place of the tenant's delay. It needs the tenant's archive target `object_storage` (else `409`) and no `retention` (else `unsupported_combination`); absent: the tenant's delay |
 | `memory_compression` | `none`, `lz4`, `zstd` |
-| `hook_timeout_ms` | The `before_checkpoint` hook's bound |
+| `hook_timeout_ms` | The `before_checkpoint` hook's bound, 100 to 600000 |
 | `drop_page_cache` | Default `false` |
 
 `200` with the record for a local pause (no store write); `202` with an operation for an archived pause (the node commits the archive).
@@ -202,7 +202,7 @@ A first launch whose check passed reads `ready`: the guest reports its first lau
 sandbox's launch passed the node's check before its row ran; a restart's readiness is the guest's own.
 `POST /v1/sandboxes/{id}/application/restart {expected_epoch, expected_revision, expected_generation, timeout_ms?}`, with an idempotency key,
 requires a running sandbox and complete environment delivery, and answers `200` with `ready` or `failed`. An unknown result blocks other
-lifecycle mutations and environment updates until an identical retry fetches it; a kill stays available.
+lifecycle mutations and environment updates until an identical retry fetches it, at most until 10 s after the restart's own limit; a kill stays available.
 
 ## Network policy
 

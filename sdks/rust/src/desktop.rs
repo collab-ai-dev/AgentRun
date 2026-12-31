@@ -15,7 +15,7 @@ use agentrun_desktop_protocol::{
 };
 use agentrun_identity::SandboxId;
 use snafu::ResultExt;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use crate::client::Client;
 use crate::data_plane::{ExecEvent, ExecRequest, Execution, OutputStream, parse_sandbox_id};
@@ -30,9 +30,6 @@ pub const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// What an error calls the Windows diagnostics.
 const DIAGNOSTICS: &str = "the Windows diagnostics";
-
-/// How long a helper that ran out of time may take to be ended.
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What is kept of a helper's words on a refusal.
 const REFUSAL_BYTES: usize = 1 << 10;
@@ -199,7 +196,8 @@ impl Client {
         let start = async {
             let agent = self.agent(sandbox).await?;
             let execution = agent.exec(program).await?;
-            Ok::<_, Error>((agent, execution))
+            // Without a reader it would go on, and hold the lock that the next helper waits for.
+            Ok::<_, Error>((agent, execution.kill_on_drop(Duration::ZERO)))
         };
         // The connection carries the execution: it stays open as long.
         let (_agent, mut execution) =
@@ -207,17 +205,17 @@ impl Client {
         let work = async {
             let sent = execution.write_stdin(&input).await;
             input.fill(0);
-            sent?;
-            execution.close_stdin().await?;
+            match sent {
+                Ok(()) => execution.close_stdin().await?,
+                // It ended without its input, and says why.
+                Err(Error::InputEnded { .. }) => {}
+                Err(error) => return Err(error),
+            }
             Outcome::of(&mut execution).await
         };
         match timeout_at(deadline, work).await {
             Ok(outcome) => outcome?.answer(name),
-            Err(_) => {
-                // It would go on without a reader, and hold the lock the next helper waits for.
-                let _ = timeout(KILL_TIMEOUT, execution.kill(None)).await;
-                Err(expired())
-            }
+            Err(_) => Err(expired()),
         }
     }
 }
@@ -252,11 +250,11 @@ impl Outcome {
                 ExecEvent::Output { data, .. } => {
                     stdout.extend_from_slice(&data);
                     if stdout.len() > MAX_HELPER_ANSWER_BYTES {
-                        execution.kill(None).await?;
+                        execution.kill(None);
                         break;
                     }
                 }
-                ExecEvent::InputRefused { .. } => {}
+                ExecEvent::Lost { .. } | ExecEvent::InputRefused { .. } => {}
                 ExecEvent::Exit(exit) => result = Some(exit),
             }
         }

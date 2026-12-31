@@ -12,6 +12,7 @@ agentrun-api.workspace = true
 agentrun-desktop-protocol.workspace = true
 agentrun-domain.workspace = true
 agentrun-error.workspace = true
+agentrun-guest-client.workspace = true
 agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
 bytes.workspace = true
@@ -20,8 +21,6 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
-parking_lot.workspace = true
-prost.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,6 +33,8 @@ uuid.workspace = true
 [dev-dependencies]
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["server", "tokio"] }
+parking_lot.workspace = true
+prost.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true

@@ -297,6 +297,80 @@ fn exec_takes_its_command_after_a_double_dash() {
 }
 
 #[test]
+fn exec_names_a_command_and_says_how_the_guest_looks_after_it() {
+    use agentrun_sdk::data_plane::{LivenessProbe, RestartPolicy};
+    let request = |options: &[&str]| {
+        let line = [&["exec", SANDBOX][..], options, &["--", "serve"]].concat();
+        let SandboxCommand::Exec(args) = sandbox_command(&line) else {
+            panic!("exec");
+        };
+        args.request()
+    };
+    let plain = request(&[]);
+    assert_eq!((plain.name, plain.supervision), (None, None));
+    let named = request(&["--name", "web"]);
+    assert_eq!(named.name.as_deref(), Some("web"));
+    assert_eq!(named.supervision, None);
+
+    let flaky = request(&["--name", "flaky", "--restart", "on-failure"]);
+    let supervision = flaky.supervision.unwrap();
+    assert_eq!(supervision.restart, Some(RestartPolicy::OnFailure));
+    assert_eq!(supervision.liveness, None);
+
+    let checked = request(&["--name", "web", "--liveness", "tcp:8099"]);
+    let liveness = checked.supervision.unwrap().liveness.unwrap();
+    assert!(matches!(&liveness.probe, LivenessProbe::Tcp(probe) if probe.port == 8_099));
+    let times = (liveness.period_ms, liveness.timeout_ms);
+    assert_eq!((times, liveness.failure_threshold), ((10_000, 1_000), 3));
+    let checked = request(&[
+        "--name",
+        "web",
+        "--restart",
+        "always",
+        "--liveness",
+        "http:80/health?deep=1",
+        "--liveness-period-ms",
+        "500",
+        "--liveness-timeout-ms",
+        "200",
+        "--liveness-failures",
+        "2",
+    ]);
+    let supervision = checked.supervision.unwrap();
+    assert_eq!(supervision.restart, Some(RestartPolicy::Always));
+    let liveness = supervision.liveness.unwrap();
+    let LivenessProbe::Http(probe) = &liveness.probe else {
+        panic!("{liveness:?}");
+    };
+    assert_eq!((probe.port, probe.path.as_str()), (80, "/health?deep=1"));
+    let times = (liveness.period_ms, liveness.timeout_ms);
+    assert_eq!((times, liveness.failure_threshold), ((500, 200), 2));
+
+    let refused = |options: &[&str]| {
+        refuse(&[&["sandbox", "exec", SANDBOX][..], options, &["--", "serve"]].concat())
+    };
+    for probe in [
+        "tcp:0",
+        "tcp:65536",
+        "tcp:",
+        "http:/health",
+        "udp:53",
+        "8099",
+    ] {
+        let kind = refused(&["--name", "web", "--liveness", probe]);
+        assert_eq!(kind, ErrorKind::ValueValidation, "{probe}");
+    }
+    for alone in [
+        &["--restart", "always"][..],
+        &["--liveness", "tcp:80"],
+        &["--name", "web", "--liveness-failures", "2"],
+    ] {
+        let kind = refused(alone);
+        assert_eq!(kind, ErrorKind::MissingRequiredArgument, "{alone:?}");
+    }
+}
+
+#[test]
 fn pty_defaults_its_program_and_size() {
     let SandboxCommand::Pty(args) = sandbox_command(&["pty", SANDBOX]) else {
         panic!("pty");

@@ -589,8 +589,28 @@ pub struct ExecArgs {
     pub user: Option<String>,
     /// Runs the command in the Android of an Android sandbox, not beside it: with the environment
     /// that Android gives its services.
-    #[arg(long, conflicts_with_all = ["cwd", "env", "user"])]
+    #[arg(long, conflicts_with_all = ["cwd", "env", "user", "name"])]
     pub android: bool,
+    /// Makes the command the sandbox's one running command of this name: while it runs, another
+    /// exec of the name starts nothing and joins it.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// When the guest starts the command again after it ended: this exec answers its first end.
+    #[arg(long, value_enum, requires = "name")]
+    pub restart: Option<Restart>,
+    /// What the guest asks the command to see whether it is well, `tcp:PORT` or `http:PORT/PATH` of
+    /// its loopback address; a command that fails it is ended.
+    #[arg(long, value_parser = parse_liveness, requires = "name")]
+    pub liveness: Option<agentrun_sdk::data_plane::LivenessProbe>,
+    /// The time between two liveness checks.
+    #[arg(long, value_name = "MS", default_value_t = 10_000, value_parser = clap::value_parser!(u32).range(100..), requires = "liveness")]
+    pub liveness_period_ms: u32,
+    /// The time that one liveness check has.
+    #[arg(long, value_name = "MS", default_value_t = 1_000, value_parser = clap::value_parser!(u32).range(10..), requires = "liveness")]
+    pub liveness_timeout_ms: u32,
+    /// The liveness checks that fail one after the other before the command is ended.
+    #[arg(long, value_name = "COUNT", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..), requires = "liveness")]
+    pub liveness_failures: u32,
     /// Sends this process's standard input to the command.
     #[arg(long, short)]
     pub interactive: bool,
@@ -612,7 +632,50 @@ impl ExecArgs {
                 .user
                 .clone()
                 .map(|name| agentrun_sdk::data_plane::RunAs::User { name }),
+            name: self.name.clone(),
+            supervision: self.supervision(),
             ..agentrun_sdk::data_plane::ExecRequest::default()
+        }
+    }
+
+    /// How the guest is to look after the command; none where the caller asked for nothing of it.
+    fn supervision(&self) -> Option<agentrun_sdk::data_plane::Supervision> {
+        if self.restart.is_none() && self.liveness.is_none() {
+            return None;
+        }
+        let liveness = self
+            .liveness
+            .clone()
+            .map(|probe| agentrun_sdk::data_plane::Liveness {
+                probe,
+                period_ms: self.liveness_period_ms,
+                timeout_ms: self.liveness_timeout_ms,
+                failure_threshold: self.liveness_failures,
+                initial_delay_ms: None,
+            });
+        Some(agentrun_sdk::data_plane::Supervision {
+            liveness,
+            restart: self.restart.map(Restart::policy),
+        })
+    }
+}
+
+/// When a guest starts a command again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Restart {
+    Never,
+    /// After an end by a signal, a failed liveness check or an exit code other than 0.
+    OnFailure,
+    Always,
+}
+
+impl Restart {
+    fn policy(self) -> agentrun_sdk::data_plane::RestartPolicy {
+        use agentrun_sdk::data_plane::RestartPolicy;
+        match self {
+            Restart::Never => RestartPolicy::Never,
+            Restart::OnFailure => RestartPolicy::OnFailure,
+            Restart::Always => RestartPolicy::Always,
         }
     }
 }
@@ -1119,6 +1182,30 @@ pub fn parse_template(text: &str) -> Result<TemplateName, String> {
 /// Parses an idempotency key.
 pub fn parse_key(text: &str) -> Result<IdempotencyKey, String> {
     IdempotencyKey::parse(text).map_err(|error| error.to_string())
+}
+
+/// Parses a liveness check: `tcp:PORT`, or `http:PORT/PATH` with its path from the slash on.
+pub fn parse_liveness(text: &str) -> Result<agentrun_sdk::data_plane::LivenessProbe, String> {
+    use agentrun_sdk::data_plane::{HttpLivenessProbe, LivenessProbe, TcpLivenessProbe};
+    let port_of = |port: &str| {
+        let port = port.parse::<u16>().ok().filter(|port| *port > 0);
+        port.map(u32::from)
+            .ok_or_else(|| format!("{text:?} names no port of 1 to 65535"))
+    };
+    match text.split_once(':') {
+        Some(("tcp", port)) => Ok(LivenessProbe::Tcp(TcpLivenessProbe {
+            port: port_of(port)?,
+        })),
+        Some(("http", rest)) => {
+            let slash = rest.find('/').unwrap_or(rest.len());
+            let (port, path) = rest.split_at(slash);
+            Ok(LivenessProbe::Http(HttpLivenessProbe {
+                port: port_of(port)?,
+                path: if path.is_empty() { "/" } else { path }.to_owned(),
+            }))
+        }
+        _ => Err(format!("{text:?} is neither tcp:PORT nor http:PORT/PATH")),
+    }
 }
 
 /// Parses `key=value`: a nonempty key without `=`, then any value.
