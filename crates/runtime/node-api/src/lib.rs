@@ -50,6 +50,7 @@ mod record;
 mod resolve;
 mod server;
 mod settings;
+mod sources;
 mod start;
 pub mod startups;
 mod take;

@@ -139,6 +139,7 @@ pub fn error_response(error: &ApiError, kind: OperationKind) -> Response {
         replicated_at_ms: error
             .replicated_at()
             .map(|at| u64::try_from(at).unwrap_or(0)),
+        reason: None,
     };
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
     let mut response = Response::new(Body::from(bytes));

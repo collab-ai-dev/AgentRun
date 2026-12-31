@@ -36,6 +36,16 @@ use crate::service::{
 };
 use crate::store::{decode_reply, encode};
 
+/// The bound of a capture's hook as the node takes it.
+pub(crate) fn hook_timeout(ms: Option<u64>) -> Result<Option<u32>> {
+    ms.map(|ms| {
+        u32::try_from(ms).map_err(|_| {
+            ApiError::refused(PublicCode::InvalidRequest, "hook_timeout_ms is too large")
+        })
+    })
+    .transpose()
+}
+
 fn archive_policy(policy: &internal::TenantPolicy) -> ArchivePolicy {
     ArchivePolicy {
         target: policy.archive_target,
@@ -81,14 +91,7 @@ impl ApiService {
             archive_policy(policy),
         )
         .map_err(|refused| ApiError::refused(refused.code(), refused.to_string()))?;
-        let hook_timeout_ms = request
-            .hook_timeout_ms
-            .map(|ms| {
-                u32::try_from(ms).map_err(|_| {
-                    ApiError::refused(PublicCode::InvalidRequest, "hook_timeout_ms is too large")
-                })
-            })
-            .transpose()?;
+        let hook_timeout_ms = hook_timeout(request.hook_timeout_ms)?;
         let (operation, mutation) = mutation(
             caller.tenant,
             &sandbox,

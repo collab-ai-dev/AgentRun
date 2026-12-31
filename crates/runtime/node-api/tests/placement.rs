@@ -1690,6 +1690,10 @@ async fn a_create_that_waited_its_budget_for_a_worker_starts_nothing() {
     let mut request = try_create(&node, &slow, &replica);
     request.budget_ms = 400;
     accepted(&create(&node, request).await);
+    // An accepted create takes its worker after its answer.
+    while !node.host.calls().contains(&"create") {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     let late = operation();
     let mut request = try_create(&node, &late, &replica);
     request.budget_ms = 50;

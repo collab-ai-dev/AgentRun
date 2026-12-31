@@ -387,7 +387,8 @@ const POLICY_UPDATE_BUDGET_MS: u32 = 30_000;
 
 /// How long a publication may run past the step before it.
 const PUBLICATION_LIFETIME_MS: i64 = 1_800_000;
-/// How long a fork stays open: its children's 600 s, then a publication.
+/// How long a fork stays open once its parent had its time to be captured: its children's 600 s,
+/// then a publication.
 const FORK_LIFETIME_MS: i64 = 600_000 + PUBLICATION_LIFETIME_MS;
 /// How long the capture that is asked for ahead of the worker is waited for: its answer is that the
 /// node took it.
@@ -1224,9 +1225,11 @@ impl ApiService {
                 serde_json::to_vec(&children).unwrap_or_default()
             )
         );
-        let hook_timeout_ms = request
-            .hook_timeout_ms
-            .map(|ms| u32::try_from(ms.clamp(100, 600_000)).unwrap_or(600_000));
+        let hook_timeout_ms = crate::pause::hook_timeout(request.hook_timeout_ms)?;
+        // Its capture is a pause's: the hook of its guest, then the work of its VM.
+        let capture_time = crate::nodes::pause_deadline(hook_timeout_ms.map(u64::from));
+        let capture_ms = i64::try_from(capture_time.as_millis()).unwrap_or(i64::MAX);
+        let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
         let fork_source = internal::NodeForkSourceRequest {
             mutation: mutation.clone(),
             artifact_id: artifact.to_string(),
@@ -1237,10 +1240,10 @@ impl ApiService {
                 .map(|c| same_shape("memory compression", &c))
                 .transpose()?,
             hook_timeout_ms,
+            not_after_ms: Some(now.saturating_add(capture_ms)),
             drop_page_cache: request.drop_page_cache,
         };
         let capture = serde_json::to_vec(&fork_source).unwrap_or_default();
-        let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
         let authority = self
             .create
             .network_authority(caller.tenant, &caller.policy)
@@ -1284,7 +1287,7 @@ impl ApiService {
                     toolkit: None,
                 }),
                 children,
-                deadline: operation_deadline(self, FORK_LIFETIME_MS),
+                deadline: operation_deadline(self, capture_ms.saturating_add(FORK_LIFETIME_MS)),
             })
             .await;
         // The children of an operation the store holds have the charge, and so may those of one it

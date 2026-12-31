@@ -1083,6 +1083,10 @@ impl<D: Driver + 'static> PlacementServer<D> {
                         guest_mib: judged.resources.mem_mib,
                         class: start.create.class,
                         builds_stock: start.warm.is_some(),
+                        restores: !matches!(
+                            start.create.source,
+                            agentrun_node::StartSource::Template { .. }
+                        ),
                     }),
                 };
                 let accepted = match accepted {
@@ -1246,10 +1250,11 @@ fn start_accepted<D: Driver + 'static>(
     shared: &Shared<D>,
     engine: &Engine<D>,
     operation: &str,
-    start: WorkloadStart,
+    mut start: WorkloadStart,
     accepted: &AcceptedCreate<D>,
     asked_for: fetch::Asked,
 ) -> Result<Step, NodeApiError> {
+    start.options.place_held = accepted.holds_place();
     if start.create.budget.is_zero() {
         return Err(NodeApiError::from(EngineError::Refused {
             refusal: Refusal::classify(
@@ -1817,7 +1822,7 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             SandboxId::create_attempt(tenant, operation, identity.instance(), identity.node_tag());
         let outcome = self
             .shared
-            .run(LaneKind::Mutations, move |engine| {
+            .run(LaneKind::Ends, move |engine| {
                 Ok(engine.cancel_create(sandbox, Some(operation))?)
             })
             .await

@@ -3280,6 +3280,11 @@
       "string",
       "null"
      ]
+    },
+    "sealed_at": {
+     "type": "integer",
+     "format": "int64",
+     "description": "Of a fork: when its coordinator recorded the seal, Unix milliseconds. Its children have their time from then on."
     }
    }
   },
@@ -6453,6 +6458,7 @@
     "not_here",
     "attempt_cancelled",
     "attempt_expired",
+    "sandbox_not_ready",
     "snapshot_not_ready",
     "snapshot_not_restorable",
     "no_warm",
@@ -8695,6 +8701,11 @@
      "format": "int32",
      "minimum": 100,
      "maximum": 600000
+    },
+    "not_after_ms": {
+     "type": "integer",
+     "format": "int64",
+     "description": "Unix milliseconds. Past it nobody waits for the capture: a node that did not begin it runs no hook and captures nothing."
     },
     "drop_page_cache": {
      "type": "boolean",

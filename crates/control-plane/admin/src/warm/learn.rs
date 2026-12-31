@@ -53,7 +53,7 @@ fn lesson_of(code: InternalErrorCode) -> Lesson {
         Code::SnapshotNotReady => Lesson::Refused(Reason::SnapshotNotReady),
         Code::SnapshotNotRestorable => Lesson::Refused(Reason::SnapshotNotRestorable),
         Code::NotFound => Lesson::Refused(Reason::TemplateUnavailable),
-        Code::WarmNotReady => Lesson::Refused(Reason::NotReady),
+        Code::WarmNotReady | Code::SandboxNotReady => Lesson::Refused(Reason::NotReady),
         Code::InvalidRequest
         | Code::UnsupportedCombination
         | Code::Unauthenticated

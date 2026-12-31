@@ -54,6 +54,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) holds: crate::mobility::HoldFlights,
     /// The startup builds this process started.
     pub(crate) prepares: Arc<crate::prepare::StartupBuilds>,
+    /// The fork sources this process took.
+    pub(crate) sources: Arc<crate::sources::ForkSources>,
     /// The startup checkpoints of the accepted template targets, and their lay-out.
     pub(crate) startups: Arc<crate::startups::PushedStartups>,
     /// The distribution owner of pushed templates.
@@ -83,6 +85,19 @@ impl<D: Driver + 'static> Shared<D> {
         let lanes = self.engine.lanes();
         lanes
             .run_take(sandbox.tenant(), move || call(&engine))
+            .await?
+    }
+
+    /// Runs a capture of `sandbox` in the lane of captures, within its tenant's share.
+    pub(crate) async fn run_capture<R, F>(&self, sandbox: &SandboxId, call: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Engine<D>) -> Result<R> + Send + 'static,
+    {
+        let engine = self.engine.clone();
+        let lanes = self.engine.lanes();
+        lanes
+            .run_capture(sandbox.tenant(), move || call(&engine))
             .await?
     }
 
@@ -266,6 +281,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 targets: parking_lot::Mutex::new(crate::targets::Targets::default()),
                 holds: crate::mobility::HoldFlights::default(),
                 prepares: crate::prepare::StartupBuilds::new(),
+                sources: crate::sources::ForkSources::new(),
                 startups: crate::startups::PushedStartups::new(),
                 templates: crate::distribution::PushedTemplates::new(),
                 tools: crate::tools_push::PushedTools::new(),

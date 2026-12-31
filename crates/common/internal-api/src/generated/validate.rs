@@ -1383,6 +1383,7 @@ pub const ENUMERATIONS: &[(&str, &[&str])] = &[
             "not_here",
             "attempt_cancelled",
             "attempt_expired",
+            "sandbox_not_ready",
             "snapshot_not_ready",
             "snapshot_not_restorable",
             "no_warm",
@@ -7455,6 +7456,9 @@ fn check_artifact_progress(v: &Value, at: &At<'_>) -> R {
                     "not string or null",
                 )?;
             }
+            "sealed_at" => {
+                refuse(!(is_integer(x88)), at89, "not integer")?;
+            }
             _ => {
                 return at89.fail("unknown field");
             }
@@ -12246,6 +12250,7 @@ fn check_internal_error_code(v: &Value, at: &At<'_>) -> R {
                     | "not_here"
                     | "attempt_cancelled"
                     | "attempt_expired"
+                    | "sandbox_not_ready"
                     | "snapshot_not_ready"
                     | "snapshot_not_restorable"
                     | "no_warm"
@@ -15340,6 +15345,9 @@ fn check_node_fork_source_request(v: &Value, at: &At<'_>) -> R {
                 refuse(!(is_integer(x734)), at735, "not integer")?;
                 refuse(below(x734, 100), at735, "below 100")?;
                 refuse(above(x734, 600000), at735, "above 600000")?;
+            }
+            "not_after_ms" => {
+                refuse(!(is_integer(x734)), at735, "not integer")?;
             }
             "drop_page_cache" => {
                 refuse(!(x734.is_boolean()), at735, "not boolean")?;

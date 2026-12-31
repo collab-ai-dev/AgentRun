@@ -799,6 +799,8 @@ pub struct Script {
     pub abort_before_checkpoint: Vec<SandboxId>,
     /// An abort of `before_checkpoint` asks for a pause of the disks alone at an expiry.
     pub abort_to_disks_alone: bool,
+    /// How long each hook runs.
+    pub hook_lasts: Duration,
     /// Every hook the guest ran.
     pub hooks: Vec<(SandboxId, HookPoint, String)>,
     /// Every size the guest was asked to online.
@@ -886,6 +888,10 @@ impl GuestAgent for FakeGuest {
         script
             .hooks
             .push((target.sandbox_id, point, key.to_owned()));
+        let lasts = script.hook_lasts;
+        drop(script);
+        std::thread::sleep(lasts);
+        let script = self.script.lock();
         if point == HookPoint::BeforeCheckpoint
             && script.abort_before_checkpoint.contains(&target.sandbox_id)
         {
@@ -1177,6 +1183,15 @@ impl TestNode {
         tune: impl FnOnce(&mut EngineSettings, &mut NodeApiSettings),
         start: bool,
     ) -> TestNode {
+        TestNode::hooked(TemplateHooks::default(), tune, start)
+    }
+
+    /// As [`TestNode::build`], of a node whose templates declare `hooks`.
+    pub fn hooked(
+        hooks: TemplateHooks,
+        tune: impl FnOnce(&mut EngineSettings, &mut NodeApiSettings),
+        start: bool,
+    ) -> TestNode {
         let dir = tempfile::Builder::new().prefix("na").tempdir().unwrap();
         let mut settings =
             EngineSettings::new(dir.path(), dir.path().join("run"), dir.path(), ceiling());
@@ -1202,7 +1217,7 @@ impl TestNode {
         });
         let assembly = Arc::new(FakeAssembly {
             dir: dir.path().to_path_buf(),
-            hooks: TemplateHooks::default(),
+            hooks,
             released: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
         });

@@ -84,7 +84,7 @@ pub(crate) async fn handoff_pause<D: Driver + 'static>(
     let record = handoff_record(plan)?;
     let owner = shared.owner.clone();
     let view = shared
-        .run(LaneKind::Mutations, move |engine| {
+        .run_capture(&sandbox, move |engine| {
             let view = engine.handoff_pause(sandbox, mutation, record)?;
             node_record(&view, &owner, beside(engine, &view))
         })

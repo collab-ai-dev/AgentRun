@@ -17,8 +17,6 @@ pub struct HostFacts {
     pub page_size: u64,
     /// The kernel tracks soft-dirty pages.
     pub soft_dirty: bool,
-    /// `vhost_vsock` is loaded.
-    pub vhost_vsock: bool,
 }
 
 /// The bounds of the placement channel and its creates.

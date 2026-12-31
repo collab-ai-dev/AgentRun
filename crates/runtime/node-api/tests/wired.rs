@@ -10,8 +10,8 @@ use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::validate::Validated;
 use agentrun_launch::Charge;
-use agentrun_node::SnapshotRequest;
 use agentrun_node::subsystems::StartAssembly as _;
+use agentrun_node::{LaneKind, SnapshotRequest};
 use http::StatusCode;
 use serde_json::{Value, json};
 use support::{CONTROL, TEMPLATE, TestNode, call, tenant};
@@ -117,6 +117,42 @@ fn restore_body(
         "expires_at": lease_until + 600_000,
         "network_authority": {"mandatory_epoch": 0},
         "archive_target": "none",
+    })
+}
+
+/// The start of a fork's child from `artifact` on `node`, a sandbox of its own at each call.
+fn child_body(node: &TestNode, artifact: &agentrun_identity::ArtifactId, virt: &str) -> Value {
+    let body = restore_body(node, artifact, 1, now_ms());
+    let spec = &body["restore_spec"];
+    json!({
+        "request_id": Uuid::now_v7(),
+        "expected_instance": {"node_id": "node1", "instance_uid": node.instance().uuid()},
+        "operation_id": Uuid::now_v7(),
+        "operation_digest": SemanticDigest::of_bytes(b"fork").to_string(),
+        "slot": 3,
+        "sandbox_id": SandboxId::standalone_create(tenant(), node.tag()),
+        "tenant_id": tenant().as_str(),
+        "source": sealed(node, artifact),
+        "virt": virt,
+        "resources": spec["resources"],
+        "class": "latency_sensitive",
+        "limits": {"disk": null, "egress": null},
+        "effective_lifecycle": spec["effective_lifecycle"],
+        "network": {
+            "egress_mode": "native",
+            "required_capabilities": [],
+            "adapter_profile_version": 1,
+            "inspection": "packet",
+            "policy": {"mandatory_epoch": 0, "restrictions": []},
+        },
+        "labels": {},
+        "remote_memory": ["device"],
+        "rootfs": ["assembled"],
+        "archive_target": "object_storage",
+        "archive_after_secs": 90,
+        "replica_period_secs": 60,
+        "memory_guard": {"early_kill": false},
+        "idle_reclaim": {"after_secs": 60, "min_growth_mib": 32, "max_cpu_millicores": 50},
     })
 }
 
@@ -290,38 +326,7 @@ async fn a_restore_and_a_fork_s_child_start_on_no_node_of_another_kind() {
     let status = call(&router, "POST", &path, Some(CONTROL), &[], Some(status)).await;
     assert_eq!(status.body["state"], "unknown");
 
-    let child = |virt: &str| {
-        json!({
-            "request_id": Uuid::now_v7(),
-            "expected_instance": {"node_id": "node1", "instance_uid": node.instance().uuid()},
-            "operation_id": Uuid::now_v7(),
-            "operation_digest": SemanticDigest::of_bytes(b"fork").to_string(),
-            "slot": 3,
-            "sandbox_id": SandboxId::standalone_create(tenant(), node.tag()),
-            "tenant_id": tenant().as_str(),
-            "source": sealed(&node, &artifact),
-            "virt": virt,
-            "resources": body["restore_spec"]["resources"],
-            "class": "latency_sensitive",
-            "limits": {"disk": null, "egress": null},
-            "effective_lifecycle": body["restore_spec"]["effective_lifecycle"],
-            "network": {
-                "egress_mode": "native",
-                "required_capabilities": [],
-                "adapter_profile_version": 1,
-                "inspection": "packet",
-                "policy": {"mandatory_epoch": 0, "restrictions": []},
-            },
-            "labels": {},
-            "remote_memory": ["device"],
-            "rootfs": ["assembled"],
-            "archive_target": "object_storage",
-            "archive_after_secs": 90,
-            "replica_period_secs": 60,
-            "memory_guard": {"early_kill": false},
-            "idle_reclaim": {"after_secs": 60, "min_growth_mib": 32, "max_cpu_millicores": 50},
-        })
-    };
+    let child = |virt: &str| child_body(&node, &artifact, virt);
     for (virt, outcome) in [("pvm", "rejected"), ("hardware", "ready"), ("any", "ready")] {
         let path = "/internal/v1/sandboxes:materialize";
         let answer = call(&router, "POST", path, Some(CONTROL), &[], Some(child(virt))).await;
@@ -1251,4 +1256,103 @@ async fn disposition_answers_the_sandbox_a_take_of_running_stock_took() {
     valid::<internal::NodeOperationDisposition>(&disposition.body);
     assert_eq!(disposition.body["disposition"], "applied");
     assert_eq!(disposition.body["sandbox"]["sandbox_id"], stock.to_string());
+}
+
+/// A node whose restore gate has `places` and whose starts lane has one.
+fn narrow(places: u64) -> TestNode {
+    let tune = |settings: &mut agentrun_node::EngineSettings, _: &mut _| {
+        settings.max_concurrent_restores = places;
+        settings.lanes.starts = 1;
+    };
+    TestNode::build(tune, true)
+}
+
+/// Waits until `holds`.
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !holds() {
+        assert!(std::time::Instant::now() < end, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_past_the_gate_is_refused_while_the_ones_before_it_wait_for_the_lane() {
+    let node = narrow(2);
+    let router = node.router();
+    let artifact = snapshot(&node);
+    // One start holds the lane.
+    let engine = node.engine().clone();
+    let (over, ends) = std::sync::mpsc::channel::<()>();
+    let start = tokio::spawn(async move {
+        let lanes = engine.lanes();
+        lanes
+            .run(LaneKind::Starts, move || ends.recv().is_ok())
+            .await
+    });
+    let engine = node.engine();
+    let lane = engine.lanes().lane(LaneKind::Starts);
+    until("the lane is taken", || lane.busy() == 1).await;
+    let restore = |sandbox: SandboxId| {
+        let body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+        let router = router.clone();
+        let path = verb(&sandbox, "restore");
+        async move { call(&router, "POST", &path, Some(CONTROL), &[], Some(body)).await }
+    };
+    let sandbox = || SandboxId::standalone_create(tenant(), node.tag());
+    let waiting = [(); 2].map(|()| tokio::spawn(restore(sandbox())));
+    until("both have a place", || engine.restores_held() == 2).await;
+
+    let third = sandbox();
+    let asked = std::time::Instant::now();
+    let refused = restore(third).await;
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.code(), "capacity_unavailable", "{:#}", refused.body);
+    assert!(engine.get(third).is_err(), "nothing was written");
+
+    over.send(()).unwrap();
+    assert!(start.await.unwrap().unwrap());
+    for restored in waiting {
+        let restored = restored.await.unwrap();
+        assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    }
+    assert_eq!(engine.restores_held(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_s_child_waits_for_the_gate_beside_the_lane() {
+    let node = narrow(1);
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let engine = node.engine();
+    let held = engine.hold_restore().unwrap();
+    let child = || {
+        let body = child_body(&node, &artifact, "any");
+        let router = router.clone();
+        tokio::spawn(async move {
+            let path = "/internal/v1/sandboxes:materialize";
+            call(&router, "POST", path, Some(CONTROL), &[], Some(body)).await
+        })
+    };
+    let first = child();
+    until("the first waits", || engine.restores_waiting() == 1).await;
+    let gone = child();
+    until("the second waits", || engine.restores_waiting() == 2).await;
+    // The lane's one place is free for a start that needs none of the gate's.
+    assert_eq!(engine.lanes().lane(LaneKind::Starts).busy(), 0);
+    let starter = engine.clone();
+    let boot = node.boot_request(SandboxId::standalone_create(tenant(), node.tag()));
+    let started = (engine.lanes())
+        .run(LaneKind::Starts, move || starter.create(boot).is_ok())
+        .await;
+    assert!(started.unwrap());
+    // A child whose coordinator went away leaves its place in the queue.
+    gone.abort();
+    assert!(gone.await.is_err());
+    until("the second is gone", || engine.restores_waiting() == 1).await;
+    drop(held);
+    let ready = first.await.unwrap();
+    assert_eq!(ready.body["outcome"], "ready", "{:#}", ready.body);
+    until("its place is free", || engine.restores_held() == 0).await;
 }

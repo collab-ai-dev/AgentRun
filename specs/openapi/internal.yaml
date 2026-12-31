@@ -4517,6 +4517,7 @@ components:
             - {type: "null"}
         ready_revision: {type: [integer, "null"], format: int64, minimum: 1}
         error: {type: [string, "null"]}
+        sealed_at: {type: integer, format: int64, description: "Of a fork: when its coordinator recorded the seal, Unix milliseconds. Its children have their time from then on."}
     ArtifactProgressState: {type: string, enum: [building, sealed, publishing, ready, publication_failed]}
     ArtifactProviderIdentity:
       type: object
@@ -5875,7 +5876,7 @@ components:
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     InternalErrorCode:
       type: string
-      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, not_capturable, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
+      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, not_capturable, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, sandbox_not_ready, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
       x-internal-only: [node_registration_required, anchor_superseded, auth_epoch_conflict, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, no_warm, stock_held, warm_ceiling, warm_not_ready]
     InternalOperationChild:
       type: object
@@ -6685,6 +6686,7 @@ components:
         child_plan_digest: {$ref: "#/components/schemas/ManifestDigest"}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         hook_timeout_ms: {type: integer, format: int32, minimum: 100, maximum: 600000}
+        not_after_ms: {type: integer, format: int64, description: "Unix milliseconds. Past it nobody waits for the capture: a node that did not begin it runs no hook and captures nothing."}
         drop_page_cache: {type: boolean, default: false}
     NodeForkSourceSealed:
       type: object

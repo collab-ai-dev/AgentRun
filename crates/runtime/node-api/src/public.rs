@@ -577,7 +577,7 @@ async fn delete<D: Driver + 'static>(
         )?;
         record_verb(
             &shared,
-            LaneKind::Mutations,
+            LaneKind::Ends,
             sandbox,
             mutation,
             move |engine| match engine.kill(sandbox, mutation) {
@@ -651,7 +651,7 @@ async fn action_inner<D: Driver + 'static>(
             };
             record_verb(
                 shared,
-                LaneKind::Mutations,
+                LaneKind::Captures,
                 sandbox,
                 mutation,
                 move |engine| Ok(engine.pause(sandbox, pause)?),
@@ -892,7 +892,7 @@ async fn snapshot<D: Driver + 'static>(
         hook_timeout_ms: request.hook_timeout_ms,
     };
     let (answer, replayed) = shared
-        .run(LaneKind::Mutations, move |engine| {
+        .run_capture(&sandbox, move |engine| {
             let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
             let outcome = engine.snapshot(sandbox, snapshot)?;
             let view = &outcome.sandbox;
