@@ -57,6 +57,35 @@ pub enum ForwardedKey {
     Second,
 }
 
+/// How a request for a desktop's screen ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum ScreenOutcome {
+    /// A picture went out.
+    Sent,
+    /// The client has the picture: it was read and not encoded.
+    Unchanged,
+    /// The node read as many screens as it may.
+    Busy,
+    /// No framebuffer, or one that cannot be read.
+    Failed,
+}
+
+/// How a pointer request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum PointerOutcome {
+    /// Every action was done.
+    Done,
+    /// Nothing was done: another request of the sandbox ran, or the guest took no events.
+    Busy,
+    /// No device, or one that stopped in the middle.
+    Failed,
+}
+
+/// The edges of a screen's encode, in seconds.
+pub const SCREEN_EDGES: [f64; 8] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
+
 /// The direction of relayed bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 pub enum Direction {
@@ -111,6 +140,13 @@ pub struct IngressMetrics {
     pub sdk_cuts_total: Counter,
     /// Drained closes of SDK routes acknowledged.
     pub sdk_closes_total: Counter,
+    /// Requests for the screens of desktop guests, by how they ended.
+    pub desktop_screens_total: Counter<ScreenOutcome, { ScreenOutcome::CARDINALITY }>,
+    /// The time that a changed screen takes to become a picture.
+    #[metric(buckets = SCREEN_EDGES)]
+    pub desktop_screen_encode_seconds: Histogram<8>,
+    /// Pointer requests of desktop guests, by how they ended.
+    pub desktop_pointers_total: Counter<PointerOutcome, { PointerOutcome::CARDINALITY }>,
     /// Network channel connections the process refused or ended for a broken rule.
     pub channel_refusals_total: Counter,
 }

@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::body::{Body, BodyError, empty};
 use crate::config::IngressConfig;
 use crate::control::ControlLink;
+use crate::desktop::screen::Screens;
 use crate::guest::{AGENT_PORT, FORWARD_PORT, Forwarded, GuestDial, forward};
 use crate::metrics::{ForwardedKey, METRICS, RefusalLabel};
 use crate::refusal::{Refusal, RefusalReason};
@@ -77,6 +78,7 @@ pub struct Ingress<D> {
     pub(crate) config: IngressConfig,
     pub(crate) stops: Stops,
     pub(crate) stalls: Arc<StallTable>,
+    screens: Screens,
 }
 
 impl<D> std::fmt::Debug for Ingress<D> {
@@ -120,6 +122,7 @@ impl<D: GuestDial> Ingress<D> {
             config,
             stops,
             stalls: StallTable::new(StallBounds::default()),
+            screens: Screens::for_this_host(),
         }
     }
 
@@ -262,9 +265,9 @@ impl<D: GuestDial> Ingress<D> {
             _ => self.config.stream_idle_timeout,
         };
 
-        // Desktop routes reach the VM's devices with no session.
+        // Desktop routes reach the VM's devices with no session; they mark the sandbox in use.
         if parsed.target.is_desktop() {
-            return crate::desktop::serve(request, &parsed, &slot.route).await;
+            return crate::desktop::serve(request, &parsed, &slot, &self.screens).await;
         }
 
         // 5. A session.

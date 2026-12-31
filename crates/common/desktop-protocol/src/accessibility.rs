@@ -126,10 +126,12 @@ impl Bounded for AccessibilityRequest {
                     }
                 );
                 ensure!(
-                    *elements <= MAX_TREE_ELEMENTS,
+                    (1..=MAX_TREE_ELEMENTS).contains(elements),
                     OutOfBoundsSnafu {
                         what,
-                        reason: format!("{elements} elements are over {MAX_TREE_ELEMENTS}"),
+                        reason: format!(
+                            "{elements} elements are not between 1 and {MAX_TREE_ELEMENTS}"
+                        ),
                     }
                 );
             }

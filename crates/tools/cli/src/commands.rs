@@ -166,7 +166,7 @@ async fn metrics(global: &Global, args: &MetricsArgs) -> Result<Outcome, CliErro
     let path = file.display().to_string();
     crate::desktop::write_private(file, &exposition)
         .context(WriteFileSnafu { path: path.clone() })?;
-    print(Output::MetricsFile {
+    print(Output::File {
         file: path,
         bytes: exposition.len(),
     })

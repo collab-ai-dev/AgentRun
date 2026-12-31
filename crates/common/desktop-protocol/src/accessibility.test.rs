@@ -41,7 +41,7 @@ fn element(pid: i32, indexes: Vec<u32>) -> Element {
 fn every_request_round_trips() {
     for json in [
         r#"{"operation":"tree","application":42,"depth":64,"elements":4096}"#,
-        r#"{"operation":"tree","application":null,"depth":0,"elements":0}"#,
+        r#"{"operation":"tree","application":null,"depth":0,"elements":1}"#,
         r#"{"operation":"element_at","x":10.5,"y":20.0}"#,
         r#"{"operation":"press","element":{"application":42,"indexes":[0,3],"role":"AXButton"}}"#,
         r#"{"operation":"set_value","element":{"application":42,"indexes":[],"role":"AXTextField"},"value":"hello"}"#,
@@ -266,4 +266,21 @@ fn an_answer_must_fit_its_request() {
     })
     .unwrap();
     assert!(at.check_answer(&AccessibilityAnswer::Done {}).is_err());
+}
+
+#[test]
+fn a_tree_read_asks_for_one_element_at_least() {
+    for (elements, is_taken) in [
+        (0, false),
+        (1, true),
+        (MAX_TREE_ELEMENTS, true),
+        (MAX_TREE_ELEMENTS + 1, false),
+    ] {
+        let request = AccessibilityRequest::Tree {
+            application: None,
+            depth: 1,
+            elements,
+        };
+        assert_eq!(request.check().is_ok(), is_taken, "{elements}");
+    }
 }

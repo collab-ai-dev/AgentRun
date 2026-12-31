@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 
 use agentrun_desktop_protocol::bounds::{
-    MAX_TREE_DEPTH, MAX_TREE_ELEMENTS, MAX_WHEEL_NOTCHES, POINTER_ACTIONS,
+    MAX_SECTION_ERROR_CHARS, MAX_SECTION_OUTPUT_CHARS, MAX_TREE_DEPTH, MAX_TREE_ELEMENTS,
+    MAX_WHEEL_NOTCHES, POINTER_ACTIONS, WINDOWS_DIAGNOSTIC_SECTIONS,
 };
 use agentrun_desktop_protocol::{
     AccessibilityAnswer, AccessibilityRequest, Application, BrowserDesktop, CertificateDescriptor,
@@ -256,7 +257,7 @@ fn every_frame_the_crate_writes_validates_against_its_schema() {
             value_of(&AccessibilityRequest::Tree {
                 application: Some(-7),
                 depth: 0,
-                elements: 0,
+                elements: 1,
             }),
         ),
         (
@@ -340,12 +341,14 @@ fn every_frame_the_crate_writes_validates_against_its_schema() {
             value_of(&WindowsDiagnostics {
                 version: 1,
                 collected_utc: "2026-12-01T00:00:00Z".to_string(),
-                sections: vec![WindowsDiagnosticSection {
-                    name: "rdp".to_string(),
-                    output: "ok".to_string(),
-                    error: None,
-                    truncated: false,
-                }],
+                sections: WINDOWS_DIAGNOSTIC_SECTIONS
+                    .map(|name| WindowsDiagnosticSection {
+                        name: name.to_string(),
+                        output: "ok".to_string(),
+                        error: None,
+                        truncated: false,
+                    })
+                    .to_vec(),
             }),
         ),
     ];
@@ -511,10 +514,31 @@ fn the_bounds_the_schema_carries_are_the_crates() {
     let defs = &schema["$defs"];
     let tree = &defs["AccessibilityRequest"]["oneOf"][0]["properties"];
     assert_eq!(tree["depth"]["maximum"], json!(MAX_TREE_DEPTH));
+    assert_eq!(tree["elements"]["minimum"], json!(1));
     assert_eq!(tree["elements"]["maximum"], json!(MAX_TREE_ELEMENTS));
     let actions = &defs["PointerRequest"]["properties"]["actions"];
     assert_eq!(actions["minItems"], json!(POINTER_ACTIONS.start()));
     assert_eq!(actions["maxItems"], json!(POINTER_ACTIONS.end()));
+    let whole = &defs["WindowsDiagnostics"]["properties"];
+    assert_eq!(
+        whole["version"]["const"],
+        json!(WindowsDiagnostics::VERSION)
+    );
+    for bound in ["minItems", "maxItems"] {
+        assert_eq!(
+            whole["sections"][bound],
+            json!(WINDOWS_DIAGNOSTIC_SECTIONS.len())
+        );
+    }
+    let section = &defs["WindowsDiagnosticSection"]["properties"];
+    assert_eq!(
+        section["output"]["maxLength"],
+        json!(MAX_SECTION_OUTPUT_CHARS)
+    );
+    assert_eq!(
+        section["error"]["oneOf"][0]["maxLength"],
+        json!(MAX_SECTION_ERROR_CHARS)
+    );
     let notches = &defs["PointerAction"]["oneOf"][3]["properties"]["notches"];
     assert_eq!(notches["minimum"], json!(-MAX_WHEEL_NOTCHES));
     assert_eq!(notches["maximum"], json!(MAX_WHEEL_NOTCHES));

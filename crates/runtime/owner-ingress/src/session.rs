@@ -12,6 +12,7 @@ use agentrun_identity::Run;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::desktop::screen::ScreenTurns;
 use crate::metrics::METRICS;
 use crate::sdk::SdkGate;
 
@@ -34,8 +35,13 @@ pub(crate) struct SandboxSessions {
     binding: Mutex<Binding>,
     /// Whether a session opened since the process started.
     had_session: AtomicBool,
-    /// When the last session closed, Unix seconds.
+    /// When the last session closed, or a desktop request that opens none was last served, Unix
+    /// seconds.
     last_closed: AtomicI64,
+    /// The reads of the sandbox's screen.
+    pub(crate) screen: ScreenTurns,
+    /// Whether a pointer request runs.
+    is_pointed: AtomicBool,
     /// The way to the sandbox's SDK daemon.
     pub(crate) sdk: Arc<SdkGate>,
 }
@@ -53,6 +59,8 @@ impl SandboxSessions {
             }),
             had_session: AtomicBool::new(false),
             last_closed: AtomicI64::new(0),
+            screen: ScreenTurns::default(),
+            is_pointed: AtomicBool::new(false),
             sdk: Arc::default(),
         }
     }
@@ -96,6 +104,21 @@ impl SandboxSessions {
         binding.ended.clone()
     }
 
+    /// Marks the sandbox in use at `now_secs`, by a request that opens no session.
+    pub(crate) fn mark_active(&self, now_secs: i64) {
+        self.last_closed.fetch_max(now_secs, Ordering::AcqRel);
+        self.had_session.store(true, Ordering::Release);
+    }
+
+    /// The sandbox's one place for a pointer request; none while another has it. Two at once
+    /// would make drags of each other's clicks.
+    pub(crate) fn point(self: &Arc<Self>) -> Option<PointerTurn> {
+        let was = self.is_pointed.swap(true, Ordering::AcqRel);
+        (!was).then(|| PointerTurn {
+            sessions: Arc::clone(self),
+        })
+    }
+
     /// The sessions open now.
     #[cfg(test)]
     pub(crate) fn open(&self) -> u32 {
@@ -112,6 +135,25 @@ impl SandboxSessions {
             return Some(Ok(()));
         }
         Some(Err(self.last_closed.load(Ordering::Acquire)))
+    }
+}
+
+/// The place of a pointer request, given back when it drops.
+#[derive(Debug)]
+pub(crate) struct PointerTurn {
+    sessions: Arc<SandboxSessions>,
+}
+
+impl PointerTurn {
+    /// The sessions of its sandbox.
+    pub(crate) fn sessions(&self) -> &SandboxSessions {
+        &self.sessions
+    }
+}
+
+impl Drop for PointerTurn {
+    fn drop(&mut self) {
+        self.sessions.is_pointed.store(false, Ordering::Release);
     }
 }
 

@@ -1,14 +1,18 @@
-//! Windows desktops. A desktop opens on demand: the client saves a [`DesktopGrant`], the guest's
-//! one-shot helper sets up the account and the RDP listener that the grant names, and answers with
-//! the certificate's digest, which every client compares before it sends the password.
+//! What a desktop guest's one-shot programs answer, run through authenticated exec.
+//!
+//! - **Windows desktops** open on demand: the client saves a [`DesktopGrant`], the guest's helper
+//!   sets up the account and the RDP listener that the grant names, and answers with the
+//!   certificate's digest, which every client compares before it sends the password.
+//! - **macOS desktops** are read and worked through their accessibility tree, one request at a time.
+//! - **Windows diagnostics** are collected on request, for a login or a service that failed.
 
 use std::time::Duration;
 
 use agentrun_desktop_protocol::bounds::MAX_HELPER_ANSWER_BYTES;
 use agentrun_desktop_protocol::{
-    BrowserDesktop, BrowserOrigin, CertificateDescriptor, DesktopGrant, DesktopPassword,
-    DesktopProxyAccess, DesktopRequest, GrantId, Helper, HelperAnswer, HelperExit, HelperRequest,
-    Secret,
+    AccessibilityAnswer, AccessibilityRequest, BrowserDesktop, BrowserOrigin,
+    CertificateDescriptor, DesktopGrant, DesktopPassword, DesktopProxyAccess, DesktopRequest,
+    GrantId, Helper, HelperAnswer, HelperExit, HelperRequest, Secret, WindowsDiagnostics,
 };
 use agentrun_identity::SandboxId;
 use snafu::ResultExt;
@@ -21,6 +25,16 @@ use crate::error::{DesktopSnafu, Error, HelperSnafu, Result, TimeoutSnafu, TlsSn
 /// The bound of one helper call: a first open creates an account and a certificate, a close waits
 /// for the user's programs.
 pub const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The bound of one accessibility request, where the client's bound of a helper is not shorter: a
+/// tree read gives up after 30 seconds.
+pub const ACCESSIBILITY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The bound of the Windows diagnostics, where the client's bound of a helper is not shorter.
+pub const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// What an error calls the Windows diagnostics.
+const DIAGNOSTICS: &str = "the Windows diagnostics";
 
 /// How long a helper that ran out of time may take to be ended.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,7 +122,7 @@ impl Client {
         let descriptor = self.desktop_open(grant).await?;
         let pin = descriptor.certificate_sha256.ok_or_else(|| {
             HelperSnafu {
-                helper: Helper::Windows,
+                helper: Helper::Windows.name(),
                 exit: Some(HelperExit::Answered),
                 message: "an open desktop has no certificate".to_string(),
             }
@@ -137,6 +151,37 @@ impl Client {
         })
     }
 
+    /// Asks the accessibility helper of a macOS guest one thing: an application's elements, the
+    /// element at a point, a press, a value, the focus, or keys. A refusal that `is_retryable` is
+    /// an application that did not answer in time; it may have done an action all the same.
+    pub async fn accessibility(
+        &self,
+        sandbox: &SandboxId,
+        request: &AccessibilityRequest,
+    ) -> Result<AccessibilityAnswer> {
+        let request = HelperRequest::MacOs(request.clone());
+        let output = self.helper(sandbox, &request).await?;
+        match request.decode_answer(&output).context(DesktopSnafu)? {
+            HelperAnswer::Accessibility(answer) => Ok(answer),
+            HelperAnswer::Descriptor(_) => other_system(Helper::MacOs),
+        }
+    }
+
+    /// Collects what a Windows guest says of its services, sessions, network, devices and last
+    /// events. It holds the tenant's data: keep it where only its reader can read it.
+    pub async fn windows_diagnostics(&self, sandbox: &SandboxId) -> Result<WindowsDiagnostics> {
+        let output = self
+            .one_shot(
+                sandbox,
+                DIAGNOSTICS,
+                &ExecRequest::new(WindowsDiagnostics::COMMAND),
+                WindowsDiagnostics::input(),
+                self.inner.helper_timeout.min(DIAGNOSTICS_TIMEOUT),
+            )
+            .await?;
+        WindowsDiagnostics::decode(&output).context(DesktopSnafu)
+    }
+
     async fn windows_helper(
         &self,
         sandbox: &SandboxId,
@@ -146,27 +191,37 @@ impl Client {
         let output = self.helper(sandbox, &request).await?;
         match request.decode_answer(&output).context(DesktopSnafu)? {
             HelperAnswer::Descriptor(descriptor) => Ok(descriptor),
-            HelperAnswer::Accessibility(_) => HelperSnafu {
-                helper: Helper::Windows,
-                exit: Some(HelperExit::Answered),
-                message: "it answered for another system".to_string(),
-            }
-            .fail(),
+            HelperAnswer::Accessibility(_) => other_system(Helper::Windows),
         }
     }
 
-    /// Runs a one-shot helper through authenticated exec, its request on standard input: no
-    /// argument of a process holds it. Every wait together has the client's
-    /// bound of a helper.
     async fn helper(&self, sandbox: &SandboxId, request: &HelperRequest) -> Result<Vec<u8>> {
         let helper = request.helper();
-        let mut input = request.encode().context(DesktopSnafu)?;
-        let bound = self.inner.helper_timeout;
+        let bound = match helper {
+            Helper::Windows => self.inner.helper_timeout,
+            Helper::MacOs => self.inner.helper_timeout.min(ACCESSIBILITY_TIMEOUT),
+        };
+        let input = request.encode().context(DesktopSnafu)?;
+        let program = ExecRequest::new([helper.path()]);
+        self.one_shot(sandbox, helper.name(), &program, input, bound)
+            .await
+    }
+
+    /// Runs a program of the guest through authenticated exec to its end, `input` on its standard
+    /// input: no argument of a process holds a secret. Every wait together has `bound`.
+    async fn one_shot(
+        &self,
+        sandbox: &SandboxId,
+        name: &'static str,
+        program: &ExecRequest,
+        mut input: Vec<u8>,
+        bound: Duration,
+    ) -> Result<Vec<u8>> {
         let deadline = Instant::now() + bound;
         let expired = || TimeoutSnafu { timeout: bound }.build();
         let start = async {
             let agent = self.agent(sandbox).await?;
-            let execution = agent.exec(&ExecRequest::new([helper.path()])).await?;
+            let execution = agent.exec(program).await?;
             Ok::<_, Error>((agent, execution))
         };
         // The connection carries the execution: it stays open as long.
@@ -180,7 +235,7 @@ impl Client {
             Outcome::of(&mut execution).await
         };
         match timeout_at(deadline, work).await {
-            Ok(outcome) => outcome?.answer(helper),
+            Ok(outcome) => outcome?.answer(name),
             Err(_) => {
                 // It would go on without a reader, and hold the lock the next helper waits for.
                 let _ = timeout(KILL_TIMEOUT, execution.kill(None)).await;
@@ -188,6 +243,15 @@ impl Client {
             }
         }
     }
+}
+
+fn other_system<T>(helper: Helper) -> Result<T> {
+    HelperSnafu {
+        helper: helper.name(),
+        exit: Some(HelperExit::Answered),
+        message: "it answered for another system".to_string(),
+    }
+    .fail()
 }
 
 /// How a helper ended.
@@ -239,7 +303,7 @@ impl Outcome {
     }
 
     /// The helper's answer, or its refusal in its own words.
-    fn answer(self, helper: Helper) -> Result<Vec<u8>> {
+    fn answer(self, helper: &'static str) -> Result<Vec<u8>> {
         let (exit, message) = match &self.setup {
             Some(setup) => (
                 None,

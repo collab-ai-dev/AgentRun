@@ -548,3 +548,47 @@ fn the_disk_versions_of_a_tenant_show_their_state_and_the_usage_its_bounds() {
     );
     assert_eq!(usage.json()["next_cursor"], serde_json::Value::Null);
 }
+
+#[test]
+fn an_accessibility_tree_is_a_line_for_each_element_and_obeys_no_guest() {
+    let element = |indexes: Vec<u32>, title: &str| agentrun_sdk::Element {
+        path: agentrun_sdk::ElementPath {
+            application: 412,
+            indexes,
+            role: "AXButton".to_string(),
+        },
+        subrole: None,
+        title: Some(title.to_string()),
+        description: None,
+        value: Some(String::new()),
+        frame: Some(agentrun_sdk::Frame {
+            x: 10.0,
+            y: 20.5,
+            width: 100.0,
+            height: 30.0,
+        }),
+        enabled: true,
+        focused: false,
+        actions: vec!["AXPress".to_string()],
+        children: 0,
+    };
+    let tree = Output::Accessibility(Box::new(AccessibilityAnswer::Tree {
+        application: agentrun_sdk::Application {
+            pid: 412,
+            name: Some("Finder".to_string()),
+        },
+        elements: vec![element(vec![], "Top"), element(vec![0, 3], "a\u{1b}[2J")],
+        truncated: true,
+    }));
+    assert_eq!(
+        tree.render(Format::Text),
+        "process 412 Finder\n\
+         / AXButton title=\"Top\" at 10,20.5 100x30\n    \
+         /0/3 AXButton title=\"a [2J\" at 10,20.5 100x30\n\
+         (there is more)"
+    );
+    let json: Value = serde_json::from_str(&tree.render(Format::Json)).unwrap();
+    assert_eq!(json["answer"], "tree");
+    let done = Output::Accessibility(Box::new(AccessibilityAnswer::Done {}));
+    assert_eq!(done.render(Format::Text), "done");
+}

@@ -1007,6 +1007,42 @@ pub enum DesktopCommand {
         #[arg(long, default_value_t = 28_800, value_parser = clap::value_parser!(u32).range(60..=86_400))]
         ttl_secs: u32,
     },
+    /// Writes a PNG of the screen to a new file. It needs no service in the guest, and wakes no
+    /// paused sandbox.
+    Screen {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The file to write; there is none yet.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Moves, taps, drags and turns the wheel at pixels of the screen, in order.
+    Pointer {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// A JSON file such as `{"actions":[{"kind":"tap","at":{"x":10,"y":10}}]}`; the kinds are
+        /// `move`, `tap`, `drag` and `wheel`, 1 to 32 of them.
+        #[arg(long)]
+        actions: PathBuf,
+    },
+    /// Asks a macOS desktop one thing of its accessibility tree and prints the answer.
+    Accessibility {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// A JSON file such as `{"operation":"tree","application":null,"depth":8,"elements":500}`;
+        /// the operations are `tree`, `element_at`, `press`, `set_value`, `focus` and `keys`.
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Collects a Windows guest's services, sessions, network, devices and last events into a new
+    /// file. It holds the tenant's data, so only its owner can read the file.
+    Diagnose {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The file to write; there is none yet.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Serves the desktop on a loopback port for a native RDP client, until interrupted.
     Connect {
         /// The file `open` wrote.

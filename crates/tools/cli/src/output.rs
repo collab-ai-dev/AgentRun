@@ -2,13 +2,13 @@
 
 use std::fmt::Write as _;
 
-use agentrun_sdk::CertificateDescriptor;
 use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult};
 use agentrun_sdk::models::{
     ConnectTicket, DiskVersion, DiskVersionList, DiskVersionPage, DiskVersionUsage,
     DiskVersionUsageList, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
     Template, TemplateVersion, TenantDiskVersion, Toolkit,
 };
+use agentrun_sdk::{AccessibilityAnswer, CertificateDescriptor};
 use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -111,11 +111,67 @@ pub enum Output {
     Exec(ExecOutput),
     /// A process's metrics, as it served them.
     Metrics(String),
-    /// The file that holds a process's metrics.
-    MetricsFile {
+    /// What a macOS desktop answered to an accessibility request.
+    Accessibility(Box<AccessibilityAnswer>),
+    /// A file that a command wrote.
+    File {
         file: String,
         bytes: usize,
     },
+}
+
+/// A tree with a line for each element, indented by its depth, that begins with the path a request
+/// names it by.
+fn accessibility_text(answer: &AccessibilityAnswer) -> String {
+    let (application, elements, truncated) = match answer {
+        AccessibilityAnswer::Done {} => return "done".to_string(),
+        AccessibilityAnswer::Element { element } => (None, std::slice::from_ref(element), false),
+        AccessibilityAnswer::Tree {
+            application,
+            elements,
+            truncated,
+        } => (Some(application), elements.as_slice(), *truncated),
+    };
+    let mut lines = Vec::new();
+    if let Some(application) = application {
+        let name = application.name.as_deref().unwrap_or("-");
+        lines.push(format!("process {} {}", application.pid, one_line(name)));
+    }
+    for element in elements {
+        let path: Vec<String> = element.path.indexes.iter().map(u32::to_string).collect();
+        let mut line = format!(
+            "{}/{} {}",
+            "  ".repeat(path.len()),
+            path.join("/"),
+            one_line(&element.path.role)
+        );
+        for (name, text) in [
+            ("title", &element.title),
+            ("description", &element.description),
+            ("value", &element.value),
+        ] {
+            if let Some(text) = text.as_deref().filter(|text| !text.is_empty()) {
+                let _ = write!(line, " {name}={:?}", one_line(text));
+            }
+        }
+        if let Some(frame) = &element.frame {
+            let _ = write!(
+                line,
+                " at {},{} {}x{}",
+                frame.x, frame.y, frame.width, frame.height
+            );
+        }
+        lines.push(line);
+    }
+    if truncated {
+        lines.push("(there is more)".to_string());
+    }
+    lines.join("\n")
+}
+
+/// A guest's words without what a terminal would obey.
+fn one_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
 }
 
 /// A model's wire text: an enum's value, a scalar, or compact JSON.
@@ -354,7 +410,8 @@ impl Output {
                 json!({"digest": digest, "canonical_bytes": canonical_bytes, "document": document})
             }
             Output::Metrics(exposition) => json!({"metrics": exposition}),
-            Output::MetricsFile { file, bytes } => json!({"file": file, "bytes": bytes}),
+            Output::Accessibility(answer) => value(answer.as_ref()),
+            Output::File { file, bytes } => json!({"file": file, "bytes": bytes}),
             Output::Binding(binding) => value(binding.as_ref()),
             Output::Ticket(ticket) => value(ticket),
             Output::Stat(stat) => value(stat),
@@ -789,7 +846,8 @@ impl Output {
                 ("canonical_bytes", canonical_bytes.to_string()),
             ]),
             Output::Metrics(exposition) => exposition.clone(),
-            Output::MetricsFile { file, bytes } => {
+            Output::Accessibility(answer) => accessibility_text(answer),
+            Output::File { file, bytes } => {
                 pairs(&[("file", file.clone()), ("bytes", bytes.to_string())])
             }
             Output::Binding(binding) => pairs(&[

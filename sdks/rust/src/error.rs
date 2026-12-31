@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::time::Duration;
 
-use agentrun_desktop_protocol::{Helper, HelperExit};
+use agentrun_desktop_protocol::HelperExit;
 use agentrun_error::{
     BodyCode, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, PublicAnswer, PublicCode, StatusCode,
     stack_trace_debug,
@@ -176,9 +176,10 @@ pub enum Error {
     },
 
     /// A desktop helper refused a request, or never ran (`exit` is `None`).
-    #[snafu(display("{} refused: {message}", helper.name()))]
+    #[snafu(display("{helper} refused: {message}"))]
     Helper {
-        helper: Helper,
+        /// The helper's name.
+        helper: &'static str,
         exit: Option<HelperExit>,
         message: String,
         #[snafu(implicit)]

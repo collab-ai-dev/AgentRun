@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agentrun_desktop_protocol::bounds::WINDOWS_HELPER_PATH;
+use agentrun_desktop_protocol::WindowsDiagnostics;
+use agentrun_desktop_protocol::bounds::{MACOS_HELPER_PATH, WINDOWS_HELPER_PATH};
 use agentrun_guest_wire::agent::v1::{
     ExecutionOutput, FileCredit, FileOutput, GuestEnvelope, HostEnvelope, OutputStream,
     SessionOutput, guest_envelope, host_envelope,
@@ -44,6 +45,8 @@ pub struct Desktop {
     /// What the helper answers in place of its descriptor: its exit status, its standard output
     /// and its standard error.
     pub instead: Option<(i64, Vec<u8>, &'static str)>,
+    /// What the macOS helper and PowerShell read; they answer `instead` alone.
+    pub inputs: Vec<Vec<u8>>,
     /// The helper reads its request and never ends.
     pub hangs: bool,
 }
@@ -198,6 +201,11 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                 }
             }
         };
+        self.end_helper(id, (code, stdout, stderr)).await;
+    }
+
+    async fn end_helper(&mut self, id: u64, answer: (i64, Vec<u8>, &'static str)) {
+        let (code, stdout, stderr) = answer;
         for chunk in stdout.chunks(512 << 10) {
             self.output(id, OutputStream::Stdout, chunk).await;
         }
@@ -286,7 +294,11 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                         self.output(id, OutputStream::Stdout, text.as_bytes()).await;
                         self.exit(id, 0).await;
                     }
-                    WINDOWS_HELPER_PATH => {
+                    program
+                        if program == WINDOWS_HELPER_PATH
+                            || program == MACOS_HELPER_PATH
+                            || argv == WindowsDiagnostics::COMMAND =>
+                    {
                         self.helpers.insert(id, Vec::new());
                     }
                     "fail" => {
@@ -435,7 +447,16 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                     read.extend_from_slice(&input.data);
                     if input.eof {
                         let read = self.helpers.remove(&id).unwrap();
-                        self.desktop(id, &read).await;
+                        if self.running[&id] == WINDOWS_HELPER_PATH {
+                            self.desktop(id, &read).await;
+                        } else {
+                            let answer = {
+                                let desktop = &mut self.seen.lock().desktop;
+                                desktop.inputs.push(read);
+                                desktop.instead.clone().unwrap()
+                            };
+                            self.end_helper(id, answer).await;
+                        }
                     }
                     return;
                 }

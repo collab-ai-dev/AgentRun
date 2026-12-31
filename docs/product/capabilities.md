@@ -69,7 +69,7 @@ Each row below is excluded from the final target, as sandbox-lab builds none of 
 | A subscription to a sandbox's lifecycle events | Not built; operations and their event streams cover asynchronous work | A per-tenant event feed from node rosters |
 | Domain rules that intercept only the domain's TCP; an egress gateway | Not built | A per-destination redirect in the kernel rules |
 | Windows images from AgentRun's own base | Deferred; Windows starts from an external preinstalled base | An image pipeline |
-| A Windows diagnostics product entry and console | Deferred | A console service |
+| A Windows diagnostics route of the public API, and a console | Deferred: the SDK and the CLI collect them through exec ([guest/desktop-services.md](../guest/desktop-services.md#windows)) | A console service |
 | An extension of the macOS desktop: PTY sessions, and commands in the user's session | Not built; the macOS agent runs commands as root | A per-user launch agent |
 | An extension of the desktop services: a live, interactive screen beyond still images | Not built; the still screen, pointer, keys and accessibility stay in the final target | A video stream from the framebuffer |
 

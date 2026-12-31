@@ -44,7 +44,7 @@ pub enum HelperExit {
     /// 0: the answer is on standard output.
     Answered,
     /// 75 (`EX_TEMPFAIL`): an application did not answer its accessibility messages; the SDK
-    /// returns the retryable `accessibility_busy`.
+    /// returns a retryable error.
     Busy,
     /// 1: any other refusal.
     Refused,

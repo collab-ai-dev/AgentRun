@@ -1,5 +1,5 @@
-//! `agentrun desktop`: a Windows guest's desktop. Its login lives in a grant file, which only the
-//! caller can read; no command prints the password or puts it in an argument.
+//! `agentrun desktop`: the desktop of a Windows or macOS guest. A Windows login lives in a grant
+//! file, which only the caller can read; no command prints the password or puts it in an argument.
 
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write as _};
@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agentrun_sdk::{
-    BrowserOrigin, CertificateDescriptor, Client, DesktopGrant, SandboxId, new_desktop_grant,
+    AccessibilityRequest, BrowserOrigin, CertificateDescriptor, Client, DesktopGrant,
+    PointerRequest, SandboxId, new_desktop_grant,
 };
 use snafu::{ResultExt, ensure};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,6 +48,34 @@ pub async fn run(client: &Client, command: &DesktopCommand) -> Result<Outcome, C
             listen,
             rdp_file,
         } => return connect(client, path, *listen, rdp_file).await,
+        DesktopCommand::Screen { id, output } => {
+            is_new(output)?;
+            let mut target = client.data_plane(id).await?;
+            let screen = client.screen(&mut target).await?;
+            return save(output, &screen.png);
+        }
+        DesktopCommand::Pointer { id, actions } => {
+            let request: PointerRequest = read_json(actions, "pointer request")?;
+            let mut target = client.data_plane(id).await?;
+            client.pointer(&mut target, &request).await?;
+            return Ok(Outcome::Exit(0));
+        }
+        DesktopCommand::Accessibility { id, request } => {
+            let request: AccessibilityRequest = read_json(request, "accessibility request")?;
+            let answer = client.accessibility(id, &request).await?;
+            return print(Output::Accessibility(Box::new(answer)));
+        }
+        DesktopCommand::Diagnose { id, output } => {
+            is_new(output)?;
+            let found = client.windows_diagnostics(id).await?;
+            let text = serde_json::to_vec_pretty(&found).map_err(|error| {
+                UsageSnafu {
+                    message: format!("the diagnostics have no JSON form: {error}"),
+                }
+                .build()
+            })?;
+            return save(output, &text);
+        }
     };
     print(Output::Desktop {
         descriptor: Box::new(descriptor),
@@ -112,6 +141,27 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Refuses a file that is there, before a guest is asked for nothing; the write looks again.
+fn is_new(path: &Path) -> Result<(), CliError> {
+    ensure!(
+        !path.exists(),
+        UsageSnafu {
+            message: format!("{} exists already; name a new file", path.display()),
+        }
+    );
+    Ok(())
+}
+
+/// Writes what a guest answered to a new file of the caller alone, and says so.
+fn save(path: &Path, bytes: &[u8]) -> Result<Outcome, CliError> {
+    let file = path.display().to_string();
+    write_private(path, bytes).context(WriteFileSnafu { path: file.clone() })?;
+    print(Output::File {
+        file,
+        bytes: bytes.len(),
+    })
+}
+
 /// Opens the desktop and writes a browser's link to it to the new file `link`.
 async fn browser(
     client: &Client,
@@ -120,13 +170,7 @@ async fn browser(
     link: &Path,
     ttl_secs: u32,
 ) -> Result<Outcome, CliError> {
-    // Before a ticket is made for nothing; the write below looks again.
-    ensure!(
-        !link.exists(),
-        UsageSnafu {
-            message: format!("{} exists already; name a new file", link.display()),
-        }
-    );
+    is_new(link)?;
     let (grant, _) = read_grant(path)?;
     let made = client.desktop_link(&grant, gateway, Some(ttl_secs)).await?;
     let link_file = link.display().to_string();

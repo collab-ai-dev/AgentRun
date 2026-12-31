@@ -210,12 +210,34 @@ activity for the idle pause.
 
 The screen and pointer routes serve a desktop guest from the VM's devices, with no guest service and no session.
 The owner checks the ticket and the route table as for the agent route, needs a running sandbox (a paused one is
-refused as unavailable and not woken), and refuses a VM with no display as `unsupported` (409).
+refused as unavailable and not woken), and refuses a VM with no display as `unsupported` (409). A request that it takes counts as use of the
+sandbox: the idle pause counts from its end, as from the end of a session.
 
 | Route | What the network process does |
 |---|---|
-| Screen | Reads the frame one row at a time on its blocking pool, converts BGRX rows to RGB, and encodes PNG with the Up filter and deflate's fastest level; it holds one row and the image |
-| Pointer | Checks every action of the request, then sends each as datagrams of 8-byte events to the tablet or mouse socket with the waits its plan needs; a device that has not taken earlier events refuses the next datagram and the request fails |
+| Screen | Reads the frame one row at a time on its blocking pool, converts BGRX rows to RGB, and encodes PNG with the Up filter and deflate's fastest level; it holds one row and the image. The answer's `ETag` names the picture, and `If-None-Match` with it answers `304` where the screen is still the same: the frame is read and not encoded |
+| Pointer | Checks every action of the request, then sends each as datagrams of 8-byte events to the tablet or mouse socket with the waits its plan needs |
+
+**What bounds a screen.** One sandbox's screen is read once at a time, and requests that wait for a read share the next one, so many clients that poll
+one screen cost one encode and none of them gets a picture older than its request. The node reads as many screens at once as a quarter of its CPUs, at least one;
+past that a request is refused `connection_limit` with `Retry-After: 1`. The framebuffer is the file that the run directory's link names: a regular file of the display's
+size, and nothing else is read as a screen.
+
+**A pointer plan.** A display pixel is `pixel * 32767 / (pixels - 1)` on the tablet's axis, so the last pixel is the axis's end. macOS moves its pointer
+only under a finger and takes a finger that stays for a long press, so every action touches and lifts:
+
+| Action | Datagrams, each with the wait after it |
+|---|---|
+| Touch | `ABS_X`, `ABS_Y`, `BTN_TOOL_FINGER` 1, `BTN_TOUCH` 1, 50 ms |
+| Lift | `BTN_TOUCH` 0, `BTN_TOOL_FINGER` 0, 50 ms |
+| Move | Touch, lift |
+| Tap | Touch, the button down 80 ms, up 50 ms, lift |
+| Drag | Touch at the start, the left button down 50 ms, 20 points on the line 10 ms apart, up 50 ms, lift |
+| Wheel | Touch, lift, `REL_WHEEL` on the mouse, 50 ms |
+
+A sandbox does one pointer request at a time; a second one is refused `connection_limit`, and so is one whose guest has not taken earlier events. Nothing was sent then, and the same
+request may be sent again. A plan runs to its end when its client goes away, so no button stays down. One that stops in the middle, for a full device or the end of the run, releases every button once and answers
+`outcome_unknown`: a repeat would do its first part twice.
 
 ## Hot upgrade
 

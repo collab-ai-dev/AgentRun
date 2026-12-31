@@ -100,17 +100,65 @@ fn a_descriptor_refuses_what_its_schema_refuses() {
 
 #[test]
 fn diagnostics_round_trip_within_the_answer_bound() {
-    let json = r#"{"version":1,"collected_utc":"2026-12-01T00:00:00Z","sections":[{"name":"terminal_service","output":"ok","error":null,"truncated":false},{"name":"login","output":"","error":"access denied","truncated":true}]}"#;
-    let diagnostics = WindowsDiagnostics::decode(json.as_bytes()).unwrap();
-    assert_eq!(diagnostics.sections.len(), 2);
-    assert_eq!(diagnostics.encode().unwrap(), json.as_bytes());
+    let whole = diagnostics();
+    let json = whole.encode().unwrap();
+    assert_eq!(WindowsDiagnostics::decode(&json).unwrap(), whole);
+    let refused = |change: &dyn Fn(&mut WindowsDiagnostics)| {
+        let mut other = diagnostics();
+        change(&mut other);
+        let json = serde_json::to_vec(&other).unwrap();
+        other.encode().is_err() && WindowsDiagnostics::decode(&json).is_err()
+    };
+    assert!(!refused(&|found| {
+        found.sections[0].output = "ü".repeat(MAX_SECTION_OUTPUT_CHARS);
+        found.sections[7].error = Some("ü".repeat(MAX_SECTION_ERROR_CHARS));
+    }));
+    assert!(refused(&|found| found.version = 2));
+    assert!(refused(&|found| found.sections.swap(0, 1)));
+    assert!(refused(&|found| found.sections.truncate(11)));
+    assert!(refused(
+        &|found| found.sections[0].output = "x".repeat(MAX_SECTION_OUTPUT_CHARS + 1)
+    ));
+    assert!(refused(&|found| {
+        found.sections[7].error = Some("x".repeat(MAX_SECTION_ERROR_CHARS + 1));
+    }));
 
-    let missing_error = r#"{"version":1,"collected_utc":"t","sections":[{"name":"n","output":"","truncated":false}]}"#;
+    let text = String::from_utf8(json).unwrap();
+    let missing_error = text.replacen(r#""error":null,"#, "", 1);
     assert!(WindowsDiagnostics::decode(missing_error.as_bytes()).is_err());
-
-    let huge = format!(
-        r#"{{"version":1,"collected_utc":"t","sections":[{{"name":"n","output":"{}","error":null,"truncated":false}}]}}"#,
-        "x".repeat(MAX_HELPER_ANSWER_BYTES)
-    );
+    let huge = format!("{}{text}", " ".repeat(MAX_HELPER_ANSWER_BYTES));
     assert!(WindowsDiagnostics::decode(huge.as_bytes()).is_err());
+}
+
+fn diagnostics() -> WindowsDiagnostics {
+    let section = |name: &str| WindowsDiagnosticSection {
+        name: name.to_string(),
+        output: "ok".to_string(),
+        error: None,
+        truncated: false,
+    };
+    WindowsDiagnostics {
+        version: WindowsDiagnostics::VERSION,
+        collected_utc: "2026-12-01T00:00:00Z".to_string(),
+        sections: WINDOWS_DIAGNOSTIC_SECTIONS.map(section).to_vec(),
+    }
+}
+
+#[test]
+fn the_probes_name_every_section_and_reach_powershell_as_one_block() {
+    let input = String::from_utf8(WindowsDiagnostics::input()).unwrap();
+    // It reads its input line by line: only the block's end and an empty line run it.
+    assert!(input.starts_with("& {\n"), "{input}");
+    assert!(input.ends_with("\n}\n\n"), "{input}");
+    let mut rest = input.as_str();
+    for name in WINDOWS_DIAGNOSTIC_SECTIONS {
+        let at = rest.find(&format!("'{name}'")).expect(name);
+        rest = &rest[at..];
+    }
+    assert_eq!(input.matches("\n    'Microsoft-Windows-").count(), 5);
+    assert_eq!(input.matches("\nSection '").count(), 5);
+    for bound in [MAX_SECTION_OUTPUT_CHARS, MAX_SECTION_ERROR_CHARS] {
+        assert!(input.contains(&format!("Substring(0, {bound})")), "{bound}");
+    }
+    assert!(input.is_ascii());
 }
