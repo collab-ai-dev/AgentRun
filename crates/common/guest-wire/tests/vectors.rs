@@ -20,8 +20,9 @@ fn read(file: &str) -> Vec<Value> {
 }
 
 /// The decode of one whole frame in the vectors' form: the frame, or why it was refused. A
-/// valid frame must also encode back to the same bytes.
-fn decode<F: ControlFrame>(bytes: &[u8]) -> Value {
+/// valid frame must also encode back to the same bytes, but one that says more than this wire
+/// knows (`later`).
+fn decode<F: ControlFrame>(bytes: &[u8], later: bool) -> Value {
     let (payload, used) = match split_frame(bytes) {
         Ok(Some(split)) => split,
         Ok(None) if bytes.len() < 4 => return json!({"refused": "short"}),
@@ -34,11 +35,13 @@ fn decode<F: ControlFrame>(bytes: &[u8]) -> Value {
     }
     match decode_control::<F>(payload) {
         Ok(frame) => {
-            assert_eq!(
-                encode_control(&frame).unwrap(),
-                bytes,
-                "the encoding differs"
-            );
+            if !later {
+                assert_eq!(
+                    encode_control(&frame).unwrap(),
+                    bytes,
+                    "the encoding differs"
+                );
+            }
             json!({"frame": serde_json::to_value(&frame).unwrap()})
         }
         Err(Error::Envelope { .. } | Error::NotControl { .. }) => json!({"refused": "envelope"}),
@@ -53,9 +56,10 @@ fn decode<F: ControlFrame>(bytes: &[u8]) -> Value {
 fn check(item: &Value) {
     let name = item["name"].as_str().unwrap();
     let bytes = hex::decode(item["bytes_hex"].as_str().unwrap()).unwrap();
+    let later = item.get("later").is_some();
     let got = match item["direction"].as_str().unwrap() {
-        "host" => decode::<HostFrame>(&bytes),
-        "guest" => decode::<GuestFrame>(&bytes),
+        "host" => decode::<HostFrame>(&bytes, later),
+        "guest" => decode::<GuestFrame>(&bytes, later),
         other => panic!("{name}: no direction {other}"),
     };
     assert_eq!(got, item["expect"], "{name}");

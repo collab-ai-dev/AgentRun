@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentrun_guest_wire::agent::v1::{self as pb, guest_envelope, host_envelope};
-use agentrun_guest_wire::operations::{ExecAccepted, HostFrame, RequestFrame};
+use agentrun_guest_wire::operations::{
+    EndTransferFrame, ExecAccepted, HostFrame, InputRefusedFrame, KillExecutionFrame, RequestFrame,
+    TransferResult, UploadOpened,
+};
 use agentrun_guest_wire::{
     AgentError, AgentRequest, AgentResponse, GuestFrame, Hello, IdempotencyKey, StreamFrame,
     decode_control_json, decode_guest, encode_control, read_frame,
@@ -217,7 +220,14 @@ impl Guest {
 
     /// Starts `argv` under `key`.
     pub(crate) fn execute(&mut self, key: &str, argv: &[String]) -> Result<ExecAccepted, Fault> {
-        let request = json!({"operation": "execute", "payload": {"argv": argv}});
+        self.accepted(
+            key,
+            json!({"operation": "execute", "payload": {"argv": argv}}),
+        )
+    }
+
+    /// The execution that the start `request` is answered with.
+    pub(crate) fn accepted(&mut self, key: &str, request: Value) -> Result<ExecAccepted, Fault> {
         match self.request(key, "a start", request)? {
             AgentResponse::ExecAccepted(accepted) => Ok(accepted),
             other => BrokenSnafu {
@@ -293,23 +303,120 @@ impl Guest {
         }))
     }
 
-    /// Uploads `data` to `path` in one atomic commit, never past the agent's credit.
-    pub(crate) fn upload(&mut self, path: &str, data: &[u8]) -> Result<Moved, Fault> {
+    /// Ends `execution_id`.
+    pub(crate) fn kill(&mut self, execution_id: u64) -> Result<(), Fault> {
+        self.send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id,
+            grace_ms: None,
+        }))
+    }
+
+    /// Takes `execution`'s standard output as far as `up_to`.
+    pub(crate) fn take(&mut self, execution: u64, up_to: u64) -> Result<(), Fault> {
+        self.send_stream(host_envelope::Payload::OutputCredit(pb::OutputCredit {
+            process: Some(pb::output_credit::Process::ExecutionId(execution)),
+            stream: pb::OutputStream::Stdout as i32,
+            up_to,
+        }))
+    }
+
+    /// The next `bytes` of `execution`'s standard output.
+    pub(crate) fn output(&mut self, execution: u64, bytes: usize) -> Result<Vec<u8>, Fault> {
+        let mut read = Vec::new();
+        while read.len() < bytes {
+            if let guest_envelope::Payload::ExecutionOutput(output) = self.next()?
+                && output.execution_id == execution
+            {
+                read.extend_from_slice(&output.data);
+            }
+        }
+        Ok(read)
+    }
+
+    /// The next control frame that `wanted` takes something from.
+    fn until<T>(&mut self, wanted: impl Fn(GuestFrame) -> Option<T>) -> Result<T, Fault> {
+        loop {
+            if let guest_envelope::Payload::ControlJson(json) = self.next()?
+                && let Some(found) = wanted(decode_control_json(&json).context(FrameSnafu)?)
+            {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// The refusal of input of `execution`.
+    pub(crate) fn input_refused(&mut self, execution: u64) -> Result<InputRefusedFrame, Fault> {
+        self.until(|frame| match frame {
+            GuestFrame::InputRefused(refused) if refused.execution_id == execution => Some(refused),
+            _ => None,
+        })
+    }
+
+    /// The word that another connection took `execution`.
+    pub(crate) fn detached(&mut self, execution: u64) -> Result<(), Fault> {
+        self.until(|frame| match frame {
+            GuestFrame::Detached(detached) if detached.id == execution => Some(()),
+            _ => None,
+        })
+    }
+
+    /// How the transfer `id` failed.
+    pub(crate) fn transfer_failed(&mut self, id: u64) -> Result<AgentError, Fault> {
+        self.until(|frame| match frame {
+            GuestFrame::TransferFailed(failed) if failed.transfer_id == id => Some(failed.error),
+            _ => None,
+        })
+    }
+
+    /// How the transfer `id` ended.
+    pub(crate) fn transfer_ended(&mut self, id: u64) -> Result<TransferResult, Fault> {
+        self.until(|frame| match frame {
+            GuestFrame::TransferEnded(ended) if ended.transfer_id == id => Some(ended.result),
+            _ => None,
+        })
+    }
+
+    /// Gives the transfer `transfer_id` up.
+    pub(crate) fn end_transfer(&mut self, transfer_id: u64) -> Result<(), Fault> {
+        self.send(&HostFrame::EndTransfer(EndTransferFrame { transfer_id }))
+    }
+
+    /// Sends bytes of an upload.
+    pub(crate) fn file_input(
+        &mut self,
+        transfer_id: u64,
+        offset: u64,
+        data: &[u8],
+        eof: bool,
+    ) -> Result<(), Fault> {
+        self.send_stream(host_envelope::Payload::FileInput(pb::FileInput {
+            transfer_id,
+            data: Bytes::copy_from_slice(data),
+            eof,
+            offset,
+        }))
+    }
+
+    /// Opens an upload to `path` that commits in one step.
+    pub(crate) fn open_upload(&mut self, key: &str, path: &str) -> Result<UploadOpened, Fault> {
         let request = json!({"operation": "open_transfer", "payload": {
             "path": path,
             "direction": {"kind": "upload", "commit": "atomic"},
             "digest": "sha256",
         }});
-        let opened = match self.request(&fresh_key(), "an upload", request)? {
-            AgentResponse::UploadOpened(opened) => opened,
-            other => {
-                return BrokenSnafu {
-                    rule: "a new upload is opened",
-                    saw: format!("{other:?}"),
-                }
-                .fail();
+        match self.request(key, "an upload", request)? {
+            AgentResponse::UploadOpened(opened) => Ok(opened),
+            other => BrokenSnafu {
+                rule: "an upload is opened",
+                saw: format!("{other:?}"),
             }
-        };
+            .fail(),
+        }
+    }
+
+    /// Uploads `data` to `path` in one atomic commit, never past the agent's credit.
+    pub(crate) fn upload(&mut self, path: &str, data: &[u8]) -> Result<Moved, Fault> {
+        let opened = self.open_upload(&fresh_key(), path)?;
         let mut credit = opened.credit;
         let mut sent = 0usize;
         let mut done = false;
@@ -319,12 +426,8 @@ impl Guest {
                 let take = (data.len() - sent).min(room).min(FRAME);
                 let end = sent + take;
                 done = end == data.len();
-                self.send_stream(host_envelope::Payload::FileInput(pb::FileInput {
-                    transfer_id: opened.transfer_id,
-                    data: Bytes::copy_from_slice(&data[sent..end]),
-                    eof: done,
-                    offset: sent as u64,
-                }))?;
+                let offset = sent as u64;
+                self.file_input(opened.transfer_id, offset, &data[sent..end], done)?;
                 sent = end;
             }
             match self.next()? {

@@ -2,7 +2,7 @@
 /// Host (node, client) to guest.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HostEnvelope {
-    #[prost(oneof = "host_envelope::Payload", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "host_envelope::Payload", tags = "1, 2, 3, 4, 5, 6")]
     pub payload: ::core::option::Option<host_envelope::Payload>,
 }
 /// Nested message and enum types in `HostEnvelope`.
@@ -19,12 +19,14 @@ pub mod host_envelope {
         FileInput(super::FileInput),
         #[prost(message, tag = "5")]
         FileCredit(super::FileCredit),
+        #[prost(message, tag = "6")]
+        OutputCredit(super::OutputCredit),
     }
 }
 /// Guest to host.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GuestEnvelope {
-    #[prost(oneof = "guest_envelope::Payload", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "guest_envelope::Payload", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub payload: ::core::option::Option<guest_envelope::Payload>,
 }
 /// Nested message and enum types in `GuestEnvelope`.
@@ -43,6 +45,10 @@ pub mod guest_envelope {
         FileOutput(super::FileOutput),
         #[prost(message, tag = "6")]
         FileCredit(super::FileCredit),
+        #[prost(message, tag = "7")]
+        ExecutionCredit(super::ExecutionCredit),
+        #[prost(message, tag = "8")]
+        SessionCredit(super::SessionCredit),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -72,6 +78,42 @@ pub struct SessionInput {
     pub eof: bool,
     #[prost(uint64, tag = "6")]
     pub offset: u64,
+}
+/// The agent takes the execution's input below `up_to`; it rises as the process reads. Wire 1.8.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecutionCredit {
+    #[prost(uint64, tag = "1")]
+    pub execution_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub up_to: u64,
+}
+/// The same of a session's input. Wire 1.8.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SessionCredit {
+    #[prost(uint64, tag = "1")]
+    pub session_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub up_to: u64,
+}
+/// The client takes the stream's output below `up_to`, of a process that it attached with an `output_window`. Wire 1.8.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OutputCredit {
+    #[prost(enumeration = "OutputStream", tag = "3")]
+    pub stream: i32,
+    #[prost(uint64, tag = "4")]
+    pub up_to: u64,
+    #[prost(oneof = "output_credit::Process", tags = "1, 2")]
+    pub process: ::core::option::Option<output_credit::Process>,
+}
+/// Nested message and enum types in `OutputCredit`.
+pub mod output_credit {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Process {
+        #[prost(uint64, tag = "1")]
+        ExecutionId(u64),
+        #[prost(uint64, tag = "2")]
+        SessionId(u64),
+    }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExecutionOutput {

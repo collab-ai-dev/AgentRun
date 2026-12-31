@@ -145,6 +145,7 @@ impl StreamFrame {
                 ..Default::default()
             }),
             P::FileCredit(m) => Split::message(5, m, 0, Bytes::new()),
+            P::OutputCredit(m) => Split::message(6, m, 0, Bytes::new()),
         };
         split.into_frame()
     }
@@ -209,6 +210,8 @@ impl StreamFrame {
                 ..Default::default()
             }),
             P::FileCredit(m) => Split::message(6, m, 0, Bytes::new()),
+            P::ExecutionCredit(m) => Split::message(7, m, 0, Bytes::new()),
+            P::SessionCredit(m) => Split::message(8, m, 0, Bytes::new()),
         };
         split.into_frame()
     }

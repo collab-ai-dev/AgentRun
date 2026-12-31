@@ -38,6 +38,10 @@ pub const KEEPALIVE_AFTER: Duration = Duration::from_secs(15);
 /// The node's bound on one connect and exchange.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The longest one check of an application's readiness takes, asked by the node at a boot and by
+/// the guest at a restart of the application: one that hangs leaves time for another.
+pub const READINESS_CHECK_BOUND: Duration = Duration::from_secs(5);
+
 /// The shortest gap between the node's connect attempts.
 pub const MIN_RETRY_GAP: Duration = Duration::from_millis(1);
 
@@ -48,6 +52,17 @@ pub const MAX_RETRY_GAP: Duration = Duration::from_millis(2);
 /// takes tens of seconds, and each attempt wakes the VMM. It is also the gap before a request to
 /// bind the service is sent again.
 pub const SERVICE_RETRY_GAP: Duration = Duration::from_millis(100);
+
+/// The gaps between the attempts of a probe of a guest that runs already: nobody waits for its
+/// first millisecond, and each attempt wakes the VMM of a guest whose agent may be gone.
+pub const PROBE_RETRY_GAPS: (Duration, Duration) =
+    (Duration::from_millis(10), Duration::from_millis(500));
+
+/// The gap before the next attempt of a probe: half of the time already waited, within
+/// [`PROBE_RETRY_GAPS`].
+pub fn probe_retry_gap(waited: Duration) -> Duration {
+    (waited / 2).clamp(PROBE_RETRY_GAPS.0, PROBE_RETRY_GAPS.1)
+}
 
 /// The gap before the next connect attempt: one eighth of the time already waited, between 1 ms
 /// and `longest`.

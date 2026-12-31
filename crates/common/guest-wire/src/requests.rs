@@ -19,6 +19,9 @@ pub enum RequestClass {
     Ordinary,
     /// A control job.
     Control,
+    /// A hook of the template, in places of its own: a guest whose clients hold every ordinary job
+    /// still closes its application for a capture.
+    Hook,
     /// A lifecycle job, on a dedicated thread; never remembered.
     Lifecycle,
     /// A recovery job, on a dedicated thread.
@@ -37,6 +40,7 @@ impl RequestClass {
             RequestClass::Reader => "reader",
             RequestClass::Ordinary => "ordinary",
             RequestClass::Control => "control",
+            RequestClass::Hook => "hook",
             RequestClass::Lifecycle => "lifecycle",
             RequestClass::Recovery => "recovery",
             RequestClass::WriteBack => "write_back",
@@ -72,7 +76,7 @@ const fn rules(
     }
 }
 
-use RequestClass::{Control, Lifecycle, Ordinary, Reader, Recovery, WriteBack};
+use RequestClass::{Control, Hook, Lifecycle, Ordinary, Reader, Recovery, WriteBack};
 
 /// Every operation of the wire, in the operation schema's order.
 pub const OPERATIONS: [OperationRules; AgentRequest::OPERATIONS.len()] = [
@@ -103,14 +107,13 @@ pub const OPERATIONS: [OperationRules; AgentRequest::OPERATIONS.len()] = [
     rules("set_online_memory", Lifecycle, false, false),
     rules("set_environment", Ordinary, true, false),
     rules("set_hooks", Ordinary, true, false),
-    rules("run_hook", Ordinary, true, true),
+    rules("run_hook", Hook, true, true),
     rules("start_application", Ordinary, true, true),
     rules("get_application", Ordinary, false, false),
     rules("restart_application", Ordinary, true, true),
     rules("serve_metadata", Ordinary, false, false),
     rules("execute", Ordinary, true, true),
     rules("create_session", Ordinary, true, true),
-    rules("session_input", Reader, false, false),
     rules("resize_pty", Reader, false, false),
     rules("close_session", Control, true, false),
     rules("attach", Ordinary, false, false),
@@ -170,6 +173,17 @@ impl AgentRequest {
                         .any(|m| m.cache_secs.is_some() || m.cache_lookups.is_some()) =>
             {
                 GuestWireVersion { major: 1, minor: 4 }
+            }
+            AgentRequest::Execute(exec) if exec.output_window.is_some() => {
+                GuestWireVersion::PROCESS_CREDIT
+            }
+            AgentRequest::CreateSession(create) if create.output_window.is_some() => {
+                GuestWireVersion::PROCESS_CREDIT
+            }
+            AgentRequest::Attach(attach)
+                if attach.output_window.is_some() || attach.exit_only.is_some() =>
+            {
+                GuestWireVersion::PROCESS_CREDIT
             }
             AgentRequest::ReclaimGuest(reclaim)
                 if reclaim.steps.contains(&ReclaimStep::StopReclaim) =>

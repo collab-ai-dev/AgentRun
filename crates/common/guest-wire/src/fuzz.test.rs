@@ -180,8 +180,9 @@ proptest! {
             prop_assert_eq!(ForwardPrelude::parse(prelude.line().as_bytes()).unwrap(), prelude);
         }
         if let Ok(reply) = ForwardReply::parse(&line) {
-            let written = reply.line();
-            prop_assert_eq!(written.as_bytes(), &line[..]);
+            // A code that nobody knows is read as the one that says as much.
+            prop_assert_eq!(ForwardReply::parse(reply.line().as_bytes()).unwrap(), reply);
+            prop_assert!(reply != ForwardReply::Ok || line == b"OK\n");
         }
         let _ = (parse_connect_line(&line), parse_connect_reply(&line));
     }

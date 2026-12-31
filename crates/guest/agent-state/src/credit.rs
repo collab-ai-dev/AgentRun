@@ -1,9 +1,9 @@
 //! Transfer credit: the receiver of a file's bytes grants the offset the sender may send up to.
 //!
-//! An upload's credit is the agent's: raised by each byte written, never past the upload's
-//! window ahead of what is written, and drawn from one budget of bytes credited and unwritten
-//! over every upload, so a slow filesystem stalls its uploads and nothing else. A download's
-//! credit is the host's: the open's window, then each `FileCredit` the host sends.
+//! An upload's credit is the agent's: a window ahead of what is written, raised by each byte
+//! written, so a slow filesystem stalls its uploads and nothing else. Every open upload has its
+//! whole window, and the count of open transfers bounds what they all hold. A download's credit is
+//! the host's: the open's window, then each `FileCredit` the host sends.
 
 use crate::budget::ByteBudget;
 
@@ -32,14 +32,13 @@ pub struct UploadCredit {
 }
 
 impl UploadCredit {
-    /// An upload from offset `start` (0, or the bytes held of one taken over), with a window of
-    /// `window` bytes. Grant its first credit with [`UploadCredit::grant`].
-    pub fn new(start: u64, window: u64) -> UploadCredit {
+    /// An upload that may hold at most `window` bytes that are not written.
+    pub fn new(window: u64) -> UploadCredit {
         UploadCredit {
             window,
-            received: start,
-            written: start,
-            granted: start,
+            received: 0,
+            written: 0,
+            granted: window,
         }
     }
 
@@ -51,16 +50,6 @@ impl UploadCredit {
     /// The offset of the next byte the agent takes.
     pub fn received(&self) -> u64 {
         self.received
-    }
-
-    /// Bytes written.
-    pub fn written(&self) -> u64 {
-        self.written
-    }
-
-    /// Bytes received and not yet written.
-    pub fn queued(&self) -> u64 {
-        self.received - self.written
     }
 
     /// Takes a frame of `len` bytes at `offset`: answers the leading bytes already received,
@@ -82,30 +71,10 @@ impl UploadCredit {
         Ok(skip)
     }
 
-    /// `bytes` more were written; they leave the budget of bytes credited and unwritten.
-    pub fn wrote(&mut self, bytes: u64, budget: &ByteBudget) {
-        let bytes = bytes.min(self.received - self.written);
-        self.written += bytes;
-        budget.give(bytes);
-    }
-
-    /// Raises the credit toward the window ahead of what is written, as far as `budget` has
-    /// room; answers whether it rose.
-    pub fn grant(&mut self, budget: &ByteBudget) -> bool {
-        let target = self.written.saturating_add(self.window);
-        if target <= self.granted {
-            return false;
-        }
-        let taken = budget.take_up_to(target - self.granted);
-        self.granted += taken;
-        taken > 0
-    }
-
-    /// The upload ended: its credit not yet written goes back to the budget.
-    pub fn release(&mut self, budget: &ByteBudget) {
-        budget.give(self.granted - self.written);
-        self.granted = self.written;
-        self.received = self.written;
+    /// `bytes` more were written, and as many are granted.
+    pub fn wrote(&mut self, bytes: u64) {
+        self.written += bytes.min(self.received - self.written);
+        self.granted = self.written.saturating_add(self.window);
     }
 }
 
@@ -163,6 +132,114 @@ impl DownloadCredit {
     /// The file ended early, at `end`.
     pub fn truncate(&mut self, end: u64) {
         self.end = end.max(self.sent).min(self.end);
+    }
+}
+
+/// What the input of a process may hold of the agent's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputLimits {
+    /// The bytes that belong to each process for its life.
+    pub floor: u64,
+    /// The most bytes of one process.
+    pub max: u64,
+}
+
+/// The credit of a process's input, as the agent grants it: the offset that a client may send up
+/// to. It counts from what the process has read of its input, so every byte that waits for the
+/// process has its place. A floor belongs to each process; what a window holds past it comes from
+/// one pool, on demand, and goes back when it is not used. So a process that does not read holds
+/// one window at most, and an empty pool slows a stream and never stops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputCredit {
+    limits: InputLimits,
+    written: u64,
+    granted: u64,
+    /// Taken from the pool: what the window holds past the floor.
+    borrowed: u64,
+    window: u64,
+    released: bool,
+}
+
+impl InputCredit {
+    /// The credit of a process that starts: its floor.
+    pub fn new(limits: InputLimits) -> InputCredit {
+        let floor = limits.floor.min(limits.max);
+        InputCredit {
+            limits: InputLimits { floor, ..limits },
+            written: 0,
+            granted: floor,
+            borrowed: 0,
+            window: floor,
+            released: false,
+        }
+    }
+
+    /// The offset a client may send up to.
+    pub fn granted(&self) -> u64 {
+        self.granted
+    }
+
+    /// A client sent up to `end`, past its credit: one that knows of no credit. It is granted what
+    /// the pool has, as far as the process may hold.
+    pub fn sent_past(&mut self, end: u64, pool: &ByteBudget) {
+        let most = self.written.saturating_add(self.limits.max);
+        let more = end.min(most).saturating_sub(self.granted);
+        if more > 0 && !self.released {
+            let taken = pool.take_up_to(more);
+            self.borrowed += taken;
+            self.granted += taken;
+        }
+    }
+
+    /// The process took `bytes` more, of `accepted` that the client sent so far. Answers whether
+    /// the credit rose: by half a window at least, so that a client hears of it seldom. A client
+    /// that used all it had is given twice the window.
+    pub fn wrote(&mut self, bytes: u64, accepted: u64, pool: &ByteBudget) -> bool {
+        self.written = self.written.saturating_add(bytes).min(self.granted);
+        self.settle(pool);
+        if self.released {
+            return false;
+        }
+        let wanted = match accepted >= self.granted {
+            true => (self.window.saturating_mul(2)).min(self.limits.max),
+            false => self.window,
+        };
+        let holds = self.limits.floor + self.borrowed;
+        let taken = pool.take_up_to(wanted.saturating_sub(holds));
+        let window = holds + taken;
+        let rise = (self.written.saturating_add(window)).saturating_sub(self.granted);
+        if rise == 0 || rise < window / 2 {
+            pool.give(taken);
+            return false;
+        }
+        self.borrowed += taken;
+        self.window = window;
+        self.granted += rise;
+        true
+    }
+
+    /// The input ended at `accepted`: what no queued byte uses goes back.
+    pub fn ended(&mut self, accepted: u64, pool: &ByteBudget) {
+        self.released = true;
+        self.granted = self.granted.min(accepted.max(self.written));
+        self.settle(pool);
+    }
+
+    /// Nobody reads the input any more: everything goes back.
+    pub fn release(&mut self, pool: &ByteBudget) {
+        self.released = true;
+        self.granted = self.written;
+        self.settle(pool);
+    }
+
+    /// Gives back what the pool lent past what the credit can still bring.
+    fn settle(&mut self, pool: &ByteBudget) {
+        let open = self.granted - self.written;
+        let held = open.saturating_sub(self.limits.floor);
+        if held < self.borrowed {
+            pool.give(self.borrowed - held);
+            self.borrowed = held;
+        }
     }
 }
 

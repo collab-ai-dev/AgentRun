@@ -1,7 +1,7 @@
 {
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "$id": "https://agentrun.local/contracts/schemas/agent-operations.schema.json",
- "title": "AgentRun guest wire 1.5: control frames and operation payloads",
+ "title": "AgentRun guest wire 1.8: control frames and operation payloads",
  "$comment": "Page: contracts/guest-wire.md. Every frame that is not a stream's bytes is one HostFrame or GuestFrame as canonical JSON in an envelope's control_json (agent.proto). Stream bytes travel in the protobuf variants and have no JSON form.",
  "$defs": {
   "AgentError": {
@@ -565,22 +565,6 @@
       },
       "payload": {
        "$ref": "#/$defs/CreateSessionRequest"
-      }
-     },
-     "required": [
-      "operation",
-      "payload"
-     ]
-    },
-    {
-     "type": "object",
-     "additionalProperties": false,
-     "properties": {
-      "operation": {
-       "const": "session_input"
-      },
-      "payload": {
-       "$ref": "#/$defs/SessionInputPayload"
       }
      },
      "required": [
@@ -1452,7 +1436,7 @@
   },
   "AgentWire": {
    "type": "string",
-   "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}$",
+   "pattern": "^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$",
    "description": "The wire version as `major.minor`. This contract is 1.5."
   },
   "ApplicationPhase": {
@@ -1607,6 +1591,16 @@
       "$ref": "#/$defs/StreamOffset"
      },
      "description": "Where the caller's copy of each stream ends. A stream it does not name is replayed from its first retained byte."
+    },
+    "output_window": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 18446744073709551615,
+     "description": "The most bytes of each output stream that the agent sends past what the client granted: the first credit of a stream is the offset it starts at and this. The client raises it with `output_credit` frames as it takes the bytes. Absent sends what there is, as fast as the connection takes it. Added in 1.8."
+    },
+    "exit_only": {
+     "type": "boolean",
+     "description": "Sends the exit frame alone: no output, whose bytes the agent keeps as for a process without a client. It takes the place of no other connection. Added in 1.8."
     }
    }
   },
@@ -1645,6 +1639,12 @@
      "minimum": -1,
      "maximum": 4294967295,
      "description": "Set when the process has already exited; its exit frame still follows the replay."
+    },
+    "input_credit": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615,
+     "description": "The input offset the client may send up to; `execution_credit` and `session_credit` frames raise it as the process reads. Added in 1.8."
     }
    }
   },
@@ -1789,6 +1789,12 @@
     },
     "confinement": {
      "$ref": "#/$defs/Confinement"
+    },
+    "output_window": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 18446744073709551615,
+     "description": "The most bytes of each output stream that the agent sends past what the client granted: the first credit of a stream is the offset it starts at and this. The client raises it with `output_credit` frames as it takes the bytes. Absent sends what there is, as fast as the connection takes it. Added in 1.8."
     }
    }
   },
@@ -1806,6 +1812,12 @@
     "session_id": {
      "type": "integer",
      "minimum": 1
+    },
+    "input_credit": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615,
+     "description": "The input offset the client may send up to; `execution_credit` and `session_credit` frames raise it as the process reads. Added in 1.8."
     }
    }
   },
@@ -2341,11 +2353,17 @@
    "properties": {
     "started": {
      "type": "boolean",
-     "description": "Whether this execute started the execution: false when it named a command already running, which it answers instead."
+     "description": "Whether this execute started the execution, whose output and exit follow: false when it named a command already running, which it answers instead. That one's client keeps it: attach to it by its ID to take it over."
     },
     "execution_id": {
      "type": "integer",
      "minimum": 1
+    },
+    "input_credit": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615,
+     "description": "The input offset the client may send up to; `execution_credit` and `session_credit` frames raise it as the process reads. Added in 1.8."
     }
    }
   },
@@ -2420,6 +2438,12 @@
      "minimum": -1000,
      "maximum": 1000,
      "description": "The process's OOM score adjustment, written as it starts. Absent leaves what it inherits, which is 0. The node gives a negative value to a daemon of its own in the guest; a process's children inherit it."
+    },
+    "output_window": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 18446744073709551615,
+     "description": "The most bytes of each output stream that the agent sends past what the client granted: the first credit of a stream is the offset it starts at and this. The client raises it with `output_credit` frames as it takes the bytes. Absent sends what there is, as fast as the connection takes it. Added in 1.8."
     }
    }
   },
@@ -2738,7 +2762,7 @@
    "oneOf": [
     {
      "type": "object",
-     "additionalProperties": false,
+     "additionalProperties": true,
      "properties": {
       "op": {
        "const": "hello_ack"
@@ -2817,90 +2841,6 @@
      "additionalProperties": false,
      "properties": {
       "op": {
-       "const": "response_data"
-      },
-      "request_id": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "offset": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "data": {
-       "type": "string",
-       "contentEncoding": "base64",
-       "description": "Standard base64 with padding; absent or empty for no bytes."
-      }
-     },
-     "required": [
-      "op",
-      "request_id"
-     ]
-    },
-    {
-     "type": "object",
-     "additionalProperties": false,
-     "properties": {
-      "op": {
-       "const": "stdout"
-      },
-      "execution_id": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "offset": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "data": {
-       "type": "string",
-       "contentEncoding": "base64",
-       "description": "Standard base64 with padding; absent or empty for no bytes."
-      }
-     },
-     "required": [
-      "op",
-      "execution_id"
-     ]
-    },
-    {
-     "type": "object",
-     "additionalProperties": false,
-     "properties": {
-      "op": {
-       "const": "stderr"
-      },
-      "execution_id": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "offset": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "data": {
-       "type": "string",
-       "contentEncoding": "base64",
-       "description": "Standard base64 with padding; absent or empty for no bytes."
-      }
-     },
-     "required": [
-      "op",
-      "execution_id"
-     ]
-    },
-    {
-     "type": "object",
-     "additionalProperties": false,
-     "properties": {
-      "op": {
        "const": "exit"
       },
       "result": {
@@ -2910,38 +2850,6 @@
      "required": [
       "op",
       "result"
-     ]
-    },
-    {
-     "type": "object",
-     "additionalProperties": false,
-     "properties": {
-      "op": {
-       "const": "session_output"
-      },
-      "session_id": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "stream": {
-       "$ref": "#/$defs/OutputStream"
-      },
-      "offset": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "data": {
-       "type": "string",
-       "contentEncoding": "base64",
-       "description": "Standard base64 with padding; absent or empty for no bytes."
-      }
-     },
-     "required": [
-      "op",
-      "session_id",
-      "stream"
      ]
     },
     {
@@ -3025,12 +2933,38 @@
        "type": "integer",
        "minimum": 0,
        "maximum": 18446744073709551615
+      },
+      "ended": {
+       "type": "boolean",
+       "description": "Set where nothing reads this input any more: it ended, or the execution did. It is said once on a connection for each execution. Added in 1.8."
       }
      },
      "required": [
       "op",
       "execution_id",
       "accepted"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "description": "Another connection attached to the process, whose output and exit no longer come here. Added in 1.8.",
+     "properties": {
+      "op": {
+       "const": "detached"
+      },
+      "kind": {
+       "$ref": "#/$defs/ProcessKind"
+      },
+      "id": {
+       "type": "integer",
+       "minimum": 1
+      }
+     },
+     "required": [
+      "op",
+      "kind",
+      "id"
      ]
     },
     {
@@ -3136,7 +3070,7 @@
   },
   "Hello": {
    "type": "object",
-   "additionalProperties": false,
+   "additionalProperties": true,
    "properties": {
     "wire": {
      "$ref": "#/$defs/AgentWire"
@@ -3359,7 +3293,7 @@
    "oneOf": [
     {
      "type": "object",
-     "additionalProperties": false,
+     "additionalProperties": true,
      "properties": {
       "op": {
        "const": "hello"
@@ -3423,37 +3357,6 @@
      "additionalProperties": false,
      "properties": {
       "op": {
-       "const": "execution_input"
-      },
-      "execution_id": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "offset": {
-       "type": "integer",
-       "minimum": 0,
-       "maximum": 18446744073709551615
-      },
-      "data": {
-       "type": "string",
-       "contentEncoding": "base64",
-       "description": "Standard base64 with padding; absent or empty for no bytes."
-      },
-      "eof": {
-       "type": "boolean"
-      }
-     },
-     "required": [
-      "op",
-      "execution_id"
-     ]
-    },
-    {
-     "type": "object",
-     "additionalProperties": false,
-     "properties": {
-      "op": {
        "const": "kill_execution"
       },
       "execution_id": {
@@ -3470,6 +3373,25 @@
      "required": [
       "op",
       "execution_id"
+     ]
+    },
+    {
+     "description": "Gives an open transfer of this connection up: an atomic upload leaves its target as it was, a download sends no more. One that ended already stays as it is. It has no answer. Added in 1.8.",
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "op": {
+       "const": "end_transfer"
+      },
+      "transfer_id": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 18446744073709551615
+      }
+     },
+     "required": [
+      "op",
+      "transfer_id"
      ]
     },
     {
@@ -4434,7 +4356,7 @@
   },
   "RestoreSeed": {
    "type": "object",
-   "additionalProperties": false,
+   "additionalProperties": true,
    "properties": {
     "machine_id": {
      "type": "string"
@@ -4644,7 +4566,7 @@
     "stderr_tail": {
      "type": "string",
      "maxLength": 2048,
-     "description": "The end of what an exec hook wrote to its standard error."
+     "description": "The end of what an exec hook wrote to its standard error, or why the hook did not run or had no answer."
     },
     "duration_ms": {
      "type": "integer",
@@ -5016,55 +4938,6 @@
     "generation",
     "restore_id"
    ]
-  },
-  "SessionInputPayload": {
-   "type": "object",
-   "additionalProperties": false,
-   "properties": {
-    "session_id": {
-     "type": "integer",
-     "minimum": 0,
-     "maximum": 18446744073709551615
-    },
-    "offset": {
-     "type": "integer",
-     "minimum": 0,
-     "maximum": 18446744073709551615
-    },
-    "data": {
-     "type": "string",
-     "contentEncoding": "base64",
-     "description": "Standard base64 with padding; absent or empty for no bytes."
-    },
-    "eof": {
-     "type": "boolean"
-    }
-   },
-   "required": [
-    "session_id"
-   ]
-  },
-  "SessionInputRequest": {
-   "type": "object",
-   "additionalProperties": false,
-   "required": [
-    "data",
-    "offset"
-   ],
-   "properties": {
-    "data": {
-     "type": "string",
-     "contentEncoding": "base64"
-    },
-    "eof": {
-     "type": "boolean"
-    },
-    "offset": {
-     "type": "integer",
-     "minimum": 0,
-     "description": "Position of the first byte of data in the session's input stream. Bytes the agent already accepted are skipped, so a client that cannot tell whether a write landed resends from the last offset it knows was accepted."
-    }
-   }
   },
   "SessionKind": {
    "type": "string",

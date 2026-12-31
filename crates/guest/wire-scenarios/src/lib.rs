@@ -57,12 +57,16 @@ impl Run<'_> {
 type Scenario = fn(&mut Run<'_>, &mut Guest) -> Result<(), Fault>;
 
 /// The list, each scenario by its name.
-const SCENARIOS: [(&str, Scenario); 7] = [
+const SCENARIOS: [(&str, Scenario); 11] = [
     ("output_and_exit", output_and_exit),
     ("retried_start", retried_start),
     ("reused_key", reused_key),
     ("attach_from_offset", attach_from_offset),
     ("input_once", input_once),
+    ("late_frames", late_frames),
+    ("output_within_credit", output_within_credit),
+    ("one_client_of_a_process", one_client_of_a_process),
+    ("given_up_transfers", given_up_transfers),
     ("transfers", transfers),
     ("bounded_retention", bounded_retention),
 ];
@@ -115,8 +119,9 @@ fn retried_start(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> {
     hold(first.started, "a new key starts its command", &first)?;
     let mut other = run.guest()?;
     let again = other.execute(&key, &argv)?;
+    // The input's credit is what the command takes now.
     hold(
-        again == first,
+        (again.started, again.execution_id) == (true, first.execution_id),
         "a retried start is answered as the first",
         &again,
     )?;
@@ -218,6 +223,153 @@ fn input_once(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> {
     )
 }
 
+/// A client cannot know that a process or a transfer ended meanwhile: what it still sends of one is
+/// no error of the connection, and input that nobody reads is refused as ended.
+fn late_frames(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> {
+    let execution = guest.start(&run.system.succeed())?;
+    guest.finish(execution)?;
+    for gone in [execution, 1 << 53] {
+        guest.kill(gone)?;
+        guest.input(gone, 0, b"late", false)?;
+        let refused = guest.input_refused(gone)?;
+        hold(
+            refused.ended == Some(true),
+            "input of a process that ended is refused as ended",
+            &refused,
+        )?;
+    }
+    alive(guest)
+}
+
+fn alive(guest: &mut Guest) -> Result<(), Fault> {
+    let answer = guest.request(&fresh_key(), "a probe", json!({"operation": "probe"}))?;
+    hold(
+        answer == AgentResponse::Alive,
+        "the connection goes on",
+        &answer,
+    )
+}
+
+/// Output goes as far as the client takes it. What waits holds up nothing else, and comes once the
+/// client takes more.
+fn output_within_credit(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> {
+    let argv = run.system.output("0123456789", "", 0);
+    let request = json!({"operation": "execute", "payload": {"argv": argv, "output_window": 4}});
+    let execution = guest.accepted(&fresh_key(), request)?.execution_id;
+    let first = guest.output(execution, 4)?;
+    hold(
+        first == b"0123",
+        "output goes as far as the client takes it",
+        &first,
+    )?;
+    alive(guest)?;
+    guest.take(execution, 7)?;
+    let next = guest.output(execution, 3)?;
+    hold(next == b"456", "a credit brings what it is for", &next)?;
+    guest.take(execution, 1 << 20)?;
+    let saw = guest.finish_from(execution, [7, 0])?;
+    hold(
+        saw == ended(0, "789", ""),
+        "the rest and the exit come",
+        &saw,
+    )
+}
+
+/// One connection has a process's output. A start under its name takes it from nobody, an attach
+/// takes it over and the one before hears of it, and whoever waits for the exit alone takes
+/// nobody's place.
+fn one_client_of_a_process(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> {
+    let name = fresh_key();
+    let named = json!({"operation": "execute", "payload": {
+        "argv": run.system.copy_input(), "name": name,
+    }});
+    let execution = guest.accepted(&fresh_key(), named.clone())?.execution_id;
+    let mut second = run.guest()?;
+    let again = second.accepted(&fresh_key(), named)?;
+    hold(
+        (again.started, again.execution_id) == (false, execution),
+        "a start under a running name answers the one that runs",
+        &again,
+    )?;
+    let mut watcher = run.guest()?;
+    let mut alone = attach(execution, None);
+    alone["payload"]["exit_only"] = json!(true);
+    attached(&mut watcher, alone)?;
+    guest.input(execution, 0, b"mine", false)?;
+    let echoed = guest.output(execution, 4)?;
+    hold(echoed == b"mine", "the client keeps the output", &echoed)?;
+    let answer = attached(
+        &mut second,
+        attach(execution, Some(json!([{"stream": "stdout", "offset": 4}]))),
+    )?;
+    hold(
+        answer.input_offset == 4 && answer.input_credit.is_some_and(|credit| credit > 4),
+        "an attach says where the input goes on, and how far",
+        &answer,
+    )?;
+    guest.detached(execution)?;
+    second.input(execution, 4, b" and yours", true)?;
+    let saw = second.finish_from(execution, [4, 0])?;
+    hold(
+        saw == ended(0, " and yours", ""),
+        "an attach takes the process over",
+        &saw,
+    )?;
+    let saw = watcher.finish(execution)?;
+    hold(
+        saw == ended(0, "", ""),
+        "whoever waits for the exit alone gets it alone",
+        &saw,
+    )
+}
+
+/// A transfer that its client gives up ends, and an upload that another connection takes over goes
+/// on there while the one before hears that it lost it.
+fn given_up_transfers(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> {
+    let path = run.system.path(&fresh_key());
+    let given_up = guest.open_upload(&fresh_key(), &path)?;
+    guest.file_input(given_up.transfer_id, 0, b"half", false)?;
+    guest.end_transfer(given_up.transfer_id)?;
+    guest.file_input(given_up.transfer_id, 4, b"late", true)?;
+    alive(guest)?;
+    let missing = guest.refusal(
+        &fresh_key(),
+        "an upload that was given up leaves no file",
+        json!({"operation": "stat_file", "payload": {"path": path}}),
+    )?;
+    hold(
+        missing.code == AgentErrorCode::NotFound,
+        "an upload that was given up leaves no file",
+        &missing,
+    )?;
+    let key = fresh_key();
+    let first = guest.open_upload(&key, &path)?;
+    guest.file_input(first.transfer_id, 0, b"first", false)?;
+    // It took the bytes before it answers this.
+    alive(guest)?;
+    let mut second = run.guest()?;
+    let taken = second.open_upload(&key, &path)?;
+    hold(
+        (taken.transfer_id, taken.offset) == (first.transfer_id, 5),
+        "an upload goes on where it stopped",
+        &taken,
+    )?;
+    let lost = guest.transfer_failed(first.transfer_id)?;
+    hold(
+        lost.code == AgentErrorCode::Conflict,
+        "the connection before hears that it lost the upload",
+        &lost,
+    )?;
+    second.file_input(taken.transfer_id, 5, b" second", true)?;
+    let moved = second.transfer_ended(taken.transfer_id)?;
+    hold(
+        moved.bytes == 12,
+        "the upload ends where it went on",
+        &moved,
+    )?;
+    remove(run, guest, &path)
+}
+
 /// An upload under credit commits whole with its digest, is a regular file of its size, and
 /// comes back under credit with the same bytes.
 fn transfers(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> {
@@ -285,10 +437,15 @@ fn bounded_retention(run: &mut Run<'_>, guest: &mut Guest) -> Result<(), Fault> 
     let kept = attached(guest, attach(last, None))?;
     hold(kept.exit_code == Some(0), "the last exits are kept", &kept)?;
     guest.finish(last)?;
-    let again = guest.execute(&key, &argv)?;
-    hold(
-        again == first,
+    let request = json!({"operation": "execute", "payload": {"argv": argv}});
+    let again = guest.refusal(
+        &key,
         "a start retried past its execution's record runs nothing again",
+        request,
+    )?;
+    hold(
+        again.code == AgentErrorCode::NotFound,
+        "a start retried past its execution's record finds nothing to follow",
         &again,
     )?;
     let path = run.system.path(&fresh_key());

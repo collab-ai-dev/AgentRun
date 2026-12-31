@@ -1087,6 +1087,10 @@ def guest_wire_vectors():
                        ("the hello of a restore that says both settings of a resting guest (wire 1.7)", "host", rests),
                        ("the hello of a take of stock that asks for its caches back (wire 1.7)", "host", told)):
         valid.append({"name": name, "direction": d, "bytes_hex": guest_frame_bytes(f).hex(), "expect": {"frame": f}})
+    # Only a greeting may say more than its reader knows: `later` names that field, which the frame is read without.
+    for name, d, f in (("a hello with a field of a later minor", "host", seed), ("a hello_ack with a field of a later minor", "guest", ack)):
+        valid.append({"name": name, "direction": d, "bytes_hex": guest_frame_bytes(dict(f, x_later=[1])).hex(),
+                      "expect": {"frame": f}, "later": "x_later"})
     bad_key = dict(ping, idempotency_key="k" * 129)
     invalid = [
         {"name": "an unknown op", "direction": "host", "bytes_hex": guest_frame_bytes({"op": "reboot"}).hex(), "expect": {"refused": "schema", "at": "$"}},
@@ -1094,7 +1098,11 @@ def guest_wire_vectors():
         {"name": "hello with no wire", "direction": "host", "bytes_hex": guest_frame_bytes({"op": "hello"}).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "an idle reclaim with no growth", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, idle_reclaim=dict(asked, min_growth_mib=0))).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "a look at the free lists past an hour", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, trim_free_lists_secs=3601)).hex(), "expect": {"refused": "schema", "at": "$"}},
-        {"name": "an unknown field in a hello", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, extra=1)).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an unknown field in a keepalive", "direction": "host", "bytes_hex": guest_frame_bytes(dict(keep, extra=1)).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an execution's input as a control frame", "direction": "host",
+         "bytes_hex": guest_frame_bytes({"op": "execution_input", "execution_id": 1, "data": "YQ=="}).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an execution's output as a control frame", "direction": "guest",
+         "bytes_hex": guest_frame_bytes({"op": "stdout", "execution_id": 1, "offset": 0, "data": "YQ=="}).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "an unknown field", "direction": "guest", "bytes_hex": guest_frame_bytes(dict(alive, extra=1)).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "a zero length", "direction": "host", "bytes_hex": "00000000", "expect": {"refused": "frame_length"}},
         {"name": "a length over 1 MiB", "direction": "host", "bytes_hex": "00100001" + "0a", "expect": {"refused": "frame_length"}},
@@ -1105,6 +1113,8 @@ def guest_wire_vectors():
 def check_guest_wire(files):
     for item in files["guest-wire/frames.valid.json"] + files["guest-wire/frames.invalid.json"]:
         got = decode_guest_frame(bytes.fromhex(item["bytes_hex"]), item["direction"])
+        if "later" in item:
+            del got["frame"][item["later"]]
         assert got == item["expect"], (item["name"], got)
 
 

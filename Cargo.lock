@@ -10,7 +10,6 @@ dependencies = [
  "agentrun-error",
  "agentrun-guest-wire",
  "agentrun-sentry-control",
- "base64 0.22.1",
  "bytes",
  "parking_lot",
  "prost",
@@ -26,12 +25,12 @@ name = "agentrun-agent-link"
 version = "0.1.0"
 dependencies = [
  "agentrun-error",
+ "agentrun-guest-client",
  "agentrun-guest-wire",
- "ahash",
- "base64 0.22.1",
  "bytes",
  "libc",
  "parking_lot",
+ "rustix",
  "serde_json",
  "snafu",
  "tempfile",
@@ -901,6 +900,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentrun-guest-client"
+version = "0.1.0"
+dependencies = [
+ "agentrun-error",
+ "agentrun-guest-wire",
+ "ahash",
+ "bytes",
+ "parking_lot",
+ "snafu",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "agentrun-guest-wire"
 version = "0.1.0"
 dependencies = [
@@ -1332,6 +1345,7 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "agentrun-network-policy",
+ "agentrun-vmm-ir",
  "serde",
  "snafu",
  "toml",
@@ -1620,6 +1634,7 @@ dependencies = [
  "agentrun-desktop-protocol",
  "agentrun-domain",
  "agentrun-error",
+ "agentrun-guest-client",
  "agentrun-guest-wire",
  "agentrun-identity",
  "bytes",
@@ -1968,7 +1983,6 @@ dependencies = [
  "agentrun-error",
  "agentrun-guest-wire",
  "agentrun-wire-scenarios",
- "base64 0.22.1",
  "bytes",
  "parking_lot",
  "serde_json",

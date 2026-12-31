@@ -9,7 +9,8 @@
 //!   indeterminate for the life of the sandbox;
 //! - [`ProcessTable`]: executions and sessions, which belong to the sandbox, and their names;
 //! - [`UploadLedger`]: uploads, which belong to the sandbox under their key;
-//! - [`UploadCredit`], [`DownloadCredit`]: transfer credit;
+//! - [`UploadCredit`], [`DownloadCredit`], [`InputCredit`]: the credit of transfers and of a
+//!   process's input;
 //! - [`SeedLedger`]: what a restore seed asks of the guest, once for each seed.
 
 #![forbid(unsafe_code)]
@@ -27,7 +28,7 @@ mod uploads;
 
 pub use bounds::AgentBounds;
 pub use budget::ByteBudget;
-pub use credit::{CreditError, DownloadCredit, UploadCredit};
+pub use credit::{CreditError, DownloadCredit, InputCredit, InputLimits, UploadCredit};
 pub use error::Error;
 pub use idempotency::{
     Claim, ClaimTicket, IdempotencyLimits, IdempotencyTable, Outcome, RememberedAnswer,

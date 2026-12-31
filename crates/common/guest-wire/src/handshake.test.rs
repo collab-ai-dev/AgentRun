@@ -26,6 +26,17 @@ fn ready(restored: Option<&str>) -> Ready {
 }
 
 #[test]
+fn a_probe_of_five_seconds_makes_few_attempts() {
+    let mut waited = Duration::ZERO;
+    let mut attempts = 0;
+    while waited < Duration::from_secs(5) {
+        attempts += 1;
+        waited += probe_retry_gap(waited);
+    }
+    assert!((10..=20).contains(&attempts), "{attempts}");
+}
+
+#[test]
 fn the_retry_gap_is_an_eighth_of_the_wait_within_bounds() {
     let gap = |waited| retry_gap(waited, MAX_RETRY_GAP);
     assert_eq!(gap(Duration::ZERO), MIN_RETRY_GAP);

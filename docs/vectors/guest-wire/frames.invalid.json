@@ -45,9 +45,27 @@
     }
   },
   {
-    "name": "an unknown field in a hello",
+    "name": "an unknown field in a keepalive",
     "direction": "host",
-    "bytes_hex": "000000750a737b226578747261223a312c2269646c655f7265636c61696d223a7b2261667465725f73656373223a3132302c226d61785f6370755f6d696c6c69636f726573223a35302c226d696e5f67726f7774685f6d6962223a33327d2c226f70223a2268656c6c6f222c2277697265223a22312e37227d",
+    "bytes_hex": "0000001e0a1c7b226578747261223a312c226f70223a226b656570616c697665227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "an execution's input as a control frame",
+    "direction": "host",
+    "bytes_hex": "000000390a377b2264617461223a2259513d3d222c22657865637574696f6e5f6964223a312c226f70223a22657865637574696f6e5f696e707574227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "an execution's output as a control frame",
+    "direction": "guest",
+    "bytes_hex": "0000003b0a397b2264617461223a2259513d3d222c22657865637574696f6e5f6964223a312c226f6666736574223a302c226f70223a227374646f7574227d",
     "expect": {
       "refused": "schema",
       "at": "$"

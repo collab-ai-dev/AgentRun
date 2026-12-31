@@ -80,7 +80,7 @@ address; hold the gateway as a permanent neighbour under the gateway MAC; add th
 | Guest CID | 3, fixed: every VM has its own VMM and its own vsock space |
 | Agent port | 1024 |
 | Forward port | 1025. A forward's prelude is one line of at most 64 bytes naming the guest port; bytes after its newline are forwarded. The agent dials `127.0.0.1` first, then `::1`, 2.2 s each, with `TCP_NODELAY` (a listener whose queue is full has the first packet of a connection dropped, and Linux sends it again after 1 s, so a dial of 1 s would always lose it; both dials stay under the 5 s that the network process gives a forward); the refusal code is `guest_port_timeout` if either dial timed out, else `guest_port_unreachable` if either was unreachable, else `guest_port_refused` only if both were refused, else unavailable. At its connection bound the agent waits 1 s for the prelude, then answers `forward_exhausted` |
-| Management port | 1026, for an agent service (Windows, macOS): only the node reaches it; the public relay never selects it |
+| Management port | 1026: the node's own way to the agent. A Linux agent serves the whole wire there, with places that no client of port 1024 takes; an agent service (Windows, macOS) takes its binding there. The public relay never selects it |
 | Host side | The VMM's Unix socket `vms/<id>/vsock.sock`: a host client writes `CONNECT <port>\n` and reads `OK ...\n` |
 | Peer check | The agent closes every connection whose peer CID is not 2 |
 | Guest-initiated vsock | The node opens no listener for it |
@@ -191,7 +191,8 @@ mutation's answer before it sends a dependent request.
 | Class | Requests | Admission |
 |---|---|---|
 | Applied by the reader in frame order | `ExecutionInput`, `KillExecution`, `SessionInput`, `ResizePty`, `FileInput`, `FileCredit` | None; never waits |
-| Ordinary | Execute, sessions, attach, transfer opens, stats, watches, metrics, environment, workspaces, hooks | `jobs` and an ordinary connection slot |
+| Ordinary | Execute, sessions, attach, transfer opens, stats, watches, metrics, environment, workspaces | `jobs` and an ordinary connection slot |
+| Hook | `RunHook` | `hook_jobs` (2: the one that runs, and one that waits for its turn), on every connection: a guest whose clients hold every ordinary job still closes its application for a capture |
 | Control | `CloseSession` | `control_jobs` |
 | Lifecycle | Filesystem mounts and device waits, `ReclaimGuest`, `QuiesceGuest`, `HoldWorkload`, `SetOnlineVcpus`, `SetOnlineMemory` | `lifecycle_jobs`, a dedicated thread each |
 | Recovery | `ThawGuest`, `ReleaseWorkload` | `recovery_jobs`, a dedicated thread each |
@@ -200,6 +201,24 @@ mutation's answer before it sends a dependent request.
 A request refused at admission is answered at once `resource_exhausted`, retryable; the reader reads on. An admitted
 request runs to its end whatever happens to its connection. The answer that starts or attaches a process precedes that
 process's output, and its exit frame follows all its output.
+
+### Credit of a process's bytes
+
+Each stream of bytes on a connection has its own window, so one that nobody reads stops only itself. A file's bytes always came under credit; from wire 1.8 a
+process's do too.
+
+| Bytes | Who grants | How |
+|---|---|---|
+| Input of an execution or a session | The agent | `input_credit` in the answer of the start or the attach is the offset that the client may send up to; `ExecutionCredit` and `SessionCredit` raise it as the process reads. A process that took its last input has the greatest offset there is, for what is sent then goes nowhere |
+| Output | The client, where it named an `output_window` | The first credit of each stream is the offset it starts at and the window; `OutputCredit` raises it. Without a window the agent sends what there is |
+
+- A credit is an offset, never a count: a frame that is lost with its connection takes nothing with it, and an attach states both anew.
+- No credit frame goes before the answer that names its process.
+- An attach with `exit_only` gets the exit frame and no output. It takes the place of no other connection.
+- A connection that another one took a process from hears `Detached`, and gets no more of it.
+- `InputRefused` names the offset up to which the input was taken; with `ended` the process takes none any more, and the agent says so once.
+- `EndTransfer` ends an upload or a download that its client gives up. Frames of it that are still on the way are passed over.
+- An end of the client's side is no end of its requests: they are answered, and output and downloads come as if everything were granted.
 
 ### Control frames
 
@@ -225,23 +244,27 @@ answer a quiesce from before its snapshot. An upload's key names the upload itse
 taken before the request starts.
 
 5. A remembered start is answered by attaching the retrying connection from the first byte. Its key outlives the record of its
-process: a retry after the process was forgotten hears the same answer alone, and never starts the command again.
+process: a retry after the process was forgotten never starts the command again, and is refused `not_found`, since it has no
+output and no exit to wait for.
 
 ## Versions
 
 The wire has a major and a minor. Its recorded digest covers the four executable files above and every hand-written
 source of the wire crate; the crate's test fails when the encoding changes and the recorded digest does not. A change
 raises the minor where it only adds a frame, a field or a value, and the major otherwise. A change of an input's text
-that changes no frame, field or value records the digest again and keeps the version. The contract is **1.7**: minor 3
+that changes no frame, field or value records the digest again and keeps the version. The contract is **1.8**: minor 3
 adds the reclaim step `stop_reclaim`; minor 4 adds a cached NFS mount's bounds, `cache_secs` and `cache_lookups`;
 minor 5 adds the write-back of one disk, `write_back_block`; minor 6 one without a name, which writes the root back;
-minor 7 what a hello says of a resting guest, `trim_free_lists_secs` and `idle_reclaim`.
+minor 7 what a hello says of a resting guest, `trim_free_lists_secs` and `idle_reclaim`; minor 8 the credit of a process's input and output,
+an attach for the exit alone, the word to a connection that another one took a process from, the end of a transfer that its client gives up, and the
+open greeting: the wire has no JSON form of a session's input any more.
 
 | Rule | Holder |
 |---|---|
 | One major talks at any minor; each end sends only what the lower minor of the two defines | Both ends |
 | An operation that needs a minor refuses before it sends where the peer's minor is lower: a startup build needs minor 1.3 for `stop_reclaim` and fails at once against an older agent; a mount of NFS that names a cached mount's bound needs minor 1.4, and one that names none mounts on any minor; the write-back of a disk needs minor 1.5, and one without a name, which writes the root back, minor 1.6; a guest that lacks it is never cut for a disk version: the cut would lack the guest's last seconds, and nobody could tell | The node |
-| The hello is closed, and it comes before the agent names its version: the node says the two settings of a resting guest only where the description of the VM it starts names an agent of 1.7 or later, and refuses a start that asks for `idle_reclaim` of an older one (`unsupported`) | The node |
+| **The greeting is open, everything behind it is closed.** `Hello`, its restore seed and `HelloAck` may hold a field that the reader does not know, which it passes over: the greeting comes before either end knows what the other speaks. An unknown field anywhere else, `Ready` included, is refused | Both ends |
+| An agent below 1.8 refuses a hello with a field that it does not know: the node says the two settings of a resting guest only where the description of the VM it starts names an agent of 1.7 or later, and refuses a start that asks for `idle_reclaim` of an older one (`unsupported`) | The node |
 | A node speaks the majors whose host side it carries, and advertises them in its inventory | The node |
 | Placement compares majors | The scheduler |
 | A checkpoint records its agent's wire; a node refuses a checkpoint of a major it does not speak before anything is fetched (from its descriptor, or right after its closure is laid out for a published checkpoint) | The node |
@@ -271,8 +294,7 @@ Every tools image carries a manifest; a node refuses an image whose manifest doe
 `vectors/guest-wire/` holds single frames with their expected decodes: `Hello`, a `Hello` with a restore seed,
 `HelloAck`, a probe request, an alive response, a refusal at admission, a keepalive and a startup build's reclaim stop (wire
 1.3), the write-back of a disk and of the root (wire 1.5 and 1.6), a restore's `Hello` with both settings of a resting guest and
-a take's with one (wire 1.7); and refusals: an unknown op, an idempotency key of 129 bytes, a `Hello` with no wire or with an unknown
-field, an idle reclaim with no growth, a look at the free lists past an hour, an unknown field, a zero length and a length over 1 MiB. Exchanges (the handshake of each minor, an idempotent replay, a conflicting replay, a frame before
+a take's with one (wire 1.7), a `Hello` and a `HelloAck` with a field of a later minor; and refusals: a process's input and output as control frames, an unknown op, an idempotency key of 129 bytes, a `Hello` with no wire, an idle reclaim with no growth, a look at the free lists past an hour, an unknown field, a zero length and a length over 1 MiB. Exchanges (the handshake of each minor, an idempotent replay, a conflicting replay, a frame before
 `Hello`) are agent conformance tests, not vectors.
 The wire scenario list (idempotency and bounded retention, replay by offset, input taken once by offset, transfer
 credit and atomic commit) is one crate, `agentrun-wire-scenarios`. The tests of the Linux, Windows and macOS agents run it over real

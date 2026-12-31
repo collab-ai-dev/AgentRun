@@ -160,7 +160,7 @@ fn payloads_the_schema_accepts_round_trip() {
             Some(json!({"session_id": 2, "request": {"columns": 1, "rows": 65535}})),
         ),
         json!({"op": "kill_execution", "execution_id": 4, "grace_ms": 60000}),
-        json!({"op": "execution_input", "execution_id": 4, "offset": 3, "data": "YWJj", "eof": true}),
+        json!({"op": "end_transfer", "transfer_id": 4}),
     ];
     for sample in samples {
         host_round_trip(sample);
@@ -211,7 +211,7 @@ fn what_the_schema_refuses_is_refused() {
         ),
         request("get_metrics", Some(json!({}))),
         json!({"op": "kill_execution", "execution_id": 4, "grace_ms": null}),
-        json!({"op": "execution_input", "execution_id": -1}),
+        json!({"op": "end_transfer", "transfer_id": -1}),
     ];
     for value in refused {
         let json = serde_json::to_vec(&value).unwrap();
@@ -238,7 +238,7 @@ fn every_guest_frame_round_trips() {
         json!({"op": "file_watch_event", "event": {"kind": "created", "path": "/a", "watch_id": 1}}),
         json!({"op": "response", "request_id": 1, "response": {"operation": "exec_accepted",
             "payload": {"started": true, "execution_id": 7}}}),
-        json!({"op": "stdout", "execution_id": 1, "offset": 0, "data": "YQ=="}),
+        json!({"op": "detached", "kind": "session", "id": 3}),
     ];
     for value in samples {
         let json = serde_json::to_vec(&value).unwrap();
