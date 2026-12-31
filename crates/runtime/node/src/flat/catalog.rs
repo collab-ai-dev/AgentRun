@@ -271,21 +271,6 @@ impl FlatCatalog {
             held: held.len(),
             ..ReconcileReport::default()
         };
-        for path in &removed {
-            let gone = match fs::symlink_metadata(path) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-                Ok(_) => fs::remove_file(path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            };
-            match gone {
-                Ok(()) => report.removed += 1,
-                Err(error) => {
-                    report.failed += 1;
-                    tracing::warn!(path = %path.display(), %error, "a flat memory name was not removed");
-                }
-            }
-        }
         let kept = offered
             .into_iter()
             .map(|kept| (kept, true))
@@ -309,6 +294,25 @@ impl FlatCatalog {
         METRICS
             .flat_memory_leases
             .set(i64::try_from(state.leases()).unwrap_or(i64::MAX));
+        drop(state);
+        // The catalog names none of these, and an image of tens of GiB takes its time to go: no
+        // restore waits for it.
+        for path in &removed {
+            let gone = match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+                Ok(_) => fs::remove_file(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+            match gone {
+                Ok(()) => report.removed += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    tracing::warn!(path = %path.display(), %error, "a flat memory name was not removed");
+                }
+            }
+        }
+        self.state.lock().reconciled = Some(report);
         report
     }
 

@@ -156,6 +156,7 @@ pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use rootfs_cut::{RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use slots::row_live_mounts;
+pub(crate) use startup::shed_steps;
 pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart, row_toolkits};

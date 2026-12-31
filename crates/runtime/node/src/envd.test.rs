@@ -217,7 +217,7 @@ impl GuestAgent for ScriptedAgent {
     fn prepare_capture(
         &self,
         _target: &GuestTarget,
-        _drop_page_cache: bool,
+        _steps: &[agentrun_guest_wire::operations::ReclaimStep],
         _step_budget: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
         Err(silent())

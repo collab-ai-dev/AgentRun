@@ -21,11 +21,12 @@ fn a_shed_before_a_capture_is_a_request_the_agent_wire_takes() {
         (Duration::from_millis(500), 500),
         (Duration::from_secs(600), 60_000),
     ] {
-        for (drop, steps) in [
-            (false, vec![ReclaimStep::Sync]),
-            (true, vec![ReclaimStep::Sync, ReclaimStep::DropCaches]),
+        for steps in [
+            vec![ReclaimStep::Sync],
+            vec![ReclaimStep::Sync, ReclaimStep::DropCaches],
+            vec![ReclaimStep::CompactMemory],
         ] {
-            let request = reclaim_request(3, drop, budget);
+            let request = reclaim_request(3, &steps, budget);
             assert_eq!(
                 (request.step_budget_ms, &request.steps),
                 (step_budget_ms, &steps)

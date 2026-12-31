@@ -49,12 +49,12 @@ pub(crate) struct ShardReading {
 pub(crate) struct TemplateHomes {
     homing: Mutex<AHashMap<String, (PathBuf, Instant)>>,
     measured: Mutex<AHashMap<PathBuf, Snapshots>>,
-    /// How long a measurement is kept: one sweep interval.
+    /// How old a measurement grows before it is made again: one sweep interval.
     keep: Duration,
 }
 
 impl TemplateHomes {
-    /// Homes whose snapshot readings are kept `keep`.
+    /// Homes whose snapshot readings are made again once they are `keep` old.
     pub(crate) fn new(keep: Duration) -> Self {
         TemplateHomes {
             homing: Mutex::new(AHashMap::new()),
@@ -87,7 +87,7 @@ impl TemplateHomes {
             .iter()
             .map(|dir| {
                 let (has_room, used_ppm) = room(dir);
-                let snapshots = self.snapshots(dir, now);
+                let snapshots = self.snapshots(dir);
                 ShardReading {
                     dir: dir.clone(),
                     room: has_room,
@@ -122,16 +122,27 @@ impl TemplateHomes {
             .map(|(home, _)| home.clone())
     }
 
-    /// The snapshots of `dir`: the kept measurement while it is fresh, else measured now.
-    fn snapshots(&self, dir: &Path, now: Instant) -> Snapshots {
-        let kept = self
-            .measured
-            .lock()
-            .get(dir)
-            .copied()
-            .filter(|kept| now.saturating_duration_since(kept.at) < self.keep);
-        if let Some(kept) = kept {
-            return kept;
+    /// Measures the snapshots of those of `dirs` that are due. The background does it, so that no
+    /// registration walks a directory. A node of one shard has nothing to choose.
+    pub(crate) fn measure(&self, dirs: &[PathBuf]) {
+        if dirs.len() < 2 {
+            return;
+        }
+        let now = Instant::now();
+        for dir in dirs {
+            let is_fresh = (self.measured.lock().get(dir))
+                .is_some_and(|kept| now.saturating_duration_since(kept.at) < self.keep);
+            if !is_fresh {
+                let measured = measure(dir);
+                self.measured.lock().insert(dir.clone(), measured);
+            }
+        }
+    }
+
+    /// The snapshots of `dir` as last measured; one not measured yet is measured now.
+    fn snapshots(&self, dir: &Path) -> Snapshots {
+        if let Some(kept) = self.measured.lock().get(dir) {
+            return *kept;
         }
         let measured = measure(dir);
         self.measured.lock().insert(dir.to_path_buf(), measured);

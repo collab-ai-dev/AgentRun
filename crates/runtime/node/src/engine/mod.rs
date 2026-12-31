@@ -381,6 +381,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
     /// The shards the templates being decoded are homed in.
     pub(crate) homes: crate::entry::home::TemplateHomes,
+    /// Wakes the lifecycle sweep before its period.
+    pub(crate) sweeps: Wake<()>,
     /// What the node reads from its origin now, and what it may read there no more.
     pub(crate) reads: Arc<crate::engine::OriginReads>,
     /// One condemnation is held or let go at a time.
@@ -597,6 +599,7 @@ impl<D: Driver + 'static> Engine<D> {
             disk,
             shards,
             homes: crate::entry::home::TemplateHomes::new(settings.sweep_interval),
+            sweeps: Wake::new(),
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
@@ -787,7 +790,18 @@ impl<D: Driver + 'static> Engine<D> {
         report
     }
 
-    /// Reads the disk after the guard's eviction and sets its pressure: the data directories'
+    /// One turn of the disk's measurement: sets the pressure, wakes the sweep where it rose, since
+    /// only the sweep frees anything, and sums the shards' snapshots that are due.
+    pub(crate) fn measure_disk(&self) {
+        let core = &self.core;
+        let change = self.observe_disk_pressure();
+        if change.is_some_and(|change| change.after > change.before) {
+            core.sweeps.nudge();
+        }
+        core.homes.measure(&core.settings.shard_dirs());
+    }
+
+    /// Reads the disk and sets its pressure: the data directories'
     /// filesystems summed (each counted once), and the system directory's filesystem alone where
     /// it is none of theirs; the reading is the fuller of the two. Nothing measured keeps the
     /// level; a change of level is answered and logged.

@@ -1016,6 +1016,8 @@ fn a_template_is_decoded_in_its_home_and_boots_there() {
     });
     let first = node.settings.data_dir.clone();
     let second = first.join("data-2");
+    node.disk.set_at(&first, 100_000);
+    node.disk.set_at(&second, 100_000);
     // The first shard holds the node's snapshots: the template's home is the second.
     fs::create_dir_all(first.join("snapshots").join("old")).unwrap();
     fs::write(

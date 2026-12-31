@@ -180,8 +180,8 @@ kernel for the end of its KVM VM, which every VMM's end takes in turn: the wait 
 The pre-pause reclaim runs each step within `reclaim.step_budget_ms` (500) ([node/memory/README.md](../node/memory/README.md));
 the agent wire bounds `step_budget_ms` to 60,000. The node had sent a capture hook's bound (600 s), which the agent's
 schema check refuses. **Reading taken**: the node sends `reclaim.step_budget_ms`, clamped to the wire's 1 to 60,000, and
-bounds the exchange by the steps' budgets. `reclaim.steps` is not yet read: the node sends `sync`, and `drop_caches`
-where the pause asks.
+bounds the exchange by the steps' budgets. It sends `reclaim.steps` in their order, and `drop_caches` after them where
+the pause asks and they do not name it; with no step left it sends nothing.
 
 ## Found while reviewing the local copy-on-write path
 

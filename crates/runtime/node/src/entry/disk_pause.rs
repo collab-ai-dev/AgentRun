@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_domain::{BootShape, Size};
-use agentrun_guest_wire::operations::StartApplicationRequest;
+use agentrun_guest_wire::operations::{ReclaimStep, StartApplicationRequest};
 use agentrun_identity::{ExecutionId, OperationId};
 use agentrun_node_store::{OperationDraft, SandboxEntry, SandboxRecord};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
@@ -280,7 +280,7 @@ pub(crate) fn quiesce<D: Driver + 'static>(
         Err(error) => {
             tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest did not freeze its filesystems; it is synced instead");
             thaw(core, target, operation);
-            crate::entry::pause::shed(core, target, false);
+            crate::entry::pause::shed(core, target, &[ReclaimStep::Sync]);
             false
         }
     }

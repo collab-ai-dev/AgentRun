@@ -35,20 +35,16 @@ const STEP_BUDGET_MAX_MS: u32 = 60_000;
 /// The exchange of a workload's hold, beside the budget the guest has for the hold itself.
 const HOLD_EXCHANGE: Duration = Duration::from_secs(5);
 
-/// The shed of a guest's memory before a capture: a `sync`, then the drop of its clean page cache
-/// where asked, each within `budget`; the wire bounds a step to 1 ms to 60 s.
+/// The shed of a guest's memory before a capture: `steps`, each within `budget`; the wire bounds a
+/// step to 1 ms to 60 s.
 fn reclaim_request(
     generation: u64,
-    drop_page_cache: bool,
+    steps: &[ReclaimStep],
     budget: Duration,
 ) -> ReclaimGuestRequest {
-    let mut steps = vec![ReclaimStep::Sync];
-    if drop_page_cache {
-        steps.push(ReclaimStep::DropCaches);
-    }
     ReclaimGuestRequest {
         generation,
-        steps,
+        steps: steps.to_vec(),
         step_budget_ms: u32::try_from(budget.as_millis())
             .unwrap_or(STEP_BUDGET_MAX_MS)
             .clamp(1, STEP_BUDGET_MAX_MS),
@@ -774,10 +770,10 @@ impl GuestAgent for LinkedGuest {
     fn prepare_capture(
         &self,
         target: &GuestTarget,
-        drop_page_cache: bool,
+        steps: &[ReclaimStep],
         step_budget: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
-        let request = reclaim_request(target.generation.0, drop_page_cache, step_budget);
+        let request = reclaim_request(target.generation.0, steps, step_budget);
         // Every step within its budget, and one budget more for the exchange itself.
         let steps = u32::try_from(request.steps.len()).unwrap_or(u32::MAX);
         let bound = Duration::from_millis(u64::from(request.step_budget_ms))

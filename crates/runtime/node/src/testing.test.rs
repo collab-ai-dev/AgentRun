@@ -1961,7 +1961,11 @@ pub struct Script {
     pub no_freeze: Vec<SandboxId>,
     /// Every shed before a capture asked of a guest: the sandbox, whether it drops the page cache,
     /// and each step's bound.
-    pub sheds: Vec<(SandboxId, bool, Duration)>,
+    pub sheds: Vec<(
+        SandboxId,
+        Vec<agentrun_guest_wire::operations::ReclaimStep>,
+        Duration,
+    )>,
     /// Every hold of a workload: the sandbox, the paths written back, the budget, and whether the
     /// network still reached their servers.
     pub holds: Vec<(SandboxId, Vec<String>, Duration, bool)>,
@@ -2420,13 +2424,13 @@ impl GuestAgent for FakeGuest {
     fn prepare_capture(
         &self,
         target: &GuestTarget,
-        drop_page_cache: bool,
+        steps: &[agentrun_guest_wire::operations::ReclaimStep],
         bound: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
         self.script
             .lock()
             .sheds
-            .push((target.sandbox_id, drop_page_cache, bound));
+            .push((target.sandbox_id, steps.to_vec(), bound));
         Ok(Vec::new())
     }
 

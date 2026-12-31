@@ -387,13 +387,12 @@ pub trait GuestAgent: Send + Sync {
         bound: Duration,
     ) -> Result<HookOutcome, GuestError>;
 
-    /// Asks the guest to shed memory before a capture, dropping its clean page cache where
-    /// `drop_page_cache` says; each step of the guest's runs within `step_budget`. Answers each
-    /// step's outcome: one that did not end in time is no error.
+    /// Asks the guest to shed memory before a capture with `steps`, in their order, each within
+    /// `step_budget`. Answers each step's outcome: one that did not end in time is no error.
     fn prepare_capture(
         &self,
         target: &GuestTarget,
-        drop_page_cache: bool,
+        steps: &[agentrun_guest_wire::operations::ReclaimStep],
         step_budget: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError>;
 

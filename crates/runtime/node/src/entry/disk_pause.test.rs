@@ -172,7 +172,41 @@ fn a_guest_that_does_not_freeze_is_synced() {
     node.guest.script.lock().no_freeze.push(id);
     node.engine().pause(id, pause_disks()).unwrap();
     let budget = node.engine().core.settings.reclaim_step_budget;
-    assert_eq!(node.guest.script.lock().sheds, vec![(id, false, budget)]);
+    let sync = agentrun_guest_wire::operations::ReclaimStep::Sync;
+    assert_eq!(
+        node.guest.script.lock().sheds,
+        vec![(id, vec![sync], budget)]
+    );
+}
+
+#[test]
+fn a_pause_with_memory_sheds_with_the_steps_of_the_node_file() {
+    use agentrun_guest_wire::operations::ReclaimStep::{CompactMemory, DropCaches, Sync};
+    for (named, drops, asked) in [
+        (vec![Sync], false, Some(vec![Sync])),
+        (vec![Sync], true, Some(vec![Sync, DropCaches])),
+        (vec![], true, Some(vec![DropCaches])),
+        // The order is the file's, and no step is sent twice.
+        (
+            vec![DropCaches, CompactMemory],
+            true,
+            Some(vec![DropCaches, CompactMemory]),
+        ),
+        (vec![], false, None),
+    ] {
+        let steps = named.clone();
+        let node = FakeNode::local_with(move |settings| settings.reclaim_steps = steps);
+        let id = node.create();
+        let request = PauseRequest {
+            filesystem_only: false,
+            drop_page_cache: drops,
+            ..pause_disks()
+        };
+        node.engine().pause(id, request).unwrap();
+        let sheds = node.guest.script.lock().sheds.clone();
+        let sent: Vec<_> = sheds.into_iter().map(|(_, steps, _)| steps).collect();
+        assert_eq!(sent, asked.into_iter().collect::<Vec<_>>(), "{named:?}");
+    }
 }
 
 /// The VM ends with its memory: a page that only the guest holds is gone for good.

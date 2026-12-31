@@ -156,21 +156,10 @@ impl StartupBuildSettings {
         template: &agentrun_node_config::TemplateSettings,
         reclaim: &agentrun_node_config::ReclaimSettings,
     ) -> Result<Self> {
-        let reclaim_steps = template
-            .startup_reclaim
-            .steps
-            .iter()
-            .map(|step| {
-                serde_json::from_value::<ReclaimStep>(serde_json::Value::String(step.clone()))
-                    .ok()
-                    .filter(|step| !matches!(step, ReclaimStep::Fstrim | ReclaimStep::StopReclaim))
-                    .ok_or_else(|| {
-                        EngineError::invalid(format!(
-                            "template.startup_reclaim.steps: `{step}` is no shed step"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let reclaim_steps = shed_steps(
+            "template.startup_reclaim.steps",
+            &template.startup_reclaim.steps,
+        )?;
         Ok(StartupBuildSettings {
             settle_commands: template.startup_settle.commands.clone(),
             settle_command_budget: Duration::from_millis(
@@ -185,6 +174,18 @@ impl StartupBuildSettings {
             shed_bound: Duration::from_millis(template.startup_reclaim.hinting_bound_ms.max(1)),
         })
     }
+}
+
+/// The shed steps that `key` of the node file names. One the agent wire does not name, and one that
+/// a build sends on its own, is refused.
+pub(crate) fn shed_steps(key: &str, names: &[String]) -> Result<Vec<ReclaimStep>> {
+    let step = |name: &String| {
+        serde_json::from_value::<ReclaimStep>(serde_json::Value::String(name.clone()))
+            .ok()
+            .filter(|step| !matches!(step, ReclaimStep::Fstrim | ReclaimStep::StopReclaim))
+            .ok_or_else(|| EngineError::invalid(format!("{key}: `{name}` is no shed step")))
+    };
+    names.iter().map(step).collect()
 }
 
 /// A step budget as the agent wire carries it: 1 ms to 60 s.

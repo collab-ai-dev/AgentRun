@@ -111,3 +111,24 @@ fn idle_filled_parts_go_once_the_idle_images_were_not_enough() {
     assert_eq!((report.evicted, report.parts_evicted), (2, 1));
     assert!(!part.path.exists());
 }
+
+#[test]
+fn a_filesystem_has_room_up_to_the_mark_and_none_where_it_cannot_be_measured() {
+    let meter = Arc::new(Scripted(Mutex::new(None)));
+    let room = DiskRoom::new(Arc::clone(&meter) as Arc<dyn DiskMeter>, 950_000);
+    let dir = std::path::Path::new("/d0");
+    for (used, has_room, refused) in [
+        (Some(94), true, false),
+        (Some(95), true, false),
+        (Some(96), false, true),
+        // What is tied to it may still go there, and fails there with the disk's own error.
+        (None, false, false),
+    ] {
+        *meter.0.lock() = used.map(|used| DiskReading {
+            size: 100,
+            available: 100 - used,
+        });
+        assert_eq!(room.has_room(dir), has_room, "{used:?}");
+        assert_eq!(room.refusal("a start", dir).is_some(), refused, "{used:?}");
+    }
+}

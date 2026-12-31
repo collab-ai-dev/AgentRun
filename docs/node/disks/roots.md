@@ -409,13 +409,15 @@ decoded disk answers step 2, and an undecoded template is homed again.
 
 ### The disk measurement
 
-A thread of the control process measures each data directory's filesystem with one `statvfs` every
-`capacity.disk.usage_refresh_secs` (5), and sums each shard's snapshot bytes; the remote process measures
-its device-base and hydration directories the same way. Every placement reads the last measurement; a
-filesystem not yet measured has no room. A reading may be up to one period old, so a shard may fill past
-`refuse_above` between two readings; the disk guard's own reading judges it. A pause's reservation does not
-read the measurement: it measures its filesystems under the reservation's lock
-([The pause reservation](#the-pause-reservation)).
+A thread of the control process measures the filesystems of the data directories and of the system
+directory with one `statvfs` each every `capacity.disk.usage_refresh_secs` (5), and sets the node's disk
+pressure from it. It is not the sweep's thread: a sweep that pauses many sandboxes takes longer than its
+period, and that is when a disk fills. Where the pressure rises it wakes the sweep, since only the sweep frees
+anything; the sweep measures once more after its eviction. The same thread sums each shard's snapshot bytes
+once a sweep interval on a node of several shards, so a registration walks no directory. The remote process
+measures its device-base and hydration directories every period too. A placement asks its filesystems itself,
+one `statvfs` each, and a filesystem that cannot be measured has no room; a pause's reservation measures them
+under the reservation's lock ([The pause reservation](#the-pause-reservation)).
 
 ### Copies across disks
 

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_error::{Disposition, ErrorExt, InternalCode};
+use agentrun_guest_wire::operations::ReclaimStep;
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_mounts::CaptureKind;
 use agentrun_node_store::{
@@ -714,7 +715,11 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     } else if prepared.is_ok() && !after_rounds {
         // After rounds no reclaim runs: the rounds copied the page cache already, and a sync
         // would write it again into the stop's disk layer.
-        shed(core, &target, run.drop_page_cache);
+        let mut steps = core.settings.reclaim_steps.clone();
+        if run.drop_page_cache && !steps.contains(&ReclaimStep::DropCaches) {
+            steps.push(ReclaimStep::DropCaches);
+        }
+        shed(core, &target, &steps);
     }
     if let Err(error) = prepared {
         return Err(runs_on(core, &pausing, &checkpointing, live, error)?);
@@ -1204,18 +1209,21 @@ fn quarantine<D: Driver + 'static>(
     Ok(in_doubt_error(sandbox).to_error(operation.operation_id))
 }
 
-/// Asks the guest to sync its disks and shed its memory before a capture. One that does not, or
-/// not in time, is captured all the same: a memory capture keeps the page cache, and the shed only
+/// Asks the guest to do `steps`, which shed its memory, before a capture. One that does not, or not
+/// in time, is captured all the same: a memory capture keeps the page cache, and the shed only
 /// makes it smaller.
 pub(crate) fn shed<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
-    drop_page_cache: bool,
+    steps: &[ReclaimStep],
 ) {
     use agentrun_guest_wire::operations::ReclaimResult;
+    if steps.is_empty() {
+        return;
+    }
     let sandbox = target.sandbox_id;
     let budget = core.settings.reclaim_step_budget;
-    match core.guest.prepare_capture(target, drop_page_cache, budget) {
+    match core.guest.prepare_capture(target, steps, budget) {
         Ok(steps) => {
             for step in steps
                 .iter()

@@ -2469,6 +2469,21 @@ fn a_launch_tied_to_nothing_goes_to_the_shard_its_key_ranks_first_with_room() {
     let shard_of = |root: &agentrun_chains::DeltaRoot| {
         assembly.shards().data_dir_of(root).unwrap().to_path_buf()
     };
+    let key = backend(1).to_string();
+    let ranked: Vec<PathBuf> = assembly
+        .shards()
+        .ranked(key.as_bytes())
+        .into_iter()
+        .map(|(dir, _)| dir.to_path_buf())
+        .collect();
+    // One whose filesystem cannot be measured is passed over: it may be a disk that fails.
+    disk.set_at(&ranked[1], 100_000);
+    let placed = assembly
+        .place("a boot", &[], id, ExecutionGeneration(1), Some(backend(1)))
+        .unwrap();
+    assert_eq!(shard_of(placed), ranked[1]);
+    disk.set_at(&ranked[0], 100_000);
+
     let mut seen = std::collections::BTreeSet::new();
     for n in 1..=16 {
         let key = backend(n).to_string();
@@ -2482,13 +2497,6 @@ fn a_launch_tied_to_nothing_goes_to_the_shard_its_key_ranks_first_with_room() {
     assert_eq!(seen.len(), 2, "16 keys spread over both shards");
 
     // A full first-ranked shard is passed over; with every shard full, the first ranked.
-    let key = backend(1).to_string();
-    let ranked: Vec<PathBuf> = assembly
-        .shards()
-        .ranked(key.as_bytes())
-        .into_iter()
-        .map(|(dir, _)| dir.to_path_buf())
-        .collect();
     disk.set_at(&ranked[0], 970_000);
     let placed = assembly
         .place("a boot", &[], id, ExecutionGeneration(1), Some(backend(1)))

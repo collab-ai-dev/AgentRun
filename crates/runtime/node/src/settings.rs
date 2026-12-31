@@ -206,6 +206,8 @@ pub struct EngineSettings {
     pub lanes: LaneBounds,
     /// `lifecycle.terminal_retention_secs`.
     pub terminal_retention: Duration,
+    /// `capacity.disk.usage_refresh_secs`: how often the node's filesystems are measured.
+    pub disk_measure_period: Duration,
     /// `lifecycle.sweep_interval_secs`.
     pub sweep_interval: Duration,
     /// `lifecycle.agent_probe_period_secs`.
@@ -256,6 +258,8 @@ pub struct EngineSettings {
     pub kill_exit_bound: Duration,
     /// The bound of a capture's hook where the request names none.
     pub hook_bound: Duration,
+    /// `reclaim.steps`: the guest's shed of memory before a pause that keeps memory.
+    pub reclaim_steps: Vec<agentrun_guest_wire::operations::ReclaimStep>,
     /// `reclaim.step_budget_ms`: each step of the guest's shed of memory before a capture.
     pub reclaim_step_budget: Duration,
     /// `mounts.workload_hold_budget_ms`: how long a pause may take to stop the workload and write
@@ -430,6 +434,7 @@ impl EngineSettings {
             max_concurrent_restores: 1_024,
             lanes: LaneBounds::default(),
             terminal_retention: Duration::from_secs(86_400),
+            disk_measure_period: Duration::from_secs(5),
             sweep_interval: Duration::from_secs(10),
             agent_probe_period: Duration::from_secs(60),
             agent_probe_check_bound: Duration::from_millis(5_000),
@@ -453,6 +458,7 @@ impl EngineSettings {
             resize_bound: Duration::from_secs(60),
             kill_exit_bound: Duration::from_secs(2),
             hook_bound: Duration::from_secs(600),
+            reclaim_steps: vec![agentrun_guest_wire::operations::ReclaimStep::Sync],
             reclaim_step_budget: Duration::from_millis(500),
             workload_hold_budget: Duration::from_secs(10),
             workload_hold_budget_max: Duration::from_secs(60),
@@ -539,6 +545,7 @@ impl EngineSettings {
             Duration::from_secs(lifecycle.create_operation_lifetime_secs);
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
+        settings.reclaim_steps = crate::entry::shed_steps("reclaim.steps", &control.reclaim.steps)?;
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
         settings.workload_hold_budget =
             Duration::from_millis(u64::from(control.mounts.workload_hold_budget_ms));
@@ -569,6 +576,7 @@ impl EngineSettings {
             evict_above_ppm: ppm(capacity.disk.evict_above),
             evict_to_ppm: ppm(capacity.disk.evict_to),
         };
+        settings.disk_measure_period = Duration::from_secs(capacity.disk.usage_refresh_secs.max(1));
         settings.disk_pressure_ppm = (
             ppm(capacity.disk.high_above),
             ppm(capacity.disk.refuse_above),

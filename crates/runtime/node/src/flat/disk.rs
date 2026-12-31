@@ -56,8 +56,8 @@ pub trait DiskMeter: Send + Sync {
 }
 
 /// The judge of a data directory's room: its filesystem is no fuller than the refusal
-/// watermark. An unmeasured filesystem has room, so a node whose disks are not measured places
-/// as a node of one data directory does.
+/// watermark. An unmeasured filesystem has none for what may go elsewhere, and refuses nothing
+/// that is tied to it.
 #[derive(Clone)]
 pub struct DiskRoom {
     meter: std::sync::Arc<dyn DiskMeter>,
@@ -86,10 +86,11 @@ impl DiskRoom {
         self.meter.measure(dir).map(|reading| reading.used_ppm())
     }
 
-    /// Whether `dir`'s filesystem has room.
+    /// Whether `dir`'s filesystem has room. One that cannot be measured has none: a disk that
+    /// fails would look like the emptiest, and take all that is new.
     pub fn has_room(&self, dir: &Path) -> bool {
         self.used_ppm(dir)
-            .is_none_or(|used| used <= self.refuse_above_ppm)
+            .is_some_and(|used| used <= self.refuse_above_ppm)
     }
 
     /// The refusal `root_full` of `what`, which `dir` must hold, where its filesystem has no

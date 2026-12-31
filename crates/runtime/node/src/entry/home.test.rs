@@ -144,10 +144,32 @@ fn a_homing_is_kept_until_its_disk_is_decoded() {
     assert_ne!(second, home);
     homes.decoded("upper.img");
     homes.decoded("lower.img");
-    // Once decoded the disk is homed again, by the readings kept one sweep interval: still
-    // equal, so by its arrivals and score.
+    // Once decoded the disk is homed again, by the readings as last made: still equal, so by its
+    // arrivals and score.
     assert!(dirs.contains(&homes.home("upper.img", &dirs, &roomy)));
     assert!(HOMING_FOR >= Duration::from_secs(60));
+}
+
+#[test]
+fn a_home_is_chosen_by_what_the_background_measured_last() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs: Vec<PathBuf> = (0..2).map(|n| root.path().join(format!("d{n}"))).collect();
+    let fill = |dir: &Path, size: usize| {
+        std::fs::create_dir_all(dir.join("snapshots")).unwrap();
+        std::fs::write(dir.join("snapshots/memory"), vec![1u8; size]).unwrap();
+    };
+    fill(&dirs[0], 1 << 20);
+    fill(&dirs[1], 1 << 12);
+    let homes = TemplateHomes::new(Duration::ZERO);
+    homes.measure(&dirs);
+    assert_eq!(homes.home("a.img", &dirs, &roomy), dirs[1]);
+    homes.decoded("a.img");
+    // A registration reads what was measured, whatever the disks hold since.
+    fill(&dirs[1], 1 << 22);
+    assert_eq!(homes.home("a.img", &dirs, &roomy), dirs[1]);
+    homes.decoded("a.img");
+    homes.measure(&dirs);
+    assert_eq!(homes.home("a.img", &dirs, &roomy), dirs[0]);
 }
 
 #[test]

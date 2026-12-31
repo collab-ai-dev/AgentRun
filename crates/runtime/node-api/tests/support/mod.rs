@@ -892,7 +892,7 @@ impl GuestAgent for FakeGuest {
     fn prepare_capture(
         &self,
         _target: &GuestTarget,
-        _drop_page_cache: bool,
+        _steps: &[agentrun_guest_wire::operations::ReclaimStep],
         _bound: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
         Ok(Vec::new())

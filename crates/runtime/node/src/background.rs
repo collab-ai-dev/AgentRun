@@ -1,8 +1,8 @@
-//! Background work: the lifecycle sweep, the agent probe, the VMM exit watch's chore threads,
-//! the settling of guests still unanswered since a restart, the host memory sampler, the
-//! maintenance loop of root-disk checkpoints and chain heads, the hydration of pushed startup
-//! checkpoints, the build of flat memory images, and the node store's checkpointer. Each loop has
-//! a fallback period; each stops at [`Background::stop`] or at the engine's halt.
+//! Background work: the lifecycle sweep, the measurement of the disks, the agent probe, the VMM
+//! exit watch's chore threads, the settling of guests still unanswered since a restart, the host
+//! memory sampler, the maintenance loop of root-disk checkpoints and chain heads, the hydration of
+//! pushed startup checkpoints, the build of flat memory images, and the node store's checkpointer.
+//! Each loop has a fallback period; each stops at [`Background::stop`] or at the engine's halt.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -69,6 +69,21 @@ impl<D: Driver + 'static> Sleeping for UploadLanes<D> {
         let core = &self.0.core;
         core.uploads.close(core.version_origin.as_ref());
         core.reports.close();
+    }
+}
+
+/// The lifecycle sweep, which sleeps on its own wake-up.
+struct Sweeps<D: Driver>(Engine<D>);
+
+impl<D: Driver> std::fmt::Debug for Sweeps<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sweeps")
+    }
+}
+
+impl<D: Driver + 'static> Sleeping for Sweeps<D> {
+    fn close(&self) {
+        self.0.core.sweeps.close();
     }
 }
 
@@ -188,7 +203,8 @@ impl<D: Driver + 'static> Engine<D> {
     /// Starts the background loops.
     pub fn start_background(&self) -> Result<Background> {
         let (jobs, archives) = (&self.core.jobs.wake, &self.core.archive_tasks.wake);
-        let replicas = &self.core.replica_tasks.tasks.wake;
+        let (replicas, sweeps) = (&self.core.replica_tasks.tasks.wake, &self.core.sweeps);
+        sweeps.open();
         jobs.open();
         archives.open();
         replicas.open();
@@ -198,6 +214,7 @@ impl<D: Driver + 'static> Engine<D> {
                 Arc::clone(archives) as _,
                 Arc::clone(replicas) as _,
                 Arc::new(UploadLanes(self.clone())) as _,
+                Arc::new(Sweeps(self.clone())) as _,
             ],
             ..Stopper::default()
         });
@@ -205,14 +222,24 @@ impl<D: Driver + 'static> Engine<D> {
         let settings = &self.core.settings;
 
         let sweep_period = settings.sweep_interval;
-        threads.push(
-            self.spawn("engine-sweep", &stopper, move |engine, stopper| {
-                while !stopper.wait(sweep_period) {
-                    let report = engine.sweep();
-                    tracing::debug!(?report, "a sweep ended");
+        threads.push(self.spawn("engine-sweep", &stopper, move |engine, _| {
+            while engine.core.sweeps.wait(sweep_period).is_some() {
+                let report = engine.sweep();
+                tracing::debug!(?report, "a sweep ended");
+            }
+        })?);
+
+        // On a thread of its own: a sweep that pauses many sandboxes takes long, and that is when
+        // the disk fills.
+        let measure_period = settings.disk_measure_period;
+        threads.push(self.spawn("engine-disk", &stopper, move |engine, stopper| {
+            loop {
+                engine.measure_disk();
+                if stopper.wait(measure_period) {
+                    break;
                 }
-            })?,
-        );
+            }
+        })?);
 
         let probe_period = settings.agent_probe_period.max(PROBE_TICK);
         threads.push(
