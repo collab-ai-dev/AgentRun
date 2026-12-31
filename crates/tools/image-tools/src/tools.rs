@@ -369,6 +369,7 @@ pub async fn publish_tools(request: &PublishTools) -> Result<ToolsReleaseStage> 
             copy,
             size,
             resume: None,
+            minted: true,
         }
         .send(Arc::new(file), Arc::new(NoPermits))
         .await

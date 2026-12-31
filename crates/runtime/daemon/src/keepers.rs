@@ -43,6 +43,9 @@ pub const KEEPER_EVERY: Duration = Duration::from_secs(1);
 pub struct KeeperPass {
     /// Whether the remote process served: nothing is judged otherwise.
     pub serving: bool,
+    /// Whether it serves after a pass that found none or another, or at the first pass: what failed
+    /// meanwhile is to be tried again.
+    pub serves_again: bool,
     /// The runs ended, and why.
     pub ended: Vec<(SandboxId, u64, EndReason)>,
     /// The backings closed since the last pass: those whose close was owed, and those left over.
@@ -131,6 +134,8 @@ pub struct BackingKeepers {
     channel: RemoteChannel,
     keeper: Keeper,
     in_flight: Box<dyn InFlight>,
+    /// The process that the last pass found serving.
+    served: Option<(i32, u64)>,
     /// The closes that run beside the passes, one round of them at a time.
     closes: Option<JoinHandle<Vec<Closed>>>,
 }
@@ -213,6 +218,7 @@ impl BackingKeepers {
             channel,
             keeper: Keeper::new(settings),
             in_flight,
+            served: None,
             closes: None,
         }
     }
@@ -274,7 +280,13 @@ impl BackingKeepers {
             ProcessState::Serving { .. } => self.channel.list(),
             ProcessState::NotServing => Ok(Vec::new()),
         };
-        report.serving = matches!(process, ProcessState::Serving { .. });
+        let serves = match process {
+            ProcessState::Serving { pid, start_time } => Some((pid, start_time)),
+            ProcessState::NotServing => None,
+        };
+        report.serving = serves.is_some();
+        report.serves_again = serves.is_some() && serves != self.served;
+        self.served = serves;
         let listed = match listed {
             Ok(listed) => listed,
             Err(error) => {
@@ -424,10 +436,12 @@ impl BackingKeepers {
 }
 
 /// Runs the keepers every [`KEEPER_EVERY`] until `stop`, each pass on a blocking thread; a pass
-/// that panics is followed by the next.
+/// that panics is followed by the next. Tells `serves_again` after each pass that found the remote
+/// process serving after it did not.
 pub async fn keep<D: Driver + 'static>(
     mut keepers: BackingKeepers,
     engine: Engine<D>,
+    serves_again: impl Fn() + Send,
     stop: CancellationToken,
 ) {
     let mut tick = tokio::time::interval(KEEPER_EVERY);
@@ -454,6 +468,9 @@ pub async fn keep<D: Driver + 'static>(
         match passed {
             Ok((back, Ok(report))) => {
                 keepers = back;
+                if report.serves_again {
+                    serves_again();
+                }
                 for (sandbox, execution, reason) in report.ended {
                     tracing::warn!(%sandbox, execution, ?reason, "a keeper ended a run");
                 }

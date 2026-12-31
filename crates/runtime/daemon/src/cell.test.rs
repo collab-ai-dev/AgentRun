@@ -934,7 +934,9 @@ fn the_recorded_interests_are_posted_by_their_kind_and_the_answer_written_as_hin
 #[tokio::test(flavor = "multi_thread")]
 async fn a_digest_just_noted_is_asked_about_at_once() {
     use agentrun_identity::ObjectDigest;
-    use agentrun_node_channel::records::discovery::{INTERESTS_RECORD, Interest, InterestsRecord};
+    use agentrun_node_channel::records::discovery::{
+        INTERESTS_RECORD, Interest, InterestsRecord, POLICY_RECORD, Policy,
+    };
 
     let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
     let discover = post(
@@ -969,9 +971,16 @@ async fn a_digest_just_noted_is_asked_about_at_once() {
         })
     });
     let stop = tokio_util::sync::CancellationToken::new();
+    let policy = || -> Option<Policy> {
+        let bytes = std::fs::read(dir.path().join(POLICY_RECORD)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    let stands = Arc::new(Mutex::new(Policy::default()));
+    let said = Arc::clone(&stands);
     let keeping = tokio::spawn(crate::cell::keep_members(
         client,
         endpoint,
+        move || *said.lock(),
         dir.path().join("remote.range-members.json"),
         stop.clone(),
     ));
@@ -981,6 +990,10 @@ async fn a_digest_just_noted_is_asked_about_at_once() {
         .unwrap()
         .unwrap();
     assert!(digests.is_empty());
+    assert_eq!(policy(), Some(Policy::default()));
+    // The operator drains the node: the next round tells its remote process.
+    let (leaving, draining) = (true, false);
+    *stands.lock() = Policy { leaving, draining };
 
     // Past the least time between two asks, and well before the next round.
     tokio::time::sleep_until(first + crate::cell::INTERESTS_APART).await;
@@ -1007,6 +1020,14 @@ async fn a_digest_just_noted_is_asked_about_at_once() {
         "asked {:?} after it was noted",
         asked_at - noted_at
     );
+    assert_eq!(policy(), Some(Policy { leaving, draining }));
+    let draining = true;
+    *stands.lock() = Policy { leaving, draining };
+    tokio::time::timeout(within, asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(policy(), Some(Policy { leaving, draining }));
     stop.cancel();
     keeping.await.unwrap();
 }

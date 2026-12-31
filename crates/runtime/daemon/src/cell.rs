@@ -23,11 +23,11 @@ use std::time::Duration;
 use agentrun_error::BoxError;
 use agentrun_identity::{ArchiveAttemptId, ArtifactId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
-use agentrun_node::PolicyReadSource;
 use agentrun_node::policies::{self, PolicyCatalog};
 use agentrun_node::subsystems::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, FailedCommit, ReplicaAnswer, ReplicaRound,
 };
+use agentrun_node::{DrainProgress, Engine, PolicyReadSource};
 use agentrun_node_api::cell::{
     NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, ended_run,
     replica_answer,
@@ -35,6 +35,7 @@ use agentrun_node_api::cell::{
 use agentrun_node_api::{
     NodeApi, NodeApiSettings, PeerKey, PolicyMiss, PolicyRead, TemplateHoldings, WeakNodeApi,
 };
+use agentrun_node_channel::records::discovery::{POLICY_RECORD, Policy};
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
 use ahash::AHashSet;
@@ -1108,10 +1109,13 @@ async fn read_members(
 /// and the hints answered, when they changed, beside them (`remote.range-hints.json`). A digest the
 /// remote process records that was not posted last is asked about at once, [`INTERESTS_APART`]
 /// apart: a restore reads its checkpoint now. A node with no peer endpoint yet asks nothing, and
-/// one whose cell does not answer asks less often.
+/// one whose cell does not answer asks less often. Each round also tells the remote process where
+/// the operator's drain stands, as `policy` says (`remote.range-policy.json`), when that changed: a
+/// node that empties is sent no reader, and one that is empty serves none.
 pub async fn keep_members(
     client: CellClient,
     endpoint: agentrun_node_api::PeerEndpointSource,
+    policy: impl Fn() -> Policy + Send + Sync + 'static,
     members: std::path::PathBuf,
     stop: CancellationToken,
 ) {
@@ -1121,6 +1125,9 @@ pub async fn keep_members(
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     let hints_path = run_dir.join("remote.range-hints.json");
+    let policy_path = run_dir.join(POLICY_RECORD);
+    let policy = Arc::new(policy);
+    let mut policy_written = None;
     let mut hints_written: Option<serde_json::Value> = None;
     let mut failed = 0u32;
     let mut noted = agentrun_remote::wake::DirWake::new(
@@ -1141,6 +1148,14 @@ pub async fn keep_members(
             tokio::select! {
                 () = tokio::time::sleep_until(next_at) => {}
                 () = stop.cancelled() => return,
+            }
+        }
+        let now = Arc::clone(&policy);
+        let now = tokio::task::spawn_blocking(move || now()).await.ok();
+        if let Some(now) = now.filter(|now| policy_written != Some(*now)) {
+            match agentrun_remote::records::store(&policy_path, &now) {
+                Ok(()) => policy_written = Some(now),
+                Err(error) => tracing::warn!(%error, "the range policy was not written"),
             }
         }
         let Some(own) = endpoint.get() else {
@@ -1191,6 +1206,16 @@ pub async fn keep_members(
             held.not_written();
             tracing::warn!(%error, "the range members were not written");
         }
+    }
+}
+
+/// What `engine`'s node is to its peers under the operator's drain. While guests or checkpoints
+/// are left the targets of their moves read from it, so it goes on serving them.
+pub fn provider_policy<D: agentrun_vmm_driver::Driver + 'static>(engine: &Engine<D>) -> Policy {
+    let drain = engine.drain_progress();
+    Policy {
+        leaving: drain != DrainProgress::Open,
+        draining: drain == DrainProgress::Empty && !engine.keeps_checkpoints(),
     }
 }
 

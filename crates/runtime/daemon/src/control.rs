@@ -2008,9 +2008,11 @@ impl<B: Backend> ControlProcess<B> {
         progress.enter("start the control-plane client and the placement owners");
         // A managed node keeps its remote process's view of the cell's range members.
         if let Some(client) = &cell {
+            let drained = engine.clone();
             tokio::spawn(crate::cell::keep_members(
                 client.clone(),
                 peer_endpoint.clone(),
+                move || crate::cell::provider_policy(&drained),
                 node.run_dir.join("remote.range-members.json"),
                 draining.clone(),
             ));
@@ -2026,6 +2028,7 @@ impl<B: Backend> ControlProcess<B> {
             .start_background()
             .map_err(boxed("start the background loops"))?;
         // The keepers judge the remote process's backings every second.
+        let retried = api.clone();
         tokio::spawn(crate::keepers::keep(
             crate::keepers::BackingKeepers::new(
                 RemoteChannel::new(node.run_dir.join("remote.sock"))
@@ -2040,6 +2043,7 @@ impl<B: Backend> ControlProcess<B> {
                 },
             ),
             engine.clone(),
+            move || retried.remote_serves(),
             draining.clone(),
         ));
         if configuration.network.native.enabled {

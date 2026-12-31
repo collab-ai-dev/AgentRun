@@ -412,4 +412,6 @@ fn a_serving_remote_process_is_told_the_held_manifests_whole_once() {
     // Told, with nothing learned since: the next pass tells nothing.
     let second = keepers.pass(node.engine(), tokio::time::Instant::now());
     assert_eq!(second.told_held, None);
+    // It serves since the first pass: what failed before that one is tried again then.
+    assert!(first.serves_again && !second.serves_again);
 }

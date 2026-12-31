@@ -241,9 +241,12 @@ guest() { # <sandbox> <shell script>: runs the script in the guest; its output o
 # ---------------------------------------------------------------------------------------------
 # Reading the node: metrics, records, logs.
 
-node_metric() { # <family>: one unlabelled family of the control process's metrics
+node_metric() { # <family>: one family of the control process's metrics, its series added up
   curl -sS --max-time 10 -H "Authorization: Bearer $(cat "${secrets}/control-token")" \
-    "${endpoint}/metrics" 2>/dev/null | awk -v name="$1" '$1 == name { printf "%.0f\n", $2; exit }'
+    "${endpoint}/metrics" 2>/dev/null \
+    | awk -v name="$1" '{ split($1, family, "{") }
+        family[1] == name { sum += $NF; seen = 1 }
+        END { if (seen) printf "%.0f\n", sum }'
 }
 remote_metric() { # <family>: one unlabelled family of the remote process's own listener
   curl -sS --max-time 10 "$(acc_metrics_url "${node_toml}" remote)/metrics" 2>/dev/null \

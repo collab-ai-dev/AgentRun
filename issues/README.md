@@ -375,3 +375,13 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0284](bug/0284-a-tenant-holds-one-sandbox-over-its-margin-in-two-seeds.md) | bug | A tenant holds one sandbox more than its limit and margin in two seeds of the simulated store workload | open | p3 | none |
 | [0285](feature/0285-no-worker-encodes-a-held-captures-memory.md) | feature | Only a publication encodes the memory of a held handoff capture; no worker does, and nothing counts what is owed | open | p3 | none |
 | [0286](bug/0286-memory-layers-beside-served-disks-are-not-published.md) | bug | A checkpoint's memory is published without the layers over its base, where its disks are served | closed | p1 | none |
+| [0287](performance/0287-the-indexes-of-open-disk-chains-have-no-bound-together.md) | performance | The indexes of the disk chains that a remote process holds open have no bound together, and no start is refused for them | open | p3 | none |
+| [0288](test-infra/0288-no-drill-makes-the-origin-or-a-peer-fail-under-load.md) | test-infra | No drill makes the origin or a peer fail while guests read from it, and the S3 client never met a real store | open | p2 | none |
+| [0289](feature/0289-the-page-fault-handler-lacks-what-a-plan-needs.md) | feature | The page fault handler lacks the parts that a plan needs before it may name it | open | p3 | none |
+| [0290](feature/0290-a-publication-as-a-template-starts-over-after-a-restart.md) | feature | A publication of a sandbox as a template version starts over when its node restarts | open | p3 | none |
+| [0291](feature/0291-a-version-with-its-sources-memory-stops-the-guest-twice.md) | feature | A template version with its source's memory stops the guest twice, minutes apart | open | p3 | none |
+| [0292](performance/0292-a-served-disk-reads-from-objects-what-its-node-holds-decoded.md) | performance | A served disk fetches and decodes the layers that its node holds as a decoded image | open | p3 | none |
+| [0293](feature/0293-the-read-origins-beside-the-node-s-own-store-are-not-built.md) | feature | The read origins that the design lists beside the node's own store are not built | open | p2 | none |
+| [0294](test-infra/0294-nothing-watches-what-the-remote-process-costs.md) | test-infra | No bench, stored count or tool says what a step of the remote process costs or where a guest hangs | open | p2 | none |
+| [0295](test-infra/0295-kill-points-do-not-stand-in-the-binary-that-ships.md) | test-infra | The scenarios that stop a node at a chosen step do not run on the binary that ships | open | p3 | none |
+| [0296](performance/0296-a-used-disk-device-serves-its-own-chain-only.md) | performance | A disk device that nobody uses any more is kept for its own chain only | open | p3 | none |

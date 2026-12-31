@@ -365,18 +365,12 @@ fn the_node_stores_fills_and_flattens_through_the_remote_process() {
         .memory
         .objects
         .iter()
-        .filter_map(|object| {
-            let ObjectName::Content(digest) = object.name else {
-                return None;
-            };
-            Some(JobObject {
-                source: published.memory.identity().to_string(),
-                blob: object.name.to_string(),
-                copy: published.grant(&object.name),
-                digest,
-                size: object.size,
-                extents: Vec::new(),
-            })
+        .map(|object| JobObject {
+            source: published.memory.identity().to_string(),
+            name: object.name,
+            copy: published.grant(&object.name),
+            size: object.size,
+            extents: Vec::new(),
         })
         .collect();
     assert!(!objects.is_empty());
@@ -419,6 +413,7 @@ fn the_node_stores_fills_and_flattens_through_the_remote_process() {
             tenant_id: tenant(),
             grants: published.grants.clone(),
             roots: hydrated,
+            chunks: false,
             output: output.clone(),
             onto: None,
             keep_writable: false,

@@ -169,7 +169,7 @@ fn bad_inputs_fail_with_a_reason() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.starts_with("agentrun-remote-image: "), "{stderr}");
-    assert!(stderr.contains("zstd level"), "{stderr}");
+    assert!(stderr.contains("`zstd:23` is none of"), "{stderr}");
 
     let output = run(
         REMOTE_IMAGE,
