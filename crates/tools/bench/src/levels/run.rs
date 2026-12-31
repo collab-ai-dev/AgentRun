@@ -20,12 +20,12 @@ use tokio::task::JoinSet;
 
 use crate::authority::{Authority, Conditions, decide};
 use crate::host::{self, Host, Pressure, StallPpm};
-use crate::levels::args::{Level, LevelArgs};
+use crate::levels::args::{DensityStart, Level, LevelArgs};
 use crate::levels::baseline::Baseline;
 use crate::levels::churn;
 use crate::levels::error::{EXIT_USAGE, LevelsError, NodeSnafu, ReadFileSnafu, Result, UsageSnafu};
 use crate::levels::metrics::{self, NamedPhase, PoolServed};
-use crate::levels::node::{Created, Node, create_request};
+use crate::levels::node::{Created, Node, build_startup, create_request};
 use crate::levels::report::{
     BurstFigures, CreateCounts, DensityFigures, LevelReport, Population, RateFigures,
 };
@@ -831,12 +831,39 @@ fn mem_available(step: &str) -> Result<u64> {
     })
 }
 
+/// What the VMMs of the node of `cgroup` are charged for: the sum of their leaves.
+fn leaves_bytes(cgroup: &Path) -> Result<u64> {
+    let vms = cgroup.join("vms");
+    let leaves = std::fs::read_dir(&vms).context(ReadFileSnafu { path: &vms })?;
+    Ok(leaves
+        .flatten()
+        .filter_map(|leaf| std::fs::read_to_string(leaf.path().join("memory.current")).ok())
+        .filter_map(|text| text.trim().parse::<u64>().ok())
+        .sum())
+}
+
 /// The host's available memory each idle sandbox gives up: `--warmup` unmeasured batches, then
 /// the measured ones. Each batch: `--density-settle-secs` of sleep, a reading of `MemAvailable`,
 /// `--batch-size` creates at once (the batch time), `--density-settle-secs` of idle, a second
-/// reading, the deletes. The report holds each measured batch's figure and their p50.
+/// reading, the deletes. The report holds each measured batch's figure and their p50, and the same
+/// of the VMMs' leaves where `--cgroup` names the node's group.
 async fn density(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Result<()> {
-    let request = request(args, boot_source(args), "never")?;
+    let (source, way) = match args.density_start {
+        DensityStart::Boot => (boot_source(args), "template"),
+        DensityStart::Restore => {
+            let admin = secret(
+                args.admin_token.as_deref(),
+                args.admin_token_file.as_deref(),
+            )?
+            .unwrap_or_default();
+            let template = &args.template;
+            build_startup(&args.endpoint, &admin, template, args.vcpus, args.mem_mib).await?;
+            (restore_source(template, STARTUP), "snapshot")
+        }
+    };
+    let request = request(args, source, "never")?;
+    let cgroup = args.cgroup.as_deref();
+    let mut leaf_figures = Vec::new();
     let batch = args.batch();
     let settle = Duration::from_secs(args.density_settle_secs);
     let mut figures = Vec::new();
@@ -845,6 +872,7 @@ async fn density(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Res
     for round in 0..args.warmup + args.samples() {
         tokio::time::sleep(settle).await;
         let before = mem_available("before a batch")?;
+        let leaves_before = cgroup.map(leaves_bytes).transpose()?;
         let (wall, created, failed) = send_batch(node, &request, batch).await;
         if let Some(error) = failed {
             delete_all(node, &created).await?;
@@ -852,13 +880,18 @@ async fn density(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Res
         }
         tokio::time::sleep(settle).await;
         let after = mem_available("after a batch idled");
+        let leaves = cgroup.map(leaves_bytes).transpose();
         delete_all(node, &created).await?;
-        let after = after?;
+        let (after, leaves) = (after?, leaves?);
         for one in &created {
-            expect_served(one, "template")?;
+            expect_served(one, way)?;
         }
         if round >= args.warmup {
             figures.push(per_sandbox_bytes(before, after, created.len()));
+            if let Some((before, after)) = leaves_before.zip(leaves) {
+                // What the leaves hold grows where the available memory falls.
+                leaf_figures.push(per_sandbox_bytes(after, before, created.len()));
+            }
             walls.push(wall);
             for one in &created {
                 served(report, one);
@@ -868,6 +901,9 @@ async fn density(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Res
     }
     report.density = Some(DensityFigures {
         batch_size: batch,
+        start: args.density_start,
+        leaf_p50_bytes: (!leaf_figures.is_empty()).then(|| p50(&leaf_figures)),
+        leaf_bytes: leaf_figures,
         p50_bytes: p50(&figures),
         per_sandbox_bytes: figures,
         counts: args.density_counts(),

@@ -162,6 +162,64 @@ each block device's read-ahead at the burst, because a host tuning service may c
 third-party source changed between the two commits, checked by the VMM's source digest. A regression measurement starts only on a
 commit whose CI and privileged Linux suites passed.
 
+### Density under work
+
+**The goal: on a full host a command takes at most 10 % longer in the guest than on the same host with few sandboxes, at the
+median and at p99.** A full host's sandboxes are sold many times its memory and CPUs, so idle guests say nothing of it.
+`agentrun-bench-density` runs the load, and its `compare` judges it.
+
+| For | Baseline | What it gives |
+|---|---|---|
+| Recorded work of real agents (`--replay`) | 40 sandboxes, two for each of 20 templates, at the recorded pace, 6 windows of 600 s | **The verdict**: all kinds but `network`, by the guest's clock, at p50 and p99 |
+| The bench's own mix (`--mix`) | 10 sandboxes over the full run's templates, all at work, the mix even, the full run's mean pause, 12 windows of 300 s without the first, each sandbox replaced after 30 commands | The memory of a sandbox, and a table of times by kind that is not judged: eight keys make no p99 |
+
+1. **Only the count of sandboxes differs.** Same host, build, image, commands and pause. The pause counts by itself: a look around
+takes 11.3 ms after a pause of 2 s and 11.6 ms after one of 10 s, on a host that is all but empty either way (M-395).
+
+2. **No command is repeated in one old sandbox.** The guest keeps the names it met: a walk over all files takes 887 ms in a fresh
+guest and 370 ms at its 49th time (M-395). A baseline's sandbox is replaced after 30 commands.
+
+3. **A rare kind needs enough commands.** The p99 of 14 commands is their slowest one.
+
+4. **The start is left out**: a run's first window, and the first 15 to 20 minutes of a full host.
+
+5. **A report states its counts**: created against asked, commands, failures, replacements, refused creates. A run that held fewer
+sandboxes than it was asked for fails, whatever its figures.
+
+6. **Memory is that of the VMMs' leaves**, with the number of sandboxes and templates, and the host's available share beside it. Ten
+guests of one template share less than a thousand do, so figures of different counts do not compare.
+
+7. **A shared host gives a bound, not a result.** The report logs what else ran (`--others`), and `compare` leaves those calls out.
+
+8. **One burst decides nothing.** A difference of 0.4 s between two settings in one burst each was gone over 8 to 16 of them.
+
+9. **No swap, and no host setting changed for a run.** The report says what the host is.
+
+10. **A run is checked for what it was**: the snapshot mode, the kernel, the image and its services, the settings the node says at its
+start (`--node-log`).
+
+Recordings are made from records of an agent's tool calls by `scripts/replay-recordings.py`; the records and the files of their
+tasks have licences of their own and stay out of the repository.
+
+**The interval decides, not the figure.** `compare` weighs each command of a recording once, however often it was played, and draws
+the run's minutes again 2,000 times: `held` where the interval's upper end is within the limit, `exceeded` where its lower end is
+above it, else `undecided`. A host's capacity is then a table, not a number: for each pace the largest count that held, with the
+memory of a sandbox, the available share, the busy CPUs and the commands a second.
+
+**One mechanism at a time.** Each is measured by a run without it (`--arm` names the run, and `parts` makes one table of the
+reports). A setting of the node is a node of its own, with startup snapshots built under it: `scripts/density-populations.sh` makes the
+node, the templates and the ladder of one such setting, and ends at the first step that the host does not hold.
+
+**What a guest shares and what its VMM adds** is read from some VMMs closely, at each window's end: their proportional memory, the
+images and memory images they map and how many of those only one of them maps, and what a VMM's leaf is charged beside its guest's
+own pages and the page cache. The last is what the constants of `capacity.overhead` stand for
+([node/admission-and-capacity.md](../node/admission-and-capacity.md#what-a-node-sells)): they stay goals until its p99 over guests of 1, 2 and 8
+vCPUs and of 1, 4 and 16 GiB is measured, and the charge may then fall further than the leaf's limit, which has to hold the largest.
+
+**Who works at rest** is asked of the guests themselves (`--guest-sample`): the programs of an image that still take CPU time or wake
+up, over 30 s after each rest. A helper that asks ten times a second costs a full host more than its VMMs do
+([control-plane/templates.md](../control-plane/templates.md)). KVM's own looks for work are counted beside it.
+
 ### Simulation
 
 The scheduling harness and the origin models are **diagnostic, never a ceiling**. The harness's mock nodes run the production
@@ -189,13 +247,14 @@ source's runs, and AgentRun's own where a row names its commit.
 |---|---|---|---|
 | Levels `warm`, `snapshot`, `template`, `exec` | A take of stock; a restore of the startup snapshot; a boot; an exec round trip. Targets 1, 50, 500 and 1.5 ms are design goals | KVM, release build | The per-level regression baselines |
 | `snapshot --concurrency` (burst) | A closed-loop burst of restores | KVM, quiet | The refill concurrency 16 (M-44), the ready leaves (M-45), no in-kernel PIT (M-89), the Cloud Hypervisor stock (M-92) |
-| `density` | Host `MemAvailable` given up by each idle sandbox; only 2 vCPU / 2 GiB counts | Linux | M-94 |
+| `density` | Host `MemAvailable` given up by each idle sandbox, and what its VMM's leaf is charged where `--cgroup` names the node's group; only 2 vCPU / 2 GiB counts. `--density-start restore` measures restores of the startup snapshot, whose baseline is `density-restore`: a booted guest's judges no restored one | Linux | M-94 |
 | Exec levels | Exec at root, user, hardened and sandbox levels, in turn | Node | M-15 |
 | Managed creates | Creates through the cell's API, paired with the network or not, refused creates counted | Cell | A toolkit's cost (M-12) |
 | 1,000-restore populations | Restores from an origin on nodes that never held the checkpoint: memory form × distinct or grouped × size × round trip | Two nodes, KVM, an object store and a delay emulator, scratch on host NVMe | The restore concurrency 1,024, the process pool 1,024 / 2,048, the device stock 4,096 (M-77), kept devices (M-102), the hydration cap, the read advice gate 10 (M-53), read-ahead (M-59), playback (M-33), response pieces (M-78), base symlinks (M-88), start-wait reads (M-75), spare egress groups (M-64) |
 | Churn | N slots create, exec, dwell 10 ± 5 s and delete; windows and residue | A fresh node for each N | The jail stock (M-46, M-47) |
 | Admitted density | Restored guests until the node refuses | Lab host, no other node | The overcommit factors (M-43) |
 | Application burst | Creates of startup checkpoints of 20 application templates over one shared base image, spread over them or all of one, sent at once on one node; each followed to usable; an idle window, then deletes and residue; per-guest cost by part; warmed `cold`, `first reads` or `whole` in turns | KVM, two data disks | The starts bound, the leaf weight until the guest answers, the VM and threads made ahead, read advice on root images, joined netfilter sends, no store sync (M-288, M-311, M-306, M-278, M-283) |
+| Density under work (`agentrun-bench-density`) | Sandboxes that work: the memory of each by window, the time of each command, lives that end and are replaced, pauses beside the load, residue; two runs compared call by call | KVM; root, for the leaves | The limit is judged on recorded work ([density under work](#density-under-work)); no AgentRun run yet |
 | Placed burst | Creates sent as a scheduler replica sends them, over one placement channel, timed to their settle frames; the consumer holds the checkpoint at `head`, `hot`, `full` or as settled forms | Two nodes | Placement workers by CPU count, one start bound, the ends' own channel, devices started ahead (M-287, M-290, M-301) |
 | Cross-node application populations | A producer builds each template's startup checkpoint from its registration and publishes it; a consumer that never held it is pushed it at a level; origin 1 ms and 30 ms away; five placed bursts of 1,000 to usable | Two nodes, an object store, a delay emulator sized to its delay | The build over served devices that may fill nothing, `nopvspin`, the application settle (M-292, M-293, M-295, M-319) |
 | Host probes | Kernel lock waits by class and process; KVM VM creates and their parts; `epoll_ctl` of the VMMs; VMM exit times; a histogram delta between two scrapes; a page-cache warmer | root, bpftrace | Diagnostic only: no latency of a traced cell is quoted |
@@ -252,7 +311,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Miss window | Windows off and on by round trip | A temporary directory | The miss window (M-71), doubling (M-72), read-ahead (M-73), the class floors (M-70) |
 | Codecs, CRC | Ratio, encode and decode by codec and level; CRC32C kernels | One pinned core | `zstd:1` for memory ([artifacts/formats.md](../artifacts/formats.md)), CRC32C folding (M-76) |
 | Devices, prefault, served disk, realization | Device add, start and idle kernel memory; prefault reads; served reads; decode | root, the ublk driver | The device stock (M-77), kept devices (M-102), memory device queues (M-54, M-99), the decoded cache (M-97) |
-| Residual encode, equal pages | An encode inside a handoff's stop; pages equal to their parent | A snapshot filesystem | Equal pages left out (M-61) |
+| Residual encode, equal pages | An encode inside a handoff's stop; pages equal to their parent | A snapshot filesystem | Equal pages left out at the ends of a layered checkpoint's runs (M-61) |
 | Capture writes, written pages | Direct against buffered capture; dirty log against pagemap | KVM | M-56, M-57, M-98, holes (M-58) |
 | Guest reclaim | Re-reads after an idle; paced against always-on reclaim | KVM | The reclaim ages (M-49), the pacer (M-55) |
 
@@ -316,6 +375,7 @@ needs (quiet, lab, cell), what it decides, what must exist first, and its state.
 | Distribution (application templates) | The origin's requests by object (base image layers, memory chain, writable disk) through a first start 30 ms away, with and without the memory record held; why twenty templates held `hot` or `head` take 12 s to usable in their first burst at 30 ms where one template takes 4.2 to 4.5 s; every earlier figure with a round trip above 1 ms on a sized link |
 | Guest path (bursts) | The Cloud Hypervisor burst whose last fifth answers its first vsock connection 0.35 to 1.3 s late (one burst in six); the 0.6 to 1.7 s of a create's answer no stage covers (one burst in six); the first command of a create, which takes about three quarters of its time to usable; a restore of a snapshot built with the reclaim stopped |
 | Remote process at scale | The demand ceiling of 1,024 (needs an object store); an idle population of N backings; the window budget of 512 MiB against others |
+| Density under work | The two baselines and a full host, for each VMM: the count of sandboxes that R1 names, and the budget of a sandbox at work |
 | Admission and density | The start gate at 256, 1,024 and 2,000 restores; the memory brake; a disk filled by guests; NUMA placement; **a replay of agent tool calls at 1 to 32 rounds, which decides the CPU factor 20 and the 30 s page age** |
 | Stops and handoffs | Snapshot and pause stops at 16, 256 and 1,024 MiB dirtied; a replica's round |
 | Placement | An 8-node cell; offers and scheduler concurrency on fixtures with seeds; `results` against `alone` p99 |

@@ -181,6 +181,39 @@ got worse by more than its floor. Record the result as a measurement with its re
 5. Roll it out as a configuration change ([operations/upgrades.md](upgrades.md)): a node reads its file at start, so a node takes
 the value at its next restart.
 
+## A host with 1,000 sandboxes and more
+
+At the defaults a host of 499 GiB sells 779 sandboxes of 2 vCPUs and 4 GiB. What a node sells of memory is what the host has, less 2,048 MiB
+held back and 4,608 MiB of its own components, times `capacity.memory.overcommit`; such a sandbox is charged 4,096 MiB and 135 MiB of overhead
+times the same factor, since its overhead is resident whatever the guest touches ([node/admission-and-capacity.md](../node/admission-and-capacity.md#what-a-node-sells)).
+Computed for that host: 779 at a factor of 8, 1,289 at 16, the most, and 15.26 for exactly 1,250. Its 240 CPUs at a factor of 20 carry
+2,350 and never bind here. Evidence (sandbox-lab): with the first three settings below, 1,250 such sandboxes ran on this host at once.
+
+| Setting | Value | Why |
+|---|---|---|
+| `capacity.memory.overcommit` | 16.0 | 8, the default, stops at 779. A factor above 1 needs `machine.balloon_free_page_reporting`, which is on |
+| `capacity.disk.overcommit` | 4.0 | 1,250 writable roots of 8 GiB need a volume of 2,960 GiB at 4 and of 5,901 GiB at 2 |
+| `network.native.workers.spare_groups` | 30 | A burst of 1,250 needs 25 groups of 50 at once, and the sandboxes being replaced a few more. 0 keeps 21 at the default restores |
+| `node.max_concurrent_restores` | 1280 | More restores than this at once are refused, for their callers to try again |
+| `node.lanes.starts` | 256 | How many starts run at once; 0 takes it from the host's CPUs, 32 to 256 |
+| `admission.max_network_slots` | 4096 | The default: at least the sandboxes of the host |
+| `node.placement.worker_queue_capacity` | 1024 | Only where one scheduler sends more than 496 creates at once |
+| `capacity.components.remote.memory_mib` | 6144 | Only where many distinct checkpoints restore at once ([architecture/budgets.md](../architecture/budgets.md#remote-process)). The unit's `MemoryMin` becomes `6G` in the same change, or the node does not start. It costs 5 sandboxes of the 1,289 |
+
+- **The addresses.** Each slot, each VMM process in stock and the uplink take a pair of `network.native.ipv4_cidr`. 4,096 slots beside a stock
+  of 2,048 processes are 6,145 pairs, which a `/18` holds and a `/19` does not; the node checks it at its start.
+- **Room for what ends.** A sandbox stays charged until its VMM exited, since the process still holds its memory. Creates that replace
+  sandboxes at the ceiling are refused meanwhile. Leave 3 % of the ceiling free, 39 places of 1,289, and 5 % where many are replaced
+  within a second. `agentrun_exit_release_seconds` is the time from an end's commit to its room.
+- **What the stocks hold.** At their low marks, before the first create: 1,024 VMM processes 2.5 GiB (Firecracker) or 2.9 GiB (Cloud Hypervisor), the
+  cgroup leaves they stand in up to 0.9 GiB, 1,024 network slots 0.12 GiB, 256 ublk devices started ahead 0.4 GiB
+  ([architecture/budgets.md](../architecture/budgets.md#per-sandbox)). A node that stocks both VMMs holds 5 to 7 GiB, and its ledger does not know
+  of it: the admission by measured memory does. A burst fills the processes and slots to their high marks, twice the low ones, for 300 s.
+  A node that never sees bursts can halve the marks of both.
+- **The factor 16 sells memory that the host does not have.** It holds while the sandboxes rest or wait, as agents' sandboxes mostly do. Commands that keep
+  every sandbox at work fill the host's memory, and the node then refuses creates by the host's pressure
+  ([node/admission-and-capacity.md](../node/admission-and-capacity.md)).
+
 ## The control plane files
 
 | File | Sections | Page |

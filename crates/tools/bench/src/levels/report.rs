@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::host::{Pressure, StallPpm};
-use crate::levels::args::Level;
+use crate::levels::args::{DensityStart, Level};
 use crate::levels::baseline::Comparison;
 use crate::levels::churn::ChurnFigures;
 use crate::levels::metrics::PhaseDelta;
@@ -104,6 +104,15 @@ pub struct DensityFigures {
     pub per_sandbox_bytes: Vec<i64>,
     /// The p50 of the measured batches.
     pub p50_bytes: i64,
+    /// How the guests started: a restored one's figure never compares with a booted one's.
+    #[serde(default)]
+    pub start: DensityStart,
+    /// The same of what the VMMs' leaves are charged for, where the run was given the node's
+    /// cgroup.
+    #[serde(default)]
+    pub leaf_bytes: Vec<i64>,
+    #[serde(default)]
+    pub leaf_p50_bytes: Option<i64>,
     /// Whether the guests were the one shape whose density counts (2 vCPUs, 2,048 MiB).
     pub counts: bool,
 }
@@ -303,8 +312,11 @@ pub fn text(report: &LevelReport) -> String {
     }
     if let Some(density) = &report.density {
         lines.push(format!(
-            "  density: {:.1} MiB a sandbox (p50 of {} batch(es) of {}){}",
+            "  density: {:.1} MiB a sandbox{} (p50 of {} batch(es) of {}){}",
             density.p50_bytes as f64 / f64::from(1 << 20),
+            density.leaf_p50_bytes.map_or_else(String::new, |leaf| {
+                format!(", {:.1} in its leaf", leaf as f64 / f64::from(1 << 20))
+            }),
             density.per_sandbox_bytes.len(),
             density.batch_size,
             if density.counts {

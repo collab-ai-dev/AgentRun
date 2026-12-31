@@ -29,6 +29,8 @@ use crate::levels::report::CreateCounts;
 const MAX_ANSWER: usize = 64 << 20;
 /// The warm profiles a page of the list holds.
 const PROFILE_PAGE: u32 = 100;
+/// How long the build of a startup snapshot may take: a boot, its readiness, a settle, a capture.
+const BUILD_BOUND: Duration = Duration::from_secs(900);
 /// The pages of warm profiles the bench reads before it gives up.
 const PROFILE_PAGES: usize = 100;
 
@@ -354,12 +356,56 @@ fn node_error(what: &str, error: &agentrun_sdk::Error) -> crate::levels::error::
 
 /// `GET path` at `address`; answers the body of a 200 as text.
 pub async fn get_text(address: SocketAddr, path: &str, token: Option<&str>) -> Result<String> {
-    let what = format!("GET {path} at {address}");
-    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
+    ask("GET", address, path, token, None, Duration::from_secs(30)).await
+}
+
+/// Has the node at `endpoint` build `template`'s startup snapshot at one size, or take the one it
+/// has: an admin's request.
+pub async fn build_startup(
+    endpoint: &str,
+    admin: &str,
+    template: &str,
+    vcpus: u32,
+    mem_mib: u64,
+) -> Result<()> {
+    let body = serde_json::json!({"vcpus": vcpus, "mem_mib": mem_mib}).to_string();
+    let path = format!("/v1/templates/{template}/startup");
+    let address = http_address(endpoint)?;
+    ask(
+        "POST",
+        address,
+        &path,
+        Some(admin),
+        Some(&body),
+        BUILD_BOUND,
+    )
+    .await
+    .map(drop)
+}
+
+/// One request of its own connection; answers the body of a 200 as text.
+async fn ask(
+    method: &str,
+    address: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    bound: Duration,
+) -> Result<String> {
+    let what = format!("{method} {path} at {address}");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
     if let Some(token) = token {
         request.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
     request.push_str("\r\n");
+    request.push_str(body.unwrap_or_default());
     let exchange = async {
         let mut stream = tokio::net::TcpStream::connect(address).await?;
         stream.write_all(request.as_bytes()).await?;
@@ -370,12 +416,12 @@ pub async fn get_text(address: SocketAddr, path: &str, token: Option<&str>) -> R
             .await?;
         Ok::<_, std::io::Error>(bytes)
     };
-    let bytes = tokio::time::timeout(Duration::from_secs(30), exchange)
+    let bytes = tokio::time::timeout(bound, exchange)
         .await
         .map_err(|_| {
             TimeoutSnafu {
                 what: what.clone(),
-                secs: 30u64,
+                secs: bound.as_secs(),
             }
             .build()
         })?

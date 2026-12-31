@@ -173,12 +173,32 @@ fn density_counts_only_at_its_shape() {
         per_sandbox_bytes: vec![1 << 20],
         p50_bytes: 1 << 20,
         counts: true,
+        ..DensityFigures::default()
     });
     assert!(metrics(&counted).contains_key("density_p50_bytes"));
     if let Some(density) = counted.density.as_mut() {
         density.counts = false;
     }
     assert!(!metrics(&counted).contains_key("density_p50_bytes"));
+}
+
+#[test]
+fn a_restored_density_is_not_judged_by_a_booted_baseline() {
+    let of = |start| {
+        let mut one = report(Level::Density, 10);
+        one.density = Some(DensityFigures {
+            p50_bytes: 100 << 20,
+            counts: true,
+            start,
+            ..DensityFigures::default()
+        });
+        one
+    };
+    let booted: Vec<LevelReport> = (0..MIN_REPORTS).map(|_| of(DensityStart::Boot)).collect();
+    let mut baseline = Baseline::default();
+    record(&booted, &mut baseline).unwrap();
+    assert!(baseline.entry(&of(DensityStart::Boot)).is_some());
+    assert!(baseline.entry(&of(DensityStart::Restore)).is_none());
 }
 
 #[test]

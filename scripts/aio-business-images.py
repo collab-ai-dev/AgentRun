@@ -2,7 +2,7 @@
 """Writes one image per business into a new OCI layout beside the All-in-One image.
 
     scripts/aio-business-images.py --layout LAYOUT --out LAYOUT [--count N] [--data-mib N]
-                                   [--description FILE]
+                                   [--env NAME=VALUE]... [--files DIR] [--description FILE]
 
 (--source is taken for --layout.)
 
@@ -22,7 +22,9 @@ and, for each business i from 0 to N-1, one more gzip layer over the AIO image h
 Each layer is a PAX tar: every entry has mtime 0, uid/gid 0 and the owner names root, every file
 mode 0644 and the directory 0755; its gzip stream has mtime 0 at gzip's default level. The business's config
 gains BIZ_ID=<i> and DISABLE_BROWSER=true (the image's own switch that starts neither the browser
-nor the MCP server that drives it). The layout names the AIO image `aio` and business i `biz-<i>`.
+nor the MCP server that drives it), and then each --env, a later value of a name in place of an
+earlier one. Business i also gets every layer <i>-*.tar.gz of the --files directory, in the
+order of their names, over its own. The layout names the AIO image `aio` and business i `biz-<i>`.
 
 A source whose last layer is not gzip is refused. The description (the --description file, and
 stdout) lists every image of the new layout with its digests.
@@ -211,18 +213,55 @@ def with_env(env, name, value):
     return kept + [f"{name}={value}"]
 
 
+def environment(text):
+    name, equals, value = text.partition("=")
+    if not name or not equals:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=VALUE")
+    if name == "BIZ_ID":
+        raise argparse.ArgumentTypeError("BIZ_ID is each business's own")
+    return name, value
+
+
+def layers_of_files(directory, count):
+    """The further layers of each business: {i: [path...]}. A file of no business is refused, for
+    it would be missed in no image."""
+    layers = {i: [] for i in range(count)}
+    for name in sorted(os.listdir(directory)):
+        number, dash, rest = name.partition("-")
+        if not dash or not rest.endswith(".tar.gz") or not number.isdecimal() or int(number) >= count:
+            die(f"{directory}/{name} is not <i>-<name>.tar.gz of a business i below {count}")
+        layers[int(number)].append(os.path.join(directory, name))
+    return layers
+
+
+def add_layer(out, path):
+    """Writes a gzip tar as a blob of `out`; answers (digest, size, diff_id)."""
+    with open(path, "rb") as handle:
+        compressed = handle.read()
+    try:
+        uncompressed = gzip.decompress(compressed)
+    except (OSError, EOFError) as error:
+        die(f"{path} is no gzip stream: {error}")
+    digest, size = write_blob(out, compressed)
+    return digest, size, "sha256:" + hashlib.sha256(uncompressed).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--layout", "--source", dest="source", required=True, help="the AIO image's OCI layout")
     parser.add_argument("--out", required=True, help="a new directory for the business layout")
     parser.add_argument("--count", type=int, default=20, help="businesses (default 20)")
     parser.add_argument("--data-mib", type=int, default=50, help="MiB of data each (default 50)")
+    parser.add_argument("--env", action="append", default=[], type=environment, metavar="NAME=VALUE",
+                        help="a variable of every business's environment; repeated")
+    parser.add_argument("--files", metavar="DIR", help="further layers, <i>-*.tar.gz for business i")
     parser.add_argument("--description", help="also write the description here")
     args = parser.parse_args()
     if args.count < 1 or args.data_mib < 1:
         die("--count and --data-mib are at least 1")
     if os.path.exists(args.out) and os.listdir(args.out):
         die(f"{args.out} exists and is not empty")
+    further = layers_of_files(args.files, args.count) if args.files else {}
 
     source_entry = the_image(args.source)
     manifest_bytes = read_blob(args.source, source_entry["digest"])
@@ -254,17 +293,25 @@ def main():
     described = []
     for i in range(args.count):
         layer_digest, layer_size, diff_id = business_layer(args.out, i, args.data_mib)
+        added = [(layer_digest, layer_size, diff_id)]
+        added += [add_layer(args.out, path) for path in further.get(i, [])]
         business_config = copy.deepcopy(config)
         exec_config = business_config.setdefault("config", {}) or {}
         business_config["config"] = exec_config
         env = exec_config.get("Env") or []
         env = with_env(env, "BIZ_ID", str(i))
         env = with_env(env, "DISABLE_BROWSER", "true")
+        for name, value in args.env:
+            env = with_env(env, name, value)
         exec_config["Env"] = env
         business_config.setdefault("rootfs", {"type": "layers", "diff_ids": []})
-        business_config["rootfs"]["diff_ids"] = list(business_config["rootfs"].get("diff_ids") or []) + [diff_id]
+        business_config["rootfs"]["diff_ids"] = list(business_config["rootfs"].get("diff_ids") or []) + [
+            diff_id for _, _, diff_id in added
+        ]
         history = list(business_config.get("history") or [])
-        history.append({"created": "1970-01-01T00:00:00Z", "created_by": f"aio-business-images: business {i}"})
+        history += [
+            {"created": "1970-01-01T00:00:00Z", "created_by": f"aio-business-images: business {i}"} for _ in added
+        ]
         business_config["history"] = history
         config_digest, config_size = write_blob(
             args.out, json.dumps(business_config, sort_keys=True, separators=(",", ":")).encode()
@@ -272,7 +319,7 @@ def main():
         business_manifest = copy.deepcopy(manifest)
         business_manifest["config"] = dict(manifest["config"], digest=config_digest, size=config_size)
         business_manifest["layers"] = layers + [
-            {"mediaType": last_media or GZIP_LAYER_MEDIA, "digest": layer_digest, "size": layer_size}
+            {"mediaType": last_media or GZIP_LAYER_MEDIA, "digest": digest, "size": size} for digest, size, _ in added
         ]
         manifest_digest, manifest_size = write_blob(
             args.out, json.dumps(business_manifest, sort_keys=True, separators=(",", ":")).encode()
@@ -296,6 +343,7 @@ def main():
                 "layer_digest": layer_digest,
                 "layer_size": layer_size,
                 "diff_id": diff_id,
+                "further_layers": [digest for digest, _, _ in added[1:]],
             }
         )
     index = {"schemaVersion": 2, "mediaType": INDEX_MEDIA, "manifests": index_entries}
@@ -308,6 +356,7 @@ def main():
         "aio": {"name": "aio", "manifest_digest": source_entry["digest"], "layers": len(layers)},
         "count": args.count,
         "data_mib": args.data_mib,
+        "env": [f"{name}={value}" for name, value in args.env],
         "business_port": BUSINESS_PORT,
         "images": described,
     }

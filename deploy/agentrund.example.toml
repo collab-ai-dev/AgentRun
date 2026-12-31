@@ -168,7 +168,10 @@ top_n = 10
 watermark_percent = 75
 
 # What the node sells of the host: CPUs and memory beyond what the host keeps, each times its
-# overcommit factor.
+# overcommit factor. A host that is to hold 1,000 sandboxes of 2 vCPUs and 4 GiB or more raises
+# `capacity.memory.overcommit` to 16.0 and `capacity.disk.overcommit` to 4.0, and with them
+# `network.native.workers.spare_groups` to 30, `node.max_concurrent_restores` to 1280 and
+# `node.lanes.starts` to 256.
 [capacity.cpu]
 overcommit = 20
 reserved = 1

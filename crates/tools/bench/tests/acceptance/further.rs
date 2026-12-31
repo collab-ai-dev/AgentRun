@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::cell::{Cell, CellSetup};
 use crate::ensure;
+use crate::givesback::{reclaims, starts_reclaim};
 use crate::node::{Host, Node, NodeSetup, TEMPLATE};
 use crate::real::{Backend, RealHost};
 use crate::runner::Outcome;
@@ -864,6 +865,17 @@ pub fn service_classes() -> Outcome {
                 let ceiling =
                     (class == "best_effort" && firecracker).then_some((BE_RATE_MIB, BE_BURST_SECS));
                 faults.extend(expect_disk_ceiling(&client, &id, ceiling, &what).await?);
+                // A restored guest's reclaim would push out what the guest is about to read, so
+                // it waits for new file pages. The probe above writes past the page cache.
+                let runs = reclaims(&client, &id).await?;
+                if runs != (start == "boot") {
+                    faults.push(format!(
+                        "{what}: whether the guest's reclaim runs is {runs}"
+                    ));
+                }
+                if start == "restore" {
+                    faults.extend(starts_reclaim(&client, &id, &what).await.err());
+                }
                 if start == "restore" && class == "best_effort" {
                     restored_be = Some(id);
                 } else {
@@ -894,7 +906,13 @@ pub fn service_classes() -> Outcome {
             }
         }
         let id = restored_be.ok_or("no restored best-effort sandbox")?;
+        // A reclaim that finds nothing more stops by itself a minute later: the pause follows a
+        // reading that says it runs.
+        faults.extend((starts_reclaim(&client, &id, "before the pause").await).err());
         pause_resume(&client, &id, json!({})).await?;
+        if !reclaims(&client, &id).await? {
+            faults.push("resumed best_effort: the guest's reclaim no longer runs".to_owned());
+        }
         let record = node
             .sandbox_record(&id.to_string(), crate::node::TENANT)?
             .ok_or("no record of the resumed sandbox")?;

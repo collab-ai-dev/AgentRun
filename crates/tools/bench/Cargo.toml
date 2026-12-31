@@ -87,6 +87,12 @@ path = "src/public_path/hop.rs"
 name = "agentrun-bench-desktop"
 path = "src/public_path/desktop.rs"
 
+# A node full of sandboxes that work, rest, end and are replaced: what each costs, and how much
+# slower their commands are than on a nearly empty host.
+[[bin]]
+name = "agentrun-bench-density"
+path = "src/density/main.rs"
+
 [features]
 # The scheduling bench's `--virtual-time`: a paused clock, which only tokio's test utilities have.
 virtual-time = ["tokio/test-util"]
@@ -132,6 +138,8 @@ agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
 agentrun-placement-actor.workspace = true
 agentrun-owner-ingress.workspace = true
+# The density bench tells a node's empty VMMs from guests by their run directories.
+agentrun-vmm-driver.workspace = true
 # The cold-cell bench's placed creates: the node's placement service's generated client.
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
@@ -218,7 +226,6 @@ agentrun-publication.workspace = true
 agentrun-scheduling.workspace = true
 agentrun-secret-file.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
-agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true
 # The burst's calls of a guest's services: one HTTP/1.1 request through a port stream, framed by
 # its length and bounded, never read to the guest's close.

@@ -16,15 +16,18 @@
 | A ublk device kept started (ahead of demand, or between two disks) | About 1.5 MiB of host memory: 0.7 to 0.8 MiB of slab the kernel does not reclaim, 0.6 MiB of other slab, 0.14 MiB of the remote process; no thread. An idle node that resizes holds 256 such devices, about 0.4 GiB | Evidence (sandbox-lab), M-297 (shared host: an upper bound); see [node/ublk-devices.md](../node/ublk-devices.md#disk-devices-kept-started) |
 | The delta engine of a VMM | About 269 KiB (Firecracker) or 337 KiB (Cloud Hypervisor) of proportional memory over a raw disk, 3 descriptors, no thread | Evidence (sandbox-lab), M-87 |
 | An idle booted 2 vCPU / 2 GiB sandbox | 100.2 MiB of host memory (Firecracker), 115.4 MiB (Cloud Hypervisor) | Evidence (sandbox-lab), M-94 |
+| A restored 2 vCPU / 4 GiB sandbox of an application image, a fifth of them at work | 120 to 125 MiB of its VMM's leaf (Firecracker), 119 to 125 (Cloud Hypervisor), of 1,250 over 20 templates; 93 and 89 after three minutes of rest. AgentRun's own budget follows its first run | Evidence (sandbox-lab), M-395 |
 | A stocked Firecracker VMM | About 2.5 MB charged, 1.5 to 1.6 MiB of proportional memory, 4 threads, about 850 KB of kernel memory (its KVM VM about 69 KB, its two waiting threads about 99.7 KB), one epoll; the control process holds its pidfd and one `memory.max` descriptor | Evidence (sandbox-lab), M-306 |
 | A stocked empty Cloud Hypervisor VMM | 2,419 KiB of proportional memory, 4 threads, 25 descriptors with no VM and no threads made ahead (M-316); the VM made ahead adds 24 KiB, 68 KiB of kernel memory and 1 descriptor (M-314), and the threads made ahead about 0.41 MiB and 8 threads, 12 in all (M-315) | Evidence (sandbox-lab), M-314, M-315, M-316 |
+| A cgroup leaf made ahead | 0.2 to 0.9 MiB of kernel memory, more on a host with more CPUs | Evidence (sandbox-lab) |
+| The guest's records of a DAX image | 1/64 of the image: 64 bytes for each 4 KiB, 32 MiB for an image of 2 GiB. A restored guest shares them with its template; a booted one holds them itself, and still holds less than without DAX once its work reads the image | Evidence (sandbox-lab) |
 | The guest agent | 3,456 KiB resident and 9 threads in an idle 512 MiB guest; its memory guard 256 KiB and one thread | Evidence (sandbox-lab), M-103 |
 | A memory run at restore | 3.4 to 3.5 µs, two mappings, about 0.45 KB of kernel memory | Evidence (sandbox-lab), M-3 |
 | A memory run at restore, in a burst over one base | One `mmap` 2.8 µs at 4 restores at once, 46 µs at 100, 205 µs at 1,000: the base-file lock | Evidence (sandbox-lab), M-271 |
 | Descriptors in the remote process | 128 per sandbox `max_sandboxes` admits | Design goal, not measured |
 | The VMM leaf's memory limit | Guest memory + resident overhead + `vmm_page_cache_mib` | Configuration |
 | Charged on the ledger | Guest, overhead × overcommit, disk, a network slot; paused: disk only | [node/admission-and-capacity.md](../node/admission-and-capacity.md#what-a-node-sells) |
-| An idle sandbox | No timer but the agent's connection keepalive and its reclaim pacer's look every 30 s; no thread in the node per sandbox (watches share one epoll); no polling | Rule |
+| An idle sandbox | No timer but the agent's connection keepalive, its reclaim pacer's look every 30 s and its look at the CPUs' free lists every 10 s; no thread in the node per sandbox (watches share one epoll); no polling | Rule |
 
 ## Remote process
 

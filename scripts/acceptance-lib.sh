@@ -972,6 +972,10 @@ acc_scratch_create_fs() {
   ACC_RUN_DIR="${mount}/run"
   mkdir -p "${ACC_RUN_DIR}"
   export ACC_SCRATCH_MOUNT ACC_MOUNT ACC_RUN_DIR
+  if [[ -n "${ACC_REPORT_DIR:-}" ]]; then
+    acc_ublk_devices > "${ACC_REPORT_DIR}/ublk-before.tsv"
+    ACC_UBLK_SINCE="$(date +%s)"
+  fi
   acc_note "the scratch: ${fs}, ${size}, ${image} at ${mount} ($(findmnt -n -o SOURCE "${mount}"))"
 }
 
@@ -1191,6 +1195,19 @@ acc_scratch_destroy() {
   acc_note "the scratch ${mount} is unmounted and its image removed"
   ACC_SCRATCH_MOUNT=""
   ACC_SCRATCH_IMAGE=""
+  _acc_ublk_end
+}
+
+# A ublk device that the run made and that nobody serves stays until the host's next start: it is
+# this run's fault, found here and not by whoever counts the host's devices next.
+_acc_ublk_end() {
+  local left
+  [[ -n "${ACC_UBLK_SINCE:-}" && -n "${ACC_REPORT_DIR:-}" ]] || return 0
+  acc_ublk_devices > "${ACC_REPORT_DIR}/ublk-after.tsv"
+  left="$(acc_ublk_left "${ACC_REPORT_DIR}/ublk-before.tsv" "${ACC_UBLK_SINCE}" "${ACC_REPORT_DIR}/ublk-after.tsv" \
+    2>> "${ACC_REPORT_DIR}/ublk-others.log" | tr '\n' ' ')"
+  ACC_UBLK_SINCE=""
+  [[ -z "${left}" ]] || acc_fail "the host keeps ublk devices that this run made and nobody holds: ${left}(ublk-after.tsv)"
 }
 
 # acc_stage_tools <tools> <mount>: puts the tools drive and its attestation (<tools>.manifest) on

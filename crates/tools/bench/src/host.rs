@@ -307,6 +307,7 @@ const WATCHED: &[&str] = &[
     "cloud-hypervisor",
     "agentrund",
     "agentrun-bench",
+    "agentrun-bench-density",
 ];
 
 /// The processes of other runs on the host, matched by executable path (a kernel process name

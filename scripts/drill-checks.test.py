@@ -21,6 +21,7 @@ WARM = "managed-cell-warm-acceptance.sh"
 BURST = "managed-cell-burst-acceptance.sh"
 REPLICA = "replica-acceptance.sh"
 FAULT = "managed-cell-fault-acceptance.sh"
+DENSITY = "density-populations.sh"
 TEMPLATE = "managed-template-acceptance.sh"
 
 # What every case starts from. A wait asks a few times and never sleeps.
@@ -547,6 +548,61 @@ check "no other process was started" test ! -e "${T}/started"
         body = 'acc_expect "left" "1 4 " "$(acc_ublk_left "${T}/before.tsv" 200 "${T}/after.tsv" 2> "${T}/others" | tr "\\n" " ")"\n'
         body += 'acc_expect "named" 2 "$(grep -c "not this run" "${T}/others")"\n'
         self.sound(self.verdicts("acceptance-lib.sh", ["acc_ublk_left"], "", body))
+
+    def test_a_drill_that_leaves_a_device_fails(self):
+        heading = "device\\tmade_s\\tholders\\n"
+        for left, judge in (("1\\t250\\t-\\n", self.broken), ("1\\t250\\t42\\n", None)):
+            self.write("ublk-before.tsv", "device\tmade_s\tholders\n")
+            stubs = f'acc_ublk_devices() {{ printf "{heading}{left}"; }}\nACC_REPORT_DIR="${{T}}"\nACC_UBLK_SINCE=200'
+            lines = self.verdicts("acceptance-lib.sh", ["acc_ublk_left", "_acc_ublk_end"], stubs, "_acc_ublk_end")
+            if judge:
+                judge(lines, "that this run made and nobody holds: 1 ")
+            else:
+                self.assertEqual(lines, [])
+
+    # -- the ladder of a dense host
+
+    def density(self, *options):
+        """The density script's own refusal of a request, before it touches the host."""
+        given = {"--image": "i", "--mount": "/m", "--aio": "/kit", "--firecracker": "/fc", "--kernel": "/k",
+                 "--tools": "/t", "--probe-v4": "a:1", "--probe-v6": "[::]:1", "--dns-resolver": "a:53"}
+        words = [word for pair in given.items() for word in pair]
+        return subprocess.run(["bash", os.path.join(SCRIPTS, DENSITY), *words, *options], capture_output=True,
+                              text=True, check=False)
+
+    def test_a_density_run_that_is_not_described_is_refused(self):
+        os.mkdir(f"{self.dir.name}/report")
+        self.write("report/ladder.tsv", "run\n")
+        for options, why in (
+            (["--steps", "10,many"], "--steps 10,many is no list of numbers"),
+            (["--node-setting", "overcommit=16"], "--node-setting overcommit=16 is no TABLE.KEY=VALUE"),
+            (["--cache", "warm"], "--cache warm"),
+            (["--cloud-hypervisor", "/ch"], "a run measures one VMM"),
+            (["--report-dir", f"{self.dir.name}/report"], "holds a run already"),
+        ):
+            done = self.density(*options)
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn(why, done.stderr)
+
+    def test_a_line_of_the_ladder_says_what_the_run_was(self):
+        report = {
+            "burst": {"asked": 10, "created": 10, "usable": 9, "wrong_template": 0, "usable_us": {"p50": 7, "p99": 8}},
+            "windows": [
+                {"kind": "idle", "cost": {"host_mib": 40.04, "leaf_mib": 34, "available_percent": 61.26}},
+                {"kind": "work", "cost": {"leaf_mib": 100}}, {"kind": "work", "cost": {"leaf_mib": 121}},
+                {"kind": "quiet", "cost": {"leaf_mib": 90}},
+            ],
+            "climb": {"steady": "steady"},
+        }
+        self.write("r.json", json.dumps(report))
+        body = 'for run in a b; do ladder_line "${run}" spread cold "${T}/r.json"; done'
+        self.verdicts(DENSITY, ["ladder_line"], "alone=no", body)
+        with open(f"{self.dir.name}/ladder.tsv") as text:
+            heading, *lines = [line.rstrip("\n").split("\t") for line in text]
+        self.assertEqual([line[0] for line in lines], ["a", "b"])
+        line = dict(zip(heading, lines[0]))
+        self.assertEqual((line["alone"], line["steady"], line["usable"], line["create_p50_us"]), ("no", "steady", "9", "-"))
+        self.assertEqual((line["idle_available_percent"], line["work_leaf_mib"], line["usable_p99_us"]), ("61.3", "121", "8"))
 
     def test_a_stopped_process_goes_on_however_its_drill_ends(self):
         for drill, name, setup in (

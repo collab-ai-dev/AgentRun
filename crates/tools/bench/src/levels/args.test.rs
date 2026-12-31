@@ -215,6 +215,8 @@ fn every_flag_of_the_surface_is_named() {
         "origin_template",
         "origin_concurrency",
         "density_settle_secs",
+        "density_start",
+        "cgroup",
         "arrival_rates",
         "pool_wait_secs",
         "output",
@@ -254,6 +256,15 @@ fn zero_samples_are_refused() {
         refusal(&["--level", "warm", "--create-timeout-secs", "0"]),
         "--create-timeout-secs must be greater than zero"
     );
+}
+
+#[test]
+fn a_restored_density_names_the_admin_s_bearer() {
+    let restored = ["--level", "density", "--density-start", "restore"];
+    assert!(refusal(&restored).contains("--admin-token-file"));
+    let args = parse(&[&restored[..], &["--admin-token-file", "/admin"]].concat());
+    assert_eq!(args.density_start, DensityStart::Restore);
+    assert!(refusal(&["--level", "warm", "--cgroup", "/sys/fs/cgroup/n"]).contains("density"));
 }
 
 #[test]

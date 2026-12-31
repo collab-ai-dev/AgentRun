@@ -66,6 +66,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use agentrun_bench::density::sample::hosts_a_vm;
 use agentrun_identity::BackendId;
 use parking_lot::{Condvar, Mutex};
 
@@ -1432,70 +1433,6 @@ pub fn remove_group(cgroup: &Path) {
     remove_tree(cgroup);
 }
 
-/// How long a VMM the stock builds may stand with neither its pool marker nor an owner manifest:
-/// a build reaches its marker well within it.
-pub const BUILDING_AGE: Duration = Duration::from_secs(2);
-
-/// Whether the VMM `backend` of the node over `system_dir` runs a VM at `now`: not while its run
-/// directory keeps the stock's pool marker, nor while it holds no owner manifest and changed
-/// within [`BUILDING_AGE`].
-pub fn hosts_a_vm(system_dir: &Path, backend: BackendId, now: SystemTime) -> bool {
-    let run = agentrun_vmm_driver::jail::run_dir::RunDir::new(system_dir, backend);
-    if run.pool_marker().exists() {
-        return false;
-    }
-    if run.owner_manifest().exists() {
-        return true;
-    }
-    let changed = std::fs::metadata(run.path()).and_then(|meta| meta.modified());
-    !changed.is_ok_and(|at| now.duration_since(at).unwrap_or_default() < BUILDING_AGE)
-}
-
-/// [`hosts_a_vm`]'s own check over a run directory of a system directory of its own: a VMM with
-/// neither the pool marker nor an owner manifest hosts none while its directory changed within
-/// [`BUILDING_AGE`] and one past it; with the stock's pool marker, none; with an owner manifest,
-/// one.
-pub fn hosts_a_vm_self_check() -> Result<(), String> {
-    let system = tempfile::Builder::new()
-        .prefix("hosts-a-vm")
-        .tempdir()
-        .map_err(|e| format!("the VMM count's self-check directory: {e}"))?;
-    let backend = BackendId::new(agentrun_identity::BackendKind::Firecracker, 0x5e1f, 1)
-        .map_err(|e| e.to_string())?;
-    let run = agentrun_vmm_driver::jail::run_dir::RunDir::new(system.path(), backend);
-    run.create(None)
-        .map_err(|e| format!("a run directory: {e}"))?;
-    let write = |path: PathBuf| std::fs::write(&path, b"{}").map_err(|e| format!("{e}"));
-    let fresh = SystemTime::now();
-    let aged = fresh + BUILDING_AGE + Duration::from_secs(10);
-    let check = |holds: bool, what: &str| {
-        if holds {
-            Ok(())
-        } else {
-            Err(format!("the VMM count: {what}"))
-        }
-    };
-    check(
-        !hosts_a_vm(system.path(), backend, fresh),
-        "a VMM the stock is still building is counted as hosting a VM",
-    )?;
-    check(
-        hosts_a_vm(system.path(), backend, aged),
-        "a VMM a failed start left behind is not counted",
-    )?;
-    write(run.pool_marker())?;
-    check(
-        !hosts_a_vm(system.path(), backend, aged),
-        "a stocked VMM is counted as hosting a VM",
-    )?;
-    std::fs::remove_file(run.pool_marker()).map_err(|e| format!("{e}"))?;
-    write(run.owner_manifest())?;
-    check(
-        hosts_a_vm(system.path(), backend, SystemTime::now()),
-        "a VMM with its owner manifest is not counted",
-    )
-}
-
 /// Whether a group or any group under it holds a process.
 fn holds_procs(dir: &Path) -> bool {
     !procs(dir).is_empty()
@@ -1554,7 +1491,7 @@ impl RealHost {
     /// The VMMs that run a VM: the leaves that hold a process, less the stock's. A stocked VMM's
     /// run directory keeps its pool marker until a start claims it; a VMM the stock is still
     /// building has neither the marker nor an owner manifest, and its directory changed within
-    /// [`BUILDING_AGE`] (a VMM a failed start left behind ages past it and is counted).
+    /// two seconds (a VMM a failed start left behind ages past them and is counted).
     pub fn live(&self) -> Vec<BackendId> {
         self.vmm_processes()
             .into_iter()

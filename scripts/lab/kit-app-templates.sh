@@ -3,13 +3,15 @@
 #
 # usage: scripts/lab/kit-app-templates.sh --oci LAYOUT --out DIR [--bin DIR] [--templates N]
 #          [--data-mib N] [--template-size SIZE] [--ready-secs N] [--dev-shm-mib N]
-#          [--settle-secs N] [--tenant ID] [--rebuild]
+#          [--settle-secs N] [--tenant ID] [--image-env NAME=VALUE]... [--files DIR] [--rebuild]
 #
 # An acceptance run reads the directory this makes from AGENTRUN_ACCEPTANCE_APP_TEMPLATES; the
 # application burst sends its creates of these templates in turn. Defaults: 20 templates, 50 MiB
 # of data each, an 8G disk, 300 s readiness, a 2048 MiB /dev/shm, a 60 s settle
 # (AIO_SETTLE_SECS), and tenant t0a1b2c3, the tenant the acceptance nodes serve, which the
-# encoder writes the objects for. --bin holds agentrun-oci-template and agentrun-remote-image
+# encoder writes the objects for. --image-env adds a variable to the environment of every image
+# (DISABLE_VNC=true turns the desktop off), and --files the layers <i>-*.tar.gz of a directory to
+# template i, a replay's files among them. --bin holds agentrun-oci-template and agentrun-remote-image
 # (default: the release build of this tree).
 #
 # It writes <out>/<key>/ and links <out>/current to it:
@@ -20,12 +22,13 @@
 #   templates-cloud-hv.toml         per backend: the root's manifest, the image's own start with
 #                                   the /dev/shm, and a readiness check of the gateway
 #   settle.toml                     [template.startup_settle]
-#   templates.json                  {gateway_port, business_port, templates: [{name, id}…]}:
+#   templates.json                  {gateway_port, business_port, tenant, templates: [{name, id}…]}:
 #                                   business i answers i
 #   tools.sha256                    the digests of the two image tools that made the objects
 #
 # <key> is the first 16 hex digits of the sha256 of the AIO layout's index.json and
-# `templates=… data_mib=… size=… tenant=… port=9900 erofs`. A directory of that key made whole
+# `templates=… data_mib=… size=… tenant=… port=9900 erofs`, then each --image-env and the digest of
+# the --files, where there are any. A directory of that key made whole
 # (it holds `done`) is taken as it is; --rebuild makes it again. The encoder's own version is not
 # in the key: a node that cannot read the objects fails its scenario loudly, and --rebuild then
 # makes them with the encoder at hand, so after an encoder change rebuild by hand. One run at a
@@ -58,6 +61,8 @@ dev_shm_mib=2048
 settle_secs="${AIO_SETTLE_SECS:-60}"
 tenant=t0a1b2c3
 rebuild=0
+image_env=()
+files=
 
 while (($#)); do
   case "$1" in
@@ -71,6 +76,8 @@ while (($#)); do
     --dev-shm-mib) dev_shm_mib="${2:-}"; shift 2 || usage ;;
     --settle-secs) settle_secs="${2:-}"; shift 2 || usage ;;
     --tenant) tenant="${2:-}"; shift 2 || usage ;;
+    --image-env) [[ "${2:-}" == ?*=* ]] || usage; image_env+=("$2"); shift 2 ;;
+    --files) files="${2:-}"; [[ -n "${files}" ]] || usage; shift 2 ;;
     --rebuild) rebuild=1; shift ;;
     -h|--help) usage ;;
     *) usage ;;
@@ -113,9 +120,22 @@ if ! flock -n 9; then
   flock 9
 fi
 
+image_options=()
+files_digest=
+for variable in ${image_env[@]+"${image_env[@]}"}; do
+  image_options+=(--env "${variable}")
+done
+if [[ -n "${files}" ]]; then
+  files=$(realpath "${files}")
+  files_digest=$(aio_files_digest "${files}") || die "${files} is no directory of layers"
+  image_options+=(--files "${files}")
+fi
+
 key=$({ cat "${oci}/index.json"
         printf 'templates=%s data_mib=%s size=%s tenant=%s port=%s erofs\n' \
           "${templates}" "${data_mib}" "${template_size}" "${tenant}" "${AIO_BUSINESS_PORT}"
+        for variable in ${image_env[@]+"${image_env[@]}"}; do printf 'env=%q\n' "${variable}"; done
+        if [[ -n "${files}" ]]; then printf 'files=%s\n' "${files_digest}"; fi
       } | sha256sum | cut -c1-16)
 dir="${out}/${key}"
 
@@ -137,7 +157,7 @@ else
 
   started=$(acc_now_ms)
   aio_business_images "${oci}" "${work}/layout" "${templates}" "${data_mib}" "${work}/businesses.json" \
-    || die "the business images were not written"
+    ${image_options[@]+"${image_options[@]}"} || die "the business images were not written"
   aio_make_templates "${bin}" "${work}/layout" "${work}/businesses.json" "${templates}" \
     "${template_size}" "${work}/templates" || die "the templates were not made"
   built="${AIO_TEMPLATES}"
@@ -172,8 +192,8 @@ write "${dir}/templates-cloud-hv.toml" \
 write "${dir}/settle.toml" aio_settle_table "${settle_secs}"
 write "${dir}/templates.json" \
   jq -n --rawfile rows "${dir}/templates.tsv" --argjson gateway "${AIO_GATEWAY_PORT}" \
-    --argjson business "${AIO_BUSINESS_PORT}" '
-    {gateway_port: $gateway, business_port: $business,
+    --argjson business "${AIO_BUSINESS_PORT}" --arg tenant "${tenant}" '
+    {gateway_port: $gateway, business_port: $business, tenant: $tenant,
      templates: [$rows | split("\n")[] | select(length > 0) | split("\t")
                  | {name: .[0], id: .[1]}]}'
 for file in templates-firecracker.toml templates-cloud-hv.toml settle.toml; do

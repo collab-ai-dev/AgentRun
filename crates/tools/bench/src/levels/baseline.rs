@@ -18,6 +18,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::host::StallPpm;
+use crate::levels::args::DensityStart;
 use crate::levels::report::LevelReport;
 
 /// The baseline file's schema.
@@ -211,9 +212,13 @@ pub fn load(path: &Path) -> Result<Baseline, String> {
     Ok(merged)
 }
 
-/// The level's name of a report.
+/// The level's name of a report. The density of restored guests has one of its own: a booted
+/// guest's is no measure for it.
 fn level_name(report: &LevelReport) -> &'static str {
-    report.level.map_or("unknown", |level| level.as_str())
+    match &report.density {
+        Some(density) if density.start == DensityStart::Restore => "density-restore",
+        _ => report.level.map_or("unknown", |level| level.as_str()),
+    }
 }
 
 /// The metrics a report is judged on, by name, each with the way it gets worse.
@@ -245,6 +250,12 @@ pub fn metrics(report: &LevelReport) -> BTreeMap<String, (f64, Worse)> {
             "density_p50_bytes".to_owned(),
             (density.p50_bytes as f64, Worse::Higher),
         );
+        if let Some(leaf) = density.leaf_p50_bytes {
+            metrics.insert(
+                "density_leaf_p50_bytes".to_owned(),
+                (leaf as f64, Worse::Higher),
+            );
+        }
     }
     metrics
 }

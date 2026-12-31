@@ -280,10 +280,9 @@ pub fn catalog() -> Vec<Scenario> {
     ]
 }
 
-/// The harness's own checks of what the scenarios over a real backend lean on: the count of a
-/// node's VMMs that host a VM, and the take-back of a slot from a scenario that never answered.
+/// The harness's own check of what the scenarios over a real backend lean on: the take-back of a
+/// slot from a scenario that never answered.
 fn harness_self_check() -> Outcome {
-    crate::real::hosts_a_vm_self_check()?;
     crate::slot::self_check()
 }
 
@@ -983,9 +982,14 @@ fn guest_damon_reclaim() -> Outcome {
             "cat /sys/module/page_reporting/parameters/page_reporting_order",
         )
         .await?;
+        // The finest block that the guest's size and this host's map count allow.
+        let count = std::fs::read_to_string("/proc/sys/vm/max_map_count").ctx("the map count")?;
+        let count = count.trim().parse().ctx("the map count")?;
+        let mib = fixed.mem_mib;
+        let wanted = agentrun_vmm_driver::PageReporting::BySize(Some(count)).order(mib << 20);
         ensure!(
-            order == "6",
-            "free page reporting is at order {order}, not 6"
+            order == wanted.to_string(),
+            "free page reporting of a guest of {mib} MiB is at order {order}, not {wanted}"
         );
         client
             .delete_sandbox(&id)
@@ -1062,6 +1066,11 @@ fn guest_damon_reclaim() -> Outcome {
                 format!("{scheme}/access_pattern/age/min"),
                 (age_ms / 100).to_string(),
             ),
+            // Every size of a region: a scheme that states none matches nothing.
+            (
+                format!("{scheme}/access_pattern/sz/max"),
+                u64::MAX.to_string(),
+            ),
             (format!("{scheme}/quotas/ms"), "20".to_owned()),
             (format!("{scheme}/watermarks/low"), "200".to_owned()),
         ] {
@@ -1078,7 +1087,7 @@ fn guest_damon_reclaim() -> Outcome {
             regions.parse::<u32>().is_ok_and(|count| count >= 1),
             "the context watches {regions:?} regions"
         );
-        // The pacer looks every 30 s: once the context ran its age and two looks, two quiet
+        // The pacer looks every 30 s: once the context ran two ages and two looks, two quiet
         // looks in a row stop it (the third look, 90 s in), which needs the scheme's stats.
         let stopped_by = std::time::Instant::now() + Duration::from_secs(150);
         until_guest(
@@ -1809,6 +1818,7 @@ fn warm_stock_held() -> Outcome {
     for vmm in node.host.live() {
         node.host.stop_vmm(vmm);
     }
+    let is_held = || idle_stock(&node, &key).is_ok_and(|idle| idle == 0);
     let claimed = crate::node::until(
         "a probe claims every idle stock",
         Duration::from_secs(20),
@@ -1823,7 +1833,6 @@ fn warm_stock_held() -> Outcome {
     let network = json!({
         "egress_mode": effective["egress_mode"],
         "required_capabilities": effective["required_capabilities"],
-    let is_held = || idle_stock(&node, &key).is_ok_and(|idle| idle == 0);
         "adapter_profile_version": effective["adapter_profile_version"],
         "inspection": effective["inspection"],
         "policy": effective["policy"],

@@ -2,12 +2,13 @@
 //! host is, and the levels bench a lab runs against one node.
 //!
 //! The binaries over it: `agentrun-bench` runs the levels ([`levels`]), `agentrun-bench-baseline`
-//! compares a levels report with a stored baseline, and `agentrun-bench-crc` runs the in-process
-//! codec cases.
+//! compares a levels report with a stored baseline, `agentrun-bench-density` fills a node with
+//! sandboxes that work ([`density`]), and `agentrun-bench-crc` runs the in-process codec cases.
 
 #![forbid(unsafe_code)]
 
 pub mod authority;
+pub mod density;
 pub mod head;
 pub mod host;
 pub mod levels;

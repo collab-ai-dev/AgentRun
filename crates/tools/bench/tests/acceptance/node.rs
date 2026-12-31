@@ -1234,7 +1234,7 @@ impl Node {
     }
 
     /// The node file's path.
-    fn node_file(&self) -> String {
+    pub fn node_file(&self) -> String {
         self.root
             .join(OWN_FILES)
             .join("node.toml")

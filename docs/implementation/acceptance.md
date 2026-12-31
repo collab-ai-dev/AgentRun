@@ -18,6 +18,9 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 | Isolation | A guest cannot reach its node's addresses, another guest, the agent of another guest, or a host listener over vsock; a policy's denies hold under DNS rebinding and ECH |
 | Warm stock | Takes of running stock under a burst; a take while a probe holds every idle stock answers `stock_held` (frozen stock and a take with live mounts are R2's) |
 | Burst | 1,000 creates at once of startup checkpoints of one template, and of 20 templates in turn, on one node of the release's host class, guests of 2 vCPUs and 4 GiB built settled ([benchmarks.md](benchmarks.md#populations)): every create usable (its application's service answers its own template's ID), no `wrong_template`, every sandbox a guest of its own, nothing left after the deletes; a create past the start bound waits for a place, and a restore past `node.max_concurrent_restores` is answered as retryable capacity |
+| Guest memory goes back | What a guest frees leaves the host, in runs and in pieces of 32 KiB, booted and restored; its cold file pages go, also in a guest whose memory grows, after its pacer stopped the reclaim, and after a reclaim that was stopped in the middle of a pass (`r1.guest.gives-back`, `r1.guest.reclaims-files`, `r1.guest.reclaim-restarts`, `r1.guest.damon-reclaim`) |
+| Density at small scale | Ten restored sandboxes of an application template at a fixed list of commands for five minutes, then at rest for three: no command fails, and at rest each holds at most 250 MiB of its VMM's leaf, at most 4 MiB in the free lists of its CPUs and at most half the names it held after its work, and no VMM maps an image or a memory image that the others do not (`r1.density.smoke`) |
+| Density under work | A full host of the release's host class beside its baseline ([benchmarks.md](benchmarks.md#density-under-work)): as many sandboxes held as were asked for, none failed, and a report that says steady. Until the first such run the figures are recorded and not judged; then this row names the count, the pace and the host class, and the 10 % limit decides |
 
 ## R2: managed cell
 
@@ -387,6 +390,9 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
    - Latency-sensitive: OOM score 500, `cpu.weight` 100 per vCPU, no `cpu.idle`, DAMON age 30 s.
 
    - Best-effort: 900, `cpu.idle`, 5 s, at boot and at a restore of a latency-sensitive snapshot (via the hello); the class persists across pause and resume.
+
+   - A booted guest's reclaim runs. A restored guest's is stopped, runs within a minute of 32 MiB of new file pages, and still runs
+after a pause and a resume.
 
    - The disk ceiling holds after the burst; latency-sensitive disks are unlimited.
 

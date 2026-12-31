@@ -7,6 +7,9 @@
 #   - the proportional set size of the node's remote process together with everything it started;
 #   - the host's available memory and page cache beside them: a page cache the guests share belongs
 #     to nobody's PSS in full and shows only there;
+#   - the kernel's own memory, which is in no process's set and which every guest adds to: slab,
+#     stacks, page tables (those of KVM among them) and the memory of each CPU, and the cgroups of
+#     the node's tree that are removed and still charged;
 #   - CPU time as totals that only grow: the host's busy and total ticks, the VMM cgroup tree's
 #     usage, and each watched process's ticks;
 #   - every fifth sample, the bytes under each named directory (a walk of a node's data costs more
@@ -209,6 +212,13 @@ columns = [
     ("node_cpu_ticks", growth.get("node_cpu_ticks")),
     ("net_cpu_ticks", growth.get("net_cpu_ticks")),
     ("decoded_cache_held_peak_bytes", peak.get("decoded_cache_held_bytes")),
+    ("slab_peak_kib", peak.get("slab_kib")),
+    ("slab_unreclaim_peak_kib", peak.get("slab_unreclaim_kib")),
+    ("kernel_stack_peak_kib", peak.get("kernel_stack_kib")),
+    ("page_tables_peak_kib", peak.get("page_tables_kib")),
+    ("sec_page_tables_peak_kib", peak.get("sec_page_tables_kib")),
+    ("percpu_peak_kib", peak.get("percpu_kib")),
+    ("dying_cgroups_peak", peak.get("dying_cgroups")),
 ]
 new = not os.path.exists(table) or os.path.getsize(table) == 0
 with open(table, "a", encoding="utf-8") as handle:
@@ -415,12 +425,29 @@ def walk(paths):
     return total
 
 
+# The columns of the host's kernel and anonymous memory, by their names in /proc/meminfo.
+KERNEL = {
+    "anon_pages_kib": "AnonPages", "slab_kib": "Slab", "slab_unreclaim_kib": "SUnreclaim",
+    "kernel_stack_kib": "KernelStack", "page_tables_kib": "PageTables",
+    "sec_page_tables_kib": "SecPageTables", "percpu_kib": "Percpu",
+}
+
+
+def dying(path):
+    """The removed cgroups below `path` whose memory is still charged; a kernel before 6.12 tells
+    those of every controller only."""
+    values = dict(line.split() for line in (read(os.path.join(path, "cgroup.stat")) or "").splitlines())
+    found = values.get("nr_dying_subsys_memory", values.get("nr_dying_descendants"))
+    return None if found is None else int(found)
+
+
 COLUMNS = [
     "time_ms", "vmms", "vmm_pss_kib", "vmm_pss_anon_kib", "vmm_pss_file_kib", "vmm_pss_shmem_kib",
     "vmm_rss_kib", "vmm_cpu_ticks", "remote_procs", "remote_pss_kib", "remote_pss_anon_kib",
     "remote_pss_file_kib", "remote_rss_kib", "remote_hwm_kib", "remote_cpu_ticks",
     "mem_available_kib", "cached_kib", "host_busy_ticks", "host_total_ticks",
     "vmm_cgroup_usage_usec", "dirs_bytes", "decoded_cache_held_bytes", "node_cpu_ticks", "net_cpu_ticks",
+    *KERNEL, "dying_cgroups",
 ]
 
 if opts.reset_peak and opts.remote_pid:
@@ -476,11 +503,13 @@ with open(opts.out, "w", encoding="utf-8") as table_out:
             )
         memory = meminfo()
         row.update(mem_available_kib=memory.get("MemAvailable"), cached_kib=memory.get("Cached"))
+        row.update((column, memory.get(name)) for column, name in KERNEL.items())
         row["host_busy_ticks"], row["host_total_ticks"] = host_ticks()
         if not cgroup and vmms:
             cgroup = common_parent([cgroup_of(pid) for pid in vmms])
         usage_dir = os.path.join(cgroup, "vms") if cgroup and os.path.isdir(os.path.join(cgroup, "vms")) else cgroup
         row["vmm_cgroup_usage_usec"] = cgroup_usage(usage_dir) if usage_dir else None
+        row["dying_cgroups"] = dying(cgroup) if cgroup else None
         row["dirs_bytes"] = walk(opts.dir) if opts.dir and sample % opts.walk_every == 0 else None
         if opts.metrics:
             held = gauges().get("agentrun_remote_decoded_cache_held_bytes")
@@ -494,7 +523,7 @@ with open(opts.out, "w", encoding="utf-8") as table_out:
         summary["samples"] += 1
         summary["first"] = summary["first"] or dict(row)
         summary["last"] = dict(row)
-        for column in ("vmm_pss_kib", "vmm_pss_anon_kib", "vmm_pss_file_kib", "remote_pss_kib", "remote_hwm_kib", "cached_kib", "vmms", "dirs_bytes", "decoded_cache_held_bytes"):
+        for column in ("vmm_pss_kib", "vmm_pss_anon_kib", "vmm_pss_file_kib", "remote_pss_kib", "remote_hwm_kib", "cached_kib", "vmms", "dirs_bytes", "decoded_cache_held_bytes", "dying_cgroups", *KERNEL):
             if row.get(column) is not None:
                 summary["peak"][column] = max(summary["peak"].get(column, 0), row[column])
         if row.get("mem_available_kib") is not None:

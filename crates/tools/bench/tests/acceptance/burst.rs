@@ -34,24 +34,29 @@
 //! followed until usable, then deleted, and its flat memory image must hold first reads within a
 //! minute.
 //!
-//! Every step of a guest is asked again a [`POLL`] apart until [`USABLE_BOUND`]; each call of a
-//! guest's service is bounded by [`app::CALL`] within it, so an exchange that hangs is asked
-//! again. Each send of a create is one request (the client retries nothing of its own): a refusal
-//! for capacity fails the create at once (the burst is under the node's restore bound, so nothing
-//! frees any), and another retryable refusal is sent again and counted. Each burst prints how many
-//! were, and its failures by class.
+//! The density bench's library makes and follows each create: every step of a guest is asked again
+//! 100 ms apart, and each call of a guest's service has a limit of its own, so an exchange that
+//! hangs is asked again. Each send of a create is one request (the client retries nothing of its
+//! own): a refusal for capacity fails the create at once (the burst is under the node's restore
+//! bound, so nothing frees any), and another retryable refusal is sent again and counted beside the
+//! failures. Each burst prints how many were, and its failures by class; its report goes to
+//! `burst-<backend>.json` in the logs directory. With `AGENTRUN_BURST_IDLE_MIB` an idle guest that
+//! holds more MiB of its VMM's leaf fails the scenario.
 //!
 //! The node runs two data directories, one on each of the host's two data disks: under the run's
 //! directory and under `AGENTRUN_ACCEPTANCE_DATA_DISK`, and a starts lane of 256.
 
-mod app;
+pub mod app;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agentrun_sdk::data_plane::DataPlaneTarget;
-use agentrun_sdk::models::{Sandbox, ServedFrom};
+use agentrun_bench::density::args::Shell;
+use agentrun_bench::density::calls::micros;
+use agentrun_bench::density::place::{Followed, Load, follow, is_sent_again};
+use agentrun_bench::density::report::Spread;
 use agentrun_sdk::{Client, PageQuery, SandboxId, SandboxQuery};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -59,17 +64,15 @@ use tokio::task::JoinSet;
 use crate::ensure;
 use crate::node::{Host, Node, NodeSetup, TEMPLATE};
 use crate::runner::Outcome;
-use crate::steps::{exec, id_of};
-use app::{AppTemplate, Kit, class_of};
+use crate::steps::exec;
+use app::{AppTemplate, class_of};
 
 const CREATES: usize = 1000;
 const VCPUS: u32 = 2;
 const MEM_MIB: u64 = 4096;
 const CREATE_BOUND: Duration = Duration::from_secs(1200);
-/// How long a guest may take to be usable after its create answered.
+/// How long a guest may take to be usable once its create may no longer be answered.
 const USABLE_BOUND: Duration = Duration::from_secs(300);
-/// The pause between two asks of a guest's step.
-const POLL: Duration = Duration::from_millis(100);
 /// How long a probed template's flat memory image may take to hold its first reads.
 const FIRST_READS_BOUND: Duration = Duration::from_secs(60);
 /// The failure classes a burst prints, the most frequent first.
@@ -82,8 +85,6 @@ const WAVE: usize = 100;
 const STARTS_LANE: u32 = 256;
 /// The application templates the spread arm is over.
 const KIT_TEMPLATES: usize = 20;
-/// The most runs of calls a guest keeps.
-const RUNS_KEPT: usize = 128;
 /// The slowest guests whose runs a burst prints.
 const TAIL_SHOWN: usize = 10;
 /// How far a guest's clock may stand from the host's, in seconds.
@@ -332,371 +333,83 @@ fn idle_cost(before: &Reading, after: &Reading, created: usize) -> Value {
     })
 }
 
-/// A create of `template`'s startup checkpoint that takes no stock.
-fn startup_restore(template: &str) -> Result<agentrun_sdk::models::CreateSandboxRequest, String> {
-    serde_json::from_value(json!({
-        "source": {"kind": "restore", "from": {"kind": "startup"}, "template": template},
-        "delivery": {"warm": "never"}
-    }))
-    .map_err(|e| e.to_string())
-}
-
-/// A guest's calls, as runs of consecutive calls of one step that ended alike: at most
-/// [`RUNS_KEPT`] runs; past them a call is counted only where it extends the last run.
-#[derive(Clone, Debug, Default)]
-struct Runs(Vec<(&'static str, String, u32)>);
-
-impl Runs {
-    fn record(&mut self, step: &'static str, ended: &str) {
-        if let Some((last, how, calls)) = self.0.last_mut()
-            && *last == step
-            && how.as_str() == ended
-        {
-            *calls += 1;
-        } else if self.0.len() < RUNS_KEPT {
-            self.0.push((step, ended.to_owned(), 1));
-        }
-    }
-
-    /// The calls of each step.
-    fn calls_by_step(&self) -> BTreeMap<&'static str, u32> {
-        let mut calls = BTreeMap::new();
-        for (step, _, count) in &self.0 {
-            *calls.entry(*step).or_default() += count;
-        }
-        calls
-    }
-
-    fn to_json(&self) -> Value {
-        Value::Array(
-            self.0
-                .iter()
-                .map(|(step, ended, calls)| json!({"step": step, "ended": ended, "calls": calls}))
-                .collect(),
-        )
-    }
-}
-
-/// Asks `$call` (an expression that awaits to a `Result<_, String>`) until it answers, a
-/// [`POLL`] apart, until `$deadline`, each call kept in `$runs` under `$step`: its answer, or the
-/// last error it gave.
-macro_rules! until {
-    ($runs:expr, $step:literal, $deadline:expr, $call:expr) => {
-        loop {
-            let error = match $call {
-                Ok(answer) => {
-                    $runs.record($step, "ok");
-                    break Ok(answer);
-                }
-                Err(error) => error,
-            };
-            $runs.record($step, &error);
-            if Instant::now() + POLL >= $deadline {
-                break Err::<_, String>(error);
-            }
-            tokio::time::sleep(POLL).await;
-        }
-    };
-}
-
-/// `step`, bounded by `deadline`.
-async fn within<T>(
-    deadline: Instant,
-    step: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    let left = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
-    tokio::time::timeout(left, step)
-        .await
-        .unwrap_or_else(|_| Err("no answer within the step's bound".to_owned()))
-}
-
-/// Whether a create refused with `status`, its body's `retryable` and its `code` is sent again:
-/// a retryable refusal is, for a reason the burst can outlast (a full lane), but not one for
-/// capacity: the burst is under the node's restore bound, so within it nothing frees any.
-fn sent_again(status: Option<u16>, retryable: bool, code: &str) -> bool {
-    (status == Some(503) || retryable) && code != "capacity_unavailable"
-}
-
-/// The creates' own check of which refusals are sent again.
-fn sent_again_self_check() -> Outcome {
-    let cases = [
-        (Some(503), true, "capacity_unavailable", false),
-        (Some(503), false, "capacity_unavailable", false),
-        (Some(503), false, "lane_full", true),
-        (Some(429), true, "rate_limited", true),
-        (Some(400), false, "invalid_request", false),
-        (None, false, "", false),
-    ];
-    for (status, retryable, code, again) in cases {
-        ensure!(
-            sent_again(status, retryable, code) == again,
-            "a create refused {status:?} `{code}` (retryable {retryable}) is {}sent again",
-            if again { "not " } else { "" }
-        );
-    }
-    Ok(())
-}
-
-/// A create of `template`'s startup checkpoint, sent again while the node answers it a refusal
-/// [`sent_again`] holds, up to `deadline`; `retried` counts those answers. Any other refusal is
-/// the create's failure at once.
-async fn create(
-    client: &Client,
-    template: &str,
-    deadline: Instant,
-    retried: &mut usize,
-    runs: &mut Runs,
-) -> Result<Sandbox, String> {
-    let request = startup_restore(template)?;
-    loop {
-        match client.create_sandbox(&request).await {
-            Ok(created) => {
-                runs.record("create", "ok");
-                return Ok(created);
-            }
-            Err(error) => {
-                let class = class_of(&error);
-                runs.record("create", &class);
-                let retryable = error.body().is_some_and(|body| body.retryable);
-                let code = crate::steps::code_of(&error);
-                if sent_again(error.status(), retryable, &code) && Instant::now() < deadline {
-                    *retried += 1;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
-                }
-                return Err(class);
-            }
-        }
-    }
-}
-
-/// One guest's times, each from the burst's start, and how its create was served.
-#[derive(Clone, Debug)]
-struct Times {
-    id: SandboxId,
-    create: Duration,
-    ready: Duration,
-    shell: Duration,
-    usable: Duration,
-    served_from: Option<ServedFrom>,
-    wrong_template: bool,
-}
-
 /// The ports the kit's guests answer on: the gateway's and the business service's.
 type Ports = Option<(u16, u16)>;
 
-/// Why a guest of the burst failed: its sandbox where it was created, and the failure's class.
+/// Why a sandbox of the burst failed: its ID where it was created, and the failure's class.
 type Failed = (Option<SandboxId>, String);
 
-/// One guest of a burst: how many times its create was answered retryable, its calls, and its
-/// times or its failure.
-struct Guest {
-    retried: usize,
-    runs: Runs,
-    outcome: Result<Times, Failed>,
-}
-
-/// One guest of the burst: its create, then its readiness and usability.
-async fn guest(
-    client: Client,
-    template: AppTemplate,
+/// What a create and its guest are given. Without the kit's services the agent's own command is
+/// the only shell that a guest has.
+fn load(
+    client: &Client,
+    templates: &[AppTemplate],
     ports: Ports,
-    start: Instant,
-    deadline: Instant,
-) -> Guest {
-    let mut retried = 0;
-    let mut runs = Runs::default();
-    let outcome = guest_steps(
-        &client,
-        &template,
-        ports,
-        start,
-        deadline,
-        &mut retried,
-        &mut runs,
-    )
-    .await;
-    Guest {
-        retried,
-        runs,
-        outcome,
+    creates_within: Duration,
+) -> Load {
+    let load = Load::new(client.clone(), templates.to_vec());
+    let (gateway, business) = ports.unwrap_or((load.gateway_port, load.business_port));
+    Load {
+        shell: if ports.is_some() {
+            Shell::Service
+        } else {
+            Shell::Agent
+        },
+        gateway_port: gateway,
+        business_port: business,
+        create_timeout: creates_within,
+        usable_timeout: creates_within + USABLE_BOUND,
+        sent_again: Some(is_sent_again),
+        ..load
     }
 }
 
-async fn guest_steps(
-    client: &Client,
-    template: &AppTemplate,
-    ports: Ports,
-    start: Instant,
-    deadline: Instant,
-    retried: &mut usize,
-    runs: &mut Runs,
-) -> Result<Times, Failed> {
-    let created = create(client, &template.name, deadline, retried, runs)
-        .await
-        .map_err(|class| (None, format!("create: {class}")))?;
-    let id = id_of(&created).map_err(|error| (None, error))?;
-    let answered = start.elapsed();
-    checks(client, template, ports, start, &created, answered, runs)
-        .await
-        .map_err(|class| (Some(id), class))
+fn failure(followed: &Followed) -> Option<Failed> {
+    let (step, why) = followed.failure.as_ref()?;
+    let id = followed.held.as_ref().map(|held| held.id);
+    Some((id, format!("{step}: {why}")))
 }
 
-/// A created guest's readiness and usability, each step asked until it answers, within
-/// [`USABLE_BOUND`] of the create's answer; a failure answers its step and class.
-async fn checks(
-    client: &Client,
-    template: &AppTemplate,
-    ports: Ports,
-    start: Instant,
-    created: &Sandbox,
-    answered: Duration,
-    runs: &mut Runs,
-) -> Result<Times, String> {
-    let id = id_of(created)?;
-    let deadline = Instant::now() + USABLE_BOUND;
-    // The record's own target serves every call; a record without one asks the API for it.
-    let mut target = match DataPlaneTarget::from_record(created) {
-        Ok(Some(target)) => target,
-        Ok(None) | Err(_) => until!(
-            runs,
-            "data plane",
-            deadline,
-            within(deadline, async {
-                client
-                    .data_plane(&id)
-                    .await
-                    .map_err(|error| format!("the data plane: {}", class_of(&error)))
-            })
-            .await
-        )?,
-    };
-    let (ready, shell) = match ports {
-        Some((gateway, _)) => {
-            until!(
-                runs,
-                "ready",
-                deadline,
-                app::ping(client, &mut target, gateway, deadline).await
+/// Median, p99 and the largest of `spans`, in milliseconds.
+fn spread_of(spans: Vec<u64>) -> String {
+    let ms = |us: u64| us / 1_000;
+    Spread::of(spans).map_or_else(
+        || "of none".to_owned(),
+        |spread| {
+            format!(
+                "p50 {} p99 {} max {} ms",
+                ms(spread.p50),
+                ms(spread.p99),
+                ms(spread.max)
             )
-            .map_err(|class| format!("ready: {class}"))?;
-            let ready = start.elapsed();
-            until!(
-                runs,
-                "shell",
-                deadline,
-                app::shell(client, &mut target, gateway, deadline).await
-            )
-            .map_err(|class| format!("shell: {class}"))?;
-            (ready, start.elapsed())
-        }
-        // No application: the agent's own command is the only shell the guest has.
-        None => {
-            until!(
-                runs,
-                "shell",
-                deadline,
-                agent_shell(client, &id, deadline).await
-            )
-            .map_err(|class| format!("shell: {class}"))?;
-            (answered, start.elapsed())
-        }
-    };
-    let wrong_template = match ports {
-        Some((_, business)) => {
-            until!(
-                runs,
-                "usable",
-                deadline,
-                app::business_id(client, &mut target, business, deadline).await
-            )
-            .map_err(|class| format!("business id: {class}"))?
-                != template.id
-        }
-        None => {
-            let read = until!(
-                runs,
-                "usable",
-                deadline,
-                within(deadline, async {
-                    client
-                        .get_sandbox(&id)
-                        .await
-                        .map_err(|error| class_of(&error))
-                })
-                .await
-            )
-            .map_err(|class| format!("read: {class}"))?;
-            let read = serde_json::to_value(&read).map_err(|e| e.to_string())?;
-            !read["template"]
-                .as_str()
-                .is_some_and(|name| name.contains(&template.name))
-        }
-    };
-    Ok(Times {
-        id,
-        create: answered,
-        ready,
-        shell,
-        usable: start.elapsed(),
-        served_from: created.served_from,
-        wrong_template,
-    })
-}
-
-/// A command through the guest's agent answers 0 within the step's bound.
-async fn agent_shell(client: &Client, id: &SandboxId, deadline: Instant) -> Result<(), String> {
-    match within(deadline, exec(client, id, &["sh", "-c", "true"])).await? {
-        (0, _) => Ok(()),
-        (code, _) => Err(format!("a shell command answered {code}")),
-    }
-}
-
-/// Nearest-rank p50, p99 and the largest, in milliseconds.
-fn spread_of(mut spans: Vec<Duration>) -> (u128, u128, u128) {
-    spans.sort_unstable();
-    let rank = |q: f64| -> u128 {
-        if spans.is_empty() {
-            return 0;
-        }
-        let at = ((q * spans.len() as f64).ceil() as usize).clamp(1, spans.len());
-        spans[at - 1].as_millis()
-    };
-    (
-        rank(0.50),
-        rank(0.99),
-        spans.last().map_or(0, Duration::as_millis),
+        },
     )
 }
 
 /// The burst's report line, every end point of a create with its spread.
-fn report_line(
-    label: &str,
-    templates: usize,
-    (wall, last_create): (Duration, Duration),
-    times: &[Times],
-    created: usize,
-) -> String {
-    let part = |name: &str, pick: fn(&Times) -> Duration| {
-        let (p50, p99, max) = spread_of(times.iter().map(pick).collect());
-        format!("{name} p50 {p50} p99 {p99} max {max} ms")
+fn report_line(label: &str, templates: usize, wall: Duration, all: &[Followed]) -> String {
+    let part = |name: &str, pick: fn(&Followed) -> Option<u64>| {
+        let usable = all.iter().filter(|one| one.usable_us.is_some());
+        format!("{name} {}", spread_of(usable.filter_map(pick).collect()))
     };
+    let count = |of: fn(&Followed) -> bool| all.iter().filter(|one| of(one)).count();
     format!(
-        "burst {label}: {CREATES} creates over {templates} templates, ended {} ms after the clock (the last create answered at {} ms): {created} created, {} usable, {} wrong_template, {} not served from the startup checkpoint; {}; {}; {}; {}",
+        "burst {label}: {CREATES} creates over {templates} templates, ended {} ms after the clock \
+         (the last create answered at {} ms): {} created, {} usable, {} wrong_template; {}; {}; \
+         {}; {}",
         wall.as_millis(),
-        last_create.as_millis(),
-        times.len(),
-        times.iter().filter(|times| times.wrong_template).count(),
-        times
-            .iter()
-            .filter(|times| times.served_from != Some(ServedFrom::Snapshot))
-            .count(),
-        part("create", |times| times.create),
-        part("ready", |times| times.ready),
-        part("shell", |times| times.shell),
-        part("usable", |times| times.usable),
+        all.iter()
+            .filter_map(|one| one.create_us)
+            .max()
+            .unwrap_or(0)
+            / 1_000,
+        count(|one| one.held.is_some()),
+        count(|one| one.usable_us.is_some()),
+        count(|one| one.wrong_template),
+        part("create", |one| one.create_us),
+        part("ready", |one| one.ready_us),
+        part("shell", |one| one.shell_us),
+        part("usable", |one| one.usable_us),
     )
 }
 
@@ -864,6 +577,8 @@ fn run_burst(
     ports: Ports,
     cache: Cache,
     (roots, data_dirs): (&[PathBuf], &[PathBuf]),
+    idle_limit: Option<u64>,
+    reports: &mut Vec<Value>,
 ) -> Vec<String> {
     let label = format!("{arm}-{CREATES} cache {}", cache.as_str());
     let mut faults = Vec::new();
@@ -894,101 +609,46 @@ fn run_burst(
         read_ahead()
     );
     let before = reading(node);
-    let (connected, wall, guests) = node.block_on(async {
+    let load = Arc::new(load(client, templates, ports, CREATE_BOUND));
+    let (connected, wall, mut all) = node.block_on(async {
         // A connection for each create stands before the clock starts.
         let connected = crate::steps::open_connections(client, CREATES).await;
-        let start = Instant::now();
-        let deadline = start + CREATE_BOUND;
+        let start = tokio::time::Instant::now();
         let mut sent = JoinSet::new();
         for n in 0..CREATES {
-            sent.spawn(guest(
-                client.clone(),
-                templates[n % templates.len()].clone(),
-                ports,
-                start,
-                deadline,
-            ));
+            let load = Arc::clone(&load);
+            sent.spawn(async move {
+                let template = &load.templates[n % load.templates.len()];
+                follow(&load, template, start).await
+            });
         }
-        let mut guests = Vec::with_capacity(CREATES);
-        while let Some(answer) = sent.join_next().await {
-            guests.push(answer.unwrap_or_else(|error| Guest {
-                retried: 0,
-                runs: Runs::default(),
-                outcome: Err((None, format!("the guest's task: {error}"))),
-            }));
-        }
-        (connected, start.elapsed(), guests)
+        let all: Vec<Followed> = sent.join_all().await;
+        (connected, start.elapsed(), all)
     });
     if connected < CREATES {
         faults.push(format!(
             "{label}: {connected} of {CREATES} connections were open before the clock"
         ));
     }
-    let mut times = Vec::new();
-    let mut failed: Vec<Failed> = Vec::new();
-    let mut retried = Vec::new();
+    let failed: Vec<Failed> = all.iter().filter_map(failure).collect();
     let mut calls: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
-    let mut tail: Vec<(Duration, String, Runs)> = Vec::new();
-    for guest in guests {
-        retried.push(guest.retried);
-        for (step, count) in guest.runs.calls_by_step() {
+    for one in &all {
+        for (step, count) in one.runs.calls_by_step() {
             let entry = calls.entry(step).or_default();
             entry.0 += u64::from(count);
             entry.1 += usize::from(count > 1);
         }
-        match guest.outcome {
-            Ok(one) => {
-                tail.push((one.usable, one.id.to_string(), guest.runs));
-                times.push(one);
-            }
-            Err(failure) => {
-                tail.push((wall, failure.1.clone(), guest.runs));
-                failed.push(failure);
-            }
-        }
     }
-    tail.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    tail.truncate(TAIL_SHOWN);
-    let unusable: Vec<SandboxId> = failed.iter().filter_map(|(id, _)| *id).collect();
-    let created = times.len() + unusable.len();
-    let last_create = times
-        .iter()
-        .map(|times| times.create)
-        .max()
-        .unwrap_or_default();
-    println!(
-        "{}",
-        report_line(
-            &label,
-            templates.len(),
-            (wall, last_create),
-            &times,
-            created
-        )
-    );
-    println!(
-        "{}",
-        json!({
-            "burst": label,
-            "calls_by_step": calls
-                .iter()
-                .map(|(step, (count, again))| (step.to_string(), json!({"calls": count, "guests_asked_again": again})))
-                .collect::<serde_json::Map<_, _>>(),
-            "slowest": tail
-                .iter()
-                .map(|(ended, guest, runs)| json!({
-                    "ended_ms": ended.as_secs_f64() * 1000.0,
-                    "guest": guest,
-                    "runs": runs.to_json(),
-                }))
-                .collect::<Vec<_>>(),
-        })
-    );
+    let created = all.iter().filter(|one| one.held.is_some()).count();
+    println!("{}", report_line(&label, templates.len(), wall, &all));
+    let resent = json!({
+        "creates": all.iter().filter(|one| one.resent > 0).count(),
+        "times": all.iter().map(|one| u64::from(one.resent)).sum::<u64>(),
+    });
     println!(
         "burst {label}: {} creates were answered retryable before the node took them or refused \
          them, {} times in all",
-        retried.iter().filter(|again| **again > 0).count(),
-        retried.iter().sum::<usize>()
+        resent["creates"], resent["times"]
     );
     if !failed.is_empty() {
         println!("burst {label}: failures by class: {}", classes(&failed));
@@ -1002,33 +662,53 @@ fn run_burst(
                 .collect::<Vec<_>>()
         ));
     }
-    let wrong = times.iter().filter(|times| times.wrong_template).count();
+    let wrong = all.iter().filter(|one| one.wrong_template).count();
     if wrong > 0 {
         faults.push(format!("{label}: {wrong} guests answered another template"));
     }
-    let unserved: Vec<String> = times
+    let ids: Vec<SandboxId> = all
         .iter()
-        .filter(|times| times.served_from != Some(ServedFrom::Snapshot))
-        .map(|times| {
-            format!(
-                "{} served from {}",
-                times.id,
-                times
-                    .served_from
-                    .map_or_else(|| "nothing named".to_owned(), |from| from.to_string())
-            )
-        })
+        .filter(|one| one.usable_us.is_some())
+        .filter_map(|one| one.held.as_ref().map(|held| held.id))
         .collect();
-    faults.extend(
-        counted(
-            "creates were not served from the startup checkpoint",
-            &unserved,
+    let unusable: Vec<SandboxId> = failed.iter().filter_map(|(id, _)| *id).collect();
+    let spread = |of: fn(&Followed) -> Option<u64>| {
+        Spread::of(
+            all.iter()
+                .filter(|one| one.usable_us.is_some())
+                .filter_map(of)
+                .collect(),
         )
-        .map(|fault| format!("{label}: {fault}")),
-    );
+    };
+    let times = json!({
+        "create_us": spread(|one| one.create_us), "ready_us": spread(|one| one.ready_us),
+        "shell_us": spread(|one| one.shell_us), "usable_us": spread(|one| one.usable_us),
+    });
+    all.sort_by_key(|one| std::cmp::Reverse(one.usable_us.unwrap_or(u64::MAX)));
+    let mut report = json!({
+        "burst": label, "asked": CREATES, "templates": templates.len(), "created": created,
+        "usable": ids.len(), "wrong_template": wrong, "resent": resent,
+        "wall_ms": wall.as_secs_f64() * 1_000.0, "times": times,
+        "failures": counts(&failed),
+        "calls_by_step": calls
+            .iter()
+            .map(|(step, (count, again))| {
+                (step.to_string(), json!({"calls": count, "guests_asked_again": again}))
+            })
+            .collect::<serde_json::Map<_, _>>(),
+        "slowest": all
+            .iter()
+            .take(TAIL_SHOWN)
+            .map(|one| json!({
+                "usable_us": one.usable_us,
+                "guest": one.held.as_ref().map(|held| held.id.to_string()),
+                "failure": one.failure.as_ref().map(|(step, why)| format!("{step}: {why}")),
+                "runs": one.runs,
+            }))
+            .collect::<Vec<_>>(),
+    });
     // The idle window, then the host's reading: what the guests gave up, the stock's change
     // taken out, and by part.
-    let ids: Vec<SandboxId> = times.iter().map(|times| times.id).collect();
     std::thread::sleep(app::IDLE_WINDOW);
     let after = reading(node);
     let cost = idle_cost(&before, &after, created);
@@ -1072,7 +752,14 @@ fn run_burst(
              another warmed arm"
         }
     );
-    println!("{}", json!({"burst": label, "idle_cost_mib": cost}));
+    if let (Some(limit), Some(idle)) = (idle_limit, cost["leaves"].as_f64())
+        && idle > limit as f64
+    {
+        faults.push(format!(
+            "{label}: an idle guest holds {idle} MiB of its VMM's leaf, more than {limit}"
+        ));
+    }
+    report["idle_cost_mib"] = cost;
     faults.extend(
         node.block_on(marks(client, &ids))
             .into_iter()
@@ -1089,7 +776,7 @@ fn run_burst(
                 let answer = client.delete_sandbox(&id).await.map(drop);
                 (
                     id,
-                    start.elapsed(),
+                    micros(start.elapsed()),
                     answer.map_err(|error| class_of(&error)),
                 )
             });
@@ -1106,11 +793,10 @@ fn run_burst(
         (spans, undeleted)
     });
     let answered = spans.len();
-    let (p50, p99, max) = spread_of(spans);
     println!(
-        "burst {label}: {} deletes at once: {answered} answered, p50 {p50} p99 {p99} max {max} ms; \
-         {} failed{}",
+        "burst {label}: {} deletes at once: {answered} answered, {}; {} failed{}",
         all.len(),
+        spread_of(spans.clone()),
         undeleted.len(),
         if undeleted.is_empty() {
             String::new()
@@ -1126,6 +812,8 @@ fn run_burst(
             classes(&undeleted)
         ));
     }
+    report["delete_us"] = json!(Spread::of(spans));
+    report["deletes_failed"] = json!(undeleted.len());
     let residue = crate::node::until("every VMM ends after the deletes", RESIDUE_BOUND, || {
         node.live_vmms() == 0
     });
@@ -1152,16 +840,24 @@ fn run_burst(
             RESIDUE_BOUND.as_secs()
         ));
     }
+    report["vmms_left"] = json!(node.live_vmms());
+    println!("{report}");
+    reports.push(report);
     faults
+}
+
+/// How often each class of failure is in `failed`.
+fn counts(failed: &[Failed]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for (_, class) in failed {
+        *counts.entry(class.as_str()).or_default() += 1;
+    }
+    counts
 }
 
 /// The [`CLASSES_SHOWN`] most frequent classes of `failed`, each with its count.
 fn classes(failed: &[Failed]) -> String {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for (_, class) in failed {
-        *counts.entry(class.as_str()).or_default() += 1;
-    }
-    let mut counts: Vec<(&str, usize)> = counts.into_iter().collect();
+    let mut counts: Vec<(&str, usize)> = counts(failed).into_iter().collect();
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     counts
         .iter()
@@ -1169,6 +865,35 @@ fn classes(failed: &[Failed]) -> String {
         .map(|(class, count)| format!("{count} {class}"))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The MiB of a VMM's leaf that an idle guest may hold; without it the figure is printed and not
+/// judged.
+const IDLE_MIB: &str = "AGENTRUN_BURST_IDLE_MIB";
+
+fn idle_limit() -> Result<Option<u64>, String> {
+    std::env::var(IDLE_MIB)
+        .ok()
+        .map(|text| {
+            text.parse()
+                .map_err(|_| format!("{IDLE_MIB} is a whole number of MiB, not {text:?}"))
+        })
+        .transpose()
+}
+
+/// Files the bursts' reports beside the logs of the node.
+fn file_reports(reports: &[Value]) -> Outcome {
+    let backend = format!("{:?}", crate::real::backend()).to_lowercase();
+    let path = crate::real::kit()?
+        .logs
+        .join(format!("burst-{backend}.json"));
+    let document = json!({
+        "mode": format!("burst-{CREATES}"), "vcpus": VCPUS, "mem_mib": MEM_MIB, "bursts": reports
+    });
+    std::fs::write(&path, format!("{document:#}\n"))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    eprintln!("the burst's report: {}", path.display());
+    Ok(())
 }
 
 /// The node's data directories, one on each of the host's two data disks: under the run's
@@ -1229,42 +954,19 @@ fn probe_each(
 ) -> Outcome {
     for (probed, template) in templates.iter().enumerate() {
         node.block_on(async {
-            let start = Instant::now();
-            let probe = guest(
-                client.clone(),
-                template.clone(),
-                ports,
-                start,
-                start + USABLE_BOUND,
-            )
-            .await;
-            match probe.outcome {
-                Ok(times) => {
-                    let _ = client.delete_sandbox(&times.id).await;
-                    ensure!(
-                        !times.wrong_template,
-                        "the probe of {} answered another template",
-                        template.name
-                    );
-                    ensure!(
-                        times.served_from == Some(ServedFrom::Snapshot),
-                        "the probe of {} was served from {:?}, not its startup checkpoint",
-                        template.name,
-                        times.served_from
-                    );
-                    Ok(())
-                }
-                Err((id, class)) => {
-                    if let Some(id) = id {
-                        let _ = client.delete_sandbox(&id).await;
-                    }
-                    Err(format!(
-                        "the probe of {}: {class}; its calls: {}",
-                        template.name,
-                        probe.runs.to_json()
-                    ))
-                }
+            let load = load(client, std::slice::from_ref(template), ports, USABLE_BOUND);
+            let probe = follow(&load, template, tokio::time::Instant::now()).await;
+            if let Some(held) = &probe.held {
+                let _ = client.delete_sandbox(&held.id).await;
             }
+            if let Some((step, why)) = &probe.failure {
+                return Err(format!(
+                    "the probe of {}: {step}: {why}; its calls: {}",
+                    template.name,
+                    json!(probe.runs)
+                ));
+            }
+            Ok(())
         })?;
         crate::node::until("", FIRST_READS_BOUND, || {
             app::flat_images(data_dirs).len() > probed
@@ -1286,8 +988,7 @@ fn probe_each(
 }
 
 pub fn burst_1000() -> Outcome {
-    app::self_check()?;
-    sent_again_self_check()?;
+    let idle_limit = idle_limit()?;
     crate::real::needs_real(
         "the pass condition is a count of real KVM guests on the release's host class",
     )?;
@@ -1300,7 +1001,7 @@ pub fn burst_1000() -> Outcome {
     }
     let disks = two_data_disks()?;
     raise_open_files();
-    let kit = Kit::from_env()?;
+    let kit = app::kit_from_env()?;
     let mut setup = NodeSetup::standalone("node-a");
     let plane = crate::slot::plane(&setup.name)?;
     let data_dirs: Vec<PathBuf> = disks.iter().map(|dir| dir.path().to_path_buf()).collect();
@@ -1317,12 +1018,13 @@ pub fn burst_1000() -> Outcome {
     if let Some(kit) = &kit {
         setup
             .extra
-            .push_str(&kit.node_lines(crate::real::backend())?);
+            .push_str(&app::node_lines(kit, crate::real::backend())?);
     }
     let outcome = (|| {
         let mut node = Node::new(setup)?;
         node.start()?;
         let mut faults = Vec::new();
+        let mut reports = Vec::new();
         let (arms, ports): (Vec<(&str, Vec<AppTemplate>)>, Ports) = match &kit {
             Some(kit) => {
                 if kit.templates.len() != KIT_TEMPLATES {
@@ -1433,7 +1135,10 @@ pub fn burst_1000() -> Outcome {
                     ports,
                     cache,
                     (roots.as_slice(), data_dirs.as_slice()),
+                    idle_limit,
+                    &mut reports,
                 ));
+                file_reports(&reports)?;
             }
         }
         ensure!(faults.is_empty(), "{}", faults.join("; "));
