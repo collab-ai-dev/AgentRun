@@ -23,7 +23,8 @@ use crate::error::{ArtifactGoneSnafu, FormatSnafu, IoSnafu, Result, refused};
 use crate::memory::{EncodedMemory, SeedInput, encode_seed, extended_chain};
 use crate::metrics::METRICS;
 use crate::record::{
-    ArtifactRow, DiskBase, DiskPlan, EncodeOrder, EncodedContent, LocalDisk, MemoryPlan, ToolsDrive,
+    ArtifactRow, ChainBase, DiskBase, DiskPlan, EncodeOrder, EncodedContent, LocalDisk, MemoryPlan,
+    ToolsDrive,
 };
 use crate::stop::Stop;
 use crate::store::{PublicationStore, RECLAIM_WAIT, StoredObject, encoded_name};
@@ -113,6 +114,9 @@ pub struct EncodedPublication {
     /// The disk chain.
     #[serde(default)]
     pub rootfs_chain: Option<EncodedChain>,
+    /// The lowest layers of the disk chain that its template shares with other chains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_base: Option<ChainBase>,
     /// The tools drive.
     #[serde(default)]
     pub tools: Option<ToolsDrive>,
@@ -452,6 +456,13 @@ fn encode_within(
             size: entry_size(name),
         })
     };
+    // An encode that folded the shared layers into others names none.
+    let shared = match &order.disk {
+        Some(DiskPlan::Local(local)) => local.shared,
+        _ => None,
+    };
+    let rootfs_base = (shared.zip(disk.as_ref()))
+        .and_then(|(base, disk)| base.is_under(disk.document.document()).then_some(base));
     let record = EncodedPublication {
         artifact_id: artifact,
         operation_id: order.operation_id,
@@ -464,6 +475,7 @@ fn encode_within(
         rootfs: chained_entry(chained.disk),
         memory_chain: memory.as_ref().map(EncodedChain::of_memory),
         rootfs_chain: disk.as_ref().map(EncodedChain::of_disk),
+        rootfs_base,
         tools: order.tools.clone(),
         toolkits: row.toolkits.clone(),
         // A document the store no longer holds (or one no root may name, not named by its

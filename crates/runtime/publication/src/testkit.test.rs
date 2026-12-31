@@ -278,6 +278,7 @@ impl Checkpoint {
             content_names: false,
             recorded: None,
             derived_from: None,
+            shared: None,
         })
     }
 

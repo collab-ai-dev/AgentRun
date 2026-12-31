@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 
 use agentrun_error::{BoxError, ErrorExt, InternalCode, PublicCode, StatusCode, stack_trace_debug};
-use agentrun_origin::Fault;
+use agentrun_origin::{Fault, OpenUpload};
 use serde::{Deserialize, Serialize};
 use snafu::{Location, Snafu};
 
@@ -283,7 +283,7 @@ impl PublicationError {
     }
 
     /// The upload a stopped multipart put leaves to resume, if any.
-    pub fn resumable_upload(&self) -> Option<&str> {
+    pub fn resumable_upload(&self) -> Option<&OpenUpload> {
         match self {
             PublicationError::Origin { source, .. } => source.resumable_upload(),
             _ => None,

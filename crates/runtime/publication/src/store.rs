@@ -121,22 +121,33 @@ pub(crate) fn encoded_name(artifact: &ArtifactId) -> String {
 impl PublicationStore {
     /// Opens the store at `root` (`<artifact root>/published`), making its directories.
     pub fn open(root: &Path) -> Result<Self> {
-        let store = PublicationStore {
+        let store = PublicationStore::at(root);
+        store.make_dirs()?;
+        Ok(store)
+    }
+
+    /// The store at `root`, whose directories its user makes ([`Self::make_dirs`]).
+    pub fn at(root: &Path) -> Self {
+        PublicationStore {
             root: root.to_path_buf(),
             frames: None,
-        };
+        }
+    }
+
+    /// Makes the store's directories where they are not there.
+    pub fn make_dirs(&self) -> Result<()> {
         for dir in [
-            store.root.clone(),
-            store.objects(),
-            store.staging(),
-            store.roots(),
+            self.root.clone(),
+            self.objects(),
+            self.staging(),
+            self.roots(),
         ] {
             fs::create_dir_all(&dir).context(IoSnafu {
                 op: "make the directory",
                 path: &dir,
             })?;
         }
-        Ok(store)
+        Ok(())
     }
 
     /// The same store for encodes that a stopped guest waits for: the threads of `frames` compress

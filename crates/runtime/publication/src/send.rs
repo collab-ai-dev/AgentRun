@@ -32,13 +32,13 @@ use std::fs::File;
 use std::sync::Arc;
 
 use agentrun_artifact_format::{
-    ChainRef, CopyEntry, MAX_ROOT_BYTES, ObjectName, PublicationRoot, RawJson, Refusal,
+    ChainRef, CopyEntry, MAX_ROOT_BYTES, ObjectName, PublicationRoot, RawJson, Refusal, RootfsBase,
     SizedObject, root_name,
 };
 use agentrun_identity::{ArtifactId, ChainIdentity, ContentDigest, CopyId};
-use agentrun_origin::{DurableLocation, PhysicalCopy, RootCopy, UploadOutcome};
+use agentrun_origin::{DurableLocation, OpenUpload, PhysicalCopy, RootCopy, UploadOutcome};
 use bytes::Bytes;
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 use tokio::task::JoinSet;
 
 use crate::encode::{EncodedChain, EncodedPublication};
@@ -526,7 +526,17 @@ async fn upload<O: PublicationOrigin, R: CopyRegistry>(
                     break;
                 }
             };
-            let resume = open.get(&key).cloned();
+            let resume = match open
+                .get(&key)
+                .map(|kept| kept.parse::<OpenUpload>())
+                .transpose()
+            {
+                Ok(resume) => resume,
+                Err(error) => {
+                    first_error = Some(OriginSnafu { what: key }.into_error(error));
+                    break;
+                }
+            };
             let origin = Arc::clone(ctx.origin);
             in_flight.spawn(async move {
                 let outcome = origin
@@ -565,7 +575,7 @@ async fn upload<O: PublicationOrigin, R: CopyRegistry>(
             }
             Err(error) => {
                 if let Some(upload) = error.resumable_upload() {
-                    open.insert(key.clone(), upload.to_owned());
+                    open.insert(key.clone(), upload.to_string());
                 }
                 let error = Err::<(), _>(error).context(OriginSnafu { what: key });
                 if let Err(error) = error {
@@ -623,7 +633,13 @@ pub fn build_root(
         closure: encoded.closure(),
         memory_chain: chain(&encoded.memory_chain),
         rootfs_chain: chain(&encoded.rootfs_chain),
-        rootfs_base: None,
+        rootfs_base: encoded.rootfs_base.map(|base| RootfsBase {
+            layers: base.layers,
+            image: SizedObject {
+                name: ObjectName::Content(base.image),
+                size: base.size,
+            },
+        }),
         tools: encoded.tools.as_ref().map(|t| SizedObject {
             name: ObjectName::Content(t.digest),
             size: t.size,

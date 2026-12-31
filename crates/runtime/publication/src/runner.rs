@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use agentrun_identity::ArtifactId;
 use agentrun_layer_codec::FramePool;
+use agentrun_origin::OpenUpload;
 use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::runtime::Handle;
@@ -387,9 +388,10 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
     }
 
     /// Stops whatever step of `artifact`'s job runs under `fence` or below, waiting for it up to
-    /// [`CANCEL_WAIT`].
+    /// [`CANCEL_WAIT`]. The job ends with it: no send follows that its plan is kept for.
     pub async fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<()> {
-        self.cancel_within(artifact, fence, CANCEL_WAIT).await
+        self.cancel_within(artifact, fence, CANCEL_WAIT).await?;
+        self.inner.journal.forget_plan(&artifact)
     }
 
     /// [`Publisher::cancel`] with its wait given.
@@ -441,7 +443,11 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
     ) -> BTreeMap<String, String> {
         let mut left = BTreeMap::new();
         for (key, upload) in uploads {
-            if let Err(error) = self.inner.origin.abort_upload(key, upload).await {
+            let aborted = match upload.parse::<OpenUpload>() {
+                Ok(open) => self.inner.origin.abort_upload(key, &open.id).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = aborted {
                 tracing::warn!(%key, %error, "an open upload could not be aborted");
                 left.insert(key.clone(), upload.clone());
             }

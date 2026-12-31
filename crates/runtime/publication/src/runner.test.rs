@@ -252,7 +252,7 @@ async fn a_cancel_with_nothing_running_answers_at_once() {
     let left = publisher
         .abort_uploads(&BTreeMap::from([(
             "objects/sha256:00.c".to_owned(),
-            "no-such-upload".to_owned(),
+            "16777216/no-such-upload".to_owned(),
         )]))
         .await;
     assert!(left.is_empty(), "{left:?}");

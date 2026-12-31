@@ -28,9 +28,9 @@ pub mod version;
 pub use error::{FailureClass, PublicationError, Result, SourceError};
 pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};
 pub use record::{
-    AnyCompressor, ArtifactRow, Compression, CopyRepair, CutDisk, DiskBase, DiskPlan, EncodeOrder,
-    EncodedContent, FlatDisk, GrantedCopy, LayoutEntry, LocalDisk, MemoryImage, MemoryPlan,
-    PublicationOutcome, PublicationStep, RegisteredBase, RoundBase, RoundOrder, SendOrder,
+    AnyCompressor, ArtifactRow, ChainBase, Compression, CopyRepair, CutDisk, DiskBase, DiskPlan,
+    EncodeOrder, EncodedContent, FlatDisk, GrantedCopy, LayoutEntry, LocalDisk, MemoryImage,
+    MemoryPlan, PublicationOutcome, PublicationStep, RegisteredBase, RoundOrder, SendOrder,
     SentCopy, StepClass, StepKind, StepRecord, StopOrder, ToolsDrive,
 };
 pub use stop::Stop;

@@ -18,8 +18,8 @@ use std::time::Duration;
 use agentrun_artifact_format::{ObjectName, PublicationRoot};
 use agentrun_error::BoxError;
 use agentrun_origin::{
-    CopyKey, DirectoryOrigin, DurableLocation, Origin, OriginError, PhysicalCopy, RootCopy,
-    UploadOutcome, UploadReport,
+    CopyKey, DirectoryOrigin, DurableLocation, OpenUpload, Origin, OriginError, PhysicalCopy,
+    RootCopy, UploadOutcome, UploadReport,
 };
 use agentrun_publication::journal::StepJournal;
 use agentrun_publication::retry::RetryPolicy;
@@ -42,7 +42,7 @@ struct Script {
     /// Answer 503 and store nothing.
     unavailable: BTreeSet<usize>,
     /// Answer a stopped multipart upload with this ID.
-    stop_upload: BTreeMap<usize, String>,
+    stop_upload: BTreeMap<usize, OpenUpload>,
     /// From this call on, never answer.
     hang_from: Option<usize>,
     /// Store the root, then lose the reply.
@@ -54,7 +54,7 @@ struct FaultyOrigin {
     script: Mutex<Script>,
     calls: AtomicUsize,
     per_key: Mutex<BTreeMap<String, usize>>,
-    resumes: Mutex<Vec<(String, Option<String>)>>,
+    resumes: Mutex<Vec<(String, Option<OpenUpload>)>>,
     hung: Notify,
     entered: Notify,
     gate: Option<Semaphore>,
@@ -101,7 +101,7 @@ impl PublicationOrigin for FaultyOrigin {
         &self,
         copy: PhysicalCopy,
         size: u64,
-        resume: Option<String>,
+        resume: Option<OpenUpload>,
         body: Arc<File>,
     ) -> agentrun_origin::Result<UploadReport> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -117,9 +117,9 @@ impl PublicationOrigin for FaultyOrigin {
             if script.unavailable.remove(&call) {
                 return Err(unavailable());
             }
-            if let Some(upload_id) = script.stop_upload.remove(&call) {
+            if let Some(upload) = script.stop_upload.remove(&call) {
                 return Err(OriginError::UploadStopped {
-                    upload_id,
+                    upload,
                     source: BoxError::new(unavailable()),
                     location: snafu::location!(),
                 });
@@ -369,6 +369,8 @@ async fn a_503_fails_the_step_as_retryable_and_the_retry_completes() {
     let (stored, roots) = on_origin(&node.origin_dir());
     assert!(roots.is_empty(), "no root before every object");
     assert!(!stored.is_empty());
+    // The control process writes the failure down and says so, as it does with every outcome.
+    publisher.acknowledge(checkpoint.artifact, 2).unwrap();
     let sent = publisher
         .publish(3, send_of(&checkpoint, &encoded, BTreeMap::new()))
         .await
@@ -384,7 +386,7 @@ async fn a_stopped_upload_is_resumed_by_the_id_the_outcome_kept() {
     };
     let checkpoint = Checkpoint::new(&node.root.join("node"));
     let origin = node.origin(Script {
-        stop_upload: BTreeMap::from([(1, "upload-7".to_owned())]),
+        stop_upload: BTreeMap::from([(1, OpenUpload::new(16 << 20, "upload-7"))]),
         ..Script::default()
     });
     let publisher = node.publisher(Arc::clone(&origin));
@@ -401,15 +403,17 @@ async fn a_stopped_upload_is_resumed_by_the_id_the_outcome_kept() {
         .next()
         .map(|(k, v)| (k.clone(), v.clone()))
         .unwrap();
-    assert_eq!(upload, "upload-7");
+    assert_eq!(upload, "16777216/upload-7");
     // The job's row keeps the open uploads; the next send names them.
+    publisher.acknowledge(checkpoint.artifact, 2).unwrap();
     let sent = publisher
         .publish(3, send_of(&checkpoint, &encoded, open))
         .await
         .unwrap();
     assert_complete(&node.origin_dir(), &sent);
     let resumes = origin.resumes.lock().clone();
-    assert!(resumes.contains(&(key, Some(upload))), "{resumes:?}");
+    let upload = Some(upload.parse().unwrap());
+    assert!(resumes.contains(&(key, upload)), "{resumes:?}");
 }
 
 #[test]

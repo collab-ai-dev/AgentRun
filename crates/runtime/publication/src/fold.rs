@@ -104,7 +104,9 @@ impl Tail {
             };
             let named = held.owned.count_ones().checked_sub(held.zero.count_ones());
             ensure!(
-                held.data.len() == packed && named == Some(generation.data_pages()),
+                held.data.len() == packed
+                    && named == Some(generation.data_pages())
+                    && held.owned.contains(&held.zero),
                 VerifySnafu {
                     what: "the pages of a generation to fold",
                 }

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use agentrun_artifact_format::{
-    AgentVersion, ArtifactKind, ObjectName, PAGE_SIZE, Region, check_blob_name,
+    AgentVersion, ArtifactKind, DiskChainDocument, ObjectName, PAGE_SIZE, Region, check_blob_name,
 };
 use agentrun_identity::{
     ArtifactId, ChainIdentity, ContentDigest, CopyId, ObjectDigest, OperationId,
@@ -199,17 +199,39 @@ pub struct RoundOrder {
     pub memory_compression: Compression,
 }
 
-/// The layers of a round's root chain that the node encoding it does not hold: the lowest ones,
-/// which are a registered template's.
+/// The lowest layers of a disk chain, and the image that they make: what a chain stands on that
+/// other chains stand on too, a registered template's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RoundBase {
+pub struct ChainBase {
     /// How many.
     pub layers: u32,
-    /// The assembly digest of those layers, which names the template's decoded image.
+    /// The assembly digest of those layers, which names their decoded image.
     pub image: ObjectDigest,
     /// The image's size.
     pub size: u64,
+}
+
+impl ChainBase {
+    /// What the `layers` lowest layers of `chain` are; none where it has not that many, or for no
+    /// layer.
+    pub fn of(chain: &DiskChainDocument, layers: usize) -> Option<ChainBase> {
+        if layers == 0 || layers > chain.lowers.len() {
+            return None;
+        }
+        let mut lowest = chain.clone();
+        lowest.lowers.truncate(layers);
+        Some(ChainBase {
+            layers: u32::try_from(layers).ok()?,
+            image: ObjectDigest::from_bytes(*lowest.assembly_digest().as_bytes()),
+            size: lowest.virtual_size,
+        })
+    }
+
+    /// Whether the lowest layers of `chain` are these.
+    pub fn is_under(&self, chain: &DiskChainDocument) -> bool {
+        usize::try_from(self.layers).is_ok_and(|layers| ChainBase::of(chain, layers) == Some(*self))
+    }
 }
 
 impl RoundOrder {
@@ -456,6 +478,10 @@ pub struct LocalDisk {
     /// size the disk keeps. None reads an ext4 superblock through the chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_from: Option<PathBuf>,
+    /// The lowest layers of the base's chain that its template shares with other chains, where
+    /// the node knows them: the root names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<ChainBase>,
 }
 
 /// The deltas a cut sealed.
@@ -746,7 +772,7 @@ pub enum PublicationOutcome {
         rootfs_chain: Option<ContentDigest>,
         /// The layers of that chain that this node does not hold.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        rootfs_base: Option<RoundBase>,
+        rootfs_base: Option<ChainBase>,
     },
     /// The inputs left the node: a fact, not a retry.
     Gone,

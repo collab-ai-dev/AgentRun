@@ -8,7 +8,7 @@ use agentrun_chains::round_owned::OwnedRuns;
 
 use super::*;
 use crate::record::{
-    Compression, DiskBase, DiskPlan, MemoryImage, PublicationStep, RegisteredBase,
+    ChainBase, Compression, DiskBase, DiskPlan, MemoryImage, PublicationStep, RegisteredBase,
 };
 use crate::testkit::{Checkpoint, PAGE, PAGES, artifact, from_store, read_memory, template_of};
 
@@ -91,6 +91,7 @@ fn a_round_sends_the_root_in_the_form_of_the_stop() {
         }),
         content_names: true,
         derived_from: Some(document),
+        shared: ChainBase::of(template.document(), 1),
         ..plan
     };
     let mut parent = None;
@@ -116,9 +117,9 @@ fn a_round_sends_the_root_in_the_form_of_the_stop() {
         );
         assert_eq!(base.size, template.document().virtual_size);
         parent = Some(encoded.memory_chain);
-        let name = agentrun_artifact_format::ObjectName::Content(ObjectDigest::from_bytes(
-            *encoded.rootfs_chain.unwrap().as_bytes(),
-        ));
+        let name = agentrun_artifact_format::ObjectName::Content(
+            agentrun_identity::ObjectDigest::from_bytes(*encoded.rootfs_chain.unwrap().as_bytes()),
+        );
         rounds.push(crate::disk::read_document(&store.object_path(&name)).unwrap());
     }
     let (one, two) = (rounds[0].document(), rounds[1].document());

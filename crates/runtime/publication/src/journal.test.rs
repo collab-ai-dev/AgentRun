@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 
 use agentrun_artifact_format::ObjectName;
@@ -57,6 +58,40 @@ fn forgetting_takes_the_record_and_the_plan_unless_a_higher_fence_stands() {
     assert_eq!(journal.read(&a).unwrap(), None);
     assert_eq!(journal.read_plan(&a).unwrap(), None);
     journal.forget(&a, 6).unwrap();
+}
+
+#[test]
+fn a_send_that_is_tried_again_keeps_its_plan() {
+    let state = tempfile::tempdir().unwrap();
+    let journal = StepJournal::open(state.path()).unwrap();
+    let a = artifact();
+    let plan = SendPlan {
+        manifest_digest: ContentDigest::of_bytes(b"m"),
+        root_copy: CopyId::new_v7(),
+        copies: vec![],
+    };
+    let failed = |fence, class| StepRecord {
+        outcome: PublicationOutcome::Failed {
+            class,
+            reason: "the origin answered 503".to_owned(),
+            open: BTreeMap::new(),
+        },
+        ..record(fence)
+    };
+    journal.write_plan(&a, &plan, true).unwrap();
+    // No outcome: the control process heard none, and the step may run still.
+    journal.forget(&a, 1).unwrap();
+    for (fence, class) in [(2, FailureClass::Retryable), (3, FailureClass::Blocked)] {
+        journal.write(&a, &failed(fence, class)).unwrap();
+        journal.forget(&a, fence).unwrap();
+        assert_eq!(journal.read(&a).unwrap(), None);
+        assert_eq!(journal.read_plan(&a).unwrap().as_ref(), Some(&plan));
+    }
+    journal
+        .write(&a, &failed(4, FailureClass::Terminal))
+        .unwrap();
+    journal.forget(&a, 4).unwrap();
+    assert_eq!(journal.read_plan(&a).unwrap(), None);
 }
 
 #[test]

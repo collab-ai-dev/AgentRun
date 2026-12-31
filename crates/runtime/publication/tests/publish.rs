@@ -346,6 +346,7 @@ async fn a_checkpoint_over_a_chain_only_the_node_holds_is_whole_at_the_origin() 
         content_names: true,
         recorded: None,
         derived_from: None,
+        shared: None,
     }));
     let (_, sent) = publish(&bed, PublicationStep::Encode(Box::new(order))).await;
     let PublicationOutcome::Sent {

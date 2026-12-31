@@ -9,8 +9,8 @@ use agentrun_artifact_format::ObjectName;
 use agentrun_error::BoxError;
 use agentrun_identity::CopyId;
 use agentrun_origin::{
-    NoPermits, Origin, OriginError, PartPermits, PhysicalCopy, PutOutcome, RootCopy, Upload,
-    UploadOutcome, UploadReport,
+    NoPermits, OpenUpload, Origin, OriginError, PartPermits, PhysicalCopy, PutOutcome, RootCopy,
+    Upload, UploadOutcome, UploadReport,
 };
 use bytes::Bytes;
 
@@ -28,7 +28,7 @@ pub trait PublicationOrigin: Send + Sync + 'static {
         &self,
         copy: PhysicalCopy,
         size: u64,
-        resume: Option<String>,
+        resume: Option<OpenUpload>,
         body: Arc<File>,
     ) -> impl Future<Output = agentrun_origin::Result<UploadReport>> + Send;
 
@@ -104,7 +104,7 @@ impl<P: PartPermits> PublicationOrigin for OriginTarget<P> {
         &self,
         copy: PhysicalCopy,
         size: u64,
-        resume: Option<String>,
+        resume: Option<OpenUpload>,
         body: Arc<File>,
     ) -> agentrun_origin::Result<UploadReport> {
         Upload {

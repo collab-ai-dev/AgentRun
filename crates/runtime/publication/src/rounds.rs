@@ -17,14 +17,14 @@
 
 use agentrun_artifact_format::VmmIdentity;
 use agentrun_chains::round_owned::{ROUND_MEMORY_FILE, read_owned};
-use agentrun_identity::{ChainIdentity, ContentDigest, ObjectDigest};
+use agentrun_identity::{ChainIdentity, ContentDigest};
 use snafu::ResultExt;
 
 use crate::disk::DiskEncoder;
 use crate::encode::encode_local;
 use crate::error::{IoSnafu, Result};
 use crate::memory::{GenerationOver, encode_over};
-use crate::record::{LocalDisk, RoundBase, RoundOrder, StopOrder};
+use crate::record::{ChainBase, LocalDisk, RoundOrder, StopOrder};
 use crate::stop::Stop;
 use crate::store::{PublicationStore, RECLAIM_WAIT};
 
@@ -36,7 +36,7 @@ pub struct EncodedRound {
     /// The root's chain document at the round's cut, where it was cut and encoded.
     pub rootfs_chain: Option<ContentDigest>,
     /// The layers of that chain that this node does not hold.
-    pub rootfs_base: Option<RoundBase>,
+    pub rootfs_base: Option<ChainBase>,
 }
 
 /// Encodes the round `order` names: its pages as one more generation over its parent, leaving
@@ -137,7 +137,7 @@ fn encode_root(
     root: &LocalDisk,
     producer: &str,
     stop: &Stop,
-) -> Result<Option<(ContentDigest, Option<RoundBase>)>> {
+) -> Result<Option<(ContentDigest, Option<ChainBase>)>> {
     // The guest runs while a round is encoded, so a round waits for a reclaim of the store; where
     // that does not end, the next round or the stop encodes the chain.
     let Some(_activity) = store.encoding_within(RECLAIM_WAIT, stop)? else {
@@ -154,15 +154,8 @@ fn encode_root(
         reserve: 1,
     };
     let disk = encode_local(encoder, root)?;
-    let base = (!disk.referenced.is_empty()).then(|| {
-        let mut lowest = disk.document.document().clone();
-        lowest.lowers.truncate(disk.referenced.len());
-        RoundBase {
-            layers: u32::try_from(disk.referenced.len()).unwrap_or(u32::MAX),
-            image: ObjectDigest::from_bytes(*lowest.assembly_digest().as_bytes()),
-            size: lowest.virtual_size,
-        }
-    });
+    // The layers that this node does not hold are the lowest ones.
+    let base = ChainBase::of(disk.document.document(), disk.referenced.len());
     let chain = ContentDigest::from_bytes(*disk.document.identity().as_bytes());
     Ok(Some((chain, base)))
 }
